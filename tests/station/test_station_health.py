@@ -87,7 +87,7 @@ class Frozen:
 
 
 @pytest.mark.parametrize("mode,words", [("missing", "no sample"), ("nan", "NaN"), ("shape", "shape"),
-                                         ("stale", "stale"), ("backwards", "backwards")])
+                                         ("stale", "stale"), ("backwards", "do not advance")])
 def test_a_broken_stream_blocks_and_names_its_role(world, mode, words):
     with world.live() as live:
         findings, _ = health.check_streams(Frozen(live.sensors, mode))

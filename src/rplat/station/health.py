@@ -15,8 +15,9 @@ from typing import Any, Callable, Iterable
 from rplat.schema import StationSnapshot
 from rplat.station import calibration as cal
 from rplat.station.discovery import Finding, Found, check_identity
+from rplat.station.snapshot import diff_roles, diff_snapshots
 
-CHECKS = ("identity", "reference_image", "stream_health", "calibration")
+CHECKS = ("identity", "reference_image", "stream_health", "calibration", "snapshot")
 PIXEL_DELTA = 0.12  # a pixel counts as changed when any channel moves more than this (0..1)
 REFERENCE_MAX_DIFF = 0.10  # fraction of changed pixels allowed; a cell at rest is 0.00, another camera is 0.37 or more
 HEALTH_READS = 5
@@ -59,6 +60,8 @@ class CheckReport:
     def text(self) -> str:
         head = "PASS" if self.passed else "BLOCKED"
         lines = [f"{head} {self.station}: {len(self.ran)} checks in {self.elapsed_s:.2f}s"]
+        if self.enrolled_digest:
+            lines.append(f"  snapshot enrolled {self.enrolled_digest} live {self.live_digest}")
         lines += [f"  {f.line()}" for f in self.findings]
         lines += [f"  skipped {s.name}: {s.reason} (by {s.by})" for s in self.skips]
         lines += [f"    waived: {f.line()}" for f, _ in self.waived]
@@ -151,8 +154,9 @@ def check_streams(sensors: Any, reads: int = HEALTH_READS, max_age_s: float = MA
                 problems[role] = f"{role}: sample shape {tuple(data.shape)}, stream says {tuple(spec.shape)}"
             elif data.dtype.kind == "f" and not np.isfinite(data).all():
                 problems[role] = f"{role}: sample holds NaN or infinity"
-            elif role in last_t and s.capture_time_ns < last_t[role]:
-                problems[role] = f"{role}: sample times go backwards"
+            elif role in last_t and s.capture_time_ns <= last_t[role]:
+                problems[role] = (f"{role}: capture times do not advance (a repeated or older sample: "
+                                  f"{s.capture_time_ns} after {last_t[role]})")
             elif now() - s.capture_time_ns / 1e9 > max_age_s:
                 problems[role] = f"{role}: stale sample ({now() - s.capture_time_ns / 1e9:.2f}s old, limit {max_age_s}s)"
             elif s.receive_time_ns < s.capture_time_ns:
@@ -163,10 +167,11 @@ def check_streams(sensors: Any, reads: int = HEALTH_READS, max_age_s: float = MA
     return [Finding("stream_health", (r,), m) for r, m in problems.items()], frames
 
 
-def check_calibrations(roles: Iterable[str], device: cal.CalibrationDevice, files: cal.CalibrationFile) -> list[Finding]:
+def check_calibrations(roles: Iterable[str], device: cal.CalibrationDevice, files: cal.CalibrationFile,
+                       serials: dict[str, str] | None = None) -> list[Finding]:
     out = []
     for role in roles:
-        diff = cal.compare(role, device, files)
+        diff = cal.compare(role, device, files, (serials or {}).get(role))
         if not diff.ok:
             out.append(Finding("calibration", (role,), diff.describe()))
     return out
@@ -187,10 +192,16 @@ def run_check(*, station: str, expected: StationSnapshot | None, found: tuple[Fo
         stream, frames = check_streams(sensors)
         found_all += stream
         found_all += check_references(expected, frames, blob)
-        found_all += check_calibrations([c.role for c in expected.calibrations], device, files)
+        serials = {d.role: d.serial for d in expected.devices}
+        found_all += check_calibrations([c.role for c in expected.calibrations], device, files, serials)
         report.enrolled_digest = expected.digest
         if live_snapshot is not None:
-            report.live_digest = live_snapshot().digest
+            live = live_snapshot()
+            report.live_digest = live.digest
+            if live.digest != expected.digest:
+                changes = diff_snapshots(expected, live) or ["content differs"]
+                found_all.append(Finding("snapshot", diff_roles(changes), "the station differs from its enrolled "
+                                         f"snapshot: {'; '.join(changes)}"))
     for f in found_all:
         by = next((s for s in skips if s.covers(f)), None)
         (report.waived.append((f, by)) if by else report.findings.append(f))

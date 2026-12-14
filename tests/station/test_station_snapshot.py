@@ -10,7 +10,7 @@ from rplat.station.discovery import SimWiring
 def test_enrolling_twice_changes_nothing(world):
     with world.live(nominal=True) as live:
         again = snap.enroll(world.platform.meta, world.platform.blob, world.station, live.found(), live.sensors,
-                            world.files, world.device, 30.0)
+                            world.files, world.device, 30.0).snapshot
     assert again.id == world.enrolled.id and again.version == 1
     assert len(world.platform.meta.find(StationSnapshot)) == 1
     assert snap.latest_bundle(world.platform.blob, world.station.id).version == 1

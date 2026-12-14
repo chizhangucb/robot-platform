@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import dataclass
 from typing import Annotated, Any, Callable, Iterable
 
 from pydantic import Field
@@ -78,9 +79,9 @@ def save_bundle(blob: Any, station_id: str, bundle: CameraBundle) -> None:
     blob.put(f"{_bundle_prefix(station_id)}v{bundle.version}.json", bundle.model_dump_json().encode("utf-8"))
 
 
-def new_bundle(blob: Any, station_id: str, references: dict[str, tuple[Found, bytes]]) -> CameraBundle:
-    """Store each camera's reference PNG and the bundle that holds them. Same cameras and images as the latest
-    bundle: that bundle again, no new version."""
+def plan_bundle(blob: Any, station_id: str, references: dict[str, tuple[Found, bytes]]) -> tuple[CameraBundle, bool]:
+    """The bundle these references make, and whether it is new. Same cameras and images as the latest bundle: that
+    bundle, not new. Nothing is written."""
     latest = latest_bundle(blob, station_id)
     version = 1 if latest is None else latest.version + 1
 
@@ -90,12 +91,19 @@ def new_bundle(blob: Any, station_id: str, references: dict[str, tuple[Found, by
                 for role, (f, png) in references.items()]
 
     if latest is not None and CameraBundle.make(latest.version, cameras(latest.version)).digest == latest.digest:
-        return latest
-    candidate = CameraBundle.make(version, cameras(version))
-    for role, (_, png) in references.items():
-        blob.put(reference_key(station_id, version, role), png)
-    save_bundle(blob, station_id, candidate)
-    return candidate
+        return latest, False
+    return CameraBundle.make(version, cameras(version)), True
+
+
+def new_bundle(blob: Any, station_id: str, references: dict[str, tuple[Found, bytes]]) -> CameraBundle:
+    """Store each camera's reference PNG and the bundle that holds them (nothing is stored when the latest bundle
+    already holds them). Older bundle versions and their images stay."""
+    bundle, is_new = plan_bundle(blob, station_id, references)
+    if is_new:
+        for role, (_, png) in references.items():
+            blob.put(reference_key(station_id, bundle.version, role), png)
+        save_bundle(blob, station_id, bundle)
+    return bundle
 
 
 def ensure_station(meta: Any, name: str, workspace_id: str) -> Station:
@@ -111,7 +119,11 @@ def build_snapshot(station: Station, version: int, found: Iterable[Found], bundl
     devices = []
     for f in sorted(found, key=lambda f: f.role):
         cam = bundle.camera(f.role) if (bundle is not None and f.kind == "camera") else None
-        params = {"bundle_version": bundle.version, "bundle_digest": bundle.digest} if cam is not None else {}
+        params: dict[str, Any] = {}
+        if cam is not None:
+            params = {"bundle_version": bundle.version, "bundle_digest": bundle.digest}
+        elif f.assets:
+            params = {"asset_pins": dict(f.assets)}  # the pinned asset hashes (pins.json) this device was built from
         devices.append(DeviceBinding(role=f.role, kind=f.kind, adapter=f.adapter, serial=f.serial, params=params,
                                      reference_image=cam.reference_key if cam else None, joint_names=f.joint_names,
                                      command_space=f.command_space))
@@ -150,6 +162,11 @@ def dependents(meta: Any, snapshot_id: str,
     return sorted(set(out))
 
 
+def diff_roles(changes: Iterable[str]) -> tuple[str, ...]:
+    """The device roles a ``diff_snapshots`` list names (each line starts ``role:`` for a device)."""
+    return tuple(sorted({c.split(":", 1)[0] for c in changes if ":" in c}))
+
+
 def diff_snapshots(old: StationSnapshot, new: StationSnapshot) -> list[str]:
     """What changed between two snapshots, by device role or part."""
     out: list[str] = []
@@ -173,23 +190,68 @@ def diff_snapshots(old: StationSnapshot, new: StationSnapshot) -> list[str]:
 
 
 def live_snapshot(meta: Any, blob: Any, station: Station, found: tuple[Found, ...], device: Any, control_hz: float,
-                  version: int) -> StationSnapshot:
-    """The station as it is now, built against the latest camera bundle."""
-    return build_snapshot(station, version, found, latest_bundle(blob, station.id),
+                  version: int, bundle: CameraBundle | None = None) -> StationSnapshot:
+    """The station as it is now, built against the latest camera bundle (or ``bundle``)."""
+    return build_snapshot(station, version, found, bundle or latest_bundle(blob, station.id),
                           device_calibrations(found, device), control_hz)
 
 
+class EnrollRefused(RuntimeError):
+    """Enrolling over an enrolled station would replace approved calibration or references. Pass ``replace``."""
+
+    def __init__(self, changes: list[str]):
+        self.changes = changes
+        super().__init__("the station is already enrolled and differs from it: " + "; ".join(changes)
+                         + "; enroll with --replace to replace it")
+
+
+@dataclass
+class Enrolled:
+    snapshot: StationSnapshot
+    replaced: list[str]  # what a --replace overwrote, and where the old copy is kept
+
+
 def enroll(meta: Any, blob: Any, station: Station, found: tuple[Found, ...], sensors: Any, files: Any, device: Any,
-           control_hz: float) -> StationSnapshot:
+           control_hz: float, replace: bool = False) -> Enrolled:
     """Record the station as it should be: a reference image per camera (one versioned bundle), the calibration
-    file from the device, and a snapshot that becomes current. Enrolling an unchanged station changes nothing."""
-    refs = {f.role: (f, sensors.reference_image(f.role)) for f in found if f.kind == "camera"}
-    new_bundle(blob, station.id, refs)
-    for f in found:
-        if f.kind == "arm":
-            files.write(f.role, device.read_calibration(f.role))
+    file from the device, and a snapshot that becomes current. Enrolling an unchanged station changes nothing.
+
+    Over an enrolled station that differs (the device's calibration is not the approved file, the references or the
+    devices changed) it raises ``EnrollRefused`` unless ``replace``; a replace keeps the old bundle version (bundles
+    are versioned) and archives the old calibration files, and says so in ``replaced``."""
     cur = current_snapshot(meta, station)
-    s = live_snapshot(meta, blob, station, found, device, control_hz, 1 if cur is None else cur.version)
+    refs = {f.role: (f, sensors.reference_image(f.role)) for f in found if f.kind == "camera"}
+    bundle, bundle_is_new = plan_bundle(blob, station.id, refs)
+    changes: list[str] = []
+    arms = [f for f in found if f.kind == "arm"]
+    if cur is not None:
+        changes += diff_snapshots(cur, live_snapshot(meta, blob, station, found, device, control_hz, cur.version,
+                                                     bundle=bundle))
+        for f in arms:
+            try:
+                same = files.has(f.role) and files.read(f.role, f.serial) == device.read_calibration(f.role)
+            except ValueError:
+                same = False
+            if not same:
+                changes.append(f"{f.role}: device calibration differs from the approved file")
+    if bundle_is_new and latest_bundle(blob, station.id) is not None and "reference" not in " ".join(changes):
+        changes.append(f"camera bundle v{bundle.version}: references differ from v{bundle.version - 1}")
+    changes = list(dict.fromkeys(changes))
+    if changes and not replace:
+        raise EnrollRefused(changes)
+    replaced: list[str] = []
+    if changes:
+        replaced += [f"camera bundle v{bundle.version - 1} kept; v{bundle.version} replaces it"] if bundle_is_new else []
+        for f in arms:
+            where = files.archive(f.role)
+            if where:
+                replaced.append(f"{f.role}: old calibration file kept at {where}")
+        replaced += [c for c in changes]
+    if bundle_is_new:
+        new_bundle(blob, station.id, refs)
+    for f in arms:
+        files.write(f.role, f.serial, device.read_calibration(f.role))
+    s = live_snapshot(meta, blob, station, found, device, control_hz, 1 if cur is None else cur.version, bundle=bundle)
     if cur is not None and cur.digest != s.digest:
-        s = live_snapshot(meta, blob, station, found, device, control_hz, cur.version + 1)
-    return save_snapshot(meta, station, s)
+        s = live_snapshot(meta, blob, station, found, device, control_hz, cur.version + 1, bundle=bundle)
+    return Enrolled(save_snapshot(meta, station, s), replaced)

@@ -24,7 +24,7 @@ class _Ctx:
         from rplat.config import ConfigError
         from rplat.platform import Platform
         from rplat.station import calibration as cal
-        from rplat.station.discovery import load_wiring
+        from rplat.station.discovery import load_wiring, require_allowed
         from rplat.station.snapshot import LOCAL_WORKSPACE_ID, ensure_station
 
         if target not in TARGETS:
@@ -36,12 +36,17 @@ class _Ctx:
             typer.echo(str(e), err=True)
             raise typer.Exit(2) from None
         self.allow_fakes = self.platform.config.allow_fakes
+        try:  # the same fake gate for every station command, before anything is read or written
+            require_allowed("robot", "sim6", self.allow_fakes)
+        except ConfigError as e:
+            typer.echo(str(e), err=True)
+            raise typer.Exit(2) from None
         self.workspace = workspace or LOCAL_WORKSPACE_ID
         self.name = target
         self.dir = self.platform.workdir("stations", target)
-        self.files = cal.CalibrationFile(self.dir / "calibration")
-        self.device = cal.SimCalibrationDevice(self.dir / "device")
         self.station = ensure_station(self.platform.meta, target, self.workspace)
+        self.files = cal.CalibrationFile(self.dir / "calibration", self.station.id, self.workspace)
+        self.device = cal.SimCalibrationDevice(self.dir / "device")
 
     def live(self, nominal: bool = False):
         from rplat.config import ConfigError
@@ -69,6 +74,8 @@ def register(app: typer.Typer) -> None:
 
     @grp.command("enroll")
     def enroll(ctx: typer.Context, target: str = Target, config: Path = Config, workspace: str = Workspace,
+               replace: bool = typer.Option(False, "--replace", help="Replace the approved calibration and reference "
+                                            "images of an enrolled station that differs from the device."),
                as_json: bool = JsonOption) -> None:
         """Record the station as it should be: its devices by serial, one reference image per camera role, the
         calibration file, and a snapshot. A simulated station always enrolls with its nominal wiring."""
@@ -76,12 +83,18 @@ def register(app: typer.Typer) -> None:
 
         c = _Ctx(target, config, workspace)
         with c.live(nominal=True) as live:
-            saved = snap.enroll(c.platform.meta, c.platform.blob, c.station, live.found(), live.sensors, c.files,
-                                c.device, c.wiring.control_hz)
+            try:
+                done = snap.enroll(c.platform.meta, c.platform.blob, c.station, live.found(), live.sensors, c.files,
+                                   c.device, c.wiring.control_hz, replace=replace)
+            except snap.EnrollRefused as e:
+                typer.echo(str(e), err=True)
+                raise typer.Exit(1) from None
+        saved = done.snapshot
         bundle = snap.latest_bundle(c.platform.blob, c.station.id)
         data = {"station": target, "station_id": c.station.id, "snapshot_id": saved.id, "version": saved.version,
-                "digest": saved.digest, "camera_bundle_version": bundle.version, "cameras": [x.role for x in bundle.cameras]}
-        emit(data, wants_json(ctx, as_json), f"enrolled {target}: snapshot v{saved.version} {saved.digest}")
+                "digest": saved.digest, "camera_bundle_version": bundle.version, "cameras": [x.role for x in bundle.cameras], "replaced": done.replaced}
+        emit(data, wants_json(ctx, as_json), "\n".join([f"enrolled {target}: snapshot v{saved.version} {saved.digest}"]
+                                                        + [f"  replaced: {r}" for r in done.replaced]))
 
     @grp.command("snapshot")
     def snapshot(ctx: typer.Context, target: str = Target, config: Path = Config, workspace: str = Workspace,
@@ -119,8 +132,12 @@ def register(app: typer.Typer) -> None:
         """Pass, or a named block (exit 1). Every check runs; a skip is recorded as an exception."""
         from rplat.station import health, snapshot as snap
 
-        if skip and not (reason and by):
+        from rplat.schema import is_id
+
+        if skip and not ((reason or "").strip() and by):
             raise typer.BadParameter("a skip needs --reason and --by", param_hint="--skip")
+        if skip and not is_id(by, "mem"):
+            raise typer.BadParameter(f"{by!r} is not a member id (mem_...)", param_hint="--by")
         skips = []
         for spec in skip:
             name, _, role = spec.partition(":")
@@ -149,8 +166,12 @@ def register(app: typer.Typer) -> None:
 
         c = _Ctx(target, config, workspace)
         try:
-            after = cal.restore(role, c.device, c.files)
-        except (FileNotFoundError, RuntimeError) as e:
+            with c.live() as live:
+                serial = next((f.serial for f in live.found() if f.role == role and f.kind == "arm"), None)
+            if serial is None:
+                raise RuntimeError(f"{role} is not an arm on this station")
+            after = cal.restore(role, c.device, c.files, serial)
+        except (FileNotFoundError, ValueError, RuntimeError) as e:
             typer.echo(str(e), err=True)
             raise typer.Exit(1) from None
         emit({"station": target, "role": role, "ok": after.ok, "digest": cal.values_digest(after.device)},

@@ -35,6 +35,7 @@ class Found:
     command_space: str | None = None
     shape: tuple[int, ...] = ()
     rate_hz: float | None = None
+    assets: tuple[tuple[str, str], ...] = ()  # (asset file, pinned sha256) the device was built from
 
 
 @dataclass(frozen=True)
@@ -144,9 +145,13 @@ class SimStation:
 def discover(robot: Any, sensors: Any) -> tuple[Found, ...]:
     """What is plugged in: each arm the robot drives and each camera the sensors read, by serial."""
     out: list[Found] = []
+    from rplat import assets
+
+    pinned = tuple(sorted(assets.pins().items()))
     for d in robot.devices():
         out.append(Found(role=d["role"], kind=d["kind"], serial=d["serial"], adapter=d.get("adapter", ""),
-                         joint_names=tuple(d.get("joint_names", ())), command_space=d.get("command_space")))
+                         joint_names=tuple(d.get("joint_names", ())), command_space=d.get("command_space"),
+                         assets=pinned if d.get("adapter") == "sim6" else ()))
     for m in sensors.modalities():
         if m.kind == "image":
             out.append(Found(role=m.role, kind="camera", serial=m.serial, adapter="sim", shape=tuple(m.shape),
@@ -165,7 +170,17 @@ def check_identity(expected: Iterable[Any], found: Iterable[Found]) -> list[Find
     want = {b.role: b.serial for b in expected}
     findings: list[Finding] = []
     handled: set[str] = set()
+    roles_by_serial: dict[str, list[str]] = {}
+    for f in found:
+        roles_by_serial.setdefault(f.serial, []).append(f.role)
+    for serial, roles in sorted(roles_by_serial.items()):
+        if len(roles) > 1:
+            findings.append(Finding("identity", tuple(sorted(roles)),
+                                    f"{' and '.join(sorted(roles))} share serial {serial}: a serial is one device"))
+    dup_roles = {r for f in findings for r in f.roles}
     for b in expected:
+        if b.role in dup_roles:
+            handled.add(b.role)
         if b.role in handled:
             continue
         got = by_role.get(b.role)

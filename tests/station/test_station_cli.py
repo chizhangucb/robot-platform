@@ -90,9 +90,9 @@ def test_a_skip_needs_a_reason_and_a_member_and_is_recorded(home):
     bad = run("station", "check", "sim6", "-c", str(cfg), "--skip", "identity")
     assert bad.exit_code == 2
     r = run("--json", "station", "check", "sim6", "-c", str(cfg), "--skip", "identity", "--skip", "reference_image",
-            "--reason", "recabling", "--by", "mem_00000000000000aa")
+            "--skip", "snapshot", "--reason", "recabling", "--by", "mem_00000000000000aa")
     out = json.loads(r.output)
-    assert r.exit_code == 0 and out["passed"] and len(out["exceptions"]) == 2
+    assert r.exit_code == 0 and out["passed"] and len(out["exceptions"]) == 3
     assert run("station", "check", "sim6", "--skip", "nonsense", "--reason", "x", "--by", "m").exit_code == 2
 
 

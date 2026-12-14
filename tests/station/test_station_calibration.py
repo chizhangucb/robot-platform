@@ -28,17 +28,17 @@ def test_a_drifted_device_blocks_and_names_the_keys(world):
 def test_restore_fixes_it_in_one_step(world):
     world.device.write_calibration("follower", {"joint_offsets": [0.1] * 6, "gripper_scale": 1.0})
     assert not world.check().passed
-    after = cal.restore("follower", world.device, world.files)
+    after = cal.restore("follower", world.device, world.files, "sim6-follower")
     assert after.ok and world.check().passed
 
 
 def test_a_missing_file_blocks_and_restore_with_no_file_writes_nothing(world, tmp_path):
-    empty = cal.CalibrationFile(tmp_path / "none")
+    empty = cal.CalibrationFile(tmp_path / "none", world.station.id, world.ws)
     diff = cal.compare("follower", world.device, empty)
     assert not diff.ok and diff.missing_file and "no calibration file" in diff.describe()
     world.device.write_calibration("follower", {"x": 1})
     with pytest.raises(FileNotFoundError):
-        cal.restore("follower", world.device, empty)
+        cal.restore("follower", world.device, empty, "sim6-follower")
     assert world.device.read_calibration("follower") == {"x": 1}
 
 
@@ -49,7 +49,7 @@ def test_a_restore_that_does_not_take_is_an_error_not_a_success(world):
 
     dev = Stubborn(None, nominal={"a": 1})
     with pytest.raises(RuntimeError, match="still differs"):
-        cal.restore("follower", dev, world.files)
+        cal.restore("follower", dev, world.files, "sim6-follower")
 
 
 def test_role_names_cannot_escape_the_folder(world):

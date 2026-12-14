@@ -8,7 +8,7 @@ def test_drift_blocks_naming_the_arm_and_restore_clears_it(world):
     world.device.write_calibration("follower", {"joint_offsets": [0.0, 0.0, 0.05, 0.0, 0.0, 0.0], "gripper_scale": 1.0})
     blocked = world.check()
     assert [f.check for f in blocked.findings] == ["calibration"] and blocked.findings[0].roles == ("follower",)
-    cal.restore("follower", world.device, world.files)
+    cal.restore("follower", world.device, world.files, "sim6-follower")
     assert world.check().passed
 
 
