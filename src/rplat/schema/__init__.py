@@ -69,7 +69,7 @@ from rplat.schema.vocab import (
 
 #: frozen by ADR 0010: a change to any record, id prefix or word list needs a new ADR and a bump here
 #: (``tests/rules/test_contract_freeze.py`` checks it)
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 ALL_RECORDS: list[type[Record]] = [
     Workspace, Member, Role,

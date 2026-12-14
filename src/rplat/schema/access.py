@@ -14,6 +14,9 @@ class Workspace(Record):
 
     KIND = "workspace"
     name: Name
+    #: the membership log entry committed at this record's current row version and not applied yet, or None
+    #: when every committed change is applied (ADR 0013). Set only by ``rplat.api.membership_log``.
+    membership_entry: Ref("ev") | None = None
 
     @model_validator(mode="before")
     @classmethod
