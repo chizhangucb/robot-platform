@@ -3,6 +3,7 @@
   rplat twin build sim6                       write scene.yaml (every value with a source) and record an L1 twin
   rplat twin status sim6                      level, gates passed, what the twin may and may not decide
   rplat twin gate sim6 geometry -e ev.json    run an evidence gate (geometry, contact, image, in that order)
+  rplat twin calibrate sim6                   fit the twin's mass and friction to a stand-in real sim, report the residual
   rplat twin decide sim6 contact_outcome      exit 1 when the twin's level is too low for that decision
 """
 from __future__ import annotations
@@ -223,6 +224,59 @@ def register(app: typer.Typer) -> None:
         emit({"gate": res.gate, "passed": res.passed, "metric": res.metric, "value": res.value, "tolerance": res.tolerance,
               "n": res.n, "status": s}, wants_json(ctx, as_json), res.text() + "\n" + _text(s))
         if not res.passed:
+            raise typer.Exit(1)
+
+    @grp.command("calibrate")
+    def calibrate(ctx: typer.Context, target: str = Target, workspace: str = Workspace,
+                  trials: int = typer.Option(24, "--trials", help="Pushes to run on the real sim (a quarter are held out)."),
+                  seed: int = typer.Option(1, "--seed", help="Seed for the trials, the noise and the split."),
+                  tolerance: float = typer.Option(0.01, "--tolerance", help="Held-out rms residual allowed, meters."),
+                  noise: float = typer.Option(0.0005, "--noise", help="Reading noise on the real outcomes, meters."),
+                  max_seconds: float = typer.Option(300.0, "--max-seconds", help="Stop and fail above this (at most 300)."),
+                  as_json: bool = JsonOption) -> None:
+        """Fit the twin's ball mass and rolling friction to a real sim whose values the twin is not told, and print how
+        far off it still is. Writes the fitted values (source: identified, sysid:<run>) and the result next to the
+        scene only when the fit is usable and the held-out residual is within the tolerance; the gates then go stale and
+        the contact evidence is written for `rplat twin gate`. Exit 1 otherwise, with the residual printed anyway."""
+        from rplat.adapters.robot import _sim6_trials as real
+        from rplat.twin import sysid
+        from rplat.twin.scene import SceneError
+
+        t = _Twin(target, workspace)
+        scene, _state = t.load()
+        specs = [sysid.ParamSpec("physics.ball.mass_kg", 0.005, 0.1),
+                 sysid.ParamSpec("physics.ball.friction", 0.001, 0.05, index=2)]
+        try:
+            tr = real.trials(trials, seed)
+            res = sysid.identify(scene, real.simulate, specs, tr, real.observe(tr, seed, noise_m=noise), seed=seed,
+                                 tolerance=tolerance, noise_floor=max(noise, 1e-6), max_seconds=max_seconds)
+        except (sysid.SysIdError, ValueError) as e:
+            typer.echo(f"{type(e).__name__}: {e}", err=True)
+            raise typer.Exit(1) from None
+        report = {"run_id": res.run_id, "usable": res.usable, "within_tolerance": res.within_tolerance,
+                  "fit_rms": res.fit_rms, "heldout_rms": res.heldout_rms, "tolerance": res.tolerance,
+                  "fitted": res.values(), "statuses": res.statuses, "blockers": list(res.blockers),
+                  "elapsed_s": res.elapsed_s, "written": False}
+        if res.usable and res.within_tolerance:
+            try:
+                fitted = sysid.apply(scene, res)
+            except (sysid.SysIdRefused, SceneError) as e:
+                typer.echo(str(e), err=True)
+                raise typer.Exit(1) from None
+            gate = sysid.contact_check(res, fitted)
+            fitted.save(t.scene_path)
+            (t.dir / "sysid.json").write_text(res.to_json(), encoding="utf-8")
+            (t.dir / "contact_evidence.json").write_text(json.dumps(
+                {"predicted": list(res.heldout_predicted), "observed": list(res.heldout_observed),
+                 "tolerance": res.tolerance}, indent=2, allow_nan=False), encoding="utf-8")
+            report.update(written=True, contact=gate.text())
+        text = res.text() + f"\nelapsed {res.elapsed_s:.1f} s"
+        if report["written"]:
+            text += (f"\nwrote {t.scene_path} (identified values), sysid.json and contact_evidence.json in {t.dir}\n"
+                     f"{report['contact']}\nthe scene changed, so gates are stale: rerun geometry, then "
+                     f"`rplat twin gate {target} contact -e {t.dir / 'contact_evidence.json'}`")
+        emit(report, wants_json(ctx, as_json), text)
+        if not report["written"]:
             raise typer.Exit(1)
 
     @grp.command("decide")
