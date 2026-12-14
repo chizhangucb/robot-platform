@@ -291,3 +291,27 @@ def test_bytes_removed_by_a_twin_before_the_record_lands_are_put_back(trained, m
     from rplat.improve.checkpoint import open_checkpoint
 
     assert open_checkpoint(meta, blob, out.checkpoint.id).policy.artifact_sha256 == out.artifact_sha256
+
+
+def test_a_twin_jobs_checkpoint_landing_first_is_reused_and_keeps_its_latency(trained, monkeypatch):
+    from rplat.improve import latency as lat
+
+    meta = trained.platform.meta
+    ck_id = trained.outcome.checkpoint.id
+    r = lat.LatencyResult(host=lat.host_id(), artifact_sha256=trained.outcome.artifact_sha256, calls=500, p50_ms=0.1,
+                          p99_ms=0.2, max_ms=0.3, load1=1.0, measured_at=1.0)
+    lat.record(meta, ck_id, r)
+    real = meta.try_get
+    seen = {"n": 0}
+
+    def try_get(cls, id):
+        if cls is Checkpoint and id == ck_id and seen["n"] == 0:
+            seen["n"] = 1
+            return None  # this job looked before the twin's record landed
+        return real(cls, id)
+
+    monkeypatch.setattr(meta, "try_get", try_get)
+    out = train(trained)
+    monkeypatch.undo()
+    assert out.reused and out.checkpoint.id == ck_id and seen["n"] == 1
+    assert meta.get(Checkpoint, ck_id).metrics == {**trained.outcome.checkpoint.metrics, **r.metrics()}
