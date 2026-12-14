@@ -10,6 +10,8 @@ from typing import Any, Iterator
 from rplat.slots import BlobStore, check_key, register
 
 _MISSING = ("404", "NoSuchKey", "NotFound")
+EXPIRE_PREFIXES = ("tmp", "conformance-test")  # scratch space the bucket clears itself
+EXPIRE_DAYS = 1
 
 
 @register("blob", "s3")
@@ -18,6 +20,7 @@ class S3BlobStore(BlobStore):
 
     REQUIRES = ("env:RPLAT_S3_BUCKET",)
     BLOCKS = "cloud file storage and sync"
+    REMOTE = True
 
     def __init__(self, bucket: str | None = None, endpoint_url: str | None = None, prefix: str = "",
                  region: str | None = None, client: Any = None):
@@ -45,6 +48,10 @@ class S3BlobStore(BlobStore):
             yield store
         finally:
             store.delete_all_under_prefix()
+
+    def store_id(self) -> str:
+        endpoint = getattr(getattr(self.s3, "meta", None), "endpoint_url", "") or ""
+        return f"s3:{endpoint}/{self.bucket}/{self.prefix}"
 
     def _k(self, key: str) -> str:
         return f"{self.prefix}{check_key(key)}"
@@ -77,16 +84,44 @@ class S3BlobStore(BlobStore):
                 return False
             raise
 
-    def list(self, prefix: str = "") -> list[str]:
-        out: list[str] = []
+    def sizes(self, prefix: str = "") -> dict[str, int]:
+        """Key -> size from one bucket listing (no object is read)."""
+        out: dict[str, int] = {}
         pag = self.s3.get_paginator("list_objects_v2")
         for page in pag.paginate(Bucket=self.bucket, Prefix=f"{self.prefix}{prefix}"):
             for o in page.get("Contents", []):
-                out.append(o["Key"][len(self.prefix):])
-        return sorted(out)
+                out[o["Key"][len(self.prefix):]] = int(o["Size"])
+        return dict(sorted(out.items()))
+
+    def list(self, prefix: str = "") -> list[str]:
+        return sorted(self.sizes(prefix))
 
     def delete(self, key: str) -> None:
         self.s3.delete_object(Bucket=self.bucket, Key=self._k(key))
+
+    def lifecycle_rules(self) -> list[dict[str, Any]]:
+        """Rules that expire scratch space after a day: ``tmp/`` and the conformance-test prefixes."""
+        return [{"ID": f"rplat-expire-{name}", "Status": "Enabled",
+                 "Filter": {"Prefix": f"{self.prefix}{name}/"}, "Expiration": {"Days": EXPIRE_DAYS}}
+                for name in EXPIRE_PREFIXES]
+
+    def get_lifecycle(self) -> list[dict[str, Any]]:
+        """The bucket's lifecycle rules as the service reports them (empty when there are none)."""
+        try:
+            return list(self.s3.get_bucket_lifecycle_configuration(Bucket=self.bucket).get("Rules", []))
+        except Exception as e:
+            if str(getattr(e, "response", {}).get("Error", {}).get("Code", "")) in ("NoSuchLifecycleConfiguration",):
+                return []
+            raise
+
+    def apply_lifecycle(self) -> list[dict[str, Any]]:
+        """Set the scratch-expiry rules, keeping any other rule already on the bucket. Returns the rules read back."""
+        ours = self.lifecycle_rules()
+        ids = {r["ID"] for r in ours}
+        keep = [r for r in self.get_lifecycle() if r.get("ID") not in ids]
+        self.s3.put_bucket_lifecycle_configuration(Bucket=self.bucket,
+                                                   LifecycleConfiguration={"Rules": keep + ours})
+        return self.get_lifecycle()
 
     def delete_all_under_prefix(self) -> int:
         """Remove every key under this store's prefix. Refuses when there is no prefix (the whole bucket)."""
