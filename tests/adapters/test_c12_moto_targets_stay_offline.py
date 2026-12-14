@@ -1,8 +1,12 @@
 """The moto conformance targets must not reach a real service even when the environment points at one."""
+import sys
+from pathlib import Path
+
 import pytest
-from harness import _s3_b2_style_under_moto, _s3_under_moto
 
 pytest.importorskip("moto")
+sys.path.insert(0, str(Path(__file__).parents[1] / "conformance"))
+from harness import _s3_b2_style_under_moto, _s3_under_moto  # noqa: E402
 
 JUNK = {"RPLAT_S3_ENDPOINT": "https://offline.invalid", "RPLAT_S3_BUCKET": "not-mine",
         "RPLAT_S3_PROVIDER": "r2", "RPLAT_S3_ACCESS_KEY_ID": "junk", "RPLAT_S3_SECRET_ACCESS_KEY": "junk",
