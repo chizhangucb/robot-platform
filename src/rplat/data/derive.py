@@ -176,8 +176,9 @@ def _resolve_sources(ds: Datasets, sources: Sequence[str]) -> list[Episode]:
             sid = SessionReader(p).meta.session_id
             home_sessions = (ds.home / "sessions").resolve() if ds.home else None
             key = None if home_sessions == p.resolve().parent else str(p.resolve())  # remember where it is
-            ds.index.ingest(p, raw_log_key=key, meta=ds.meta)
-            ds.paths[sid] = p
+            built = ds.index.ingest(p, raw_log_key=key, meta=ds.meta)
+            # a crashed file is read through its recovered copy, checked against the copy's own recorded hash
+            ds.paths[sid] = built.recovery.path if built.recovery is not None else p
             ids.append(sid)
         else:
             ds.session(s)

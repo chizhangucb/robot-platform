@@ -285,14 +285,21 @@ class TrainingView:
 
     Each raw file must hold the bytes the index recorded (``Datasets.raw_problem``, refused here otherwise), and
     every read is pinned to that hash: the bytes are hashed as they are read and only those bytes are parsed, so a
-    file replaced after any check is refused, never read."""
+    file replaced after any check is refused, never read.
+
+    The view serves only its own episodes, the revision's train split as they were when it was built (window and
+    arms pinned), and before each episode is read it checks again that the episode is not flagged or held out
+    now (``UseCheck``): a refusal made at use binds every read, so a view built before a lock or a flag refuses
+    with ``RevisionRefused`` from then on."""
 
     def __init__(self, ds: "Datasets", revision: "DatasetRevision", episodes: Sequence["Episode"]):
-        from rplat.data.revision import RevisionRefused
+        from rplat.data.revision import RevisionRefused, UseCheck
 
         self.ds = ds
         self.revision = revision
         self.episodes = tuple(episodes)
+        self._by_id = {e.id: e for e in self.episodes}
+        self._use = UseCheck(ds, revision)
         sids = sorted({e.session_id for e in self.episodes})
         problems = [x for x in (ds.raw_problem(s) for s in sids) if x]
         if problems:
@@ -310,15 +317,33 @@ class TrainingView:
             raise ValueError(f"episode {ep.id} has source {ep.source}, which the revision's mix has no weight for")
         return float(mix[ep.source])
 
+    def _own(self, ep: "Episode | str") -> "Episode":
+        """The view's own pinned record of ``ep``, checked for use now; anything else is refused."""
+        from rplat.data.revision import RevisionRefused
+
+        eid = ep if isinstance(ep, str) else ep.id
+        mine = self._by_id.get(eid)
+        if mine is None:
+            raise RevisionRefused([f"episode {eid} is not a train episode of revision {self.revision.id}: the view "
+                                   "serves only its own"])
+        why = self._use.problem(eid)
+        if why:
+            raise RevisionRefused([why])
+        return mine
+
     def frames(self) -> Iterator[TrainFrame]:
         for e in self.episodes:
-            yield from self.source.frames(e, self.weight(e))
+            mine = self._own(e)
+            yield from self.source.frames(mine, self.weight(mine))
 
-    def episode_frames(self, ep: "Episode") -> list[TrainFrame]:
-        return list(self.source.frames(ep, self.weight(ep)))
+    def episode_frames(self, ep: "Episode | str") -> list[TrainFrame]:
+        """The frames of one of the view's episodes, inside the window it had when the view was built (the
+        record passed in is used only for its id)."""
+        mine = self._own(ep)
+        return list(self.source.frames(mine, self.weight(mine)))
 
     def __len__(self) -> int:
-        return sum(int(ok.sum()) for e in self.episodes for (_, _, _, ok) in self.source.arrays(e).values())
+        return sum(int(ok.sum()) for e in self.episodes for (_, _, _, ok) in self.source.arrays(self._own(e)).values())
 
 
 def training_view(ds: "Datasets", revision: "DatasetRevision", *, check: bool = True) -> TrainingView:

@@ -329,6 +329,19 @@ class Index:
                 return Session.model_validate_json(r["record_json"])
         raise KeyError(f"no session {session_id} in the index")
 
+    def state(self) -> tuple:
+        """A cheap token that changes whenever an episode or label row is written (each write replaces the table
+        file, so its size, mtime, ctime or inode moves). Readers that cache what they derived from those rows
+        compare it to know when to read again."""
+        out = []
+        for table in ("episode", "label"):
+            try:
+                st = self._path(table).stat()
+                out.append((st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_dev))
+            except FileNotFoundError:
+                out.append(None)
+        return tuple(out)
+
     def recovered_sha256(self, session_id: str) -> str | None:
         """The sha256 of a recovered session's recovered copy, the file its episodes were read from (the
         ``Session`` record holds only the original's hash). None for a session that was not recovered, or one

@@ -110,8 +110,10 @@ def test_the_view_reads_only_fields_the_digest_covers(world, monkeypatch):
     assert seen["Episode"] <= set(VIEW_FIELDS["Episode"]), seen["Episode"] - set(VIEW_FIELDS["Episode"])
     assert seen["Session"] <= set(VIEW_FIELDS["Session"]) | set(RAW_LOCATION_FIELDS)
     assert "raw_sha256" in seen["Session"]
-    # episodes_in is the method that reads splits
-    assert seen["DatasetRevision"] <= set(VIEW_FIELDS["DatasetRevision"]) | {"episodes_in"}
+    # episodes_in is the method that reads splits; workspace_id (digest covered, as lineage) only finds the
+    # held-out sets the view checks again before each read, it never picks frames
+    assert seen["DatasetRevision"] <= set(VIEW_FIELDS["DatasetRevision"]) | {"episodes_in", "workspace_id"}
+    assert "workspace_id" in LINEAGE_FIELDS["DatasetRevision"]
     assert seen["meta"] <= {"Episode", "Session"}  # never a derivation, a held-out set or another revision
 
 
