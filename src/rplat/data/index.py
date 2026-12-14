@@ -43,6 +43,7 @@ from rplat.schema import (
     Event,
     InitialCondition,
     PolicyLoad,
+    Rights,
     Session,
     Stream,
 )
@@ -73,6 +74,43 @@ _SCHEMAS: dict[str, pa.Schema] = {
     "label": pa.schema([("workspace_id", _S), ("session_id", _S), ("episode_id", _S), ("key", _S), ("value", _S),
                         ("member_id", _S), ("time_ns", _I)]),
 }
+
+
+IMPORT_EVENT = "source_import"  # written by ``rplat.data.source_ingest``: where an imported session came from
+LICENSE_UNKNOWN = "license_unknown"  # in ``Rights.restrictions``: no clear licence, so no export is ever allowed
+
+
+UNCLEAR_LICENSES = frozenset({"", "unknown", "other", "none", "unlicensed", "n/a", "na", "null"})
+
+
+def clean_license(value: object) -> str | None:
+    """The licence as stated, or None when it is missing or not a licence (``other``, ``unknown``)."""
+    if isinstance(value, str) and value.strip().lower() not in UNCLEAR_LICENSES:
+        return value.strip()
+    return None
+
+
+def session_rights(events: Sequence[dict[str, Any]]) -> Rights:
+    """The rights of a session's episodes, read from its raw ``source_import`` event. A session with no such event
+    was captured here: the default. An import event that is unreadable or names no clear licence gives unknown
+    rights, which block every export."""
+    ev = next((e for e in events if e["type"] == IMPORT_EVENT), None)
+    if ev is None:
+        return Rights()
+    d = ev["data"] if isinstance(ev.get("data"), dict) else {}
+    prov, owner = d.get("provenance"), d.get("owner")
+    lic = clean_license(d.get("license"))
+    kept = d.get("restrictions", ())
+    kept = tuple(x for x in kept if isinstance(x, str)) if isinstance(kept, (list, tuple)) else ()
+    ok = lic is not None and isinstance(prov, str) and bool(prov)
+    return Rights(provenance=prov if isinstance(prov, str) and prov else "import_unrecorded",
+                  owner=owner if isinstance(owner, str) and owner else None, license=lic,
+                  restrictions=tuple(dict.fromkeys(kept if ok else (*kept, LICENSE_UNKNOWN))))
+
+
+def exports_blocked(ep: Episode) -> bool:
+    """True when the episode's licence is unknown: it can never be exported."""
+    return LICENSE_UNKNOWN in ep.rights.restrictions
 
 
 def _dt(ns: int) -> datetime:
@@ -130,6 +168,7 @@ def build_records(reader: SessionReader, *, raw_log_key: str | None = None, raw_
             if ep is not None:
                 frames[(ep, role)] = frames.get((ep, role), 0) + 1
 
+    rights = session_rights(events)
     recovered = recovery is not None
     episodes = []
     for index, (ep_id, sp) in enumerate(sorted(spans.items(), key=lambda kv: kv[1]["start"])):
@@ -151,7 +190,7 @@ def build_records(reader: SessionReader, *, raw_log_key: str | None = None, raw_
             initial_condition=InitialCondition.model_validate(sd.get("initial_condition") or {}),
             start_time_ns=sp["start"], end_time_ns=sp["end"], end_reason=sp["reason"], arms=arms,
             num_frames=max((frames.get((ep_id, r), 0) for r in roles), default=0), validity_flags=tuple(flags),
-            created_at=_dt(sp["start"])))
+            rights=rights, created_at=_dt(sp["start"])))
 
     loads = []
     for e in events:
@@ -380,6 +419,8 @@ class Index:
         row = next((r for r in self.rows("episode") if r["episode_id"] == episode_id), None)
         if row is None:
             raise KeyError(f"no episode {episode_id} in the index")
+        if key == "allowed_export" and exports_blocked(Episode.model_validate_json(row["record_json"])):
+            raise ValueError(f"episode {episode_id} has no clear licence (rights unknown): no export is allowed")
         new = {"workspace_id": row["workspace_id"], "session_id": row["session_id"], "episode_id": episode_id,
                "key": key, "value": value, "member_id": member_id,
                "time_ns": time.time_ns() if time_ns is None else time_ns}
@@ -408,6 +449,8 @@ def _decided(ep: Episode, labels: Sequence[dict[str, Any]]) -> Episode:
         vals = [x["value"] for x in mine if x["key"] == key]
         if vals:
             update[field_] = tuple(dict.fromkeys([*getattr(ep, field_), *vals]))
+    if exports_blocked(ep):
+        update["allowed_exports"] = ()  # whatever a label row says: unknown rights export nowhere
     return ep.model_copy(update=update) if update else ep
 
 
