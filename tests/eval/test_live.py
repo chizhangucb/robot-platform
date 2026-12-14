@@ -13,6 +13,7 @@ import pytest
 from rplat import slots
 from rplat.eval import plan as P
 from rplat.eval.compare import compare
+from rplat.safety import SafetyLimits, System0, reset_stations
 from rplat.schema import InitialCondition, Trial
 from rplat.slots import PolicyInput
 
@@ -20,27 +21,49 @@ JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_ro
 GOAL, HZ, STEPS, SPEEDS = 0.4, 30.0, 30, {"fast": 0.7, "slow": 0.4}
 
 
+class SimClock:
+    """Station monotonic clock on sim time: one control period per step. System 0 reads ns, the arm seconds."""
+
+    def __init__(self):
+        self.ns = 1_000_000_000
+
+    def __call__(self) -> int:
+        return self.ns
+
+    def seconds(self) -> float:
+        return self.ns / 1e9
+
+
 def run_episode(speed: float, ic: InitialCondition) -> bool:
-    sim = slots.create("simulator", "kinematic")
-    robot = sim.build({"robot": "kinematic", "arm": "follower", "joints": list(JOINTS), "goal": [GOAL] * 6})
+    """One episode through System 0, the only motor writer (limits above what the policies ask, so it never clamps)."""
+    reset_stations()
+    clock = SimClock()
+    robot = slots.create("simulator", "kinematic", clock=clock.seconds).build(
+        {"robot": "kinematic", "arm": "follower", "joints": list(JOINTS), "goal": [GOAL] * 6})
     robot.connect()
-    robot.reset_scene(ic)
+    limits = SafetyLimits.from_equipment(robot.equipment(), watchdog_s=0.5, max_step=0.5, max_speed=3.0)
+    s0 = System0(robot, limits, station_id="sta_live", workspace_id="ws_live", session_id="ses_live", clock_ns=clock)
     policy = slots.create("policy", "scripted", arm="follower", joints=JOINTS, waypoints=[[GOAL] * 6], speed=speed,
                           horizon=10, dt=1 / HZ)
     policy.load(None)
     policy.reset()
     chunk, row = None, 0
-    for step in range(STEPS):
-        if chunk is None or row >= 5:
-            obs = robot.observe()
-            chunk = policy.infer(PolicyInput(observations={policy.state_key: np.asarray(obs.joints)},
-                                             time_ns=int(step / HZ * 1e9)))
-            row = 0
-        robot.act(np.asarray(chunk.row(row)))
-        row += 1
-        if robot.task_success():
-            break
-    return bool(robot.task_success())
+    with s0.running():
+        s0.scene_reset(ic)
+        for _ in range(STEPS):
+            clock.ns += round(1e9 / HZ)
+            if chunk is None or row >= 5:
+                obs = robot.observe()
+                chunk = policy.infer(PolicyInput(observations={policy.state_key: np.asarray(obs.joints)},
+                                                 time_ns=clock.ns))
+                row = 0
+            s0.command(np.asarray(chunk.row(row)))
+            row += 1
+            if robot.task_success():
+                break
+    ok = bool(robot.task_success())
+    reset_stations()
+    return ok
 
 
 def run_plan(world, plan, ck_speed):
