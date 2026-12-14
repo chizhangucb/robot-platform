@@ -13,7 +13,12 @@ caller's token, never an identity or principal object, so nothing a caller build
 - The person is the unit, not the member record. A login can end up as several members of one workspace (a
   race between two adds, or two of its addresses added apart); it then holds the roles of all of them, and every
   change of access (roles, stations, removal) acts on all of them, found through the subject, the addresses and
-  the ``member_bound`` events (``_person``). A removal always wins a race with a claim.
+  the ``member_bound`` events (``_person``). Authorization resolves the person with the same function.
+- Changes never interleave. Every change of membership in a workspace (claim, add, grant, stations, remove,
+  agent, start token) commits through that workspace's one version, the ``Workspace`` record's row version, by
+  way of its membership log (``rplat.api.membership_log``): it reads at the version, plans its writes, and
+  commits only if nothing else committed at that version first, else it starts again. Reads are taken at a
+  settled version and checked to still be at it.
 - A person's first sign-in makes their own empty workspace, with them as Admin and Engineer in it. They see
   nothing else until an Admin of another workspace adds them. Agents never get a workspace of their own.
 - Roles add up: a member's permissions are the union over its ``Role`` records (ADR 0012). ``station_ids`` on an
@@ -28,8 +33,9 @@ caller's token, never an identity or principal object, so nothing a caller build
   the permission: ``Forbidden``.
 
 Membership and logins are read through caches (membership ``cache_s``, default 5 s) so a request costs no store
-read; every write made here clears them. Another process sees a change within the cache window. Every change
-of access and every start token reads both the login and the membership fresh.
+read; every write made here clears them, and a read that started before a clear (or read a version older than one
+this process wrote) never fills them. Another process sees a change within the cache window. Every change of
+access and every start token reads both the login and the membership fresh.
 """
 from __future__ import annotations
 
@@ -62,7 +68,7 @@ STATION_ROLES = frozenset({OPERATOR, ADMIN})  # roles whose station_ids mean "ma
 AGENT_ROLES = frozenset({OPERATOR, ENGINEER})  # an agent never holds Admin
 HOME_ROLES = (ADMIN, ENGINEER)
 START_TOKEN_LIFETIME_NS = 60 * 1_000_000_000
-_CLAIM_TRIES = 5
+_TRIES = 16  # rounds a read or a change takes before it gives up (each round, another change landed)
 log = logging.getLogger("rplat.api")
 
 
@@ -129,13 +135,24 @@ def _live(m: Any) -> bool:
 
 
 class Access:
-    """Every access decision and every change to who may do what, over one meta store and one login slot."""
+    """Every access decision and every change to who may do what, over one meta store and one login slot.
+
+    Every change of membership in a workspace commits through that workspace's membership log
+    (``rplat.api.membership_log``): it reads at the workspace's version, plans its writes, and commits only if no
+    other change took that version first; otherwise it starts again. Reads are taken at a settled version and
+    checked to still be at it afterwards.
+    """
 
     def __init__(self, meta: Any, login: Any, *, cache_s: float = 5.0, clock: Callable[[], float] = time.monotonic,
                  wall_ns: Callable[[], int] = time.time_ns):
+        from rplat.api.membership_log import WorkspaceLog
+
         self.meta, self.login = meta, login
         self.cache_s, self.clock, self.wall_ns = cache_s, clock, wall_ns
-        self._cache: dict[tuple[str, str | None], tuple[float, dict[str, tuple[Any, tuple[Any, ...]]]]] = {}
+        self.log = WorkspaceLog(meta)
+        self._cache: dict[tuple[str, str | None], tuple[float, dict[str, tuple[Any, ...]]]] = {}
+        self._gen = 0  # moves on every invalidate: a read that started before one never fills the cache
+        self._floor: dict[str, int] = {}  # workspace -> the lowest version a cache entry may hold
         self._lock = threading.RLock()
 
     # ---- who is calling ----
@@ -150,13 +167,20 @@ class Access:
             return getattr(self.login, "verify_fresh", self.login.verify)(token)
         return self.login.verify(token)
 
-    def _memberships(self, ident: Any, fresh: bool = False) -> dict[str, tuple[Any, tuple[str, ...], tuple[Any, ...]]]:
-        """workspace id -> (member, every member id of this login there, the roles of all of them). The only read
-        across workspaces. Claims email memberships this login's confirmed address is owed (see the module
-        notes). A login with several members in one workspace (a race, or two addresses) holds all their roles,
-        and every change of access acts on all of them, so no one of them is a way around another."""
-        from rplat.schema import Member, Role
-        from rplat.store.scope import scoped
+    @staticmethod
+    def _keys(ident: Any) -> tuple[set[str], str | None]:
+        email_key = _email_key(ident.email) if ident.kind == "person" and ident.email else None
+        return {ident.subject} | ({email_key} if email_key else set()), email_key
+
+    def _memberships(self, ident: Any, fresh: bool = False) -> dict[str, tuple[Any, ...]]:
+        """workspace id -> (oldest member, every member id of this person there, their roles, version read at).
+
+        The only read across workspaces: the workspaces where a live member names this login's subject or its
+        confirmed address. In each, the person is resolved by ``_person``, the same function every change uses,
+        so a login reaches whatever its person was given there. Claims email memberships its confirmed address
+        is owed. Each workspace is read at one settled version; the result fills the cache only if nothing was
+        invalidated meanwhile and no version read is older than one this ``Access`` already wrote past."""
+        from rplat.schema import Member
 
         key = (ident.subject, ident.email if ident.kind == "person" else None)
         now = self.clock()
@@ -165,67 +189,74 @@ class Access:
                 hit = self._cache.get(key)
             if hit is not None and now < hit[0]:
                 return hit[1]
-        email_key = _email_key(ident.email) if ident.kind == "person" and ident.email else None
-        bound: dict[str, list[Any]] = {}
-        pending: list[Any] = []
-        for m in self.meta.find(Member):  # login_subject is not an indexed column: one pass over all members
-            if m.kind != ident.kind or not _live(m):
-                continue  # a person's login never matches an agent member, nor the other way round
-            if m.login_subject == ident.subject:
-                bound.setdefault(m.workspace_id, []).append(m)
-            elif email_key is not None and m.login_subject == email_key:
-                pending.append(m)
-        for m in pending:
-            got = self._claim(m, email_key, ident)
-            if got is not None:
-                bound.setdefault(got.workspace_id, []).append(got)
-        if pending:
-            self.invalidate()
-        found: dict[str, tuple[Any, tuple[str, ...], tuple[Any, ...]]] = {}
-        for ws_id, ms in bound.items():
-            ms = sorted({x.id: x for x in ms}.values(), key=lambda x: (x.created_at, x.id))
-            ids = tuple(x.id for x in ms)
-            roles = tuple(r for r in scoped(self.meta, ws_id).find(Role) if r.member_id in ids)
-            found[ws_id] = (ms[0], ids, roles)
         with self._lock:
-            self._cache[key] = (now + self.cache_s, found)
+            seen = {"gen": self._gen}  # moved on by this read's own claims, and only by them
+        keys, email_key = self._keys(ident)
+        candidates = sorted({m.workspace_id for m in self.meta.find(Member)  # login_subject is not indexed
+                             if m.kind == ident.kind and _live(m) and m.login_subject in keys})
+        found: dict[str, tuple[Any, ...]] = {}
+        for ws_id in candidates:
+            got = self._read_person(ident, ws_id, keys, email_key, seen)
+            if got is not None:
+                found[ws_id] = got
+        with self._lock:
+            if self._gen == seen["gen"] and all(got[3] >= self._floor.get(ws, 0) for ws, got in found.items()):
+                self._cache[key] = (now + self.cache_s, found)
         return found
 
-    def _claim(self, waiting: Any, email_key: str, ident: Any) -> Any | None:
-        """Bind one email membership to the login that confirmed its address, or None if it is no longer waiting
-        for that address. A versioned write on the record as it is now: a removal (or another claim) that lands
-        after this read was made wins, and this one reads again and sees it."""
-        from rplat.schema import Event, Member
-        from rplat.store.integrity import StaleVersion
+    def _read_person(self, ident: Any, ws_id: str, keys: set[str], email_key: str | None,
+                     seen: dict[str, int]) -> tuple[Any, ...] | None:
+        """This login's person in one workspace, read at one settled version, after claiming what it is owed."""
+        from rplat.api.membership_log import Plan
+        from rplat.schema import Member
         from rplat.store.scope import scoped
 
-        store = scoped(self.meta, waiting.workspace_id)
-        for _ in range(_CLAIM_TRIES):
+        store = scoped(self.meta, ws_id)
+        for _ in range(_TRIES):
             try:
-                cur, version = store.get_versioned(Member, waiting.id)
+                v = self.log.head(ws_id)
             except KeyError:
+                return None  # members of a workspace that has no record: nobody is a member there
+            same = self._person(store, keys, ident.kind)
+            waiting = [m for m in same if email_key is not None and m.login_subject == email_key]
+            if waiting:  # a claim: a change like any other, committed at v
+                plan = Plan("claim")
+                for m in waiting:
+                    cur, ver = store.get_versioned(Member, m.id)
+                    if cur.login_subject == email_key:
+                        plan.set(cur, ver, login_subject=ident.subject)
+                        plan.event("member_bound", member_id=m.id, email=ident.email, subject=ident.subject)
+                if plan.writes and self.log.commit(ws_id, v, plan):
+                    before, after = self._committed(ws_id, v)
+                    seen["gen"] = after if before == seen["gen"] else -1
+                continue  # read again, at the version after the claim
+            roles = tuple(self._roles_of_all(store, same))
+            if not self.log.settled(ws_id, v):
+                continue  # something committed while this was read
+            if not same:
                 return None
-            if cur.login_subject != email_key:  # removed, or claimed already (by this login: keep it)
-                return cur if cur.login_subject == ident.subject else None
-            try:
-                got = store.put_expecting(cur.model_copy(update={"login_subject": ident.subject}), version)
-            except StaleVersion:
-                continue
-            self.meta.put(Event(workspace_id=cur.workspace_id, type="member_bound",
-                                data={"member_id": cur.id, "email": ident.email, "subject": ident.subject}))
-            return got
-        log.warning("member %s kept changing while being claimed; not claimed this time", waiting.id)
-        return None
+            return same[0], tuple(m.id for m in same), roles, v
+        raise RuntimeError(f"workspace {ws_id}: membership kept changing while it was read; try again")
 
-    def invalidate(self) -> None:
+    def _committed(self, ws_id: str, version: int) -> tuple[int, int]:
+        """After this ``Access`` committed the change at ``version``: apply it, and keep older reads out of the
+        cache. The cache generation before and after."""
+        self.log.head(ws_id)
+        with self._lock:
+            self._floor[ws_id] = max(self._floor.get(ws_id, 0), version + 1)
+            return self._gen, self.invalidate()
+
+    def invalidate(self) -> int:
         with self._lock:
             self._cache.clear()
+            self._gen += 1
+            return self._gen
 
     def _principal(self, ident: Any, workspace_id: str, fresh: bool = False) -> Principal:
         got = self._memberships(ident, fresh).get(workspace_id) if isinstance(workspace_id, str) else None
         if got is None:
             raise NotFound(f"workspace {workspace_id} not found")
-        member, ids, roles = got
+        member, ids, roles, _ = got
         names = tuple(sorted({r.name for r in roles}))
         perms = frozenset().union(*(ROLE_PERMISSIONS[n] for n in names))
         if ident.kind != "person":
@@ -375,19 +406,21 @@ class Access:
             raise ValueError("an agent cannot start sessions (ADR 0005), so it takes no stations")
         return stations
 
-    def _merge_role(self, store: Any, same: list[Any], role: str, stations: tuple[str, ...], granted_by: str) -> Any:
-        """Add ``role`` (and ``stations`` on it) to the person whose members are ``same`` (oldest first): onto the
-        first such role any of them holds, else a new role on the oldest member."""
+    def _merge_role(self, store: Any, same: list[Any], role: str, stations: tuple[str, ...], granted_by: str,
+                    plan: Any) -> None:
+        """Plan adding ``role`` (and ``stations`` on it) to the person whose members are ``same`` (oldest first):
+        onto the first such role any of them holds, else a new role on the oldest member."""
         from rplat.schema import Role
 
         for r in self._roles_of_all(store, same):
             if r.name == role:
-                merged = tuple(dict.fromkeys((*r.station_ids, *stations)))
-                if merged == r.station_ids:
-                    return r
-                return store.update(Role, r.id, station_ids=merged, granted_by=granted_by)
-        return store.put(Role(workspace_id=store.workspace_id, member_id=same[0].id, name=role,
-                              station_ids=stations, granted_by=granted_by))
+                cur, ver = store.get_versioned(Role, r.id)
+                merged = tuple(dict.fromkeys((*cur.station_ids, *stations)))
+                if merged != cur.station_ids:
+                    plan.set(cur, ver, station_ids=merged, granted_by=granted_by)
+                return
+        plan.create(Role(workspace_id=store.workspace_id, member_id=same[0].id, name=role, station_ids=stations,
+                         granted_by=granted_by))
 
     def _describe(self, store: Any, m: Any, same: list[Any] | None = None) -> dict[str, Any]:
         """One member as an Admin sees it; with ``same``, the roles and stations of the whole person."""
@@ -398,6 +431,12 @@ class Access:
         return {"member_id": m.id, "kind": m.kind, "display_name": m.display_name, "login_subject": m.login_subject,
                 "roles": sorted({r.name for r in roles}), "stations": {k: v for k, v in stations.items() if v}}
 
+    def _describe_person(self, store: Any, member_id: str) -> dict[str, Any]:
+        from rplat.schema import Member
+
+        m = store.get(Member, member_id)
+        return self._describe(store, m, self._person_of(store, m) if _live(m) else [m])
+
     def _write(fn: Callable) -> Callable:  # noqa: N805 (decorator inside the class)
         @functools.wraps(fn)
         def wrapped(self: "Access", *a: Any, **kw: Any) -> Any:
@@ -407,6 +446,35 @@ class Access:
                 finally:
                     self.invalidate()
         return wrapped
+
+    def _change(self, workspace_id: str, op: str, run: Callable[[Any, Any], Callable[[int], Any]]) -> Any:
+        """Run one change of membership in ``workspace_id`` through its log. ``run(plan, store)`` does every read
+        and check and plans the writes; it returns what to answer once they are applied. It runs at a settled
+        version ``v`` and its plan commits only as the change at ``v``; if another change took ``v`` first, it
+        runs again from the start on what that change left. A refusal (any exception) counts only if it was read
+        at a settled version: otherwise it may have seen a change half applied, and it runs again."""
+        from rplat.api.membership_log import Plan
+        from rplat.store.scope import scoped
+
+        if not isinstance(workspace_id, str):
+            raise NotFound(f"workspace {workspace_id} not found")
+        store = scoped(self.meta, workspace_id)
+        for _ in range(_TRIES):
+            try:
+                v = self.log.head(workspace_id)
+            except KeyError:
+                raise NotFound(f"workspace {workspace_id} not found") from None
+            plan = Plan(op)
+            try:
+                done = run(plan, store)
+            except Exception:
+                if self.log.settled(workspace_id, v):
+                    raise
+                continue
+            if self.log.commit(workspace_id, v, plan):
+                self._committed(workspace_id, v)
+                return done(v)
+        raise RuntimeError(f"workspace {workspace_id}: too many changes of membership at once; try again")
 
     def _admin(self, token: str, workspace_id: str, permission: str) -> Principal:
         """The caller for a change of access: a person holding ``permission``, checked fresh."""
@@ -427,43 +495,50 @@ class Access:
                    station_ids: Iterable[str] = (), display_name: str | None = None) -> dict[str, Any]:
         """Add a person by email (they may not have signed in yet) with ``roles``; the stations go on its Operator
         or Admin roles. Someone already here (waiting under that address, or a login that confirmed it here) keeps
-        the member they are and gains the roles. All or nothing: everything is checked before anything is written."""
+        the member they are and gains the roles. All or nothing: everything is checked before anything is planned,
+        and the plan commits as one change."""
         from rplat.schema import Member
 
-        p = self._admin(token, workspace_id, "member:write")
-        if not isinstance(email, str) or "@" not in email or len(email) > 320 or any(c.isspace() for c in email.strip()):
-            raise ValueError(f"not an email address: {email!r}")
-        roles = _check_roles(roles)
-        store = self._store(p)
-        stations = self._stations_in(store, station_ids)
-        if stations and not set(roles) & STATION_ROLES:
-            raise ValueError(f"stations go on an {' or '.join(sorted(STATION_ROLES))} role; give one")
-        plan = [(role, self._check_grant(store, "person", role, stations if role in STATION_ROLES else ()))
-                for role in roles]
-        same = self._find_person(store, email)
-        if not same:
-            same = [store.put(Member(workspace_id=workspace_id, kind="person",
-                                     display_name=display_name or email.strip().lower(),
-                                     login_subject=_email_key(email)))]
-        for role, st in plan:
-            self._merge_role(store, same, role, st, p.member_id)
-        self._event(p, "member_added", member_id=same[0].id, roles=list(roles), station_ids=list(stations))
-        return self._describe(store, same[0], same)
+        def run(plan: Any, store: Any) -> Callable[[int], Any]:
+            p = self._admin(token, workspace_id, "member:write")
+            if not isinstance(email, str) or "@" not in email or len(email) > 320 or any(
+                    c.isspace() for c in email.strip()):
+                raise ValueError(f"not an email address: {email!r}")
+            names = _check_roles(roles)
+            stations = self._stations_in(store, station_ids)
+            if stations and not set(names) & STATION_ROLES:
+                raise ValueError(f"stations go on an {' or '.join(sorted(STATION_ROLES))} role; give one")
+            grants = [(role, self._check_grant(store, "person", role, stations if role in STATION_ROLES else ()))
+                      for role in names]
+            same = self._find_person(store, email)
+            if not same:
+                same = [plan.create(Member(workspace_id=workspace_id, kind="person",
+                                           display_name=display_name or email.strip().lower(),
+                                           login_subject=_email_key(email)))]
+            for role, st in grants:
+                self._merge_role(store, same, role, st, p.member_id, plan)
+            plan.event("member_added", by=p.member_id, member_id=same[0].id, roles=list(names),
+                       station_ids=list(stations))
+            return lambda v: self._describe_person(store, same[0].id)
+
+        return self._change(workspace_id, "add_member", run)
 
     @_write
     def grant_role(self, token: str, workspace_id: str, member_id: str, role: str,
                    station_ids: Iterable[str] = ()) -> dict[str, Any]:
-        """Give ``member_id`` one more role (roles add up); with stations, they add to that role's stations. An
-        Admin may grant to themself; the grant records who gave it."""
-        p = self._admin(token, workspace_id, "member:write")
-        (role,) = _check_roles([role])
-        store = self._store(p)
-        member = self._member(store, member_id)
-        stations = self._check_grant(store, member.kind, role, station_ids)
-        same = self._person_of(store, member)
-        self._merge_role(store, same, role, stations, p.member_id)
-        self._event(p, "role_granted", member_id=member.id, role=role, station_ids=list(stations))
-        return self._describe(store, member, same)
+        """Give the person ``member_id`` is one more role (roles add up); with stations, they add to that role's
+        stations. An Admin may grant to themself; the grant records who gave it."""
+
+        def run(plan: Any, store: Any) -> Callable[[int], Any]:
+            p = self._admin(token, workspace_id, "member:write")
+            (name,) = _check_roles([role])
+            member = self._member(store, member_id)
+            stations = self._check_grant(store, member.kind, name, station_ids)
+            self._merge_role(store, self._person_of(store, member), name, stations, p.member_id, plan)
+            plan.event("role_granted", by=p.member_id, member_id=member.id, role=name, station_ids=list(stations))
+            return lambda v: self._describe_person(store, member.id)
+
+        return self._change(workspace_id, "grant_role", run)
 
     @_write
     def assign_stations(self, token: str, workspace_id: str, member_id: str, role: str,
@@ -474,84 +549,80 @@ class Access:
         granter."""
         from rplat.schema import Role
 
-        p = self._admin(token, workspace_id, "station:assign")
-        (role,) = _check_roles([role])
-        if role not in STATION_ROLES:
-            raise ValueError(f"{role} starts nothing, so it takes no stations")
-        store = self._store(p)
-        member = self._member(store, member_id)
-        stations = self._check_grant(store, member.kind, role, station_ids)
-        same = self._person_of(store, member)
-        held = [r for r in self._roles_of_all(store, same) if r.name == role]
-        if not held:
-            raise NotFound(f"member {member_id} holds no {role} role")
-        for i, r in enumerate(held):  # the whole list on the oldest, none on the rest
-            store.update(Role, r.id, station_ids=stations if i == 0 else (), granted_by=p.member_id)
-        self._event(p, "stations_assigned", member_id=member.id, role=role, station_ids=list(stations),
-                    also=[m.id for m in same if m.id != member.id])
-        return self._describe(store, member, same)
+        def run(plan: Any, store: Any) -> Callable[[int], Any]:
+            p = self._admin(token, workspace_id, "station:assign")
+            (name,) = _check_roles([role])
+            if name not in STATION_ROLES:
+                raise ValueError(f"{name} starts nothing, so it takes no stations")
+            member = self._member(store, member_id)
+            stations = self._check_grant(store, member.kind, name, station_ids)
+            same = self._person_of(store, member)
+            held = [r for r in self._roles_of_all(store, same) if r.name == name]
+            if not held:
+                raise NotFound(f"member {member_id} holds no {name} role")
+            for i, r in enumerate(held):  # the whole list on the oldest, none on the rest
+                cur, ver = store.get_versioned(Role, r.id)
+                plan.set(cur, ver, station_ids=stations if i == 0 else (), granted_by=p.member_id)
+            plan.event("stations_assigned", by=p.member_id, member_id=member.id, role=name,
+                       station_ids=list(stations), also=[m.id for m in same if m.id != member.id])
+            return lambda v: self._describe_person(store, member.id)
+
+        return self._change(workspace_id, "assign_stations", run)
 
     @_write
     def remove_member(self, token: str, workspace_id: str, member_id: str) -> dict[str, Any]:
         """Take out the person ``member_id`` is: every member that person is here (see ``_person``), so the login
-        matches none of them, and an agent's key is revoked. The records and roles stay for lineage. The last
-        person who is an Admin cannot be removed (an agent alone may not run a workspace).
-
-        Removal wins a race with a claim: it clears each member whatever its state now, a claim that lands first
-        is undone by that, and one that lands after finds the member gone (``_claim`` is a versioned write). It then
-        looks again, so a member a claim bound to this person meanwhile goes too."""
+        matches none of them, and revoke an agent's key. The records and roles stay for lineage. The last person
+        who is an Admin cannot be removed (an agent alone may not run a workspace)."""
         from rplat.schema import Member
 
-        p = self._admin(token, workspace_id, "member:write")
-        store = self._store(p)
-        member = self._member(store, member_id)
-        same = self._person_of(store, member)
-        ids = {m.id for m in same}
-        if member.kind == "person" and ADMIN in {r.name for r in self._roles_of_all(store, same)}:
-            others = [m for m in store.find(Member) if _live(m) and m.id not in ids and m.kind == "person"]
-            if ADMIN not in {r.name for r in self._roles_of_all(store, others)}:
-                raise Forbidden("the last Admin of a workspace cannot be removed")
-        if member.kind == "agent":
-            revoke = getattr(self.login, "revoke_subject", None)
-            if revoke is None:
-                raise ValueError(f"login:{self.login.ADAPTER_NAME} cannot revoke agent keys; nothing was removed")
-            revoke(member.login_subject)
-        keys: set[str] = set()
-        for _ in range(_CLAIM_TRIES):
+        def run(plan: Any, store: Any) -> Callable[[int], Any]:
+            p = self._admin(token, workspace_id, "member:write")
+            member = self._member(store, member_id)
+            same = self._person_of(store, member)
+            ids = {m.id for m in same}
+            if member.kind == "person" and ADMIN in {r.name for r in self._roles_of_all(store, same)}:
+                others = [m for m in store.find(Member) if _live(m) and m.id not in ids and m.kind == "person"]
+                if ADMIN not in {r.name for r in self._roles_of_all(store, others)}:
+                    raise Forbidden("the last Admin of a workspace cannot be removed")
+            if member.kind == "agent":
+                revoke = getattr(self.login, "revoke_subject", None)
+                if revoke is None:
+                    raise ValueError(f"login:{self.login.ADAPTER_NAME} cannot revoke agent keys; nothing was removed")
+                revoke(member.login_subject)  # before the commit: a removal that goes ahead never leaves a key
             for m in same:
-                keys.add(m.login_subject)
-                store.update(Member, m.id, login_subject=None)
-                ids.add(m.id)
-            same = self._person(store, keys, member.kind)
-            if not same:
-                break
-        else:
-            raise RuntimeError(f"member {member.id} kept gaining memberships while being removed; try again")
-        self._event(p, "member_removed", member_id=member.id, also=sorted(ids - {member.id}))
-        return {"member_id": member.id, "removed": True}
+                cur, ver = store.get_versioned(Member, m.id)
+                plan.set(cur, ver, login_subject=None)
+            plan.event("member_removed", by=p.member_id, member_id=member.id, also=sorted(ids - {member.id}))
+            return lambda v: {"member_id": member.id, "removed": True}
+
+        return self._change(workspace_id, "remove_member", run)
 
     @_write
     def add_agent(self, token: str, workspace_id: str, *, display_name: str, roles: Iterable[str]) -> dict[str, Any]:
-        """A new agent member with ``roles`` (Operator or Engineer, never Admin) and a key for it. The key is
-        returned once and never stored here."""
+        """A new agent member with ``roles`` (Operator or Engineer, never Admin) and a key for it. The key is issued
+        once the member is committed, returned once and never stored here."""
         from rplat.schema import Member
 
-        p = self._admin(token, workspace_id, "agent:write")
-        roles = _check_roles(roles, "agent")
-        if not isinstance(display_name, str) or not display_name.strip():
-            raise ValueError("an agent needs a display name")
-        if not self.login.has("agent_keys"):
-            raise ValueError(f"login:{self.login.ADAPTER_NAME} cannot issue agent keys")
-        store = self._store(p)
-        member = Member(workspace_id=workspace_id, kind="agent", display_name=display_name.strip(),
-                        login_subject=None)
-        subject = agent_subject(member.id)
-        key = self.login.issue_agent_key(subject)
-        member = store.put(member.model_copy(update={"login_subject": subject}))
-        for role in roles:
-            self._merge_role(store, [member], role, (), p.member_id)
-        self._event(p, "agent_added", member_id=member.id, roles=list(roles))
-        return {**self._describe(store, member), "key": key}
+        def run(plan: Any, store: Any) -> Callable[[int], Any]:
+            p = self._admin(token, workspace_id, "agent:write")
+            names = _check_roles(roles, "agent")
+            if not isinstance(display_name, str) or not display_name.strip():
+                raise ValueError("an agent needs a display name")
+            if not self.login.has("agent_keys"):
+                raise ValueError(f"login:{self.login.ADAPTER_NAME} cannot issue agent keys")
+            member = Member(workspace_id=workspace_id, kind="agent", display_name=display_name.strip())
+            member = plan.create(member.model_copy(update={"login_subject": agent_subject(member.id)}))
+            for name in names:
+                self._merge_role(store, [member], name, (), p.member_id, plan)
+            plan.event("agent_added", by=p.member_id, member_id=member.id, roles=list(names))
+
+            def done(v: int) -> dict[str, Any]:
+                key = self.login.issue_agent_key(member.login_subject)
+                return {**self._describe_person(store, member.id), "key": key}
+            return done
+
+        return self._change(workspace_id, "add_agent", run)
 
     # ---- the start (ADR 0005) ----
 
@@ -559,41 +630,40 @@ class Access:
     def issue_start_token(self, token: str, workspace_id: str, station_id: str, *, method: str,
                           session_id: str | None = None, lifetime_ns: int = START_TOKEN_LIFETIME_NS) -> Any:
         """A start token for ``station_id``, for the person whose login ``token`` is. Only a person (by login and
-        by member record) holding an Operator or Admin role assigned to that station gets one. Reads the login and
-        the membership fresh, never from a cache, and reads the members and their roles once more just before the
-        token is written, so a sign-out, a deleted account or a removal that landed meanwhile gets nothing. The
-        caller is the station's own presence check (a button at the station): this decides who may, it does not
-        prove where they stand."""
+        by member record) holding an Operator or Admin role assigned to that station gets one. The token commits
+        through the workspace's membership log like a change, so no change of membership interleaves with it; it
+        reads the login and the membership fresh, never from a cache, and afterwards reads both again and refuses
+        if either moved while it was issued. The caller is the station's own presence check (a button at the
+        station): this decides who may, it does not prove where they stand."""
         from rplat.safety.tokens import MAX_TOKEN_LIFETIME_NS
-        from rplat.schema import Member, StartToken
+        from rplat.schema import StartToken
 
-        p = self.authorize(token, workspace_id, "session:start", fresh=True)
-        if p.kind != "person":
-            raise Forbidden("only a person at the station can give the start (ADR 0005); an agent cannot")
-        store = self._store(p)
-        self._stations_in(store, [station_id])
-        if station_id not in p.start_stations:
-            raise Forbidden(f"member {p.member_id} is not assigned to station {station_id}")
         if not 0 < lifetime_ns <= MAX_TOKEN_LIFETIME_NS:
             raise ValueError(f"a start token lives at most {MAX_TOKEN_LIFETIME_NS // 1_000_000_000} s")
-        live = [m for m in (store.try_get(Member, i) for i in p.member_ids)
-                if m is not None and m.login_subject == p.subject]
-        if not live:
-            raise NotFound(f"workspace {workspace_id} not found")
-        if not any(r.name in STATION_ROLES and station_id in r.station_ids for r in self._roles_of_all(store, live)):
-            raise Forbidden(f"member {p.member_id} is not assigned to station {station_id}")
-        now = self.wall_ns()
-        tok = store.put(StartToken(workspace_id=workspace_id, station_id=station_id, member_id=live[0].id,
-                                   session_id=session_id, method=method, issued_at_ns=now,
-                                   expires_at_ns=now + lifetime_ns))
-        self._event(p, "start_token_issued", station_id=station_id, token_id=tok.id, method=method)
-        return tok
 
-    def _event(self, p: Principal, type: str, station_id: str | None = None, **data: Any) -> None:
-        from rplat.schema import Event
+        def run(plan: Any, store: Any) -> Callable[[int], Any]:
+            p = self.authorize(token, workspace_id, "session:start", fresh=True)
+            if p.kind != "person":
+                raise Forbidden("only a person at the station can give the start (ADR 0005); an agent cannot")
+            self._stations_in(store, [station_id])
+            if station_id not in p.start_stations:
+                raise Forbidden(f"member {p.member_id} is not assigned to station {station_id}")
+            now = self.wall_ns()
+            tok = plan.create(StartToken(workspace_id=workspace_id, station_id=station_id, member_id=p.member_id,
+                                         session_id=session_id, method=method, issued_at_ns=now,
+                                         expires_at_ns=now + lifetime_ns))
+            plan.event("start_token_issued", station_id=station_id, by=p.member_id, token_id=tok.id, method=method)
 
-        self.meta.put(Event(workspace_id=p.workspace_id, station_id=station_id, type=type,
-                            data={"by": p.member_id, **data}))
+            def done(v: int) -> Any:
+                again = self.authorize(token, workspace_id, "session:start", fresh=True)
+                if (not self.log.settled(workspace_id, v + 1) or again.member_ids != p.member_ids
+                        or station_id not in again.start_stations):
+                    raise Forbidden("access in this workspace changed while the start token was issued; "
+                                    "the token was not given out, ask again")
+                return store.get(StartToken, tok.id)
+            return done
+
+        return self._change(workspace_id, "start_token", run)
 
     del _write
 

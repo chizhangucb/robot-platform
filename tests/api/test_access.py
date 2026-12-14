@@ -1,6 +1,7 @@
 """Workspaces, roles, station assignment and agent keys, through the operations both the API and CLI call."""
 import pytest
 
+from rplat.api.membership_log import LOG_TYPE
 from rplat.api.auth import (ADMIN, ENGINEER, OPERATOR, PERMISSIONS, ROLE_PERMISSIONS, Access, Forbidden, NotFound)
 from rplat.safety.tokens import TokenLedger, token_problems
 from rplat.schema import Event, Member, Role, StartToken, Workspace
@@ -254,7 +255,11 @@ def test_every_change_leaves_an_event(people, access, plat):
     access.add_agent(alice, ws, display_name="bot", roles=[ENGINEER])
     access.issue_start_token(people["bob"], ws, people["s1"], method="station_button")
     access.remove_member(alice, ws, m["member_id"])
-    types = [e.type for e in plat.meta.find(Event, workspace_id=ws)]
-    assert types == ["member_bound", "member_added", "agent_added", "member_bound", "start_token_issued",
-                     "member_removed"]  # bound: Alice's home, then Bob claiming his membership
+    events = plat.meta.find(Event, workspace_id=ws)
+    assert [e.type for e in events if e.type != LOG_TYPE] == [
+        "member_bound", "member_added", "agent_added", "member_bound", "start_token_issued",
+        "member_removed"]  # bound: Alice's home, then Bob claiming his membership
+    # and each change is one entry in the workspace's membership log, in order
+    assert [e.data["op"] for e in events if e.type == LOG_TYPE] == [
+        "add_member", "add_agent", "claim", "start_token", "remove_member"]
     assert [e.type for e in plat.meta.find(Event, workspace_id=people["bob_ws"])] == ["member_bound"]
