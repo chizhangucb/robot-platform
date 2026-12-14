@@ -822,12 +822,16 @@ class ControlLoop:
         self._closed_with = CloseResult([c.call_id for c in self.executor.abandoned()], self.w.failure)
         return self._closed_with
 
-    def mark_whole(self) -> bool:
-        """Write ``recording_complete`` (``WHOLE``), the last thing the loop writes, once ``close`` has returned and
-        no write failed: the file's own positive word that the recording is whole. It goes through the guarded
-        writer, so after any failure it is never written, and a failure writing it leaves it out. True if written."""
+    def mark_whole(self, interrupted: bool = False) -> bool:
+        """Write ``recording_complete`` (``WHOLE``), the last thing the loop writes, when no write failed: the
+        file's own positive word that the recording is whole. ``close`` must have returned, or been stopped by a
+        Ctrl-C (``interrupted``: nothing failed, a reply still out is simply not recorded). It goes through the
+        guarded writer, so after any failure it is never written, and a failure writing it leaves it out. True if
+        written."""
         closed = getattr(self, "_closed_with", None)
-        if closed is None or closed.record_failure is not None or self.w.failure is not None:
+        if closed is None and not interrupted:
+            return False
+        if (closed is not None and closed.record_failure is not None) or self.w.failure is not None:
             return False
         return self._event(WHOLE, {"episodes": self._episodes}) and self.w.failure is None
 
@@ -970,13 +974,20 @@ def end_session(loop: Any, writer: Any, path: Any, release: Sequence[tuple[str, 
             if isinstance(e, Exception):
                 raise
             caught.append(e)  # the Ctrl-C is raised once the session is sealed and indexed
+            if isinstance(e.__context__, Exception):  # what was failing when the Ctrl-C came is still a problem
+                problems.append(f"sealing the file failed: {type(e.__context__).__name__}: {e.__context__}")
             writer.close()  # one more try: an interrupted close is safe to run again
 
-    got = _steps([("closing the loop failed", loop.close), ("marking the recording whole failed", loop.mark_whole),
+    def mark() -> bool:  # a Ctrl-C in loop.close is no failure; an exception there is
+        return loop.mark_whole(interrupted=bool(caught) and not isinstance(caught[0], Exception))
+
+    got = _steps([("closing the loop failed", loop.close), ("marking the recording whole failed", mark),
                   ("sealing the file failed", seal), *release], problems, caught)
     closed = got[0]
     sealed = file_sealed(path)
     why = recording_problem(path) if sealed else "not sealed"
+    if why is None and got[1] is not True:
+        why = "the loop did not mark it whole"  # a failure landed after the marker: the run never indexes it
     if sealed and why is not None and not (closed is not None and closed.record_failure is not None):
         problems.append(f"not indexed: {why}")
     interrupt = next((e for e in caught if not isinstance(e, Exception)), None)
@@ -998,8 +1009,8 @@ def index_session(platform: Any, path: Any) -> Any:
 
 def index_pending(platform: Any, report: list[str] | None = None) -> list[str]:
     """Index every session file under ``sessions/`` that a run left unindexed or half indexed (interrupted while
-    indexing). A file is done only when its session row (by ``raw_log_key``) and its meta session and episode
-    records are all present; when only one side is, the missing side is completed. A file is indexed only if it says
+    indexing). A file is done only when its session row (by ``raw_log_key``), as many episode rows as that row
+    counts, and its meta session and episode records are all present; when only one side is, the missing side is completed. A file is indexed only if it says
     positively that it is whole (``recording_problem``); every file skipped, or refused while indexing, gets one
     line in ``report`` naming it and why, and never stops the files after it. Returns the session ids indexed."""
     from rplat.data.index import Index
@@ -1009,7 +1020,7 @@ def index_pending(platform: Any, report: list[str] | None = None) -> list[str]:
     if not folder.exists():
         return []
     idx = Index(platform.home / "index")
-    by_key = {r["raw_log_key"]: r["session_id"] for r in idx.rows("session")}
+    by_key = {r["raw_log_key"]: (r["session_id"], r["num_episodes"]) for r in idx.rows("session")}
     eps: dict[str, list[str]] = {}
     for r in idx.rows("episode"):
         eps.setdefault(r["session_id"], []).append(r["episode_id"])
@@ -1017,10 +1028,11 @@ def index_pending(platform: Any, report: list[str] | None = None) -> list[str]:
     have_eps = {e.id for e in platform.meta.find(Episode)}
     done = []
     for p in sorted(folder.glob("*.mcap")):
-        sid = by_key.get(f"sessions/{p.name}")
+        sid, n = by_key.get(f"sessions/{p.name}", (None, None))
+        mine = eps.get(sid, []) if sid is not None else []
         if p.name.endswith(".recovered.mcap") or (
-                sid is not None and sid in have_ses and all(e in have_eps for e in eps.get(sid, ()))):
-            continue
+                sid is not None and sid in have_ses and len(mine) == n and all(e in have_eps for e in mine)):
+            continue  # done: the session row, its episode rows (as many as it says) and every meta record
         why = recording_problem(p)
         if why is None:
             try:

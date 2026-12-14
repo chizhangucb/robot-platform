@@ -97,6 +97,7 @@ class FileWriter:
             finally:
                 self.path.unlink(missing_ok=True)  # even when the close itself fails
             raise
+        self._footer = False
         self._finished = False
 
     def metadata(self, name: str, data: dict[str, str]) -> None:
@@ -127,7 +128,9 @@ class FileWriter:
         if self._finished:
             return
         with sigint_held():
-            self._w.finish()
+            if not self._footer:  # written once: a retry after a failed fsync only syncs and closes
+                self._w.finish()
+                self._footer = True
             self.sync()
             self._f.close()
             self._finished = True

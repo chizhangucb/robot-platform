@@ -8,6 +8,7 @@ cannot start removes its file even when the close fails (ride-along).
 import os
 import signal
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -369,3 +370,96 @@ def test_filewriter_constructor_removes_its_file_even_when_the_close_fails(tmp_p
         FileWriter(target)
     monkeypatch.undo()
     assert not target.exists()
+
+
+# ---------------------------------------------------------------- Grok self-check pass on the round 2 fixes
+
+
+def _magics(path):
+    return Path(path).read_bytes().count(mcap_io.MAGIC)
+
+
+def test_a_retry_after_a_failed_fsync_writes_the_footer_once(tmp_path, monkeypatch):
+    path = tmp_path / "f.mcap"
+    meta = SessionMeta(session_id=new_id("ses"), workspace_id=WS, station_id=new_id("sta"), snapshot_id=new_id("snap"),
+                       snapshot_digest="ab" * 32, mode="sim", planner_adapter="none", started_at_ns=1_000)
+    w = SessionWriter(path, meta, clock_ns=lambda: 2_000)
+    real = FileWriter.sync
+    failed = []
+
+    def sync(self):
+        if self._footer and not failed:  # the footer is on the file, then the fsync fails once
+            failed.append(1)
+            raise OSError(5, "Input/output error")
+        return real(self)
+
+    monkeypatch.setattr(FileWriter, "sync", sync)
+    with pytest.raises(OSError):
+        w.close()
+    w.close()
+    assert SessionReader(path).sealed and _magics(path) == 2  # one header, one footer
+
+
+def test_a_ctrl_c_during_a_failed_fsync_keeps_the_io_error_and_writes_one_footer(tmp_path, monkeypatch):
+    p = Platform.ephemeral(tmp_path / "home")
+    real_sync, real_finish = FileWriter.sync, mcap_io.Writer.finish
+    failed = []
+
+    def finish(self):
+        os.kill(os.getpid(), signal.SIGINT)  # held until the seal is done
+        return real_finish(self)
+
+    def sync(self):
+        if self._footer and not failed:
+            failed.append(1)
+            raise OSError(5, "Input/output error")
+        return real_sync(self)
+
+    monkeypatch.setattr(mcap_io.Writer, "finish", finish)
+    monkeypatch.setattr(FileWriter, "sync", sync)
+    with pytest.raises(SessionInterrupted) as got:
+        collect(p)
+    out = got.value.result
+    assert "Input/output error" in (out.stopped or "")
+    assert SessionReader(out.path).sealed and _magics(out.path) == 2
+
+
+def test_ctrl_c_while_the_loop_closes_still_marks_a_whole_recording_and_indexes_it(tmp_path, monkeypatch):
+    from rplat.station.executor import ChunkExecutor
+
+    p = Platform.ephemeral(tmp_path / "home")
+    real = ChunkExecutor.close
+
+    def close(self):
+        real(self)
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(ChunkExecutor, "close", close)
+    with pytest.raises(SessionInterrupted) as got:
+        collect(p)
+    out = got.value.result
+    assert out.file_state == FILE_INDEXED
+    assert WHOLE in {e["type"] for e in SessionReader(out.path).events()}
+
+
+def test_a_failure_after_the_marker_is_never_indexed_by_the_run(tmp_path, monkeypatch):
+    from rplat.station.loop import ControlLoop
+
+    p = Platform.ephemeral(tmp_path / "home")
+    real = ControlLoop.mark_whole
+
+    def mark_whole(self, interrupted=False):  # the marker reached the file, then a write failed on another thread
+        real(self, interrupted) if interrupted else real(self)
+        return False
+
+    monkeypatch.setattr(ControlLoop, "mark_whole", mark_whole)
+    out = collect(p)
+    assert out.file_state == FILE_FAILED and not Index(p.home / "index").sessions()
+
+
+def test_a_session_row_whose_episode_rows_are_gone_is_not_done(tmp_path):
+    p = Platform.ephemeral(tmp_path / "home")
+    out = collect(p)
+    (p.home / "index" / "episode.parquet").unlink()  # a table replace that stopped after the session table
+    assert index_pending(p) == [out.session_id]
+    assert [r["session_id"] for r in Index(p.home / "index").rows("episode")] == [out.session_id]
