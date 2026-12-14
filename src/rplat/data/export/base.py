@@ -141,6 +141,18 @@ def _marks_problem(e: Episode) -> str | None:
     return None
 
 
+def _decision_problem(ds: Datasets, e: Episode) -> str | None:
+    """The index copy's licence, when a label row set it, must be a decision ``Index.add_label`` checked: the meta
+    store holds its record (ADR 0016). A row written past it, naming any member, is no decision."""
+    from rplat.data.index import license_row_recorded
+
+    row = ds.index.license_row(e.id) if ds.index is not None else None
+    if row is None or license_row_recorded(ds.meta, e.workspace_id, row):
+        return None
+    return (f"rights are unknown (licence {row['value']!r} by {row['member_id']!r} has no recorded decision in "
+            "the member store: a workspace admin decides it with add_label)")
+
+
 def _rights_problem(e: Episode, fmt: str) -> str | None:
     marked = _marks_problem(e)
     if marked:
@@ -210,6 +222,9 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
             if reason is None and _marks_problem(e):  # named before allowed exports, which B12 empties for it
                 who = who or _who(ds, episode_id)
                 reason = f"{who}{where}: {_marks_problem(e)} in the {store}"
+            if reason is None and store == "index" and _decision_problem(ds, e):
+                who = who or _who(ds, episode_id)
+                reason = f"{who}{where}: {_decision_problem(ds, e)} in the {store}"
             if reason is None and fmt not in e.allowed_exports:
                 who = who or _who(ds, episode_id)
                 reason = (f"{who}{where} does not allow a {fmt} export in the {store} "

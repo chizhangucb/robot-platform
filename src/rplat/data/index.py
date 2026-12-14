@@ -683,21 +683,54 @@ class Index:
             row = next((r for r in snap["episode"] if r["episode_id"] == episode_id), None)
             if row is None:
                 raise KeyError(f"no episode {episode_id} in the index")
+            t = time.time_ns() if time_ns is None else time_ns
             if key == "license":
                 check_rights_decider(meta, row["workspace_id"], member_id)
+                # the decision is recorded in the member store too, before the row: a reader trusts a licence row
+                # only with this record behind it (a row written past this check has none)
+                meta.put(license_decision_event(row["workspace_id"], episode_id, value, member_id, t))
             if key == "allowed_export" and exports_blocked(_decided(Episode.model_validate_json(row["record_json"]),
                                                                     snap["label"])):
                 raise ValueError(f"episode {episode_id} has no clear licence (rights unknown): no export is allowed")
             new = {"workspace_id": row["workspace_id"], "session_id": row["session_id"], "episode_id": episode_id,
-                   "key": key, "value": value, "member_id": member_id,
-                   "time_ns": time.time_ns() if time_ns is None else time_ns}
+                   "key": key, "value": value, "member_id": member_id, "time_ns": t}
             self._commit({"label": [*snap["label"], new]})
+
+    def license_row(self, episode_id: str) -> dict[str, Any] | None:
+        """The latest ``license`` label row of an episode, None when it has none."""
+        rows = [x for x in self.rows("label") if x["episode_id"] == episode_id and x["key"] == "license"]
+        return max(rows, key=lambda x: x["time_ns"]) if rows else None
 
     def set_outcome(self, episode_id: str, outcome: str, *, member_id: str | None = None,
                     judge_id: str | None = None) -> None:
         self.add_label(episode_id, "outcome", outcome, member_id=member_id)
         if judge_id:
             self.add_label(episode_id, "judge_id", judge_id, member_id=member_id)
+
+
+LICENSE_DECIDED = "license_decided"  # meta store event: a licence decision add_label checked (ADR 0016)
+
+
+def license_decision_event(workspace_id: str, episode_id: str, value: str, member_id: str, time_ns: int) -> Any:
+    """The meta store's record of one licence decision. Its id is derived from what it records, so a reader finds it
+    from the label row alone, and a row with no such record (written past ``add_label``) is no decision."""
+    from rplat.schema import Event
+    from rplat.schema.ids import derived_id
+
+    return Event(id=derived_id("ev", LICENSE_DECIDED, episode_id, value, member_id, str(time_ns)),
+                 workspace_id=workspace_id, type=LICENSE_DECIDED, episode_id=episode_id,
+                 data={"episode_id": episode_id, "license": value, "member_id": member_id, "time_ns": time_ns})
+
+
+def license_row_recorded(meta: Any, workspace_id: str, row: dict[str, Any]) -> bool:
+    """Whether the meta store holds the decision ``row`` (a ``license`` label row) says was made."""
+    if meta is None or not row.get("member_id") or not isinstance(row.get("value"), str):
+        return False
+    want = license_decision_event(workspace_id, row["episode_id"], row["value"], row["member_id"], row["time_ns"])
+    from rplat.schema import Event
+
+    got = meta.try_get(Event, want.id)
+    return got is not None and got.type == LICENSE_DECIDED and dict(got.data) == dict(want.data)
 
 
 class RightsRefused(ValueError):

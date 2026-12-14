@@ -57,3 +57,33 @@ def test_the_admin_fixture_is_checked_for_real(world):
         world.index.add_label(ids[0], "license", "internal", member_id=admin_of(world.platform.meta, world.ws))
     allow(world, ids)
     assert world.index.episode(ids[0]).rights.license == "internal"
+
+
+@pytest.mark.parametrize("who", ["forged", "engineer", "copied_admin"])
+def test_a_licence_row_with_a_member_written_past_add_label_is_not_a_decision(world, tmp_path, who):
+    """Grok pass on bc07d5d: a row naming a member, written straight into the label table, cleared the marks. Only
+    a decision ``add_label`` checked and recorded in the meta store counts."""
+    from rplat.schema import Member, Role
+    from rplat.schema.ids import derived_id
+
+    rev, ids = revision(world, pattern_specs(1))
+    meta = world.platform.meta
+    if who == "forged":
+        member = "mem_0000000000000000"
+    elif who == "engineer":
+        member = derived_id("mem", world.ws, "engineer")
+        meta.put(Member(id=member, workspace_id=world.ws, kind="person", display_name="bob@example.com",
+                        login_subject="test-engineer"))
+        meta.put(Role(id=derived_id("role", member, "engineer"), workspace_id=world.ws, member_id=member,
+                      name="engineer", granted_by=admin_of(meta, world.ws)))
+    else:
+        member = admin_of(meta, world.ws)  # a real Admin's id, but the Admin never made this decision
+    side_door_license(world.index, ids[0], "apache-2.0", member_id=member)
+    world.ds.refresh()
+    d = export_decision(world.ds, ids[0], "lerobot")
+    assert not d["allowed"] and "no recorded decision" in d["reason"] and ids[0] in d["reason"]
+    with pytest.raises(ExportRefused, match="no recorded decision"):
+        export_revision(world.ds, rev, "lerobot", tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+    allow(world, ids[:1], formats=())  # an Admin decides through add_label: exportable again
+    assert export_decision(world.ds, ids[0], "lerobot")["allowed"]
