@@ -313,7 +313,9 @@ class TrainingView:
     against the index and the meta store (``use_problem``, no cache), for refusing flags and held-out locks,
     and refused with ``RevisionRefused``. An episode whose read already started finishes its frames; if a
     refusal landed while it was read, that is recorded as a ``dataset_refused`` event naming the episode and the
-    refusal, so an audit finds it."""
+    refusal, so an audit finds it. The record is made however the read ends (run to the end, closed early,
+    collected, or stopped by an exception in the consumer), whenever at least one frame of the episode was
+    served. ``len`` serves no frames, so it refuses a refused episode but records nothing."""
 
     def __init__(self, ds: "Datasets", revision: "DatasetRevision", episodes: Sequence["Episode"]):
         from rplat.data.revision import RevisionRefused
@@ -354,15 +356,24 @@ class TrainingView:
         return mine
 
     def _read(self, mine: PinnedEpisode) -> Iterator[TrainFrame]:
-        """Every frame of one checked episode, then a record if a refusal landed while they were read."""
+        """The frames of one checked episode. However the read ends (exhausted, closed early, collected, or an
+        exception from the consumer), if at least one frame was served and a refusal has landed since the check,
+        that is recorded as one ``dataset_refused`` event."""
         from rplat.data.revision import log_refusal, use_problem
 
-        yield from self.source.frames(mine, self.weight(mine))
-        why = use_problem(self.ds, self.revision, mine.id)
-        if why:
-            log_refusal(self.ds, self.revision.workspace_id, why, revision=self.revision.id, episode_id=mine.id,
-                        read="finished: the refusal landed while its frames were read, it binds from the next "
-                             "episode")
+        served = 0
+        try:
+            for f in self.source.frames(mine, self.weight(mine)):
+                served += 1
+                yield f
+        finally:
+            if served:
+                why = use_problem(self.ds, self.revision, mine.id)
+                if why:
+                    log_refusal(self.ds, self.revision.workspace_id, why, revision=self.revision.id,
+                                episode_id=mine.id, frames_served=served,
+                                read=f"{served} frame(s) served: the refusal landed while they were read, it binds "
+                                     "from the next episode")
 
     def frames(self) -> Iterator[TrainFrame]:
         for e in self.episodes:
@@ -373,6 +384,9 @@ class TrainingView:
         return list(self._read(self._own(ep)))
 
     def __len__(self) -> int:
+        """How many frames the view would serve. Each episode is checked for use before it is counted, so a
+        refused episode refuses ``len`` too. Counting serves no frames, so no training data is used and a refusal
+        landing during a count is not recorded (only reads that served frames are)."""
         return sum(int(ok.sum()) for e in self.episodes for (_, _, _, ok) in self.source.arrays(self._own(e)).values())
 
 
