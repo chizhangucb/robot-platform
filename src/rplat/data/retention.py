@@ -23,9 +23,10 @@ only when every session holding it is deletable and marked deleting. For a group
    its commit on, every meta adapter refuses, in the writer's own transaction, any record that depends on a fenced
    id. One enforcement point covers every writer: trials, revisions, derivations, derived episodes, held-out sets,
    stats, export events and any later kind of record.
-2. checks the dependents of every session in the group again, fresh, and that no other session holds the keys.
-   Anything found (a dependent that landed before the fence) cancels the whole group
-   (``raw_session_delete_cancelled``, which lifts the fence).
+2. checks that no other run is deleting (or has deleted) any session of the group, then the dependents of every
+   session in the group again, fresh, and that no other session holds the keys. Anything found (another run's
+   marker, a dependent that landed before the fence) cancels the whole group (``raw_session_delete_cancelled``,
+   which lifts this run's fence only).
 3. deletes through the blob store API (``BlobStore.delete``; a key that is not a blob key is
    ``not_in_blob_store`` and never touched), then turns each event into ``raw_session_deleted`` (still a fence).
 
@@ -418,6 +419,14 @@ def _delete_group(ds: Datasets, rule: Rule, group: list[Verdict], sessions: dict
             else:
                 v.reason, v.detail = reason, detail
 
+    mine = {m.id for m in marks.values()}
+    for sid in sorted(sids):  # another run deleting (or done deleting) any of them: leave it to that run
+        theirs = [e for e in ds.meta.find(Event, session_id=sid) if e.type in DELETING_EVENTS and e.id not in mine]
+        if theirs:
+            run = (lease_of(theirs[0]) or {}).get("run", "a run that names no lease")
+            cancel("deleting", f"another retention run ({run}) is deleting session {sid} or has deleted it "
+                               f"({theirs[0].type}): this run leaves it to that one")
+            return
     try:
         again = dependents(ds, sids)  # fresh: a dependent that landed before the fence counts
     except LookupError as e:
@@ -475,7 +484,10 @@ def recover(ds: Datasets, *, now_ns: int | None = None, lease: Lease | None = No
     if lease is None:
         with Lease(ds) as own:
             return recover(ds, lease=own)
-    markers = {e.session_id: e for e in ds.meta.find(Event, type=DELETING) if e.session_id}
+    markers: dict[str, list[Event]] = {}  # a session can hold markers of two runs (one cancels its own)
+    for e in ds.meta.find(Event, type=DELETING):
+        if e.session_id:
+            markers.setdefault(e.session_id, []).append(e)
     if not markers:
         return []
     sessions = _sessions(ds)
@@ -490,7 +502,7 @@ def recover(ds: Datasets, *, now_ns: int | None = None, lease: Lease | None = No
             group = _group([sid], sessions, holders)
             done |= group
             mine = {s: markers[s] for s in sorted(group) if s in markers}
-            for ev in mine.values():
+            for ev in (e for evs in mine.values() for e in evs):
                 run = (lease_of(ev) or {}).get("run", "")
                 if run not in proofs:
                     proof, _why = prove_gone(ds, ev, lease)
@@ -505,26 +517,28 @@ def recover(ds: Datasets, *, now_ns: int | None = None, lease: Lease | None = No
     return out
 
 
-def _adopt(ds: Datasets, mine: dict[str, Event], lease: Lease) -> dict[str, Event] | None:
+def _adopt(ds: Datasets, mine: dict[str, list[Event]], lease: Lease) -> dict[str, list[Event]] | None:
     """Take each marker over for this run (compare-and-set), so it is under this run's live lease while it is acted
     on. None when another run changed one first (it is on it)."""
     from rplat.data.retention_lease import _with_data
     from rplat.store.integrity import StaleVersion
 
-    out = {}
-    for s, ev in mine.items():
-        cur, ver = ds.meta.get_versioned(Event, ev.id)
-        if cur.type != DELETING or lease_of(cur) != lease_of(ev):
-            return None
-        try:
-            out[s] = ds.meta.put_expecting(_with_data(cur, lease=lease.for_marker(cur.workspace_id),
-                                                      taken_from=(lease_of(ev) or {}).get("run")), ver)
-        except StaleVersion:
-            return None
+    out: dict[str, list[Event]] = {}
+    for s, evs in mine.items():
+        for ev in evs:
+            cur, ver = ds.meta.get_versioned(Event, ev.id)
+            if cur.type != DELETING or lease_of(cur) != lease_of(ev):
+                return None
+            try:
+                out.setdefault(s, []).append(ds.meta.put_expecting(
+                    _with_data(cur, lease=lease.for_marker(cur.workspace_id),
+                               taken_from=(lease_of(ev) or {}).get("run")), ver))
+            except StaleVersion:
+                return None
     return out
 
 
-def _resolve(ds: Datasets, group: set[str], mine: dict[str, Event], sessions: dict[str, Session],
+def _resolve(ds: Datasets, group: set[str], mine: dict[str, list[Event]], sessions: dict[str, Session],
              lease: Lease) -> list[Verdict]:
     """One key group whose markers' runs are all provably gone: abort or finish it (see the module doc)."""
     keys = sorted({k for s in group if s in sessions for k in _keys(sessions[s])})
@@ -549,15 +563,18 @@ def _resolve(ds: Datasets, group: set[str], mine: dict[str, Event], sessions: di
     present = [k for k in keys if _in_blob(ds, (k,))]
     out: list[Verdict] = []
     if reason and present:
-        for s, ev in adopted.items():
-            ds.meta.update(Event, ev.id, type=ABORTED, data={
-                **ev.data, "aborted": reason, "detail": why, "missing_keys": sorted(set(keys) - set(present))})
+        for s, evs in adopted.items():
+            for ev in evs:
+                ds.meta.update(Event, ev.id, type=ABORTED, data={
+                    **ev.data, "aborted": reason, "detail": why, "missing_keys": sorted(set(keys) - set(present))})
             out.append(Verdict(s, True, "has_dependents" if s in deps else reason, keys_of(s), deps.get(s, {}),
                                detail=f"interrupted delete aborted ({reason}: {why})"))
         return out
     if reason:
-        for s, ev in adopted.items():  # every byte is already gone: say so, with what depends on it
-            ds.meta.update(Event, ev.id, type=DELETED, severity="info")
+        for s, evs in adopted.items():  # every byte is already gone: say so, with what depends on it
+            for ev in evs:
+                ds.meta.update(Event, ev.id, type=DELETED, severity="info")
+            ev = evs[0]
             v = Verdict(s, False, "deleted", keys_of(s),
                         detail=f"interrupted delete: the bytes were already gone ({reason}: {why})")
             if deps.get(s):
@@ -569,10 +586,11 @@ def _resolve(ds: Datasets, group: set[str], mine: dict[str, Event], sessions: di
     for k in present:
         lease.check()
         ds.blob.delete(k)
-    for s, ev in adopted.items():
-        ds.meta.update(Event, ev.id, type=DELETED, severity="info")
+    for s, evs in adopted.items():
+        for ev in evs:
+            ds.meta.update(Event, ev.id, type=DELETED, severity="info")
         out.append(Verdict(s, False, "deleted", keys_of(s), detail="interrupted delete finished"))
-    _late(ds, out, {s: ev.workspace_id for s, ev in adopted.items()}, keys)
+    _late(ds, out, {s: evs[0].workspace_id for s, evs in adopted.items()}, keys)
     return out
 
 

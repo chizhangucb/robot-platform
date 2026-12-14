@@ -140,6 +140,39 @@ def test_two_groups_of_one_gone_run_are_both_recovered(world):
     assert sorted((v.session_id, v.reason) for v in got) == sorted([(a.id, "deleted"), (b.id, "deleted")])
 
 
+def test_two_overlapping_applies_never_both_delete_one_session(world, monkeypatch):
+    """Found while writing the two-process proof: run A plans a session deletable, run B deletes it, then A
+    fenced and "deleted" it again (two raw_session_deleted events, a delete of bytes already gone). A now sees
+    B's marker after writing its own and leaves the session to B."""
+    ses, _ = session_of(world, "o")
+    real = retention.plan
+    nested = []
+
+    def plan_then_other_run(ds, rule, **kw):
+        got = real(ds, rule, **kw)
+        if not nested:
+            nested.append(1)
+            assert verdict(retention.apply(ds, rule, **kw), ses.id).reason == "deleted"  # run B, whole
+        return got
+
+    monkeypatch.setattr(retention, "plan", plan_then_other_run)
+    result = retention.apply(world.ds, RULE, now_ns=NOW)  # run A
+    v = verdict(result, ses.id)
+    assert v.reason == "deleting" and v.keep and "another retention run" in v.detail
+    kinds = sorted(e.type for e in world.ds.meta.find(Event, session_id=ses.id) if e.type.startswith("raw_session"))
+    assert kinds == [retention.CANCELLED, retention.DELETED]
+
+
+def test_a_session_with_a_gone_marker_and_a_live_one_is_left_alone(world):
+    """Recovery reads every marker of a session, not only the last: one live run among them keeps it untouched."""
+    ses, _ = session_of(world, "q")
+    gone = dead_mark(world, ses)
+    with Lease(world.ds) as live:
+        retention._mark(world.ds, ses, (ses.raw_log_key,), RULE, {ses.id}, live)
+        assert retention.recover(world.ds, now_ns=NOW) == []
+        assert world.ds.meta.get(Event, gone.id).type == retention.DELETING and world.ds.blob.exists(ses.raw_log_key)
+
+
 # ---------------------------------------------------------------- the lease row (another host)
 
 
