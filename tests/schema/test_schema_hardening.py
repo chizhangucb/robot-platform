@@ -77,7 +77,15 @@ def cross_field_cases():
     ]
 
 
-@pytest.mark.parametrize("rec,field,bad", cross_field_cases(), ids=lambda v: getattr(v, "KIND", None) or str(v))
+def _case_id(v):
+    """Stable across processes (pytest-xdist workers must collect the same ids): a model names its type, never
+    its fresh ids or timestamps."""
+    if getattr(v, "KIND", None):
+        return v.KIND
+    return type(v).__name__ if hasattr(v, "model_dump") else str(v)
+
+
+@pytest.mark.parametrize("rec,field,bad", cross_field_cases(), ids=_case_id)
 def test_refused_cross_field_assignment_leaves_the_record_unchanged(rec, field, bad):
     before = rec.model_dump_json()
     with pytest.raises(ValidationError):

@@ -1,6 +1,7 @@
 import sys
 
 import pytest
+from ci_shards import pytest_addoption, pytest_collection_modifyitems, pytest_configure  # noqa: F401  (CI split)
 
 
 @pytest.fixture(autouse=True)
