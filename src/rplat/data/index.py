@@ -169,7 +169,7 @@ def claimed_rights(data: dict[str, Any], episode_id: str | None = None) -> Right
         restrictions.append(LICENSE_CONFLICT)
     if odd:
         lic = None
-    if lic is None and not (captured and not claims):
+    if lic is None and (odd or not (captured and not claims)):  # captured data may name no licence, never an unreadable part
         restrictions.append(LICENSE_UNKNOWN)
     return Rights(provenance=prov if isinstance(prov, str) and prov else "import_unrecorded",
                   owner=owner if isinstance(owner, str) and owner else None, license=lic,
@@ -410,10 +410,15 @@ class Index:
         self._collect(man)
 
     def _collect(self, man: dict[str, str]) -> None:
+        """Remove files no generation names. Runs after the switch, so it never fails the commit: a file it cannot
+        remove now is removed by a later commit."""
         keep = set(man.values())
         for p in self.root.iterdir():
             if (_TABLE_FILE.match(p.name) and p.name not in keep) or p.name.endswith(".parquet.tmp"):
-                p.unlink(missing_ok=True)
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    continue
 
     def _write(self, table: str, rows: Sequence[dict[str, Any]]) -> None:
         with self._locked():

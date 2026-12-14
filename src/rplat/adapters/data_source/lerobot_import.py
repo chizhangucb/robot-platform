@@ -102,8 +102,9 @@ def _safe_target(root: Path, rel: str) -> Path:
 def fetch_dataset(repo: str, dest: Path, *, revision: str = "main", max_bytes: int = DEFAULT_MAX_BYTES,
                   client: Any = None) -> Fetched:
     """Download the data files of a public hub dataset into ``dest/<repo>@<commit>``. The listing is read first and
-    the whole fetch is refused when the data files add up to more than ``max_bytes``. No token is sent. Files are
-    checked against the size and (for large files) the sha256 the hub lists. The revision is pinned to its commit."""
+    the whole fetch is refused when the data files add up to more than ``max_bytes``. No token is sent. Every file
+    must get exactly the byte count the hub lists (a listing with no count refuses the fetch) and, for large files,
+    its sha256. The revision is pinned to its commit."""
     import httpx
 
     if not REPO_PATTERN.match(repo):
@@ -130,7 +131,12 @@ def fetch_dataset(repo: str, dest: Path, *, revision: str = "main", max_bytes: i
         if not any(s["rfilename"] == "meta/info.json" for s in wanted) or not any(
                 s["rfilename"].startswith("data/") for s in wanted):
             raise FetchRefused(f"{repo}@{commit[:12]} does not look like a LeRobot dataset (no meta/info.json or data/)")
-        total = sum(int(s.get("size") or 0) for s in wanted)
+        for s in wanted:  # every byte is checked against the listing, so the listing must give a real count
+            size = s.get("size")
+            if type(size) is not int or size < 0:
+                raise FetchRefused(f"{s['rfilename']}: the hub lists its size as {size!r}, not a byte count; "
+                                   "nothing was fetched")
+        total = sum(s["size"] for s in wanted)
         if total > max_bytes:
             raise FetchRefused(f"{repo}@{commit[:12]}: the data files are {total / 1e6:.1f} MB, over the "
                                f"{max_bytes / 1e6:.0f} MB limit; nothing was fetched")
@@ -141,7 +147,7 @@ def fetch_dataset(repo: str, dest: Path, *, revision: str = "main", max_bytes: i
         for s in wanted:
             rel = s["rfilename"]
             target = _safe_target(root, rel)
-            want = int(s.get("size") or 0)
+            want = s["size"]
             sha = (s.get("lfs") or {}).get("sha256")
             h = hashlib.sha256()
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -153,12 +159,12 @@ def fetch_dataset(repo: str, dest: Path, *, revision: str = "main", max_bytes: i
                 with open(tmp, "wb") as f:
                     for block in resp.iter_bytes(1 << 20):
                         n += len(block)
-                        if n > max(want, 1) + 1024 or got + n > max_bytes:
+                        if n > want or got + n > max_bytes:
                             tmp.unlink(missing_ok=True)
                             raise FetchRefused(f"{rel}: more bytes than the {want} the hub lists, or over the limit")
                         h.update(block)
                         f.write(block)
-            if want and n != want:
+            if n != want:
                 tmp.unlink(missing_ok=True)
                 raise FetchRefused(f"{rel}: got {n} bytes, the hub lists {want}")
             if sha and h.hexdigest() != sha:
@@ -574,6 +580,7 @@ class LeRobotImport(DataSource):
                 good.append((ep_id, t - t[0], s, ac, task))
         if file_problems:
             raise ImportRefused(file_problems)
+        good = [g for g in good if g[0] not in bad]  # an index in two files: which copy is real is not known
         good.sort(key=lambda g: g[0])
         self._scan = (good, bad)
         return self._scan

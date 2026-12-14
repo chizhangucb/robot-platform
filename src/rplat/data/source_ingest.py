@@ -359,8 +359,8 @@ def index_and_gate(written: Written, index: Any, *, meta: Any = None) -> Indexed
 
 
 def index_and_gate_all(written: Sequence[Written], index: Any, *, meta: Any = None,
-                       report: list[str] | None = None,
-                       exclusive: Callable[[], None] | None = None) -> list[IndexedSession]:
+                       report: list[str] | None = None, exclusive: Callable[[], None] | None = None,
+                       outcome: dict[str, Any] | None = None) -> list[IndexedSession]:
     """Commit an open import: gate every session, then publish all its rows with the failing episodes flagged
     ``invalid`` in one index switch, the commit point. Then its journal says committed and its lock goes.
 
@@ -371,7 +371,11 @@ def index_and_gate_all(written: Sequence[Written], index: Any, *, meta: Any = No
 
     ``exclusive`` runs under the index lock right before the switch (so nothing lands between it and the switch);
     an exception from it refuses the import, as above. The command uses it to refuse a second import of the same
-    revision that raced the first past its early check."""
+    revision that raced the first past its early check.
+
+    ``outcome`` is filled whatever happens, even when this raises: ``committed`` is True (the switch landed), False
+    (it did not) or None (the index cannot be read to tell), and ``sessions`` lists this import's sessions when it
+    landed. A caller tells its user from this, never from other imports of the same data."""
     from rplat.data.gate import gate_session
 
     ids = {w.import_id for w in written}
@@ -386,6 +390,8 @@ def index_and_gate_all(written: Sequence[Written], index: Any, *, meta: Any = No
     from rplat.data.session import sha256_file
 
     state: bool | None = False  # published by the switch: True, not: False, cannot tell: None
+    err: Exception | None = None
+    after: list[str] = []  # what failed once the switch had landed
     sha: dict[str, str] = {}
     try:
         with index._locked():
@@ -406,10 +412,14 @@ def index_and_gate_all(written: Sequence[Written], index: Any, *, meta: Any = No
 
         index.publish(builts, invalid=invalid, check=still_mine)  # the commit point
         state = True
+    except Exception as e:  # noqa: BLE001 - re-raised below unless the switch had landed
+        err = e
     finally:
         if state is not True:  # did the switch land before whatever stopped us? the index says, not a flag
             state = _published(index, files)
         _OPEN.pop(import_id, None)
+        if outcome is not None:
+            outcome.update(committed=state, sessions=sorted(files) if state else [])
         if state is False:
             _drop(raw, import_id, lock, files)
         elif state is None:
@@ -418,8 +428,17 @@ def index_and_gate_all(written: Sequence[Written], index: Any, *, meta: Any = No
             try:
                 if set(sha) == set(files):
                     write_journal(raw, Journal(import_id, COMMITTED, files, sha))
+            except Exception as e:  # noqa: BLE001 - the journal only lags the index; a pending one is rolled forward
+                after.append(f"marking its journal committed failed ({type(e).__name__}: {e}); the next import or "
+                             "rebuild does it")
             finally:
                 lock.release(remove=True)
+    if state is True and err is not None:  # the import is in: what failed after the switch is said, not raised
+        after.insert(0, f"{type(err).__name__}: {err}")
+    elif err is not None:
+        raise err
+    if after and report is not None:
+        report.append(f"import {import_id} is committed; after its index switch: {'; '.join(after)}")
     bad = set(invalid)
     return [IndexedSession(w, r.passed, tuple(c.name for c in r.failed),
                            tuple(e for e in w.episode_ids if e in bad), r) for w, r in zip(written, reports)]
@@ -434,10 +453,13 @@ def _published(index: Any, files: Mapping[str, str]) -> bool | None:
 
 def import_sessions(episodes: Iterable[SourceEpisode], target: Target, provenance: Mapping[str, Any], index: Any, *,
                     nominal_hz: float, group: str = "episode", meta: Any = None, report: list[str] | None = None,
-                    exclusive: Callable[[], None] | None = None) -> list[IndexedSession]:
+                    exclusive: Callable[[], None] | None = None,
+                    outcome: dict[str, Any] | None = None) -> list[IndexedSession]:
     """Write, gate and commit one import: ``write_sessions`` then ``index_and_gate_all``, all or nothing."""
+    if outcome is not None:
+        outcome.update(committed=False, sessions=[])
     written = write_sessions(episodes, target, provenance, nominal_hz=nominal_hz, group=group)
     try:
-        return index_and_gate_all(written, index, meta=meta, report=report, exclusive=exclusive)
+        return index_and_gate_all(written, index, meta=meta, report=report, exclusive=exclusive, outcome=outcome)
     finally:
         abandon(written)  # a no-op once committed; drops it if the commit never started

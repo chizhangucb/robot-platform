@@ -488,11 +488,11 @@ def test_two_imports_of_one_revision_that_both_pass_the_early_check_commit_once(
 
     def stale_early(idx, origin, revision):  # the early checks ran before the other import committed
         calls.append(1)
-        return [] if len(calls) <= 2 else real(idx, origin, revision)
+        return [] if len(calls) <= 1 else real(idx, origin, revision)
 
     monkeypatch.setattr(cmd, "_already", stale_early)
     code, out = run("import", "lerobot", root)
-    assert code == 2 and "nothing was imported" in out and "already imported" in out and len(calls) == 3
+    assert code == 2 and "nothing was imported" in out and "already imported" in out and len(calls) == 2
     idx = Index(home / "index")
     assert len(idx.sessions()) == 2 and len(mcaps(home / "sessions")) == 2
     assert len(idx.rebuild(home / "sessions")) == 2
@@ -529,3 +529,116 @@ def test_one_index_object_shared_by_two_threads_still_serialises_writers(tmp_pat
     [t.start() for t in threads]
     [t.join() for t in threads]
     assert len(idx.episode(e).labels) == 60  # no write lost to another's switch
+
+
+# ---------------------------------------------------------------- Grok pass (cursor-agent --force): each a probe first
+
+
+def test_an_episode_index_in_two_files_imports_neither_copy(tmp_path):
+    """Which copy is the real episode is ambiguous, so with skip_bad neither is imported, and it is listed refused."""
+    from rplat.adapters.data_source._lerobot_fixture import write_dataset as write_raw
+
+    root = write_raw(tmp_path / "ds", episodes=2, frames=8, layout="v2")
+    first = sorted((root / "data").rglob("*.parquet"))[0]
+    first.with_name("episode_copy.parquet").write_bytes(first.read_bytes())
+    src = LeRobotImport(root, skip_bad=True)
+    got = [e.rights["source_episode"] for e in src.episodes(10)]
+    assert 0 in src.refused() and "0" not in got and got == ["1"]
+    with pytest.raises(ImportRefused, match="episode 0"):
+        list(LeRobotImport(root).episodes(10))
+
+
+def test_a_station_capture_claim_with_an_unreadable_restriction_is_unknown(tmp_path):
+    claim = {"basis": "station_capture", "license": "station_capture", "restrictions": [1]}
+    assert LICENSE_UNKNOWN in claimed_rights({"provenance": "p", "episodes": [{"rights": claim}]}).restrictions
+    assert LICENSE_UNKNOWN not in claimed_rights(
+        {"provenance": "p", "episodes": [{"rights": {**claim, "restrictions": ""}}]}).restrictions
+    e = ep()
+    raw = tmp_path / "raw"
+    idx = Index(tmp_path / "index")
+    index_and_gate_all(write_sessions([SourceEpisode(source=e.source, frames=e.frames, action_names=e.action_names,
+                                                     task="t", rights=claim)], target(raw), PROV, nominal_hz=HZ), idx)
+    (row,) = idx.episodes()
+    assert LICENSE_UNKNOWN in row.rights.restrictions
+    with pytest.raises(ValueError):
+        idx.add_label(row.id, "allowed_export", "lerobot")
+
+
+def test_a_failure_after_the_switch_is_reported_as_committed_not_as_nothing(tmp_path, home, monkeypatch):
+    """The journal is a roll-forward hint: failing to mark it committed does not undo the commit, and the command
+    must not say nothing was imported when the index has the sessions."""
+    import rplat.data.source_ingest as sink
+
+    real = sink.write_journal
+
+    def full(raw, journal):
+        if journal.state == "committed":
+            raise OSError("disk full")
+        return real(raw, journal)
+
+    monkeypatch.setattr(sink, "write_journal", full)
+    root = write_dataset(tmp_path / "ds", episodes=2, frames=40)
+    code, out = run("import", "lerobot", root)
+    idx = Index(home / "index")
+    assert len(idx.sessions()) == 2 and "nothing was imported" not in out
+    assert code == 0 and "imported 2 episodes" in out and "disk full" in out
+    monkeypatch.setattr(sink, "write_journal", real)
+    from rplat.data.import_journal import COMMITTED, import_ids_in, read_journal
+
+    raw = home / "sessions"
+    assert sorted(s.id for s in idx.sessions()) == sorted(Index(home / "index").rebuild(raw))
+    assert [read_journal(raw, i).state for i in import_ids_in(raw)] == [COMMITTED]  # rolled forward
+
+
+def test_a_failure_inside_the_index_write_after_its_switch_is_committed(tmp_path, monkeypatch):
+    raw = tmp_path / "raw"
+    idx = Index(tmp_path / "index")
+    written = write_sessions([ep()], target(raw), PROV, nominal_hz=HZ)
+
+    import rplat.data.index as index_mod
+
+    def broken(path):
+        raise OSError("cleanup failed")
+
+    monkeypatch.setattr(index_mod, "fsync_dir", broken)  # the step right after the manifest rename
+    report: list[str] = []
+    (done,) = index_and_gate_all(written, idx, report=report)
+    assert [s.id for s in idx.sessions()] == [written[0].session_id] and done.gate_passed
+    assert any("committed" in line and "cleanup failed" in line for line in report)
+
+
+def test_a_table_file_the_index_cannot_remove_after_its_switch_does_not_fail_the_write(tmp_path, monkeypatch):
+    raw = tmp_path / "raw"
+    idx = Index(tmp_path / "index")
+    index_and_gate_all(write_sessions([ep()], target(raw), PROV, nominal_hz=HZ), idx)
+    (e,) = idx.episodes()
+    idx.add_label(e.id, "label", "first")  # so the next write replaces a table file that exists
+    real = Path.unlink
+
+    def stuck(self, missing_ok=False):
+        if self.suffix == ".parquet":
+            raise PermissionError("busy")
+        return real(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", stuck)
+    idx.add_label(e.id, "label", "kept")  # the switch landed: the leftover old file is removed by a later write
+    monkeypatch.setattr(Path, "unlink", real)
+    assert idx.episode(e.id).labels == ("first", "kept")
+    idx.add_label(e.id, "label", "again")
+    names = {p.name for p in (tmp_path / "index").glob("*.parquet")}
+    assert names == set(json.loads((tmp_path / "index" / "manifest.json").read_text())["tables"].values())
+
+
+def test_the_command_says_committed_when_anything_fails_after_the_switch(tmp_path, home, monkeypatch):
+    import rplat.data.source_ingest as sink
+
+    real = sink.import_sessions
+
+    def then_fail(*a, **k):
+        real(*a, **k)
+        raise RuntimeError("after the switch")
+
+    monkeypatch.setattr(sink, "import_sessions", then_fail)
+    code, out = run("import", "lerobot", write_dataset(tmp_path / "ds", episodes=2, frames=40))
+    assert code == 1 and "nothing was imported" not in out
+    assert "failed after the import was committed: 2 sessions are in the index" in out and "after the switch" in out

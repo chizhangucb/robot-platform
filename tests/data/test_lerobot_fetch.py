@@ -25,7 +25,7 @@ class Hub:
         if path.startswith("/api/datasets/"):
             if self.status != 200:
                 return httpx.Response(self.status)
-            sib = [{"rfilename": n, "size": self.sizes.get(n, len(b)),
+            sib = [{"rfilename": n, **({} if self.sizes.get(n, len(b)) is None else {"size": self.sizes.get(n, len(b))}),
                     **({"lfs": {"sha256": self.lfs[n]}} if n in self.lfs else {})} for n, b in self.files.items()]
             return httpx.Response(200, json={"sha": COMMIT, "cardData": {"license": self.license},
                                              "siblings": sib + self.extra})
@@ -87,6 +87,24 @@ def test_a_listed_size_that_is_a_lie_is_caught(tmp_path):
     with pytest.raises(FetchRefused, match="more bytes than|got"):
         fetch_dataset("org/name", tmp_path / "dl", client=hub.client())
     assert not list((tmp_path / "dl").rglob("*.parquet"))
+
+
+@pytest.mark.parametrize("size", [0, None, -1, "12", True, 1.5])
+def test_a_listed_size_that_is_zero_missing_or_not_a_count_is_refused(tmp_path, size):
+    """Grok pass: a size of 0, or none, turned the byte check off, so any body up to 1 KB was kept."""
+    files = dataset_files(tmp_path)
+    hub = Hub(files, sizes={"README.md": size})  # 64 bytes: under the old 1 KB slack
+    with pytest.raises(FetchRefused, match="README.md"):
+        fetch_dataset("org/name", tmp_path / "dl", client=hub.client())
+    assert not (tmp_path / "dl").exists() or not any((tmp_path / "dl").rglob("*.md"))
+
+
+def test_a_file_one_byte_longer_than_listed_is_refused(tmp_path):
+    files = dataset_files(tmp_path)
+    name = "README.md"
+    hub = Hub(files, sizes={name: len(files[name]) - 1})
+    with pytest.raises(FetchRefused, match=name):
+        fetch_dataset("org/name", tmp_path / "dl", client=hub.client())
 
 
 def test_a_hash_that_does_not_match_is_refused(tmp_path):

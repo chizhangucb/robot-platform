@@ -147,7 +147,6 @@ def _import(ctx: Any, cfg: Any, root: Path, origin: str | None, rev: str | None,
             raise ValueError(f"{src.origin}@{src.revision[:19]} is already imported ({len(found)} sessions, e.g. "
                              f"{found[0]}); pass --reimport to import it again")
 
-    before = _already(idx, src.origin, src.revision)
     try:
         once()
     except ValueError as e:
@@ -157,20 +156,28 @@ def _import(ctx: Any, cfg: Any, root: Path, origin: str | None, rev: str | None,
     target = Target(workspace_id=ws, station_id=station.id, snapshot_id=snap.id, snapshot_digest=snap.digest,
                     raw_dir=raw_dir or cfg.home / "sessions")
     swept: list[str] = []
+    outcome: dict[str, Any] = {"committed": False, "sessions": []}  # this import's own result, even when it raises
     t0 = time.perf_counter()
     try:
         results = import_sessions(eps, target, prov, idx, nominal_hz=src.fps, group=group, meta=platform.meta,
-                                  report=swept, exclusive=once)  # committed by one index switch, or not at all
-    except KeyboardInterrupt:
-        new = sorted(set(_already(idx, src.origin, src.revision)) - set(before))  # the index says, not a flag
-        typer.echo(f"interrupted after the import was committed: {len(new)} sessions are in the index" if new else
-                   "interrupted: nothing was imported (what was written is removed, now or by the next import or "
-                   "rebuild)", err=True)
-        raise typer.Exit(130) from None
-    except (SinkRefused, ValueError) as e:
-        raise _refuse(f"nothing was imported: {e}") from None
-    except Exception as e:  # noqa: BLE001 - nothing of this import is left (or the next import sweeps it); say why
-        raise _refuse(f"nothing was imported: {type(e).__name__}: {e}") from None
+                                  report=swept, exclusive=once, outcome=outcome)  # one index switch, or nothing
+    except (KeyboardInterrupt, Exception) as e:  # noqa: BLE001 - say why, and whether this import is in
+        stopped = isinstance(e, KeyboardInterrupt)
+        why = str(e) if isinstance(e, (SinkRefused, ValueError)) else f"{type(e).__name__}: {e}"
+        if outcome.get("committed") is True:
+            typer.echo(f"{'interrupted' if stopped else 'failed'} after the import was committed: "
+                       f"{len(outcome['sessions'])} sessions are in the index"
+                       + ("" if stopped else f": {why}"), err=True)
+            raise typer.Exit(130 if stopped else 1) from None
+        if outcome.get("committed") is None:
+            typer.echo(f"{'interrupted' if stopped else 'failed'}, and the index cannot be read to tell whether the "
+                       f"import is in (the next import or rebuild decides): {why}", err=True)
+            raise typer.Exit(130 if stopped else 1) from None
+        if stopped:
+            typer.echo("interrupted: nothing was imported (what was written is removed, now or by the next import or "
+                       "rebuild)", err=True)
+            raise typer.Exit(130) from None
+        raise _refuse(f"nothing was imported: {why}") from None
     took = time.perf_counter() - t0
     written = [r.written for r in results]
     data_s = sum(w.data_seconds for w in written)
