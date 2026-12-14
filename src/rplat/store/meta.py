@@ -9,14 +9,38 @@ from __future__ import annotations
 import threading
 from typing import Any
 
-from sqlalchemy import Column, DateTime, Index, String, Text, create_engine, select, update
+from datetime import datetime, timezone
+
+from sqlalchemy import Column, DateTime, Index, String, Text, TypeDecorator, create_engine, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from rplat.schema import Record, WriteOnce
+from rplat.schema.base import to_utc
 from rplat.slots import MetaStore, register
 
 Base = declarative_base()
+
+
+class UtcDateTime(TypeDecorator):
+    """One canonical UTC form in the column, so equal instants compare equal on every backend.
+
+    SQLite keeps a fixed-width UTC text with no offset; Postgres a ``timestamptz``. Naive values are refused.
+    """
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value: datetime | None, dialect) -> datetime | None:
+        if value is None:
+            return None
+        utc = to_utc(value)
+        return utc.replace(tzinfo=None) if dialect.name == "sqlite" else utc
+
+    def process_result_value(self, value: datetime | None, dialect) -> datetime | None:
+        if value is None:
+            return None
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 _PROMOTED = ("station_id", "task_id", "session_id", "plan_id", "site_id")
 
 
@@ -24,7 +48,7 @@ class Row(Base):
     __tablename__ = "records"
     kind = Column(String(40), primary_key=True)
     id = Column(String(40), primary_key=True)
-    created_at = Column(DateTime(timezone=True), index=True)
+    created_at = Column(UtcDateTime, index=True)
     workspace_id = Column(String(40), index=True)
     station_id = Column(String(40), index=True)
     task_id = Column(String(40), index=True)

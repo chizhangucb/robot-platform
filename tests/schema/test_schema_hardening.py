@@ -650,3 +650,81 @@ def test_store_keeps_the_workspace_as_a_column():
     from rplat.store.meta import Row
     with s.Session() as sess:
         assert sess.get(Row, ("station", st.id)).workspace_id == WS
+
+
+# ---- review round 5: datetimes are instants (aware, UTC), and the store compares instants ----
+
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+from rplat.store.meta import UtcDateTime  # noqa: E402
+
+_NOON = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+_PLUS_ONE = timezone(timedelta(hours=1))
+
+
+@pytest.mark.parametrize("record", one_of_each(), ids=lambda r: type(r).__name__)
+def test_created_at_refuses_naive_and_is_kept_in_utc(record):
+    body = record.model_dump()
+    with pytest.raises(ValidationError):
+        type(record).model_validate(body | {"created_at": _NOON.replace(tzinfo=None)})
+    with pytest.raises(ValidationError):
+        type(record).model_validate_json(record.model_dump_json().replace(
+            record.created_at.isoformat().replace("+00:00", "Z"), "2026-01-01T12:00:00"))
+    moved = type(record).model_validate(body | {"created_at": _NOON.astimezone(_PLUS_ONE)})
+    assert moved.created_at == _NOON and moved.created_at.utcoffset() == timedelta(0)
+    assert moved.created_at.tzinfo is timezone.utc
+    again = type(record).model_validate_json(moved.model_dump_json())
+    assert again.created_at == _NOON and again.created_at.tzinfo is timezone.utc
+
+
+def test_proof_time_refuses_naive_and_is_kept_in_utc():
+    by = new_id("mem")
+    with pytest.raises(ValidationError):
+        Proof(evidence="ci", by=by, at=_NOON.replace(tzinfo=None))
+    p = Proof(evidence="ci", by=by, at=_NOON.astimezone(_PLUS_ONE))
+    assert p.at == _NOON and p.at.tzinfo is timezone.utc
+
+
+def _station_at(original, when):
+    return Station.model_validate(original.model_dump() | {"name": "changed", "created_at": when})
+
+
+@pytest.mark.parametrize("raced", [False, True], ids=["sequential", "race"])
+def test_store_identity_guard_compares_instants(tmp_path, raced):
+    original = Station(workspace_id=WS, name="original", created_at=_NOON)
+    other_instant = _station_at(original, _NOON.replace(tzinfo=_PLUS_ONE))  # same wall time, an hour earlier
+    same_instant = _station_at(original, _NOON.astimezone(_PLUS_ONE))  # 13:00+01:00
+    assert other_instant.created_at != _NOON and same_instant.created_at == _NOON
+    for changed, refused in ((other_instant, True), (same_instant, False)):
+        if raced:
+            (tmp_path / str(refused)).mkdir()
+            store, error = _mutable_race(tmp_path / str(refused), changed, original)
+        else:
+            store = SQLiteStore(str(tmp_path / f"seq{refused}.sqlite"))
+            store.put(original)
+            try:
+                store.put(changed)
+                error = None
+            except ValueError as e:
+                error = e
+        stored = store.get(Station, original.id)
+        assert (error is not None) == refused, error
+        assert stored.created_at == _NOON and stored.workspace_id == WS
+        assert stored.name == ("original" if refused else "changed")
+
+
+def test_store_column_holds_one_utc_form_and_refuses_naive():
+    from sqlalchemy.dialects import postgresql, sqlite
+
+    col = UtcDateTime()
+    for dialect in (sqlite.dialect(), postgresql.dialect()):
+        with pytest.raises(ValueError):
+            col.process_bind_param(_NOON.replace(tzinfo=None), dialect)
+        assert col.process_bind_param(_NOON.astimezone(_PLUS_ONE), dialect) == col.process_bind_param(_NOON, dialect)
+    s = SQLiteStore()
+    early = Station(workspace_id=WS, name="early", created_at=_NOON.replace(hour=13, tzinfo=_PLUS_ONE))  # 12:00Z
+    late = Station(workspace_id=WS, name="late", created_at=_NOON.replace(hour=12, minute=30))  # 12:30Z
+    s.put(late)
+    s.put(early)
+    assert [x.name for x in s.find(Station)] == ["early", "late"]  # ordered by instant, not by wall text
+    assert s.get(Station, early.id).created_at == _NOON

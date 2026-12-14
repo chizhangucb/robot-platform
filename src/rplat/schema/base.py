@@ -17,6 +17,7 @@ from typing import Annotated, Any, ClassVar
 
 from pydantic import (
     AfterValidator,
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -30,6 +31,17 @@ from rplat.schema.ids import ID_PATTERN, PREFIXES, id_pattern, new_id
 
 def now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def to_utc(v: datetime) -> datetime:
+    """The same instant in UTC. A naive datetime is refused: it names no instant."""
+    if v.tzinfo is None or v.tzinfo.utcoffset(v) is None:
+        raise ValueError("a datetime needs a time zone")
+    return v.astimezone(timezone.utc)
+
+
+# Every datetime in the schema: time zone required, stored and compared as UTC.
+UtcDatetime = Annotated[AwareDatetime, AfterValidator(to_utc)]
 
 
 def Ref(prefix: str):  # noqa: N802 (reads as a type)
@@ -216,7 +228,7 @@ class Record(Scoped):
 
     PREFIX: ClassVar[str] = ""
     id: Annotated[AnyId, Field(frozen=True)]
-    created_at: Annotated[datetime, Field(default_factory=now, frozen=True)]
+    created_at: Annotated[UtcDatetime, Field(default_factory=now, frozen=True)]
 
     def __init_subclass__(cls, **kw: Any) -> None:
         super().__init_subclass__(**kw)

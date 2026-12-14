@@ -1,13 +1,12 @@
 """Safety and operations: start token, exception, cost entry, feature status."""
 from __future__ import annotations
 
-from datetime import datetime
 from decimal import Decimal
 from typing import Annotated
 
 from pydantic import Field, StringConstraints, model_validator
 
-from rplat.schema.base import Model, Name, Record, Ref, Text, TimeNs, now
+from rplat.schema.base import Model, Name, Record, Ref, Text, TimeNs, UtcDatetime, now
 from rplat.schema.vocab import CostKind
 
 
@@ -72,7 +71,7 @@ class CostEntry(Record):
 class Proof(Model):
     evidence: Text  # PR, CI run, test name or bench runbook
     by: Ref("mem")
-    at: datetime = Field(default_factory=now)
+    at: UtcDatetime = Field(default_factory=now)
     session_id: Ref("ses") | None = None  # the bench session, for hardware-proven
 
 
