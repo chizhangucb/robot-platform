@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from rplat.slots import DataSource, SourceEpisode, SourceFrame, register
 
@@ -109,14 +110,41 @@ def provenance(twin_id: str, scene_digest: str, settings_digest: str) -> str:
     return f"sim:twin:{twin_id.strip()}:scene:{_digest(scene_digest, 'scene_digest')}:generator:{_digest(settings_digest, 'settings_digest')}"
 
 
-def _open(hz: float, clock: NsClock):
-    """A connected sim6 and a System 0 that has passed its motion gate. The caller stops and disconnects."""
+def _honour_scene(robot: Any, scene: Any) -> None:
+    """Write the twin scene's physics into the model the rollout will run. The arm's control rate owns the
+    integrator step, so ``physics.timestep_s`` is not copied over it. A missing or unusable value is refused."""
+    import mujoco
+
+    from rplat.adapters.robot._sim6_trials import SceneNotHonoured, _write, physics_keys
+
+    values = getattr(scene, "values", None)
+    if not isinstance(values, dict) and not hasattr(values, "keys"):
+        raise SimGenError("a twin scene is required, so the rollout runs that scene's physics")
+    for key in physics_keys():
+        if key == "physics.timestep_s":
+            continue
+        if key not in values:
+            raise SimGenError(f"the scene has no {key}, so the twin's physics cannot be run")
+        try:
+            _write(robot.model, key, values[key].value)
+        except SceneNotHonoured as e:
+            raise SimGenError(str(e)) from None
+    mujoco.mj_setConst(robot.model, robot.data)
+
+
+def _open(hz: float, clock: NsClock, scene: Any = None):
+    """A connected sim6 and a System 0 that has passed its motion gate. The caller stops and disconnects.
+
+    With a scene, the model runs that scene's physics before anything moves. Without one, it runs the asset.
+    """
     from rplat.adapters.robot.sim6 import Sim6Arm
     from rplat.safety.system0 import System0
     from rplat.slots import is_fake
     from rplat.station.limits import limits_from_profile, safety_profile
 
     robot = Sim6Arm(role=ROLE, control_hz=hz, clock=lambda: clock.ns / 1e9)
+    if scene is not None:
+        _honour_scene(robot, scene)
     if not is_fake(type(robot)):
         raise SimGenError("sim6 is not a fake: refusing to move it")
     robot.connect()
@@ -142,7 +170,7 @@ def _finite(xs: Sequence[float], what: str) -> tuple[float, ...]:
 
 
 def iter_rollouts(seeds: Sequence[int], *, steps: int, hz: float = HZ, shift_joint: str | None = None,
-                  shift_rad: float = 0.0) -> Iterator[Rolled]:
+                  shift_rad: float = 0.0, scene: Any = None) -> Iterator[Rolled]:
     """One scripted episode per seed, through System 0. The arm is closed when the iterator finishes or is closed."""
     from rplat.slots import PolicyInput
 
@@ -158,7 +186,7 @@ def iter_rollouts(seeds: Sequence[int], *, steps: int, hz: float = HZ, shift_joi
         return
     period = round(1e9 / hz)
     clock = NsClock(START_NS)
-    robot, s0 = _open(hz, clock)
+    robot, s0 = _open(hz, clock, scene)
     policy = _policy(hz)
     try:
         for n, seed in enumerate(clean):
@@ -190,7 +218,8 @@ def iter_rollouts(seeds: Sequence[int], *, steps: int, hz: float = HZ, shift_joi
             robot.disconnect()
 
 
-def replay_actions(initial_condition: dict, actions: Sequence[Sequence[float]], *, hz: float = HZ) -> Rolled:
+def replay_actions(initial_condition: dict, actions: Sequence[Sequence[float]], *, hz: float = HZ,
+                   scene: Any = None) -> Rolled:
     """Replay commanded actions from ``initial_condition`` through System 0. One episode, one seed or ball pose."""
     hz = _hz(hz)
     if not isinstance(initial_condition, dict):
@@ -199,7 +228,7 @@ def replay_actions(initial_condition: dict, actions: Sequence[Sequence[float]], 
         raise SimGenError("there are no actions to replay")
     period = round(1e9 / hz)
     clock = NsClock(START_NS)
-    robot, s0 = _open(hz, clock)
+    robot, s0 = _open(hz, clock, scene)
     try:
         s0.scene_reset(initial_condition)
         frames = []
@@ -252,7 +281,7 @@ class SimGenerator(DataSource):
                  shift_joint: str | None = None, shift_rad: float = 0.0,
                  twin_id: str = "tw_0000000000000001",
                  scene_digest: str = "ab" * 32, settings_digest: str = "cd" * 32,
-                 task: str = "ball_into_tray"):
+                 task: str = "ball_into_tray", scene: Any = None):
         self.count = _whole(count, "count", 0)
         self.steps = _whole(steps, "steps", 1)
         self.seed = _whole(seed, "seed", 0)
@@ -268,6 +297,7 @@ class SimGenerator(DataSource):
         if not isinstance(task, str) or not task.strip():
             raise SimGenError(f"task must be non-blank text, got {task!r}")
         self.task = task.strip()
+        self.scene = scene
 
     def episodes(self, limit: int) -> Iterator[SourceEpisode]:
         n = _whole(limit, "limit", 0)
@@ -276,6 +306,6 @@ class SimGenerator(DataSource):
             return
         seeds = [self.seed + i for i in range(n)]
         for rolled in iter_rollouts(seeds, steps=self.steps, hz=self.hz, shift_joint=self.shift_joint,
-                                    shift_rad=self.shift_rad):
+                                    shift_rad=self.shift_rad, scene=self.scene):
             yield _episode(rolled, twin_id=self.twin_id, scene_digest=self.scene_digest,
                            settings_digest=self.settings_digest, task=self.task)

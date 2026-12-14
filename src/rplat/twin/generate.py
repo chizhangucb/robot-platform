@@ -219,6 +219,17 @@ def _demo_token(ds: Any, session_ids: Sequence[str]) -> dict[str, str]:
     return token
 
 
+def _guard_demos(ds: Any, revision: Any, episode_ids: Sequence[str], token: Mapping[str, str]) -> None:
+    """Refuse when a real demo changed, or may no longer be trained on, since it was read."""
+    from rplat.data.revision import use_problem
+
+    _same_demos(ds, token)
+    for eid in episode_ids:
+        why = use_problem(ds, revision, eid)
+        if why:
+            raise GenerateRefused(why)
+
+
 def _same_demos(ds: Any, token: Mapping[str, str]) -> None:
     for sid, want in token.items():
         got = ds.raw_bytes(sid)[2]
@@ -269,6 +280,7 @@ def generate(ds: Any, revision: Any, scene: Any, state: Any, settings: Generator
         raise GenerateRefused("the assessed scene digest does not match the scene")
     view = training_view(ds, revision)  # checks on: a refused revision never becomes a demo set
     real = real_demo_actions(view)
+    demo_episodes = tuple(ep.id for ep in view.episodes if ep.source == "real")
     demo_sessions = sorted({ep.session_id for ep in view.episodes if ep.source == "real"})
     if not demo_sessions:
         raise GenerateRefused("no real demos in the training view")
@@ -277,7 +289,8 @@ def generate(ds: Any, revision: Any, scene: Any, state: Any, settings: Generator
     started = time.perf_counter()
     gen = SimGenerator(count=settings.count, steps=settings.steps, seed=settings.seed, hz=settings.hz,
                        shift_joint=settings.shift_joint, shift_rad=settings.shift_rad, twin_id=twin_id.strip(),
-                       scene_digest=assessment.scene_digest, settings_digest=digest, task=revision.task_id)
+                       scene_digest=assessment.scene_digest, settings_digest=digest, task=revision.task_id,
+                       scene=scene)
     episodes = list(gen.episodes(settings.count))
     elapsed = time.perf_counter() - started
     if len(episodes) != settings.count:
@@ -286,25 +299,37 @@ def generate(ds: Any, revision: Any, scene: Any, state: Any, settings: Generator
     compare_actions(generated_actions(episodes), real, mean_tol=settings.mean_tol_rad, std_tol=settings.std_tol_rad)
     if before_commit is not None:
         before_commit()
-    _same_demos(ds, token)
+    _guard_demos(ds, revision, demo_episodes, token)
     prov = provenance(twin_id.strip(), assessment.scene_digest, digest)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     draft = out_dir / f".twin-generate-{os.getpid()}.mcap"
     indexed = False
+    owned = False
     created = draft
     path = draft
     try:
-        session_id = _write_with_seeds(draft, episodes, seeds, workspace_id=revision.workspace_id,
-                                      station_id=station_id, snapshot_id=snapshot_id,
-                                      snapshot_digest=snapshot_digest, task_id=revision.task_id,
-                                      task_version=revision.task_version, twin_id=twin_id.strip(),
-                                      scene_digest=assessment.scene_digest, settings_digest=digest, hz=settings.hz,
-                                      provenance_text=prov)
+        if draft.exists():
+            raise GenerateRefused(f"{draft} already exists")
+        session_id, ids = _write_with_seeds(draft, episodes, seeds, workspace_id=revision.workspace_id,
+                                            station_id=station_id, snapshot_id=snapshot_id,
+                                            snapshot_digest=snapshot_digest, task_id=revision.task_id,
+                                            task_version=revision.task_version, twin_id=twin_id.strip(),
+                                            scene_digest=assessment.scene_digest, settings_digest=digest,
+                                            hz=settings.hz, provenance_text=prov)
+        owned = True
         hidden = out_dir / f".{session_id}.mcap"
         path = out_dir / f"{session_id}.mcap"
         if path.exists() or hidden.exists():
             raise GenerateRefused(f"{path} already exists")
+        # the demos can change while the session is being written; check again before anything is recorded
+        _guard_demos(ds, revision, demo_episodes, token)
+        drv = make_derivation(workspace_id=revision.workspace_id, operation="twin_generate", params={
+            "decision": DECISION, "settings": settings.to_dict(), "settings_digest": digest,
+            "twin_id": twin_id.strip(), "scene_digest": assessment.scene_digest, "provenance": prov,
+            "episode_ids": list(ids), "demo_revision": revision.id}, source_ids=tuple(demo_sessions),
+            source_digests=dict(token), output_id=session_id)
+        ds.meta.put(drv)
         os.replace(draft, hidden)
         created = hidden
         # the index names the published path; the bytes stay hidden until that row exists, so a crash
@@ -317,24 +342,18 @@ def generate(ds: Any, revision: Any, scene: Any, state: Any, settings: Generator
             raise GenerateRefused(f"indexed session {built.session.id} is not the file's {session_id}")
         ds.paths[session_id] = path
         ds.refresh()
-        ids = tuple(e.id for e in ds.index.episodes(session_id))
-        if len(ids) != settings.count:
-            raise GenerateRefused(f"indexed {len(ids)} episodes, wrote {settings.count}")
+        indexed_ids = tuple(e.id for e in ds.index.episodes(session_id))
+        if indexed_ids != tuple(ids):
+            raise GenerateRefused(f"indexed episodes {indexed_ids} are not the ones written")
         for e in ds.index.episodes(session_id):
             if e.source != "generated":
                 raise GenerateRefused(f"episode {e.id} was indexed as {e.source!r}, not generated")
             if e.rights.provenance != prov:
                 raise GenerateRefused(f"episode {e.id} provenance is {e.rights.provenance!r}, not the generator's")
-        drv = make_derivation(workspace_id=revision.workspace_id, operation="twin_generate", params={
-            "decision": DECISION, "settings": settings.to_dict(), "settings_digest": digest,
-            "twin_id": twin_id.strip(), "scene_digest": assessment.scene_digest, "provenance": prov,
-            "episode_ids": list(ids), "demo_revision": revision.id}, source_ids=tuple(demo_sessions),
-            source_digests=dict(token), output_id=session_id)
-        ds.meta.put(drv)
     except Exception:
-        if not indexed:
+        if owned and not indexed:
             created.unlink(missing_ok=True)
-        elif created.is_file() and created != path and not path.exists():
+        elif indexed and created.is_file() and created != path and not path.exists():
             os.replace(created, path)
         raise
     rate = (len(ids) / elapsed * 60.0) if elapsed > 0 else float("inf")
@@ -343,7 +362,7 @@ def generate(ds: Any, revision: Any, scene: Any, state: Any, settings: Generator
 
 
 def _write_with_seeds(path: Path, episodes: Sequence[Any], seeds: Sequence[int], *, provenance_text: str,
-                      **kw: Any) -> str:
+                      **kw: Any) -> tuple[str, tuple[str, ...]]:
     """Write one sealed session. Each episode's seed is in its initial condition.
 
     ``SourceEpisode`` is frozen, so the seed travels beside the episode instead of on it.
@@ -366,6 +385,7 @@ def _write_with_seeds(path: Path, episodes: Sequence[Any], seeds: Sequence[int],
     if path.exists():
         raise GenerateRefused(f"{path} already exists")
     w = SessionWriter(path, meta, clock_ns=clock)
+    ids: list[str] = []
     try:
         w.add_arm(ROLE, JOINTS, hz)
         for ep, seed in zip(episodes, seeds):
@@ -374,7 +394,9 @@ def _write_with_seeds(path: Path, episodes: Sequence[Any], seeds: Sequence[int],
             ic = {"seed": seed, "tags": [f"twin:{kw['twin_id']}", f"scene:{kw['scene_digest']}",
                                         f"generator:{kw['settings_digest']}"]}
             clock.t = start
-            w.begin_episode(new_id("ep"), source="generated", t_ns=start, task_id=kw["task_id"],
+            eid = new_id("ep")
+            ids.append(eid)
+            w.begin_episode(eid, source="generated", t_ns=start, task_id=kw["task_id"],
                             task_version=kw["task_version"], initial_condition=ic, provenance=provenance_text,
                             license=LICENSE, owner=OWNER, consent=CONSENT)
             state = [0.0] * len(JOINTS)
@@ -398,7 +420,7 @@ def _write_with_seeds(path: Path, episodes: Sequence[Any], seeds: Sequence[int],
         w.abandon()
         path.unlink(missing_ok=True)
         raise
-    return session_id
+    return session_id, tuple(ids)
 
 
 def record_reference(path: Path, *, workspace_id: str, station_id: str, snapshot_id: str, snapshot_digest: str,

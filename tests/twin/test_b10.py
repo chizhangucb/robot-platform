@@ -200,8 +200,8 @@ def test_a_seeded_failure_reproduces(rig):
     rig.ds.refresh()
     ep = rig.ds.index.episode(eid)
     from rplat.twin.reproduce import actions_of
-    actions = actions_of(ep, path, rig.ds.expected_sha256(_sid))
-    result = reproduce(rig.scene, rig.state, ep, actions, twin_id=rig.twin.id)
+    recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
+    result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz)
     assert result.reproduced is True
     assert result.replay_succeeded is False
     assert result.seed == FAIL_SEED
@@ -219,8 +219,8 @@ def test_a_success_labeled_as_failure_does_not_count(rig):
     rig.ds.paths[_sid] = path
     ep = rig.ds.index.episode(eid)
     from rplat.twin.reproduce import actions_of
-    actions = actions_of(ep, path, rig.ds.expected_sha256(_sid))
-    result = reproduce(rig.scene, rig.state, ep, actions, twin_id=rig.twin.id)
+    recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
+    result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz)
     assert result.reproduced is False
     assert "succeeded" in result.reason
 
@@ -234,9 +234,9 @@ def test_unknown_outcome_and_blank_condition_are_refused(rig):
     rig.ds.paths[_sid] = path
     ep = rig.ds.index.episode(eid)
     from rplat.twin.reproduce import actions_of
-    actions = actions_of(ep, path, rig.ds.expected_sha256(_sid))
+    recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
     with pytest.raises(ReproduceRefused, match="outcome is 'unknown'"):
-        reproduce(rig.scene, rig.state, ep, actions, twin_id=rig.twin.id)
+        reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz)
 
 
 def test_a_provenance_that_does_not_name_the_twin_is_refused():
@@ -268,6 +268,103 @@ def test_generated_restrictions_that_are_null_are_refused():
           "license": "internal", "owner": "rplat", "consent": "sim-generated", "restrictions": None}
     with pytest.raises(SessionError, match="restrictions"):
         _episode_rights(sd, "generated", "sim", "ep_x")
+
+
+def test_a_preexisting_draft_is_not_deleted(rig):
+    import os
+    out = rig.home / "sessions"
+    out.mkdir()
+    draft = out / f".twin-generate-{os.getpid()}.mcap"
+    draft.write_bytes(b"another invocation owns this file")
+    with pytest.raises(GenerateRefused, match="already exists"):
+        _gen(rig)
+    assert draft.exists()
+    assert draft.read_bytes() == b"another invocation owns this file"
+
+
+def test_a_derivation_failure_leaves_no_published_session(rig, monkeypatch):
+    from rplat.schema import Derivation
+    put = rig.ds.meta.put
+
+    def deny(record):
+        if isinstance(record, Derivation) and record.operation == "twin_generate":
+            raise PermissionError("injected derivation write denied")
+        return put(record)
+
+    monkeypatch.setattr(rig.ds.meta, "put", deny)
+    with pytest.raises(PermissionError, match="write denied"):
+        _gen(rig)
+    generated = [e for e in rig.ds.index.episodes() if e.source == "generated"]
+    assert list((rig.home / "sessions").glob("*.mcap")) == []
+    assert generated == []
+    assert rig.ds.meta.find(Derivation, operation="twin_generate") == []
+
+
+def test_a_demo_flagged_invalid_before_commit_is_refused(rig):
+    eid = rig.rev.episode_ids[0]
+
+    def invalidate():
+        rig.ds.index.add_label(eid, "validity_flag", "invalid")
+
+    with pytest.raises(GenerateRefused, match="flagged invalid"):
+        _gen(rig, before_commit=invalidate)
+    assert list((rig.home / "sessions").glob("*.mcap")) == []
+
+
+def test_a_demo_changed_during_the_write_is_refused(rig, monkeypatch):
+    import rplat.twin.generate as mod
+    write = mod._write_with_seeds
+
+    def change_after_write(*args, **kwargs):
+        out = write(*args, **kwargs)
+        demo = rig.home / "real.mcap"
+        demo.chmod(0o644)
+        demo.write_bytes(demo.read_bytes() + b"changed during output write")
+        return out
+
+    monkeypatch.setattr(mod, "_write_with_seeds", change_after_write)
+    with pytest.raises(GenerateRefused, match="changed after it was read"):
+        _gen(rig)
+    assert list((rig.home / "sessions").glob("*.mcap")) == []
+
+
+def test_replay_uses_the_recorded_rate(rig):
+    path = rig.home / "failure25hz.mcap"
+    _sid, eid, _ball, succeeded = record_failure(
+        path, workspace_id=rig.ws, station_id=rig.station.id, snapshot_id=rig.snap.id,
+        snapshot_digest=rig.snap.digest, task_id=rig.task, seed=0, steps=FULL_STEPS, hz=25)
+    assert succeeded is False
+    rig.ds.index.ingest(path, raw_log_key=str(path.resolve()))
+    rig.ds.index.set_outcome(eid, "failure")
+    rig.ds.paths[_sid] = path
+    ep = rig.ds.index.episode(eid)
+    from rplat.twin.reproduce import actions_of
+    recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
+    assert recorded.hz == pytest.approx(25.0)
+    result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz)
+    assert result.reproduced is True
+    assert result.replay_succeeded is False
+
+
+def test_generation_runs_the_assessed_scene_physics(rig, monkeypatch):
+    from b08_helpers import run_all
+
+    from rplat.adapters.data_source import sim_generator
+    target = float(rig.scene.values["physics.ball.mass_kg"].value) * 2
+    rig.scene = rig.scene.with_value("physics.ball.mass_kg", target, "identified", "review-fit")
+    rig.state = TwinState()
+    run_all(rig.scene, rig.state, image=True)
+    used = []
+    open_sim = sim_generator._open
+
+    def observe(*args, **kwargs):
+        robot, s0 = open_sim(*args, **kwargs)
+        used.append(float(robot.model.body_mass[robot.model.body("ball").id]))
+        return robot, s0
+
+    monkeypatch.setattr(sim_generator, "_open", observe)
+    _gen(rig)
+    assert used == [target]
 
 
 def test_generated_without_provenance_is_not_indexed(tmp_path):
