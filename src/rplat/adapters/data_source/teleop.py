@@ -71,15 +71,20 @@ class TeleopDataSource(DataSource):
             rd = SessionReader(path)
             if not rd.sealed:
                 raise ValueError(f"{path}: not sealed, so not read as a data source")
-            spans = episode_spans(rd.events())
+            events = rd.events()
+            if any(e["type"] == "record_failed" for e in events):
+                raise ValueError(f"{path}: its recording failed, so it is not read as a data source")
+            spans = episode_spans(events)
             by_ep: dict[str, list] = {}
             for fr in rd.frames():
                 if fr.episode_id is not None:
                     by_ep.setdefault(fr.episode_id, []).append(fr)
             for ep_id, sp in sorted(spans.items(), key=lambda kv: kv[1]["start"]):
                 frames = by_ep.get(ep_id)
-                if sp["commit"] is None or not frames:
+                if sp["commit"] is None:
                     continue  # an episode without a commit is not complete
+                if not frames:
+                    raise ValueError(f"{path}: episode {ep_id} has a commit but no control steps")
                 arm = frames[0].arm
                 states = [(m.log_time_ns, tuple(m.data["position"])) for m in rd.messages([joint_topic(arm)])]
                 times = [x[0] for x in states]
@@ -87,13 +92,13 @@ class TeleopDataSource(DataSource):
                 for fr in sorted(frames, key=lambda f: f.log_time_ns):
                     i = bisect.bisect_right(times, fr.log_time_ns) - 1
                     if i < 0:
-                        continue
+                        raise ValueError(f"{path}: episode {ep_id} step {fr.step} has no joint state before it")
                     out.append(SourceFrame(time_ns=fr.log_time_ns,
                                            observations={f"{arm}/joint_states": np.asarray(states[i][1],
                                                                                                 dtype="float32")},
                                            control_source=fr.control_source, action=tuple(fr.commanded)))
                 if len({f.time_ns for f in out}) != len(out):
-                    continue
+                    raise ValueError(f"{path}: episode {ep_id} repeats a capture time")
                 joints = rd.streams()
                 names = next((s.names for s in joints if s.topic == joint_topic(arm)), ())
                 yield SourceEpisode(source=sp["start_data"].get("source", "sim"), frames=tuple(out),

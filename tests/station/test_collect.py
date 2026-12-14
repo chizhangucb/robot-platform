@@ -448,3 +448,43 @@ def test_bad_options_are_refused(tmp_path, kw):
     base = {"episodes": 1, "workspace_id": snap.LOCAL_WORKSPACE_ID, "allow_fakes": True, "teleop": "sim_leader"}
     with pytest.raises(ValueError):
         collect_sim_session(p, SimWiring(control_hz=50.0), **{**base, **kw})
+
+
+# ---------------------------------------------------------------- self-check: cleanup and the data source
+
+def test_a_refused_setup_leaves_no_session_file_and_no_live_sim(tmp_path):
+    from rplat.station.executor import LoadRefused
+
+    p = Platform.ephemeral(tmp_path / "home")
+    with pytest.raises(LoadRefused):
+        collect_sim_session(p, SimWiring(control_hz=50.0), teleop="sim_leader", episodes=1, steps_per_call=2,
+                            horizon=2, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, sim_time=True,
+                            threaded=False)
+    assert list((p.home / "sessions").glob("*.mcap")) == []
+
+
+def test_the_data_source_reads_a_committed_teleop_session_with_human_frames(tmp_path):
+    from rplat.adapters.data_source.teleop import TeleopDataSource
+
+    p, r = collect(tmp_path, episodes=1)
+    (ep,) = list(TeleopDataSource(sessions=[r.path]).episodes(5))
+    assert ep.rights["license"] and r.session_id in ep.rights["origin"]
+    assert {f.control_source for f in ep.frames} <= {"human", "scripted_skill"} and "human" in {
+        f.control_source for f in ep.frames}
+    assert all(f.action is not None and len(f.action) == len(ep.action_names) for f in ep.frames)
+
+
+def test_the_data_source_refuses_a_session_whose_recording_failed(tmp_path):
+    from rplat.adapters.data_source.teleop import TeleopDataSource
+    from rplat.data.session import SessionMeta, SessionWriter
+    from rplat.schema import new_id
+
+    path = tmp_path / "bad.mcap"
+    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
+                       snapshot_id=new_id("snap"), snapshot_digest="0" * 64, mode="teleop", planner_adapter="none",
+                       started_at_ns=1)
+    w = SessionWriter(path, meta)
+    w.event("record_failed", {"part": "joint_states", "error": "disk full"})
+    w.close()
+    with pytest.raises(ValueError, match="failed"):
+        list(TeleopDataSource(sessions=[path]).episodes(1))

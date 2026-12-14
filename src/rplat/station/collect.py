@@ -255,52 +255,69 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
     clock: RealClock | SimClock = SimClock() if sim_time else RealClock()
     now_ns = lambda: clock.mono_ns() + clock.offset_ns  # noqa: E731
     rate = float(expected.control_hz)
-    sim = SimStation(wiring, allow_fakes, clock=clock.seconds).open()
-    robot, sensors = sim.robot, sim.sensors
-    limits = limits_from_profile(expected.safety_profile, robot.equipment())
-    task = ensure_task(meta, workspace_id)
-    arm = robot.equipment().arms[0]
-    role = arm.role
-    if isinstance(teleop, str):
-        kw = {"arm": role, "clock_ns": now_ns, **dict(device_kwargs or {})}
-        if teleop == "scripted_expert":
-            kw["truth"] = robot.truth  # the expert reads simulator truth inside its own adapter, nowhere else
-        device = slots.create("teleop", teleop, **kw)
-    else:
-        device = teleop
-    device.connect()
-    driver = TeleopDriver(device, arm=role, joints=[j.name for j in arm.joints], horizon=horizon, dt=1.0 / rate,
-                          clock_ns=now_ns, stall_s=stall_s)
-    ck = teleop_checkpoint(driver, name, steps_per_call, task_id=task.id, workspace_id=workspace_id)
-    session_id = new_id("ses")
-    path = platform.home / "sessions" / f"{session_id}.mcap"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    smeta = SessionMeta(session_id=session_id, workspace_id=workspace_id, station_id=station.id,
-                        snapshot_id=expected.id, snapshot_digest=expected.digest, mode="teleop",
-                        planner_adapter="none", started_at_ns=now_ns())
-    writer = SessionWriter(path, smeta, clock_ns=now_ns)
-    out = CollectResult(session_id, str(path), station.id, expected.id, name, rate, enrolled=enrolled)
-    holder: dict[str, ControlLoop] = {}
-    kw2: dict[str, Any] = {} if clock.real else {"clock_ns": clock.mono_ns}
-    s0 = System0(robot, limits, station_id=station.id, workspace_id=workspace_id, session_id=session_id,
-                 on_event=lambda e: holder["loop"].on_system0_event(e) if "loop" in holder else None, **kw2)
-    settings = LoopSettings(rate_hz=rate, steps_per_call=steps_per_call, episode_s=episode_s, auto_home=auto_home)
+    sim, device, writer, path = None, None, None, None
+    try:  # whatever fails while building (a refused loop, a bad device) leaves no live sim and no session file
+        sim = SimStation(wiring, allow_fakes, clock=clock.seconds).open()
+        robot, sensors = sim.robot, sim.sensors
+        limits = limits_from_profile(expected.safety_profile, robot.equipment())
+        task = ensure_task(meta, workspace_id)
+        arm = robot.equipment().arms[0]
+        role = arm.role
+        if isinstance(teleop, str):
+            kw = {"arm": role, "clock_ns": now_ns, **dict(device_kwargs or {})}
+            if teleop == "scripted_expert":
+                kw["truth"] = robot.truth  # the expert reads simulator truth inside its own adapter, nowhere else
+            device = slots.create("teleop", teleop, **kw)
+        else:
+            device = teleop
+        device.connect()
+        driver = TeleopDriver(device, arm=role, joints=[j.name for j in arm.joints], horizon=horizon, dt=1.0 / rate,
+                              clock_ns=now_ns, stall_s=stall_s)
+        ck = teleop_checkpoint(driver, name, steps_per_call, task_id=task.id, workspace_id=workspace_id)
+        session_id = new_id("ses")
+        path = platform.home / "sessions" / f"{session_id}.mcap"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        smeta = SessionMeta(session_id=session_id, workspace_id=workspace_id, station_id=station.id,
+                            snapshot_id=expected.id, snapshot_digest=expected.digest, mode="teleop",
+                            planner_adapter="none", started_at_ns=now_ns())
+        writer = SessionWriter(path, smeta, clock_ns=now_ns)
+        out = CollectResult(session_id, str(path), station.id, expected.id, name, rate, enrolled=enrolled)
+        holder: dict[str, ControlLoop] = {}
+        kw2: dict[str, Any] = {} if clock.real else {"clock_ns": clock.mono_ns}
+        s0 = System0(robot, limits, station_id=station.id, workspace_id=workspace_id, session_id=session_id,
+                     on_event=lambda e: holder["loop"].on_system0_event(e) if "loop" in holder else None, **kw2)
+        settings = LoopSettings(rate_hz=rate, steps_per_call=steps_per_call, episode_s=episode_s, auto_home=auto_home)
 
-    def where() -> dict[str, list[float]]:
-        t = robot.truth()
-        return {"ball": t["ball_pos"], "tray": t["tray_pos"]}
+        def where() -> dict[str, list[float]]:
+            t = robot.truth()
+            return {"ball": t["ball_pos"], "tray": t["tray_pos"]}
 
-    loop = ControlLoop(robot=robot, system0=s0, policy=driver, writer=writer, profile=expected.safety_profile,
-                       settings=settings, clock=clock, checkpoint=ck, sensors=sensors, instruction=task.instruction,
-                       threaded=threaded, control_source="human", record_checkpoint=False, placement=where,
-                       tick_guard=driver.guard)
-    holder["loop"] = loop
-    start = [x for r, x in zip(limits.joint_order, loop.start_pose.pose) if r.startswith(f"{role}/")]
-    idx = Index(platform.home / "index")
-    plan: list[tuple[float, float]] = []
-    if placement == "spread":
-        before = [e for e in idx.episodes() if e.station_id == station.id and e.source == "sim"]
-        plan = Coverage.from_episodes(before, grid).next_placements(episodes)
+        loop = ControlLoop(robot=robot, system0=s0, policy=driver, writer=writer, profile=expected.safety_profile,
+                           settings=settings, clock=clock, checkpoint=ck, sensors=sensors, instruction=task.instruction,
+                           threaded=threaded, control_source="human", record_checkpoint=False, placement=where,
+                           tick_guard=driver.guard)
+        holder["loop"] = loop
+        start = [x for r, x in zip(limits.joint_order, loop.start_pose.pose) if r.startswith(f"{role}/")]
+        idx = Index(platform.home / "index")
+        plan: list[tuple[float, float]] = []
+        if placement == "spread":
+            before = [e for e in idx.episodes() if e.station_id == station.id and e.source == "sim"]
+            plan = Coverage.from_episodes(before, grid).next_placements(episodes)
+    except BaseException:
+        if device is not None:
+            try:
+                device.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:  # noqa: BLE001
+                pass
+            path.unlink(missing_ok=True)  # no episode was run: nothing to keep
+        if sim is not None:
+            sim.close()
+        raise
     try:
         loop.setup()
         for i in range(episodes):
