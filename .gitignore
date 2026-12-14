@@ -4,3 +4,9 @@ __pycache__/
 .pytest_cache/
 /.rplat/
 *.egg-info/
+.env
+.env.*
+!.env.example
+HANDOFF.md
+.wrangler/
+supabase/.temp/
