@@ -343,29 +343,55 @@ class ControlLoop:
         return buf.getvalue()
 
     def _record_chunks(self) -> list[Any]:
-        """Record every reply that came back since the last call: its chunk and predicted futures. Returns the
-        calls recorded."""
+        """Record every reply back and not yet recorded: its chunk and predicted futures (ADR 0011). A reply is
+        marked recorded only once every part is in the file; a part that fails leaves it pending (the parts
+        written stay written, never twice) and the next call tries again. Also records the executor's
+        bookkeeping problems. Returns the calls recorded now."""
+        self._record_problems()
         out = []
         for c in self.executor.arrived():
             if c.chunk is None:
+                self.executor.mark_recorded(c)  # a failed call: nothing to write (its error holds the loop)
                 continue
+            try:
+                self._write_reply(c)
+            except SealedError:
+                raise
+            except Exception as e:  # noqa: BLE001 (kept pending: the next flush and the close flush retry)
+                c.record_error = f"{type(e).__name__}: {e}"
+                continue
+            self.executor.mark_recorded(c)
             out.append(c)
             self._episode_calls.append(c.call_id)
-            ch = c.chunk
+        return out
+
+    def _write_reply(self, c: Any) -> None:
+        ch = c.chunk
+        if "chunk" not in c.written:
             self.w.chunk(c.response_ns, policy_call_id=c.call_id, checkpoint_id=self.checkpoint.id,
                          names=list(ch.names), horizon=ch.horizon, dt=ch.dt, data=list(ch.data),
                          request_ns=c.request_ns, obs_capture_ns=c.obs_ns,
                          observations=[r for r in c.consumed if r[2] >= 0])
-            # predicted futures under the same call (ADR 0011); the executor refused any it cannot record
-            ps = ch.predicted_states
-            if ps is not None:
-                self.w.predicted_states(c.response_ns, policy_call_id=c.call_id, names=list(ps.names),
-                                        horizon=ps.horizon, dt=ps.dt, data=list(ps.data), obs_capture_ns=c.obs_ns)
-            for f in ch.predicted_frames:
+            c.written.add("chunk")
+        ps = ch.predicted_states
+        if ps is not None and "states" not in c.written:
+            self.w.predicted_states(c.response_ns, policy_call_id=c.call_id, names=list(ps.names),
+                                    horizon=ps.horizon, dt=ps.dt, data=list(ps.data), obs_capture_ns=c.obs_ns)
+            c.written.add("states")
+        for n, f in enumerate(ch.predicted_frames):
+            if f"frame{n}" not in c.written:
                 self.w.predicted_frame(f.role, c.response_ns, policy_call_id=c.call_id, offset=f.offset,
                                        dt=f.dt if f.dt is not None else ch.dt, image=f.data,
                                        obs_capture_ns=c.obs_ns, format=f.format)
-        return out
+                c.written.add(f"frame{n}")
+
+    def _record_problems(self) -> None:
+        for prob in self.executor.problems():
+            self._event("policy_call_problem", prob)
+        now = self._now()
+        for c in self.executor.abandoned():
+            self._event("call_abandoned", {"policy_call_id": c.call_id, "request_ns": c.request_ns,
+                                           "waited_s": (now - c.request_ns) / 1e9})
 
     # ------------------------------------------------------------ one tick
 
@@ -461,11 +487,13 @@ class ControlLoop:
         self._episodes += 1
         result = EpisodeResult(None, index, "aborted")
         self._flush_calls()  # replies of the episode before: recorded before the reset drops them
-        if st.warm_up:
-            self._warm_up(index)  # ends with the policy reset
-        else:
-            self.executor.reset()
-        self._flush_calls(wait=False)  # a reply that finished during the reset's own wait
+        try:
+            if st.warm_up:
+                self._warm_up(index)  # ends with the policy reset
+            else:
+                self.executor.reset()
+        finally:
+            self._flush_calls(wait=False)  # a reply that finished during the reset's wait; an abandoned call
         self.observer.reset()
         self._gate_pending, self._sent_calls, self._sent_late = True, set(), 0
 
@@ -497,6 +525,7 @@ class ControlLoop:
             while True:
                 t_sched = t0 + k * period
                 clock.sleep_until(t_sched)
+                self.executor.check()  # a dead policy worker stops the episode here (held), never goes unseen
                 now = clock.mono_ns()
                 self._step = first_step + k
                 if first is not None and not episode_open:
@@ -625,31 +654,38 @@ class ControlLoop:
             "system0_ms": _percentiles(list(self._s0_cost)), "sent_late": self._sent_late}, episode_id=None)
         self._step += 1
 
-    def _flush_calls(self, *, wait: bool = True, reason: str = "replied after its episode") -> None:
+    def _flush_calls(self, *, wait: bool = True, final: bool = False,
+                     reason: str = "replied after its episode") -> None:
         """Record every reply not yet recorded (chunk and futures), and mark each as not executed
         (``chunk_unused``). With ``wait``, first wait for a call still running. Runs again after any later wait
         (the reset's, the worker's on close), so a reply that finishes at any point before close returns is
-        recorded."""
+        recorded. With ``final`` (the last flush before the file seals), a reply that still cannot be recorded
+        gets a ``record_failed`` event with its error."""
         try:
             if wait:
                 self.executor.wait(self.settings.first_call_timeout_s)
             for c in self._record_chunks():
                 self._event("chunk_unused", {"policy_call_id": c.call_id, "reason": reason})
+            if final:
+                for c in self.executor.arrived():
+                    self._event("record_failed", {"policy_call_id": c.call_id, "error": c.record_error})
+                    self.executor.mark_recorded(c)  # given up on, explicitly
         except SealedError:
             pass  # the file is already closed: nothing more can be recorded
         finally:
             self._episode_calls = []
 
     def close(self) -> None:
-        """Record any reply still outstanding, stop the policy worker (it waits for a call in flight), then
-        record whatever finished during that wait."""
+        """Record any reply still outstanding, stop the policy worker (it waits for a call in flight, and gives
+        up on one that hangs: ``call_abandoned``), then record whatever finished during that wait. Never raises
+        for a reply it cannot record: that is a ``record_failed`` event."""
         try:
             self._flush_calls()
         finally:
             try:
                 self.executor.close()
             finally:
-                self._flush_calls(wait=False)
+                self._flush_calls(wait=False, final=True)
 
 
 # ---------------------------------------------------------------- jitter from the file

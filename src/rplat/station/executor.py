@@ -41,6 +41,7 @@ reply from the episode before is thrown away.
 """
 from __future__ import annotations
 
+import logging
 import math
 import queue
 import threading
@@ -54,6 +55,8 @@ import numpy as np
 
 from rplat.schema import ActionChunk, new_id
 from rplat.slots import PolicyInput, check_input
+
+log = logging.getLogger(__name__)
 
 
 class PolicyError(RuntimeError):
@@ -220,7 +223,10 @@ class Call:
     chunk: ActionChunk | None = None
     error: str | None = None
     stale_reported: bool = False
-    recorded: bool = False
+    recorded: bool = False  # set by ``mark_recorded`` only once every part of the reply is in the session file
+    written: set[str] = field(default_factory=set)  # parts already in the file, so a retry never writes one twice
+    record_error: str | None = None  # the last recording failure, kept while the reply stays pending
+    abandoned: bool = False  # given up on at close or reset: a reply that comes back later is dropped and logged
 
 
 @dataclass(frozen=True)
@@ -264,6 +270,9 @@ class ChunkExecutor:
         self._current: Call | None = None  # the chunk running now
         self._ticks_on_current = 0
         self._in_flight: Call | None = None  # the one call outstanding: idle means this is None, nothing else
+        self._problems: list[dict[str, Any]] = []  # bookkeeping failures for the loop to record as events
+        self._abandoned: list[Call] = []  # calls given up on, for the loop to record before the file seals
+        self._closed = False
         self._jobs: queue.Queue = queue.Queue(maxsize=1)
         self._worker: threading.Thread | None = None
         if threaded:
@@ -272,22 +281,55 @@ class ChunkExecutor:
 
     # ------------------------------------------------------------ calls
 
+    def _problem(self, what: str, call: Call, e: BaseException) -> None:
+        with self._lock:
+            self._problems.append({"what": what, "policy_call_id": call.call_id, "error": f"{type(e).__name__}: {e}"})
+
+    def problems(self) -> list[dict[str, Any]]:
+        """Bookkeeping failures since the last time this was asked (latency, clock, worker), to record as events."""
+        with self._lock:
+            out, self._problems = self._problems, []
+            return out
+
     def _run(self, call: Call, inp: PolicyInput) -> None:
+        """One call, start to finish. Whatever fails (the policy, the latency source, the clock, anything else),
+        the reply is saved and handed over and ``_in_flight`` is cleared: the finally always runs."""
+        chunk = None
         try:
-            chunk = self.policy.infer(inp)
-            self._check(chunk)
-        except Exception as e:  # noqa: BLE001 (a failing policy is reported to the loop, which holds)
-            call.error = f"{type(e).__name__}: {e}"
-            chunk = None
-        lat = self._sim_latency(call.index) if callable(self._sim_latency) else self._sim_latency
-        call.response_ns = max(self._clock(), call.request_ns + round(float(lat) * 1e9))
-        call.chunk = chunk
-        with self._done:
-            if call.generation == self._gen:
-                self._calls.append(call)
-            if self._in_flight is call:
-                self._in_flight = None
-            self._done.notify_all()
+            try:
+                chunk = self.policy.infer(inp)
+                self._check(chunk)
+            except Exception as e:  # noqa: BLE001 (a failing policy is reported to the loop, which holds)
+                call.error = f"{type(e).__name__}: {e}"
+                chunk = None
+            lat_ns = 0
+            try:
+                lat = self._sim_latency(call.index) if callable(self._sim_latency) else self._sim_latency
+                lat_ns = round(float(lat) * 1e9)
+            except Exception as e:  # noqa: BLE001
+                self._problem("latency", call, e)
+            try:
+                now = self._clock()
+            except Exception as e:  # noqa: BLE001
+                self._problem("clock", call, e)
+                now = call.request_ns
+            call.response_ns = max(now, call.request_ns + lat_ns)
+            call.chunk = chunk
+        except BaseException as e:
+            if call.error is None and call.chunk is None:
+                call.error = f"{type(e).__name__}: {e}"
+            self._problem("worker", call, e)
+            raise
+        finally:
+            with self._done:
+                if call.abandoned:
+                    log.warning("policy call %s came back after it was abandoned: its reply is dropped",
+                                call.call_id)
+                elif call.generation == self._gen:
+                    self._calls.append(call)
+                if self._in_flight is call:
+                    self._in_flight = None
+                self._done.notify_all()
 
     def _check(self, chunk: Any) -> None:
         if not isinstance(chunk, ActionChunk):
@@ -315,7 +357,16 @@ class ChunkExecutor:
             job = self._jobs.get()
             if job is None:
                 return
-            self._run(*job)
+            try:
+                self._run(*job)
+            except BaseException:  # noqa: BLE001 (recorded as a problem in _run; the worker keeps serving)
+                pass
+
+    def check(self) -> None:
+        """Raise ``PolicyError`` if the policy worker has stopped while the executor is open (the loop checks this
+        every tick and holds)."""
+        if self._threaded and not self._closed and (self._worker is None or not self._worker.is_alive()):
+            raise PolicyError("the policy worker stopped")
 
     def request(self, inp: PolicyInput, *, obs_ns: int, anchor: np.ndarray,
                 consumed: tuple[tuple[str, int, int], ...], t_row0_ns: int | None = None) -> Call:
@@ -337,14 +388,31 @@ class ChunkExecutor:
         return self._in_flight is not None
 
     def arrived(self) -> list[Call]:
-        """Calls that came back since the last time this was asked (to record their chunks): this episode's, and
-        any a reset forgot before they were recorded."""
+        """Calls back and not yet recorded: this episode's, and any a reset forgot before they were recorded. A
+        call stays here until ``mark_recorded``, so a recording that fails is tried again."""
         with self._lock:
-            out = self._dropped + [c for c in self._calls if not c.recorded]
-            self._dropped = []
-            for c in out:
-                c.recorded = True
+            self._dropped = [c for c in self._dropped if not c.recorded]
+            return self._dropped + [c for c in self._calls if not c.recorded]
+
+    def mark_recorded(self, call: Call) -> None:
+        """Every part of the reply is in the session file."""
+        with self._lock:
+            call.recorded = True
+            call.record_error = None
+
+    def abandoned(self) -> list[Call]:
+        """Calls given up on since the last time this was asked (close or reset timed out), to record."""
+        with self._lock:
+            out, self._abandoned = self._abandoned, []
             return out
+
+    def _abandon(self) -> Call | None:
+        """Give up on the call in flight, if any. Caller holds the lock."""
+        c = self._in_flight
+        if c is not None and not c.abandoned:
+            c.abandoned = True
+            self._abandoned.append(c)
+        return c
 
     def wait(self, timeout_s: float) -> bool:
         """Wait until no call is outstanding. False on timeout."""
@@ -412,9 +480,11 @@ class ChunkExecutor:
     # ------------------------------------------------------------ episodes
 
     def reset(self) -> None:
-        """Before every episode: wait for a call in flight, reset the policy, forget every chunk."""
+        """Before every episode: wait for a call in flight, reset the policy, forget every chunk. A call still
+        running after the reset timeout is abandoned (``abandoned``) and the reset refused."""
         with self._done:
             if not self._done.wait_for(lambda: self._in_flight is None, self._reset_timeout):
+                self._abandon()
                 raise PolicyError(f"a policy call did not finish within {self._reset_timeout} s: the policy cannot "
                                   "be reset, so the next episode does not start")
             self._gen += 1
@@ -425,6 +495,8 @@ class ChunkExecutor:
     def warm_up(self, inp: PolicyInput) -> float:
         """One call whose result is thrown away (lazy loads, compilation), then a reset. Returns its seconds."""
         if not self.wait(self._reset_timeout):
+            with self._lock:
+                self._abandon()
             raise PolicyError(f"a policy call did not finish within {self._reset_timeout} s: no warm-up")
         t0 = time.perf_counter()
         try:
@@ -436,9 +508,17 @@ class ChunkExecutor:
         return took
 
     def close(self) -> None:
-        """Wait for a call in flight (up to the reset timeout), then stop the worker. A reply that finishes during
-        the wait is in ``arrived`` after this returns."""
+        """Wait for a call in flight (up to the reset timeout), then stop the worker. Never blocks forever on a hung
+        policy: a call still running after the wait is abandoned (``abandoned``, for the loop to record before the
+        file seals), and its reply, if it ever comes, is dropped and logged. A reply that finishes during the wait
+        is in ``arrived`` after this returns."""
+        self._closed = True
         if self._worker is not None and self._worker.is_alive():
             self.wait(self._reset_timeout)
-            self._jobs.put(None)
+            try:
+                self._jobs.put(None, timeout=self._reset_timeout)
+            except queue.Full:
+                pass
             self._worker.join(timeout=self._reset_timeout)
+        with self._lock:
+            self._abandon()
