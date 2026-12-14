@@ -129,6 +129,32 @@ class _Twin:
         return rec
 
 
+def _check_sysid_evidence(t: _Twin, scene, ev: dict) -> None:
+    """Contact evidence written by `twin calibrate` is the held-out predictions of one fit, good for one scene. It names
+    that scene (``scene_digest``) and the fit (``run_id``), and is accepted only against exactly that scene and the fit
+    saved next to it, with the saved numbers. Change the scene after calibrating (measure again, edit a value) and the
+    evidence is stale: calibrate again. Evidence with neither key is the caller's own (hand-written predictions and
+    observations), judged as given, as before."""
+    from rplat.twin import sysid
+    from rplat.twin.gates import GateError
+
+    if "scene_digest" not in ev and "run_id" not in ev:
+        return
+    if not isinstance(ev.get("scene_digest"), str) or not isinstance(ev.get("run_id"), str):
+        raise GateError("calibration evidence names both scene_digest and run_id")
+    if ev["scene_digest"] != scene.digest():
+        raise GateError(f"stale contact evidence: computed on scene {ev['scene_digest'][:12]}, the scene is now "
+                        f"{scene.digest()[:12]}; run `rplat twin calibrate {t.name}` again")
+    try:
+        saved = sysid.SysIdResult.from_json((t.dir / "sysid.json").read_text(encoding="utf-8"))
+    except (OSError, sysid.SysIdError) as e:
+        raise GateError(f"no usable saved fit next to the scene ({e}); run `rplat twin calibrate {t.name}`") from None
+    if saved.run_id != ev["run_id"] or not saved.usable:
+        raise GateError(f"contact evidence is from fit {ev['run_id']}, not the saved usable fit {saved.run_id}")
+    if (list(saved.heldout_predicted), list(saved.heldout_observed)) != (list(ev.get("predicted", [])), list(ev.get("observed", []))):
+        raise GateError("contact evidence does not hold the saved fit's held-out numbers")
+
+
 def _status(t: _Twin) -> dict:
     from rplat.twin import fidelity as fid
 
@@ -211,6 +237,7 @@ def register(app: typer.Typer) -> None:
             if name == "geometry":
                 res = gates.geometry_gate(scene, ev["reference"], ev["tolerance"])
             elif name == "contact":
+                _check_sysid_evidence(t, scene, ev)
                 res = gates.contact_gate(scene, ev["predicted"], ev["observed"], ev["tolerance"])
             else:
                 if not isinstance(ev["views"], dict) or not all(isinstance(p, dict) for p in ev["views"].values()):
@@ -272,7 +299,7 @@ def register(app: typer.Typer) -> None:
             (t.dir / "sysid.json").write_text(res.to_json(), encoding="utf-8")
             (t.dir / "contact_evidence.json").write_text(json.dumps(
                 {"predicted": list(res.heldout_predicted), "observed": list(res.heldout_observed),
-                 "tolerance": res.tolerance}, indent=2, allow_nan=False), encoding="utf-8")
+                 "tolerance": res.tolerance, "scene_digest": fitted.digest(), "run_id": res.run_id}, indent=2, allow_nan=False), encoding="utf-8")
             report.update(written=True, contact=gate.text())
         text = res.text() + f"\nelapsed {res.elapsed_s:.1f} s"
         if report["written"]:

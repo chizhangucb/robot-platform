@@ -195,6 +195,8 @@ class SysIdResult:
     max_evals: int
     restarts: int
     max_corr: tuple[float, ...]  # per parameter: its largest absolute correlation with another fitted parameter
+    starts_ok: int  # how many of the ``restarts + 1`` starts (the scene's own plus the random ones) finished
+    failures: tuple[str, ...]  # why each failed start, or failed probe, failed (an unstable sim under extreme values)
     elapsed_s: float = 0.0
 
     def __post_init__(self) -> None:
@@ -226,6 +228,14 @@ class SysIdResult:
         object.__setattr__(self, "noise_floor", nf)
         object.__setattr__(self, "max_evals", me)
         object.__setattr__(self, "restarts", rs)
+        ok = whole(self.starts_ok)
+        if ok is None or not 1 <= ok <= rs + 1:
+            raise SysIdError(f"starts_ok must be from 1 to {rs + 1}, got {self.starts_ok!r}")
+        if isinstance(self.failures, (str, bytes)) or not all(isinstance(f, str) for f in self.failures) \
+                or len(self.failures) < rs + 1 - ok:
+            raise SysIdError("failures must list a reason for every failed start")
+        object.__setattr__(self, "starts_ok", ok)
+        object.__setattr__(self, "failures", tuple(self.failures))
         for p, x in zip(self.params, self.fitted):
             if not p.lower <= x <= p.upper:
                 raise SysIdError(f"fitted {p.name} = {x!r} is outside its bounds {p.lower}..{p.upper}")
@@ -326,6 +336,9 @@ class SysIdResult:
         out = [f"{k} is {s}" for k, s in self.statuses.items() if s != "ok"]
         if not self.converged:
             out.append(f"the optimizer did not converge (status {self.optimizer_status})")
+        if 2 * self.starts_ok < self.restarts + 1:
+            out.append(f"only {self.starts_ok} of {self.restarts + 1} starts finished (fewer than half): the error bars and "
+                       "the check against a worse minimum rest on too little")
         if self.elapsed_s > MAX_SECONDS:
             out.append(f"the run took {self.elapsed_s:.0f} s, over the {MAX_SECONDS:.0f} s cap")
         return tuple(out)
@@ -361,7 +374,8 @@ class SysIdResult:
                  f"held-out residual {'within' if self.within_tolerance else 'OVER'} tolerance",
                  f"fit residual (rms, {len(self.fit_trials)} trials): {self.fit_rms:.4g}",
                  f"held-out residual (rms, {len(self.heldout_trials)} trials): {self.heldout_rms:.4g} "
-                 f"(tolerance {self.tolerance:.4g})"]
+                 f"(tolerance {self.tolerance:.4g})",
+                 f"starts finished: {self.starts_ok} of {self.restarts + 1}"]
         for i, p in enumerate(self.params):
             lines.append(f"  {p.name}: {self.initial[i]:.5g} -> {self.fitted[i]:.5g} +/- {self.std_err[i]:.2g} "
                          f"({self.status(i)})")
@@ -375,6 +389,7 @@ class SysIdResult:
                 "initial": list(self.initial), "fitted": list(self.fitted),
                 "std_err": [None if math.isinf(x) else x for x in self.std_err], "max_corr": list(self.max_corr),
                 "noise_floor": self.noise_floor, "max_evals": self.max_evals, "restarts": self.restarts,
+                "starts_ok": self.starts_ok, "failures": list(self.failures),
                 "fit_trials": list(self.fit_trials), "fit_observed": list(self.fit_observed),
                 "fit_predicted": list(self.fit_predicted), "heldout_trials": list(self.heldout_trials),
                 "heldout_observed": list(self.heldout_observed), "heldout_predicted": list(self.heldout_predicted),
@@ -393,9 +408,11 @@ class SysIdResult:
             raise SysIdError(f"result file is not JSON: {e}") from None
         keys = {"scene_digest", "params", "initial", "fitted", "std_err", "fit_trials", "fit_observed", "fit_predicted",
                 "heldout_trials", "heldout_observed", "heldout_predicted", "optimizer_status", "seed", "tolerance",
-                "run_id", "heldout_index", "elapsed_s", "max_corr", "noise_floor", "max_evals", "restarts"}
+                "run_id", "heldout_index", "elapsed_s", "max_corr", "noise_floor", "max_evals", "restarts", "starts_ok", "failures"}
         if not isinstance(d, dict) or set(d) != keys:
             raise SysIdError("result file does not hold exactly the fields of a system ID result")
+        if not isinstance(d["failures"], list):
+            raise SysIdError("result file: failures is a list")
         try:
             params = tuple(ParamSpec(**p) for p in d["params"])
             seq = lambda k: tuple(d[k])  # noqa: E731
@@ -406,7 +423,8 @@ class SysIdResult:
                        heldout_predicted=seq("heldout_predicted"), optimizer_status=d["optimizer_status"], seed=d["seed"],
                        tolerance=d["tolerance"], run_id=d["run_id"], heldout_index=seq("heldout_index"),
                        elapsed_s=d["elapsed_s"], max_corr=seq("max_corr"), noise_floor=d["noise_floor"],
-                       max_evals=d["max_evals"], restarts=d["restarts"])
+                       max_evals=d["max_evals"], restarts=d["restarts"], starts_ok=d["starts_ok"],
+                       failures=seq("failures"))
         except (TypeError, KeyError) as e:
             raise SysIdError(f"result file is malformed ({type(e).__name__}: {e})") from None
 
@@ -522,7 +540,18 @@ def identify(scene: Scene, simulate: Simulator, params: Sequence[ParamSpec], tri
 
     u0 = (x0 - lows) / spans
     rng = np.random.default_rng([sd, 11])
-    sols = [solve(u0)] + [solve(rng.uniform(0.1, 0.9, size=len(specs))) for _ in range(rst)]
+    starts = [u0] + [rng.uniform(0.1, 0.9, size=len(specs)) for _ in range(rst)]  # all drawn first: a failure moves nothing
+    sols, failures = [], []
+    for k, us in enumerate(starts):
+        try:
+            sols.append(solve(us))
+        except SysIdTimeout:
+            raise
+        except SysIdError as e:  # an unstable sim under extreme values: record it, skip the start, never hide it
+            failures.append(f"start {k}: {e}")
+    if not sols:
+        raise SysIdError("every start failed: " + "; ".join(failures))
+    starts_ok = len(sols)
     best = min(sols, key=lambda r: r.cost)
     margin = 0.1 * 0.5 * len(fit) * floor ** 2  # a probe must beat the winner by more than the noise can explain
 
@@ -534,7 +563,13 @@ def identify(scene: Scene, simulate: Simulator, params: Sequence[ParamSpec], tri
                 for sgn in (-1.0, 1.0):
                     q = u.copy()
                     q[j] = min(1.0, max(0.0, q[j] + sgn * d))
-                    c = cost(q)
+                    try:
+                        c = cost(q)
+                    except SysIdTimeout:
+                        raise
+                    except SysIdError as e:
+                        failures.append(f"probe: {e}")
+                        continue
                     if c < base - margin:
                         base, found = c, q
         return found
@@ -544,7 +579,14 @@ def identify(scene: Scene, simulate: Simulator, params: Sequence[ParamSpec], tri
         q = cheaper(best.x)
         if q is None:
             break
-        again = solve(q)
+        try:
+            again = solve(q)
+        except SysIdTimeout:
+            raise
+        except SysIdError as e:
+            failures.append(f"polish: {e}")
+            status = 0  # something cheaper exists and the fit could not get there
+            break
         sols.append(again)
         if again.cost < best.cost:
             best = again
@@ -570,7 +612,7 @@ def identify(scene: Scene, simulate: Simulator, params: Sequence[ParamSpec], tri
         seed=sd, tolerance=tol,
         run_id=_run_id(scene.digest(), [p.as_dict() for p in specs], tr, obs, sd, held, (tol, floor, evals, rst)),
         heldout_index=tuple(held), noise_floor=floor, max_evals=evals, restarts=rst,
-        max_corr=tuple(float(c) for c in corr), elapsed_s=clock() - t0)
+        max_corr=tuple(float(c) for c in corr), starts_ok=starts_ok, failures=tuple(failures), elapsed_s=clock() - t0)
 
 
 def _std_err(jac_unit: np.ndarray, resid: np.ndarray, floor: float) -> tuple[np.ndarray, np.ndarray]:

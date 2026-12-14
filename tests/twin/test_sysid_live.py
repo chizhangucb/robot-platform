@@ -203,3 +203,92 @@ def test_measure_cli_refuses_bad_files_and_leaves_the_scene_alone(tmp_path):
         assert run("twin", "measure", "sim6", str(p)).exit_code == 1, body
         assert f.read_text() == before
     assert run("twin", "measure", "sim6", str(tmp_path / "missing.json")).exit_code == 1
+
+
+# ---------------------------------------------------------------------------------- round 2: stale contact evidence
+
+
+def _l2(tmp_path):
+    """build, standin, measure, calibrate, geometry gate, contact gate: an L2 twin and its evidence files."""
+    assert run("twin", "build", "sim6").exit_code == 0
+    stand = tmp_path / "stand"
+    assert run("twin", "standin", "sim6", "--out", str(stand)).exit_code == 0
+    assert run("twin", "measure", "sim6", str(stand / "measurement.json")).exit_code == 0
+    c = run("twin", "calibrate", "sim6", "--restarts", "1")
+    assert c.exit_code == 0, c.output
+    wd = _workdir(tmp_path)
+    assert run("twin", "gate", "sim6", "geometry", "-e", str(stand / "geometry.json")).exit_code == 0
+    assert run("twin", "gate", "sim6", "contact", "-e", str(wd / "contact_evidence.json")).exit_code == 0
+    assert json.loads(run("--json", "twin", "status", "sim6").output)["level"] == "L2"
+    return stand, wd
+
+
+def test_the_contact_evidence_names_its_scene_and_its_fit(tmp_path):
+    _stand, wd = _l2(tmp_path)
+    ev = json.loads((wd / "contact_evidence.json").read_text())
+    scene = Scene.load(wd / "scene.yaml")
+    saved = sysid.SysIdResult.from_json((wd / "sysid.json").read_text())
+    assert ev["scene_digest"] == scene.digest() and ev["run_id"] == saved.run_id
+
+
+def test_stale_contact_evidence_cannot_bring_l2_back(tmp_path):
+    """The review's repro: change a measured friction, rerun geometry, replay the old contact evidence."""
+    stand, wd = _l2(tmp_path)
+    old = (wd / "contact_evidence.json").read_text()
+    other = tmp_path / "friction.json"
+    other.write_text(json.dumps({"ref": "bench-2", "values": {f"{FRIC}[0]": 1.9}}))
+    assert run("twin", "measure", "sim6", str(other)).exit_code == 0
+    s = json.loads(run("--json", "twin", "status", "sim6").output)
+    assert s["level"] == "L1" and s["stale_gates"] == ["geometry", "contact"]  # any scene change makes both stale
+    assert run("twin", "gate", "sim6", "geometry", "-e", str(stand / "geometry.json")).exit_code == 0
+    r = run("twin", "gate", "sim6", "contact", "-e", str(wd / "contact_evidence.json"))
+    assert r.exit_code == 1 and "stale contact evidence" in r.output and "calibrate" in r.output
+    assert (wd / "contact_evidence.json").read_text() == old
+    assert json.loads(run("--json", "twin", "status", "sim6").output)["level"] == "L1"
+    assert run("twin", "decide", "sim6", "contact_outcome").exit_code == 1
+
+
+def test_contact_evidence_forged_to_the_current_scene_is_still_checked_against_the_saved_fit(tmp_path):
+    stand, wd = _l2(tmp_path)
+    other = tmp_path / "friction.json"
+    other.write_text(json.dumps({"ref": "bench-2", "values": {f"{FRIC}[0]": 1.9}}))
+    run("twin", "measure", "sim6", str(other))
+    run("twin", "gate", "sim6", "geometry", "-e", str(stand / "geometry.json"))
+    ev = json.loads((wd / "contact_evidence.json").read_text())
+    ev["scene_digest"] = Scene.load(wd / "scene.yaml").digest()  # claims the current scene
+    cases = []
+    cases.append({**ev, "run_id": "sysid-000000000000"})
+    cases.append({**ev, "predicted": [x + 0.001 for x in ev["predicted"]]})
+    cases.append({k: v for k, v in ev.items() if k != "run_id"})
+    cases.append({k: v for k, v in ev.items() if k != "scene_digest"})
+    cases.append({**ev, "scene_digest": 5})
+    for i, c in enumerate(cases):
+        p = tmp_path / f"ev{i}.json"
+        p.write_text(json.dumps(c))
+        assert run("twin", "gate", "sim6", "contact", "-e", str(p)).exit_code == 1, i
+    (wd / "sysid.json").unlink()
+    p = tmp_path / "ev.json"
+    p.write_text(json.dumps(ev))
+    assert run("twin", "gate", "sim6", "contact", "-e", str(p)).exit_code == 1  # no saved fit to check against
+
+
+def test_hand_written_contact_evidence_is_still_judged_as_given(tmp_path):
+    """Evidence with neither key is the caller's own (B08's path); only calibration evidence is bound to a scene."""
+    stand = tmp_path / "stand"
+    run("twin", "build", "sim6")
+    run("twin", "standin", "sim6", "--out", str(stand))
+    run("twin", "measure", "sim6", str(stand / "measurement.json"))
+    run("twin", "gate", "sim6", "geometry", "-e", str(stand / "geometry.json"))
+    p = tmp_path / "hand.json"
+    p.write_text(json.dumps({"predicted": [0.1] * 6, "observed": [0.1001] * 6, "tolerance": 0.01}))
+    assert run("twin", "gate", "sim6", "contact", "-e", str(p)).exit_code == 0
+
+
+def test_geometry_evidence_is_measurements_compared_with_the_current_scene_so_it_cannot_go_stale(tmp_path):
+    """Replaying old geometry evidence after a geometry change gets the real, new error, never the old pass."""
+    stand, _wd = _l2(tmp_path)
+    ch = tmp_path / "geo.json"
+    ch.write_text(json.dumps({"ref": "bench-3", "values": {"geometry.ball.radius_m": 0.03}}))
+    assert run("twin", "measure", "sim6", str(ch)).exit_code == 0
+    g = run("twin", "gate", "sim6", "geometry", "-e", str(stand / "geometry.json"))
+    assert g.exit_code == 1 and "FAIL" in g.output

@@ -228,3 +228,74 @@ def test_bad_restarts_are_refused(sim6_scene, kw):
     trials = make_trials(24)
     with pytest.raises(SysIdError):
         identify(sim6_scene, toy, specs(), trials, real(trials), seed=1, tolerance=TOL, **kw)
+
+
+# ---------------------------------------------------------------------------------- round 2: unstable starts
+
+
+def fragile(limit):
+    """A simulator that cannot be run above ``limit`` kg: like MuJoCo blowing up at an extreme value."""
+    def sim(values, trial):
+        if values[MASS] > limit:
+            raise RuntimeError("the simulation went unstable")
+        return toy(values, trial)
+
+    return sim
+
+
+def test_one_unstable_restart_is_recorded_and_skipped_not_fatal(sim6_scene):
+    r, _ = fit(sim6_scene, sim=fragile(0.07), restarts=6)
+    assert r.usable, r.blockers
+    assert 1 < r.starts_ok < 7 and len(r.failures) >= 7 - r.starts_ok
+    assert all("unstable" in f for f in r.failures)
+    assert f"starts finished: {r.starts_ok} of 7" in r.text()
+    assert r.values()[MASS] == pytest.approx(0.034, rel=0.03)
+
+
+def test_the_error_bars_come_from_the_starts_that_finished(sim6_scene):
+    clean, _ = fit(sim6_scene, restarts=6)
+    r, _ = fit(sim6_scene, sim=fragile(0.07), restarts=6)
+    assert r.fitted[0] == pytest.approx(clean.fitted[0], rel=1e-2)
+    assert all(np.isfinite(s) for s in r.std_err)
+
+
+def test_fewer_than_half_the_starts_finishing_is_not_usable_with_a_reason(sim6_scene):
+    r, _ = fit(sim6_scene, sim=fragile(0.036), restarts=6)
+    assert r.starts_ok * 2 < 7
+    assert not r.usable and any("starts finished" in b or "of 7 starts" in b for b in r.blockers)
+    with pytest.raises(SysIdRefused, match="starts"):
+        sysid.apply(sim6_scene, r)
+    with pytest.raises(SysIdRefused):
+        sysid.contact_check(r, sim6_scene)
+
+
+def test_every_start_failing_is_an_error(sim6_scene):
+    with pytest.raises(SysIdError, match="every start failed"):
+        fit(sim6_scene, sim=fragile(0.0), restarts=2)
+
+
+def test_a_timeout_in_a_restart_still_fails_the_run(sim6_scene):
+    t = [0.0]
+
+    def clock():
+        t[0] += 1.0
+        return t[0]
+
+    trials = make_trials(24)
+    with pytest.raises(sysid.SysIdTimeout):
+        identify(sim6_scene, toy, specs(), trials, real(trials), seed=1, tolerance=TOL, max_seconds=40, clock=clock)
+
+
+def test_start_counts_survive_the_file_and_are_checked(sim6_scene):
+    r, _ = fit(sim6_scene, sim=fragile(0.07), restarts=6)
+    assert SysIdResult.from_json(r.to_json()).starts_ok == r.starts_ok
+    for edit in (lambda d: d.update(starts_ok=0), lambda d: d.update(starts_ok=99), lambda d: d.update(failures=[]),
+                 lambda d: d.update(failures="x"), lambda d: d.update(starts_ok=True), lambda d: d.update(failures=[1])):
+        d = json.loads(r.to_json())
+        edit(d)
+        with pytest.raises(SysIdError):
+            SysIdResult.from_json(json.dumps(d))
+    d = json.loads(r.to_json())
+    d["starts_ok"] = 1  # claims fewer finished: still a valid file, and now not usable
+    d["failures"] = d["failures"] + ["x"] * 6
+    assert not SysIdResult.from_json(json.dumps(d)).usable
