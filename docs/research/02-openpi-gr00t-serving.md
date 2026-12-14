@@ -9,7 +9,7 @@ Pinned refs:
 
 ## Summary
 
-- openpi: websocket + msgpack with a numpy extension. One request per inference, one response. Server sends a metadata dict first, on connect. Action chunk comes back as `actions`, shape `(action_horizon, action_dim)`. Trivial to reimplement without the SDK (about 60 lines, needs only `msgpack`, `numpy`, `websockets`).
+- openpi: websocket + msgpack with a numpy extension. One request per inference, one response. Server sends a metadata dict first, on connect. Action chunk comes back as `actions`, shape `(action_horizon, action_dim)`. Trivial to reimplement without the SDK (about 60 lines (estimate), needs only `msgpack`, `numpy`, `websockets`).
 - GR00T: ZeroMQ REQ/REP + msgpack, endpoint-name dispatch (`get_action`, `get_modality_config`, `reset`, `ping`, `kill`). Action chunk is a dict of named float32 arrays shaped `(B, T, D)`. Wire encoding of ndarrays CHANGED between tags and `main`, so a raw client has to handle both encodings. An HTTP/JSON server existed in N1.5 only (not in the N1.6, N1.7 trees or at `main`).
 - Both repos are Apache-2.0 for code. Model weights have separate terms (GR00T: NVIDIA Open Model License; openpi weights: not verified, see Still unknown).
 - Both protocols are small enough to speak raw. That fits the rule "nothing outside `rplat.adapters` imports a vendor SDK": the adapter can own a ~100 line (estimate) client and depend only on `msgpack`, `numpy`, `websockets` (openpi) or `pyzmq` (+ `msgpack`) (GR00T).

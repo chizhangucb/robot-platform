@@ -76,7 +76,7 @@ Write path (verified on 2026-12-14, see Live check below):
 
 - Use the core `mcap.writer.Writer` for the whole file. The two helper writers are not needed and are not mixed.
 - Image channel: `register_schema("foxglove.CompressedImage", "protobuf", <FileDescriptorSet bytes>)`, where the bytes come from `protoc --include_imports --descriptor_set_out` on the [foxglove proto](https://github.com/foxglove/foxglove-sdk/blob/main/schemas/proto/foxglove/CompressedImage.proto). Channel `message_encoding="protobuf"`. Message is the serialized protobuf.
-- Joint channel: `register_schema("sensor_msgs/msg/JointState", "ros2msg", <msgdef text>)`, with the `Header` and `builtin_interfaces/Time` definitions appended after 80 `=` separator lines. Channel `message_encoding="cdr"`. Message is hand-built CDR (4 byte header `00 01 00 00`, little endian, alignment counted from after that header). About 10 lines of Python.
+- Joint channel: `register_schema("sensor_msgs/msg/JointState", "ros2msg", <msgdef text>)`, with the `Header` and `builtin_interfaces/Time` definitions appended after 80 `=` separator lines. Channel `message_encoding="cdr"`. Message is hand-built CDR (4 byte header `00 01 00 00`, little endian, alignment counted from after that header). About 10 lines (estimate) of Python.
 - No `offered_qos_profiles` metadata was needed by Rerun.
 
 ## Live check

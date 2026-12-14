@@ -7,7 +7,7 @@ Researched 2026-12-14. Primary sources only. Nothing was launched, no accounts, 
 - Both can back a rplat compute adapter.
 - Cost BEFORE running:
   - SkyPilot: `dryrun=True` / `sky launch --dryrun` runs the optimizer, `sky gpus list` shows $/hr. Cost is per instance type, so the estimate is (hourly price x our own duration guess). Needs cloud credentials configured to see priced options.
-  - HF Jobs: a fixed per-flavor hourly price table, available via `list_jobs_hardware()` (`unit_cost_usd`). Estimate = price x timeout. Timeout is a hard cap, so max spend is known up front.
+  - HF Jobs: a fixed per-flavor price table, available via `list_jobs_hardware()`. `unit_cost_usd` is a price per `unit_label`, and the HF example shows `unit_cost_usd=0.000167, unit_label='minute'`, so it is NOT hourly. Estimate = `unit_cost_usd` x timeout expressed in `unit_label` units. Timeout is a hard cap, so max spend is known up front.
 - HF Jobs is simpler for a cost gate: fixed prices, hard timeout, no cluster to leak. SkyPilot is wider (RunPod, many clouds) but clusters keep billing until autostop or down.
 
 ## Findings
@@ -41,11 +41,11 @@ Researched 2026-12-14. Primary sources only. Nothing was launched, no accounts, 
 - Timeout: default 30 minutes. `timeout` takes seconds or strings like `2h`, `30m`, `1d`. Reaching timeout stops the Job and its billing. `scheduling_timeout` (5 seconds to 1 day) bounds waiting for hardware. Source: [Jobs guide](https://huggingface.co/docs/huggingface_hub/guides/jobs), [pricing page](https://huggingface.co/docs/hub/jobs-pricing)
 - Secrets: `secrets={"NAME": "value"}`, "encrypted server side". `env` is for non-secret values. Source: [Jobs guide](https://huggingface.co/docs/huggingface_hub/guides/jobs)
 - Spend tracking: usage is on the Billing page under "Compute Usage"; org and resource-group admins can set monthly spend limits (resource groups are Enterprise). Source: [pricing page](https://huggingface.co/docs/hub/jobs-pricing)
-- Estimate formula for rplat: `unit_cost_usd x 60 x timeout_minutes / 60`, i.e. hourly price x timeout hours. Doc example: 10 billable minutes on `a10g-small` is approximately $0.17. Source: [pricing page](https://huggingface.co/docs/hub/jobs-pricing)
+- Estimate formula for rplat: `unit_cost_usd x (timeout expressed in unit_label units)`. For `unit_label='minute'` that is `unit_cost_usd x timeout_minutes`; always read `unit_label` and convert, never assume hourly. Doc example: 10 billable minutes on `a10g-small` is approximately $0.17. Source: [pricing page](https://huggingface.co/docs/hub/jobs-pricing)
 
 ## Recommendation
 
-- Build the compute slot interface around a `CostEstimate` (hourly rate, max duration, max spend, source, assumptions) produced BEFORE launch, and require Chi's approval of that number.
+- Build the compute slot interface around a `CostEstimate` (unit price, unit label, max duration, max spend, source, assumptions) produced BEFORE launch, and require Chi's approval of that number.
 - HF Jobs adapter first for GPU work: `list_jobs_hardware()` gives the rate, a mandatory `timeout` gives a hard max spend (rate x timeout). Refuse to launch without an explicit timeout (default 30 minutes is easy to forget).
 - SkyPilot adapter second, for RunPod and other clouds: estimate from `launch(dryrun=True)` or `gpus list -o json` times a declared duration. Always set `idle_minutes_to_autostop` plus `down=True`, and add a watcher that calls `sky.status` and `sky.down` past a deadline. Treat `cost_report` as a post-hoc estimate only.
 - Record the estimate and the approval alongside the job ID in the store, then compare to actuals later (`cost_report` or the HF Billing page).

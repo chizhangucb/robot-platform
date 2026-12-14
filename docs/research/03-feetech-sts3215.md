@@ -36,7 +36,7 @@ From the vendor SDK constants ([sms_sts.py](https://github.com/ftservo/FTServo_P
 - 5: ID. 6: baud rate code. Codes 0-7 = 1000000, 500000, 250000, 128000, 115200, 76800, 57600, 38400; default 0.
 - 33: mode (0 position, 1 constant speed, 2 PWM open loop, 3 stepper)
 - 40: Torque Enable, 1 byte. 0 off, 1 on, 2 damping, 128 sets current position as 2048.
-- 41: acceleration. 42-43: goal position. 44-45: goal time. 46-47: goal speed.
+- 41: acceleration. 42-43: goal position. 44-45: goal time (vendor SDK `GOAL_TIME`; Waveshare calls it PWM open-loop speed, the sources disagree, check on hardware). 46-47: goal speed.
 - 55: EPROM Lock (default 1; set 0 so EPROM writes persist across power-off)
 - 56-57: present position (0.087 degree units, bit 15 direction). 58-59: present speed.
 - 60-61: present load (duty cycle, 0.1% units, bit 10 direction)
@@ -75,7 +75,7 @@ From the vendor SDK constants ([sms_sts.py](https://github.com/ftservo/FTServo_P
 ## Recommendation
 
 - Keep all of it inside `rplat.adapters`. Do not take LeRobot as a dependency for the bus; it pulls a large stack and its bus class moved from `scservo_sdk` to `rustypot` between releases.
-- Preferred: a small in-house STS3215 driver (about 150 lines: build packet, checksum, ping, read, write, sync read/write) on `pyserial`, using the vendor SDK as a reference implementation and the Waveshare memory table for addresses. Full control of timeouts, retries, and the torque-off read-back, which suits the safety layer.
+- Preferred: a small in-house STS3215 driver (about 150 lines (estimate): build packet, checksum, ping, read, write, sync read/write) on `pyserial`, using the vendor SDK as a reference implementation and the Waveshare memory table for addresses. Full control of timeouts, retries, and the torque-off read-back, which suits the safety layer.
 - Fallback if speed matters: vendor `scservo_sdk` (MIT) vendored or pinned from git, wrapped behind an adapter interface. Avoid `feetech-servo-sdk` (frozen 2022 repack, third-party).
 - Torque-off check: write 0 to 40, read 40 back, require exactly 0 within a deadline, else fail closed and flag unknown.
 
