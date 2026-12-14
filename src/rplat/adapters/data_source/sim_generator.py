@@ -276,6 +276,7 @@ class SimGenerator(DataSource):
     CAPABILITIES = frozenset({"actions", "rights"})
     FAKE = True
     REQUIRES = ("pkg:mujoco",)
+    BLOCKS = "generated sim episodes for co-training"
 
     def __init__(self, count: int = 2, steps: int = 4, seed: int = 1, hz: float = HZ,
                  shift_joint: str | None = None, shift_rad: float = 0.0,
