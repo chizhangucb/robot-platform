@@ -49,6 +49,7 @@ dev = [
     "moto>=5.2.7",
     "pytest>=9.2.0",
     "pytest-socket>=0.8.1",
+    "pytest-xdist>=3.9.0",
     "ruff>=0.17.7",
 ]
 
