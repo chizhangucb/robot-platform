@@ -55,6 +55,29 @@ def _s3_under_moto(workdir: Path):
             assert client.list_objects_v2(Bucket="rplat-conformance").get("KeyCount", 0) == 0
 
 
+@contextlib.contextmanager
+def _s3_b2_style_under_moto(workdir: Path):
+    """The real constructor path (no injected client) with B2 settings: provider b2, path style, s3v4, checksums only
+    when required. No B2 endpoint: moto only intercepts AWS hosts, a custom host would reach the real network."""
+    import os
+    from unittest import mock
+
+    from moto import mock_aws
+
+    from rplat.adapters.blob.s3 import S3BlobStore
+
+    env = {"RPLAT_S3_BUCKET": "rplat-b2-conformance", "RPLAT_S3_PROVIDER": "b2",
+           "RPLAT_S3_REGION": "us-east-1",
+           "RPLAT_S3_ACCESS_KEY_ID": "test", "RPLAT_S3_SECRET_ACCESS_KEY": "test"}
+    with mock.patch.dict(os.environ, env), mock_aws():
+        store = S3BlobStore(prefix=f"conformance-test/{secrets.token_hex(4)}")
+        store.s3.create_bucket(Bucket=store.bucket)
+        try:
+            yield store
+        finally:
+            store.delete_all_under_prefix()
+
+
 def _behind_quota(cls: type, inner_factory: Callable[[Path], ContextManager[Any]]):
     """The same adapter wrapped by the storage cap (SQLite usage ledger, cap far above what a test writes)."""
 
@@ -79,7 +102,8 @@ def extra_targets(slot: str) -> list[Target]:
             why = unmet("pkg:moto")
             return not why, why
 
-        out = [Target("s3_moto", S3BlobStore, _s3_under_moto, network=False, available=moto_ready)]
+        out = [Target("s3_moto", S3BlobStore, _s3_under_moto, network=False, available=moto_ready),
+               Target("s3_moto_b2", S3BlobStore, _s3_b2_style_under_moto, network=False, available=moto_ready)]
         for name, cls in sorted(slots.adapters("blob").items()):
             if not _network(cls):  # the real-service run of s3 is checked live, not here
                 out.append(Target(f"{name}+quota", cls, _behind_quota(cls, cls.for_conformance), network=False))

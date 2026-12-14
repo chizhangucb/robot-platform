@@ -23,6 +23,7 @@ class Extra:
 EXTRAS: list[Extra] = [
     Extra("lerobot", "lerobot", "uv pip install lerobot",
           ["the ACT and SmolVLA policies", "LeRobot training", "the SO-101 arm"]),
+    Extra("clickhouse", "clickhouse_connect", "uv sync --extra clickhouse", ["fleet-wide metrics queries"]),
 ]
 
 # What an unavailable adapter blocks, in user terms, for adapters whose manifest does not say (``BLOCKS``).

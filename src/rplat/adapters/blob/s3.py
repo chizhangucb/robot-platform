@@ -10,20 +10,50 @@ from typing import Any, Iterator
 from rplat.slots import BlobStore, check_key, register
 
 _MISSING = ("404", "NoSuchKey", "NotFound")
+_ADDRESSING = ("path", "virtual", "auto")
+_CHECKSUM = ("when_required", "when_supported")
+#: Defaults per service. B2 and R2 reject the CRC32 trailer newer boto3 sends unless asked, so they use
+#: ``when_required``. B2 needs a real region ("us-west-004") taken from its endpoint; R2 uses "auto".
+PROVIDERS: dict[str, dict[str, str]] = {
+    "aws": {},
+    "r2": {"region": "auto", "checksum": "when_required"},
+    "b2": {"checksum": "when_required", "signature_version": "s3v4", "addressing_style": "path"},
+    "minio": {"addressing_style": "path", "region": "us-east-1"},
+}
+
+
+def b2_region(endpoint_url: str) -> str | None:
+    """``us-west-004`` from ``https://s3.us-west-004.backblazeb2.com``, else None."""
+    host = endpoint_url.split("://", 1)[-1].split("/", 1)[0]
+    parts = host.split(".")
+    return parts[1] if len(parts) >= 4 and parts[0] == "s3" and parts[-2:] == ["backblazeb2", "com"] else None
+
+
+def _opt(value: str | None, env: str, default: str | None, allowed: tuple[str, ...] | None = None) -> str | None:
+    v = value or os.environ.get(env) or default
+    if v is not None and allowed is not None and v not in allowed:
+        raise ValueError(f"bad {env} value {v!r}: use one of {', '.join(allowed)}")
+    return v
 EXPIRE_PREFIXES = ("tmp", "conformance-test")  # scratch space the bucket clears itself
 EXPIRE_DAYS = 1
 
 
 @register("blob", "s3")
 class S3BlobStore(BlobStore):
-    """Any S3-compatible bucket. For R2 the endpoint is https://<account>.r2.cloudflarestorage.com."""
+    """Any S3-compatible bucket. For R2 the endpoint is https://<account>.r2.cloudflarestorage.com; for Backblaze B2
+    it is https://s3.<region>.backblazeb2.com (set ``provider="b2"`` or RPLAT_S3_PROVIDER=b2).
+
+    Options (argument, else env, else the provider default): ``provider`` (aws, r2, b2, minio), ``addressing_style``
+    (path, virtual, auto), ``signature_version`` (s3v4), ``checksum`` (when_required, when_supported)."""
 
     REQUIRES = ("env:RPLAT_S3_BUCKET",)
     BLOCKS = "cloud file storage and sync"
     REMOTE = True
 
     def __init__(self, bucket: str | None = None, endpoint_url: str | None = None, prefix: str = "",
-                 region: str | None = None, client: Any = None):
+                 region: str | None = None, client: Any = None, provider: str | None = None,
+                 addressing_style: str | None = None, signature_version: str | None = None,
+                 checksum: str | None = None):
         self.bucket = bucket or os.environ["RPLAT_S3_BUCKET"]
         if prefix:
             check_key(prefix.rstrip("/"))
@@ -31,10 +61,26 @@ class S3BlobStore(BlobStore):
         self.prefix = prefix
         if client is None:
             import boto3
+            from botocore.config import Config
 
+            provider = _opt(provider, "RPLAT_S3_PROVIDER", "aws", tuple(PROVIDERS))
+            d = PROVIDERS[provider]
+            endpoint = endpoint_url or os.environ.get("RPLAT_S3_ENDPOINT")
+            region = region or os.environ.get("RPLAT_S3_REGION") or (b2_region(endpoint or "") if provider == "b2"
+                                                                     else None) or d.get("region", "auto")
+            cfg: dict[str, Any] = {}
+            style = _opt(addressing_style, "RPLAT_S3_ADDRESSING_STYLE", d.get("addressing_style"), _ADDRESSING)
+            if style:
+                cfg["s3"] = {"addressing_style": style}
+            sig = _opt(signature_version, "RPLAT_S3_SIGNATURE_VERSION", d.get("signature_version"))
+            if sig:
+                cfg["signature_version"] = sig
+            chk = _opt(checksum, "RPLAT_S3_CHECKSUM", d.get("checksum"), _CHECKSUM)
+            if chk:
+                cfg["request_checksum_calculation"] = chk
+                cfg["response_checksum_validation"] = chk
             client = boto3.client(
-                "s3", endpoint_url=endpoint_url or os.environ.get("RPLAT_S3_ENDPOINT"),
-                region_name=region or os.environ.get("RPLAT_S3_REGION", "auto"),
+                "s3", endpoint_url=endpoint, region_name=region, config=Config(**cfg),
                 aws_access_key_id=os.environ.get("RPLAT_S3_ACCESS_KEY_ID"),
                 aws_secret_access_key=os.environ.get("RPLAT_S3_SECRET_ACCESS_KEY"))
         self.s3 = client

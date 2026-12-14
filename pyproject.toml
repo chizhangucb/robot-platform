@@ -31,6 +31,7 @@ dependencies = [
 
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.2"]
+clickhouse = ["clickhouse-connect>=0.8"]
 
 [project.scripts]
 rplat = "rplat.cli:main"
