@@ -113,9 +113,13 @@ class Config:
     def load(cls, path: str | Path | None = None, create_home: bool = True) -> "Config":
         c = cls()
         p = Path(path) if path else Path("rplat.yaml")
-        if p.exists():
+        try:
+            text = p.read_text(encoding="utf-8") if p.exists() else None
+        except (OSError, UnicodeError) as e:
+            raise ConfigError(f"{p}: cannot read it as UTF-8 text: {type(e).__name__}: {e}") from None
+        if text is not None:
             try:
-                d = yaml.safe_load(p.read_text())
+                d = yaml.safe_load(text)
             except yaml.YAMLError as e:
                 raise ConfigError(f"{p}: not valid YAML: {' '.join(str(e).split())}") from None
             d = {} if d is None else d
@@ -127,7 +131,10 @@ class Config:
             if "home" in d:
                 if not isinstance(d["home"], str) or not d["home"]:
                     raise ConfigError(f"{p}: home must be a path, got {d['home']!r}")
-                c.home = Path(d["home"]).expanduser()
+                try:
+                    c.home = Path(d["home"]).expanduser()
+                except RuntimeError as e:  # ~user with no such user
+                    raise ConfigError(f"{p}: home {d['home']!r} cannot be expanded: {e}") from None
             if "allow_fakes" in d:
                 if not isinstance(d["allow_fakes"], bool):
                     raise ConfigError(f"{p}: allow_fakes must be true or false, got {d['allow_fakes']!r}")
@@ -135,16 +142,21 @@ class Config:
             for slot in (*CHOOSABLE, "sync"):
                 if slot in d:
                     v = d[slot]
+                    # only a missing or null config means empty; false, [], 0 or "" is refused, never read as {}
                     if v is not None and not (isinstance(v, dict) and isinstance(v.get("adapter"), str)
                                               and set(v) <= {"adapter", "config"}
-                                              and isinstance(v.get("config") or {}, dict)):
+                                              and (v.get("config") is None or isinstance(v["config"], dict))):
                         raise ConfigError(f"{p}: {slot} must be {{adapter: <name>, config: {{...}}}}, got {v!r}")
-                    setattr(c, slot, None if v is None else SlotChoice(v["adapter"], v.get("config") or {}))
+                    cfg = v.get("config") if v is not None else None
+                    setattr(c, slot, None if v is None else SlotChoice(v["adapter"], {} if cfg is None else cfg))
         for slot in CHOOSABLE:
             env = os.environ.get(f"RPLAT_{slot.upper()}")
             if env:
                 cur = getattr(c, slot)
                 setattr(c, slot, SlotChoice(env, cur.config if cur is not None and cur.adapter == env else {}))
         if create_home:
-            c.home.mkdir(parents=True, exist_ok=True)
+            try:
+                c.home.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                raise ConfigError(f"home {c.home}: cannot create it: {e}") from None
         return c
