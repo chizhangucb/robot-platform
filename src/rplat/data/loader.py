@@ -180,43 +180,68 @@ def file_key(path: str | Path) -> FileKey:
 
 
 class RawFileChanged(ValueError):
-    """The raw file is not the one that was checked: its bytes may differ from the hash the checks read."""
+    """The bytes read are not the bytes that were checked: their hash is not the one expected."""
 
 
-_CACHE: "OrderedDict[tuple[str, FileKey], SessionTracks]" = OrderedDict()
+_CACHE: "OrderedDict[tuple[str, FileKey], tuple[str, SessionTracks]]" = OrderedDict()  # (path, key) -> sha, tracks
 _CACHE_LOCK = threading.Lock()
 _CACHE_MAX = 8
 
 
-def cached_tracks(path: str | Path, expect: FileKey | None = None) -> SessionTracks:
-    """``read_tracks`` with a small per-process cache keyed by path and ``file_key``, so the steps of one recipe
-    read each session once. With ``expect`` (the key of the bytes that were hashed and checked) a file whose key
-    is another one now raises ``RawFileChanged``; a file that changes while it is read raises too, and is not
-    cached."""
+def _parse(data: bytes) -> SessionTracks:
+    """Tracks of exactly these bytes: parsed from a private copy, so nothing that happens to the file on disk
+    afterwards, or while it is read, can change what was parsed."""
+    import os
+    import tempfile
+
+    fd, tmp = tempfile.mkstemp(suffix=".mcap", prefix="rplat-tracks-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        return read_tracks(tmp)
+    finally:
+        os.unlink(tmp)
+
+
+def cached_tracks(path: str | Path, sha256: str | None = None) -> SessionTracks:
+    """The tracks of a raw file, read once per file state (a small per-process cache keyed by path and
+    ``file_key``, holding the sha256 of the bytes that were parsed).
+
+    With ``sha256`` (what a check verified) the frames are those of bytes with exactly that hash, or
+    ``RawFileChanged``: the file is read into memory, hashed, and those very bytes are parsed, so there is no gap
+    between the hash and the parse for a replaced or edited file to slip through. A file whose key moved since it
+    was parsed is read and hashed again."""
+    import hashlib
+
     p = Path(path)
-    key = file_key(p)
-    if expect is not None and tuple(expect) != key:
-        raise RawFileChanged(f"raw file {p} changed after it was checked: not reading it")
-    ck = (str(p.resolve()), key)
+    ck = (str(p.resolve()), file_key(p))
     with _CACHE_LOCK:
-        if ck in _CACHE:
+        hit = _CACHE.get(ck)
+        if hit is not None:
             _CACHE.move_to_end(ck)
-            return _CACHE[ck]
-    tracks = read_tracks(p)
-    if file_key(p) != key:
-        raise RawFileChanged(f"raw file {p} changed while it was read")
-    with _CACHE_LOCK:
-        _CACHE[ck] = tracks
-        while len(_CACHE) > _CACHE_MAX:
-            _CACHE.popitem(last=False)
-    return tracks
+    if hit is None:
+        data = p.read_bytes()
+        got = hashlib.sha256(data).hexdigest()
+        if sha256 is not None and got != sha256:
+            raise RawFileChanged(f"raw file {p.name} does not hold the checked bytes (sha256 {got[:12]}, checked "
+                                 f"{sha256[:12]}): not reading it")
+        hit = (got, _parse(data))
+        if file_key(p) == ck[1]:  # the key held while the bytes were read: they are the bytes with this key
+            with _CACHE_LOCK:
+                _CACHE[ck] = hit
+                while len(_CACHE) > _CACHE_MAX:
+                    _CACHE.popitem(last=False)
+    if sha256 is not None and hit[0] != sha256:
+        raise RawFileChanged(f"raw file {p.name} does not hold the checked bytes (sha256 {hit[0][:12]}, checked "
+                             f"{sha256[:12]}): not reading it")
+    return hit[1]
 
 
 class FrameSource:
     """Frames of episodes, read from the raw files named by ``sessions`` (session id -> path). ``expect`` pins a
-    session to the ``file_key`` of the bytes that were checked: a file that moved since is refused, not read."""
+    session to the sha256 of the bytes that were checked: frames come only from bytes with that hash."""
 
-    def __init__(self, sessions: Mapping[str, str | Path], expect: Mapping[str, FileKey] | None = None):
+    def __init__(self, sessions: Mapping[str, str | Path], expect: Mapping[str, str] | None = None):
         self.sessions = dict(sessions)
         self.expect = dict(expect or {})
 
@@ -258,15 +283,22 @@ class FrameSource:
 class TrainingView:
     """The train episodes of a revision as frames, behind the revision checks. Build it with ``training_view``.
 
-    Each raw file is pinned to the bytes that were hashed (``Datasets.raw_bytes``): a file that changes after that
-    is refused when it is read, so a view never hands out frames from bytes no check saw."""
+    Each raw file must hold the bytes the index recorded (``Datasets.raw_problem``, refused here otherwise), and
+    every read is pinned to that hash: the bytes are hashed as they are read and only those bytes are parsed, so a
+    file replaced after any check is refused, never read."""
 
     def __init__(self, ds: "Datasets", revision: "DatasetRevision", episodes: Sequence["Episode"]):
+        from rplat.data.revision import RevisionRefused
+
         self.ds = ds
         self.revision = revision
         self.episodes = tuple(episodes)
         sids = sorted({e.session_id for e in self.episodes})
-        self.source = FrameSource({s: ds.session_path(s) for s in sids}, expect={s: ds.raw_bytes(s)[1] for s in sids})
+        problems = [x for x in (ds.raw_problem(s) for s in sids) if x]
+        if problems:
+            raise RevisionRefused(problems)
+        self.source = FrameSource({s: ds.session_path(s) for s in sids},
+                                  expect={s: ds.expected_sha256(s) for s in sids})
 
     def weight(self, ep: "Episode") -> float:
         """The mix weight of the episode's source. A revision with no mix weighs everything 1; one with a mix has

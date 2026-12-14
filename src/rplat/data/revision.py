@@ -155,10 +155,10 @@ class Datasets:
     def remember_raw(self, session_id: str, key: Sequence[int], sha: str) -> None:
         """Spare a hash: trust that the session's file still holds the bytes the index recorded while its
         ``file_key`` is ``key``, as a record whose own bytes were checked (a stats artifact) says it was when they
-        were hashed. Only a claim of the index's own hash is taken, never over a hash this process made for the
+        were hashed. Only a claim of the recorded hash is taken, never over a hash this process made for the
         same key, and never when the file's key is another one now."""
         try:
-            if sha != self.session(session_id).raw_sha256:
+            if sha != self.expected_sha256(session_id):
                 return
             path = self.session_path(session_id)
             now = file_key(path)
@@ -168,25 +168,49 @@ class Datasets:
         except (KeyError, OSError):
             pass
 
+    def recovered_sha256(self, session_id: str) -> str | None:
+        """The recorded sha256 of a recovered session's recovered copy (the file its episodes were read from): the
+        index row, else the ``recover_unsealed`` derivation the session names. None for a session not recovered."""
+        if self.index is not None and hasattr(self.index, "recovered_sha256"):
+            try:
+                got = self.index.recovered_sha256(session_id)
+            except KeyError:
+                got = None
+            if got:
+                return got
+        ses = self.session(session_id)
+        if ses.recovery_derivation_id:
+            try:
+                d = self.meta.get(Derivation, ses.recovery_derivation_id)
+            except KeyError:
+                d = None
+            if d is not None and d.operation == "recover_unsealed" and session_id in d.source_ids:
+                return d.params.get("recovered_sha256")
+        return None
+
+    def expected_sha256(self, session_id: str) -> str | None:
+        """The hash the bytes a view reads for this session must have: the recovered copy's for a recovered
+        session, else the raw file's. None when nothing was recorded (then nothing is read)."""
+        return self.recovered_sha256(session_id) or self.session(session_id).raw_sha256
+
     def raw_problem(self, session_id: str) -> str | None:
         """Why the raw file a view would read for this session is not the bytes the index recorded, or None. A
-        recovered session reads its recovered copy, which must name the recorded hash as its source."""
-        from rplat.data.session import _is_recovery_of
-
+        recovered session reads its recovered copy, checked against the copy's own recorded hash."""
         try:
             ses = self.session(session_id)
-            path, key, sha = self.raw_bytes(session_id)
+            rec = self.recovered_sha256(session_id)
+            path, _, sha = self.raw_bytes(session_id)
         except (KeyError, OSError, ValueError) as e:
             return f"no raw file to read: {e}"
-        want = ses.raw_sha256
+        want = rec or ses.raw_sha256
         if not want:
             return f"the index recorded no hash for the raw file of session {session_id}"
         if sha == want:
             return None
-        if ses.recovered_log_key and _is_recovery_of(path, session_id, want) and file_key(path) == key:
-            return None
-        return (f"the raw file of session {session_id} on disk ({path.name}, sha256 {sha[:12]}) is not the one the "
-                f"index recorded (sha256 {want[:12]})")
+        what = "recovered copy" if rec else "raw file"
+        hint = "" if rec or not ses.recovered_log_key else " (a recovered session with no recorded hash for its copy)"
+        return (f"the {what} of session {session_id} on disk ({path.name}, sha256 {sha[:12]}) is not the one the "
+                f"index recorded (sha256 {want[:12]}){hint}")
 
     def gate(self, session_id: str) -> Any:
         """The A02 gate report of a session's current raw file, with the recorded exceptions applied. One report
@@ -269,7 +293,7 @@ def lineage_map(ds: Datasets, episode_ids: Iterable[str]) -> dict[str, str | Non
 # ---------------------------------------------------------------- digest, build, verify
 
 
-DIGEST_VERSION = 2
+DIGEST_VERSION = 3
 
 #: Every field a training view reads, per record. The view (``TrainingView``, ``FrameSource``, ``compute``) reads
 #: nothing else: ``tests/data/test_dataset_digest_fields.py`` spies on what it reads and mutates every field of every
@@ -279,8 +303,9 @@ VIEW_FIELDS: Mapping[str, tuple[str, ...]] = {
     "DatasetRevision": ("episode_ids", "splits", "mix"),
     # the id each frame carries, which session, which arms, which time window, and the mix weight's key
     "Episode": ("id", "session_id", "arms", "start_time_ns", "end_time_ns", "source"),
-    # the bytes: whichever file is read must hash to this (``Datasets.raw_problem``)
-    "Session": ("raw_sha256",),
+    # the bytes: whichever file is read must hash to the raw file's hash or, for a recovered session, to the
+    # recovered copy's hash, found through its recovery derivation or the index row (``Datasets.raw_problem``)
+    "Session": ("raw_sha256", "recovery_derivation_id"),
 }
 #: Where a session's file is found. Read by the view but not hashed: a file found anywhere is refused unless its
 #: bytes hash to the digest's ``raw_sha256``, so moving a file never changes frames and needs no new revision.
@@ -318,7 +343,8 @@ def digest_input(ds: Datasets, rev: DatasetRevision, derivation: Derivation | No
         episodes.append(_pick(e, "Episode"))
         if e.session_id not in raw:
             try:
-                raw[e.session_id] = _pick(ds.session(e.session_id), "Session")
+                raw[e.session_id] = {**_pick(ds.session(e.session_id), "Session"),
+                                     "recovered_sha256": ds.recovered_sha256(e.session_id)}
             except KeyError:
                 raw[e.session_id] = None
     return {

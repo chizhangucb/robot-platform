@@ -57,7 +57,8 @@ _S, _I = pa.string(), pa.int64()
 _SCHEMAS: dict[str, pa.Schema] = {
     "session": pa.schema([("session_id", _S), ("workspace_id", _S), ("station_id", _S), ("mode", _S),
                           ("started_at_ns", _I), ("ended_at_ns", _I), ("sealed", pa.bool_()), ("raw_log_key", _S),
-                          ("num_episodes", _I), ("num_streams", _I), ("record_json", _S)]),
+                          ("num_episodes", _I), ("num_streams", _I), ("record_json", _S),
+                          ("recovered_sha256", _S)]),  # the recovered copy's own bytes; null when not recovered
     "episode": pa.schema([("episode_id", _S), ("session_id", _S), ("workspace_id", _S), ("index", _I),
                           ("task_id", _S), ("trial_plan_id", _S), ("trial_index", _I), ("checkpoint_id", _S),
                           ("planner_config_id", _S), ("source", _S), ("start_time_ns", _I), ("end_time_ns", _I),
@@ -253,7 +254,9 @@ class Index:
             "session": [{"session_id": ses.id, "workspace_id": ses.workspace_id, "station_id": ses.station_id,
                          "mode": ses.mode, "started_at_ns": ses.started_at_ns, "ended_at_ns": ses.ended_at_ns,
                          "sealed": ses.sealed, "raw_log_key": ses.raw_log_key, "num_episodes": len(built.episodes),
-                         "num_streams": len(built.streams), "record_json": rec(ses)}],
+                         "num_streams": len(built.streams), "record_json": rec(ses),
+                         "recovered_sha256": built.recovery.derivation.params.get("recovered_sha256")
+                         if built.recovery else None}],
             "episode": [{"episode_id": e.id, "session_id": ses.id, "workspace_id": ses.workspace_id,
                          "index": e.index, "task_id": e.task_id, "trial_plan_id": e.trial_plan_id,
                          "trial_index": e.trial_index, "checkpoint_id": e.checkpoint_id,
@@ -324,6 +327,15 @@ class Index:
         for r in self.rows("session"):
             if r["session_id"] == session_id:
                 return Session.model_validate_json(r["record_json"])
+        raise KeyError(f"no session {session_id} in the index")
+
+    def recovered_sha256(self, session_id: str) -> str | None:
+        """The sha256 of a recovered session's recovered copy, the file its episodes were read from (the
+        ``Session`` record holds only the original's hash). None for a session that was not recovered, or one
+        indexed before this column existed."""
+        for r in self.rows("session"):
+            if r["session_id"] == session_id:
+                return r.get("recovered_sha256")
         raise KeyError(f"no session {session_id} in the index")
 
     def sessions(self) -> list[Session]:

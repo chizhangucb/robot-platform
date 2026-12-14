@@ -6,8 +6,9 @@ record naming the revision, the episodes, the column names and the sha256 of the
 points at the record's id, so a new revision or a recomputation is a new id and the old one stays what it was.
 
 The artifact records, per raw session, the sha256 of the bytes the numbers were computed from (``sources``) and the
-``file_key`` of the file then (``files``). Stats are refused when those bytes are not the ones the index recorded:
-a file replaced before the stats were computed gives no stats at all.
+``file_key`` of the file then (``files``). Stats are refused when those bytes are not the ones the index recorded
+(for a recovered session, its recovered copy's recorded hash): a file replaced before the stats were computed gives
+no stats at all.
 
 ``verify_stats`` is what a trainer or a policy loader calls before it normalizes anything. It refuses stats that
 are stale: made for another revision, over other episodes than the revision trains on now, over an episode that
@@ -130,8 +131,8 @@ def store_stats(ds: Datasets, revision: DatasetRevision, stats: Mapping[str, Any
                               "storing them"])
         body = dict(stats)
     else:
-        src = FrameSource({sid: ds.session_path(sid) for sid in sids}, expect={sid: before[sid][0] for sid in sids})
-        body = compute(src, eps)
+        src = FrameSource({sid: ds.session_path(sid) for sid in sids}, expect={sid: before[sid][1] for sid in sids})
+        body = compute(src, eps)  # from bytes hashed as they were read: exactly the recorded ones
     if _raw_state(ds, sids) != before:
         raise StaleStats([f"the raw files of revision {revision.id} changed while its stats were computed"])
     if not body.get("names"):
@@ -207,7 +208,7 @@ def verify_stats(ds: Datasets, ns: NormStats, revision: DatasetRevision, *, reco
         reasons.append(f"stats {ns.id} do not record the raw bytes of every session they were computed from")
     for sid in sids:
         try:
-            have = ds.session(sid).raw_sha256 or ""
+            have = ds.expected_sha256(sid) or ""  # a recovered session's copy has its own recorded hash
             _, _, now = ds.raw_bytes(sid)
         except (KeyError, OSError) as e:
             reasons.append(f"stats {ns.id}: the raw file of session {sid} cannot be read now: {e}")
@@ -223,7 +224,7 @@ def verify_stats(ds: Datasets, ns: NormStats, revision: DatasetRevision, *, reco
     if recompute:
         eps = [ds.episode(i) for i in sorted(pinned)]
         state = _raw_state(ds, sids)
-        src = FrameSource({sid: ds.session_path(sid) for sid in sids}, expect={sid: state[sid][0] for sid in sids})
+        src = FrameSource({sid: ds.session_path(sid) for sid in sids}, expect={sid: state[sid][1] for sid in sids})
         again = {**compute(src, eps), "revision_id": revision.id, "revision_digest": revision.digest,
                  "episode_ids": sorted(pinned), "sources": art.get("sources"), "files": art.get("files")}
         if hashlib.sha256(canonical(again).encode()).hexdigest() != ns.digest:
