@@ -13,6 +13,11 @@ promoted to indexed columns. ``find`` filters on any field.
 - A record cannot name a record of another workspace (checked on every put and update).
 - ``links`` holds every id a record names, written in the same transaction as the record, for the lineage and
   impact queries (``rplat.store.lineage``).
+- ``fences`` holds every id a fence event names (``rplat.store.integrity``: retention's ``raw_session_deleting``
+  and ``raw_session_deleted``). A record that depends on a fenced id is refused inside its own write transaction,
+  after the write took the database's write lock (SQLite) or a SHARE lock on ``fences`` (Postgres; a fence write
+  takes ROW EXCLUSIVE, so the two never pass each other). A record that lands before the fence is seen by
+  retention's recheck, which runs after the fence is committed.
 - ``chain`` is a task or recipe's ``key#version``. A unique index on it makes one v1 per key and one record per
   version a database rule, not a check that two writers can both pass.
 """
@@ -36,24 +41,33 @@ from sqlalchemy import (
     delete,
     inspect,
     insert,
+    or_,
     select,
+    text,
     update,
 )
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-from rplat.schema import Record, WriteOnce
+from rplat.schema import Event, Record, WriteOnce
 from rplat.schema.base import to_utc
 from rplat.store.integrity import (
+    FENCE_EVENTS,
     StaleVersion,
     chain_key,
     chain_problem,
+    Fenced,
+    dependent_refs,
     duplicate_message,
+    fence_ids,
+    fence_owner,
+    fenced_hits,
     foreign_message,
     frozen_changes,
     frozen_message,
     refs_by_kind,
     refs_of,
+    touches_fences,
 )
 
 Base = declarative_base()
@@ -119,6 +133,16 @@ Index("ix_links_dst", Link.dst_id, Link.workspace_id, Link.src_kind, Link.src_id
 Index("ix_links_workspace_id", Link.workspace_id)
 
 
+class Fence(Base):
+    """``src_id``, a fence event (``rplat.store.integrity.FENCE_EVENTS``), fences ``dst_id``: no record that depends
+    on ``dst_id`` may be written while the row is here."""
+
+    __tablename__ = "fences"
+    dst_id = Column(String(1100), primary_key=True)  # an id, or ``key:<blob key>``
+    src_id = Column(String(40), primary_key=True)
+    owner = Column(String(40), nullable=True)  # the session the fence event deletes
+
+
 _ATTEMPTS = 60  # a compare-and-set that loses retries from a fresh read; this many losses in a row is a bug
 
 
@@ -148,6 +172,42 @@ class SQLRecords:
             self.key = f"{u.drivername.split('+')[0]}:{u.host}:{u.port or ''}/{u.database}|{(connect_args or {}).get('options', '')}"
         # one SQLite connection per process is shared by threads; a server database needs no such lock
         self._lock: Any = threading.RLock() if self._sqlite else contextlib.nullcontext()
+        self._backfill_fences()
+
+    def _backfill_fences(self) -> None:
+        """Fence rows for every fence event already stored (ADR 0015): a database from before the ``fences`` table
+        gets them on its first open, so a session deleted or mid-delete before the upgrade stays fenced. Safe to
+        run on every open and from two processes at once (a row that exists is skipped). The Postgres migration
+        ``20261216000000_fences.sql`` does the same in SQL."""
+        if self._sqlite:
+            from sqlalchemy.dialects.sqlite import insert as upsert
+        else:
+            from sqlalchemy.dialects.postgresql import insert as upsert
+        events = [x for x in (Event.model_validate_json(b) for b in self._fence_bodies()) if fence_ids(x)]
+        rows = [{"dst_id": d, "src_id": e.id, "owner": fence_owner(e)} for e in events for d in fence_ids(e) or ()]
+        if not rows:
+            return
+        with self._lock, self.Session.begin() as s:
+            if not self._sqlite:  # waits for a fence write in flight (ROW EXCLUSIVE), as _check_fence does
+                s.execute(text("LOCK TABLE fences IN SHARE ROW EXCLUSIVE MODE"))
+            for i in range(0, len(rows), 500):  # SQLite: this first write takes the database write lock
+                s.execute(upsert(Fence).values(rows[i:i + 500]).on_conflict_do_nothing())
+            # Read again under the lock: an event cancelled (or changed) since the read above keeps only the rows
+            # it fences now, so a lifted fence is never put back.
+            ids = sorted({r["src_id"] for r in rows})
+            now: dict[str, set[str]] = {i: set() for i in ids}
+            for i in range(0, len(ids), 500):
+                for body in s.scalars(select(Row.body).where(Row.kind == "event", Row.id.in_(ids[i:i + 500]))):
+                    e = Event.model_validate_json(body)
+                    now[e.id] = set(fence_ids(e) or ())
+            for src, keep in now.items():
+                s.execute(delete(Fence).where(Fence.src_id == src, Fence.dst_id.not_in(sorted(keep)))
+                          if keep else delete(Fence).where(Fence.src_id == src))
+
+    def _fence_bodies(self) -> list[str]:
+        like = [Row.body.like(f'%"type":"{t}"%') for t in sorted(FENCE_EVENTS)]
+        with self.Session() as s:
+            return list(s.scalars(select(Row.body).where(Row.kind == "event", or_(*like))))
 
     def _row(self, r: Record) -> dict[str, Any]:
         d = {"kind": r.record_kind(), "id": r.id, "created_at": r.created_at,
@@ -164,6 +224,29 @@ class SQLRecords:
                  for dst, path in refs_of(record).items()]
         if links:
             s.execute(insert(Link), links)
+        if touches_fences(record):
+            s.execute(delete(Fence).where(Fence.src_id == record.id))
+            fenced = [{"dst_id": d, "src_id": record.id, "owner": fence_owner(record)}
+                      for d in fence_ids(record) or ()]
+            if fenced:
+                s.execute(insert(Fence), fenced)
+
+    def _check_fence(self, s: Any, record: Record) -> None:
+        """Refuse ``record`` if it depends on a fenced id. Runs inside the write transaction, after the record's
+        own write: SQLite holds its write lock by then, so no fence can commit between this read and the commit;
+        Postgres takes a SHARE lock on ``fences`` first, which a fence write (ROW EXCLUSIVE) waits for."""
+        refs = dependent_refs(record)
+        if not refs:
+            return
+        if not self._sqlite:
+            s.execute(text("LOCK TABLE fences IN SHARE MODE"))
+        owners: dict[str, set[str | None]] = {}
+        for i in range(0, len(refs), 500):
+            for dst, owner in s.execute(select(Fence.dst_id, Fence.owner).where(Fence.dst_id.in_(refs[i:i + 500]))):
+                owners.setdefault(dst, set()).add(owner)
+        hits = fenced_hits(record, owners)
+        if hits:
+            raise Fenced(record, hits)
 
     def _check_refs(self, record: Record) -> None:
         """Refuse a record that names a record stored in another workspace."""
@@ -211,6 +294,7 @@ class SQLRecords:
                             raise KeyError(f"{row['kind']} {row['id']} not found")
                         s.add(Row(**row, version=1))
                         s.flush()
+                        self._check_fence(s, record)
                         self._set_links(s, record)
                         return record
                     stored = cls.model_validate_json(cur.body)
@@ -222,6 +306,7 @@ class SQLRecords:
                         raise StaleVersion(f"{row['kind']} {row['id']} changed since it was read "
                                            f"(version {cur.version}, expected {expect})")
                     if self._cas(s, row["kind"], row["id"], cur.version, changes):
+                        self._check_fence(s, record)
                         self._set_links(s, record)
                         return record
                     if expect is not None:
@@ -243,6 +328,7 @@ class SQLRecords:
             with self._lock, self.Session.begin() as s:
                 s.add(Row(**row, version=1, chain=chain_key(record)))
                 s.flush()
+                self._check_fence(s, record)
                 self._set_links(s, record)
         except IntegrityError:
             with self.Session() as s:
@@ -304,6 +390,7 @@ class SQLRecords:
                 changes = {k: v for k, v in self._row(new).items()
                            if k not in ("kind", "id", "workspace_id", "created_at")}
                 if self._cas(s, cls.record_kind(), id, cur.version, changes):
+                    self._check_fence(s, new)
                     self._set_links(s, new)
                     return new
         raise RuntimeError(f"{cls.record_kind()} {id}: could not update after {_ATTEMPTS} tries")

@@ -31,6 +31,7 @@ import numpy as np
 from rplat.data import msgs
 from rplat.data.session import (
     SessionReader,
+    applied_topic,
     commanded_topic,
     control_topic,
     joint_topic,
@@ -55,6 +56,7 @@ class TrainFrame:
     control_source: str
     takeover_phase: str
     weight: float = 1.0  # from the revision's mix
+    applied: tuple[float, ...] | None = None  # the action System 0 passed on; None when the step has none
 
 
 @dataclass(frozen=True)
@@ -72,6 +74,8 @@ class ArmTrack:
     source: tuple[str, ...]
     stop_latch: np.ndarray  # bool
     skipped: int = 0  # control steps with no commanded action at their stamp
+    applied: np.ndarray | None = None  # float64 (n, a): the applied action, NaN where the step has none
+    applied_space: str = "joint_position"  # what the applied action's values are (ADR 0008)
 
     def window(self, start_ns: int, end_ns: int) -> tuple[int, int]:
         """Row range of the steps stamped inside [start, end]."""
@@ -134,6 +138,14 @@ def read_tracks(path: str | Path) -> SessionTracks:
                 continue
             d = m.data
             cmd[m.log_time_ns] = list(d["position"] or d["velocity"])
+        app: dict[int, list[float]] = {}
+        app_space = "joint_position"
+        for m in reader.messages([applied_topic(r)]):
+            if late(m.topic, m.log_time_ns, m.sequence):
+                continue
+            d = m.data
+            app[m.log_time_ns] = list(d["position"] or d["velocity"])
+            app_space = "joint_position" if d["position"] else "joint_velocity"
         rows = []
         skipped = 0
         for m in reader.messages([control_topic(r)]):
@@ -145,7 +157,9 @@ def read_tracks(path: str | Path) -> SessionTracks:
             if a is None:
                 skipped += 1
                 continue
-            rows.append((t, d["step"], a, d["takeover_phase"], d["control_source"], "stop_latch" in d["flags"]))
+            at = msgs.stamp_ns(d["applied_time"]) if d.get("applied_time") else 0
+            rows.append((t, d["step"], a, d["takeover_phase"], d["control_source"], "stop_latch" in d["flags"],
+                         app.get(at) if at else None))
         rows.sort(key=lambda x: (x[0], x[1]))
         n_j = len(names.get(("joint_states", r), ())) or (len(jv[0]) if jv else 0)
         n_a = len(rows[0][2]) if rows else len(names.get(("action_commanded", r), ()))
@@ -158,13 +172,18 @@ def read_tracks(path: str | Path) -> SessionTracks:
             idx = np.searchsorted(jt_a, t, "right") - 1
             ok = idx >= 0
             state[ok] = jv_a[idx[ok]]
+        applied = np.full((len(rows), n_a), np.nan)
+        for i, x in enumerate(rows):
+            if x[6] is not None and len(x[6]) == n_a:
+                applied[i] = x[6]
         arms[r] = ArmTrack(
             role=r, joint_names=tuple(names.get(("joint_states", r), ())) or tuple(f"j{i}" for i in range(n_j)),
             action_names=tuple(names.get(("action_commanded", r), ())) or tuple(f"a{i}" for i in range(n_a)),
             t=t, step=np.array([x[1] for x in rows], dtype=np.int64),
             action=np.array([x[2] for x in rows], dtype=np.float64).reshape(len(rows), n_a), state=state,
             phase=tuple(x[3] for x in rows), source=tuple(x[4] for x in rows),
-            stop_latch=np.array([x[5] for x in rows], dtype=bool), skipped=skipped)
+            stop_latch=np.array([x[5] for x in rows], dtype=bool), skipped=skipped, applied=applied,
+            applied_space=app_space)
     return SessionTracks(reader.meta.session_id, arms)
 
 
@@ -273,8 +292,10 @@ class FrameSource:
         for role, (arm, lo, hi, ok) in self.arrays(ep).items():
             for k in np.nonzero(ok)[0]:
                 i = lo + int(k)
+                ap = arm.applied[i] if arm.applied is not None and np.isfinite(arm.applied[i]).all() else None
                 yield TrainFrame(ep.id, role, int(arm.step[i]), int(arm.t[i]), tuple(arm.state[i].tolist()),
-                                 tuple(arm.action[i].tolist()), arm.source[i], arm.phase[i], weight)
+                                 tuple(arm.action[i].tolist()), arm.source[i], arm.phase[i], weight,
+                                 None if ap is None else tuple(ap.tolist()))
 
 
 # ---------------------------------------------------------------- training view

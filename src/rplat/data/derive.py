@@ -44,6 +44,7 @@ from rplat.data.revision import (
     make_derivation,
     new_revision,
     record_revision,
+    store_dependent,
 )
 from rplat.schema import DatasetRevision, Episode, HeldOutSet, NormStats, Split, new_id
 
@@ -297,7 +298,7 @@ def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None
             nxt.append(e)
         if made:
             for e in made.values():
-                ds.meta.put(e)
+                store_dependent(ds, e, f"derived episode {e.id}")
         step_dropped = {k: v for k, v in out.dropped.items()}
         dropped.update(step_dropped)
         splits = [(n, r, [mapping[x] for x in ids if mapping.get(x)]) for n, r, ids in splits]

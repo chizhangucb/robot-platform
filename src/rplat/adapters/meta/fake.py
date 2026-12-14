@@ -20,6 +20,7 @@ class _Shared:
         self.links: dict[str, dict[str, tuple[str, str, str]]] = {}  # dst id -> src id -> (kind, workspace, path)
         self.spent: dict[str, int] = {}  # token id -> expiry
         self.versions: dict[tuple[str, str], int] = {}  # (kind, id) -> how many times it was written
+        self.fences: dict[str, dict[str, str | None]] = {}  # fenced id -> fence event id -> its session
         self.key = f"fake:{id(self)}"
 
 
@@ -74,12 +75,26 @@ class FakeMetaStore(MetaStore):
         return sorted(found, key=lambda r: (r[0], r[1]))
 
     def _set_links(self, record) -> None:
-        from rplat.store.integrity import refs_of
+        from rplat.store.integrity import fence_ids, fence_owner, refs_of, touches_fences
 
         for srcs in self._db.links.values():
             srcs.pop(record.id, None)
         for dst, path in refs_of(record).items():
             self._db.links.setdefault(dst, {})[record.id] = (record.record_kind(), record.workspace_id, path)
+        if touches_fences(record):
+            for srcs in self._db.fences.values():
+                srcs.pop(record.id, None)
+            for dst in fence_ids(record) or ():
+                self._db.fences.setdefault(dst, {})[record.id] = fence_owner(record)
+
+    def _check_fence(self, record) -> None:
+        """Refuse a record that depends on a fenced id. Called under the lock, right before the write."""
+        from rplat.store.integrity import Fenced, dependent_refs, fenced_hits
+
+        owners = {r: set(self._db.fences[r].values()) for r in dependent_refs(record) if self._db.fences.get(r)}
+        hits = fenced_hits(record, owners)
+        if hits:
+            raise Fenced(record, hits)
 
     def get_versioned(self, cls, id):
         with self._db.lock:
@@ -134,6 +149,7 @@ class FakeMetaStore(MetaStore):
                     raise ValueError(f"{kind} {rid}: a put cannot change workspace_id or created_at")
                 if bad := frozen_changes(stored, record):
                     raise ValueError(frozen_message(record, bad))
+                self._check_fence(record)
                 self._db.rows[(kind, rid)] = (body, stored.created_at, old[2])
             else:
                 if isinstance(record, WriteOnce):
@@ -145,6 +161,7 @@ class FakeMetaStore(MetaStore):
                             for o in (cls.model_validate_json(r[0]) for (k, _), r in self._db.rows.items()
                                       if k == kind)):
                         raise ValueError(duplicate_message(record))
+                self._check_fence(record)
                 self._db.rows[(kind, rid)] = (body, record.created_at, next(self._db.seq))
             self._db.versions[(kind, rid)] = self._db.versions.get((kind, rid), 0) + 1
             self._set_links(record)
