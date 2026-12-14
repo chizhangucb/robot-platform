@@ -281,7 +281,23 @@ class ControlLoop:
     def __init__(self, *, robot: Any, system0: Any, policy: Any, writer: Any, profile: Mapping[str, Any],
                  settings: LoopSettings, clock: RealClock | SimClock, checkpoint: Any, sensors: Any = None,
                  instruction: str = "", threaded: bool = True, sim_latency_s: float | Callable[[int], float] = 0.0,
-                 token_for: Callable[[int], Any] | None = None):
+                 token_for: Callable[[int], Any] | None = None, control_source: str = "policy",
+                 record_checkpoint: bool = True,
+                 placement: Callable[[], Mapping[str, Any]] | None = None,
+                 tick_guard: Callable[[int], None] | None = None):
+        if control_source not in ("policy", "human"):
+            raise ValueError(f"control_source is policy or human, got {control_source!r}")
+        #: who the episode's rows come from: ``human`` when the "policy" is a teleop driver (``rplat.station.collect``)
+        self.control_source = control_source
+        #: False for a source that is not a trained or scripted policy: no checkpoint id in the episode, the chunks or
+        #: a ``policy_load`` event (the checkpoint object only carries the execution settings)
+        self.record_checkpoint = record_checkpoint
+        #: reads where the scene really is, right after a scene reset (sim): recorded as the episode's initial
+        #: condition objects, so what is recorded is what was placed, not what was asked for
+        self._placement = placement
+        #: called once per tick of an open episode with the station time (ns), after the policy worker check; whatever
+        #: it raises ends the episode held (a teleop source that stalled)
+        self._tick_guard = tick_guard
         self.robot, self.s0, self.policy = robot, system0, policy
         self.w = _GuardedWriter(writer, lambda: self._now())
         self.settings, self.clock, self.sensors = settings, clock, sensors
@@ -372,6 +388,14 @@ class ControlLoop:
         self._event("clock_sync", {"offset_ns": self.clock.offset_ns})
         ex = self.checkpoint.execution
         spec = self.policy.action_spec()
+        if not self.record_checkpoint:
+            self._event("teleop_load", {"adapter": self.checkpoint.policy_adapter, "action_spec": spec.canonical_json(),
+                                        "action_spec_sha256": spec.sha256(),
+                                        "inference_config": {"steps_per_call": ex.steps_per_call,
+                                                             "horizon": ex.horizon, "dt": ex.dt,
+                                                             "rate_hz": self.settings.rate_hz}})
+            self._set_up = True
+            return
         self._event("policy_load", {
             "checkpoint_id": self.checkpoint.id, "norm_stats_id": ex.norm_stats_id, "action_spec": spec.canonical_json(),
             "action_spec_sha256": spec.sha256(), "policy_adapter": self.checkpoint.policy_adapter,
@@ -437,7 +461,8 @@ class ControlLoop:
 
     def _write_reply(self, c: Any) -> None:
         ch = c.chunk
-        self.w.chunk(c.response_ns, policy_call_id=c.call_id, checkpoint_id=self.checkpoint.id,
+        self.w.chunk(c.response_ns, policy_call_id=c.call_id,
+                     checkpoint_id=self.checkpoint.id if self.record_checkpoint else "",
                      names=list(ch.names), horizon=ch.horizon, dt=ch.dt, data=list(ch.data),
                      request_ns=c.request_ns, obs_capture_ns=c.obs_ns,
                      observations=[r for r in c.consumed if r[2] >= 0])
@@ -478,7 +503,7 @@ class ControlLoop:
         (API version 2, ADR 0014): a row it refuses is held and recorded the same way. ``row_sent_late`` is the
         backstop for a write that itself returns past the deadline. Returns when the command was issued (station
         ns)."""
-        sending_row = target is not None and source == "policy"
+        sending_row = target is not None and source == self.control_source
         if sending_row and self._gate_pending:
             bad = self.start_pose.problems(np.asarray(self.robot.observe().joints, dtype=float))
             if bad:
@@ -584,9 +609,13 @@ class ControlLoop:
         episode_open = False
         self.s0.start(self._token_for(index))
         try:  # the very next statement after start: whatever fails from here, the finally below stops motion
+            recorded_ic = self._ic(initial_condition)
             if initial_condition is not None and self.robot.has("reset_scene"):
                 self.s0.scene_reset(initial_condition)  # through System 0: a recorded write, never a new robot
                 self._event("scene_reset", {"initial_condition": self._ic(initial_condition)})
+                if self._placement is not None:  # what the scene really holds now, before the arm moves
+                    recorded_ic = {**recorded_ic, "objects": {k: [float(x) for x in v]
+                                                              for k, v in self._placement().items()}}
             clock.sleep_until(clock.mono_ns() + period)  # a new capture time: no two samples of a stream share one
             joints, images = self._read()
             self.observer.push(joints, images)
@@ -607,6 +636,8 @@ class ControlLoop:
                 t_sched = t0 + k * period
                 clock.sleep_until(t_sched)
                 self.executor.check()  # a dead policy worker stops the episode here (held), never goes unseen
+                if episode_open and self._tick_guard is not None:
+                    self._tick_guard(self._now())
                 if self.w.failure is not None:  # a write failed off this thread (a System 0 event)
                     raise RecordingFailed(f"recording failed: {self.w.failure}")
                 now = clock.mono_ns()
@@ -627,8 +658,8 @@ class ControlLoop:
                         self.w.begin_episode(result.episode_id or self._new_episode(result), source=source,
                                              t_ns=now + clock.offset_ns, task_id=task_id, task_version=task_version,
                                              trial_plan_id=trial_plan_id, trial_index=trial_index,
-                                             checkpoint_id=self.checkpoint.id,
-                                             initial_condition=self._ic(initial_condition))
+                                             checkpoint_id=self.checkpoint.id if self.record_checkpoint else None,
+                                             initial_condition=recorded_ic)
                         episode_open = True
                 if episode_open:
                     pick = self.executor.pick(t_sched + clock.offset_ns, now + clock.offset_ns, prev=self._applied)
@@ -636,7 +667,8 @@ class ControlLoop:
                         c = pick.stale_call
                         self._event("chunk_stale", {"policy_call_id": c.call_id, "offset": pick.offset,
                                                     "horizon": c.chunk.horizon}, episode_id=result.episode_id)
-                    t_issue = self._tick(pick.target, source="policy", call_id=pick.call_id, offset=pick.offset,
+                    t_issue = self._tick(pick.target, source=self.control_source, call_id=pick.call_id,
+                                         offset=pick.offset,
                                          flags=pick.flags, deadline_ns=pick.deadline_ns)
                     for f in self._last_flags:
                         result.flags[f] = result.flags.get(f, 0) + 1
