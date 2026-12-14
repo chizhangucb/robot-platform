@@ -403,7 +403,9 @@ class SessionWriter:
     def begin_episode(self, episode_id: str, *, source: str, t_ns: int | None = None, task_id: str | None = None,
                       task_version: int | None = None, trial_plan_id: str | None = None,
                       trial_index: int | None = None, checkpoint_id: str | None = None,
-                      planner_config_id: str | None = None, initial_condition: Mapping[str, Any] | None = None) -> int:
+                      planner_config_id: str | None = None, initial_condition: Mapping[str, Any] | None = None,
+                      provenance: str | None = None, license: str | None = None, owner: str | None = None,
+                      consent: str | None = None, restrictions: Sequence[str] | None = None) -> int:
         with self._lock:
             self._check_open()
             self._poll()
@@ -417,6 +419,12 @@ class SessionWriter:
                     "trial_plan_id": trial_plan_id, "trial_index": trial_index, "checkpoint_id": checkpoint_id,
                     "planner_config_id": planner_config_id, "source": source,
                     "initial_condition": dict(initial_condition or {})}
+            # rights live in the raw file when the writer states them, so a rebuild keeps them (generated data)
+            for key, val in (("provenance", provenance), ("license", license), ("owner", owner), ("consent", consent)):
+                if val is not None:
+                    data[key] = val
+            if restrictions is not None:
+                data["restrictions"] = list(restrictions)
             seq = self._event(EVENTS, "episode_start", data, episode_id, t)
             self._episode = (episode_id, t)
             self._after_write()

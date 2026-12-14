@@ -14,7 +14,7 @@ from __future__ import annotations
 import fcntl
 import os
 import time
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -43,6 +43,7 @@ from rplat.schema import (
     Event,
     InitialCondition,
     PolicyLoad,
+    Rights,
     Session,
     Stream,
 )
@@ -100,6 +101,70 @@ class Built:
     recovery: Recovery | None = None
 
 
+_RIGHTS = ("provenance", "license", "owner", "consent")
+_BLANK_RIGHTS = frozenset({"unknown", "unspecified", "undecided"})
+
+
+def _stated_text(value: Any, what: str, episode_id: str) -> str:
+    if not isinstance(value, str) or not value.strip() or value.strip().lower() in _BLANK_RIGHTS:
+        raise SessionError(f"episode {episode_id}: {what} must be non-blank text, got {value!r}")
+    return value.strip()
+
+
+def _episode_source(sd: Mapping[str, Any], episode_id: str) -> str:
+    """The episode's source. A missing key stays ``real`` (files written before sources were recorded). A blank
+    or unknown word is refused, never read as real."""
+    from rplat.schema.vocab import EPISODE_SOURCES
+
+    if "source" not in sd or sd.get("source") is None:
+        return "real"
+    source = sd.get("source")
+    if not isinstance(source, str) or not source.strip() or source.strip() not in EPISODE_SOURCES:
+        raise SessionError(f"episode {episode_id}: source must be one of {sorted(EPISODE_SOURCES)}, got {source!r}")
+    return source.strip()
+
+
+def _episode_rights(sd: Mapping[str, Any], source: str, mode: str, episode_id: str) -> Rights:
+    """Rights from the episode_start record. Generated episodes must be a sim session and must name a sim
+    provenance (the twin, the scene and the generator). A captured episode with no rights keys keeps the
+    station_capture default. A rights key that is present and blank is refused."""
+    stated = [k for k in (*_RIGHTS, "restrictions") if k in sd]
+    if source == "generated":
+        if mode != "sim":
+            raise SessionError(f"episode {episode_id}: generated episodes are sim data, session mode is {mode!r}")
+        missing = [k for k in _RIGHTS if k not in sd]
+        if missing:
+            raise SessionError(f"episode {episode_id}: generated data is missing {missing}; provenance must name "
+                               "the sim twin, the scene and the generator")
+        prov = _stated_text(sd.get("provenance"), "provenance", episode_id)
+        if not prov.startswith("sim:twin:") or ":scene:" not in prov or ":generator:" not in prov:
+            raise SessionError(f"episode {episode_id}: generated provenance must name the sim twin, the scene and "
+                               f"the generator, got {prov!r}")
+        if "restrictions" in sd:
+            restr = sd.get("restrictions")
+            if not isinstance(restr, (list, tuple)) or not all(isinstance(x, str) and x.strip() for x in restr):
+                raise SessionError(f"episode {episode_id}: restrictions must be a list of non-blank strings, "
+                                   f"got {restr!r}")
+        else:
+            restr = ()
+        return Rights(provenance=prov, license=_stated_text(sd.get("license"), "license", episode_id),
+                      owner=_stated_text(sd.get("owner"), "owner", episode_id),
+                      consent=_stated_text(sd.get("consent"), "consent", episode_id),
+                      restrictions=tuple(x.strip() for x in restr))
+    if not stated:
+        return Rights()
+    kw: dict[str, Any] = {}
+    for key in _RIGHTS:
+        if key in sd:
+            kw[key] = _stated_text(sd.get(key), key, episode_id)
+    if "restrictions" in sd:
+        restr = sd.get("restrictions")
+        if not isinstance(restr, (list, tuple)) or not all(isinstance(x, str) and x.strip() for x in restr):
+            raise SessionError(f"episode {episode_id}: restrictions must be a list of non-blank strings, got {restr!r}")
+        kw["restrictions"] = tuple(x.strip() for x in restr)
+    return Rights(**kw)
+
+
 def build_records(reader: SessionReader, *, raw_log_key: str | None = None, raw_sha256: str | None = None,
                   original: SessionReader | None = None, recovery: Recovery | None = None,
                   recovered_log_key: str | None = None) -> Built:
@@ -143,11 +208,13 @@ def build_records(reader: SessionReader, *, raw_log_key: str | None = None, raw_
         if sp["late"]:  # strict (schema vocab): a sample from inside the episode really arrived after its commit
             flags.append("late_sample_dropped")
         arms = tuple(r for r in roles if frames.get((ep_id, r)))
+        source = _episode_source(sd, ep_id)
         episodes.append(Episode(
             workspace_id=ws, id=ep_id, session_id=ses, station_id=meta.station_id, index=index,
             task_id=sd.get("task_id"), task_version=sd.get("task_version"), trial_plan_id=sd.get("trial_plan_id"),
             trial_index=sd.get("trial_index"), checkpoint_id=sd.get("checkpoint_id"),
-            planner_config_id=sd.get("planner_config_id"), source=sd.get("source", "real"),
+            planner_config_id=sd.get("planner_config_id"), source=source,
+            rights=_episode_rights(sd, source, meta.mode, ep_id),
             initial_condition=InitialCondition.model_validate(sd.get("initial_condition") or {}),
             start_time_ns=sp["start"], end_time_ns=sp["end"], end_reason=sp["reason"], arms=arms,
             num_frames=max((frames.get((ep_id, r), 0) for r in roles), default=0), validity_flags=tuple(flags),
