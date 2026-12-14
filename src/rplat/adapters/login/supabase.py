@@ -4,10 +4,14 @@ Talks plain HTTP to Supabase's Auth and REST endpoints (httpx, imported when fir
 
 - People sign in by email link. ``start_email_link`` asks Supabase to mail a code; ``complete_email_link`` trades
   it for a session, once: the challenge is burnt on the first try, right or wrong. The code may be the six digits
-  from the mail or the whole link pasted back (its ``token_hash`` is used).
+  from the mail or the whole link pasted back: the link Supabase makes carries the hashed token as ``token``
+  (``{{ .ConfirmationURL }}``), a custom template may name it ``token_hash``; both are accepted.
+- An ``Identity`` carries an email only when Supabase says the address is confirmed (``email_confirmed_at``), so
+  an address nobody proved never matches a membership waiting for it.
 - ``verify`` asks Supabase who a token belongs to and keeps the answer for ``cache_s`` seconds (never past the
   token's own expiry), so a request costs no network call when the key is cached. A revoke in this process
-  takes effect at once; in another process within ``cache_s``.
+  takes effect at once; in another process within ``cache_s``. ``verify_fresh`` always asks Supabase: changes of
+  access and start tokens use it, so a sign-out or a deleted account counts at once.
 - Agent keys are ours, not Supabase users: ``rpk_<key id>_<secret>``. Only the sha256 of the secret is kept,
   in the ``rplat_agent_keys`` table (``supabase/migrations``), reached with the service role key.
 - Anything Supabase refuses is ``AuthError``. Supabase being down or answering garbage is ``LoginUnavailable``
@@ -152,7 +156,8 @@ class SupabaseLogin(Login):
             raise AuthError("unknown, used or wrong sign-in link")
         code = code.strip()
         if code.startswith(("http://", "https://")):
-            token_hash = (parse_qs(urlsplit(code).query).get("token_hash") or [""])[0]
+            q = parse_qs(urlsplit(code).query)
+            token_hash = (q.get("token_hash") or q.get("token") or [""])[0]
             if not token_hash:
                 raise AuthError("unknown, used or wrong sign-in link")
             body = {"type": "email", "token_hash": token_hash}
@@ -175,9 +180,11 @@ class SupabaseLogin(Login):
 
     @staticmethod
     def _person(user: dict) -> Identity:
+        """A person; the email only when Supabase has it confirmed."""
         email = user.get("email")
+        confirmed = bool(user.get("email_confirmed_at"))
         return Identity(subject=f"supabase:{user['id']}", kind="person",
-                        email=email.lower() if isinstance(email, str) and email else None)
+                        email=email.lower() if confirmed and isinstance(email, str) and email else None)
 
     # ---- agents: our own keys ----
 
@@ -212,6 +219,13 @@ class SupabaseLogin(Login):
     # ---- every token ----
 
     def verify(self, token: str) -> Identity:
+        return self._verify(token, fresh=False)
+
+    def verify_fresh(self, token: str) -> Identity:
+        """``verify`` past the cache: Supabase is asked now. A refusal also drops the cached answer."""
+        return self._verify(token, fresh=True)
+
+    def _verify(self, token: str, fresh: bool) -> Identity:
         if not isinstance(token, str) or not token or len(token) > MAX_TOKEN_LEN:
             raise AuthError("unknown or revoked token")
         h = _sha(token)
@@ -219,7 +233,9 @@ class SupabaseLogin(Login):
         with self._lock:
             if h in self._revoked:
                 raise AuthError("unknown or revoked token")
-            hit = self._cache.get(h)
+            hit = None if fresh else self._cache.get(h)
+            if fresh:
+                self._cache.pop(h, None)
         if hit is not None and now < hit[1]:
             return hit[0]
         if token.startswith(AGENT_KEY_PREFIX):
@@ -248,6 +264,19 @@ class SupabaseLogin(Login):
                 for k in [k for k, (_, u) in self._cache.items() if u <= self.clock()] or list(self._cache)[:1]:
                     self._cache.pop(k, None)
             self._cache[h] = (ident, min(until, self.clock() + self.cache_s))
+
+    def revoke_subject(self, subject: str) -> None:
+        """Revoke every agent key issued for ``subject`` (removing an agent member). Keys verified in another
+        process stop within ``cache_s``; ``verify_fresh`` refuses them at once."""
+        if not isinstance(subject, str) or not subject:
+            raise ValueError("no subject")
+        now = datetime.now(timezone.utc).isoformat()
+        r = self._call("PATCH", f"/rest/v1/{KEYS_TABLE}", key=self._service, params={"subject": f"eq.{subject}"},
+                       headers={"Prefer": "return=minimal"}, json={"revoked_at": now})
+        if r.status_code >= 400:
+            raise LoginUnavailable(f"could not revoke the agent keys (HTTP {r.status_code})")
+        with self._lock:
+            self._cache = {h: v for h, v in self._cache.items() if v[0].subject != subject}
 
     def revoke(self, token: str) -> None:
         if not isinstance(token, str) or not token:

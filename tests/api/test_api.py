@@ -97,7 +97,7 @@ def protected(parts, monkeypatch):
     p, login = parts
     r = APIRouter(dependencies=[Depends(signed_in)])
 
-    @r.get("/stations/{sid}")
+    @r.get("/stations")  # signed_in alone may not sit on a path with ids (auth.route_problems)
     def station(sid: str):
         raise HTTPException(404, f"station {sid} not found", headers={"X-Why": "missing"})
 
@@ -111,7 +111,7 @@ _orig = appmod.discover_routes
 def test_a_routes_own_404_detail_and_headers_come_through(protected):
     c, login = protected
     h = {"Authorization": f"Bearer {login.issue_agent_key('a')}"}
-    r = c.get("/stations/abc", headers=h)
+    r = c.get("/stations?sid=abc", headers=h)
     assert r.status_code == 404 and r.json() == {"detail": "station abc not found"} and r.headers["x-why"] == "missing"
     assert c.get("/nothing-here", headers=h).status_code == 404
 
@@ -148,7 +148,8 @@ def ws_app(parts, monkeypatch):
     monkeypatch.setattr(appmod, "discover_routes", lambda: [*_orig(), ("live", r, False)])
     app = create_app(p, login)
 
-    @app.websocket("/late")  # added after startup, outside discovery: the gate still covers it
+    # added after startup, outside discovery: the gate still covers it, and it must declare its check too
+    @app.websocket("/late", dependencies=[Depends(signed_in)])
     async def late(ws: WebSocket):
         await ws.accept()
         await ws.send_json({"open": True})

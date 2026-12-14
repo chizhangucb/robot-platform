@@ -2,6 +2,10 @@
 
 The login adapter is ``RPLAT_LOGIN`` (``supabase`` for the shared project). The token is kept in
 ``<home>/login.json``, readable by this user only. ``RPLAT_TOKEN`` (an agent key, say) wins over the file.
+
+The command line works on the platform's store directly and builds the same login adapter the server uses, so
+with ``supabase`` it needs the project's service role key in the environment. That is for the team's own
+machines; outside users sign in through the web app.
 """
 from __future__ import annotations
 

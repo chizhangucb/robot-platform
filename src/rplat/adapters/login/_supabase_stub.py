@@ -1,7 +1,9 @@
 """A local stand-in for the Supabase endpoints ``SupabaseLogin`` calls, for offline tests (no socket).
 
-Plugged in as an httpx transport. Paths, status codes and body shapes follow Supabase Auth (GoTrue) and
-PostgREST as documented: ``/auth/v1/otp``, ``/verify``, ``/user``, ``/logout``, ``/admin/generate_link``,
+Plugged in as an httpx transport. It is the contract the adapter is tested against: paths, status codes and body
+shapes follow Supabase Auth (GoTrue) and PostgREST as documented. Links are what GoTrue builds for
+``{{ .ConfirmationURL }}``: ``<url>/auth/v1/verify?token=<hashed token>&type=magiclink&redirect_to=...``, and a user's
+``email_confirmed_at`` is empty until a code or link from a mail is verified. Endpoints: ``/auth/v1/otp``, ``/verify``, ``/user``, ``/logout``, ``/admin/generate_link``,
 ``/admin/users/<id>`` and ``/rest/v1/rplat_agent_keys`` with ``eq.`` filters. Row level security is on for the
 keys table with no policy, so only the service role key reads or writes it. ``down = True`` answers 503.
 Private module: the registry does not scan it, and nothing outside tests uses it.
@@ -31,6 +33,7 @@ class SupabaseStub:
         self.users: dict[str, dict] = {}  # id -> user
         self.codes: dict[str, tuple[str, str]] = {}  # email -> (code, token hash), the live link per address
         self.outbox: dict[str, str] = {}  # email -> code of the last mail sent
+        self.links: dict[str, str] = {}  # email -> the link in the last mail sent
         self.sessions: dict[str, str] = {}  # access token -> user id
         self.keys: dict[str, dict] = {}  # key id -> row
         self.mails_sent = 0
@@ -51,7 +54,7 @@ class SupabaseStub:
         if not create:
             return None
         u = {"id": str(uuid.uuid4()), "aud": "authenticated", "role": "authenticated", "email": email,
-             "app_metadata": {"provider": "email"}, "user_metadata": {}}
+             "email_confirmed_at": None, "app_metadata": {"provider": "email"}, "user_metadata": {}}
         self.users[u["id"]] = u
         return u
 
@@ -60,6 +63,10 @@ class SupabaseStub:
         token_hash = hashlib.sha256(f"{email}{code}".encode()).hexdigest()
         self.codes[email] = (code, token_hash)
         return code, token_hash
+
+    @staticmethod
+    def action_link(token_hash: str) -> str:
+        return f"https://stub.supabase.co/auth/v1/verify?token={token_hash}&type=magiclink&redirect_to=http://localhost"
 
     def _session(self, user: dict) -> dict:
         exp = int(self.clock()) + self.session_s
@@ -99,8 +106,9 @@ class SupabaseStub:
                 return self._err(httpx, 400, "validation_failed", "Unable to validate email address")
             if self._user_by_email(email, bool(body.get("create_user"))) is None:
                 return self._err(httpx, 422, "otp_disabled", "Signups not allowed for otp")
-            code, _ = self._new_code(email)
+            code, token_hash = self._new_code(email)
             self.outbox[email] = code
+            self.links[email] = self.action_link(token_hash)
             self.mails_sent += 1
             return httpx.Response(200, json={})
 
@@ -110,7 +118,7 @@ class SupabaseStub:
             email = str(body.get("email", "")).lower()
             user = self._user_by_email(email, True)
             code, token_hash = self._new_code(email)
-            return httpx.Response(200, json={**user, "action_link": f"https://stub/auth/v1/verify?token={token_hash}",
+            return httpx.Response(200, json={**user, "action_link": self.action_link(token_hash),
                                              "email_otp": code, "hashed_token": token_hash,
                                              "verification_type": "magiclink", "redirect_to": "http://localhost"})
 
@@ -127,7 +135,9 @@ class SupabaseStub:
                 if live is None or live[0] != body.get("token"):
                     return bad
             del self.codes[email]
-            return httpx.Response(200, json=self._session(self._user_by_email(email, False)))
+            user = self._user_by_email(email, False)
+            user["email_confirmed_at"] = user["email_confirmed_at"] or "2026-12-14T00:00:00Z"
+            return httpx.Response(200, json=self._session(user))
 
         if path == "/auth/v1/user" and method == "GET":
             token = self._bearer(request)
@@ -142,6 +152,12 @@ class SupabaseStub:
         if path == "/auth/v1/logout" and method == "POST":
             self.sessions.pop(self._bearer(request), None)
             return httpx.Response(204)
+
+        if path.startswith("/auth/v1/admin/users/") and method == "GET":
+            if not service:
+                return self._err(httpx, 403, "not_admin", "User not allowed")
+            user = self.users.get(path.rsplit("/", 1)[1])
+            return httpx.Response(200, json=user) if user else self._err(httpx, 404, "user_not_found", "User not found")
 
         if path.startswith("/auth/v1/admin/users/") and method == "DELETE":
             if not service:
@@ -167,6 +183,12 @@ class SupabaseStub:
                 return httpx.Response(409, json={"code": "23505", "message": "duplicate key value"})
             self.keys[body["key_id"]] = {**body, "revoked_at": None, "created_at": time.time()}
             return httpx.Response(201)
+        if method == "PATCH" and q.get("subject", "").startswith("eq."):
+            subject = q["subject"][3:]
+            for row in (self.keys.values() if service else ()):  # RLS with no policy: others change nothing
+                if row["subject"] == subject:
+                    row.update(body)
+            return httpx.Response(204)
         key_id = q.get("key_id", "")
         if not key_id.startswith("eq."):
             return httpx.Response(400, json={"message": "filter needed"})

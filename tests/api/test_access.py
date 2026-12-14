@@ -34,7 +34,7 @@ def test_a_new_login_sees_nothing_of_another_workspace(people, access):
     assert str(missing.value) == "workspace ws_0000000000000000 not found"  # the same words: existence leaks nothing
     for op in (lambda: access.list_members(bob, ws),
                lambda: access.add_member(bob, ws, email="bob@example.com", roles=[ADMIN]),
-               lambda: access.add_agent(bob, ws, display_name="sneaky", roles=[ADMIN]),
+               lambda: access.add_agent(bob, ws, display_name="sneaky", roles=[ENGINEER]),
                lambda: access.issue_start_token(bob, ws, people["s1"], method="station_button")):
         with pytest.raises(NotFound):
             op()
@@ -132,7 +132,7 @@ def test_an_agent_key_has_only_its_roles_reach(people, access, login):
     with pytest.raises(Forbidden):
         access.add_member(key, ws, email="x@example.com", roles=[ADMIN])
     with pytest.raises(Forbidden):
-        access.add_agent(key, ws, display_name="child", roles=[ADMIN])
+        access.add_agent(key, ws, display_name="child", roles=[OPERATOR])
     with pytest.raises(NotFound):
         access.authorize(key, people["bob_ws"], "workspace:read")
     me = access.me(key)
@@ -145,11 +145,11 @@ def test_an_agent_key_has_only_its_roles_reach(people, access, login):
 
 def test_an_agent_never_gets_a_start_token(people, access):
     alice, ws, s1 = people["alice"], people["ws"], people["s1"]
-    agent = access.add_agent(alice, ws, display_name="bot", roles=[OPERATOR, ADMIN])
+    agent = access.add_agent(alice, ws, display_name="bot", roles=[OPERATOR])
     with pytest.raises(ValueError, match="agent cannot start"):
         access.assign_stations(alice, ws, agent["member_id"], OPERATOR, [s1])
     with pytest.raises(ValueError, match="agent cannot start"):
-        access.grant_role(alice, ws, agent["member_id"], ADMIN, [s1])
+        access.grant_role(alice, ws, agent["member_id"], OPERATOR, [s1])
     with pytest.raises(Forbidden, match="only a person"):
         access.issue_start_token(agent["key"], ws, s1, method="station_button")
 
@@ -166,7 +166,7 @@ def test_an_agent_identity_never_matches_a_person_member(people, access, login):
         access.authorize(login.issue_agent_key("email:bot@example.com"), ws, "workspace:read")
 
 
-def test_a_removed_member_and_its_agent_key_lose_access(people, access):
+def test_a_removed_member_and_its_agent_key_lose_access(people, access, login):
     alice, bob, ws = people["alice"], people["bob"], people["ws"]
     m = access.add_member(alice, ws, email="bob@example.com", roles=[OPERATOR, ENGINEER], station_ids=[people["s1"]])
     access.authorize(bob, ws, "data:read")
@@ -176,9 +176,10 @@ def test_a_removed_member_and_its_agent_key_lose_access(people, access):
     agent = access.add_agent(alice, ws, display_name="bot", roles=[ENGINEER])
     access.authorize(agent["key"], ws, "data:read")
     access.remove_member(alice, ws, agent["member_id"])
-    with pytest.raises(NotFound):
+    with pytest.raises(AuthError):
         access.authorize(agent["key"], ws, "workspace:read")
-    assert all(w["workspace_id"] != ws for w in access.me(agent["key"])["workspaces"])
+    with pytest.raises(AuthError):
+        login.verify(agent["key"])  # the key itself is revoked, not just unmatched
     with pytest.raises(NotFound):
         access.remove_member(alice, ws, m["member_id"])  # already out
 
@@ -188,9 +189,9 @@ def test_the_last_admin_cannot_be_removed(people, access):
     mine = next(w for w in access.me(alice)["workspaces"] if w["home"])["member_id"]
     with pytest.raises(Forbidden, match="last Admin"):
         access.remove_member(alice, ws, mine)
-    access.add_agent(alice, ws, display_name="bot", roles=[ADMIN])
+    access.add_agent(alice, ws, display_name="bot", roles=[OPERATOR, ENGINEER])
     with pytest.raises(Forbidden, match="last Admin"):
-        access.remove_member(alice, ws, mine)  # an agent Admin does not count
+        access.remove_member(alice, ws, mine)  # an agent never counts
     access.add_member(alice, ws, email="bob@example.com", roles=[ADMIN])
     access.remove_member(alice, ws, mine)
     with pytest.raises(NotFound):
@@ -254,5 +255,6 @@ def test_every_change_leaves_an_event(people, access, plat):
     access.issue_start_token(people["bob"], ws, people["s1"], method="station_button")
     access.remove_member(alice, ws, m["member_id"])
     types = [e.type for e in plat.meta.find(Event, workspace_id=ws)]
-    assert types == ["member_added", "agent_added", "start_token_issued", "member_removed"]
-    assert not plat.meta.find(Event, workspace_id=people["bob_ws"])
+    assert types == ["member_bound", "member_added", "agent_added", "member_bound", "start_token_issued",
+                     "member_removed"]  # bound: Alice's home, then Bob claiming his membership
+    assert [e.type for e in plat.meta.find(Event, workspace_id=people["bob_ws"])] == ["member_bound"]
