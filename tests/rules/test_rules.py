@@ -38,6 +38,40 @@ def test_repo_import_boundary():
     assert r.import_boundary_findings(ROOT) == []
 
 
+def test_import_allowlist_is_empty():
+    assert r.IMPORT_ALLOWLIST == frozenset()
+
+
+def _marked() -> frozenset[str]:
+    from rplat import slots
+    from rplat.slots.base import motor_write_methods
+    return frozenset(n for iface in slots.INTERFACES.values() for n in motor_write_methods(iface))
+
+
+def test_motor_writes_are_marked():
+    assert _marked() == {"act", "torque_leader", "sync_to", "write_output"}
+
+
+def test_marked_names_mean_one_thing():
+    """The rule matches by name, so no slot interface may use a marked name for anything else."""
+    from rplat import slots
+    from rplat.slots.base import MOTOR_WRITE
+    for iface in slots.INTERFACES.values():
+        for k in iface.__mro__:
+            for n in _marked() & set(vars(k)):
+                assert getattr(vars(k)[n], MOTOR_WRITE, False), f"{k.__name__}.{n} shares a motor-write name"
+
+
+def test_repo_motor_writes_only_from_system_0():
+    assert r.motor_write_findings(ROOT, _marked()) == []
+
+
+def test_every_motor_write_exemption_is_used():
+    names = _marked()
+    for path, why in r.MOTOR_WRITE_EXEMPT.items():
+        assert why and r.motor_write_calls((ROOT / path).read_text(), names), f"{path} no longer needs its exemption"
+
+
 def test_repo_has_no_secrets():
     assert r.secret_findings(ROOT) == []
 
@@ -183,3 +217,70 @@ def test_env_tracked_fails(repo):
     (repo / ".env").write_text("A=b")
     git(repo, "add", "-f", ".env")
     assert "rule no-secrets: .env is tracked" in r.env_ignore_findings(repo)
+
+
+# ---- motor writes ----
+
+NAMES = frozenset({"act", "sync_to", "torque_leader"})
+
+
+def test_motor_write_outside_system_0_fails_and_names_file(repo):
+    src(repo, "station/loop.py", "def run(robot, t):\n    robot.act(t)\n")
+    src(repo, "adapters/simulator/x.py", "def roll(r):\n    getattr(r, 'sync_to')([0])\n")
+    assert r.motor_write_findings(repo, NAMES, {}) == [
+        "rule motor-write: src/rplat/adapters/simulator/x.py:2 uses sync_to; only rplat.safety (System 0) may",
+        "rule motor-write: src/rplat/station/loop.py:2 uses act; only rplat.safety (System 0) may",
+    ]
+
+
+def test_motor_write_inside_system_0_or_exempt_passes(repo):
+    src(repo, "safety/gate.py", "def go(robot, t):\n    robot.act(t)\n")
+    add(repo, "tests/test_x.py", "def test(r):\n    r.torque_leader(True)\n")
+    src(repo, "policy.py", "def f(p):\n    p.infer(1)\n    x = 'act'\n")
+    assert r.motor_write_findings(repo, NAMES, {"tests/test_x.py": "why"}) == []
+
+
+@pytest.mark.parametrize("code", [
+    "robot.act(t)",
+    "getattr(robot, 'act')(t)",
+    "getattr(robot, 'act', None)(t)",
+    "builtins.getattr(robot, 'act')(t)",
+    "f = robot.act\nf(t)",
+    "functools.partial(robot.act, t)()",
+    "d = {'go': robot.act}",
+    "super().act(t)",
+    "Robot.act(robot, t)",
+    "list(map(robot.act, chunk))",
+    "async def f():\n    await asyncio.to_thread(robot.act, t)",
+    "ex.submit(robot.act, t)",
+    "loop.run_in_executor(None, robot.act, t)",
+    "threading.Thread(target=plc.write_output, args=('belt', True)).start()",
+    "Loop(on_action=robot.act)",
+    "operator.methodcaller('sync_to', q)(leader)",
+    "operator.attrgetter('torque_leader')(leader)(True)",
+    "type(robot).__dict__['act'](robot, t)",
+    "inspect.getattr_static(robot, 'act')(robot, t)",
+    "robot.act = other",
+])
+def test_motor_write_rule_catches_every_reference(code):
+    assert r.motor_write_calls(code, NAMES | {"write_output"}), code
+
+
+@pytest.mark.parametrize("code", [
+    "class R:\n    def act(self, t):\n        pass",
+    "policy.infer(obs)\nx = 'act'\nprint('sync_to')",
+    "f.write(data)\nmetrics.write('x', 1.0, {})",
+])
+def test_motor_write_rule_leaves_other_code_alone(code):
+    assert r.motor_write_calls(code, NAMES | {"write_output"}) == []
+
+
+def test_motor_write_through_a_helper_module_is_caught(repo):
+    src(repo, "station/entry.py", "from helper import dispatch\ndef run(robot):\n    dispatch(robot.act, [0.1])\n")
+    src(repo, "station/helper.py", "def dispatch(robot, action):\n    robot.act(action)\n")
+    src(repo, "station/alias.py", "def run(robot):\n    send = robot.act\n    send([0.1])\n")
+    src(repo, "station/derived.py", "class D(Base):\n    def act(self, a):\n        super().act(a)\n")
+    found = r.motor_write_findings(repo, NAMES, {})
+    assert [f.split(":")[1].strip() for f in found] == [
+        "src/rplat/station/alias.py", "src/rplat/station/derived.py", "src/rplat/station/entry.py",
+        "src/rplat/station/helper.py"]

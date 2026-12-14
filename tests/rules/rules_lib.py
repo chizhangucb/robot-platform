@@ -25,13 +25,8 @@ VENDOR_SDKS = frozenset(
     }
 )
 
-# Files outside adapters that import a vendor SDK today. Only ever shrinks. F07 empties it.
-IMPORT_ALLOWLIST = frozenset(
-    {
-        "src/rplat/store/blob.py",
-        "src/rplat/store/meta.py",
-    }
-)
+# Files outside adapters that import a vendor SDK. Emptied by F07 and stays empty: no exceptions.
+IMPORT_ALLOWLIST: frozenset[str] = frozenset()
 
 SECRET_PATTERNS = {
     "aws-access-key-id": re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
@@ -116,6 +111,62 @@ def import_boundary_findings(root: Path, allowlist: frozenset[str] = IMPORT_ALLO
             found.append(f"rule import-boundary: {file} imports {', '.join(sorted(sdks))} outside rplat.adapters")
     for file in sorted(allowlist - violators.keys()):
         found.append(f"rule import-boundary: {file} no longer violates, remove it from IMPORT_ALLOWLIST")
+    return found
+
+
+# Only System 0 writes to motors. Files outside it that may call a motor-write method, each with why.
+MOTOR_WRITE_SAFE_DIR = "src/rplat/safety/"
+MOTOR_WRITE_EXEMPT = {
+    "tests/test_core.py": "System 0 tests drive SafeRobot over an in-test robot double",
+    "tests/conformance/robot_checks.py": "conformance; writes only to fakes (harness.assert_may_move)",
+    "tests/conformance/test_robot.py": "conformance; writes only to fakes (harness.assert_may_move)",
+    "tests/conformance/test_teleop.py": "conformance; writes only to fakes (harness.assert_may_move)",
+    "tests/conformance/test_line_io.py": "conformance; writes only to fakes (harness.assert_may_move)",
+}
+
+
+# calls that look a method up by a string: getattr(x, "act"), operator.methodcaller("act"), ...
+NAME_LOOKUPS = frozenset({"getattr", "methodcaller", "attrgetter", "getattr_static"})
+
+
+def motor_write_calls(source: str, names: frozenset[str]) -> list[tuple[int, str]]:
+    """(line, name) for every reference to a marked method, called or not.
+
+    Catches ``x.act(t)`` and also a method passed on by reference (``asyncio.to_thread(x.act, t)``,
+    ``ex.submit``, ``Thread(target=x.write_output)``, ``map``, ``partial``, ``f = x.act``, a dict value, a
+    callback argument), a lookup by string (``getattr(x, "act")``, ``methodcaller``, ``attrgetter``) and a class
+    dict subscript (``vars(R)["act"]``). Defining a method (``def act``) is not a reference.
+    """
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Attribute) and node.attr in names:
+            found.append((node.lineno, node.attr))
+        elif isinstance(node, ast.Call):
+            f = node.func
+            called = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+            if called in NAME_LOOKUPS:
+                found += [(node.lineno, a.value) for a in node.args
+                          if isinstance(a, ast.Constant) and a.value in names]
+        elif isinstance(node, ast.Subscript):
+            s = node.slice
+            if isinstance(s, ast.Constant) and s.value in names:
+                found.append((node.lineno, s.value))
+    return sorted(set(found))
+
+
+def motor_write_findings(root: Path, names: frozenset[str],
+                         exempt: dict[str, str] | None = None) -> list[str]:
+    exempt = MOTOR_WRITE_EXEMPT if exempt is None else exempt
+    found = []
+    for path in tracked_files(root):
+        r = rel(root, path)
+        if path.suffix != ".py" or r.startswith(MOTOR_WRITE_SAFE_DIR) or r in exempt:
+            continue
+        text = read_text(path)
+        if text is None:
+            continue
+        for line, name in motor_write_calls(text, names):
+            found.append(f"rule motor-write: {r}:{line} uses {name}; only rplat.safety (System 0) may")
     return found
 
 

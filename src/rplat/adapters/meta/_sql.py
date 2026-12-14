@@ -1,5 +1,5 @@
-"""Metadata store adapters. One SQLAlchemy implementation serves SQLite (default,
-offline) and Postgres (Supabase or self-hosted) by URL.
+"""The SQLAlchemy record store behind the ``sqlite`` and ``postgres`` meta adapters. Imported only when one
+of them is built, so discovery never pulls in SQLAlchemy.
 
 Records are stored as JSON in a single ``records`` table keyed by (kind, id), with
 the common filter fields promoted to indexed columns. ``find`` filters on any field.
@@ -7,9 +7,8 @@ the common filter fields promoted to indexed columns. ``find`` filters on any fi
 from __future__ import annotations
 
 import threading
-from typing import Any
-
 from datetime import datetime, timezone
+from typing import Any
 
 from sqlalchemy import Column, DateTime, Index, String, Text, TypeDecorator, create_engine, select, update
 from sqlalchemy.exc import IntegrityError
@@ -17,7 +16,6 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 
 from rplat.schema import Record, WriteOnce
 from rplat.schema.base import to_utc
-from rplat.slots import MetaStore, register
 
 Base = declarative_base()
 
@@ -41,6 +39,8 @@ class UtcDateTime(TypeDecorator):
         if value is None:
             return None
         return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
 _PROMOTED = ("station_id", "task_id", "session_id", "plan_id", "site_id")
 
 
@@ -61,11 +61,13 @@ class Row(Base):
 Index("ix_kind_station", Row.kind, Row.station_id)
 
 
-class _SQLStore(MetaStore):
-    def __init__(self, url: str):
-        kw: dict[str, Any] = {}
+class SQLRecords:
+    """Records in one SQL table. The meta adapters delegate every call here."""
+
+    def __init__(self, url: str, connect_args: dict[str, Any] | None = None):
+        kw: dict[str, Any] = {"connect_args": dict(connect_args or {})}
         if url.startswith("sqlite"):
-            kw["connect_args"] = {"check_same_thread": False}
+            kw["connect_args"]["check_same_thread"] = False
         self.engine = create_engine(url, future=True, **kw)
         Base.metadata.create_all(self.engine)
         self.Session = sessionmaker(self.engine, future=True)
@@ -177,24 +179,3 @@ def _get(obj: Any, dotted: str) -> Any:
     for part in dotted.split("__"):
         obj = getattr(obj, part) if not isinstance(obj, dict) else obj.get(part)
     return obj
-
-
-@register("meta", "sqlite")
-class SQLiteStore(_SQLStore):
-    def __init__(self, path: str = ":memory:"):
-        super().__init__("sqlite://" if path == ":memory:" else f"sqlite:///{path}")
-
-
-@register("meta", "postgres")
-class PostgresStore(_SQLStore):
-    """Postgres, including Supabase (use its connection string)."""
-    REQUIRES = ["env:RPLAT_PG_URL", "pkg:psycopg"]
-
-    def __init__(self, url: str | None = None):
-        import os
-        url = url or os.environ["RPLAT_PG_URL"]
-        if url.startswith("postgres://"):
-            url = "postgresql+psycopg://" + url[len("postgres://"):]
-        elif url.startswith("postgresql://"):
-            url = "postgresql+psycopg://" + url[len("postgresql://"):]
-        super().__init__(url)

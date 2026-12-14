@@ -3,7 +3,7 @@ import pytest
 from pydantic import ValidationError
 
 from rplat.schema import Episode, Recipe, Task, TrialPlan, new_id
-from rplat.store.meta import SQLiteStore
+from rplat.adapters.meta.sqlite import SQLiteStore
 
 WS = new_id("ws")
 

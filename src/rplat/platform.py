@@ -1,13 +1,13 @@
 """The Platform object: one handle to the configured store, blobs, metrics and events.
 
-Every service (station agent, trainer queue, API, agents) takes a ``Platform``.
+Every service (station agent, trainer queue, API, agents) takes a ``Platform``. Building one refuses a
+configuration that names an unknown adapter or an unallowed fake (``Config.check``); nothing falls back.
 """
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
 
-from rplat import slots
 from rplat.config import Config
 from rplat.schema import Event
 
@@ -16,18 +16,21 @@ class Platform:
     def __init__(self, config: Config | None = None, *, meta=None, blob=None, metrics=None):
         self.config = config or Config.load()
         c = self.config
-        if meta is None:
-            m = c.resolve(c.meta, "meta"); meta = slots.create("meta", m.adapter, **m.config)
-        if blob is None:
-            b = c.resolve(c.blob, "blob"); blob = slots.create("blob", b.adapter, **b.config)
-        if metrics is None:
-            try:
-                mm = c.resolve(c.metrics, "metrics"); metrics = slots.create("metrics", mm.adapter, **mm.config)
-            except KeyError:
-                metrics = None
-        self.meta = meta
-        self.blob = blob
-        self.metrics = metrics
+        built: dict[str, Any] = {}
+        for slot, given in (("meta", meta), ("blob", blob), ("metrics", metrics)):
+            if given is not None:
+                built[slot] = given
+                continue
+            cls = c.check(slot)  # refuses an unset meta or blob
+            if cls is None:
+                built[slot] = None
+                continue
+            choice = c.resolve(getattr(c, slot), slot)
+            built[slot] = cls(**choice.config)
+        c.check_all()  # refuse a bad trainer, planner or sync name now, not when the first job runs
+        self.meta = built["meta"]
+        self.blob = built["blob"]
+        self.metrics = built["metrics"]
 
     @classmethod
     def ephemeral(cls, home: str | Path) -> "Platform":

@@ -24,7 +24,7 @@ from rplat.schema import (
     new_id,
 )
 from rplat.schema.examples import example_frame, one_of_each
-from rplat.store.meta import SQLiteStore
+from rplat.adapters.meta.sqlite import SQLiteStore
 
 BY_CLS = {type(r): r for r in one_of_each()}
 WRITE_ONCE = [c for c in BY_CLS if issubclass(c, WriteOnce)]

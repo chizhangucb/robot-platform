@@ -1,7 +1,11 @@
 """Platform configuration: which adapter fills each slot, and where data lives.
 
-Defaults are fully local and offline. Override with ``rplat.yaml`` in the working
-directory or ``RPLAT_*`` env vars (e.g. ``RPLAT_META=postgres``).
+Defaults are fully local and offline: meta ``sqlite``, blob ``local``, no other slot chosen. Override with
+``rplat.yaml`` in the working directory or ``RPLAT_<SLOT>`` env vars (e.g. ``RPLAT_META=postgres``).
+
+Fails closed: an ``rplat.yaml`` that does not parse, an unknown key, a malformed entry, or an adapter name that
+is not registered is refused, never silently replaced. A fake adapter (tests only) is refused unless ``allow_fakes`` is set
+(``allow_fakes: true`` in ``rplat.yaml`` or ``RPLAT_ALLOW_FAKES=1``).
 """
 from __future__ import annotations
 
@@ -12,6 +16,14 @@ from typing import Any
 
 import yaml
 
+CHOOSABLE = ("meta", "blob", "metrics", "trainer", "planner")  # slots the platform builds from config today
+REQUIRED = ("meta", "blob")
+YAML_KEYS = frozenset({"home", "allow_fakes", "sync", *CHOOSABLE})
+
+
+class ConfigError(ValueError):
+    """A configuration that names something that does not exist or is not allowed."""
+
 
 @dataclass
 class SlotChoice:
@@ -19,15 +31,20 @@ class SlotChoice:
     config: dict[str, Any] = field(default_factory=dict)
 
 
+def _truthy(v: str | None) -> bool:
+    return (v or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 @dataclass
 class Config:
-    home: Path = Path(os.environ.get("RPLAT_HOME", Path.home() / ".rplat"))
-    meta: SlotChoice = field(default_factory=lambda: SlotChoice("sqlite"))
-    blob: SlotChoice = field(default_factory=lambda: SlotChoice("local"))
-    metrics: SlotChoice = field(default_factory=lambda: SlotChoice("sqlite"))
-    trainer: SlotChoice = field(default_factory=lambda: SlotChoice("local"))
-    planner: SlotChoice = field(default_factory=lambda: SlotChoice("rule"))
+    home: Path = field(default_factory=lambda: Path(os.environ.get("RPLAT_HOME", Path.home() / ".rplat")))
+    meta: SlotChoice | None = field(default_factory=lambda: SlotChoice("sqlite"))
+    blob: SlotChoice | None = field(default_factory=lambda: SlotChoice("local"))
+    metrics: SlotChoice | None = None
+    trainer: SlotChoice | None = None
+    planner: SlotChoice | None = None
     sync: SlotChoice | None = None   # optional remote blob/meta to mirror into (offline-first)
+    allow_fakes: bool = field(default_factory=lambda: _truthy(os.environ.get("RPLAT_ALLOW_FAKES")))
 
     def resolve(self, choice: SlotChoice, slot: str) -> SlotChoice:
         cfg = dict(choice.config)
@@ -37,21 +54,109 @@ class Config:
             cfg.setdefault("root", str(self.home / "blobs"))
         return SlotChoice(choice.adapter, cfg)
 
+    def choices(self) -> dict[str, str | None]:
+        """The adapter name configured for each choosable slot, None when none is."""
+        return {s: (c.adapter if (c := getattr(self, s)) else None) for s in CHOOSABLE}
+
+    def check(self, slot: str) -> type | None:
+        """The adapter class configured for ``slot``, after refusing an unknown name or an unallowed fake."""
+        from rplat import slots
+        from rplat.slots.base import is_fake
+
+        if slot not in CHOOSABLE:
+            raise KeyError(f"{slot!r} is not chosen by config; choosable: {CHOOSABLE}")
+        choice = getattr(self, slot)
+        if choice is None:
+            if slot in REQUIRED:
+                raise ConfigError(f"{slot}: no adapter configured; the platform needs one")
+            return None
+        found = slots.adapters(slot)
+        if choice.adapter not in found:
+            raise ConfigError(f"{slot}: no adapter {choice.adapter!r}; known: {sorted(found)}")
+        cls = found[choice.adapter]
+        if is_fake(cls) and not self.allow_fakes:
+            raise ConfigError(f"{slot}: {choice.adapter!r} is a fake (tests only); set allow_fakes to use it")
+        return cls
+
+    def check_sync(self) -> type | None:
+        """The adapter class ``sync`` mirrors into: a registered blob or meta adapter, a fake only if allowed."""
+        from rplat import slots
+        from rplat.slots.base import is_fake
+
+        if self.sync is None:
+            return None
+        found = {**slots.adapters("blob"), **slots.adapters("meta")}
+        if self.sync.adapter not in found:
+            raise ConfigError(f"sync: no blob or meta adapter {self.sync.adapter!r}; known: {sorted(found)}")
+        cls = found[self.sync.adapter]
+        if is_fake(cls) and not self.allow_fakes:
+            raise ConfigError(f"sync: {self.sync.adapter!r} is a fake (tests only); set allow_fakes to use it")
+        return cls
+
+    def check_all(self) -> None:
+        """Raise the first refusal for any slot or sync."""
+        for s in CHOOSABLE:
+            self.check(s)
+        self.check_sync()
+
+    def problems(self) -> dict[str, str]:
+        """Slot (or ``sync``) -> why its choice is refused."""
+        out = {}
+        for s, run in [*((s, lambda s=s: self.check(s)) for s in CHOOSABLE), ("sync", self.check_sync)]:
+            try:
+                run()
+            except ConfigError as e:
+                out[s] = str(e)
+        return out
+
     @classmethod
-    def load(cls, path: str | Path | None = None) -> "Config":
+    def load(cls, path: str | Path | None = None, create_home: bool = True) -> "Config":
         c = cls()
         p = Path(path) if path else Path("rplat.yaml")
-        if p.exists():
-            d = yaml.safe_load(p.read_text()) or {}
+        try:
+            text = p.read_text(encoding="utf-8") if p.exists() else None
+        except (OSError, UnicodeError) as e:
+            raise ConfigError(f"{p}: cannot read it as UTF-8 text: {type(e).__name__}: {e}") from None
+        if text is not None:
+            try:
+                d = yaml.safe_load(text)
+            except yaml.YAMLError as e:
+                raise ConfigError(f"{p}: not valid YAML: {' '.join(str(e).split())}") from None
+            d = {} if d is None else d
+            if not isinstance(d, dict):
+                raise ConfigError(f"{p}: must be a mapping of settings, got {type(d).__name__}")
+            unknown = set(map(str, d)) - YAML_KEYS
+            if unknown:
+                raise ConfigError(f"{p}: unknown keys {sorted(unknown)}; known: {sorted(YAML_KEYS)}")
             if "home" in d:
-                c.home = Path(d["home"]).expanduser()
-            for slot in ("meta", "blob", "metrics", "trainer", "planner", "sync"):
-                if slot in d and d[slot]:
+                if not isinstance(d["home"], str) or not d["home"]:
+                    raise ConfigError(f"{p}: home must be a path, got {d['home']!r}")
+                try:
+                    c.home = Path(d["home"]).expanduser()
+                except RuntimeError as e:  # ~user with no such user
+                    raise ConfigError(f"{p}: home {d['home']!r} cannot be expanded: {e}") from None
+            if "allow_fakes" in d:
+                if not isinstance(d["allow_fakes"], bool):
+                    raise ConfigError(f"{p}: allow_fakes must be true or false, got {d['allow_fakes']!r}")
+                c.allow_fakes = d["allow_fakes"]
+            for slot in (*CHOOSABLE, "sync"):
+                if slot in d:
                     v = d[slot]
-                    setattr(c, slot, SlotChoice(v["adapter"], v.get("config", {})))
-        for slot in ("meta", "blob", "metrics", "trainer", "planner"):
+                    # only a missing or null config means empty; false, [], 0 or "" is refused, never read as {}
+                    if v is not None and not (isinstance(v, dict) and isinstance(v.get("adapter"), str)
+                                              and set(v) <= {"adapter", "config"}
+                                              and (v.get("config") is None or isinstance(v["config"], dict))):
+                        raise ConfigError(f"{p}: {slot} must be {{adapter: <name>, config: {{...}}}}, got {v!r}")
+                    cfg = v.get("config") if v is not None else None
+                    setattr(c, slot, None if v is None else SlotChoice(v["adapter"], {} if cfg is None else cfg))
+        for slot in CHOOSABLE:
             env = os.environ.get(f"RPLAT_{slot.upper()}")
             if env:
-                setattr(c, slot, SlotChoice(env, getattr(c, slot).config if getattr(c, slot).adapter == env else {}))
-        c.home.mkdir(parents=True, exist_ok=True)
+                cur = getattr(c, slot)
+                setattr(c, slot, SlotChoice(env, cur.config if cur is not None and cur.adapter == env else {}))
+        if create_home:
+            try:
+                c.home.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                raise ConfigError(f"home {c.home}: cannot create it: {e}") from None
         return c
