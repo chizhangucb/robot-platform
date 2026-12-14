@@ -835,12 +835,15 @@ def _decided(ep: Episode, labels: Sequence[dict[str, Any]]) -> Episode:
         vals = [x["value"] for x in mine if x["key"] == key]
         if vals:
             update[field_] = tuple(dict.fromkeys([*getattr(ep, field_), *vals]))
-    decided = [x["value"] for x in mine if x["key"] == "license" and clean_license(x["value"]) is not None
-               and x.get("member_id")]
-    if decided:  # a person named the licence: it replaces the claimed one, and its unknown/conflict marks go
+    rows = [x for x in mine if x["key"] == "license"]
+    if rows and clean_license(rows[-1]["value"]) is not None and rows[-1].get("member_id"):
+        # a person named the licence (add_label checked the member): it replaces the claimed one, marks go
         update["rights"] = ep.rights.model_copy(update={
-            "license": decided[-1].strip(),
+            "license": rows[-1]["value"].strip(),
             "restrictions": tuple(r for r in ep.rights.restrictions if r not in (LICENSE_UNKNOWN, LICENSE_CONFLICT))})
+    elif rows:  # the latest licence row is not a person's clear decision (written past add_label): unknown
+        update["rights"] = ep.rights.model_copy(update={
+            "license": None, "restrictions": tuple(dict.fromkeys([*ep.rights.restrictions, LICENSE_UNKNOWN]))})
     if exports_blocked(ep.model_copy(update=update) if update else ep):
         update["allowed_exports"] = ()  # whatever a label row says: unknown rights export nowhere
     return ep.model_copy(update=update) if update else ep

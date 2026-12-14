@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from data_helpers import Clock, new_meta
 from dataset_helpers import JOINTS, World
-from export_helpers import ALL, allow, pattern_specs, revision
+from export_helpers import ALL, allow, pattern_specs, revision, side_door_license
 
 from rplat.data.export import ExportRefused, base, export_revision
 from rplat.data.export.base import export_decision
@@ -71,7 +71,7 @@ def test_a_license_set_to_unknown_in_the_index_during_the_rename_retracts_the_ex
     def replace(src, dst):
         calls.append(1)
         if len(calls) == 1:  # the rename that makes it visible
-            world.index.add_label(ids[0], "license", "unknown")
+            side_door_license(world.index, ids[0], "unknown")  # B12 refuses an unclear licence through add_label
         return real(src, dst)
 
     monkeypatch.setattr(base.os, "replace", replace)

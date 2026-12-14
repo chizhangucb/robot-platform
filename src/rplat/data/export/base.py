@@ -15,6 +15,8 @@ Rules, all fail closed:
   episode is silently dropped, and a refusal names each episode and the reason. An episode may be exported only if
   every version of it and of each source it was derived from lists the format in ``allowed_exports`` (empty means
   none), its rights are not unknown, and no restriction forbids exports (``no_export`` or ``no_export:<format>``).
+  B12's ``license_unknown`` and ``license_conflict`` marks (ADR 0016) mean unknown, named, whatever licence sits
+  beside them.
 - The allowed-exports decision is read again before each episode is read, and every refusal that lands while the
   job runs (a flag, a held-out lock, a rights change, a changed revision) discards the whole export.
 - The output appears in one rename: it is written beside its target and moved into place when complete, and its
@@ -128,7 +130,21 @@ def _versions(ds: Datasets, episode_id: str) -> list[tuple[str, Episode]]:
     return found
 
 
+def _marks_problem(e: Episode) -> str | None:
+    """B12's marks (ADR 0016): a licence nobody has decided. They refuse whatever licence value sits beside them."""
+    from rplat.data.index import LICENSE_CONFLICT, LICENSE_UNKNOWN
+
+    marks = [m for m in (LICENSE_UNKNOWN, LICENSE_CONFLICT) if m in e.rights.restrictions]
+    if marks:
+        return (f"rights are unknown ({', '.join(marks)}: no workspace admin has decided the licence, "
+                f"license is {e.rights.license!r})")
+    return None
+
+
 def _rights_problem(e: Episode, fmt: str) -> str | None:
+    marked = _marks_problem(e)
+    if marked:
+        return marked
     r = e.rights
     lic = r.license
     if lic is None or not lic.strip() or lic.strip().lower() in UNKNOWN:
@@ -191,6 +207,9 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
         # the captured episode is named by ``who`` already: say "its source" only for one in between
         where = "" if cur == episode_id or cur == root else f" (its source {cur})"
         for store, e in versions:
+            if reason is None and _marks_problem(e):  # named before allowed exports, which B12 empties for it
+                who = who or _who(ds, episode_id)
+                reason = f"{who}{where}: {_marks_problem(e)} in the {store}"
             if reason is None and fmt not in e.allowed_exports:
                 who = who or _who(ds, episode_id)
                 reason = (f"{who}{where} does not allow a {fmt} export in the {store} "
