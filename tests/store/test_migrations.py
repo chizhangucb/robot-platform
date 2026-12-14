@@ -43,7 +43,7 @@ def test_every_index_is_in_a_migration():
 
 
 def test_migrations_use_no_em_dash():
-    assert "—" not in "".join(f.read_text() for f in MIGRATIONS.glob("*.sql"))
+    assert chr(0x2014) not in "".join(f.read_text() for f in MIGRATIONS.glob("*.sql"))
 
 
 @pytest.mark.parametrize("url", ["postgresql://u:p@h:6543/postgres", "postgres://u:p@aws-0-x.pooler.supabase.com:6543/postgres"])

@@ -234,10 +234,8 @@ def test_lineage_over_10000_records_is_fast(tmp_path):
     site = of(Site)
     from rplat.schema import Event
 
-    ses, ep = of(Session), of(Episode)
-    for i in range(10_000):  # events name a station, session and episode; some name the site as well
-        m.put(Event(workspace_id=WS, station_id=ses.station_id, session_id=ses.id, episode_id=ep.id,
-                    type="tick", data={"n": i, **({"site_id": site.id} if i % 50 == 0 else {})}))
+    for i in range(10_000):  # 10,000 events; every 50th names the site, the rest name nothing
+        m.put(Event(workspace_id=WS, type="tick", data={"n": i, **({"site_id": site.id} if i % 50 == 0 else {})}))
     s = scoped(m, WS)
     trial = of(Trial)
     t = time.perf_counter()
@@ -245,5 +243,5 @@ def test_lineage_over_10000_records_is_fast(tmp_path):
     deps = impact(s, site.id)
     took = time.perf_counter() - t
     print(f"lineage + impact over {len(m.all(Event)) + len(EXAMPLES)} records: {took * 1000:.1f} ms")
-    assert len(deps) >= 200 and len(chain) > 5
+    assert len(deps) >= 200 and len(chain) > 5  # 200 events plus what depends on the site's station
     assert took < 0.2

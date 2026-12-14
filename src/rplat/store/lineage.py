@@ -69,7 +69,7 @@ def lineage(store: ScopedStore, id: str, max_depth: int = 50) -> list[Node]:
 def impact(store: ScopedStore, id: str, max_depth: int = 50) -> list[Node]:
     """Every record that names ``id``, and every record that names those, breadth first, each once. Empty when
     nothing depends on it. The record itself need not be stored (a dependent may name one that was lost)."""
-    out: list[Node] = []
+    out = []
     seen = {id}
     level = [id]
     for depth in range(1, max_depth + 1):
