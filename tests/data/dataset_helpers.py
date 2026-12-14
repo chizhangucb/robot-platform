@@ -30,11 +30,13 @@ class EpSpec:
     phases: Mapping[int, str] = field(default_factory=dict)
     control: Mapping[int, str] = field(default_factory=dict)
     latch: Sequence[int] = ()
+    skip_applied: Sequence[int] = ()  # steps System 0 recorded no applied action for
 
 
 def record_session(path: Path, specs: Sequence[EpSpec], *, ws: str | None = None, station: str | None = None,
-                   role: str = ARM) -> tuple[Path, list[str]]:
-    """A sealed raw session of ``specs`` at 30 Hz, no cameras. Returns the path and the episode ids."""
+                   role: str = ARM, step_ns: int = STEP) -> tuple[Path, list[str]]:
+    """A sealed raw session of ``specs`` at 30 Hz (``step_ns`` apart; the default 33 ms is 30.3 Hz), no cameras.
+    Returns the path and the episode ids."""
     clock = Clock()
     meta = new_meta(workspace_id=ws or new_id("ws"), station_id=station or new_id("sta"), started_at_ns=clock.t)
     w = SessionWriter(path, meta, clock_ns=clock)
@@ -46,21 +48,23 @@ def record_session(path: Path, specs: Sequence[EpSpec], *, ws: str | None = None
         w.begin_episode(ep, t_ns=clock.t, source=s.source, task_id=s.task_id, initial_condition={"seed": k})
         n = s.lead + s.move + s.trail
         for i in range(n):
-            t = clock.tick(STEP)
+            t = clock.tick(step_ns)
             m = min(max(i - s.lead + 1, 0), s.move)  # steps of motion done so far
             pos = [0.02 * m * (1 + 0.1 * j) for j in range(len(JOINTS))]
             w.joint_states(role, t, pos, [0.0] * len(JOINTS))
             w.action_commanded(role, t, [p + 0.01 for p in pos])
-            w.action_applied(role, t + 1000, pos)
+            if i not in s.skip_applied:
+                w.action_applied(role, t + 1000, pos)
             w.control_step(role, t, step + i, control_source=s.control.get(i, "human"),
-                           takeover_phase=s.phases.get(i, "autonomous"), applied_time_ns=t + 1000,
+                           takeover_phase=s.phases.get(i, "autonomous"),
+                           applied_time_ns=None if i in s.skip_applied else t + 1000,
                            flags=("stop_latch",) if i in s.latch else ())
         w.end_episode(t_ns=clock.t)
-        t = clock.tick(STEP)
+        t = clock.tick(step_ns)
         w.joint_states(role, t, pos, [0.0] * len(JOINTS))
         w.poll()
         step += n
-        clock.tick(STEP * 3)
+        clock.tick(step_ns * 3)
     w.close()
     return path, ids
 
@@ -77,8 +81,8 @@ class World:
         self.member = new_id("mem")
         self.ws: str | None = None
 
-    def add(self, specs: Sequence[EpSpec], name: str | None = None) -> list[str]:
-        path, ids = record_session(self.home / f"{name or new_id('ses')}.mcap", specs, ws=self.ws)
+    def add(self, specs: Sequence[EpSpec], name: str | None = None, step_ns: int = STEP) -> list[str]:
+        path, ids = record_session(self.home / f"{name or new_id('ses')}.mcap", specs, ws=self.ws, step_ns=step_ns)
         from rplat.data.session import SessionReader
 
         meta = SessionReader(path).meta

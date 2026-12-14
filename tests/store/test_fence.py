@@ -1,0 +1,208 @@
+"""The fence (``rplat.store.integrity``): while a ``raw_session_deleting`` or ``raw_session_deleted`` event names an
+id, every meta adapter refuses any record that depends on it, in the writer's own write. One enforcement point for
+every writer, so a writer that forgets to check cannot land after retention's last look (C05 round 2)."""
+import pytest
+
+from rplat.adapters.meta.fake import FakeMetaStore
+from rplat.adapters.meta.sqlite import SQLiteStore
+from rplat.schema import (
+    DatasetRevision,
+    Derivation,
+    Episode,
+    Event,
+    HeldOutSet,
+    NormStats,
+    Session,
+    Trial,
+    new_id,
+)
+from rplat.store.integrity import Fenced
+
+WS, STA = new_id("ws"), new_id("sta")
+SES, EP, EP2 = new_id("ses"), new_id("ep"), new_id("ep")
+
+
+@pytest.fixture(params=["fake", "sqlite"])
+def store(request, tmp_path):
+    return FakeMetaStore() if request.param == "fake" else SQLiteStore(str(tmp_path / "m.sqlite"))
+
+
+def fence(store, type="raw_session_deleting"):
+    return store.put(Event(workspace_id=WS, type=type, session_id=SES, data={"fenced": [SES, EP]}))
+
+
+def dependents():
+    """One record of every kind that depends on the session or its episode (the writers C05 names)."""
+    rid, did = new_id("ds"), new_id("drv")
+    return {
+        "trial": Trial(workspace_id=WS, plan_id=new_id("tp"), index=0, checkpoint_id=new_id("ck"), station_id=STA,
+                       episode_id=EP, success=True),
+        "revision": DatasetRevision(id=rid, workspace_id=WS, name="r", task_id=new_id("task"), episode_ids=(EP,),
+                                    derivation_id=did),
+        "derivation": Derivation(id=did, workspace_id=WS, operation="select", source_ids=(EP,), output_id=rid),
+        "derived_episode": Episode(workspace_id=WS, session_id=SES, station_id=STA, index=0, derived_from=EP),
+        "held_out_set": HeldOutSet(workspace_id=WS, name="h", task_id=new_id("task"), episode_ids=(EP,),
+                                   locked_by=new_id("mem")),
+        "stats": NormStats(workspace_id=WS, dataset_revision_id=rid, episode_ids=(EP,), names=("a",),
+                           artifact_key="k", digest="0" * 64),
+        "export_event": Event(workspace_id=WS, type="dataset_exported", data={"session_ids": [SES]}),
+        "any_event": Event(workspace_id=WS, type="something_new", episode_id=EP),
+    }
+
+
+@pytest.mark.parametrize("kind", sorted(dependents()))
+def test_every_kind_of_dependent_is_refused_while_the_session_is_fenced(store, kind):
+    fence(store)
+    rec = dependents()[kind]
+    with pytest.raises(Fenced, match="retention is deleting"):
+        store.put(rec)
+    assert store.try_get(type(rec), rec.id) is None
+
+
+@pytest.mark.parametrize("kind", sorted(dependents()))
+def test_a_deleted_session_stays_fenced(store, kind):
+    ev = fence(store)
+    store.update(Event, ev.id, type="raw_session_deleted")
+    with pytest.raises(Fenced):
+        store.put(dependents()[kind])
+
+
+@pytest.mark.parametrize("lifted", ["raw_session_delete_cancelled", "raw_session_delete_aborted"])
+def test_a_cancelled_or_aborted_delete_lifts_the_fence(store, lifted):
+    ev = fence(store)
+    store.update(Event, ev.id, type=lifted)
+    for rec in dependents().values():
+        store.put(rec)
+
+
+def test_an_update_that_would_depend_on_a_fenced_id_is_refused(store):
+    t = store.put(Trial(workspace_id=WS, plan_id=new_id("tp"), index=0, checkpoint_id=new_id("ck"), station_id=STA,
+                        episode_id=EP2, success=True))
+    fence(store)
+    with pytest.raises(Fenced):
+        store.update(Trial, t.id, episode_id=EP)
+    assert store.get(Trial, t.id).episode_id == EP2
+
+
+def test_the_sessions_own_records_and_retentions_own_events_are_not_refused(store):
+    fence(store)
+    store.put(Session(id=SES, workspace_id=WS, station_id=STA, snapshot_id=new_id("snap"), snapshot_digest="0" * 64,
+                      mode="sim", format_version="1", rplat_version="0", started_at_ns=1))
+    store.put(Episode(id=EP, workspace_id=WS, session_id=SES, station_id=STA, index=0))  # captured: its own
+    for t in ("dataset_refused", "dataset_export_cancelled", "raw_session_deleted_while_referenced",
+              "raw_session_delete_cancelled"):
+        store.put(Event(workspace_id=WS, type=t, session_id=SES, data={"ids": [EP]}))
+    store.put(Event(workspace_id=WS, type="joint_limit", session_id=SES, episode_id=EP, topic="/events", sequence=0))
+
+
+def test_an_unrelated_record_is_not_refused(store):
+    fence(store)
+    store.put(Trial(workspace_id=WS, plan_id=new_id("tp"), index=0, checkpoint_id=new_id("ck"), station_id=STA,
+                    episode_id=EP2, success=True))
+
+
+def _session(id, key):
+    return Session(id=id, workspace_id=WS, station_id=STA, snapshot_id=new_id("snap"), snapshot_digest="0" * 64,
+                   mode="sim", format_version="1", rplat_version="0", started_at_ns=1, raw_log_key=key)
+
+
+def test_a_session_holding_a_fenced_key_is_refused_unless_it_is_the_one_being_deleted(store):
+    store.put(Event(workspace_id=WS, type="raw_session_deleting", session_id=SES, data={"keys": ["sessions/a.mcap"]}))
+    store.put(_session(SES, "sessions/a.mcap"))  # its own record: allowed
+    other = new_id("ses")
+    with pytest.raises(Fenced, match="key:sessions/a.mcap"):
+        store.put(_session(other, "sessions/a.mcap"))
+    store.put(_session(new_id("ses"), "sessions/b.mcap"))  # another key: allowed
+
+
+# ---------------------------------------------------------------- C05 round 3, finding 3: an upgrade keeps the fences
+
+
+def _pre_fence(path):
+    """A store as an rplat from before the fences table left it: records and links, no fences table."""
+    import sqlite3
+
+    old = SQLiteStore(path)
+    yield old
+    old.engine.dispose()
+    with sqlite3.connect(path) as c:
+        c.execute("DROP TABLE fences")
+
+
+def _upgraded(tmp_path, *events):
+    path = str(tmp_path / "old.sqlite")
+    gen = _pre_fence(path)
+    old = next(gen)
+    for e in events:
+        old.put(e)
+    next(gen, None)
+    return SQLiteStore(path)
+
+
+def test_upgrade_existing_deleted_event(tmp_path):
+    """Codex round 3: the fences table started empty on an upgrade, so a trial naming a deleted episode was
+    accepted. Opening the old store now builds the fence rows from the deletion events it holds."""
+    new = _upgraded(tmp_path, Event(workspace_id=WS, type="raw_session_deleted", session_id=SES,
+                                    data={"fenced": [SES, EP]}))
+    with pytest.raises(Fenced):
+        new.put(dependents()["trial"])
+
+
+def test_upgrade_legacy_deletion_event_fences_session(tmp_path):
+    """A deletion event that names only its session and keys (round 1 shape) fences the session and its keys."""
+    from rplat.schema import CheckException
+
+    new = _upgraded(tmp_path, Event(workspace_id=WS, type="raw_session_deleted", session_id=SES,
+                                    data={"keys": ["sessions/deleted.mcap"], "older_than_days": 30}))
+    with pytest.raises(Fenced):
+        new.put(CheckException(workspace_id=WS, check="check", skipped_by=new_id("mem"), reason="t", session_id=SES))
+    with pytest.raises(Fenced, match="key:sessions/deleted.mcap"):
+        new.put(_session(new_id("ses"), "sessions/deleted.mcap"))
+
+
+def test_upgrade_of_a_mid_delete_store_fences_and_is_idempotent(tmp_path):
+    """A ``raw_session_deleting`` event (a delete under way at the upgrade) fences too; opening again adds no row
+    and fails nothing; a cancelled delete is not a fence."""
+    from sqlalchemy import func, select
+
+    from rplat.adapters.meta._sql import Fence
+
+    other = new_id("ses")
+    new = _upgraded(tmp_path,
+                    Event(workspace_id=WS, type="raw_session_deleting", session_id=SES, data={"fenced": [SES, EP]}),
+                    Event(workspace_id=WS, type="raw_session_delete_cancelled", session_id=other,
+                          data={"fenced": [other]}))
+    count = select(func.count()).select_from(Fence)
+    with new.engine.connect() as c:
+        n = c.execute(count).scalar()
+    again = new.reopen()
+    with again.engine.connect() as c:
+        assert c.execute(count).scalar() == n
+    with pytest.raises(Fenced):
+        again.put(dependents()["revision"])
+    again.put(Event(workspace_id=WS, type="new_consumer", data={"session": other}))  # not fenced
+
+
+def test_a_backfill_never_puts_back_a_fence_cancelled_meanwhile(tmp_path):
+    """Grok round 3: the backfill read the fence events, then inserted their rows in a later transaction, so a
+    cancel landing between the two was undone (the session stayed fenced for good). The rows are checked again
+    against each event, under the write lock, in the transaction that inserts them."""
+    from sqlalchemy import func, select
+
+    from rplat.adapters.meta._sql import Fence
+
+    store = SQLiteStore(str(tmp_path / "m.sqlite"))
+    ev = fence(store)
+    db = store._db
+    real = db._fence_bodies
+
+    def cancel_meanwhile():
+        bodies = real()
+        store.update(Event, ev.id, type="raw_session_delete_cancelled")
+        return bodies
+
+    db._fence_bodies = cancel_meanwhile
+    db._backfill_fences()
+    with store.engine.connect() as c:
+        assert c.execute(select(func.count()).select_from(Fence)).scalar() == 0
+    store.put(dependents()["trial"])  # the lift is real

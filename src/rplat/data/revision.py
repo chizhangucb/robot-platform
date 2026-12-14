@@ -19,6 +19,11 @@
   a ``dataset_refused`` event, so it shows in the log and not only in the exit code.
 - ``lock_held_out`` makes a held-out set that always contains every earlier one for its task: a session once held
   out never trains, in this revision or any later one.
+- Retention fences a raw session before it deletes it (``rplat.store.integrity``): the meta store refuses any
+  record that would depend on it, so a revision, derivation, derived episode, held-out set or stats record
+  naming it is refused (``store_dependent``: logged, ``RevisionRefused``). A revision stored before the fence that
+  reads a session retention is deleting or has deleted is refused by ``check_revision`` and ``use_problem``, so
+  by every reader (training view, stats, export).
 - ``lineage`` walks a revision back through its derivations to the raw sessions and the hash of each file.
 """
 from __future__ import annotations
@@ -31,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from rplat.data.loader import FileKey, file_key
+from rplat.store.integrity import FENCE_EVENTS, Fenced
 from rplat.schema import (
     DatasetRevision,
     Derivation,
@@ -448,7 +454,7 @@ def lock_held_out(ds: Datasets, *, workspace_id: str, task_id: str, member_id: s
     hs = HeldOutSet(workspace_id=workspace_id, name=f"{task_id}-held-out-{len(prior) + 1}", task_id=task_id,
                     episode_ids=tuple(sorted(ids)), initial_conditions=tuple(e.initial_condition for e in eps),
                     locked_by=member_id)
-    ds.meta.put(hs)
+    store_dependent(ds, hs, f"held-out set {hs.id}")
     return hs
 
 
@@ -495,6 +501,10 @@ def check_revision(ds: Datasets, rev: DatasetRevision, derivation: Derivation | 
             gate_seen[root.id] = None if raw_seen.get(root.session_id) else ds.gate_problem(root)
         if gate_seen[root.id]:
             reasons.append(f"episode {eid} (captured {root.id}) fails the integrity gate: {gate_seen[root.id]}")
+    gone = set(deleting_sessions(ds, sessions.values()))
+    for eid, sid in sessions.items():
+        if sid in gone:
+            reasons.append(f"episode {eid}: {_deleting_reason(sid)}")
     reasons.extend(_held_out_leaks(ds, rev, sessions))
     reasons.extend(_separation(ds, rev, sessions))
     if rev.mix:
@@ -526,16 +536,33 @@ def _fresh_episode(ds: Datasets, episode_id: str) -> Episode:
     return found[0].model_copy(update={"validity_flags": flags})
 
 
+def _fresh_sources(ds: Datasets, episode_id: str) -> list[str]:
+    """What every stored copy of an episode says it was derived from (index and meta), read now."""
+    out = set()
+    if ds.index is not None:
+        try:
+            out.add(ds.index.episode(episode_id).derived_from)
+        except KeyError:
+            pass
+    got = ds.meta.try_get(Episode, episode_id)
+    if got is not None:
+        out.add(got.derived_from)
+    return sorted(x for x in out if x is not None)
+
+
 def use_problem(ds: Datasets, rev: DatasetRevision, episode_id: str) -> str | None:
     """Why ``episode_id`` must not be read for training now, or None: a refusing flag on it or any source of it,
     or a held-out lock on it, its origin or its session. Read fresh from the index and the meta store on every
     call (no cache), so a flag or a lock written anywhere binds the next call."""
     try:
-        chain, cur, seen = [], episode_id, set()
-        while cur is not None and cur not in seen:
+        chain, todo, seen = [], [episode_id], set()
+        while todo:  # every copy's source counts: the union of the index's and the meta store's links
+            cur = todo.pop(0)
+            if cur in seen:
+                continue
             seen.add(cur)
             chain.append(_fresh_episode(ds, cur))
-            cur = chain[-1].derived_from
+            todo += [s for s in _fresh_sources(ds, cur) if s not in seen]
     except KeyError as e:
         return str(e.args[0])
     for e in chain:
@@ -543,6 +570,8 @@ def use_problem(ds: Datasets, rev: DatasetRevision, episode_id: str) -> str | No
         if bad:
             where = "" if e.id == episode_id else f" (its source {e.id})"
             return f"episode {episode_id}{where} is flagged {', '.join(bad)} now: it never trains"
+    for sid in deleting_sessions(ds, {e.session_id for e in chain}):
+        return f"episode {episode_id}: {_deleting_reason(sid)}"
     held = {e for h in held_out_sets(ds, rev.workspace_id) for e in h.episode_ids}
     if not held:
         return None
@@ -626,12 +655,44 @@ def log_refusal(ds: Datasets, workspace_id: str, reason: str, **data: Any) -> Ev
 # ---------------------------------------------------------------- recording a revision
 
 
+#: Retention writes the first before it deletes a raw session's bytes and turns it into the second when done
+#: (``rplat.data.retention``). Both fence the session in the meta store (``rplat.store.integrity``).
+DELETING_EVENTS = tuple(sorted(FENCE_EVENTS))
+
+
+def deleting_sessions(ds: Datasets, session_ids: Iterable[str]) -> list[str]:
+    """Which of ``session_ids`` retention is deleting or has deleted. Read fresh from the meta store."""
+    out = []
+    for sid in sorted(set(session_ids)):
+        if any(e.type in DELETING_EVENTS for e in ds.meta.find(Event, session_id=sid)):
+            out.append(sid)
+    return out
+
+
+def _deleting_reason(session_id: str) -> str:
+    return (f"raw session {session_id} is being deleted by retention, or is deleted: nothing may read it or "
+            "depend on it")
+
+
+def store_dependent(ds: Datasets, record: Any, what: str) -> Any:
+    """Store a record that depends on raw sessions. The meta store refuses it (``Fenced``) when it names a session
+    retention is deleting or has deleted, in the same transaction as the write: logged and raised as
+    ``RevisionRefused``, nothing stored."""
+    try:
+        return ds.meta.put(record)
+    except Fenced as e:
+        why = f"{what}: {e}"
+        log_refusal(ds, record.workspace_id, why, operation="session_deleting", fenced=list(e.ids))
+        raise RevisionRefused([why]) from None
+
+
 def record_revision(ds: Datasets, rev: DatasetRevision, derivation: Derivation) -> DatasetRevision:
-    """Store the derivation, then the revision (so a stored revision always has its derivation)."""
+    """Store the derivation, then the revision (so a stored revision always has its derivation). Either is refused
+    by the meta store when it names a raw session retention is deleting (``store_dependent``)."""
     if derivation.output_id != rev.id or rev.derivation_id != derivation.id:
         raise ValueError("the derivation and the revision do not name each other")
-    ds.meta.put(derivation)
-    ds.meta.put(rev)
+    store_dependent(ds, derivation, f"derivation {derivation.id} of revision {rev.id}")
+    store_dependent(ds, rev, f"revision {rev.id}")
     return rev
 
 
