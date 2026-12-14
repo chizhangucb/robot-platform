@@ -158,6 +158,7 @@ class Access:
         self._cache: dict[tuple[str, str | None], tuple[float, dict[str, tuple[Any, ...]]]] = {}
         self._gen = 0  # moves on every invalidate: a read that started before one never fills the cache
         self._floor: dict[str, int] = {}  # workspace -> the lowest version a cache entry may hold
+        self._agents: dict[str, tuple[float, bool]] = {}  # agent subject -> (good until, live), cleared with _cache
         self._lock = threading.RLock()
 
     # ---- who is calling ----
@@ -168,9 +169,37 @@ class Access:
         account counts at once."""
         if self.login is None:
             raise AuthError("no login is configured")
-        if fresh:
-            return getattr(self.login, "verify_fresh", self.login.verify)(token)
-        return self.login.verify(token)
+        ident = (getattr(self.login, "verify_fresh", self.login.verify) if fresh else self.login.verify)(token)
+        if ident.kind == "agent" and not self._agent_live(ident.subject, fresh):
+            raise AuthError("unknown or revoked token")  # a key that outlived its member grants nothing
+        return ident
+
+    def _agent_live(self, subject: str, fresh: bool = False) -> bool:
+        """Whether ``subject`` is a live agent member, read at a settled version of its workspace. An agent key is
+        good only while its member is: a key the login service still accepts (issued while a removal ran, or a
+        removal that died before revoking) reaches nothing. A member's id is its activation: once removed, nothing
+        makes that member live again (a new agent is a new member), so the subject alone decides."""
+        from rplat.schema import Member
+
+        member_id = subject.removeprefix("agent:") if isinstance(subject, str) and subject.startswith("agent:") else ""
+        now = self.clock()
+        with self._lock:
+            hit = None if fresh else self._agents.get(subject)
+            gen = self._gen
+        if hit is not None and now < hit[0]:
+            return hit[1]
+        m = self.meta.try_get(Member, member_id) if member_id else None
+        live = False
+        if m is not None and m.kind == "agent":
+            try:
+                live = self._settled_read(m.workspace_id,
+                                          lambda: self.meta.get(Member, member_id).login_subject == subject)
+            except KeyError:
+                live = False  # no workspace record: nobody is a member there
+        with self._lock:
+            if self._gen == gen:  # nothing invalidated while this was read
+                self._agents[subject] = (now + self.cache_s, live)
+        return live
 
     @staticmethod
     def _keys(ident: Any) -> tuple[set[str], str | None]:
@@ -286,6 +315,7 @@ class Access:
     def invalidate(self) -> int:
         with self._lock:
             self._cache.clear()
+            self._agents.clear()
             self._gen += 1
             return self._gen
 
@@ -676,6 +706,9 @@ class Access:
                 raise ValueError("an agent needs a display name")
             if not self.login.has("agent_keys"):
                 raise ValueError(f"login:{self.login.ADAPTER_NAME} cannot issue agent keys")
+            revoke = getattr(self.login, "revoke_subject", None)
+            if revoke is None:  # a key that cannot be taken back is never issued
+                raise ValueError(f"login:{self.login.ADAPTER_NAME} cannot revoke agent keys")
             member = Member(workspace_id=workspace_id, kind="agent", display_name=display_name.strip())
             member = plan.create(member.model_copy(update={"login_subject": agent_subject(member.id)}))
             for name in names:
@@ -683,7 +716,22 @@ class Access:
             plan.event("agent_added", by=p.member_id, member_id=member.id, roles=list(names))
 
             def done(v: int) -> dict[str, Any]:
-                key = self.login.issue_agent_key(member.login_subject)
+                # A removal may commit between this commit and the key existing, and revoke before there is a key.
+                # So issue, then read the member again at a settled version: still live means any later removal
+                # revokes after the key exists; removed means this takes the key back itself. Either way a removed
+                # agent holds no working key, and ``identify`` refuses one that slips through.
+                subject = member.login_subject
+                key = self.login.issue_agent_key(subject)
+                if not self._agent_live(subject, fresh=True):
+                    try:
+                        revoke(subject)
+                    except Exception as e:
+                        log.error("agent %s removed while its key was issued, and the key was not revoked: %s",
+                                  member.id, e)
+                        raise RuntimeError(f"agent {member.id} was removed while its key was issued (the key reaches "
+                                           f"nothing), but the key row was not revoked: {e}; revoke it at the "
+                                           "login service") from e
+                    raise NotFound(f"member {member.id} was removed while its key was issued; the key is revoked")
                 return {**self._describe_person(store, member.id), "key": key}
             return done
 

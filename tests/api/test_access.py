@@ -156,14 +156,15 @@ def test_an_agent_never_gets_a_start_token(people, access):
 
 
 def test_an_agent_identity_never_matches_a_person_member(people, access, login):
-    """An agent key whose subject is a person's subject, or an email entry, still reaches nothing."""
+    """An agent key whose subject is a person's subject, or an email entry, still reaches nothing: it names no
+    live agent member, so the login itself is refused."""
     alice, ws = people["alice"], people["ws"]
     alice_subject = access.identify(alice).subject
     forged = login.issue_agent_key(alice_subject)
-    with pytest.raises(NotFound):
+    with pytest.raises(AuthError):
         access.authorize(forged, ws, "workspace:read")
     access.add_member(alice, ws, email="bot@example.com", roles=[ADMIN])
-    with pytest.raises(NotFound):
+    with pytest.raises(AuthError):
         access.authorize(login.issue_agent_key("email:bot@example.com"), ws, "workspace:read")
 
 

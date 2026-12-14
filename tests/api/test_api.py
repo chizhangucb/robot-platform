@@ -13,6 +13,11 @@ from rplat.cli import build_app
 from typer.testing import CliRunner
 
 
+def _person(login, subject):
+    from rplat.slots import Identity
+    return login._issue(Identity(subject=subject, kind="person")).token
+
+
 @pytest.fixture
 def parts(tmp_path):
     from rplat.adapters.login.fake import FakeLogin
@@ -46,9 +51,11 @@ def test_bad_token_is_401_and_good_token_reaches_the_route(parts, monkeypatch):
     monkeypatch.setattr(appmod, "discover_routes", lambda: [("x", r, False)])
     c = TestClient(create_app(p, login))
     assert c.get("/whoami", headers={"Authorization": "Bearer nope"}).status_code == 401
-    token = login.issue_agent_key("agent:a")
+    orphan = login.issue_agent_key("agent:a")  # an agent key whose member does not exist reaches nothing
+    assert c.get("/whoami", headers={"Authorization": f"Bearer {orphan}"}).status_code == 401
+    token = _person(login, "a")
     ok = c.get("/whoami", headers={"Authorization": f"Bearer {token}"})
-    assert ok.status_code == 200 and ok.json() == {"sub": "agent:a"}
+    assert ok.status_code == 200 and ok.json() == {"sub": "a"}
     assert c.get("/missing", headers={"Authorization": f"Bearer {token}"}).status_code == 404
     login.revoke(token)
     assert c.get("/whoami", headers={"Authorization": f"Bearer {token}"}).status_code == 401
@@ -110,7 +117,7 @@ _orig = appmod.discover_routes
 
 def test_a_routes_own_404_detail_and_headers_come_through(protected):
     c, login = protected
-    h = {"Authorization": f"Bearer {login.issue_agent_key('a')}"}
+    h = {"Authorization": f"Bearer {_person(login, 'a')}"}
     r = c.get("/stations?sid=abc", headers=h)
     assert r.status_code == 404 and r.json() == {"detail": "station abc not found"} and r.headers["x-why"] == "missing"
     assert c.get("/nothing-here", headers=h).status_code == 404
@@ -172,9 +179,9 @@ def test_websocket_without_login_is_closed_4401_before_accept(ws_app, path):
 
 def test_websocket_with_login_connects_and_sees_identity(ws_app):
     c, login = ws_app
-    h = {"Authorization": f"Bearer {login.issue_agent_key('agent:w')}"}
+    h = {"Authorization": f"Bearer {_person(login, 'w')}"}
     with c.websocket_connect("/live", headers=h) as ws:
-        assert ws.receive_json() == {"sub": "agent:w"}
+        assert ws.receive_json() == {"sub": "w"}
     with c.websocket_connect("/late", headers=h) as ws:
         assert ws.receive_json() == {"open": True}
 
