@@ -37,6 +37,23 @@ def _network(cls: type) -> bool:
     return any(r.split(":", 1)[0] in ("env", "service") for r in cls.REQUIRES)
 
 
+_OFFLINE_ENV_PREFIXES = ("RPLAT_S3_", "RPLAT_BLOB", "R2_", "AWS_")
+
+
+@contextlib.contextmanager
+def _offline_env(**extra: str):
+    """Drop every inherited storage endpoint, bucket and credential variable, so a moto target can never
+    reach a real service from a machine whose environment points at one. ``extra`` is set after the clean."""
+    import os
+    from unittest import mock
+
+    with mock.patch.dict(os.environ):
+        for k in [k for k in os.environ if k.startswith(_OFFLINE_ENV_PREFIXES)]:
+            del os.environ[k]
+        os.environ.update(extra)
+        yield
+
+
 @contextlib.contextmanager
 def _s3_under_moto(workdir: Path):
     import boto3
@@ -44,7 +61,7 @@ def _s3_under_moto(workdir: Path):
 
     from rplat.adapters.blob.s3 import S3BlobStore
 
-    with mock_aws():
+    with _offline_env(), mock_aws():
         client = boto3.client("s3", region_name="us-east-1", aws_access_key_id="test", aws_secret_access_key="test")
         client.create_bucket(Bucket="rplat-conformance")
         store = S3BlobStore(bucket="rplat-conformance", client=client, prefix=f"conformance-test/{secrets.token_hex(4)}")
@@ -59,9 +76,6 @@ def _s3_under_moto(workdir: Path):
 def _s3_b2_style_under_moto(workdir: Path):
     """The real constructor path (no injected client) with B2 settings: provider b2, path style, s3v4, checksums only
     when required. No B2 endpoint: moto only intercepts AWS hosts, a custom host would reach the real network."""
-    import os
-    from unittest import mock
-
     from moto import mock_aws
 
     from rplat.adapters.blob.s3 import S3BlobStore
@@ -69,7 +83,7 @@ def _s3_b2_style_under_moto(workdir: Path):
     env = {"RPLAT_S3_BUCKET": "rplat-b2-conformance", "RPLAT_S3_PROVIDER": "b2",
            "RPLAT_S3_REGION": "us-east-1",
            "RPLAT_S3_ACCESS_KEY_ID": "test", "RPLAT_S3_SECRET_ACCESS_KEY": "test"}
-    with mock.patch.dict(os.environ, env), mock_aws():
+    with _offline_env(**env), mock_aws():
         store = S3BlobStore(prefix=f"conformance-test/{secrets.token_hex(4)}")
         store.s3.create_bucket(Bucket=store.bucket)
         try:
