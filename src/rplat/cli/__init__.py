@@ -3,7 +3,8 @@
 Command modules live in this package. Each one that wants to add commands defines
 ``register(app: typer.Typer) -> None`` and is found by name at startup, so a later PR
 adds a file and edits no shared list. A group is a ``typer.Typer`` added inside ``register``.
-Every command takes ``--json``. Use ``emit`` to print results.
+Every command takes ``--json`` (also accepted before the command) and takes a
+``typer.Context``: call ``emit(data, wants_json(ctx, as_json), text)`` to print results.
 
 Keep module imports light: ``rplat --help`` must not pull in numpy, mujoco or sqlalchemy.
 Import heavy things inside the command function.
@@ -17,7 +18,7 @@ from typing import Any
 
 import typer
 
-__all__ = ["build_app", "main", "emit", "JsonOption"]
+__all__ = ["build_app", "main", "emit", "wants_json", "JsonOption"]
 
 JsonOption = typer.Option(False, "--json", help="Print machine-readable JSON.")
 
@@ -28,6 +29,12 @@ def emit(data: Any, as_json: bool, text: str | None = None) -> None:
         typer.echo(json.dumps(data, indent=2, sort_keys=True))
     else:
         typer.echo(text if text is not None else str(data))
+
+
+def wants_json(ctx: typer.Context, local: bool) -> bool:
+    """True when ``--json`` was given on the command or before it (``rplat --json doctor``)."""
+    root = ctx.find_root().obj or {}
+    return bool(local or root.get("json"))
 
 
 def _version() -> str:
@@ -44,9 +51,13 @@ def build_app() -> typer.Typer:
         as_json: bool = typer.Option(False, "--json", is_eager=True, help="Print machine-readable JSON."),
         version: bool = typer.Option(False, "--version", is_eager=True, help="Show the version and exit."),
     ) -> None:
+        ctx.obj = {"json": as_json}
         if version:
             emit({"version": _version()}, as_json, _version())
             raise typer.Exit()
+        if ctx.invoked_subcommand is None:
+            typer.echo(ctx.get_help())
+            raise typer.Exit(2)
 
     app.callback(invoke_without_command=True)(root)
 

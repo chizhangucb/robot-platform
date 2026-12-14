@@ -105,13 +105,85 @@ def test_command_modules_are_discovered(tmp_path, monkeypatch):
     assert r.exit_code == 0 and r.output.strip() == "hi"
 
 
-def test_every_command_takes_json():
-    app = build_app()
+def _leaf_commands_without_json(cmd, path=""):
+    """Names of leaf commands that lack --json, walking into groups."""
+    subs = getattr(cmd, "commands", None)
+    if subs:
+        out = []
+        for name, sub in subs.items():
+            out += _leaf_commands_without_json(sub, f"{path} {name}".strip())
+        return out
+    opts = {o for p in cmd.params for o in getattr(p, "opts", [])}
+    return [] if "--json" in opts else [path]
+
+
+def _app_with(tmp_path, monkeypatch, source):
+    import rplat.cli as cli
+    sys.modules.pop("rplat.cli.extra", None)
+    (tmp_path / "extra.py").write_text(source)
+    monkeypatch.setattr(cli, "__path__", [*cli.__path__, str(tmp_path)])
     import typer.main
-    root = typer.main.get_command(app)
-    for name, cmd in root.commands.items():
-        opts = {o for p in cmd.params for o in getattr(p, "opts", [])}
-        assert "--json" in opts, f"{name} has no --json"
+    return typer.main.get_command(cli.build_app())
+
+
+def test_every_command_takes_json():
+    import typer.main
+    assert _leaf_commands_without_json(typer.main.get_command(build_app())) == []
+
+
+GROUP_ALL_JSON = (
+    "import typer\n"
+    "def register(app):\n"
+    "    g = typer.Typer()\n"
+    "    @g.command('a')\n"
+    "    def a(j: bool = typer.Option(False, '--json')): pass\n"
+    "    @g.command('b')\n"
+    "    def b(j: bool = typer.Option(False, '--json')): pass\n"
+    "    app.add_typer(g, name='grp')\n"
+)
+GROUP_ONE_MISSING = GROUP_ALL_JSON.replace(
+    "def b(j: bool = typer.Option(False, '--json')): pass", "def b(): pass")
+GROUP_CALLBACK_ONLY = (
+    "import typer\n"
+    "def register(app):\n"
+    "    g = typer.Typer()\n"
+    "    @g.callback()\n"
+    "    def cb(j: bool = typer.Option(False, '--json')): pass\n"
+    "    @g.command('b')\n"
+    "    def b(): pass\n"
+    "    app.add_typer(g, name='grp')\n"
+)
+
+
+def test_json_check_passes_group_whose_leaves_all_take_json(tmp_path, monkeypatch):
+    assert _leaf_commands_without_json(_app_with(tmp_path, monkeypatch, GROUP_ALL_JSON)) == []
+
+
+def test_json_check_flags_leaf_missing_json_in_group(tmp_path, monkeypatch):
+    assert _leaf_commands_without_json(_app_with(tmp_path, monkeypatch, GROUP_ONE_MISSING)) == ["grp b"]
+    assert _leaf_commands_without_json(_app_with(tmp_path, monkeypatch, GROUP_CALLBACK_ONLY)) == ["grp b"]
+
+
+def test_root_json_before_command_gives_json():
+    r = run("--json", "doctor")
+    assert r.exit_code == 0
+    jsonschema.validate(json.loads(r.output), REPORT_SCHEMA)
+
+
+def test_root_json_alone_is_not_silent_success():
+    r = run("--json")
+    assert r.exit_code != 0 or r.output.strip()
+
+
+def test_missing_adapter_says_what_it_blocks_in_user_terms():
+    from rplat import slots
+
+    class S3(slots.Adapter):
+        REQUIRES = ["env:RPLAT_TEST_NEVER_SET"]
+
+    report = build_report(extras=[], adapter_map={"blob": {"s3": S3}})
+    m = next(m for m in report["missing"] if m["name"] == "blob:s3")
+    assert m["blocks"] == ["cloud file storage and sync"]
 
 
 def test_no_heavy_imports_at_startup():

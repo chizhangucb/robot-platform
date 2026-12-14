@@ -7,7 +7,7 @@ from typing import Any
 
 import typer
 
-from rplat.cli import emit
+from rplat.cli import emit, wants_json
 
 
 @dataclass(frozen=True)
@@ -24,6 +24,12 @@ EXTRAS: list[Extra] = [
     Extra("lerobot", "lerobot", "uv pip install lerobot",
           ["policy:act", "policy:smolvla", "trainer:lerobot", "robot:so101"]),
 ]
+
+# What an unavailable adapter blocks, in user terms. Later PRs add a line per adapter.
+ADAPTER_BLOCKS: dict[str, str] = {
+    "blob:s3": "cloud file storage and sync",
+    "meta:postgres": "the shared server database",
+}
 
 _STR = {"type": "string"}
 REPORT_SCHEMA: dict[str, Any] = {
@@ -73,7 +79,7 @@ def build_report(extras: list[Extra] | None = None,
             rows.append({"name": name, "available": ok, "reason": why})
             if not ok:
                 missing.append({"kind": "adapter", "name": f"{slot}:{name}", "reason": why,
-                                "blocks": [f"{slot}:{name}"]})
+                                "blocks": [ADAPTER_BLOCKS.get(f"{slot}:{name}", f"the {slot} adapter {name}")]})
         slot_rows.append({"slot": slot, "adapters": rows})
 
     extra_rows = []
@@ -109,7 +115,7 @@ def _render(report: dict[str, Any]) -> str:
 
 def register(app: typer.Typer) -> None:
     @app.command("doctor")
-    def doctor(as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON.")) -> None:
+    def doctor(ctx: typer.Context, as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON.")) -> None:
         """Report slots, adapters, what is installed, what is missing and what it blocks."""
         report = build_report()
-        emit(report, as_json, _render(report))
+        emit(report, wants_json(ctx, as_json), _render(report))
