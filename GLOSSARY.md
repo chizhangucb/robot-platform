@@ -86,6 +86,18 @@ _Avoid_: Mode, driver
 A person taking control from the policy mid-episode and handing it back.
 _Avoid_: Intervention (the frames it produces), rescue (the wider workflow), override
 
+**Takeover phase**:
+Where a frame sits relative to a takeover: autonomous, takeover start, correcting, handback, or a pause, sync, blend or rewind frame that training never uses.
+_Avoid_: Intervention phase, mode
+
+**Commanded action**:
+The action asked of System 0 at one control step, already in the arm's command form.
+_Avoid_: Raw action, target
+
+**Applied action**:
+The action System 0 actually wrote to the arm at that step, after its limits.
+_Avoid_: Executed action, safe action
+
 **Dataset revision**:
 A write-once, named set of episodes. A change makes a new revision.
 _Avoid_: Dataset version, dataset
@@ -107,6 +119,18 @@ _Avoid_: Provenance (reserved for data rights), history
 **Policy**:
 The model that turns observations into robot actions.
 _Avoid_: Model (too broad), controller, agent
+
+**Action spec**:
+A policy's statement of what its actions mean: named components, the arm each part drives, space, reference, rotation form and frame.
+_Avoid_: Action space (one part of it), action config
+
+**Action chunk**:
+The next few actions, one per step, returned by one policy call, with the time between steps.
+_Avoid_: Trajectory, action sequence, horizon (the chunk's length)
+
+**Policy call**:
+One request to a policy and the action chunk it returns. Its id and the offset within the chunk say where each action came from.
+_Avoid_: Model call, inference, query
 
 **Planner**:
 The model that decides which task or skill comes next.
