@@ -5,7 +5,13 @@
       deleted;
    b. a published import lost one raw file: a rebuild names it and keeps the other files;
    c. a fresh index over a raw folder whose journal is still pending: quarantined, never deleted.
-2. A process forked while the parent holds the index writer lock does not inherit the lock (ruling 2)."""
+2. A process forked while the parent holds the index writer lock does not inherit the lock (ruling 2).
+
+Found by the Grok self-check pass on 6a768fb:
+3. A rebuild of another folder unlists a published import; the index must not vouch for it afterwards.
+4. A quarantine already done is reported even when a later step of the same sweep fails.
+5. A quarantine keeps a half written journal (``.json.tmp``) too: it may be the committed mark."""
+import errno
 import os
 import select
 import shutil
@@ -13,7 +19,7 @@ from pathlib import Path
 
 import pytest
 import rplat.data.source_ingest as ingest
-from rplat.data.import_journal import COMMITTED, PENDING, QUARANTINE, read_journal
+from rplat.data.import_journal import COMMITTED, PENDING, QUARANTINE, Journal, read_journal, sweep
 from rplat.data.index import Index
 from rplat.data.session import sha256_file
 from test_import_crash_points import HZ, PROV, ep, target
@@ -209,3 +215,75 @@ def test_a_forked_child_does_not_inherit_the_writer_lock(tmp_path):
     os.close(rd)
     assert not entered, "the child entered the writer critical section while the parent held it"
     assert got == b"entered"
+
+
+# ---------------------------------------------------------------- 3 to 5 (Grok)
+
+
+def test_a_rebuild_of_another_folder_never_lets_the_index_vouch_for_what_it_unlisted(tmp_path, monkeypatch):
+    raw = tmp_path / "raw"
+    idx = Index(tmp_path / "index")
+    idx.rebuild(raw)  # born before the import
+    written, _ = lagging(raw, idx, monkeypatch)
+    digests = {w.path.name: sha256_file(w.path) for w in written}
+    born = idx.born_ns()
+    idx.rebuild(tmp_path / "other")  # a generation that unlists the import; that folder has no journal of it
+    assert idx.sessions() == [] and idx.born_ns() > born  # the index cannot vouch for anything before this
+    idx.rebuild(raw)
+    assert every_byte_kept(raw, digests), "a sweep deleted a published import another rebuild had unlisted"
+    assert any(x.startswith(f"quarantined import {written[0].import_id}") for x in idx.swept)
+
+
+def test_a_quarantine_done_is_reported_when_a_later_move_in_the_same_sweep_fails(tmp_path, monkeypatch):
+    raw = tmp_path / "raw"
+    first, second = killed_before_switch(raw), killed_before_switch(raw)
+    earlier, later = sorted([first[0].import_id, second[0].import_id])
+    stuck = {w.path.name for w in (first if first[0].import_id == later else second)}
+    real = os.replace
+
+    def replace(src, dst, *a, **k):
+        if Path(src).name in stuck:
+            raise PermissionError(errno.EPERM, "injected: cannot move", str(src))
+        return real(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "replace", replace)
+    report: list[str] = []
+    idx = Index(tmp_path / "index")
+    try:
+        ingest.import_sessions([ep()], target(raw), PROV, idx, nominal_hz=HZ, report=report)
+    except PermissionError:
+        pass
+    assert (raw / QUARANTINE / earlier).is_dir()
+    assert any(x.startswith(f"quarantined import {earlier}") for x in report), report
+
+
+def test_a_rebuild_that_fails_part_way_keeps_the_lines_of_what_its_sweep_did(tmp_path, monkeypatch):
+    raw = tmp_path / "raw"
+    first, second = killed_before_switch(raw), killed_before_switch(raw)
+    earlier, later = sorted([first[0].import_id, second[0].import_id])
+    stuck = {w.path.name for w in (first if first[0].import_id == later else second)}
+    real = os.replace
+
+    def replace(src, dst, *a, **k):
+        if Path(src).name in stuck:
+            raise PermissionError(errno.EPERM, "injected: cannot move", str(src))
+        return real(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "replace", replace)
+    idx = Index(tmp_path / "index")
+    try:
+        idx.rebuild(raw)
+    except PermissionError:
+        pass
+    assert any(x.startswith(f"quarantined import {earlier}") for x in idx.swept), idx.swept
+
+
+def test_a_quarantine_keeps_a_half_written_journal(tmp_path):
+    raw = tmp_path / "raw"
+    written = killed_before_switch(raw)
+    iid = written[0].import_id
+    j = read_journal(raw, iid)
+    mark = Journal(iid, COMMITTED, j.files, {w.session_id: sha256_file(w.path) for w in written}).to_json()
+    (raw / ".imports" / f"{iid}.json.tmp").write_bytes(mark)  # the committed mark, written but never renamed
+    sweep(raw, Index(tmp_path / "index"))
+    assert (raw / QUARANTINE / iid / "journal.json.tmp").read_bytes() == mark

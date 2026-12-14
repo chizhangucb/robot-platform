@@ -396,10 +396,8 @@ def index_and_gate_all(written: Sequence[Written], index: Any, *, meta: Any = No
     after: list[str] = []  # what failed once the switch had landed
     sha: dict[str, str] = {}
     try:
-        with index._locked():
-            swept = sweep(raw, index, skip=frozenset({import_id}))
-        if report is not None:
-            report.extend(swept.lines)
+        with index._locked():  # each line goes in the report as soon as it is done, even if a later step raises
+            sweep(raw, index, skip=frozenset({import_id}), lines=report if report is not None else [])
         reports = [gate_session(w.path) for w in written]
         invalid = [e for w, r in zip(written, reports) for e in w.episode_ids if r.failed_for(e)]
         builts = [index._prepare(w.path) for w in written]

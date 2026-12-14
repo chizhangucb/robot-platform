@@ -331,9 +331,10 @@ class Index:
         return dict(tables)
 
     def born_ns(self) -> int | None:
-        """When this index's first generation was written (carried by every later one), None while it has none or
-        was written before it was recorded. An import whose journal went pending after this time was published, if
-        ever, by a switch in this index's own history (ADR 0016)."""
+        """When this index's first generation was written (carried by every later one, and restarted by a rebuild
+        that unlists published sessions), None while it has none or was written before it was recorded. An import
+        whose journal went pending after this time was published, if ever, by a switch this index still lists
+        (ADR 0016)."""
         try:
             doc = json.loads((self.root / MANIFEST).read_bytes())
         except FileNotFoundError:
@@ -404,14 +405,15 @@ class Index:
                 continue
         raise IndexCorrupt(f"{self.root}: the index kept changing while it was read; try again")
 
-    def _commit(self, changes: dict[str, Sequence[dict[str, Any]]]) -> None:
+    def _commit(self, changes: dict[str, Sequence[dict[str, Any]]], *, reborn: bool = False) -> None:
         """Publish a new generation: the tables in ``changes`` replaced, the rest as they are. Each new table goes in
         a file of its own name and is fsynced; then one rename of the manifest switches every table at once (the
-        commit point). Files no generation names any more are removed after. The caller holds the lock."""
+        commit point). Files no generation names any more are removed after. The caller holds the lock. ``reborn``
+        restarts the index's birth (``born_ns``): the new generation unlists sessions an earlier one published."""
         if not self._depth():
             raise RuntimeError("an index commit needs the writer lock")
         man = self._manifest()
-        born = self.born_ns() or time.time_ns()  # an index with no birth yet (new, or written before it) is born now
+        born = (None if reborn else self.born_ns()) or time.time_ns()  # no birth yet (new, older format): born now
         gen = f"{time.time_ns():x}{secrets.token_hex(4)}"
         for table, rows in changes.items():
             name = f"{table}-{gen}.parquet"
@@ -575,7 +577,8 @@ class Index:
             builts, self.incomplete_imports, leftovers = _committed_imports(unique, raw, published)
             # before the switch, against the index as it is: a published import whose journal lags is rolled forward
             # while this generation still lists it, and only what is proven never published is deleted
-            self.swept = sweep(raw, self, extra_files=leftovers).lines
+            self.swept = []
+            sweep(raw, self, extra_files=leftovers, lines=self.swept)
             flags = self._gate_imports(builts, paths)
             if meta is not None:
                 for b in builts:
@@ -587,7 +590,10 @@ class Index:
                     changes[t] += rows
             if flags:
                 changes["label"] = [*self.rows("label"), *flags]
-            self._commit(changes)  # episodes and their invalid labels switch in together
+            # a generation that unlists published sessions (another folder, a lost file) ends what this index can
+            # vouch for: an import whose journal went pending before now may have been one of them
+            unlisted = published - {b.session.id for b in builts}
+            self._commit(changes, reborn=bool(unlisted))  # episodes and their invalid labels switch in together
         return [b.session.id for b in builts]
 
     def _gate_imports(self, builts: Sequence[Built], paths: dict[str, Path]) -> list[dict[str, Any]]:

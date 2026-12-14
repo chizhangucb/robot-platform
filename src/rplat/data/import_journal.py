@@ -203,16 +203,19 @@ class Swept:
 
 
 def sweep(raw_dir: Path, index: Any, *, skip: frozenset[str] = frozenset(), extra_files: dict[str, list[str]] | None
-          = None) -> Swept:
+          = None, lines: list[str] | None = None) -> Swept:
     """Remove every import in ``raw_dir`` that is not in flight and not committed, and roll forward the journal of
     every one that is committed. The caller holds the index lock, so no switch lands while this decides.
 
     ``skip`` is import ids not to touch (the caller's own). ``extra_files`` maps an import id to raw file names that
     belong to it but that its journal may not name (a rebuild finds them by reading the files), so a file whose
     journal is lost is decided too. Only what is proven never published is deleted; the rest of what is not committed
-    is quarantined. A raw file a published row references is never touched."""
+    is quarantined. A raw file a published row references is never touched.
+
+    ``lines`` is the caller's report: each line goes in as soon as its step is done, so what was done is said even
+    when a later step of the same sweep raises."""
     raw = Path(raw_dir)
-    out = Swept()
+    out = Swept(lines=lines if lines is not None else [])
     extra = extra_files or {}
     for iid in sorted((import_ids_in(raw) | set(extra)) - set(skip)):
         lock = ImportLock.try_take(raw, iid)
@@ -298,7 +301,9 @@ def _quarantine(raw: Path, iid: str, names: list[str], out: Swept) -> None:
     if stage.exists():
         os.replace(stage, dest / "staging")
     jp = _journal_path(raw, iid)
-    jp.with_name(jp.name + ".tmp").unlink(missing_ok=True)
+    half = jp.with_name(jp.name + ".tmp")  # a journal write that never landed: it may be the committed mark, kept
+    if half.exists():
+        os.replace(half, dest / "journal.json.tmp")
     if jp.exists():
         os.replace(jp, dest / "journal.json")
     fsync_dir(dest)
