@@ -24,8 +24,8 @@ MOTOR_WRITE = "__rplat_motor_write__"
 def motor_write(fn: F) -> F:
     """Marks a slot method that moves or powers a motor. Only ``rplat.safety`` (System 0) may call one.
 
-    ``tests/rules`` fails on any call to a marked method's name outside ``rplat.safety`` and its named test
-    exemptions. F08 builds the real write boundary on this marker.
+    ``tests/rules`` fails on any reference to a marked method's name outside ``rplat.safety``. Conformance writes
+    to fakes go through ``rplat.safety.conformance``.
     """
     setattr(fn, MOTOR_WRITE, True)
     return fn

@@ -115,14 +115,13 @@ def import_boundary_findings(root: Path, allowlist: frozenset[str] = IMPORT_ALLO
 
 
 # Only System 0 writes to motors. Files outside it that may call a motor-write method, each with why.
+# Empty since F08: conformance writes to fakes go through rplat.safety.conformance, which refuses non-fakes.
 MOTOR_WRITE_SAFE_DIR = "src/rplat/safety/"
-MOTOR_WRITE_EXEMPT = {
-    "tests/test_core.py": "System 0 tests drive SafeRobot over an in-test robot double",
-    "tests/conformance/robot_checks.py": "conformance; writes only to fakes (harness.assert_may_move)",
-    "tests/conformance/test_robot.py": "conformance; writes only to fakes (harness.assert_may_move)",
-    "tests/conformance/test_teleop.py": "conformance; writes only to fakes (harness.assert_may_move)",
-    "tests/conformance/test_line_io.py": "conformance; writes only to fakes (harness.assert_may_move)",
-}
+MOTOR_WRITE_EXEMPT: dict[str, str] = {}
+
+# The fake-only raw writes for slot conformance. Importable only from the conformance tests and System 0 itself.
+FAKE_WRITES_MODULE = "rplat.safety.conformance"
+FAKE_WRITES_ALLOWED = ("tests/conformance/", "src/rplat/safety/")
 
 
 # calls that look a method up by a string: getattr(x, "act"), operator.methodcaller("act"), ...
@@ -167,6 +166,51 @@ def motor_write_findings(root: Path, names: frozenset[str],
             continue
         for line, name in motor_write_calls(text, names):
             found.append(f"rule motor-write: {r}:{line} uses {name}; only rplat.safety (System 0) may")
+    return found
+
+
+def _absolute(node: ast.ImportFrom, package: str) -> str:
+    """The module an ImportFrom names, with a relative one resolved against ``package`` (dotted)."""
+    if node.level == 0:
+        return node.module or ""
+    parts = package.split(".") if package else []
+    base = parts[: len(parts) - (node.level - 1)] if node.level - 1 <= len(parts) else []
+    return ".".join([*base, *([node.module] if node.module else [])])
+
+
+def imports_fake_writes(source: str, package: str = "") -> bool:
+    """``package`` is the dotted package of the file (``rplat.station`` for src/rplat/station/loop.py)."""
+    pkg, _, leaf = FAKE_WRITES_MODULE.rpartition(".")
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import) and any(a.name == FAKE_WRITES_MODULE or a.name.startswith(FAKE_WRITES_MODULE + ".")
+                                                for a in node.names):
+            return True
+        if isinstance(node, ast.ImportFrom):
+            mod = _absolute(node, package)
+            if mod == FAKE_WRITES_MODULE or mod.startswith(FAKE_WRITES_MODULE + ".") or (
+                    mod == pkg and any(a.name == leaf for a in node.names)):
+                return True
+        if isinstance(node, ast.Call) and any(isinstance(a, ast.Constant) and a.value == FAKE_WRITES_MODULE
+                                              for a in node.args):  # importlib.import_module("...")
+            return True
+        if isinstance(node, ast.Attribute) and node.attr == leaf:  # rplat.safety.conformance, safety.conformance
+            v = node.value
+            if (v.attr if isinstance(v, ast.Attribute) else getattr(v, "id", None)) == pkg.rpartition(".")[2]:
+                return True
+    return False
+
+
+def fake_writes_findings(root: Path) -> list[str]:
+    found = []
+    for path in tracked_files(root):
+        r = rel(root, path)
+        if path.suffix != ".py" or r.startswith(FAKE_WRITES_ALLOWED):
+            continue
+        text = read_text(path)
+        parts = Path(r).parent.parts
+        package = ".".join(parts[1:] if parts[:1] == ("src",) else parts)
+        if text is not None and imports_fake_writes(text, package):
+            found.append(f"rule motor-write: {r} imports {FAKE_WRITES_MODULE}; only tests/conformance may")
     return found
 
 

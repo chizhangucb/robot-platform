@@ -4,6 +4,7 @@ import math
 import pytest
 from harness import assert_may_move, lacks, needs, needs_motion, slot_targets
 
+from rplat.safety.conformance import fake_sync_to, fake_torque_leader
 from rplat.slots import TeleopReading, Unsupported
 
 pytestmark = slot_targets("teleop")
@@ -33,14 +34,14 @@ def test_leader_sync(device):
     assert_may_move(device)
     target = tuple(0.1 * (i + 1) for i in range(len(device.action_spec().names)))
     with pytest.raises(RuntimeError):
-        device.sync_to(target)  # torque off: the leader does not move
-    device.torque_leader(True)
-    device.sync_to(target)
+        fake_sync_to(device, target)  # torque off: the leader does not move
+    fake_torque_leader(device, True)
+    fake_sync_to(device, target)
     got = device.read().values
     assert all(abs(a - b) < 0.05 for a, b in zip(got, target))
     with pytest.raises(ValueError):
-        device.sync_to(target + (0.0,))
-    device.torque_leader(False)
+        fake_sync_to(device, target + (0.0,))
+    fake_torque_leader(device, False)
 
 
 def test_a_real_leader_names_its_hardware(device):
@@ -52,6 +53,6 @@ def test_a_real_leader_names_its_hardware(device):
 def test_no_leader_sync_is_refused(device):
     lacks(device, "leader_sync")
     with pytest.raises(Unsupported):
-        device.torque_leader(True)
+        fake_torque_leader(device, True)
     with pytest.raises(Unsupported):
-        device.sync_to((0.0,) * len(device.action_spec().names))
+        fake_sync_to(device, (0.0,) * len(device.action_spec().names))

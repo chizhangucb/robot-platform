@@ -2,6 +2,7 @@
 import pytest
 from harness import assert_may_move, lacks, needs, needs_motion, slot_targets
 
+from rplat.safety.conformance import fake_write_output
 from rplat.slots import SignalSpec, Unsupported
 from rplat.slots.ops import SIGNAL_TYPES
 
@@ -40,17 +41,17 @@ def test_reads_are_typed(line):
 def test_outputs_take_their_type_only(writable):
     outs = [s for s in writable.signals() if s.direction == "out"]
     for s in outs:
-        writable.write_output(s.name, SAMPLE[s.type])
+        fake_write_output(writable, s.name, SAMPLE[s.type])
         assert writable.read(s.name) == SAMPLE[s.type]
         with pytest.raises(TypeError):
-            writable.write_output(s.name, WRONG[s.type])
+            fake_write_output(writable, s.name, WRONG[s.type])
 
 
 def test_inputs_cannot_be_written(writable):
     for s in writable.signals():
         if s.direction == "in":
             with pytest.raises(PermissionError):
-                writable.write_output(s.name, SAMPLE[s.type])
+                fake_write_output(writable, s.name, SAMPLE[s.type])
 
 
 def test_unknown_signal_is_key_error(line):
@@ -60,7 +61,7 @@ def test_unknown_signal_is_key_error(line):
 
 def test_unknown_output_is_key_error(writable):
     with pytest.raises(KeyError):
-        writable.write_output("no_such_signal", True)
+        fake_write_output(writable, "no_such_signal", True)
 
 
 def test_a_real_line_names_its_hardware(adapter):

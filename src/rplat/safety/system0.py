@@ -1,0 +1,560 @@
+"""System 0: the one write boundary between every action and the motors of a station."""
+from __future__ import annotations
+
+import contextlib
+import math
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Iterator, Sequence
+
+import numpy as np
+
+from rplat.safety.latch import StopLatch
+from rplat.safety.limits import SafetyLimits
+from rplat.safety.stations import station_parts
+from rplat.safety.tokens import SPENT, token_problems
+from rplat.safety.watchdog import Watchdog
+from rplat.slots import Identity, LineIO, Robot, Teleop, is_fake
+
+
+class SafetyError(RuntimeError):
+    """System 0 refused."""
+
+
+class SafetyPartMissing(SafetyError):
+    """A safety part is missing, so System 0 will not run at all."""
+
+
+class StopLatched(SafetyError):
+    """The stop latch is set: nothing moves until a person clears it and motion starts again."""
+
+
+class NotStarted(SafetyError):
+    """No motion was started through the motion gate, or a stop ended it."""
+
+
+class GateRefused(SafetyError):
+    """The motion gate did not pass. ``reasons`` says every check that failed."""
+
+    def __init__(self, reasons: list[str]):
+        super().__init__("motion gate refused: " + "; ".join(reasons))
+        self.reasons = reasons
+
+
+class NotAtSafePose(SafetyError):
+    """Torque stays on: the arm is not at a verified safe pose."""
+
+
+#: why a command was changed on its way to the arm, in the order the limits run
+CLAMPS = ("joint", "step", "speed", "workspace")
+
+#: torque goes off only on a pose read this recently (``Observation.t``, seconds on the station monotonic clock)
+MAX_POSE_AGE_S = 0.25
+
+
+@dataclass(frozen=True, slots=True)
+class Step:
+    """One control step: what was asked (commanded) and what was written to the arm (applied). The caller's own
+    copies: changing them changes nothing in System 0 or at the arm."""
+
+    commanded: np.ndarray
+    applied: np.ndarray
+    clamped: tuple[str, ...]  # words from CLAMPS, empty when applied equals commanded
+    t_ns: int  # when the write to the arm returned (monotonic ns); the next command's speed limit counts from here
+
+
+def _frozen(a: np.ndarray) -> np.ndarray:
+    a.setflags(write=False)
+    return a
+
+
+class System0:
+    """The only object that writes to a station's motors: robot, leader arm and line outputs.
+
+    Parts, all required: limits with a watchdog, forward kinematics when a workspace limit is set, a force reading
+    when a force limit is set, and for a station with any real (non-fake) device its station id and workspace id.
+    A station's stop latch and start token ledger come from ``station_parts(station_id)``, so every System 0 at
+    one station shares them. Without a station id (fakes only) the latch is this object's own.
+
+    Use: ``start(token)`` runs the motion gate, then ``command(target)`` per control step returns a ``Step``.
+    ``running(token)`` does both and holds on any exception. Hold means: latch set, torque stays on, nothing
+    more is sent. Torque goes off only at the verified safe pose (``torque_off``).
+    """
+
+    def __init__(self, robot: Robot, limits: SafetyLimits, *, station_id: str | None = None,
+                 workspace_id: str | None = None, session_id: str | None = None,
+                 teleop: Teleop | None = None, line: LineIO | None = None,
+                 fk: Callable[[np.ndarray], Sequence[float]] | None = None,
+                 force: Callable[[], float] | None = None,
+                 clock_ns: Callable[[], int] = time.monotonic_ns, wall_ns: Callable[[], int] = time.time_ns,
+                 on_event: Callable[[dict[str, Any]], None] | None = None):
+        missing = []
+        if not isinstance(robot, Robot):
+            missing.append("robot")
+        if not isinstance(limits, SafetyLimits):
+            missing.append("safety limits (with the watchdog)")
+        if teleop is not None and not isinstance(teleop, Teleop) or line is not None and not isinstance(line, LineIO):
+            missing.append("teleop and line I/O must be slot adapters")
+        if isinstance(limits, SafetyLimits):
+            if limits.workspace is not None and fk is None:
+                missing.append("forward kinematics for the workspace limit")
+            if limits.max_force is not None and force is None:
+                missing.append("force reading for the force limit")
+        devices = [d for d in (robot, teleop, line) if d is not None]
+        self.real = any(not is_fake(type(d)) for d in devices)
+        if self.real and not station_id:
+            missing.append("station id to check start tokens (a real device is attached)")
+        if self.real and not workspace_id:
+            missing.append("workspace id to check start tokens (a real device is attached)")
+        if missing:
+            raise SafetyPartMissing("System 0 will not run without: " + ", ".join(missing))
+        limits.check_within(robot.equipment())
+
+        self.events: list[dict[str, Any]] = []
+        self._user_event = on_event or (lambda e: None)
+        if station_id:
+            parts = station_parts(station_id)
+            self.latch = parts.latch
+        else:
+            self.latch = StopLatch(clock_ns=clock_ns)
+        self.ledger = SPENT  # spent tokens, process wide: no System 0, station or forget_station can drop one
+        self.latch.subscribe(self._event)
+        self.robot, self.teleop, self.line = robot, teleop, line
+        self.limits = limits
+        self.station_id, self.workspace_id, self.session_id = station_id, workspace_id, session_id
+        # a reader with no limit to check against is not used
+        self._fk = fk if limits.workspace is not None else None
+        self._force = force if limits.max_force is not None else None
+        self._clock_ns, self._wall_ns = clock_ns, wall_ns
+        self._lock = threading.Lock()
+        self._watchdog = Watchdog(limits.watchdog_s, self._watchdog_trip, clock_ns)
+
+        self._lo = _frozen(np.asarray(limits.lo, dtype=float))
+        self._hi = _frozen(np.asarray(limits.hi, dtype=float))
+        self._max_step = _frozen(np.asarray(limits.max_step, dtype=float))
+        self._max_speed = _frozen(np.asarray(limits.max_speed, dtype=float))
+        self._shape = (len(limits.joint_order),)
+        if limits.workspace is not None:
+            self._ws_lo = np.asarray(limits.workspace[0], dtype=float)
+            self._ws_hi = np.asarray(limits.workspace[1], dtype=float)
+        self._leader: np.ndarray | None = None  # leader joint -> index in joint_order
+        if teleop is not None and teleop.has("leader_sync"):
+            names = list(teleop.action_spec().names)
+            order = list(limits.joint_order)
+            unknown = [n for n in names if n not in order]
+            if unknown:
+                raise SafetyPartMissing(f"System 0 will not run without limits for leader joints {unknown}")
+            self._leader = _frozen(np.asarray([order.index(n) for n in names], dtype=int))
+        self._leader_prev: np.ndarray | None = None
+        self._leader_prev_ns = 0
+
+        self._armed = False
+        self._trips_at_start = self.latch.trips
+        self._held_trips = -1
+        self._prev = _frozen(np.zeros(self._shape))
+        self._prev_ns = 0
+        self.holds: list[dict[str, Any]] = []
+        self.counts = {"commands": 0, **{c: 0 for c in CLAMPS}}
+
+    # ------------------------------------------------------------ state
+
+    @property
+    def armed(self) -> bool:
+        return self._armed
+
+    @property
+    def latched(self) -> bool:
+        return self.latch.is_set
+
+    def _event(self, e: dict[str, Any]) -> None:
+        self.events.append(e)
+        self._user_event(e)
+
+    # ------------------------------------------------------------ motion gate
+
+    def _read_pose(self) -> tuple[np.ndarray | None, list[str]]:
+        """The arm's joints, and why System 0 cannot adopt them as its baseline ([] when it can): readable, inside
+        the joint limits, and inside the workspace when one is set. Every baseline (start, after torque on, after a
+        scene reset) comes from here, so the workspace fallback "keep the last pose" never keeps an outside pose."""
+        try:
+            q = np.array(self.robot.observe().joints, dtype=float)
+        except Exception as e:  # noqa: BLE001 (any failure to read the arm keeps it still)
+            return None, [f"cannot read the arm: {type(e).__name__}: {e}"]
+        if q.shape != self._shape or not np.all(np.isfinite(q)):
+            return None, [f"arm reads {q.shape} values or NaN or infinity, limits need {self._shape}"]
+        if np.any(q < self._lo) or np.any(q > self._hi):
+            bad = [n for n, v, lo, hi in zip(self.limits.joint_order, q, self._lo, self._hi) if not lo <= v <= hi]
+            return None, [f"arm is outside its joint limits at {bad}: a person moves it back first"]
+        if self._fk is not None:
+            try:
+                inside = self._in_workspace(q)
+            except Exception as e:  # noqa: BLE001
+                return None, [f"forward kinematics failed: {type(e).__name__}: {e}"]
+            if not inside:
+                return None, ["arm is outside the workspace: a person moves it back first"]
+        return _frozen(q), []
+
+    def gate_problems(self, token: object = None) -> list[str]:
+        """Every reason motion cannot start now; [] when the gate passes. Changes nothing, spends nothing."""
+        out = []
+        if self.latch.is_set:
+            out.append(f"stop latch is set ({self.latch.reason})")
+        if self._armed:
+            out.append("motion is already started")
+        if self._watchdog.alive:
+            out.append("watchdog from an earlier start is still running")
+        out += self._read_pose()[1]
+        if self._force is not None:
+            try:
+                f = float(self._force())
+                if not (math.isfinite(f) and abs(f) <= self.limits.max_force):  # magnitude: a push and a pull both count
+                    out.append(f"force {f} N is over the limit {self.limits.max_force} N")
+            except Exception as e:  # noqa: BLE001
+                out.append(f"cannot read force: {type(e).__name__}: {e}")
+        if self.real and token is None:
+            out.append("a real device needs a start token from a person at the station (ADR 0005)")
+        if token is not None:
+            out += token_problems(token, station_id=self.station_id, now_ns=self._wall_ns(), ledger=self.ledger,
+                                  workspace_id=self.workspace_id, session_id=self.session_id)
+        return out
+
+    def start(self, token: object = None) -> None:
+        """Run the motion gate. On pass, spend the token, turn torque on and arm the watchdog.
+
+        A stop that lands at any point during start (set from another thread, a button, a hold that could not
+        take the lock) cancels it: start raises StopLatched and nothing is armed. Anything failing after the token
+        is spent (a bus error, an event listener) holds and re-raises.
+        """
+        with self._lock:
+            trips = self.latch.trips  # before every check: a stop from here on cancels this start
+            problems = self.gate_problems(token)
+            if problems:
+                raise GateRefused(problems)
+            if token is not None and not self.ledger.consume(token.id, token.expires_at_ns, self._wall_ns()):
+                raise GateRefused(["start token was already used"])
+            try:
+                if self.robot.has("torque_control"):
+                    self.robot.set_torque(True)
+                q, problems = self._read_pose()  # again, after torque on: the arm may have settled
+                if problems:
+                    raise GateRefused(problems)
+                now = self._clock_ns()
+                self._prev, self._prev_ns = q, now
+                self._leader_prev = None
+                self._trips_at_start = trips
+                self._armed = True
+                self._watchdog.arm(now)
+                self._event({"type": "motion_started", "token": getattr(token, "id", None), "t_ns": now})
+            except BaseException as e:
+                self._hold(f"start failed: {type(e).__name__}: {e}")
+                raise
+            if self.latch.trips != trips:
+                self._end_start(self.latch.last_reason)
+                raise StopLatched(f"stop during start: {self.latch.last_reason}")
+
+    def stop(self) -> None:
+        """Normal end of motion. Torque stays on; the arm keeps its last applied pose."""
+        with self._lock:
+            if self._armed:
+                self._armed = False
+                self._watchdog.disarm()
+                self._event({"type": "motion_stopped", "t_ns": self._clock_ns()})
+
+    @contextlib.contextmanager
+    def running(self, token: object = None) -> Iterator["System0"]:
+        """Start, yield, stop. Any exception, Ctrl-C included, holds: latch set, torque on, nothing sent.
+        A start that fails after spending its token has already held."""
+        self.start(token)
+        try:
+            yield self
+        except BaseException as e:
+            self.hold(f"abnormal exit: {type(e).__name__}: {e}")
+            raise
+        self.stop()
+
+    # ------------------------------------------------------------ hold and latch
+
+    def hold(self, reason: str) -> None:
+        """Stop sending, keep torque on, set the latch. Safe from any thread, any number of times.
+
+        If the lock stays busy (a write or a start stuck in bus I/O), only the latch is set and the watchdog
+        stopped, both lock free. The lock holder checks the latch's trip count after its I/O and before any
+        further write, so no write starts after the stop, and none races one."""
+        if self._lock.acquire(timeout=max(self.limits.watchdog_s / 4, 0.01)):
+            try:
+                self._hold(reason)
+            finally:
+                self._lock.release()
+            return
+        self.latch.set(reason)
+        self._watchdog.disarm()
+        if self._armed:
+            self._record_hold(reason)
+
+    def _hold(self, reason: str) -> None:
+        self.latch.set(reason)
+        self._end_start(reason)
+
+    def _end_start(self, reason: str) -> None:
+        """Stop sending without touching torque. Records a hold when motion was started. Caller holds the lock."""
+        was_armed = self._armed
+        self._armed = False
+        self._leader_prev = None
+        self._watchdog.disarm()
+        if was_armed:
+            self._record_hold(reason)
+
+    def _record_hold(self, reason: str) -> None:
+        trips = self.latch.trips
+        if trips == self._held_trips:
+            return  # this stop is recorded already
+        self._held_trips = trips
+        now = self._clock_ns()
+        self.holds.append({"reason": reason, "t_ns": now, "last_command_ns": self._prev_ns,
+                           "silence_s": (now - self._prev_ns) / 1e9, "torque": "on"})
+
+    def _watchdog_trip(self, silence_s: float) -> None:
+        if math.isnan(silence_s):
+            self.hold("watchdog failed: its own check raised")
+        else:
+            self.hold(f"watchdog: no command for {silence_s:.3f} s (limit {self.limits.watchdog_s} s)")
+
+    def clear_latch(self, by: Identity) -> None:
+        """A person clears the latch. Motion needs a new start (and for a real station a new token) after."""
+        self.latch.clear(by)
+
+    def _refuse(self) -> None:
+        """Raise why nothing may be written now. A latch set since start ends the start, even if cleared since."""
+        if self._armed and self.latch.trips != self._trips_at_start:
+            self._end_start(self.latch.last_reason)
+        if self.latch.is_set:
+            raise StopLatched(self.latch.reason)
+        raise NotStarted("start motion through the motion gate first")
+
+    # ------------------------------------------------------------ the write path
+
+    def _in_workspace(self, q: np.ndarray) -> bool:
+        p = np.asarray(self._fk(q), dtype=float)
+        return p.shape == (3,) and bool(np.isfinite(p).all()) and not ((p < self._ws_lo).any() or (p > self._ws_hi).any())
+
+    def _write_gate(self, now: int) -> None:
+        """The one check before every write, on every path (arm, scene reset, leader, line), with the lock held.
+        Runs at entry and again right before the write, after any slow callback.
+
+        Refuses when the latch tripped since start or motion is not started; holds when the watchdog thread is not
+        running or when the last arm command is older than the watchdog time, even if the thread has not woken yet.
+        """
+        if self.latch.trips != self._trips_at_start or not self._armed:
+            self._refuse()
+        if not self._watchdog.alive:
+            self._hold("watchdog is not running")
+            raise StopLatched(self.latch.reason)
+        silence = now - self._watchdog.last_ns
+        if silence > self._watchdog.timeout_ns:
+            self._hold(f"watchdog: no command for {silence / 1e9:.3f} s (limit {self.limits.watchdog_s} s)")
+            raise StopLatched(self.latch.reason)
+
+    def _as_target(self, target: Any) -> np.ndarray:
+        try:
+            arr = np.asarray(target)
+        except (TypeError, ValueError) as e:
+            arr, why = None, f"command is not a vector of numbers: {e}"
+        else:
+            why = ""
+            if arr.dtype.kind not in "iuf" or arr.shape != self._shape:
+                why = f"command is {arr.dtype} {arr.shape}, limits need numbers {self._shape}"
+            elif not np.isfinite(arr).all():
+                why = "command holds NaN or infinity"
+        if why:
+            self._hold(why)
+            raise ValueError(why)
+        return arr.astype(float)  # always a copy: the caller's array is never ours
+
+    def command(self, target: Sequence[float]) -> Step:
+        """Check one target against every limit and write the result to the arm.
+
+        In order: joint limits clamp, the step limit and the speed limit clamp toward the last applied command, a
+        target outside the workspace keeps the last applied pose, then a final clip to the joint limits. A wrong
+        shape, non-numbers, NaN or infinity, a failing forward kinematics or force read, a force over the limit
+        or a failed write holds and raises. The robot gets its own copy, System 0 keeps a read-only one, and the
+        returned ``Step`` holds the caller's own copies.
+        """
+        with self._lock:
+            now = self._clock_ns()
+            self._write_gate(now)
+            cmd = self._as_target(target)
+            lo, hi, prev = self._lo, self._hi, self._prev
+            clamped = []
+            a = np.minimum(np.maximum(cmd, lo), hi)
+            if (a != cmd).any():
+                clamped.append("joint")
+            d = a - prev
+            ms = self._max_step
+            dc = np.minimum(np.maximum(d, -ms), ms)
+            if (dc != d).any():
+                clamped.append("step")
+                d = dc
+            dt = (now - self._prev_ns) * 1e-9
+            sp = self._max_speed * (dt if dt > 0 else 0.0)
+            dc = np.minimum(np.maximum(d, -sp), sp)
+            if (dc != d).any():
+                clamped.append("speed")
+                d = dc
+            if clamped and clamped[-1] != "joint":
+                a = prev + d
+            if self._fk is not None:
+                try:
+                    ok = self._in_workspace(a)
+                except Exception as e:  # noqa: BLE001
+                    self._hold(f"forward kinematics failed: {type(e).__name__}: {e}")
+                    raise StopLatched(self.latch.reason) from e
+                if not ok:
+                    clamped.append("workspace")
+                    a = prev
+            a = np.minimum(np.maximum(a, lo), hi)  # final clip: nothing past a joint limit, whatever came before
+            if not np.isfinite(a).all():
+                self._hold("applied action is not finite")
+                raise StopLatched(self.latch.reason)
+            if self._force is not None:
+                try:
+                    f = float(self._force())
+                except Exception as e:  # noqa: BLE001
+                    self._hold(f"cannot read force: {type(e).__name__}: {e}")
+                    raise StopLatched(self.latch.reason) from e
+                if not (math.isfinite(f) and abs(f) <= self.limits.max_force):  # magnitude: a push and a pull both count
+                    self._hold(f"force {f} N is over the limit {self.limits.max_force} N")
+                    raise StopLatched(self.latch.reason)
+            _frozen(a)
+            t_write = self._clock_ns()
+            self._write_gate(t_write)  # again: a stop or a watchdog trip during fk or force wins
+            try:
+                self.robot.act(a.copy())  # the robot's own copy: converting it in place changes nothing here
+            except BaseException as e:
+                self._hold(f"write failed: {type(e).__name__}: {e}")
+                raise
+            self._prev = a
+            # Speed for the next command counts from when this write returned, never earlier: the robot took it
+            # somewhere inside the call, so the real gap between two receipts is never shorter than the next dt.
+            # Time in fk, force or a slow bus write is never speed budget.
+            done = self._clock_ns()
+            self._prev_ns = done
+            self._watchdog.last_ns = done
+            if self.latch.trips != self._trips_at_start:
+                self._end_start(self.latch.last_reason)  # a stop landed during the write: no write after it
+            c = self.counts
+            c["commands"] += 1
+            for k in clamped:
+                c[k] += 1
+            return Step(cmd, a.copy(), tuple(clamped), done)
+
+    # ------------------------------------------------------------ scene reset, leader arm and line outputs
+
+    def scene_reset(self, initial_condition: Any = None) -> None:
+        """Reset a simulated or replayed scene (the robot's ``reset_scene``). Never on a real arm: a real arm moves by command or by a person."""
+        if not is_fake(type(self.robot)):
+            raise SafetyError("a real arm is not reset by teleport; move it with commands or by hand")
+        with self._lock:
+            self._write_gate(self._clock_ns())
+            try:
+                self.robot.reset_scene(initial_condition)
+                q, problems = self._read_pose()
+            except BaseException as e:
+                self._hold(f"reset failed: {type(e).__name__}: {e}")
+                raise
+            if problems:
+                self._hold("after reset: " + "; ".join(problems))
+                raise StopLatched(self.latch.reason)
+            self._prev, self._prev_ns = q, self._clock_ns()
+
+    def leader_torque(self, on: bool) -> None:
+        """Power the leader arm on or off (takeover). Same latch and start rules as the arm."""
+        with self._lock:
+            self._write_gate(self._clock_ns())
+            if self.teleop is None:
+                raise SafetyError("no teleop device is attached to System 0")
+            self._leader_prev = None  # read the leader again before the next sync: a person may have moved it
+            self._aux_write("leader torque", self.teleop.torque_leader, bool(on))
+
+    def sync_leader(self, values: Sequence[float]) -> tuple[float, ...]:
+        """Move the leader toward ``values`` (its action spec order) under the arm's joint, step and speed limits.
+        Call it every control step until it arrives. Returns what was sent."""
+        with self._lock:
+            now = self._clock_ns()
+            self._write_gate(now)
+            if self.teleop is None or self._leader is None:
+                raise SafetyError("no leader arm with leader_sync is attached to System 0")
+            idx = self._leader
+            lo, hi = self._lo[idx], self._hi[idx]
+            try:
+                t = np.asarray(values)
+                ok = t.dtype.kind in "iuf" and t.shape == idx.shape and bool(np.isfinite(t).all())
+            except (TypeError, ValueError):
+                ok = False
+            if not ok:
+                raise ValueError(f"leader sync takes {len(idx)} finite numbers")
+            if self._leader_prev is None:
+                try:
+                    p = np.asarray(self.teleop.read().values, dtype=float)
+                except BaseException as e:
+                    self._hold(f"cannot read the leader: {type(e).__name__}: {e}")
+                    raise
+                if p.shape != idx.shape or not np.isfinite(p).all():
+                    self._hold("leader reads the wrong shape or NaN or infinity")
+                    raise StopLatched(self.latch.reason)
+                if np.any(p < lo) or np.any(p > hi):
+                    # limits count from where the leader really is; never jump it to a boundary
+                    raise SafetyError("leader is outside the arm's joint limits: a person moves it back first")
+                self._leader_prev, self._leader_prev_ns = _frozen(p), now
+            prev = self._leader_prev
+            a = np.minimum(np.maximum(t.astype(float), lo), hi)
+            ms = self._max_step[idx]
+            d = np.minimum(np.maximum(a - prev, -ms), ms)
+            dt = (now - self._leader_prev_ns) * 1e-9
+            sp = self._max_speed[idx] * (dt if dt > 0 else 0.0)
+            d = np.minimum(np.maximum(d, -sp), sp)
+            a = np.minimum(np.maximum(prev + d, lo), hi)
+            sent = tuple(float(v) for v in a)
+            t_write = self._clock_ns()
+            self._write_gate(t_write)  # again, after the leader read
+            self._aux_write("leader sync", self.teleop.sync_to, sent)
+            self._leader_prev, self._leader_prev_ns = _frozen(a), self._clock_ns()  # after the write returned
+            return sent
+
+    def line_output(self, signal: str, value: Any) -> None:
+        """Set a line output (conveyor, clamp, gripper). Same latch and start rules as the arm."""
+        with self._lock:
+            self._write_gate(self._clock_ns())
+            if self.line is None:
+                raise SafetyError("no line I/O is attached to System 0")
+            self._aux_write(f"line output {signal!r}", self.line.write_output, signal, value)
+
+    def _aux_write(self, what: str, write: Callable[..., None], *args: Any) -> None:
+        """A leader or line write. Any failure holds the whole station: the arm stops too. A refused value
+        (wrong type, unknown signal, input not output) is the caller's mistake and holds as well."""
+        try:
+            write(*args)
+        except BaseException as e:
+            self._hold(f"{what} failed: {type(e).__name__}: {e}")
+            raise
+
+    # ------------------------------------------------------------ torque off
+
+    def torque_off(self) -> None:
+        """Turn arm torque off, only when motion is stopped and a fresh pose reads at the safe pose."""
+        with self._lock:
+            if self._armed:
+                raise SafetyError("stop motion before turning torque off")
+            if self.limits.safe_pose is None:
+                raise NotAtSafePose("no safe pose is set: torque stays on")
+            obs = self.robot.observe()
+            age = self._clock_ns() / 1e9 - float(obs.t)
+            if not (math.isfinite(age) and abs(age) <= MAX_POSE_AGE_S):
+                raise NotAtSafePose(f"pose reading is {age:.3f} s old, more than {MAX_POSE_AGE_S} s: torque stays on")
+            q = np.asarray(obs.joints, dtype=float)
+            safe = np.asarray(self.limits.safe_pose, dtype=float)
+            if q.shape != safe.shape or not np.all(np.isfinite(q)) or np.any(np.abs(q - safe) > self.limits.safe_pose_tol):
+                raise NotAtSafePose(f"arm reads {np.round(q, 3).tolist()}, safe pose is {safe.tolist()} "
+                                    f"within {self.limits.safe_pose_tol}: torque stays on")
+            self.robot.set_torque(False)
+            self._event({"type": "torque_off", "pose": q.tolist(), "t_ns": self._clock_ns()})

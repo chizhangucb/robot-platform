@@ -49,7 +49,7 @@ def _marked() -> frozenset[str]:
 
 
 def test_motor_writes_are_marked():
-    assert _marked() == {"act", "torque_leader", "sync_to", "write_output"}
+    assert _marked() == {"act", "reset_scene", "set_torque", "torque_leader", "sync_to", "write_output"}
 
 
 def test_marked_names_mean_one_thing():
@@ -64,6 +64,14 @@ def test_marked_names_mean_one_thing():
 
 def test_repo_motor_writes_only_from_system_0():
     assert r.motor_write_findings(ROOT, _marked()) == []
+
+
+def test_no_file_is_exempt_from_the_motor_write_rule():
+    assert r.MOTOR_WRITE_EXEMPT == {}
+
+
+def test_repo_fake_writes_only_from_conformance():
+    assert r.fake_writes_findings(ROOT) == []
 
 
 def test_every_motor_write_exemption_is_used():
@@ -273,6 +281,29 @@ def test_motor_write_rule_catches_every_reference(code):
 ])
 def test_motor_write_rule_leaves_other_code_alone(code):
     assert r.motor_write_calls(code, NAMES | {"write_output"}) == []
+
+
+@pytest.mark.parametrize("code", [
+    "from rplat.safety.conformance import fake_act",
+    "from rplat.safety import conformance",
+    "import rplat.safety.conformance as c",
+    "importlib.import_module('rplat.safety.conformance')",
+    "import rplat.safety\nrplat.safety.conformance.fake_act(r, t)",
+    "from rplat import safety\nsafety.conformance.fake_act(r, t)",
+    "from ..safety import conformance",
+    "from ..safety.conformance import fake_act",
+    "from .. import safety\nsafety.conformance.fake_act(r, t)",
+])
+def test_fake_writes_outside_conformance_fail(repo, code):
+    src(repo, "station/loop.py", code + "\n")
+    add(repo, "tests/conformance/test_x.py", code + "\n")
+    assert r.fake_writes_findings(repo) == [
+        "rule motor-write: src/rplat/station/loop.py imports rplat.safety.conformance; only tests/conformance may"]
+
+
+def test_fake_writes_rule_leaves_other_safety_imports_alone(repo):
+    src(repo, "station/loop.py", "from rplat.safety import System0\nfrom rplat import safety\n")
+    assert r.fake_writes_findings(repo) == []
 
 
 def test_motor_write_through_a_helper_module_is_caught(repo):
