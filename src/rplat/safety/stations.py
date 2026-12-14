@@ -1,9 +1,12 @@
-"""One stop latch and one start token ledger per station, shared by every System 0 at that station.
+"""One stop latch per station, shared by every System 0 at that station.
 
 Entries are never dropped on their own: a stop button or monitor may hold a station's latch with no System 0
 alive, and a new latch for the same station would leave that button wired to nothing. A process serves a handful
-of stations, and each ledger forgets tokens past their expiry, so the registry stays small. ``forget_station``
-drops one deliberately; ``reset_stations`` clears all of them for tests (``tests/safety/conftest.py``).
+of stations, so the registry stays small. ``forget_station`` drops one deliberately; ``reset_stations`` clears all
+of them for tests (``tests/safety/conftest.py``).
+
+Spent start tokens are not kept here: they live in ``rplat.safety.tokens.SPENT`` for the whole process until
+each expires, so forgetting a station and connecting it again cannot replay a token.
 """
 from __future__ import annotations
 
@@ -11,13 +14,12 @@ import threading
 from dataclasses import dataclass
 
 from rplat.safety.latch import StopLatch
-from rplat.safety.tokens import TokenLedger
+from rplat.safety.tokens import SPENT
 
 
 @dataclass(frozen=True)
 class StationParts:
     latch: StopLatch
-    ledger: TokenLedger
 
 
 _PARTS: dict[str, StationParts] = {}
@@ -25,14 +27,14 @@ _LOCK = threading.Lock()
 
 
 def station_parts(station_id: str) -> StationParts:
-    """The station's latch and ledger, made on first use. Two System 0s on one station get the same ones, so a
-    stop at either stops both and a start token starts motion once at that station."""
+    """The station's latch, made on first use. Two System 0s on one station get the same one, so a stop at
+    either stops both."""
     if not station_id:
         raise ValueError("station_parts needs a station id")
     with _LOCK:
         parts = _PARTS.get(station_id)
         if parts is None:
-            parts = _PARTS[station_id] = StationParts(StopLatch(), TokenLedger())
+            parts = _PARTS[station_id] = StationParts(StopLatch())
         return parts
 
 
@@ -42,8 +44,8 @@ def station_latch(station_id: str) -> StopLatch:
 
 
 def forget_station(station_id: str) -> None:
-    """Drop a station's latch and ledger (the station left this process). Refused while its latch is set: a stop
-    is cleared by a person, never forgotten."""
+    """Drop a station's latch (the station left this process). Refused while its latch is set: a stop is cleared
+    by a person, never forgotten. Spent start tokens stay spent: they are not the station's to drop."""
     with _LOCK:
         parts = _PARTS.get(station_id)
         if parts is not None and parts.latch.is_set:
@@ -52,6 +54,8 @@ def forget_station(station_id: str) -> None:
 
 
 def reset_stations() -> None:
-    """Tests only: forget every station, set latches included, so one test's stop cannot leak into the next."""
+    """Tests only: forget every station, set latches and spent tokens included, so one test's stop cannot leak
+    into the next."""
     with _LOCK:
         _PARTS.clear()
+        SPENT.clear()

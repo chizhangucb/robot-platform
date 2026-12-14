@@ -322,3 +322,68 @@ def test_arm_outside_the_workspace_at_start_is_refused():
     with pytest.raises(GateRefused, match="outside the workspace"):
         s.start()
     assert not s.armed and s.robot.sent == []
+
+
+# ---------------------------------------------------------------- Codex round 3
+
+
+def test_forget_station_and_reconnect_cannot_replay_a_spent_token():
+    from rplat.safety import forget_station
+    from rplat.schema import StartToken, new_id
+
+    class BenchArm(FakeArm):  # real: FAKE is not stated on this class
+        pass
+
+    wall = 1_800_000_000_000_000_000
+    sid, ws = new_id("sta"), new_id("ws")
+    tok = StartToken(workspace_id=ws, station_id=sid, member_id=new_id("mem"), method="station_button",
+                     issued_at_ns=wall - 1_000_000_000, expires_at_ns=wall + 59_000_000_000)
+
+    def connect():
+        r = BenchArm()
+        r.connect()
+        return System0(r, SafetyLimits.from_equipment(r.equipment(), watchdog_s=2), station_id=sid,
+                       workspace_id=ws, wall_ns=lambda: wall)
+
+    s = connect()
+    s.start(tok)
+    s.stop()
+    forget_station(sid)
+    s = connect()
+    assert "start token was already used" in s.gate_problems(tok)
+    with pytest.raises(GateRefused, match="already used"):
+        s.start(tok)
+    assert not s.armed
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_speed_between_receipts_holds_when_the_write_itself_is_slow(seed):
+    """``act`` takes an irregular time; the robot takes the target at a random point inside the call. The gap
+    between two receipts must allow the move under max_speed."""
+    now = [1_000_000_000]
+    rng = np.random.default_rng(seed)
+    received = []
+
+    class SlowBus(FakeArm):
+        FAKE = True
+
+        def act(self, target):
+            before, after = (int(x) for x in rng.integers(0, 30_000_000, size=2))  # up to 30 ms either side
+            now[0] += before
+            received.append(now[0])
+            move(self, target)
+            now[0] += after
+
+    robot = SlowBus()
+    robot.connect()
+    lim = SafetyLimits.from_equipment(robot.equipment(), watchdog_s=2)  # default max_step 0.15, speed 3 rad/s
+    s = System0(robot, lim, clock_ns=lambda: now[0])
+    s.start()
+    for i in range(200):
+        now[0] += 10_000_000
+        s.command(np.asarray(lim.hi) if (i // 20) % 2 == 0 else np.asarray(lim.lo))
+    s.stop()
+    sent, t = np.asarray(robot.sent), np.asarray(received, dtype=float) / 1e9
+    v = np.abs(np.diff(sent, axis=0)) / np.diff(t)[:, None]
+    assert v.max() <= np.max(lim.max_speed) + 1e-9
+    assert np.all(np.abs(np.diff(sent, axis=0)) <= np.asarray(lim.max_speed) * np.diff(t)[:, None] + 1e-12)

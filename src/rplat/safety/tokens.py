@@ -10,9 +10,9 @@ MAX_TOKEN_LIFETIME_NS = 120 * 1_000_000_000
 
 
 class TokenLedger:
-    """Which start tokens are spent. One per station (``rplat.safety.station_parts``), so a token starts motion
-    once at its station even across several System 0 objects. Across processes a token is still bounded by its
-    short expiry."""
+    """Which start tokens are spent. System 0 uses one per process (``SPENT``), apart from the station registry,
+    so a token starts motion once in this process however many System 0 objects come and go and whatever
+    ``forget_station`` drops. Across processes a token is still bounded by its short expiry."""
 
     def __init__(self) -> None:
         self._used: dict[str, int] = {}  # token id -> its expiry (wall ns)
@@ -34,6 +34,14 @@ class TokenLedger:
 
     def __len__(self) -> int:
         return len(self._used)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._used.clear()
+
+
+#: every start token spent in this process, kept until it expires. Only ``reset_stations`` (tests) clears it.
+SPENT = TokenLedger()
 
 
 def token_problems(token: object, *, station_id: str | None, now_ns: int, ledger: TokenLedger,

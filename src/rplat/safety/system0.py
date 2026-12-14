@@ -13,7 +13,7 @@ import numpy as np
 from rplat.safety.latch import StopLatch
 from rplat.safety.limits import SafetyLimits
 from rplat.safety.stations import station_parts
-from rplat.safety.tokens import TokenLedger, token_problems
+from rplat.safety.tokens import SPENT, token_problems
 from rplat.safety.watchdog import Watchdog
 from rplat.slots import Identity, LineIO, Robot, Teleop, is_fake
 
@@ -61,7 +61,7 @@ class Step:
     commanded: np.ndarray
     applied: np.ndarray
     clamped: tuple[str, ...]  # words from CLAMPS, empty when applied equals commanded
-    t_ns: int  # when System 0 wrote it to the arm (monotonic); speed limits count from here
+    t_ns: int  # when the write to the arm returned (monotonic ns); the next command's speed limit counts from here
 
 
 def _frozen(a: np.ndarray) -> np.ndarray:
@@ -115,9 +115,10 @@ class System0:
         self._user_event = on_event or (lambda e: None)
         if station_id:
             parts = station_parts(station_id)
-            self.latch, self.ledger = parts.latch, parts.ledger
+            self.latch = parts.latch
         else:
-            self.latch, self.ledger = StopLatch(clock_ns=clock_ns), TokenLedger()
+            self.latch = StopLatch(clock_ns=clock_ns)
+        self.ledger = SPENT  # spent tokens, process wide: no System 0, station or forget_station can drop one
         self.latch.subscribe(self._event)
         self.robot, self.teleop, self.line = robot, teleop, line
         self.limits = limits
@@ -433,15 +434,19 @@ class System0:
                 self._hold(f"write failed: {type(e).__name__}: {e}")
                 raise
             self._prev = a
-            self._prev_ns = t_write  # time spent in fk or force before the write is not speed budget
-            self._watchdog.last_ns = t_write
+            # Speed for the next command counts from when this write returned, never earlier: the robot took it
+            # somewhere inside the call, so the real gap between two receipts is never shorter than the next dt.
+            # Time in fk, force or a slow bus write is never speed budget.
+            done = self._clock_ns()
+            self._prev_ns = done
+            self._watchdog.last_ns = done
             if self.latch.trips != self._trips_at_start:
                 self._end_start(self.latch.last_reason)  # a stop landed during the write: no write after it
             c = self.counts
             c["commands"] += 1
             for k in clamped:
                 c[k] += 1
-            return Step(cmd, a.copy(), tuple(clamped), t_write)
+            return Step(cmd, a.copy(), tuple(clamped), done)
 
     # ------------------------------------------------------------ scene reset, leader arm and line outputs
 
@@ -513,7 +518,7 @@ class System0:
             t_write = self._clock_ns()
             self._write_gate(t_write)  # again, after the leader read
             self._aux_write("leader sync", self.teleop.sync_to, sent)
-            self._leader_prev, self._leader_prev_ns = _frozen(a), t_write
+            self._leader_prev, self._leader_prev_ns = _frozen(a), self._clock_ns()  # after the write returned
             return sent
 
     def line_output(self, signal: str, value: Any) -> None:

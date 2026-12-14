@@ -9,14 +9,15 @@ What System 0 enforces:
 
 - Parts: limits with a mandatory watchdog, fk for a workspace limit, a force reading for a force limit, and for
   a real station its station id and workspace id. Any part missing refuses construction (``SafetyPartMissing``).
-  One stop latch and one start token ledger per station (``station_parts``), shared by every System 0 there.
+  One stop latch per station (``station_parts``), shared by every System 0 there. Spent start tokens are kept
+  process wide (``SPENT``) until they expire, apart from the station registry.
 - Motion gate (``start``): latch clear, arm readable and inside its limits, force under its limit, and for any
   real device a valid start token: right station, not expired, short lived, never used before (ADR 0005).
 - Per command, in order: joint limits, step limit, speed limit (real time between commands, never negative),
   workspace limit through forward kinematics, a final clip to the joint limits, optional force limit. The robot
   gets its own copy, System 0 keeps read-only ones, and the returned ``Step`` holds the caller's own copies.
-  Speed is measured between actual writes: the time stamped is the one read just before each write. The leader arm gets the same
-  joint, step and speed limits.
+  Speed counts from when the previous write returned, so the real gap between two writes reaching the robot is
+  never shorter than the time the limit allows for. The leader arm gets the same joint, step and speed limits.
 - Watchdog: its own thread. No command for ``watchdog_s`` while started means hold.
 - Hold, on the watchdog, an abnormal exit from ``running()``, a bad command or a failed write: the latch is set,
   torque stays on, nothing more is sent. Only a person clears the latch, and motion needs a new start after.
@@ -46,10 +47,10 @@ from rplat.safety.system0 import (
     StopLatched,
     System0,
 )
-from rplat.safety.tokens import MAX_TOKEN_LIFETIME_NS, TokenLedger, token_problems
+from rplat.safety.tokens import MAX_TOKEN_LIFETIME_NS, SPENT, TokenLedger, token_problems
 
 __all__ = [
     "CLAMPS", "GateRefused", "MAX_POSE_AGE_S", "MAX_TOKEN_LIFETIME_NS", "MAX_WATCHDOG_S", "NotAtSafePose",
-    "NotStarted", "SafetyError", "SafetyLimits", "SafetyPartMissing", "StationParts", "Step", "StopLatch", "forget_station", "reset_stations",
+    "NotStarted", "SafetyError", "SafetyLimits", "SafetyPartMissing", "SPENT", "StationParts", "Step", "StopLatch", "forget_station", "reset_stations",
     "StopLatched", "System0", "TokenLedger", "station_latch", "station_parts", "token_problems",
 ]
