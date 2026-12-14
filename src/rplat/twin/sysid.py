@@ -13,7 +13,7 @@ What the result reports, all derived from its own numbers and never stored as a 
 * per parameter a status: ``ok``; ``at_bound`` (the fit stopped on a bound, so the true value may lie beyond it);
   ``collinear`` (its estimate correlates more than ``MAX_CORRELATION`` with another parameter's: the trials only
   fix a combination of the two); ``unidentifiable`` (the trials cannot pin it down: its standard error is above ``MAX_REL_STD_ERR`` of its
-  allowed range, or the trials do not vary it at all).
+  allowed range or ``MAX_REL_VALUE_ERR`` of its own value, or the trials do not vary it at all).
 * ``converged``: the optimizer's own exit status.
 
 A fit with any parameter not ``ok`` or an optimizer that did not converge is not usable: ``apply`` refuses to write it
@@ -44,12 +44,13 @@ from rplat.twin.gates import MAX_TOLERANCE, MIN_CONTACT_SAMPLES, GateError, Gate
 from rplat.twin.scene import Scene, SceneError, check_value
 
 __all__ = ["SysIdError", "SysIdTimeout", "SysIdRefused", "ParamSpec", "SysIdResult", "identify", "apply", "contact_check",
-           "MAX_SECONDS", "MAX_REL_STD_ERR", "MAX_CORRELATION", "AT_BOUND_FRACTION", "SOURCE_TAG", "DIFF_STEP", "RESTARTS"]
+           "MAX_SECONDS", "MAX_REL_STD_ERR", "MAX_REL_VALUE_ERR", "MAX_CORRELATION", "AT_BOUND_FRACTION", "SOURCE_TAG", "DIFF_STEP", "RESTARTS"]
 
 MAX_SECONDS = 300.0
 MAX_CORRELATION = 0.999  # two parameters whose estimates correlate more than this cannot be told apart: collinear
 DIFF_STEP = 0.02  # finite-difference step as a share of a parameter's range; the outcome is only smooth at about this scale
 RESTARTS = 3  # extra fits from seeded random starts; the best cost wins, and their scatter floors the error bars
+MAX_REL_VALUE_ERR = 0.05  # ...and above this share of the fitted value too: two error bars then stay inside 10 percent
 MAX_REL_STD_ERR = 0.10  # a standard error above this share of the allowed range means the trials cannot pin it down
 AT_BOUND_FRACTION = 1e-3  # within this share of the range of a bound counts as on the bound
 SOURCE_TAG = "identified"
@@ -322,7 +323,7 @@ class SysIdResult:
             return "at_bound"  # first: a fit pushed against a bound has a meaningless error bar, and the bound is the news
         if self.max_corr[i] > MAX_CORRELATION:
             return "collinear"  # before the error bar: the cause is the news, and a correlation this high inflates it anyway
-        if not se <= MAX_REL_STD_ERR * p.span:
+        if not (se <= MAX_REL_STD_ERR * p.span and se <= MAX_REL_VALUE_ERR * abs(x)):
             return "unidentifiable"
         return "ok"
 

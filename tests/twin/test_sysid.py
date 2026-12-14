@@ -124,7 +124,7 @@ def test_a_held_out_set_under_the_contact_minimum_is_refused(sim6_scene):
 
 
 def test_a_bad_fit_fails_the_contact_gate(sim6_scene):
-    r, *_ = fit(sim6_scene, real_sim=toy_extra, tolerance=0.002)  # the model cannot explain the real thing
+    r, *_ = fit(sim6_scene, real_sim=toy_extra, tolerance=0.001)  # the model cannot explain the real thing
     assert r.usable and not r.within_tolerance
     with pytest.raises(SysIdRefused, match="over the tolerance"):
         sysid.apply(sim6_scene, r)  # a poor fit is never written into the scene

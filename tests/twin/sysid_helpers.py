@@ -18,7 +18,7 @@ def toy_blind_to_roll(values, trial):
 
 def toy_extra(values, trial):
     """The real thing has a small term the model does not: no value of mass or friction explains it."""
-    return toy(values, trial) + 0.004 * np.sin(9.0 * trial["a"] + 3.0 * trial["b"])
+    return toy(values, trial) + 0.002 * np.sin(9.0 * trial["a"] + 3.0 * trial["b"])
 
 
 def make_trials(n, seed=0):
