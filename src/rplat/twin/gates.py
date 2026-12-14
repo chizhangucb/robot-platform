@@ -35,7 +35,7 @@ from rplat.twin._num import MAX_EXACT_INT, finite, is_number, whole
 from rplat.twin.scene import Scene, base_shapes, check_value
 
 __all__ = ["GATES", "GateError", "GateOrderError", "GateResult", "TwinState", "geometry_gate", "contact_gate", "image_gate",
-           "required", "covers"]
+           "required", "covers", "HAND_WRITTEN", "check_source"]
 
 GATES = ("geometry", "contact", "image")
 MIN_CONTACT_SAMPLES = 5
@@ -58,6 +58,18 @@ METRICS = {"geometry": "max abs error", "contact": "rms residual", "image": "mea
 #: shrink every error toward 0
 IMAGE_DTYPES = (np.dtype(np.uint8), np.dtype(np.uint16))
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+#: where a recorded gate's evidence came from. ``hand-written``: the caller's own file, judged as given (B08's path).
+#: ``sysid:<run id>``: a contact result whose evidence was checked against that saved fit and the scene it made (B09).
+HAND_WRITTEN = "hand-written"
+_SYSID_SOURCE = re.compile(r"sysid:sysid-[0-9a-f]{12}")
+
+
+def check_source(gate: str, source: Any) -> str:
+    """A gate record's evidence source, or GateError: ``hand-written`` for any gate, ``sysid:<run id>`` for contact."""
+    if source == HAND_WRITTEN or (gate == "contact" and isinstance(source, str) and _SYSID_SOURCE.fullmatch(source)):
+        return source
+    raise GateError(f"the {gate} gate's evidence source must be {HAND_WRITTEN!r}"
+                    + (" or sysid:<run id>" if gate == "contact" else "") + f", got {source!r:.60}")
 
 
 def required(gate: str, scene: Scene) -> frozenset[str]:
@@ -344,7 +356,9 @@ def image_gate(scene: Scene, pairs: Mapping[str, tuple[Any, Any]], tolerance: fl
 class TwinState:
     """Which gates a twin has passed, each against one scene digest. Saved next to ``scene.yaml``."""
 
-    results: dict[str, dict[str, Any]] = field(default_factory=dict)  # gate -> {"scene": digest, "result": {...}}
+    #: gate -> {"scene": digest, "result": {...}, "source": where the evidence came from}. A record written before
+    #: sources were kept has no "source"; ``source`` reads it as None and status shows "not recorded".
+    results: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Every entry is rebuilt as a ``GateResult``, so a record whose numbers do not support its pass (a NaN value,
@@ -352,14 +366,23 @@ class TwinState:
         if not isinstance(self.results, dict) or set(self.results) - set(GATES):
             raise GateError("twin state is not a gate record")
         for gate, entry in self.results.items():
-            if not isinstance(entry, dict) or set(entry) != {"scene", "result"} or not isinstance(entry["result"], dict):
+            if not isinstance(entry, dict) or set(entry) - {"source"} != {"scene", "result"} \
+                    or not isinstance(entry["result"], dict):
                 raise GateError(f"twin state: the {gate} entry is not a gate result")
+            if "source" in entry:
+                check_source(gate, entry["source"])
             try:
                 r = GateResult(**entry["result"])
             except TypeError as e:
                 raise GateError(f"twin state: the {gate} entry is not a gate result ({e})") from None
             if r.gate != gate or r.scene_digest != entry["scene"]:
                 raise GateError(f"twin state: the {gate} entry names gate {r.gate!r} or another scene")
+
+    def source(self, gate: str) -> str | None:
+        """Where the recorded ``gate`` result's evidence came from (``HAND_WRITTEN`` or ``sysid:<run id>``); None
+        when no result is recorded or the record predates sources."""
+        r = self.results.get(gate)
+        return r.get("source") if r else None
 
     def passed(self, gate: str, scene_digest: str) -> bool:
         r = self.results.get(gate)
@@ -397,17 +420,20 @@ class TwinState:
                 raise GateOrderError(f"the {gate} gate needs the {earlier} gate passed on this scene first "
                                      f"(order: {', '.join(GATES)})")
 
-    def record(self, result: GateResult, scene_digest: str) -> None:
-        """Keep a result. Refused when an earlier gate has not passed on this scene. A re-run drops every later gate."""
+    def record(self, result: GateResult, scene_digest: str, source: str = HAND_WRITTEN) -> None:
+        """Keep a result and where its evidence came from (``source``: the caller's own file unless it says it was
+        checked against a saved fit). Refused when an earlier gate has not passed on this scene. A re-run drops every
+        later gate."""
         if not isinstance(result, GateResult):
             raise GateError(f"only a GateResult can be recorded, got {type(result).__name__}")
+        check_source(result.gate, source)
         if result.scene_digest != scene_digest:
             raise GateError(f"the {result.gate} result was computed on scene {result.scene_digest[:12]}, "
                             f"not on {scene_digest[:12]}")
         self.can_run(result.gate, scene_digest)
         for later in GATES[GATES.index(result.gate) + 1:]:
             self.results.pop(later, None)
-        self.results[result.gate] = {"scene": scene_digest, "result": asdict(result)}
+        self.results[result.gate] = {"scene": scene_digest, "result": asdict(result), "source": source}
 
     def to_json(self) -> str:
         return json.dumps({"results": self.results}, indent=2, sort_keys=True, allow_nan=False)
