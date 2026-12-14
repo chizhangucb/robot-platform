@@ -141,10 +141,17 @@ def _import(ctx: Any, cfg: Any, root: Path, origin: str | None, rev: str | None,
         raise _refuse(str(e)) from None
     platform = Platform(cfg)
     idx = Index(index or cfg.home / "index")
+    def once() -> None:  # checked first, and again under the index lock right before the switch
+        found = _already(idx, src.origin, src.revision)
+        if found and not reimport:
+            raise ValueError(f"{src.origin}@{src.revision[:19]} is already imported ({len(found)} sessions, e.g. "
+                             f"{found[0]}); pass --reimport to import it again")
+
     before = _already(idx, src.origin, src.revision)
-    if before and not reimport:
-        raise _refuse(f"{src.origin}@{src.revision[:19]} is already imported ({len(before)} sessions, e.g. "
-                      f"{before[0]}); pass --reimport to import it again")
+    try:
+        once()
+    except ValueError as e:
+        raise _refuse(str(e)) from None
     ws = workspace or LOCAL_WORKSPACE_ID
     station, snap = _station_for(platform, ws, src.origin, src.revision, role, src.joints, src.fps, prov["units"])
     target = Target(workspace_id=ws, station_id=station.id, snapshot_id=snap.id, snapshot_digest=snap.digest,
@@ -153,7 +160,7 @@ def _import(ctx: Any, cfg: Any, root: Path, origin: str | None, rev: str | None,
     t0 = time.perf_counter()
     try:
         results = import_sessions(eps, target, prov, idx, nominal_hz=src.fps, group=group, meta=platform.meta,
-                                  report=swept)  # committed by one index switch, or not at all
+                                  report=swept, exclusive=once)  # committed by one index switch, or not at all
     except KeyboardInterrupt:
         new = sorted(set(_already(idx, src.origin, src.revision)) - set(before))  # the index says, not a flag
         typer.echo(f"interrupted after the import was committed: {len(new)} sessions are in the index" if new else

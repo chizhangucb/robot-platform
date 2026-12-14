@@ -359,14 +359,19 @@ def index_and_gate(written: Written, index: Any, *, meta: Any = None) -> Indexed
 
 
 def index_and_gate_all(written: Sequence[Written], index: Any, *, meta: Any = None,
-                       report: list[str] | None = None) -> list[IndexedSession]:
+                       report: list[str] | None = None,
+                       exclusive: Callable[[], None] | None = None) -> list[IndexedSession]:
     """Commit an open import: gate every session, then publish all its rows with the failing episodes flagged
     ``invalid`` in one index switch, the commit point. Then its journal says committed and its lock goes.
 
     ``written`` must be every session of one import this process wrote. Before committing, every other import in the
     raw folder that is neither running nor committed is swept (a named line for each goes in ``report``). All or
     nothing: if anything fails or is interrupted before the switch, the index is unchanged and this import's files are
-    removed; if the switch landed, the import is in, whatever happens after it."""
+    removed; if the switch landed, the import is in, whatever happens after it.
+
+    ``exclusive`` runs under the index lock right before the switch (so nothing lands between it and the switch);
+    an exception from it refuses the import, as above. The command uses it to refuse a second import of the same
+    revision that raced the first past its early check."""
     from rplat.data.gate import gate_session
 
     ids = {w.import_id for w in written}
@@ -396,6 +401,8 @@ def index_and_gate_all(written: Sequence[Written], index: Any, *, meta: Any = No
             for sid, digest in sha.items():
                 if sha256_file(raw / files[sid]) != digest:
                     raise RuntimeError(f"{files[sid]} changed while it was imported")
+            if exclusive is not None:
+                exclusive()
 
         index.publish(builts, invalid=invalid, check=still_mine)  # the commit point
         state = True
@@ -426,11 +433,11 @@ def _published(index: Any, files: Mapping[str, str]) -> bool | None:
 
 
 def import_sessions(episodes: Iterable[SourceEpisode], target: Target, provenance: Mapping[str, Any], index: Any, *,
-                    nominal_hz: float, group: str = "episode", meta: Any = None,
-                    report: list[str] | None = None) -> list[IndexedSession]:
+                    nominal_hz: float, group: str = "episode", meta: Any = None, report: list[str] | None = None,
+                    exclusive: Callable[[], None] | None = None) -> list[IndexedSession]:
     """Write, gate and commit one import: ``write_sessions`` then ``index_and_gate_all``, all or nothing."""
     written = write_sessions(episodes, target, provenance, nominal_hz=nominal_hz, group=group)
     try:
-        return index_and_gate_all(written, index, meta=meta, report=report)
+        return index_and_gate_all(written, index, meta=meta, report=report, exclusive=exclusive)
     finally:
         abandon(written)  # a no-op once committed; drops it if the commit never started

@@ -472,3 +472,60 @@ def test_the_gate_still_flags_through_the_command_in_the_same_step(tmp_path, hom
     idx = Index(home / "index")
     assert code == 1 and all("invalid" in e.validity_flags for e in idx.episodes())
     check_index(idx, home / "sessions")
+
+
+# ---------------------------------------------------------------- self-check: races and old indexes
+
+
+def test_two_imports_of_one_revision_that_both_pass_the_early_check_commit_once(tmp_path, home, monkeypatch):
+    """The 'already imported' check runs again under the index lock right before the switch: an import that raced
+    another past the early checks (both saw nothing) is refused there and leaves nothing."""
+    import rplat.cli.import_ as cmd
+
+    root = write_dataset(tmp_path / "ds", episodes=2, frames=40)
+    assert run("import", "lerobot", root)[0] == 0  # the other import, which won
+    real, calls = cmd._already, []
+
+    def stale_early(idx, origin, revision):  # the early checks ran before the other import committed
+        calls.append(1)
+        return [] if len(calls) <= 2 else real(idx, origin, revision)
+
+    monkeypatch.setattr(cmd, "_already", stale_early)
+    code, out = run("import", "lerobot", root)
+    assert code == 2 and "nothing was imported" in out and "already imported" in out and len(calls) == 3
+    idx = Index(home / "index")
+    assert len(idx.sessions()) == 2 and len(mcaps(home / "sessions")) == 2
+    assert len(idx.rebuild(home / "sessions")) == 2
+
+
+def test_an_index_written_before_generations_reads_and_upgrades_on_its_first_write(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from rplat.data.index import _SCHEMAS, MANIFEST
+
+    raw = tmp_path / "raw"
+    idx = Index(tmp_path / "new")
+    written = write_sessions([ep()], target(raw), PROV, nominal_hz=HZ)
+    index_and_gate_all(written, idx)
+    old = tmp_path / "old"
+    old.mkdir()
+    for t, path in ((t, idx.table_path(t)) for t in ("session", "episode", "stream", "event")):
+        pq.write_table(pa.Table.from_pylist(pq.read_table(path).to_pylist(), schema=_SCHEMAS[t]), old / f"{t}.parquet")
+    legacy = Index(old)
+    assert [s.id for s in legacy.sessions()] == [written[0].session_id] and not (old / MANIFEST).exists()
+    legacy.add_label(written[0].episode_ids[0], "label", "kept")
+    assert (old / MANIFEST).exists() and legacy.episode(written[0].episode_ids[0]).labels == ("kept",)
+    assert (old / "session.parquet").exists()  # unchanged tables keep their old files, named by the manifest
+
+
+def test_one_index_object_shared_by_two_threads_still_serialises_writers(tmp_path):
+    raw = tmp_path / "raw"
+    idx = Index(tmp_path / "index")
+    written = write_sessions([ep()], target(raw), PROV, nominal_hz=HZ)
+    index_and_gate_all(written, idx)
+    e = written[0].episode_ids[0]
+    threads = [threading.Thread(target=lambda k=k: [idx.add_label(e, "label", f"t{k}-{i}") for i in range(15)])
+               for k in range(4)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert len(idx.episode(e).labels) == 60  # no write lost to another's switch

@@ -19,6 +19,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -310,7 +311,7 @@ class Index:
         self.root.mkdir(parents=True, exist_ok=True)
         self.incomplete_imports: dict[str, str] = {}  # session id -> why the last rebuild left it out
         self.swept: list[str] = []  # what the last rebuild swept or rolled forward, one line per import
-        self._depth = 0  # how deep this object holds the writer lock
+        self._held = threading.local()  # how deep this thread holds the writer lock through this object
 
     # ---------------------------------------------------------------- tables
 
@@ -341,20 +342,21 @@ class Index:
     @contextmanager
     def _locked(self) -> Iterator[None]:
         """The writer lock. Reentrant within this object, so a step that already holds it can call one that takes it."""
-        if self._depth:
-            self._depth += 1
+        depth = getattr(self._held, "depth", 0)
+        if depth:
+            self._held.depth = depth + 1
             try:
                 yield
             finally:
-                self._depth -= 1
+                self._held.depth = depth
             return
         with open(self.root / ".lock", "a") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
-            self._depth = 1
+            self._held.depth = 1
             try:
                 yield
             finally:
-                self._depth = 0
+                self._held.depth = 0
                 fcntl.flock(f, fcntl.LOCK_UN)
 
     def snapshot(self, tables: Sequence[str] = TABLES) -> dict[str, list[dict[str, Any]]]:
@@ -387,7 +389,8 @@ class Index:
         """Publish a new generation: the tables in ``changes`` replaced, the rest as they are. Each new table goes in
         a file of its own name and is fsynced; then one rename of the manifest switches every table at once (the
         commit point). Files no generation names any more are removed after. The caller holds the lock."""
-        assert self._depth, "the index lock is held by the caller"
+        if not getattr(self._held, "depth", 0):
+            raise RuntimeError("an index commit needs the writer lock")
         man = self._manifest()
         gen = f"{time.time_ns():x}{secrets.token_hex(4)}"
         for table, rows in changes.items():
