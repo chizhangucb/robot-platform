@@ -1,6 +1,6 @@
 """Round 1 review of B12: every case a reviewer showed failing is a test here.
 
-Rights (ADR 0015), atomic imports, one read, source and units never guessed, lineage through the sink, symlinks,
+Rights (ADR 0016), atomic imports, one read, source and units never guessed, lineage through the sink, symlinks,
 licence conflicts."""
 import hashlib
 
@@ -181,7 +181,7 @@ def test_an_import_that_claims_nothing_is_unknown(tmp_path):
     assert LICENSE_UNKNOWN in idx.episodes()[0].rights.restrictions
 
 
-# ---------------------------------------------------------------- P2: rights are decided in the index (ADR 0015)
+# ---------------------------------------------------------------- P2: rights are decided in the index (ADR 0016)
 
 
 def test_a_person_clears_an_unknown_licence_in_the_index_and_raw_keeps_the_claim(tmp_path):

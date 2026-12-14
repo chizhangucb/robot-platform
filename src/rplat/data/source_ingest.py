@@ -18,7 +18,7 @@ and the dataset checks exactly as captured data does. There is no other path in 
   that is neither running nor committed (``rplat.data.import_journal``).
 - Rights and provenance travel with the session as a ``source_import`` event in the raw file (where the data came
   from, the revision, the licence claimed, the import time, the hash of every source file). That event is the
-  immutable record of what the importer claimed (ADR 0015). The index starts ``Episode.rights`` from it, most
+  immutable record of what the importer claimed (ADR 0016). The index starts ``Episode.rights`` from it, most
   restrictive claim first, and a person's licence label decides from there. Unknown means no export.
 - Lineage. A policy step needs its ``policy_call_id`` and ``chunk_offset``; a source passes them in the frame's
   observations under ``LINEAGE_CALL`` and ``LINEAGE_OFFSET`` (the slot's ``SourceFrame`` is frozen) and the sink

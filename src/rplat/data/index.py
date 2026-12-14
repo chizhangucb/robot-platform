@@ -64,7 +64,7 @@ MULTI_LABELS = ("label", "validity_flag", "allowed_export")  # each one adds
 MANIFEST = "manifest.json"  # names the file of each table in the current generation
 _TABLE_FILE = re.compile(r"^(session|episode|stream|event|label)(-[0-9a-f]+)?\.parquet$")
 _READ_TRIES = 50  # a read that keeps meeting a switch starts again, this many times at most
-RIGHTS_LABELS = ("license",)  # a person's decision about the licence (ADR 0015): the latest wins, a member is required
+RIGHTS_LABELS = ("license",)  # a person's decision about the licence (ADR 0016): the latest wins, a member is required
 
 _S, _I = pa.string(), pa.int64()
 _SCHEMAS: dict[str, pa.Schema] = {
@@ -513,7 +513,7 @@ class Index:
         All or nothing: every file is read first, and one that cannot be read fails the whole rebuild with
         ``RebuildError`` naming each bad file, leaving the old index exactly as it was.
 
-        Imports (ADR 0015). Only a committed import is indexed: its index switch landed (its sessions are in the
+        Imports (ADR 0016). Only a committed import is indexed: its index switch landed (its sessions are in the
         current index) or its raw journal says committed, and every session it names is there with the bytes it
         committed. Its failing episodes get their ``invalid`` labels in the same generation as the episodes. An
         import that is not committed is never indexed; once nothing runs it any more, it is swept after the switch
@@ -630,7 +630,7 @@ class Index:
         episode with no clear licence: the latest one wins and clears ``license_unknown``. It needs ``member_id``, a
         live person member of the episode's workspace holding a role in ``RIGHTS_ROLES``, checked in ``meta`` (the
         workspace member and role store, A13). The raw file keeps what the import claimed, the index holds what was
-        decided, who decided it and when (ADR 0015). The raw file is never touched."""
+        decided, who decided it and when (ADR 0016). The raw file is never touched."""
         if key not in (*SINGLE_LABELS, *MULTI_LABELS, *RIGHTS_LABELS):
             raise ValueError(f"unknown label key {key!r}, expected one of "
                              f"{[*SINGLE_LABELS, *MULTI_LABELS, *RIGHTS_LABELS]}")
@@ -670,7 +670,7 @@ class RightsRefused(ValueError):
     """A licence decision that cannot be recorded: not a clear licence, or not made by a member who may decide."""
 
 
-#: the roles whose holder may decide what an episode's licence is (ADR 0015). A rights decision is a call about the
+#: the roles whose holder may decide what an episode's licence is (ADR 0016). A rights decision is a call about the
 #: workspace's legal position, so it sits with the role that governs the workspace (ADR 0012), not with data work.
 RIGHTS_ROLES = frozenset({"admin"})
 

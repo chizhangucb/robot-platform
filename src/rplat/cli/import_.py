@@ -212,7 +212,7 @@ def _render(d: dict, fetched: Any) -> str:
              "  rights: " + ("recorded; no export is allowed until a person labels one"
                              if d["license"] != "unknown" else
                              "licence UNKNOWN, recorded as such: no export is allowed until a workspace admin labels "
-                             "the licence and then an export (ADR 0015)")]
+                             "the licence and then an export (ADR 0016)")]
     lines.append(f"  source {d['source']} ({d['source_basis']})")
     lines.append(f"  units {d['units']} ({d['units_basis']})")
     for w in d["warnings"]:

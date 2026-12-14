@@ -19,7 +19,7 @@ Rights. The source (hub repo and commit, or directory and a hash of its files), 
 every file read are recorded in ``provenance()``. A missing or unclear licence (``other``, ``unknown``) is passed on
 as ``unknown``, and so is more than one licence: a README list naming two, or a README and ``info.json`` that
 disagree (every value is recorded as stated), and a README front matter that cannot be read. The index then never
-allows an export of those episodes until a person decides (ADR 0015).
+allows an export of those episodes until a person decides (ADR 0016).
 
 One read. Every file is read once into memory; the hash recorded and the bytes parsed are the same buffer, so a file
 that changes during the import cannot be hashed as one thing and imported as another. Symlinked files and folders

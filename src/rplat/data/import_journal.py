@@ -1,4 +1,4 @@
-"""The raw folder's record of imports: which are in flight, which are committed, and sweeping the rest (ADR 0015).
+"""The raw folder's record of imports: which are in flight, which are committed, and sweeping the rest (ADR 0016).
 
 An import writes its sessions into the raw folder before the index lists them, so the raw folder can hold files of
 an import that never committed (an exception, Ctrl-C, a kill, a power cut). This module keeps that safe at every
