@@ -2,7 +2,8 @@
 
 The membership log: recovery, replay, advancing once, late appliers. Changes: a retried change keeps its inputs
 (an iterator is read once), and a removal that loses its commit revokes no agent key.
-``test_same_timestamp_commits_are_exclusive`` is an expected failure: it is the open finding (ADR 0012).
+``test_same_timestamp_commits_are_exclusive`` was the open finding; the commit is now a compare-and-set on the
+``Workspace`` record (ADR 0013), and it passes.
 """
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ from rplat.adapters.login.fake import FakeLogin
 from rplat.adapters.meta.fake import FakeMetaStore
 from rplat.adapters.meta.sqlite import SQLiteStore
 from rplat.api.auth import ENGINEER, OPERATOR, Access, NotFound
-from rplat.api.membership_log import LOG_TYPE, Plan, WorkspaceLog, log_id
+from rplat.api.membership_log import LOG_TYPE, Plan, WorkspaceLog, after
 from rplat.schema import Event, Member, Station, Workspace
 from rplat.schema.ids import new_id
 from rplat.slots import Identity
@@ -25,14 +26,17 @@ def meta(request, tmp_path):
     return FakeMetaStore() if request.param == 'fake' else SQLiteStore(str(tmp_path / 'meta.sqlite'))
 
 
+def pointer(meta, ws_id):
+    """The entry the workspace's commit points at (None once applied)."""
+    return meta.get(Workspace, ws_id).membership_entry
+
+
 def setup(meta):
     ws = meta.put(Workspace(workspace_id=new_id('ws'), name='test'))
     m = meta.put(Member(workspace_id=ws.id, kind='person', display_name='alice', login_subject='alice'))
     return ws, m
 
 
-@pytest.mark.xfail(strict=True, reason="open: the log commit's exclusivity rests on created_at; a true "
-                   "compare-and-set commit needs a pointer on Workspace, a schema addition (ADR 0012)")
 def test_same_timestamp_commits_are_exclusive(meta, monkeypatch):
     ws, m = setup(meta)
     other = meta.reopen()
@@ -71,7 +75,7 @@ def test_sql_plain_insert_is_exclusive(tmp_path):
     from rplat.adapters.meta._sql import Row
     meta = SQLiteStore(str(tmp_path / 'insert.sqlite'))
     ws, _ = setup(meta)
-    entry = Event(id=log_id(ws.id, 1), workspace_id=ws.id, type=LOG_TYPE)
+    entry = Event(id=new_id('ev'), workspace_id=ws.id, type=LOG_TYPE)
     values = meta._db._row(entry)
     with meta.engine.begin() as connection:
         connection.execute(insert(Row).values(**values, version=1))
@@ -90,16 +94,16 @@ def test_recover_unapplied_entry_and_advance_only_once(meta):
     plan.event('member_removed', member_id=m.id)
     assert log.commit(ws.id, v, plan)
     assert meta.get(Member, m.id).login_subject == 'alice'
+    entry = meta.get(Event, pointer(meta, ws.id))
     recovering = WorkspaceLog(meta.reopen())
-    assert recovering.head(ws.id) == v + 1
+    assert recovering.head(ws.id) == after(v)
     assert meta.get(Member, m.id).login_subject is None
     before = [(r.id, meta.get_versioned(type(r), r.id)[1]) for cls in (Member, Event) for r in meta.find(cls)]
-    entry = meta.get(Event, log_id(ws.id, v))
     recovering._apply(ws.id, entry)
     recovering._apply(ws.id, entry)
-    assert recovering.head(ws.id) == v + 1
-    after = [(r.id, meta.get_versioned(type(r), r.id)[1]) for cls in (Member, Event) for r in meta.find(cls)]
-    assert before == after
+    assert recovering.head(ws.id) == after(v)
+    again = [(r.id, meta.get_versioned(type(r), r.id)[1]) for cls in (Member, Event) for r in meta.find(cls)]
+    assert before == again
 
 
 def test_recover_partial_entry_and_late_apply_cannot_undo_newer_entry(meta):
@@ -110,18 +114,19 @@ def test_recover_partial_entry_and_late_apply_cannot_undo_newer_entry(meta):
     created = plan.create(Member(workspace_id=ws.id, kind='person', display_name='bob', login_subject='bob'))
     v = log.head(ws.id)
     assert log.commit(ws.id, v, plan)
+    first = meta.get(Event, pointer(meta, ws.id))
     meta.put_expecting(cur.model_copy(update={'display_name': 'first'}), mv)
     next_log = WorkspaceLog(meta.reopen())
-    assert next_log.head(ws.id) == v + 1
+    assert next_log.head(ws.id) == after(v)
     newer = Plan('newer')
     for ident in (m.id, created.id):
         current, ver = meta.get_versioned(Member, ident)
         newer.set(current, ver, login_subject=None)
-    assert next_log.commit(ws.id, v + 1, newer)
-    assert next_log.head(ws.id) == v + 2
-    log._apply(ws.id, meta.get(Event, log_id(ws.id, v)))
+    assert next_log.commit(ws.id, after(v), newer)
+    assert next_log.head(ws.id) == after(after(v))
+    log._apply(ws.id, first)
     assert all(meta.get(Member, ident).login_subject is None for ident in (m.id, created.id))
-    assert log.head(ws.id) == v + 2
+    assert log.head(ws.id) == after(after(v))
 
 
 @pytest.fixture(params=['fake', 'sqlite'])
@@ -148,15 +153,15 @@ def test_recovery_and_exactly_once_advance(env):
     p.set(m, mv, login_subject=None)
     p.event('member_removed', member_id=m.id)
     assert log.commit(e.ws, v, p)
-    entry = e.m.get(Event, log_id(e.ws, v))
+    entry = e.m.get(Event, pointer(e.m, e.ws))
     # Committer dies before applying; another process opens the same store.
     recovered = WorkspaceLog(e.m.reopen())
-    assert recovered.head(e.ws) == v + 1
+    assert recovered.head(e.ws) == after(v)
     assert e.m.get(Member, e.mid).login_subject is None
     assert len(e.m.find(Event, type='member_removed')) == 1
     recovered._apply(e.ws, entry)
     log._apply(e.ws, entry)
-    assert recovered.head(e.ws) == v + 1
+    assert recovered.head(e.ws) == after(v)
     assert e.m.get_versioned(Member, e.mid)[1] == mv + 1
     assert len(e.m.find(Event, type='member_removed')) == 1
 
@@ -174,10 +179,10 @@ def test_competing_settle_advances_once(env, monkeypatch):
     def cas(record, version):
         if isinstance(record, Workspace) and not ran:
             ran.append(True)
-            assert other.head(e.ws) == v + 1
+            assert other.head(e.ws) == after(v)
         return original(record, version)
     monkeypatch.setattr(e.m, 'put_expecting', cas)
-    assert e.a.log.head(e.ws) == v + 1
+    assert e.a.log.head(e.ws) == after(v)
     assert ran
     assert e.m.get_versioned(Member, e.mid)[1] == mv + 1
 
@@ -250,7 +255,7 @@ def test_stale_update_applier_cannot_restore_removed_member(env, monkeypatch):
             other.remove_member(e.owner, e.ws, e.mid)
         return original(record, version)
     monkeypatch.setattr(e.m, 'put_expecting', cas)
-    assert e.a.log.head(e.ws) == v + 2
+    assert e.a.log.head(e.ws) == after(after(v))
     assert ran
     assert e.m.get(Member, e.mid).login_subject is None
 

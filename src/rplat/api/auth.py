@@ -246,9 +246,11 @@ class Access:
     def _committed(self, ws_id: str, version: int) -> tuple[int, int]:
         """After this ``Access`` committed the change at ``version``: apply it, and keep older reads out of the
         cache. The cache generation before and after."""
+        from rplat.api.membership_log import after
+
         self.log.head(ws_id)
         with self._lock:
-            self._floor[ws_id] = max(self._floor.get(ws_id, 0), version + 1)
+            self._floor[ws_id] = max(self._floor.get(ws_id, 0), after(version))
             return self._gen, self.invalidate()
 
     def invalidate(self) -> int:
@@ -661,6 +663,7 @@ class Access:
         reads the login and the membership fresh, never from a cache, and afterwards reads both again and refuses
         if either moved while it was issued. The caller is the station's own presence check (a button at the
         station): this decides who may, it does not prove where they stand."""
+        from rplat.api.membership_log import after
         from rplat.safety.tokens import MAX_TOKEN_LIFETIME_NS
         from rplat.schema import StartToken
 
@@ -682,7 +685,7 @@ class Access:
 
             def done(v: int) -> Any:
                 again = self.authorize(token, workspace_id, "session:start", fresh=True)
-                if (not self.log.settled(workspace_id, v + 1) or again.member_ids != p.member_ids
+                if (not self.log.settled(workspace_id, after(v)) or again.member_ids != p.member_ids
                         or station_id not in again.start_stations):
                     raise Forbidden("access in this workspace changed while the start token was issued; "
                                     "the token was not given out, ask again")

@@ -1,35 +1,36 @@
-"""One version per workspace that every change of who may do what commits through (ADR 0012).
+"""One version per workspace that every change of who may do what commits through (ADR 0012, ADR 0013).
 
 The meta slot writes one record at a time, and a change of access writes several (members, roles, events). So
 changes do not write directly. Each one commits a plan to a per-workspace log, and the plan is applied after:
 
-- The ``Workspace`` record's row version is the workspace's membership version ``v``. Nothing else rewrites that
-  record (the schema has no field to change on it after creation).
-- A change settles the workspace (below), reads at ``v``, plans its writes, and commits by creating the log entry
-  for ``v``: an ``Event`` whose id is derived from the workspace and ``v``. Creating it is exclusive. Every meta
-  adapter refuses a put that would change a stored record's ``created_at``, so the first commit for ``v`` wins and
-  every other one starts again from its reads. Two changes in one workspace therefore never interleave: the one
-  that commits second read after the first was applied.
-- Settling: whoever finds an entry for the current ``v`` (a reader or a writer, in any process) applies it, then
-  moves ``v`` on with ``put_expecting`` on the ``Workspace`` record. A change interrupted half way is finished by
-  the next caller, and nothing treats a half-applied change as settled.
+- The ``Workspace`` record's row version is the workspace's membership version ``v``, and its
+  ``membership_entry`` names the committed entry not applied yet (None when everything is applied).
+- A change settles the workspace (below), reads at ``v``, and plans its writes. It writes the plan as an ``Event``
+  under a fresh random id, then commits with ``put_expecting`` on the ``Workspace`` record, setting
+  ``membership_entry`` to that id. That is a true compare-and-set: exactly one change wins ``v``; the others get
+  ``StaleVersion``, start again from their reads, and their entries are never applied.
+- Settling: whoever finds ``membership_entry`` set (a reader or a writer, in any process) applies that entry, then
+  sets the field back to None with ``put_expecting``. A winner that dies before applying is finished by the next
+  caller, and nothing treats a half-applied change as settled. Each change moves the version twice.
 - Applying is idempotent. An update names the version its record was read at and lands only on that version (a
-  later version means it was applied already, since only log entries change these records). A create lands only
-  where nothing is stored, with the applier's own ``created_at``, so a late applier cannot overwrite it.
+  later version means it was applied already, since only log entries change these records). New members and roles
+  are written inert by the committer before it commits and turned on by such an update (see ``Plan``); only
+  records nothing changes later (start tokens, events) are created at apply time. Nothing here rests on
+  ``created_at``.
 """
 from __future__ import annotations
 
-import secrets
+import logging
 from typing import Any
 
 LOG_TYPE = "membership_change"
 MAX_SETTLE_STEPS = 10_000
+log = logging.getLogger("rplat.api")
 
 
-def log_id(workspace_id: str, version: int) -> str:
-    from rplat.schema.ids import derived_id
-
-    return derived_id("ev", "membership-log", workspace_id, str(version))
+def after(version: int) -> int:
+    """The settled version right after the change committed at ``version`` (commit, then clear)."""
+    return version + 2
 
 
 def _jsonable(value: Any) -> Any:
@@ -39,29 +40,60 @@ def _jsonable(value: Any) -> Any:
 
 
 class Plan:
-    """The writes of one change, applied after it commits. Built while the change reads; nothing is written yet."""
+    """The writes of one change, applied after it commits. Built while the change reads; nothing is written yet.
+
+    New members and roles are written by the change itself just before it commits (``pre``), in a form that
+    grants nothing: a member with no login subject, a role held by such a member. Applying turns them on with an
+    update guarded by row version, like any other update, so no applier ever creates a record that a later change
+    may have changed since. Only records nothing changes after their creation (start tokens, events) are created
+    when the plan is applied, where a late duplicate writes the same content.
+    """
 
     def __init__(self, op: str):
         self.op = op
+        self.pre: list[Any] = []  # records the committer writes before its commit; inert until applied
         self.writes: list[dict[str, Any]] = []
         self.events: list[dict[str, Any]] = []
+        self._holder: Any = None
 
     def create(self, record: Any) -> Any:
-        """A new record, stored when the plan is applied. Returns it (its id is fixed now)."""
-        body = record.model_dump(mode="json")
-        body.pop("created_at", None)
-        self.writes.append({"kind": record.record_kind(), "id": record.id, "base": None, "record": body})
+        """A new record, live once the plan is applied. Returns it as it will be (its id is fixed now)."""
+        from rplat.schema import Member, Role
+
+        if isinstance(record, Member) and record.login_subject is not None:
+            self.pre.append(record.model_copy(update={"login_subject": None}))
+            self._turn_on(record, login_subject=record.login_subject)
+        elif isinstance(record, Role):
+            if any(isinstance(r, Member) and r.id == record.member_id for r in self.pre):
+                self.pre.append(record)  # held by a member made inert above: on when that member is
+            else:
+                self.pre.append(record.model_copy(update={"member_id": self._inert_holder(record).id}))
+                self._turn_on(record, member_id=record.member_id)
+        else:
+            body = record.model_dump(mode="json")
+            body.pop("created_at", None)
+            self.writes.append({"kind": record.record_kind(), "id": record.id, "base": None, "record": body})
         return record
+
+    def _inert_holder(self, role: Any) -> Any:
+        """A member that is never live, to hold new roles for existing members until the plan is applied."""
+        from rplat.schema import Member
+
+        if self._holder is None:
+            self._holder = Member(workspace_id=role.workspace_id, kind="person", display_name="pending grant")
+            self.pre.append(self._holder)
+        return self._holder
+
+    def _turn_on(self, record: Any, **fields: Any) -> None:
+        self.writes.append({"kind": record.record_kind(), "id": record.id, "base": "pre",
+                            "set": {k: _jsonable(v) for k, v in fields.items()}})
 
     def set(self, record: Any, version: int, **fields: Any) -> None:
         """Change ``fields`` of ``record``, read at row ``version``. Two changes to one record merge."""
         fields = {k: _jsonable(v) for k, v in fields.items()}
         for w in self.writes:
             if w["kind"] == record.record_kind() and w["id"] == record.id:
-                if w["base"] is None:
-                    w["record"].update(fields)
-                else:
-                    w["set"].update(fields)
+                (w["record"] if w["base"] is None else w["set"]).update(fields)
                 return
         self.writes.append({"kind": record.record_kind(), "id": record.id, "base": version, "set": fields})
 
@@ -92,37 +124,57 @@ class WorkspaceLog:
 
         for _ in range(MAX_SETTLE_STEPS):
             ws, v = self.meta.get_versioned(Workspace, workspace_id)
-            entry = self.meta.try_get(Event, log_id(workspace_id, v))
-            if entry is None:
+            if ws.membership_entry is None:
                 return v
+            entry = self.meta.get(Event, ws.membership_entry)  # written before the pointer, so it is there
             self._apply(workspace_id, entry)
+            self._mark(entry, applied=v)
             try:
-                self.meta.put_expecting(ws, v)
+                self.meta.put_expecting(ws.model_copy(update={"membership_entry": None}), v)
             except StaleVersion:
-                pass  # another caller moved it on first
+                pass  # another caller cleared it first
         raise RuntimeError(f"workspace {workspace_id}: membership log did not settle")
 
     def settled(self, workspace_id: str, version: int) -> bool:
         """Whether ``version`` is still the workspace's version, with nothing committed on top of it."""
-        from rplat.schema import Event, Workspace
+        from rplat.schema import Workspace
 
-        _, v = self.meta.get_versioned(Workspace, workspace_id)
-        return v == version and self.meta.try_get(Event, log_id(workspace_id, version)) is None
+        ws, v = self.meta.get_versioned(Workspace, workspace_id)
+        return v == version and ws.membership_entry is None
 
     def commit(self, workspace_id: str, version: int, plan: Plan) -> bool:
         """Commit ``plan`` as the change at ``version``. False when another change took that version first."""
+        from rplat.schema import Event, Workspace
+        from rplat.schema.ids import new_id
+        from rplat.store.integrity import StaleVersion
+
+        ws, v = self.meta.get_versioned(Workspace, workspace_id)
+        if v != version or ws.membership_entry is not None:
+            return False
+        kinds = _kinds()
+        for record in plan.pre:  # fresh ids only this change writes: inert until the plan is applied
+            self.meta.put(record)
+        for w in plan.writes:
+            if w["base"] == "pre":
+                w["base"] = self.meta.get_versioned(kinds[w["kind"]], w["id"])[1]
+        entry = self.meta.put(Event(id=new_id("ev"), workspace_id=workspace_id, type=LOG_TYPE,
+                                    data={"version": version, "op": plan.op, "writes": plan.writes,
+                                          "events": plan.events}))
+        try:
+            self.meta.put_expecting(ws.model_copy(update={"membership_entry": entry.id}), version)
+        except StaleVersion:
+            self._mark(entry, lost=True)
+            return False
+        return True
+
+    def _mark(self, entry: Any, **flags: Any) -> None:
+        """Note on an entry what became of it (audit only: nothing reads these to decide anything)."""
         from rplat.schema import Event
 
-        nonce = secrets.token_hex(8)
-        entry = Event(id=log_id(workspace_id, version), workspace_id=workspace_id, type=LOG_TYPE,
-                      data={"version": version, "nonce": nonce, "op": plan.op, "writes": plan.writes,
-                            "events": plan.events})
         try:
-            self.meta.put(entry)
-        except ValueError:
-            return False  # stored already, by the change that won this version
-        got = self.meta.try_get(Event, entry.id)
-        return got is not None and got.data.get("nonce") == nonce
+            self.meta.update(Event, entry.id, data={**entry.data, **flags})
+        except Exception:  # noqa: BLE001 (best effort: the pointer, not this note, decides what is applied)
+            log.warning("could not mark membership log entry %s", entry.id, exc_info=True)
 
     def _apply(self, workspace_id: str, entry: Any) -> None:
         from rplat.schema import Event
