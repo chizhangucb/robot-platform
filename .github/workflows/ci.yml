@@ -25,7 +25,7 @@ jobs:
       - run: uv run ruff check .
       - run: uv run pytest
       - name: Em dash lint on commit messages
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && !cancelled()
         run: >
           uv run python tests/rules/commit_messages.py
           ${{ github.event.pull_request.base.sha }}
