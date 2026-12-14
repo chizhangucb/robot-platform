@@ -36,7 +36,8 @@ create table if not exists links (
     path         varchar(200) not null,
     primary key (src_id, dst_id)
 );
-create index if not exists ix_links_dst_id       on links (dst_id);
+-- covers the impact query: dst_id first, then every column it returns
+create index if not exists ix_links_dst          on links (dst_id, workspace_id, src_kind, src_id, path);
 create index if not exists ix_links_workspace_id on links (workspace_id);
 
 create table if not exists blob_ledger_stores (

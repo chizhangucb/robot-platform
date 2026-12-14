@@ -4,8 +4,13 @@ of them is built, so discovery never pulls in SQLAlchemy.
 Records are stored as JSON in a single ``records`` table keyed by (kind, id), with the common filter fields
 promoted to indexed columns. ``find`` filters on any field.
 
-- Every row has a ``version``. A change to a stored row is a compare-and-set on it (``UPDATE ... WHERE version =
-  <the one read>``), so two writers in two processes cannot both win on a stale read: the loser reads again.
+- Every row has a ``version``, and every change to it is a compare-and-set (``UPDATE ... WHERE version = <the
+  one read>``). ``update`` reads again and re-applies its own fields when it loses, so two simultaneous updates
+  both land. A plain ``put`` writes the whole record it is given: it checks identity and frozen fields against
+  what is stored, but it is last writer wins, so it can overwrite another process's change to a field. Change
+  fields with ``update``; to replace a whole record you read, use ``get_versioned`` then ``put_expecting``, which
+  refuses (``StaleVersion``) when the row moved since that read.
+- A record cannot name a record of another workspace (checked on every put and update).
 - ``links`` holds every id a record names, written in the same transaction as the record, for the lineage and
   impact queries (``rplat.store.lineage``).
 - ``chain`` is a task or recipe's ``key#version``. A unique index on it makes one v1 per key and one record per
@@ -38,7 +43,17 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 
 from rplat.schema import Record, WriteOnce
 from rplat.schema.base import to_utc
-from rplat.store.integrity import chain_key, chain_problem, duplicate_message, frozen_changes, frozen_message, refs_of
+from rplat.store.integrity import (
+    StaleVersion,
+    chain_key,
+    chain_problem,
+    duplicate_message,
+    foreign_message,
+    frozen_changes,
+    frozen_message,
+    refs_by_kind,
+    refs_of,
+)
 
 Base = declarative_base()
 
@@ -92,10 +107,15 @@ class Link(Base):
 
     __tablename__ = "links"
     src_id = Column(String(40), primary_key=True)
-    dst_id = Column(String(40), primary_key=True, index=True)
+    dst_id = Column(String(40), primary_key=True)
     src_kind = Column(String(40), nullable=False)
-    workspace_id = Column(String(40), nullable=False, index=True)
+    workspace_id = Column(String(40), nullable=False)
     path = Column(String(200), nullable=False)
+
+
+# covers the impact query: dst_id first, then everything it returns
+Index("ix_links_dst", Link.dst_id, Link.workspace_id, Link.src_kind, Link.src_id, Link.path)
+Index("ix_links_workspace_id", Link.workspace_id)
 
 
 _ATTEMPTS = 60  # a compare-and-set that loses retries from a fresh read; this many losses in a row is a bug
@@ -117,6 +137,9 @@ class SQLRecords:
             raise RuntimeError("this database has a records table from an older rplat (no version column): "
                                "use a fresh SQLite file or a fresh Postgres schema (supabase/migrations)")
         self.Session = sessionmaker(self.engine, future=True)
+        # names the database (and Postgres schema) this store writes to; an in-memory SQLite has its own
+        mem = f"|{id(self.engine)}" if url in ("sqlite://", "sqlite:///:memory:") else ""
+        self.key = f"{self.engine.url.render_as_string(hide_password=True)}|{(connect_args or {}).get('options', '')}{mem}"
         # one SQLite connection per process is shared by threads; a server database needs no such lock
         self._lock: Any = threading.RLock() if self._sqlite else contextlib.nullcontext()
 
@@ -136,13 +159,37 @@ class SQLRecords:
         if links:
             s.execute(insert(Link), links)
 
+    def _check_refs(self, record: Record) -> None:
+        """Refuse a record that names a record stored in another workspace."""
+        with self.Session() as s:
+            for kind, ids in refs_by_kind(record).items():
+                for dst, ws in s.execute(select(Row.id, Row.workspace_id).where(Row.kind == kind, Row.id.in_(ids))):
+                    if ws != record.workspace_id:
+                        raise ValueError(foreign_message(record, dst))
+
     def put(self, record: Record) -> Record:
+        self._check_refs(record)
         row = self._row(record)
         if isinstance(record, WriteOnce):
             return self._put_write_once(record, row)
         return self._put_mutable(record, row)
 
-    def _put_mutable(self, record: Record, row: dict[str, Any]) -> Record:
+    def get_versioned(self, cls: type[Record], id: str) -> tuple[Record, int]:
+        """The record and the row version it was read at, for ``put_expecting``."""
+        with self.Session() as s:
+            row = s.get(Row, (cls.record_kind(), id))
+            if row is None:
+                raise KeyError(f"{cls.record_kind()} {id} not found")
+            return cls.model_validate_json(row.body), int(row.version)
+
+    def put_expecting(self, record: Record, version: int) -> Record:
+        """Replace a stored mutable record only if its row is still at ``version``. ``StaleVersion`` if not."""
+        if isinstance(record, WriteOnce):
+            raise TypeError(f"{record.record_kind()} is write-once: it has no versions to expect")
+        self._check_refs(record)
+        return self._put_mutable(record, self._row(record), expect=version)
+
+    def _put_mutable(self, record: Record, row: dict[str, Any], expect: int | None = None) -> Record:
         """Read the stored row, check identity and frozen fields, then write it back only if its version is still
         the one read (compare-and-set). A different writer winning in between sends this one round again; a new
         row is a plain INSERT where the primary key decides."""
@@ -154,6 +201,8 @@ class SQLRecords:
                     cur = s.execute(select(Row.body, Row.version).where(
                         Row.kind == row["kind"], Row.id == row["id"])).first()
                     if cur is None:
+                        if expect is not None:
+                            raise KeyError(f"{row['kind']} {row['id']} not found")
                         s.add(Row(**row, version=1))
                         s.flush()
                         self._set_links(s, record)
@@ -163,9 +212,14 @@ class SQLRecords:
                         raise ValueError(f"{row['kind']} {row['id']}: a put cannot change workspace_id or created_at")
                     if bad := frozen_changes(stored, record):
                         raise ValueError(frozen_message(record, bad))
+                    if expect is not None and cur.version != expect:
+                        raise StaleVersion(f"{row['kind']} {row['id']} changed since it was read "
+                                           f"(version {cur.version}, expected {expect})")
                     if self._cas(s, row["kind"], row["id"], cur.version, changes):
                         self._set_links(s, record)
                         return record
+                    if expect is not None:
+                        raise StaleVersion(f"{row['kind']} {row['id']} changed since it was read")
             except IntegrityError:
                 continue  # another writer inserted first: read what it wrote
         raise RuntimeError(f"{row['kind']} {row['id']}: could not write after {_ATTEMPTS} tries")
@@ -240,6 +294,7 @@ class SQLRecords:
                     raise KeyError(f"{cls.record_kind()} {id} not found")
                 new = cls.model_validate_json(cur.body).model_copy(update=fields)
                 new = cls.model_validate(new.model_dump())  # re-validate
+                self._check_refs(new)
                 changes = {k: v for k, v in self._row(new).items()
                            if k not in ("kind", "id", "workspace_id", "created_at")}
                 if self._cas(s, cls.record_kind(), id, cur.version, changes):
@@ -259,7 +314,8 @@ class SQLRecords:
         return sorted(rows, key=lambda r: (r[0], r[1]))
 
     def referrers_many(self, dst_ids: list[str], workspace_id: str | None = None) -> list[tuple[str, str, str, str]]:
-        """``(dst id, kind, id, field path)`` for every record naming any of ``dst_ids``: one query per 500 ids."""
+        """``(dst id, kind, id, field path)`` for every record naming any of ``dst_ids``: one query per 500 ids,
+        answered from the covering index ``ix_links_dst`` without reading the table."""
         out: list[tuple[str, str, str, str]] = []
         with self.Session() as s:
             for i in range(0, len(dst_ids), 500):
@@ -267,13 +323,13 @@ class SQLRecords:
                     Link.dst_id.in_(dst_ids[i:i + 500]))
                 if workspace_id is not None:
                     q = q.where(Link.workspace_id == workspace_id)
-                out += [(d, k, i_, p) for d, k, i_, p in s.execute(q)]
+                out += [tuple(r) for r in s.execute(q)]
         return sorted(out)
 
     def spent_tokens(self) -> Any:
         from rplat.adapters.meta._spent import SQLSpentTokens
 
-        return SQLSpentTokens(self.engine)
+        return SQLSpentTokens(self.engine, self.key)
 
 
 def _get(obj: Any, dotted: str) -> Any:

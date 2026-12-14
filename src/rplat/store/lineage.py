@@ -42,45 +42,41 @@ def _kind(id: str) -> str:
     return cls.record_kind() if cls else "?"
 
 
-def lineage(store: ScopedStore, id: str, max_depth: int = 50) -> list[Node]:
-    """The record and everything it names, depth first, each once. ``KeyError`` if ``id`` is not stored here."""
-    root = _load(store, id)
-    if root is None:
+def lineage(store: ScopedStore, id: str) -> list[Node]:
+    """The record and everything it names, depth first, each once, however long the chains are. ``KeyError`` if
+    ``id`` is not stored here."""
+    if _load(store, id) is None:
         raise KeyError(f"{id} not found in workspace {store.workspace_id}")
-    out = [Node(id, _kind(id), 0, None, "", True)]
-    seen = {id}
-
-    def walk(rec: Record, depth: int) -> None:
-        if depth >= max_depth:
-            return
-        for dst, path in refs_of(rec).items():
-            if dst in seen:
-                continue
-            seen.add(dst)
-            nxt = _load(store, dst)
-            out.append(Node(dst, _kind(dst), depth + 1, rec.id, path, nxt is not None))
-            if nxt is not None:
-                walk(nxt, depth + 1)
-
-    walk(root, 0)
+    out: list[Node] = []
+    seen: set[str] = set()
+    todo = [(id, None, "", 0)]  # a stack, not recursion: a long chain must not hit Python's limit
+    while todo:
+        cur, parent, via, depth = todo.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        rec = _load(store, cur)
+        out.append(Node(cur, _kind(cur), depth, parent, via, rec is not None))
+        if rec is not None:
+            todo.extend((dst, cur, path, depth + 1) for dst, path in reversed(list(refs_of(rec).items())))
     return out
 
 
-def impact(store: ScopedStore, id: str, max_depth: int = 50) -> list[Node]:
-    """Every record that names ``id``, and every record that names those, breadth first, each once. Empty when
-    nothing depends on it. The record itself need not be stored (a dependent may name one that was lost)."""
-    out = []
+def impact(store: ScopedStore, id: str) -> list[Node]:
+    """Every record that names ``id``, and every record that names those, breadth first, each once, until
+    nothing new is found. Empty when nothing depends on it. The record itself need not be stored."""
+    out: list[Node] = []
     seen = {id}
     level = [id]
-    for depth in range(1, max_depth + 1):
+    depth = 0
+    while level:
+        depth += 1
         nxt = []
         for dst, kind, src, path in store.referrers_many(level):  # one query per level, not per record
             if src not in seen:
                 seen.add(src)
                 out.append(Node(src, kind, depth, dst, path, True))
                 nxt.append(src)
-        if not nxt:
-            break
         level = nxt
     return out
 

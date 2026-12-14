@@ -23,8 +23,15 @@ class TokenLedger:
     def bind(self, durable: Any) -> None:
         """Also keep spent tokens in ``durable`` (``is_spent(id)``, ``spend(id, expires_ns, now_ns) -> bool``, as
         the meta store's ``spent_tokens()``), so another process or a restart sees them. Memory is still checked
-        first. A ``durable`` that raises makes ``consume`` raise: no start on a store that cannot be read."""
-        self._durable = durable
+        first. A ``durable`` that raises makes ``consume`` raise: no start on a store that cannot be read.
+        One store per process: binding a different one (its ``key`` differs) while bound raises, so an existing
+        System 0 cannot end up recording spent tokens somewhere else. ``unbind`` first to change it."""
+        with self._lock:
+            if self._durable is not None and getattr(self._durable, "key", id(self._durable)) != getattr(
+                    durable, "key", id(durable)):
+                raise RuntimeError("spent start tokens are already kept in another store in this process; "
+                                   "one process uses one meta store for them")
+            self._durable = durable
 
     def unbind(self) -> None:
         self._durable = None

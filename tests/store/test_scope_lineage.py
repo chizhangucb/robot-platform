@@ -90,9 +90,11 @@ def test_scoping_rules():
 
 
 def test_lineage_and_impact_cannot_cross_workspaces(meta):
-    # a record of another workspace that names this workspace's site
-    site = of(Site)
+    # a record of another workspace that names a site of this one (it was written before the site existed: the
+    # store refuses such a reference once the target is there, so this is the only way one gets in)
+    site = Site(workspace_id=WS, name="late")
     theirs = meta.put(Station(workspace_id=OTHER, name="theirs", site_id=site.id))
+    meta.put(site)
     mine = scoped(meta, WS)
     assert theirs.id not in {n.id for n in impact(mine, site.id)}  # not listed as a dependent
     other = scoped(meta, OTHER)
@@ -223,25 +225,76 @@ def test_rplat_lineage_impact_and_errors(tmp_path, monkeypatch):
     assert CliRunner().invoke(build_app(), ["lineage", snap.id, "--workspace", WS]).exit_code == 0
 
 
+# ---- long chains ----
+
+
+def test_lineage_and_impact_walk_a_52_version_chain_to_the_end(meta):
+    from rplat.schema import Task
+
+    ws = new_id("ws")
+    chain = []
+    for i in range(52):
+        chain.append(meta.put(Task(workspace_id=ws, key="chain", name="chain", success_criteria="done",
+                                   version=i + 1, previous_id=chain[-1].id if chain else None)))
+    s = scoped(meta, ws)
+    assert len(lineage(s, chain[-1].id)) == 52
+    assert len(impact(s, chain[0].id)) == 51
+
+
+def test_a_chain_beyond_the_python_recursion_limit(tmp_path):
+    from rplat.schema import Task
+
+    m = FakeMetaStore()
+    ws, prev = new_id("ws"), None
+    for i in range(1500):
+        prev = m.put(Task(workspace_id=ws, key="long", name="long", success_criteria="done", version=i + 1,
+                          previous_id=prev.id if prev else None))
+    assert len(lineage(scoped(m, ws), prev.id)) == 1500
+
+
 # ---- speed ----
 
 
-def test_lineage_over_10000_records_is_fast(tmp_path):
-    """Perf: a lineage and an impact query in a SQLite store of 10,000 records. Fails above 200 ms."""
+def _linked_graph(m, sessions=200, per_session=10):
+    """About 9,000 records that all name each other the way a real run does: sessions on the snapshot, episodes in
+    sessions on the checkpoint and plan, policy calls in episodes, trials on episodes."""
+    from rplat.schema import PolicyCall, Trial
+
+    def clone(r, **kw):
+        return type(r).model_validate({**r.model_dump(), "id": new_id(type(r).PREFIX), **kw})
+
+    ses0, ep0, pc0, tr0 = of(Session), of(Episode), of(PolicyCall), of(Trial)
+    n, eps = 0, []
+    for _ in range(sessions):
+        ses = m.put(clone(ses0))
+        for i in range(per_session):
+            ep = m.put(clone(ep0, session_id=ses.id, index=i))
+            eps.append(ep)
+            for _ in range(3):
+                m.put(clone(pc0, session_id=ses.id, episode_id=ep.id))
+                n += 1
+            n += 1
+        n += 1
+    for i, ep in enumerate(eps[:1000]):
+        m.put(clone(tr0, index=i + 1, episode_id=ep.id))
+        n += 1
+    return n
+
+
+def test_lineage_and_impact_over_a_linked_graph_of_9000_records_are_fast(tmp_path):
+    """Perf: a lineage and the impact of the snapshot (every session, episode, call and trial hangs off it) in a
+    SQLite store of about 9,000 records that all name each other. Fails above 200 ms."""
+    from rplat.schema import Trial
+
     m = SQLiteStore(str(tmp_path / "big.sqlite"))
     for r in EXAMPLES:
         m.put(r)
-    site = of(Site)
-    from rplat.schema import Event
-
-    for i in range(10_000):  # 10,000 events; every 50th names the site, the rest name nothing
-        m.put(Event(workspace_id=WS, type="tick", data={"n": i, **({"site_id": site.id} if i % 50 == 0 else {})}))
+    total = _linked_graph(m) + len(EXAMPLES)
     s = scoped(m, WS)
-    trial = of(Trial)
     t = time.perf_counter()
-    chain = lineage(s, trial.id)
-    deps = impact(s, site.id)
+    chain = lineage(s, of(Trial).id)
+    deps = impact(s, of(StationSnapshot).id)
     took = time.perf_counter() - t
-    print(f"lineage + impact over {len(m.all(Event)) + len(EXAMPLES)} records: {took * 1000:.1f} ms")
-    assert len(deps) >= 200 and len(chain) > 5  # 200 events plus what depends on the site's station
+    print(f"lineage + impact over {total} linked records: {took * 1000:.1f} ms ({len(deps)} dependents)")
+    assert total > 9000 and len(deps) > 5000 and len(chain) > 5
     assert took < 0.2

@@ -9,20 +9,29 @@ A database that cannot be reached when a token is spent raises, so the start doe
 """
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from rplat.safety.tokens import SPENT, TokenLedger
+
+log = logging.getLogger(__name__)
 
 
 def bind_spent_tokens(meta: Any, ledger: TokenLedger = SPENT) -> bool:
     """Back ``ledger`` (the process-wide ``SPENT`` by default) with ``meta``'s table of spent tokens.
 
-    Returns False and binds nothing for a meta store without one, or an in-memory fake (a fake's tokens would
-    leak from one test into the next; a test that wants them passes the fake's own ``spent_tokens()`` to
-    ``ledger.bind``).
+    One store per process: the first ``Platform`` to bind wins, and a later one on a different database leaves the
+    binding alone (a warning is logged), so a System 0 already running keeps recording spent tokens where it
+    started. Returns True when ``ledger`` is bound to ``meta``'s database afterwards. False, binding nothing, for
+    a meta store without a table of spent tokens, or an in-memory fake (a fake's tokens would leak from one test
+    into the next; a test that wants them passes the fake's own ``spent_tokens()`` to ``ledger.bind``).
     """
     make = getattr(meta, "spent_tokens", None)
     if make is None or getattr(type(meta), "FAKE", False):
         return False
-    ledger.bind(make())
+    try:
+        ledger.bind(make())
+    except RuntimeError as e:
+        log.warning("%s", e)
+        return False
     return True

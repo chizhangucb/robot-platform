@@ -43,8 +43,11 @@ def test_expired_tokens_are_forgotten(tmp_path):
     a, _ = sqlite_pair(tmp_path)
     led = TokenLedger()
     led.bind(a)
+    from rplat.adapters.meta._spent import PRUNE_MARGIN_NS
+
     assert led.consume("tok_old", NOW + 10, NOW)
-    assert led.consume("tok_new", NOW + 500, NOW + 100)  # the old one's expiry has passed: pruned
+    later = NOW + 10 + PRUNE_MARGIN_NS + 1
+    assert led.consume("tok_new", later + 500, later)  # the old one expired over the margin ago: pruned
     assert not a.is_spent("tok_old") and a.is_spent("tok_new")
 
 
@@ -100,3 +103,66 @@ def test_platform_binds_the_process_ledger(tmp_path):
     Platform.ephemeral(tmp_path / "home")
     assert SPENT.consume("tok_plat", NOW + 60, NOW)
     assert SPENT._durable is not None and SPENT._durable.is_spent("tok_plat")
+
+
+def test_a_second_platform_does_not_redirect_the_token_store(tmp_path, caplog):
+    """Two Platforms in one process: the first keeps the binding, so a System 0 already running keeps recording
+    spent tokens in the database it started with."""
+    import time
+
+    from rplat.adapters.robot.fake import FakeArm
+    from rplat.platform import Platform
+    from rplat.safety import SafetyLimits, System0, reset_stations
+    from rplat.schema import StartToken
+
+    reset_stations()
+    first = Platform.ephemeral(tmp_path / "first")
+    robot = FakeArm()
+    robot.connect()
+    ws, station = new_id("ws"), new_id("sta")
+    system = System0(robot, SafetyLimits.from_equipment(robot.equipment(), watchdog_s=2),
+                     workspace_id=ws, station_id=station)
+    with caplog.at_level("WARNING"):
+        second = Platform.ephemeral(tmp_path / "second")
+    assert "already kept in another store" in caplog.text
+    now = time.time_ns()
+    token = StartToken(workspace_id=ws, station_id=station, member_id=new_id("mem"), method="station_button",
+                       issued_at_ns=now, expires_at_ns=now + 60_000_000_000)
+    try:
+        system.start(token)
+        assert first.meta.spent_tokens().is_spent(token.id)
+        assert not second.meta.spent_tokens().is_spent(token.id)
+        # a new process on the first platform's database cannot replay it
+        prog = ("import sys\nfrom rplat.adapters.meta.sqlite import SQLiteStore\nfrom rplat.safety.tokens import SPENT\n"
+                "from rplat.store.spent import bind_spent_tokens\nbind_spent_tokens(SQLiteStore(sys.argv[1]))\n"
+                "print(SPENT.consume(sys.argv[2], int(sys.argv[3]), 10**12))")
+        out = subprocess.run([sys.executable, "-c", prog, first.meta.path, token.id, str(token.expires_at_ns)],
+                             check=True, capture_output=True, text=True).stdout.strip()
+        assert out == "False"
+    finally:
+        system.stop()
+        reset_stations()
+
+
+def test_binding_the_same_database_again_is_fine_and_another_is_refused(tmp_path):
+    led = TokenLedger()
+    a = SQLiteStore(str(tmp_path / "a.sqlite"))
+    led.bind(a.spent_tokens())
+    led.bind(a.reopen().spent_tokens())  # the same database through another store object
+    with pytest.raises(RuntimeError, match="another store"):
+        led.bind(SQLiteStore(str(tmp_path / "b.sqlite")).spent_tokens())
+    with pytest.raises(RuntimeError, match="another store"):
+        led.bind(FakeMetaStore().spent_tokens())
+    led.unbind()
+    led.bind(FakeMetaStore().spent_tokens())  # after an unbind it may change
+
+
+def test_a_clock_far_ahead_cannot_prune_live_tokens(tmp_path):
+    from rplat.adapters.meta._spent import PRUNE_MARGIN_NS
+
+    a, b = sqlite_pair(tmp_path)
+    assert a.spend("tok_live", NOW + 60, NOW)  # live for another minute by every honest clock
+    assert b.spend("tok_ahead", NOW + 120 + 10 * 60 * 10**9, NOW + 10 * 60 * 10**9)  # a station 10 minutes ahead
+    assert a.is_spent("tok_live")
+    assert b.spend("tok_late", NOW + 10, NOW + PRUNE_MARGIN_NS + 100)  # only an hour past expiry is forgotten
+    assert not a.is_spent("tok_live") and a.is_spent("tok_ahead")

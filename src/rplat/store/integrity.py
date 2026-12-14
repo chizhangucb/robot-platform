@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from rplat.schema import Record, is_id
+from rplat.schema import ALL_RECORDS, Record, is_id
 
 #: fields that name the record itself or its workspace, not something it depends on
 _NOT_REFS = frozenset({"id", "workspace_id"})
@@ -78,3 +78,30 @@ def refs_of(record: Record) -> dict[str, str]:
         if name not in _NOT_REFS:
             walk(getattr(record, name), name)
     return out
+
+
+_BY_PREFIX: dict[str, type[Record]] = {c.PREFIX: c for c in ALL_RECORDS}
+
+
+def kind_of_id(id: str) -> str | None:
+    """The record kind an id's prefix names, or None."""
+    cls = _BY_PREFIX.get(id.split("_", 1)[0]) if is_id(id) else None
+    return cls.record_kind() if cls else None
+
+
+def refs_by_kind(record: Record) -> dict[str, list[str]]:
+    """The ids the record names, grouped by the kind their prefix names."""
+    out: dict[str, list[str]] = {}
+    for dst in refs_of(record):
+        if (k := kind_of_id(dst)) is not None:
+            out.setdefault(k, []).append(dst)
+    return out
+
+
+def foreign_message(record: Record, dst: str) -> str:
+    return (f"{record.record_kind()} {record.id}: {refs_of(record)[dst]} names {dst}, which is in another "
+            f"workspace than {record.workspace_id}")
+
+
+class StaleVersion(ValueError):
+    """A put that expected the stored record at one version found it at another: someone changed it since."""

@@ -62,6 +62,20 @@ class ScopedStore:
         self.get(cls, id)  # KeyError for another workspace's record
         return self.store.update(cls, id, **fields)
 
+    def get_versioned(self, cls: type[R], id: str) -> tuple[R, int]:
+        """The record and the version it was read at (for ``put_expecting``); the stores that keep versions."""
+        rec, version = self.store.get_versioned(cls, id)
+        if rec.workspace_id != self.workspace_id:
+            raise KeyError(f"{cls.record_kind()} {id} not found")
+        return rec, version
+
+    def put_expecting(self, record: R, version: int) -> R:
+        """Replace a stored record only if it is still at ``version``; ``StaleVersion`` if it changed since."""
+        if record.workspace_id != self.workspace_id:
+            raise WorkspaceMismatch(f"{record.record_kind()} {record.id} is in workspace {record.workspace_id}, "
+                                    f"this store is scoped to {self.workspace_id}")
+        return self.store.put_expecting(record, version)
+
     def referrers(self, dst_id: str) -> list[tuple[str, str, str]]:
         """``(kind, id, field path)`` of every record in this workspace that names ``dst_id``."""
         fast = getattr(self.store, "referrers", None)

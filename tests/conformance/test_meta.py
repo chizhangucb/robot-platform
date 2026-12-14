@@ -419,7 +419,7 @@ def test_a_chain_cannot_follow_another_key_or_workspace(adapter):
     with pytest.raises(ValueError, match="no gaps"):
         adapter.put(_task("b", 2, a1))  # names another key's v1
     ws2 = new_id("ws")
-    with pytest.raises(ValueError, match="previous version"):
+    with pytest.raises(ValueError, match="another workspace"):
         adapter.put(_task("a", 2, a1, ws=ws2))  # names a version in another workspace
     assert adapter.put(_task("a", ws=ws2)).version == 1  # each workspace has its own v1
 
@@ -454,3 +454,87 @@ def test_stampede_of_v1s_has_one_winner(adapter, round_):
     assert not [o for o in out if isinstance(o, tuple)], out
     assert sum(o == "ok" for o in out) == 1, out
     assert len(adapter.find(Task, key=f"race{round_}")) == 1
+
+
+# ---- references never cross workspaces (A09 review) ----
+
+
+def test_a_record_cannot_name_a_record_of_another_workspace(adapter):
+    from rplat.schema import Site
+
+    foreign = adapter.put(Site(workspace_id=new_id("ws"), name="foreign"))
+    with pytest.raises(ValueError, match="another workspace"):
+        adapter.put(Station(workspace_id=WS, name="mine", site_id=foreign.id))
+    mine = adapter.put(Station(workspace_id=WS, name="mine"))
+    with pytest.raises(ValueError, match="another workspace"):
+        adapter.update(Station, mine.id, site_id=foreign.id)
+    with pytest.raises(ValueError, match="another workspace"):
+        adapter.put(Station.model_validate({**mine.model_dump(), "site_id": foreign.id}))
+    assert adapter.get(Station, mine.id).site_id is None
+    own = adapter.put(Site(workspace_id=WS, name="own"))
+    assert adapter.update(Station, mine.id, site_id=own.id).site_id == own.id
+
+
+def test_a_record_may_name_one_that_is_not_stored_yet(adapter):
+    """Stations write offline and sync in any order, and the schema marks no reference as required to resolve."""
+    later = new_id("site")
+    st = adapter.put(Station(workspace_id=WS, name="early", site_id=later))
+    assert adapter.get(Station, st.id).site_id == later
+
+
+# ---- a whole-record put that expects a version (A09 review) ----
+
+
+def test_put_expecting_refuses_when_the_record_moved(adapter):
+    from rplat.store.integrity import StaleVersion
+
+    if not hasattr(adapter, "put_expecting"):
+        pytest.skip("this adapter keeps no versions")
+    adapter.put(Station(workspace_id=WS, name="v", status="setup"))
+    st = adapter.all(Station)[-1]
+    rec, version = adapter.get_versioned(Station, st.id)
+    adapter.reopen().update(Station, st.id, status="operating")  # another process changes a field
+    with pytest.raises(StaleVersion):
+        adapter.put_expecting(rec.model_copy(update={"name": "mine"}), version)
+    assert adapter.get(Station, st.id).status == "operating" and adapter.get(Station, st.id).name == "v"
+    rec, version = adapter.get_versioned(Station, st.id)  # read again, then it goes through
+    out = adapter.put_expecting(rec.model_copy(update={"name": "mine"}), version)
+    assert out.name == "mine" and adapter.get(Station, st.id).status == "operating"
+    with pytest.raises(StaleVersion):
+        adapter.put_expecting(out, version)  # the version it read is now old
+    with pytest.raises(KeyError):
+        adapter.put_expecting(Station(workspace_id=WS, name="never stored"), 1)
+    with pytest.raises(TypeError):
+        adapter.put_expecting(Task(workspace_id=WS, key="w", name="w", success_criteria="x"), 1)
+
+
+def test_read_modify_put_expecting_loses_nothing_to_concurrent_updates(adapter):
+    from rplat.store.integrity import StaleVersion
+
+    if not hasattr(adapter, "put_expecting"):
+        pytest.skip("this adapter keeps no versions")
+    from rplat.schema import Episode
+
+    ep = BY_CLS[Episode]
+    adapter.put(ep)
+    other, n = adapter.reopen(), 40
+    done = []
+
+    def bump():
+        for i in range(n):
+            other.update(Episode, ep.id, failure_label=f"f{i}")
+        done.append(1)
+
+    t = threading.Thread(target=bump)
+    t.start()
+    labels = 0
+    while labels < n:
+        rec, version = adapter.get_versioned(Episode, ep.id)
+        try:
+            adapter.put_expecting(rec.model_copy(update={"labels": [f"l{labels}"]}), version)
+            labels += 1
+        except StaleVersion:
+            pass
+    t.join()
+    got = adapter.get(Episode, ep.id)
+    assert got.failure_label == f"f{n - 1}" and got.labels == ("l%d" % (n - 1),)  # neither side's writes were lost
