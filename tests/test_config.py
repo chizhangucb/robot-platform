@@ -111,3 +111,46 @@ def test_doctor_reports_an_unreadable_config(tmp_path):
     (tmp_path / "rplat.yaml").write_text("bogus: 1\n")
     report = build_report(extras=[])
     assert any(m["kind"] == "config" and "unknown keys" in m["reason"] for m in report["missing"])
+
+
+@pytest.mark.parametrize("text,match", [
+    ("meta: [\n", "not valid YAML"),
+    ("[bad]\n", "must be a mapping"),
+    ("meta: []\n", "meta must be"),
+    ("meta: {adapter: sqlite, config: [1]}\n", "meta must be"),
+    ("home: 3\n", "home must be a path"),
+])
+def test_a_malformed_yaml_is_refused_by_config_and_platform(tmp_path, text, match):
+    (tmp_path / "rplat.yaml").write_text(text)
+    with pytest.raises(ConfigError, match=match):
+        Config.load(create_home=False)
+    with pytest.raises(ConfigError, match=match):
+        Platform()
+
+
+def test_doctor_reports_yaml_that_does_not_parse(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    (tmp_path / "rplat.yaml").write_text(f"home: {tmp_path / 'h'}\nmeta: [\n")
+    r = subprocess.run([sys.executable, "-c", "from rplat.cli import main; main()", "doctor", "--json"],
+                       capture_output=True, text=True, cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    report = json.loads(r.stdout)
+    assert len(report["slots"]) == 18
+    assert any(m["name"] == "rplat.yaml" and "not valid YAML" in m["reason"] for m in report["missing"])
+
+
+def test_sync_must_name_a_real_blob_or_meta_adapter(tmp_path):
+    from rplat.cli.doctor import build_report
+
+    (tmp_path / "rplat.yaml").write_text(f"home: {tmp_path / 'h'}\nsync: {{adapter: no_such_adapter}}\n")
+    assert "no blob or meta adapter 'no_such_adapter'" in Config.load(create_home=False).problems()["sync"]
+    with pytest.raises(ConfigError, match="sync: no blob or meta adapter"):
+        Platform()
+    assert "config:sync" in {m["name"] for m in build_report(extras=[])["missing"]}
+    (tmp_path / "rplat.yaml").write_text(f"home: {tmp_path / 'h'}\nsync: {{adapter: fake}}\n")
+    assert "is a fake" in Config.load(create_home=False).problems()["sync"]
+    (tmp_path / "rplat.yaml").write_text(f"home: {tmp_path / 'h'}\nsync: {{adapter: s3}}\n")
+    assert "sync" not in Config.load(create_home=False).problems()

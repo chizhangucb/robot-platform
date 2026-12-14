@@ -3,8 +3,8 @@
 Defaults are fully local and offline: meta ``sqlite``, blob ``local``, no other slot chosen. Override with
 ``rplat.yaml`` in the working directory or ``RPLAT_<SLOT>`` env vars (e.g. ``RPLAT_META=postgres``).
 
-Fails closed: an unknown key in ``rplat.yaml``, an unknown slot, or an adapter name that is not registered is
-refused, never silently replaced. A fake adapter (tests only) is refused unless ``allow_fakes`` is set
+Fails closed: an ``rplat.yaml`` that does not parse, an unknown key, a malformed entry, or an adapter name that
+is not registered is refused, never silently replaced. A fake adapter (tests only) is refused unless ``allow_fakes`` is set
 (``allow_fakes: true`` in ``rplat.yaml`` or ``RPLAT_ALLOW_FAKES=1``).
 """
 from __future__ import annotations
@@ -78,12 +78,33 @@ class Config:
             raise ConfigError(f"{slot}: {choice.adapter!r} is a fake (tests only); set allow_fakes to use it")
         return cls
 
-    def problems(self) -> dict[str, str]:
-        """Slot -> why its choice is refused, for every choosable slot."""
-        out = {}
+    def check_sync(self) -> type | None:
+        """The adapter class ``sync`` mirrors into: a registered blob or meta adapter, a fake only if allowed."""
+        from rplat import slots
+        from rplat.slots.base import is_fake
+
+        if self.sync is None:
+            return None
+        found = {**slots.adapters("blob"), **slots.adapters("meta")}
+        if self.sync.adapter not in found:
+            raise ConfigError(f"sync: no blob or meta adapter {self.sync.adapter!r}; known: {sorted(found)}")
+        cls = found[self.sync.adapter]
+        if is_fake(cls) and not self.allow_fakes:
+            raise ConfigError(f"sync: {self.sync.adapter!r} is a fake (tests only); set allow_fakes to use it")
+        return cls
+
+    def check_all(self) -> None:
+        """Raise the first refusal for any slot or sync."""
         for s in CHOOSABLE:
+            self.check(s)
+        self.check_sync()
+
+    def problems(self) -> dict[str, str]:
+        """Slot (or ``sync``) -> why its choice is refused."""
+        out = {}
+        for s, run in [*((s, lambda s=s: self.check(s)) for s in CHOOSABLE), ("sync", self.check_sync)]:
             try:
-                self.check(s)
+                run()
             except ConfigError as e:
                 out[s] = str(e)
         return out
@@ -93,11 +114,19 @@ class Config:
         c = cls()
         p = Path(path) if path else Path("rplat.yaml")
         if p.exists():
-            d = yaml.safe_load(p.read_text()) or {}
-            unknown = set(d) - YAML_KEYS
+            try:
+                d = yaml.safe_load(p.read_text())
+            except yaml.YAMLError as e:
+                raise ConfigError(f"{p}: not valid YAML: {' '.join(str(e).split())}") from None
+            d = {} if d is None else d
+            if not isinstance(d, dict):
+                raise ConfigError(f"{p}: must be a mapping of settings, got {type(d).__name__}")
+            unknown = set(map(str, d)) - YAML_KEYS
             if unknown:
                 raise ConfigError(f"{p}: unknown keys {sorted(unknown)}; known: {sorted(YAML_KEYS)}")
             if "home" in d:
+                if not isinstance(d["home"], str) or not d["home"]:
+                    raise ConfigError(f"{p}: home must be a path, got {d['home']!r}")
                 c.home = Path(d["home"]).expanduser()
             if "allow_fakes" in d:
                 if not isinstance(d["allow_fakes"], bool):
@@ -106,10 +135,11 @@ class Config:
             for slot in (*CHOOSABLE, "sync"):
                 if slot in d:
                     v = d[slot]
-                    if v and not (isinstance(v, dict) and isinstance(v.get("adapter"), str)
-                                  and set(v) <= {"adapter", "config"}):
+                    if v is not None and not (isinstance(v, dict) and isinstance(v.get("adapter"), str)
+                                              and set(v) <= {"adapter", "config"}
+                                              and isinstance(v.get("config") or {}, dict)):
                         raise ConfigError(f"{p}: {slot} must be {{adapter: <name>, config: {{...}}}}, got {v!r}")
-                    setattr(c, slot, SlotChoice(v["adapter"], v.get("config") or {}) if v else None)
+                    setattr(c, slot, None if v is None else SlotChoice(v["adapter"], v.get("config") or {}))
         for slot in CHOOSABLE:
             env = os.environ.get(f"RPLAT_{slot.upper()}")
             if env:

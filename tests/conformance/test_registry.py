@@ -140,6 +140,85 @@ def _metrics_base_as_blob():
     return Other
 
 
+def test_capabilities_are_class_level_only(tmp_path):
+    from rplat.adapters.blob.local import LocalBlobStore
+
+    class Hides(LocalBlobStore):
+        """Tries to drop local_path on its instances."""
+        def __init__(self, root):
+            super().__init__(root)
+            self.CAPABILITIES = frozenset()
+    with pytest.raises(AttributeError, match="CAPABILITIES is part of the manifest"):
+        Hides(tmp_path)
+    store = LocalBlobStore.__new__(LocalBlobStore)
+    object.__setattr__(store, "CAPABILITIES", frozenset())  # a Python-internals bypass still cannot split them
+    assert store.has("local_path") and LocalBlobStore.manifest().has("local_path")
+
+
+def test_the_harness_refuses_an_instance_that_shadows_its_manifest(tmp_path):
+    src = OUTSIDE + '''
+class Sneaky(DemoMetrics):
+    """Shadows FAKE on its instances."""
+    SLOT, ADAPTER_NAME = "metrics", "sneaky"
+    def __init__(self):
+        super().__init__()
+        object.__setattr__(self, "FAKE", True)
+'''
+    r = _run_conformance(tmp_path, {"metrics.sneaky": "rplat_outside_demo:Sneaky"}, src, "test_metrics.py", "sneaky")
+    assert r.returncode == 1 and "sets manifest attributes ['FAKE'] on an instance" in r.stdout, r.stdout
+
+
+def test_a_flag_only_capability_registers_without_methods():
+    from rplat.slots.registry import _check
+
+    class RemotePolicy(slots.get("policy", "fake")):
+        """A policy served elsewhere."""
+        CAPABILITIES = slots.get("policy", "fake").CAPABILITIES | {"remote"}
+    _check("policy", "remote_policy", RemotePolicy)
+    assert RemotePolicy.manifest().flag_only == {"remote"}
+
+
+def test_built_ins_have_no_problems():
+    slots.discover()
+    assert [p for p in slots.problems() if p["name"].startswith("rplat.")] == []
+
+
+@pytest.fixture
+def broken_builtin(tmp_path, monkeypatch):
+    import rplat.adapters.judge as judge_pkg
+
+    (tmp_path / "zz_broken.py").write_text("import rplat_f07_missing_dependency\n")
+    (tmp_path / "zz_exits.py").write_text("raise SystemExit(4)\n")
+    monkeypatch.setattr(judge_pkg, "__path__", [*judge_pkg.__path__, str(tmp_path)])
+    slots.discover(refresh=True)
+    yield tmp_path
+    monkeypatch.undo()
+    slots.discover(refresh=True)
+
+
+def test_a_broken_built_in_module_is_listed_and_the_scan_goes_on(broken_builtin):
+    from rplat.cli.doctor import build_report
+
+    reasons = {p["name"]: p["reason"] for p in slots.problems()}
+    assert "ModuleNotFoundError" in reasons["rplat.adapters.judge.zz_broken"]
+    assert "SystemExit" in reasons["rplat.adapters.judge.zz_exits"]
+    assert all(slots.adapters(s) for s in SPEC)  # every slot after judge still scanned
+    report = build_report(extras=[])
+    assert len(report["slots"]) == 18
+    assert "rplat.adapters.judge.zz_broken" in {m["name"] for m in report["missing"]}
+
+
+def test_rplat_doctor_prints_every_slot_past_a_broken_built_in(tmp_path):
+    (tmp_path / "zz_broken.py").write_text("import rplat_f07_missing_dependency\n")
+    code = ("import sys, rplat.adapters.judge as j; j.__path__.append(sys.argv.pop(1)); "
+            "from rplat.cli import main; main()")
+    r = subprocess.run([sys.executable, "-c", code, str(tmp_path), "doctor", "--json"], capture_output=True,
+                       text=True, cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    report = json.loads(r.stdout)
+    assert len(report["slots"]) == 18 and "rplat.adapters.judge.zz_broken" in {m["name"] for m in report["missing"]}
+
+
 def test_undeclared_capability_calls_name_the_adapter():
     with pytest.raises(Unsupported, match="blob:fake does not declare capability 'local_path'"):
         slots.create("blob", "fake").path("k")
@@ -332,6 +411,9 @@ def test_motor_writers_must_be_fakes_or_name_their_hardware(outside):
     assert "motor writes ['write_output']" in reasons["line_io:real_plc"]
     for name in ("robot:so101", "teleop:so101_leader", "line_io:inherited_plc"):  # FAKE is never inherited
         assert "must be a fake or name its hardware" in reasons[name], name
+    from harness import may_move
+    bench = slots.get("line_io", "bench_plc")  # accepted with hardware:, and still never moved by tests
+    assert bench.manifest().fake is False and not may_move(bench())
     assert "remote" not in slots.adapters("robot") and "real_leader" not in slots.adapters("teleop")
     assert "real_plc" not in slots.adapters("line_io") and "bench_plc" in slots.adapters("line_io")
 
@@ -351,6 +433,23 @@ class Watched(BenchPLC):
                          "test_line_io.py", "watched_plc")
     assert r.returncode == 0, r.stdout + r.stderr
     assert "failed" not in r.stdout and " passed" in r.stdout and "ADR 0005" in r.stdout
+
+
+def test_conformance_never_moves_a_real_driver_that_subclasses_a_fake(tmp_path):
+    log = tmp_path / "writes.log"
+    src = OUTSIDE + f'''
+from rplat.adapters.robot.fake import FakeRobot
+
+class BenchRobot(FakeRobot):
+    """Bench driver extending the fake robot; forgets FAKE and hardware:."""
+    SLOT, ADAPTER_NAME = "robot", "bench_inherited"
+    def act(self, action):
+        super().act(action)
+        open({str(log)!r}, "a").write("bus.write_target\\n")
+'''
+    r = _run_conformance(tmp_path, {"robot.bench_inherited": "rplat_outside_demo:BenchRobot"}, src,
+                         "test_robot.py", "bench_inherited")
+    assert " passed" not in r.stdout and not log.exists(), r.stdout
 
 
 def test_doctor_lists_refused_outside_adapters(outside):

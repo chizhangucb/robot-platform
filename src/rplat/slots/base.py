@@ -91,6 +91,10 @@ def unmet(requirement: str) -> str:
     return f"unknown requirement {requirement!r}"
 
 
+#: manifest attributes: class-level only, so the manifest, registration and ``has`` always agree
+CLASS_ONLY = frozenset({"ADAPTER_NAME", "SLOT", "CAPABILITIES", "REQUIRES", "FAKE", "BLOCKS"})
+
+
 class Adapter:
     """Base of every slot interface. Adapters subclass an interface, never this class directly."""
 
@@ -135,10 +139,18 @@ class Adapter:
         return True, ""
 
     def has(self, capability: str) -> bool:
-        return capability in self.CAPABILITIES
+        """Reads the class, like the manifest and registration: one answer for every instance."""
+        return capability in type(self).CAPABILITIES
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in CLASS_ONLY:
+            raise AttributeError(f"{type(self).__qualname__}.{name} is part of the manifest: set it on the class, "
+                                 "not on an instance")
+        super().__setattr__(name, value)
 
     def _unsupported(self, capability: str) -> Unsupported:
-        return Unsupported(f"{self.SLOT}:{self.ADAPTER_NAME} does not declare capability {capability!r}")
+        t = type(self)
+        return Unsupported(f"{t.SLOT}:{t.ADAPTER_NAME} does not declare capability {capability!r}")
 
     @classmethod
     @contextlib.contextmanager

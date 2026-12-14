@@ -87,6 +87,8 @@ def adapter(request, tmp_path):
     if not ok:
         pytest.skip(f"{t.cls.SLOT}:{t.cls.ADAPTER_NAME} skipped: {why}")
     with t.factory(tmp_path) as a:
+        shadowed = slots.base.CLASS_ONLY & set(vars(a))
+        assert not shadowed, f"{t.cls.SLOT}:{t.cls.ADAPTER_NAME} sets manifest attributes {sorted(shadowed)} on an instance"
         yield a
 
 

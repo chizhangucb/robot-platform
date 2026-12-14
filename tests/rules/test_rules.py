@@ -273,3 +273,14 @@ def test_motor_write_rule_catches_every_reference(code):
 ])
 def test_motor_write_rule_leaves_other_code_alone(code):
     assert r.motor_write_calls(code, NAMES | {"write_output"}) == []
+
+
+def test_motor_write_through_a_helper_module_is_caught(repo):
+    src(repo, "station/entry.py", "from helper import dispatch\ndef run(robot):\n    dispatch(robot.act, [0.1])\n")
+    src(repo, "station/helper.py", "def dispatch(robot, action):\n    robot.act(action)\n")
+    src(repo, "station/alias.py", "def run(robot):\n    send = robot.act\n    send([0.1])\n")
+    src(repo, "station/derived.py", "class D(Base):\n    def act(self, a):\n        super().act(a)\n")
+    found = r.motor_write_findings(repo, NAMES, {})
+    assert [f.split(":")[1].strip() for f in found] == [
+        "src/rplat/station/alias.py", "src/rplat/station/derived.py", "src/rplat/station/entry.py",
+        "src/rplat/station/helper.py"]

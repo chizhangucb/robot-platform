@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import pkgutil
 from importlib import metadata
 from typing import Any, Callable
@@ -136,18 +137,30 @@ def _add_outside(slot: str, name: str, cls: Any) -> None:
     _REGISTRY.setdefault(slot, {})[name] = cls
 
 
+def _import_builtin(module: str) -> Any:
+    """Import one built-in module. A failure is listed in ``problems()`` and the scan goes on, so one broken
+    module cannot take ``rplat doctor`` down or leave discovery half done. Ctrl-C still stops it."""
+    try:
+        return importlib.import_module(module)
+    except KeyboardInterrupt:
+        raise
+    except BaseException as e:  # noqa: BLE001
+        _PROBLEMS.append({"name": module, "where": f"built-in module {module}",
+                          "reason": f"{type(e).__name__}: {' '.join(str(e).split())}"})
+        return None
+
+
 def _scan_builtin() -> None:
     for slot in _INTERFACES:
         pkg = f"rplat.adapters.{slot}"
-        try:
-            mod = importlib.import_module(pkg)
-        except ModuleNotFoundError as e:
-            if e.name == pkg:
-                continue
-            raise
+        if importlib.util.find_spec(pkg) is None:
+            continue
+        mod = _import_builtin(pkg)
+        if mod is None:
+            continue
         for info in sorted(pkgutil.iter_modules(mod.__path__), key=lambda i: i.name):
             if not info.name.startswith("_"):
-                importlib.import_module(f"{pkg}.{info.name}")
+                _import_builtin(f"{pkg}.{info.name}")
 
 
 def _load_entry_points() -> None:

@@ -27,8 +27,7 @@ class Platform:
                 continue
             choice = c.resolve(getattr(c, slot), slot)
             built[slot] = cls(**choice.config)
-        for slot in ("trainer", "planner"):
-            c.check(slot)  # refuse a bad name now, not when the first job runs
+        c.check_all()  # refuse a bad trainer, planner or sync name now, not when the first job runs
         self.meta = built["meta"]
         self.blob = built["blob"]
         self.metrics = built["metrics"]
