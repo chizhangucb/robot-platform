@@ -419,7 +419,7 @@ def _make_class(inner_cls: type) -> type:
                     "drift_bytes": real_total - before, "objects": len(real), "drift": drift, "corrected": apply,
                     "cap_bytes": self.cap}
 
-    _Quota.__name__ = _Quota.__qualname__ = f"Quota{inner_cls.__name__}"
+    _Quota.__name__ = _Quota.__qualname__ = inner_cls.__name__  # reads as the adapter it wraps (isinstance QuotaBlobStore tells)
     _Quota.__doc__ = f"{inner_cls.__name__} behind the storage cap."
     _Quota.__module__ = inner_cls.__module__  # manifests and origin point at the adapter that does the storing
     _Quota.ADAPTER_NAME, _Quota.SLOT = inner_cls.ADAPTER_NAME, inner_cls.SLOT
