@@ -20,6 +20,7 @@ false against every threshold and so read as an easy task; it is refused instead
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -186,12 +187,22 @@ class SimVerdict:
 
     def __post_init__(self) -> None:
         """A verdict cannot claim more than its own fields allow: the decision's level, a twin level at or above it,
-        sound counts, no flags (a flagged result is refused, never held as a verdict)."""
+        the scene digest it was earned on, the gates that level requires (passed in order), sound counts, and no flags
+        (a flagged result is refused, never held as a verdict)."""
         need = required_level(self.decision)
         if self.required_level != need:
             raise VerdictRefused(f"{self.decision} needs {need}, not {self.required_level!r}")
         if self.twin_level not in LEVELS or LEVELS.index(self.twin_level) < LEVELS.index(need):
             raise VerdictRefused(f"{self.decision} needs a twin at {need} or better, got {self.twin_level!r}")
+        if not isinstance(self.scene_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", self.scene_digest):
+            raise VerdictRefused(f"a verdict names the scene it was earned on (a sha256 digest), got {self.scene_digest!r}")
+        if not isinstance(self.twin_of, str) or not self.twin_of:
+            raise VerdictRefused(f"a verdict names the station its twin copies, got {self.twin_of!r}")
+        gates = tuple(self.gates_passed) if isinstance(self.gates_passed, (tuple, list)) else None
+        need_gates = LEVEL_GATES[self.twin_level]
+        if gates is None or gates != GATES[:len(gates)] or gates[:len(need_gates)] != need_gates:
+            raise VerdictRefused(f"a twin at {self.twin_level} has passed {', '.join(need_gates) or 'no gates'} in order; "
+                                 f"this verdict lists {self.gates_passed!r}")
         if not isinstance(self.task, str) or not self.task.strip():
             raise VerdictRefused(f"a verdict names the task it was earned on, got {self.task!r}")
         check_result(self.successes, self.n)

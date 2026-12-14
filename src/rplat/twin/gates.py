@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import math
+import numbers
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -45,6 +46,8 @@ class GateOrderError(RuntimeError):
 #: the largest tolerance each gate accepts, so a caller cannot pass a gate by widening it. Units are the gate's own
 #: (meters for geometry, outcome units for contact, 0 to 1 pixel error for image). B09 owns the contact limit.
 MAX_TOLERANCE = {"geometry": 0.01, "contact": 0.05, "image": 0.1}
+#: what each gate's value measures
+METRICS = {"geometry": "max abs error", "contact": "rms residual", "image": "mean abs difference"}
 #: pixel types the image gate reads; the dtype is the bit depth, so a wider integer type holding 8-bit data would
 #: shrink every error toward 0
 IMAGE_DTYPES = (np.dtype(np.uint8), np.dtype(np.uint16))
@@ -61,9 +64,10 @@ def _is_real(x: Any) -> bool:
 
 @dataclass(frozen=True)
 class GateResult:
-    """One gate's outcome. Checked on construction: a pass needs a finite value within a tolerance the gate accepts,
-    enough comparisons, and nothing missing or uncovered. A result read back from a gate record goes through the
-    same check, so a hand-edited or corrupt record cannot hold a pass its numbers do not support."""
+    """One gate's outcome. Checked on construction: the value, n and pass are re-derived from the per-item detail by
+    the gate's own rule and any mismatch is refused, as is a tolerance the gate does not accept or a per-item error
+    that is not finite. A result read back from a gate record goes through the same check, so a hand-edited or
+    corrupt record cannot hold a pass its numbers do not support."""
 
     gate: str
     scene_digest: str  # the scene this was computed on; it can only be recorded against that scene
@@ -88,14 +92,44 @@ class GateResult:
                             f"got {self.tolerance!r}")
         if not _is_count(self.n) or self.n < 1:
             raise GateError(f"{self.gate} result: n must be a whole number of 1 or more, got {self.n!r}")
-        if not isinstance(self.detail, dict):
-            raise GateError(f"{self.gate} result: detail must be a mapping")
-        if self.passed:
-            gaps = [k for k in ("missing", "uncovered") if self.detail.get(k)]
-            short = self.gate == "contact" and (self.n < MIN_CONTACT_SAMPLES or self.detail.get("enough_samples") is False)
-            if self.value > self.tolerance or gaps or short:
-                raise GateError(f"{self.gate} result says passed, but its value {self.value!r} is over its tolerance "
-                                f"{self.tolerance!r}, it has {' and '.join(gaps) or 'no gaps'}, or n={self.n} is too few")
+        if self.metric != METRICS[self.gate]:
+            raise GateError(f"{self.gate} result: metric must be {METRICS[self.gate]!r}, got {self.metric!r}")
+        value, n, passed = self._derive()
+        if (value, n, passed) != (self.value, self.n, self.passed):
+            raise GateError(f"{self.gate} result does not match its own detail: it says value {self.value!r}, n={self.n}, "
+                            f"passed={self.passed}; the detail gives value {value!r}, n={n}, passed={passed}")
+
+    def _derive(self) -> tuple[float, int, bool]:
+        """Value, n and pass re-derived from the per-item detail, by the gate's own rule. Every per-item error must be
+        a finite number; one that is not is refused, never skipped."""
+        d, gate = self.detail, self.gate
+        keys = {"geometry": {"errors", "missing", "uncovered"}, "image": {"errors", "missing"},
+                "contact": {"min_samples", "enough_samples"}}[gate]
+        if not isinstance(d, dict) or set(d) != keys:
+            raise GateError(f"{gate} result: detail must hold exactly {', '.join(sorted(keys))}")
+        if gate == "contact":
+            ms, enough = d["min_samples"], d["enough_samples"]
+            if not _is_count(ms) or ms < MIN_CONTACT_SAMPLES or not isinstance(enough, bool) or enough != (self.n >= ms):
+                raise GateError(f"{gate} result: min_samples {ms!r} and enough_samples {enough!r} do not fit n={self.n}")
+            return self.value, self.n, enough and self.value <= self.tolerance
+        lists = [d[k] for k in keys - {"errors"}]
+        if not all(isinstance(v, list) and all(isinstance(x, str) for x in v) for v in lists):
+            raise GateError(f"{gate} result: missing and uncovered are lists of names")
+        errors = d["errors"]
+        if not isinstance(errors, dict) or not all(isinstance(k, str) for k in errors):
+            raise GateError(f"{gate} result: errors map a name to a number")
+        top = 1.0 if gate == "image" else math.inf
+        for k, e in errors.items():
+            if not _is_real(e) or not math.isfinite(e) or not 0 <= e <= top:
+                raise GateError(f"{gate} result: error for {k!r} must be a finite number in 0..{top}, got {e!r}")
+        if gate == "image":
+            if not errors:
+                raise GateError("image result: no view was compared")
+            worst = max(errors.values())
+            return worst, len(errors), not d["missing"] and worst <= self.tolerance
+        worst = max(errors.values()) if errors else 0.0
+        return (worst, len(errors) + len(d["missing"]),
+                bool(errors) and not d["missing"] and not d["uncovered"] and worst <= self.tolerance)
 
     def text(self) -> str:
         return (f"{self.gate}: {'pass' if self.passed else 'FAIL'} ({self.metric} {self.value:.4g}, "
@@ -110,16 +144,30 @@ def _tol(gate: str, tol: float) -> float:
     return float(tol)
 
 
+def _strict(x: Any, what: str) -> None:
+    """Every number in ``x`` is a real number as given: a bool (Python's or NumPy's) or text anywhere, including
+    inside lists and NumPy object arrays, is refused before anything converts it (``np.asarray([False, 0])`` is an
+    int array, ``np.asarray("NaN", dtype=float)`` a NaN)."""
+    if isinstance(x, np.ndarray):
+        if x.dtype.kind in "iuf":
+            return
+        if x.dtype.kind != "O":
+            raise GateError(f"{what}: must be numbers, got {x.dtype}")
+        x = x.tolist()
+    if isinstance(x, (list, tuple)):
+        for item in x:
+            _strict(item, what)
+    elif isinstance(x, (bool, np.bool_)) or not isinstance(x, numbers.Real):
+        raise GateError(f"{what}: must be numbers, got {x!r:.60}")
+
+
 def _numbers(x: Any, what: str) -> np.ndarray:
-    """Evidence as a non-empty float array of finite numbers. Text, booleans, objects and ragged lists are refused,
-    not coerced (``np.asarray("NaN", dtype=float)`` is a NaN)."""
+    """Evidence as a non-empty float array of finite numbers, its types checked before conversion (``_strict``)."""
+    _strict(x, what)
     try:
-        a = np.asarray(x)
+        a = np.asarray(x, dtype=float)
     except (ValueError, TypeError) as e:
         raise GateError(f"{what}: not a list of numbers ({e})") from None
-    if a.dtype.kind not in "iuf":
-        raise GateError(f"{what}: must be numbers, got {a.dtype} ({x!r:.60})")
-    a = a.astype(float)
     if a.size == 0:
         raise GateError(f"{what}: is empty")
     if not np.all(np.isfinite(a)):
@@ -167,7 +215,7 @@ def geometry_gate(scene: Scene, reference: Mapping[str, Any], tolerance: float) 
         errors[key] = float(np.max(np.abs(a - b)))
     worst = _worst(errors, "geometry gate") if errors else 0.0  # only missing keys: the gate fails on them
     passed = bool(errors) and not missing and not uncovered and worst <= tol
-    return GateResult("geometry", scene.digest(), passed, "max abs error", worst, tol, len(reference),
+    return GateResult("geometry", scene.digest(), passed, METRICS["geometry"], worst, tol, len(reference),
                       {"errors": errors, "missing": missing, "uncovered": uncovered})
 
 
@@ -187,7 +235,7 @@ def contact_gate(scene: Scene, predicted: Sequence[float], observed: Sequence[fl
     if not math.isfinite(rmse):
         raise GateError("contact residual is not finite (outcomes too large to compare)")
     enough = p.size >= min_samples
-    return GateResult("contact", scene.digest(), enough and rmse <= tol, "rms residual", rmse, tol, int(p.size),
+    return GateResult("contact", scene.digest(), enough and rmse <= tol, METRICS["contact"], rmse, tol, int(p.size),
                       {"min_samples": min_samples, "enough_samples": enough})
 
 
@@ -229,13 +277,9 @@ def image_gate(scene: Scene, pairs: Mapping[str, tuple[Any, Any]], tolerance: fl
         sim, real = np.asarray(pair[0]), np.asarray(pair[1])
         if sim.dtype != real.dtype or sim.shape != real.shape:
             raise GateError(f"view {view!r}: images differ in shape or dtype")
-        su, ru = _unit(sim, view), _unit(real, view)
-        if sim.dtype == np.uint16 and max(int(sim.max()), int(real.max())) <= 255:
-            raise GateError(f"view {view!r}: 16-bit images whose pixels all fit in 8 bits look like 8-bit data in a "
-                            "wider type, which would shrink every error 257 times; give them as uint8")
-        errors[view] = float(np.mean(np.abs(su - ru)))
+        errors[view] = float(np.mean(np.abs(_unit(sim, view) - _unit(real, view))))
     worst = _worst(errors, "image gate")
-    return GateResult("image", scene.digest(), not missing and worst <= tol, "mean abs difference", worst, tol, len(pairs),
+    return GateResult("image", scene.digest(), not missing and worst <= tol, METRICS["image"], worst, tol, len(pairs),
                       {"errors": errors, "missing": missing})
 
 

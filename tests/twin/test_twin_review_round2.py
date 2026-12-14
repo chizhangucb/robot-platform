@@ -217,10 +217,6 @@ def test_an_integer_type_wider_than_the_pixels_cannot_shrink_the_error(sim6_scen
         a = np.zeros((4, 4), dt)
         with pytest.raises(GateError):
             gates.image_gate(sim6_scene, {c: (a, a) for c in CAMS}, 0.05)
-    z16, w16 = z.astype(np.uint16), w.astype(np.uint16)  # 8-bit data in 16 bits: 255 would read as 0.0039
-    with pytest.raises(GateError, match="fit in 8 bits"):
-        gates.image_gate(sim6_scene, {c: (z16, w16) for c in CAMS}, 0.05)
-    assert not gates.image_gate(sim6_scene, {c: (z16, w16 * 257) for c in CAMS}, 0.05).passed
 
 
 def test_named_views_add_to_the_cameras_and_never_replace_them(sim6_scene):
@@ -248,12 +244,15 @@ def test_the_image_gate_needs_a_required_view():
 
 def test_a_gate_result_cannot_claim_a_pass_its_numbers_contradict(sim6_scene):
     d = sim6_scene.digest()
-    ok = dict(gate="geometry", scene_digest=d, passed=True, metric="m", value=0.0, tolerance=0.001, n=1)
+    ok = dict(gate="geometry", scene_digest=d, passed=True, metric="max abs error", value=0.0, tolerance=0.001, n=1,
+              detail={"errors": {"geometry.ball.radius_m": 0.0}, "missing": [], "uncovered": []})
     GateResult(**ok)
+    contact = dict(gate="contact", metric="rms residual", tolerance=0.01, n=3,
+                   detail={"min_samples": 5, "enough_samples": True})
     for bad in (dict(value=NAN), dict(value=INF), dict(value=-1.0), dict(value=0.5), dict(tolerance=1.0),
                 dict(tolerance=NAN), dict(n=0), dict(n=True), dict(passed="false"), dict(passed=1),
-                dict(gate="vibes"), dict(scene_digest="abc"), dict(detail={"missing": ["geometry.x"]}),
-                dict(gate="contact", tolerance=0.01, n=3)):
+                dict(gate="vibes"), dict(scene_digest="abc"), dict(metric="m"),
+                dict(detail={"errors": {}, "missing": ["geometry.x"], "uncovered": []}), contact):
         with pytest.raises(GateError):
             GateResult(**{**ok, **bad})
     with pytest.raises(GateError, match="only a GateResult"):

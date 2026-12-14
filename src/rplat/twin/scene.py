@@ -40,11 +40,13 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Any
 
+import numbers
+
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
 
 __all__ = ["SOURCE_TAGS", "SECTIONS", "NUMERIC_SECTIONS", "RANGES", "Scene", "SceneError", "SceneValue", "Source",
-           "check_value", "scene_from_sim6", "base_keys"]
+           "check_value", "scene_from_sim6", "base_keys", "base_shapes"]
 
 #: tag -> rank. The rank is the fidelity level (1 to 3) the evidence can support.
 SOURCE_TAGS: dict[str, int] = {"default": 1, "asset": 1, "datasheet": 1, "measured": 2, "scan": 2, "calibration": 2,
@@ -104,8 +106,9 @@ Value = Scalar | tuple[float | int, ...]
 
 
 def _number(x: Any) -> float:
-    """A finite real number (not a bool, not text) as a float, or ValueError."""
-    if isinstance(x, bool) or not isinstance(x, (int, float)):
+    """A finite real number as a float, or ValueError. Checked on the value as given, before anything converts it:
+    a bool (Python's or NumPy's) and text are refused, never read as 1.0, 0.0 or a parsed number."""
+    if isinstance(x, bool) or not isinstance(x, numbers.Real):
         raise ValueError(f"a scene number must be an int or a float, got {x!r}")
     try:
         f = float(x)
@@ -117,14 +120,15 @@ def _number(x: Any) -> float:
 
 
 def _finite(v: Any) -> Any:
-    """Every number in a value finite; a list holds at least one number. Text and booleans pass here; the section
-    rule in ``check_value`` decides where they may stand."""
+    """Runs on the raw value, before pydantic converts it (which would turn ``[True, "0"]`` into ``(1.0, 0.0)``).
+    A value is text, a finite number, or a non-empty list of finite numbers; a bool is none of them. Where text may
+    stand is the section rule in ``check_value``."""
     if isinstance(v, (tuple, list)):
         if not v:
             raise ValueError("a scene value list must hold at least one number")
         for x in v:
             _number(x)
-    elif isinstance(v, (int, float)) and not isinstance(v, bool):
+    elif not isinstance(v, str):
         _number(v)
     return v
 
@@ -160,7 +164,7 @@ class SceneValue(BaseModel):
     value: Value
     source: Source
 
-    @field_validator("value")
+    @field_validator("value", mode="before")
     @classmethod
     def _ok(cls, v: Any) -> Any:
         return _finite(v)
@@ -186,6 +190,16 @@ class Scene(BaseModel):
         for k, sv in v.items():
             check_value(k, sv.value)
         return dict(sorted(v.items()))
+
+    @model_validator(mode="after")
+    def _shapes(self) -> "Scene":
+        """A key in the station's pinned manifest has the pinned shape: a scalar stays a scalar, a 3-vector keeps
+        three numbers. Cutting ``geometry.table.pos_m`` to one number is not a twin of the table."""
+        shapes = base_shapes(self.twin_of)
+        for k, sv in self.values.items():
+            if k in shapes and _shape(sv.value) != shapes[k]:
+                raise SceneError(f"scene value {k!r}: expected {_shape_text(shapes[k])}, got {_shape_text(_shape(sv.value))}")
+        return self
 
     # ---------------------------------------------------------------- building
 
@@ -280,11 +294,29 @@ def scene_from_sim6() -> Scene:
     return Scene.build("sim6", raw_scene_values())
 
 
+def _shape(value: Any) -> int:
+    """0 for a scalar, else the list length."""
+    return len(value) if isinstance(value, (tuple, list)) else 0
+
+
+def _shape_text(shape: int) -> str:
+    return "a single number" if shape == 0 else f"a list of {shape} numbers"
+
+
+def _manifest() -> dict[str, dict[str, int]]:
+    return json.loads(Path(__file__).with_name("base_keys.json").read_text(encoding="utf-8"))
+
+
+def base_shapes(twin_of: str) -> dict[str, int]:
+    """key -> shape (0 for a scalar, n for a list of n numbers) pinned in ``base_keys.json`` for this station, or {}
+    for a station with no manifest (``base_keys`` refuses those)."""
+    return dict(_manifest().get(twin_of, {}))
+
+
 def base_keys(twin_of: str) -> frozenset[str]:
-    """The keys every twin of this station must hold, pinned in ``base_keys.json`` (a test checks it against the
-    station's own scene). A scene missing any of them is not a twin of that station at any level."""
-    path = Path(__file__).with_name("base_keys.json")
+    """The keys every twin of this station must hold, pinned in ``base_keys.json`` with their shapes (a test checks
+    it against the station's own scene). A scene missing any of them is not a twin of that station at any level."""
     try:
-        return frozenset(json.loads(path.read_text(encoding="utf-8"))[twin_of])
+        return frozenset(_manifest()[twin_of])
     except KeyError:
         raise SceneError(f"no pinned key manifest for {twin_of!r}") from None
