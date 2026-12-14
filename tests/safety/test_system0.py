@@ -24,7 +24,6 @@ from rplat.slots import Identity
 
 PERSON = Identity(subject="person-1", kind="person")
 AGENT = Identity(subject="agent-1", kind="agent")
-WALL = 1_800_000_000_000_000_000
 WS = new_id("ws")
 
 
@@ -32,7 +31,9 @@ class BenchArm(FakeArm):
     """Stands in for a real arm: it does not state FAKE = True, so System 0 treats it as real."""
 
 
-def token(station, issued=WALL - 1_000_000_000, life_s=60.0, **kw):
+def token(station, issued=None, life_s=60.0, **kw):
+    """On the real wall clock: with a real device System 0 reads no other."""
+    issued = time.time_ns() - 1_000_000_000 if issued is None else issued
     return StartToken(workspace_id=kw.pop("workspace_id", WS), station_id=station, member_id=new_id("mem"),
                       method="station_button", issued_at_ns=issued, expires_at_ns=issued + int(life_s * 1e9), **kw)
 
@@ -87,8 +88,9 @@ def test_a_real_device_needs_a_station_id(lim):
         System0(fake, lim(), line=BenchPLC(), workspace_id=WS)
 
 
-def test_a_real_device_runs_only_on_the_monotonic_clock(lim, monkeypatch):
-    """F11 review: a clock that runs fast would stretch the watchdog and loosen the speed limit on a real arm."""
+def test_a_real_device_runs_only_on_the_real_clocks(lim, monkeypatch):
+    """F11 review: a fast clock stretches the watchdog and loosens the speed limit; a stopped wall clock keeps
+    an expired start token good. Neither may stand in on a real arm."""
     from rplat.adapters.robot.kinematic import KinematicArm
 
     class RealKinematic(KinematicArm):  # FAKE is not inherited: this counts as a real device
@@ -111,9 +113,16 @@ def test_a_real_device_runs_only_on_the_monotonic_clock(lim, monkeypatch):
         System0(arm, lim(), station_id=new_id("sta"), workspace_id=WS, clock_ns=time.monotonic_ns)
     monkeypatch.undo()
     assert System0(arm, lim(), station_id=new_id("sta"), workspace_id=WS).real  # the default clock is fine
+    # the wall clock decides start token expiry: a frozen one would keep an expired token good forever
+    with pytest.raises(SafetyPartMissing, match="wall clock"):
+        System0(arm, lim(), station_id=new_id("sta"), workspace_id=WS, wall_ns=lambda: 1_800_000_000_000_000_000)
+    monkeypatch.setattr(time, "time_ns", lambda: 1_800_000_000_000_000_000)
+    with pytest.raises(SafetyPartMissing, match="wall clock"):
+        System0(arm, lim(), station_id=new_id("sta"), workspace_id=WS, wall_ns=time.time_ns)
+    monkeypatch.undo()
     fake = slots.create("robot", "fake")
     fake.connect()
-    assert not System0(fake, lim(), clock_ns=fast).real  # fakes and sim time may use any clock
+    assert not System0(fake, lim(), clock_ns=fast, wall_ns=fast).real  # fakes and sim time may use any clock
 
 
 def test_limits_cannot_be_wider_than_the_hardware(robot):
@@ -369,7 +378,7 @@ def bench(lim, sta):
     built = []
 
     def build(**kw):
-        built.append(System0(arm, lim(), station_id=sta, workspace_id=WS, wall_ns=lambda: WALL, **kw))
+        built.append(System0(arm, lim(), station_id=sta, workspace_id=WS, **kw))
         return built[-1]
     yield build
     for s0 in built:
@@ -384,8 +393,8 @@ def test_a_real_robot_with_no_start_token_is_refused(bench):
 @pytest.mark.parametrize("tok,needle", [
     (lambda sta: token(new_id("sta")), "is for station"),
     (lambda sta: token(sta, workspace_id=new_id("ws")), "is for workspace"),
-    (lambda sta: token(sta, issued=WALL - 61_000_000_000), "expired"),
-    (lambda sta: token(sta, issued=WALL + 1_000_000_000), "in the future"),
+    (lambda sta: token(sta, issued=time.time_ns() - 61_000_000_000), "expired"),
+    (lambda sta: token(sta, issued=time.time_ns() + 10_000_000_000), "in the future"),
     (lambda sta: token(sta, life_s=MAX_TOKEN_LIFETIME_NS / 1e9 + 1), "more than"),
     (lambda sta: token(sta, session_id=new_id("ses")), "is for session"),
     (lambda sta: "a string", "must be a StartToken"),

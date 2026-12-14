@@ -12,6 +12,8 @@ F11 ran the thinnest full loop once before ten lanes build on the contracts: a s
 
 The fingerprint covers shapes, not source, so a refactor inside a surface stays free. Wording is not contract: docstrings, and the `description` text pydantic copies from them into the JSON schema, are left out. Known-answer vectors pin `derived_id`, `stream_id`, `event_id` and `StationSnapshot.content_digest`, since a drift there would orphan every stored id and digest without changing any shape. Behaviour behind the shapes (validators, the order of System 0's limits, what each conformance section asserts) is held by `tests/schema`, `tests/safety`, `tests/conformance` and the skeleton test. Weakening one of those tests is a contract change too.
 
+Schema and slots froze at version 1 and moved to version 2 before this ADR merged. Review of the F11 PR found two contracts phases B and C would have to break (ADR 0011), so they were fixed in the same PR and recorded as a bump, the way any later change will be. Version 1 was never live on main: no lane built on it and no stored data uses it. Its entries stay in `frozen_contracts.json` as the record of what review changed.
+
 ## How a change happens after the freeze
 
 1. A change request to the coordinator, landed as its own safety-tier PR, never inside a lane's PR.
@@ -29,7 +31,7 @@ Adding counts: a new optional field, record type, word, slot or capability. That
 
 ## Settled by the skeleton
 
-- A sim station's monotonic clock may be sim time. The simulator adapter (`clock`) and System 0 (`clock_ns`) then read the same clock, `Observation.t` included, and the watchdog guards sim time. A station with any real device uses `time.monotonic`: System 0 refuses a custom `clock_ns` when any device is real.
+- A sim station's monotonic clock may be sim time. The simulator adapter (`clock`) and System 0 (`clock_ns`) then read the same clock, `Observation.t` included, and the watchdog guards sim time. A station with any real device uses the real clocks: System 0 refuses a custom `clock_ns` (watchdog, speed limit, stop latch) or `wall_ns` (start token expiry) when any device is real. Token tests on real devices run on the real wall clock with short token lives.
 - Record times are the monotonic clock plus the epoch offset measured at session start (ADR 0007). `Step.t_ns` and `Observation.t` are monotonic; the station adds the offset.
 - An absolute `joint_position` chunk column `<role>/<joint>` drives the equipment profile's `joint_order` entry of the same name. A joint no column drives fails closed.
 
