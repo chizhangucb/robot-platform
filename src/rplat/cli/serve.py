@@ -23,4 +23,5 @@ def register(app: typer.Typer) -> None:
 
         port = port or int(os.environ.get("PORT") or 8000)
         emit({"host": host, "port": port}, wants_json(ctx, as_json), f"serving on http://{host}:{port}")
-        uvicorn.run(create_app(), host=host, port=port, log_level="info")
+        # behind Railway's proxy: trust X-Forwarded-* so redirects keep https
+        uvicorn.run(create_app(), host=host, port=port, log_level="info", proxy_headers=True, forwarded_allow_ips="*")

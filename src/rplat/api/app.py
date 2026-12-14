@@ -68,22 +68,31 @@ def discover_routes() -> list[tuple[str, Any, bool]]:
     return found
 
 
+def _public_paths(found: list[tuple[str, Any, bool]]) -> frozenset[str]:
+    return frozenset(r.path for _, router, public in found if public for r in router.routes if hasattr(r, "path"))
+
+
 def create_app(platform: Any | None = None, login: Any | None = None) -> FastAPI:
     from rplat.platform import Platform
 
-    app = FastAPI(title="rplat", docs_url=None, redoc_url=None, openapi_url=None)
+    # redirect_slashes off: a redirect would tell a logged-out caller that a path exists
+    app = FastAPI(title="rplat", docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     app.state.platform = platform or Platform()
     app.state.login = login if login is not None else build_login()
-    for _, router, public in discover_routes():
-        app.include_router(router, dependencies=[] if public else [Depends(require_login)])
+    found = discover_routes()
+    public = _public_paths(found)
 
-    @app.exception_handler(404)
-    async def not_found(request: Request, exc: Exception) -> JSONResponse:
-        # an unknown path must not reveal what exists: no login is 401, a valid login is 404
-        try:
-            require_login(request)
-        except HTTPException as e:
-            return JSONResponse({"detail": e.detail}, status_code=e.status_code, headers=e.headers)
-        return JSONResponse({"detail": "not found"}, status_code=404)
+    @app.middleware("http")
+    async def login_gate(request: Request, call_next):
+        # login is checked before routing, so a logged-out caller learns nothing about which paths,
+        # methods or redirects exist: every path but a public one is 401, matched or not
+        if request.scope["path"] not in public:
+            try:
+                require_login(request)
+            except HTTPException as e:
+                return JSONResponse({"detail": e.detail}, status_code=e.status_code, headers=e.headers)
+        return await call_next(request)
 
+    for _, router, is_public in found:
+        app.include_router(router, dependencies=[] if is_public else [Depends(require_login)])
     return app

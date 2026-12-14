@@ -5,7 +5,9 @@ One container serves the API. Railway builds the `Dockerfile` and checks `/healt
 ## What runs
 
 - `rplat serve --host 0.0.0.0 --port $PORT`
-- `GET /health` is open. Every other path needs a login token (bearer), else 401.
+- `GET` and `HEAD` `/health` are open. Every other path needs a login token (bearer), else 401. The check runs before routing, so a logged-out caller gets 401 for any method (HEAD, OPTIONS, wrong method), trailing slash or encoded slash, whether or not the path exists. Slash redirects are off. A logged-in caller gets a route's own 404 and headers.
+- The container runs as a non-root user (`rplat`) that owns `/data`. Base image and uv are pinned by digest; bump them on purpose.
+- `rplat serve` trusts `X-Forwarded-*` headers (Railway's proxy), so any redirect keeps https.
 - Storage is SQLite and a local folder under `/data` (`RPLAT_HOME`). No add-ons, no database, no volume.
   - Without a volume, data is lost on every redeploy. Fine for the skeleton. Do not rely on it.
 

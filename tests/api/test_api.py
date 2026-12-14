@@ -2,7 +2,7 @@
 import re
 
 import pytest
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.testclient import TestClient
 
 from rplat.api import create_app
@@ -89,3 +89,41 @@ def test_serve_command_is_discovered():
     r = CliRunner().invoke(build_app(), ["serve", "--help"])
     out = re.sub(r"\x1b\[[0-9;]*m", "", r.output)  # CI sets GITHUB_ACTIONS, which makes typer color option names
     assert r.exit_code == 0 and "--port" in out
+
+
+@pytest.fixture
+def protected(parts, monkeypatch):
+    p, login = parts
+    r = APIRouter()
+
+    @r.get("/stations/{sid}")
+    def station(sid: str):
+        raise HTTPException(404, f"station {sid} not found", headers={"X-Why": "missing"})
+
+    monkeypatch.setattr(appmod, "discover_routes", lambda: [*_orig(), ("x", r, False)])
+    return TestClient(create_app(p, login), raise_server_exceptions=False), login
+
+
+_orig = appmod.discover_routes
+
+
+def test_a_routes_own_404_detail_and_headers_come_through(protected):
+    c, login = protected
+    h = {"Authorization": f"Bearer {login.issue_agent_key('a')}"}
+    r = c.get("/stations/abc", headers=h)
+    assert r.status_code == 404 and r.json() == {"detail": "station abc not found"} and r.headers["x-why"] == "missing"
+    assert c.get("/nothing-here", headers=h).status_code == 404
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD", "OPTIONS", "POST", "DELETE"])
+@pytest.mark.parametrize("path", ["/stations/abc", "/stations/abc/", "/stations%2fabc", "/stations/", "/stations", "//stations/abc",
+                                  "/health/", "/health%2f", "/nothing"])
+def test_logged_out_callers_get_401_for_any_method_and_path(protected, method, path):
+    c, _ = protected
+    r = c.request(method, path, follow_redirects=False)
+    assert r.status_code == 401 and "location" not in r.headers and "allow" not in r.headers
+
+
+def test_head_on_health_works(client):
+    r = client.head("/health")
+    assert r.status_code == 200 and r.content == b""
