@@ -29,28 +29,32 @@ def home(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def revision(tmp_path, home):
-    ws = new_id("ws")
-    made = [record_session(tmp_path / f"a{k}.mcap", [EpSpec(control={0: "policy", 1: "policy"}) for _ in range(2)],
-                           ws=ws) for k in range(2)]
-    f = tmp_path / "recipe.yaml"
-    f.write_text(yaml.safe_dump({"name": "cli", "task": new_id("task"), "sessions": [str(p) for p, _ in made],
-                                 "steps": [{"step": "curate"}]}))
-    code, out = run("--json", "data", "revise", "--recipe", str(f))
-    assert code == 0, out
-    d = json.loads(out)
-    return d["revision_id"], [i for _, ids in made for i in ids]
+def make(tmp_path, home):
+    """A revision of 4 episodes in 2 sessions. ``allowed`` is the formats each episode (by position) may export as,
+    decided before the revision is made, as the rights of an episode are."""
+    def build(allowed=None):
+        ws = new_id("ws")
+        made = [record_session(tmp_path / f"a{k}.mcap", [EpSpec(control={0: "policy", 1: "policy"}) for _ in range(2)],
+                               ws=ws) for k in range(2)]
+        ids = [i for _, ids in made for i in ids]
+        idx = Index(home / "index")
+        for p, _ in made:
+            idx.ingest(p)
+        for n, i in enumerate(ids):
+            idx.add_label(i, "license", "internal")
+            for fmt in (allowed[n] if allowed else ("lerobot", "gr00t", "rlds")):
+                idx.add_label(i, "allowed_export", fmt)
+        f = tmp_path / "recipe.yaml"
+        f.write_text(yaml.safe_dump({"name": "cli", "task": new_id("task"), "sessions": [str(p) for p, _ in made],
+                                     "steps": [{"step": "curate"}]}))
+        code, out = run("--json", "data", "revise", "--recipe", str(f))
+        assert code == 0, out
+        return json.loads(out)["revision_id"], ids
+    return build
 
 
-def allow(ids, fmt):
-    idx = Index(Platform().home / "index")
-    for i in ids:
-        idx.add_label(i, "allowed_export", fmt)
-
-
-def test_export_lerobot_exits_0_and_prints_the_digest(revision, tmp_path):
-    rid, ids = revision
-    allow(ids, "lerobot")
+def test_export_lerobot_exits_0_and_prints_the_digest(make, tmp_path):
+    rid, ids = make()
     code, out = run("--json", "export", "lerobot", rid, "--out", str(tmp_path / "lr"))
     assert code == 0, out
     d = json.loads(out)
@@ -60,36 +64,33 @@ def test_export_lerobot_exits_0_and_prints_the_digest(revision, tmp_path):
 
 
 @pytest.mark.parametrize("fmt", ["gr00t", "rlds"])
-def test_the_other_formats_have_their_commands(revision, tmp_path, fmt):
-    rid, ids = revision
-    allow(ids, fmt)
+def test_the_other_formats_have_their_commands(make, tmp_path, fmt):
+    rid, ids = make()
     code, out = run("export", fmt, rid, "--out", str(tmp_path / fmt))
     assert code == 0 and "4 episodes" in out and (tmp_path / fmt).is_dir()
 
 
-def test_a_disallowed_episode_exits_1_names_it_and_logs_it(revision, tmp_path):
-    rid, ids = revision
-    allow(ids[:3], "lerobot")
+def test_a_disallowed_episode_exits_1_names_it_and_logs_it(make, tmp_path):
+    rid, ids = make([("lerobot",)] * 3 + [()])
     code, out = run("export", "lerobot", rid, "--out", str(tmp_path / "lr"))
     assert code == 1 and "refused" in out and ids[3] in out and not (tmp_path / "lr").exists()
     log = [e for e in Platform().meta.find(Event, type="dataset_refused") if e.data.get("operation") == "export"]
     assert len(log) == 1 and ids[3] in log[0].data["reason"]
 
 
-def test_an_unknown_revision_exits_2(revision, tmp_path):
+def test_an_unknown_revision_exits_2(make, tmp_path):
     code, out = run("export", "lerobot", "ds_aaaaaaaaaaaaaaaa", "--out", str(tmp_path / "x"))
     assert code == 2 and "no dataset revision" in out
 
 
-def test_a_bad_fps_exits_1(revision, tmp_path):
-    rid, ids = revision
-    allow(ids, "lerobot")
+def test_a_bad_fps_exits_1(make, tmp_path):
+    rid, ids = make()
     code, out = run("export", "lerobot", rid, "--out", str(tmp_path / "x"), "--fps", "100")
     assert code == 1 and "not resampled" in out
 
 
-def test_retention_is_a_dry_run_unless_apply_is_given(revision, tmp_path, monkeypatch):
-    rid, ids = revision
+def test_retention_is_a_dry_run_unless_apply_is_given(make, tmp_path, monkeypatch):
+    rid, ids = make()
     plat = Platform()
     idx = Index(plat.home / "index")
     sessions = idx.sessions()

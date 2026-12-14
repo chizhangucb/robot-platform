@@ -449,6 +449,7 @@ def lock_held_out(ds: Datasets, *, workspace_id: str, task_id: str, member_id: s
                     episode_ids=tuple(sorted(ids)), initial_conditions=tuple(e.initial_condition for e in eps),
                     locked_by=member_id)
     ds.meta.put(hs)
+    refuse_if_deleting(ds, workspace_id, _sessions_of(ds, hs.episode_ids), f"held-out set {hs.id}")
     return hs
 
 
@@ -626,12 +627,47 @@ def log_refusal(ds: Datasets, workspace_id: str, reason: str, **data: Any) -> Ev
 # ---------------------------------------------------------------- recording a revision
 
 
+#: Retention writes the first before it deletes a raw session's bytes and turns it into the second when done
+#: (``rplat.data.retention``). Whatever starts to depend on a session writes its record first and then looks for
+#: these, so of a delete and a new dependent at least one sees the other and the dependent is refused.
+DELETING_EVENTS = ("raw_session_deleting", "raw_session_deleted")
+
+
+def deleting_sessions(ds: Datasets, session_ids: Iterable[str]) -> list[str]:
+    """Which of ``session_ids`` retention is deleting or has deleted. Read fresh from the meta store."""
+    out = []
+    for sid in sorted(set(session_ids)):
+        if any(e.type in DELETING_EVENTS for e in ds.meta.find(Event, session_id=sid)):
+            out.append(sid)
+    return out
+
+
+def refuse_if_deleting(ds: Datasets, workspace_id: str, session_ids: Iterable[str], what: str) -> None:
+    """Call right after ``what`` was stored: a raw session retention is deleting cannot be depended on."""
+    gone = deleting_sessions(ds, session_ids)
+    if gone:
+        why = f"{what}: raw session {', '.join(gone)} is being deleted by retention, or is deleted"
+        log_refusal(ds, workspace_id, why, operation="session_deleting", sessions=gone)
+        raise RevisionRefused([why])
+
+
+def _sessions_of(ds: Datasets, episode_ids: Iterable[str]) -> set[str]:
+    out: set[str] = set()
+    for e in episode_ids:
+        try:
+            out.update(x.session_id for x in chain_of(ds, e))
+        except KeyError:
+            pass
+    return out
+
+
 def record_revision(ds: Datasets, rev: DatasetRevision, derivation: Derivation) -> DatasetRevision:
     """Store the derivation, then the revision (so a stored revision always has its derivation)."""
     if derivation.output_id != rev.id or rev.derivation_id != derivation.id:
         raise ValueError("the derivation and the revision do not name each other")
     ds.meta.put(derivation)
     ds.meta.put(rev)
+    refuse_if_deleting(ds, rev.workspace_id, _sessions_of(ds, rev.episode_ids), f"revision {rev.id}")
     return rev
 
 

@@ -30,6 +30,7 @@ class EpSpec:
     phases: Mapping[int, str] = field(default_factory=dict)
     control: Mapping[int, str] = field(default_factory=dict)
     latch: Sequence[int] = ()
+    skip_applied: Sequence[int] = ()  # steps System 0 recorded no applied action for
 
 
 def record_session(path: Path, specs: Sequence[EpSpec], *, ws: str | None = None, station: str | None = None,
@@ -51,9 +52,11 @@ def record_session(path: Path, specs: Sequence[EpSpec], *, ws: str | None = None
             pos = [0.02 * m * (1 + 0.1 * j) for j in range(len(JOINTS))]
             w.joint_states(role, t, pos, [0.0] * len(JOINTS))
             w.action_commanded(role, t, [p + 0.01 for p in pos])
-            w.action_applied(role, t + 1000, pos)
+            if i not in s.skip_applied:
+                w.action_applied(role, t + 1000, pos)
             w.control_step(role, t, step + i, control_source=s.control.get(i, "human"),
-                           takeover_phase=s.phases.get(i, "autonomous"), applied_time_ns=t + 1000,
+                           takeover_phase=s.phases.get(i, "autonomous"),
+                           applied_time_ns=None if i in s.skip_applied else t + 1000,
                            flags=("stop_latch",) if i in s.latch else ())
         w.end_episode(t_ns=clock.t)
         t = clock.tick(STEP)

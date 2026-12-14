@@ -131,7 +131,7 @@ def make_export_event(world, ses, ids):
 
 KINDS = {
     "revision": make_revision, "derivation": make_derivation_from_session,
-    "derivation from episode": make_derivation_from_episode, "derived episode": make_derived_episode,
+    "derivation from episode": make_derivation_from_episode, "derived_episode": make_derived_episode,
     "held_out_set": make_held_out, "stats": make_stats, "export": make_export_event,
 }
 
@@ -150,6 +150,7 @@ def test_every_kind_of_dependent_protects_its_session(world, kind):
 
 def test_the_kinds_are_the_ones_named_in_the_module():
     assert set(retention.KINDS) == {"revision", "derivation", "held_out_set", "stats", "export"}
+    assert {k for k in KINDS if " " not in k} >= set(retention.KINDS) - {"stats", "export", "derivation"} | {"derived_episode"}
 
 
 def test_a_real_revision_derivation_stats_and_export_protect_their_sessions(world, tmp_path):
@@ -188,13 +189,178 @@ def test_a_dependent_made_between_the_plan_and_the_apply_still_protects(world, m
     assert verdict(p, ses.id).reason == "has_dependents" and world.ds.blob.deleted == []
 
 
-def test_a_store_that_cannot_be_read_deletes_nothing(world):
+def test_a_reference_that_cannot_be_resolved_keeps_every_session_of_the_workspace(world):
     ses, ids = session_of(world, "a")
+    other, _ = session_of(world, "b")
     world.platform.meta.put(DatasetRevision(workspace_id=ses.workspace_id, name="r", task_id=world.task,
                                             episode_ids=(new_id("ep"),)))  # names an episode no store holds
-    with pytest.raises(LookupError, match="in no store"):
-        retention.apply(world.ds, RULE, now_ns=NOW)
+    p = retention.apply(world.ds, RULE, now_ns=NOW)
+    for sid in (ses.id, other.id):
+        v = verdict(p, sid)
+        assert v.reason == "unresolved" and v.keep and "in no store" in v.detail
     assert world.ds.blob.deleted == [] and world.ds.blob.exists(ses.raw_log_key)
+    with pytest.raises(LookupError, match="in no store"):
+        retention.dependents(world.ds, {ses.id})
+
+
+def test_no_episode_index_means_nothing_is_deleted(world):
+    ses, _ = session_of(world, "a")
+    world.ds.mirror(world.index.episodes())  # the session is known to the meta store, its episodes only to the index
+    world.ds.index = None
+    p = retention.apply(world.ds, RULE, now_ns=NOW)
+    assert verdict(p, ses.id).reason == "unresolved" and "no episode index" in verdict(p, ses.id).detail
+    assert world.ds.blob.deleted == [] and world.ds.blob.exists(ses.raw_log_key)
+
+
+def test_a_meta_store_with_no_reference_index_deletes_nothing(world):
+    ses, _ = session_of(world, "a")
+
+    class Bare:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __getattr__(self, name):
+            if name in ("referrers", "referrers_many"):
+                raise AttributeError(name)
+            return getattr(self.inner, name)
+
+    world.ds.meta = Bare(world.platform.meta)
+    p = retention.apply(world.ds, RULE, now_ns=NOW)
+    assert verdict(p, ses.id).reason == "unresolved" and world.ds.blob.exists(ses.raw_log_key)
+
+
+def test_a_features_hardware_proof_protects_the_bench_session(world):
+    from rplat.schema.ops import FeatureStatus, Proof
+
+    ses, _ = session_of(world, "bench")
+    world.platform.meta.put(FeatureStatus(workspace_id=ses.workspace_id, feature="C05",
+                                          hardware_proven=Proof(evidence="bench", by=world.member,
+                                                                session_id=ses.id)))
+    p = retention.apply(world.ds, RULE, now_ns=NOW)
+    assert verdict(p, ses.id).reason == "has_dependents" and "feature_status" in verdict(p, ses.id).dependents
+    assert world.ds.blob.exists(ses.raw_log_key)
+
+
+def test_a_trial_that_names_an_episode_protects_its_session(world):
+    from rplat.schema.measuring import Trial
+
+    ses, ids = session_of(world, "trial")
+    world.platform.meta.put(Trial(workspace_id=ses.workspace_id, plan_id=new_id("tp"), index=0,
+                                  checkpoint_id=new_id("ck"), station_id=new_id("sta"), episode_id=ids[0],
+                                  success=True))
+    p = retention.apply(world.ds, RULE, now_ns=NOW)
+    assert verdict(p, ses.id).reason == "has_dependents" and "trial" in verdict(p, ses.id).dependents
+    assert world.ds.blob.exists(ses.raw_log_key)
+
+
+def test_an_export_event_that_names_only_episodes_still_protects_the_session(world):
+    ses, ids = session_of(world, "old")
+    world.platform.meta.put(Event(workspace_id=ses.workspace_id, type="dataset_exported",
+                                  data={"export_id": "x", "episode_ids": [ids[0]]}))
+    assert verdict(retention.apply(world.ds, RULE, now_ns=NOW), ses.id).reason == "has_dependents"
+    assert world.ds.blob.exists(ses.raw_log_key)
+
+
+def test_an_export_event_that_names_nothing_resolvable_keeps_everything(world):
+    ses, _ = session_of(world, "old")
+    world.platform.meta.put(Event(workspace_id=ses.workspace_id, type="dataset_exported", data={"export_id": "x"}))
+    v = verdict(retention.apply(world.ds, RULE, now_ns=NOW), ses.id)
+    assert v.reason == "unresolved" and "names no session" in v.detail and world.ds.blob.exists(ses.raw_log_key)
+
+
+def test_a_blob_key_that_a_kept_session_also_uses_is_never_deleted(world, tmp_path):
+    """Two sessions indexed from files of the same name get the same key: deleting the unreferenced one's would
+    delete the referenced one's bytes."""
+    from dataset_helpers import record_session
+
+    (tmp_path / "x").mkdir()
+    (tmp_path / "y").mkdir()
+    pa, ia = record_session(tmp_path / "x" / "session.mcap", pattern_specs(1))
+    pb, ib = record_session(tmp_path / "y" / "session.mcap", pattern_specs(1))
+    world.index.ingest(pa, raw_log_key="sessions/session.mcap")
+    world.index.ingest(pb, raw_log_key="sessions/session.mcap")
+    world.ds.refresh()
+    sa = world.ds.episode(ia[0]).session_id
+    sb = world.ds.episode(ib[0]).session_id
+    world.ds.blob.put("sessions/session.mcap", pb.read_bytes())
+    world.platform.meta.put(DatasetRevision(workspace_id=world.ds.session(sb).workspace_id, name="r",
+                                            task_id=world.task, episode_ids=(ib[0],)))
+    p = retention.apply(world.ds, RULE, now_ns=NOW)
+    assert verdict(p, sb).reason == "has_dependents"
+    assert verdict(p, sa).reason == "shared_key" and sb in verdict(p, sa).detail
+    assert world.ds.blob.exists("sessions/session.mcap") and world.ds.blob.deleted == []
+
+
+def test_a_revision_that_lands_after_the_last_check_is_refused_not_stranded(world, monkeypatch):
+    """The dependents check runs, a revision is recorded, then the delete: the revision's own write finds the
+    delete marker and is refused, and the late dependent is reported."""
+    from rplat.data.revision import RevisionRefused, record_revision
+
+    ses, ids = session_of(world, "race")
+    real = retention.dependents
+    calls, refused = [], []
+
+    def dependents(ds, s=None):
+        out = real(ds, s)
+        calls.append(1)
+        if len(calls) == 2:  # the apply-time check just returned "none"; a revise commits right now
+            rid, did = new_id("ds"), new_id("drv")
+            drv = Derivation(id=did, workspace_id=ses.workspace_id, operation="select", source_ids=(ids[0],),
+                             output_id=rid)
+            rev = DatasetRevision(id=rid, workspace_id=ses.workspace_id, name="new", task_id=world.task,
+                                  episode_ids=(ids[0],), derivation_id=did)
+            try:
+                record_revision(world.ds, rev, drv)
+            except RevisionRefused as e:
+                refused.append(str(e))
+        return out
+
+    monkeypatch.setattr(retention, "dependents", dependents)
+    p = retention.apply(world.ds, RULE, now_ns=NOW)
+    assert len(refused) == 1 and "being deleted" in refused[0]  # the writer was told no
+    assert verdict(p, ses.id).reason == "deleted" and "revision" in verdict(p, ses.id).late_dependents
+    late = world.platform.meta.find(Event, type="raw_session_deleted_while_referenced")
+    assert len(late) == 1 and late[0].severity == "error"
+
+
+def test_a_revision_written_while_a_session_is_marked_deleting_is_refused(world):
+    from rplat.data.revision import RevisionRefused, record_revision
+
+    ses, ids = session_of(world, "a")
+    world.platform.meta.put(Event(workspace_id=ses.workspace_id, type="raw_session_deleting", session_id=ses.id))
+    rid, did = new_id("ds"), new_id("drv")
+    drv = Derivation(id=did, workspace_id=ses.workspace_id, operation="select", source_ids=(ids[0],), output_id=rid)
+    rev = DatasetRevision(id=rid, workspace_id=ses.workspace_id, name="n", task_id=world.task, episode_ids=(ids[0],),
+                          derivation_id=did)
+    with pytest.raises(RevisionRefused, match="being deleted"):
+        record_revision(world.ds, rev, drv)
+
+
+def test_a_cancelled_delete_leaves_the_session_writable_again(world, monkeypatch):
+    from rplat.data.revision import deleting_sessions
+
+    ses, ids = session_of(world, "a")
+    real = retention.plan
+    monkeypatch.setattr(retention, "plan", lambda *a, **k: (lambda p: (make_revision(world, ses, ids), p)[1])(real(*a, **k)))
+    p = retention.apply(world.ds, RULE, now_ns=NOW)  # a dependent lands after the plan: the apply cancels its marker
+    assert verdict(p, ses.id).reason == "has_dependents"
+    assert deleting_sessions(world.ds, [ses.id]) == []
+    assert len(world.platform.meta.find(Event, type="raw_session_delete_cancelled")) == 1
+
+
+def test_stale_partial_export_directories_are_reported(world, tmp_path):
+    import subprocess
+
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    out = tmp_path / "exports"
+    out.mkdir()
+    (out / f".lr.partial-{dead.pid}-5").mkdir()
+    world.platform.meta.put(Event(workspace_id=new_id("ws"), type="dataset_exported",
+                                  data={"path": str(out / "lr"), "session_ids": []}))
+    session_of(world, "a")
+    p = retention.plan(world.ds, RULE, now_ns=NOW)
+    assert any(".lr.partial-" in x for x in p.partials)
 
 
 def test_a_rule_with_no_age_keeps_everything(world):

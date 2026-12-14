@@ -52,6 +52,8 @@ def test_live_sim6_demo_revision_exported_and_loaded_with_lerobot(tmp_path, monk
     for p in paths:
         idx.ingest(p)
     ids = [e.id for e in idx.episodes()]
+    for i in ids:  # rights are decided before the revision is made
+        idx.add_label(i, "license", "internal")
     for i in ids[:-1]:  # every episode but one is allowed to export as lerobot
         idx.add_label(i, "allowed_export", "lerobot")
     recipe = {"name": "sim20", "task": new_id("task"), "sessions": [str(p) for p in paths],
@@ -86,12 +88,18 @@ def test_live_sim6_demo_revision_exported_and_loaded_with_lerobot(tmp_path, monk
     view = loader.training_view(dsets, rev)
     want = {e.id: len(view.episode_frames(e)) for e in view.episodes}
     lr = LeRobotDataset("rplat/sim20", root=out_dir)
+    manifest = json.loads((out_dir / "rplat_export.json").read_text())
     got = [int(lr.meta.episodes[i]["length"]) for i in range(lr.num_episodes)]
+    by_source: dict[str, int] = {}
+    for e in manifest["episodes"]:
+        by_source[e["episode_id"]] = by_source.get(e["episode_id"], 0) + e["frames"]
     print(f"LeRobot: {lr.num_episodes} episodes, {lr.num_frames} frames, fps {lr.fps}, features "
           f"{sorted(k for k in lr.features)}")
-    print(f"view: {len(want)} episodes, {sum(want.values())} frames; frame counts match: "
-          f"{lr.num_frames == sum(want.values())}")
-    assert lr.num_episodes == len(want) == done["episodes"] and lr.num_frames == sum(want.values()) == done["frames"]
-    assert got == list(want.values()) and len(lr) == lr.num_frames and lr.fps == 50
+    print(f"view: {len(want)} episodes, {sum(want.values())} frames; gaps split: {len(manifest['gaps'])}; "
+          f"action: {manifest['action']} ({manifest['applied_action_spec']['arms']['follower']['space']}); "
+          f"frame counts match: {lr.num_frames == sum(want.values())}")
+    assert lr.num_episodes == done["episodes"] == len(manifest["episodes"])
+    assert lr.num_frames == sum(want.values()) == done["frames"] and by_source == want
+    assert got == [e["frames"] for e in manifest["episodes"]] and len(lr) == lr.num_frames and lr.fps == 50
     sample = lr[0]
     print("first frame:", {k: tuple(v.shape) for k, v in sample.items() if hasattr(v, "shape")})

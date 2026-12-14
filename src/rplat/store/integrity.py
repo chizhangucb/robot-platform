@@ -66,6 +66,8 @@ def refs_of(record: Record) -> dict[str, str]:
         if isinstance(v, str):
             if is_id(v) and v != record.id:
                 out.setdefault(v, path)
+        elif hasattr(v, "model_dump"):  # a nested model (a Proof, a Split): its ids count too
+            walk(v.model_dump(), path)
         elif isinstance(v, dict) or hasattr(v, "items"):
             for k, x in v.items():
                 walk(k, f"{path}.{k}" if path else str(k))

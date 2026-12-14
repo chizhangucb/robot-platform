@@ -4,12 +4,14 @@ Layout (research note 01, ADR 0008): ``meta/info.json``, ``meta/stats.json``, ``
 style frame indexed by the task string), ``meta/episodes/chunk-000/file-000.parquet`` (episode boundaries and where
 each episode's rows are), ``data/chunk-XXX/file-XXX.parquet`` (many episodes per file, one row group each).
 
-Features: ``action`` (the commanded action, arms concatenated), ``observation.state``, the bool ``intervention``
-(shape ``(1,)`` for one arm, ``(arms,)`` with the arm roles as names for several) and LeRobot's own
-``timestamp``, ``frame_index``, ``episode_index``, ``index``, ``task_index``. ``timestamp`` is ``frame_index / fps``
-as LeRobot defines it; real capture time and the takeover phase per arm go in the side table
-``meta/rplat_frames.parquet`` keyed by episode, frame and arm, so stock readers still work. There are no camera
-features: the training view carries no images.
+Features: ``action`` (the APPLIED action, arms concatenated), ``observation.state``, the bool ``intervention``
+(true on takeover frames only; shape ``(1,)`` for one arm, ``(arms,)`` with the arm roles as names for several),
+``control_source`` (its own string field, same shape) and LeRobot's own ``timestamp``, ``frame_index``,
+``episode_index``, ``index``, ``task_index``. ``timestamp`` is ``frame_index / fps`` as LeRobot defines it, which
+is why an episode with a gap in it is split into gap-free episodes first (``base.split_at_gaps``); the real capture
+time (``time_ns``), the source episode, the segment, the takeover phase and the commanded action per arm go in the
+side table ``meta/rplat_frames.parquet`` keyed by episode, frame and arm, so stock readers still work. There are
+no camera features: the training view carries no images.
 
 Loading it needs the optional ``lerobot`` extra, and that import lives in tests, never here.
 """
@@ -49,6 +51,7 @@ def _features(d: ExportData) -> dict[str, dict[str, Any]]:
         "action": {"dtype": "float32", "shape": [len(d.action_names)], "names": list(d.action_names)},
         "observation.state": {"dtype": "float32", "shape": [len(d.state_names)], "names": list(d.state_names)},
         "intervention": {"dtype": "bool", "shape": [len(d.arms)], "names": None if one else list(d.arms)},
+        "control_source": {"dtype": "string", "shape": [len(d.arms)], "names": None if one else list(d.arms)},
     }
     for k, dt in (("timestamp", "float32"), ("frame_index", "int64"), ("episode_index", "int64"),
                   ("index", "int64"), ("task_index", "int64")):
@@ -103,6 +106,7 @@ def write(d: ExportData, out: Path) -> dict[str, Any]:
         table = pa.table({
             "action": vector(e.action, pa.float32()), "observation.state": vector(e.state, pa.float32()),
             "intervention": vector(e.intervention, pa.bool_()),
+            "control_source": vector(e.source.astype(str), pa.string()),
             "timestamp": pa.array((fi / d.fps).astype(np.float32)), "frame_index": pa.array(fi),
             "episode_index": pa.array(np.full(n, k, dtype=np.int64)),
             "index": pa.array(np.arange(frame_no, frame_no + n, dtype=np.int64)),
@@ -118,9 +122,11 @@ def write(d: ExportData, out: Path) -> dict[str, Any]:
             side.append(pa.table({
                 "episode_index": pa.array(np.full(n, k, dtype=np.int64)), "frame_index": pa.array(fi),
                 "arm": pa.array([arm] * n, pa.string()), "step": pa.array(e.step[:, j]),
-                "time_ns": pa.array(e.time_ns), "takeover_phase": pa.array(e.phase[:, j].tolist(), pa.string()),
+                "time_ns": pa.array(e.time_ns), "segment": pa.array(np.full(n, e.segment, dtype=np.int64)),
+                "takeover_phase": pa.array(e.phase[:, j].tolist(), pa.string()),
                 "control_source": pa.array(e.source[:, j].tolist(), pa.string()),
-                "episode_id": pa.array([e.episode_id] * n, pa.string())}))
+                "episode_id": pa.array([e.episode_id] * n, pa.string()),
+                "commanded": pa.array([c.tolist() for c in e.commanded[:, _arm_cols(d, j)]], pa.list_(pa.float32()))}))
         frame_no += n
         all_action.append(e.action)
         all_state.append(e.state)
@@ -154,7 +160,16 @@ def write(d: ExportData, out: Path) -> dict[str, Any]:
             "splits": {"train": f"0:{len(d.episodes)}"}, "data_path": DATA_PATH, "video_path": None,
             "features": _features(d)}
     (out / "meta" / "info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
-    return {"codebase_version": CODEBASE_VERSION, "data_files": file_no + 1, "side_table": FRAMES_TABLE}
+    return {"codebase_version": CODEBASE_VERSION, "data_files": file_no + 1, "side_table": FRAMES_TABLE,
+            "source_episodes": len(d.source_episodes), "split_at_gaps": len(d.gaps)}
+
+
+def _arm_cols(d: ExportData, j: int) -> slice:
+    """The columns of arm ``j`` in the concatenated action."""
+    if len(d.arms) == 1:
+        return slice(None)
+    idx = [i for i, n in enumerate(d.action_names) if n.startswith(f"{d.arms[j]}/")]
+    return slice(idx[0], idx[-1] + 1)
 
 
 def _data_schema(d: ExportData) -> pa.Schema:
@@ -165,6 +180,7 @@ def _data_schema(d: ExportData) -> pa.Schema:
         ("action", col(len(d.action_names), pa.float32())),
         ("observation.state", col(len(d.state_names), pa.float32())),
         ("intervention", col(len(d.arms), pa.bool_())),
+        ("control_source", col(len(d.arms), pa.string())),
         ("timestamp", pa.float32()), ("frame_index", pa.int64()), ("episode_index", pa.int64()),
         ("index", pa.int64()), ("task_index", pa.int64())])
 

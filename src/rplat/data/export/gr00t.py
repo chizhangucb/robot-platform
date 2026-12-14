@@ -3,7 +3,9 @@
 NVIDIA GR00T reads a LeRobot v2.1 dataset plus ``meta/modality.json``, which says which slice of
 ``observation.state`` and ``action`` is which arm. This writes exactly that: ``meta/info.json``,
 ``meta/episodes.jsonl``, ``meta/tasks.jsonl``, ``meta/modality.json`` and one parquet per episode. No GR00T code
-is imported (none is available offline), so ``tests/data/test_export.py`` checks it by reading it back. There are
+is imported (none is available offline), so ``tests/data/test_export.py`` checks it by reading it back. Timestamps are
+the real capture times (``capture_time_ns``, and ``timestamp`` as seconds from the first frame of the piece), the
+action is the applied action, and an episode with a gap is split into gap-free episodes (see ``base``). There are
 no video streams (the training view carries no images), so ``modality.json`` has an empty ``video`` section.
 """
 from __future__ import annotations
@@ -48,7 +50,9 @@ def write(d: ExportData, out: Path) -> dict[str, Any]:
         t = pa.table({
             "observation.state": vector(e.state, pa.float32()), "action": vector(e.action, pa.float32()),
             "intervention": vector(e.intervention, pa.bool_()),
-            "timestamp": pa.array((fi / d.fps).astype(np.float32)), "frame_index": pa.array(fi),
+            "control_source": vector(e.source.astype(str), pa.string()),
+            "timestamp": pa.array(((e.time_ns - e.time_ns[0]) / 1e9).astype(np.float32)),  # real, not i / fps
+            "capture_time_ns": pa.array(e.time_ns), "frame_index": pa.array(fi),
             "episode_index": pa.array(np.full(n, k, dtype=np.int64)),
             "index": pa.array(np.arange(frame_no, frame_no + n, dtype=np.int64)),
             "task_index": pa.array(np.full(n, tix[e.task], dtype=np.int64)),
@@ -59,7 +63,8 @@ def write(d: ExportData, out: Path) -> dict[str, Any]:
         pq.write_table(t, p)
         frame_no += n
     (out / "meta" / "episodes.jsonl").write_text(
-        "".join(json.dumps({"episode_index": k, "tasks": [e.task], "length": len(e), "episode_id": e.episode_id})
+        "".join(json.dumps({"episode_index": k, "tasks": [e.task], "length": len(e), "episode_id": e.episode_id,
+                                              "segment": e.segment})
                 + "\n" for k, e in enumerate(d.episodes)), encoding="utf-8")
     (out / "meta" / "tasks.jsonl").write_text(
         "".join(json.dumps({"task_index": i, "task": t}) + "\n" for i, t in enumerate(tasks)), encoding="utf-8")
@@ -74,6 +79,9 @@ def write(d: ExportData, out: Path) -> dict[str, Any]:
             "features": {"observation.state": vec(d.state_names), "action": vec(d.action_names),
                          "intervention": {"dtype": "bool", "shape": [len(d.arms)],
                                           "names": None if len(d.arms) == 1 else list(d.arms)},
+                         "control_source": {"dtype": "string", "shape": [len(d.arms)],
+                                            "names": None if len(d.arms) == 1 else list(d.arms)},
+                         "capture_time_ns": {"dtype": "int64", "shape": [1], "names": None},
                          "timestamp": {"dtype": "float32", "shape": [1], "names": None},
                          "frame_index": {"dtype": "int64", "shape": [1], "names": None},
                          "episode_index": {"dtype": "int64", "shape": [1], "names": None},
