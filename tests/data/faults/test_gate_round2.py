@@ -41,10 +41,11 @@ def test_one_late_frame_is_not_a_stale_camera_but_two_in_a_short_episode_are(tmp
     assert failed(gate_session(two)) == {"frame_age"}
 
 
-def test_a_long_episode_still_tolerates_five_percent_late(tmp_path):
-    path, _ = record(tmp_path / "l.mcap", ticks=100, age=lambda e, i: STALE if i % 25 == 0 else LATENCY)  # 4 of 100
+def test_a_long_episode_tolerates_five_percent_late_by_nearest_rank(tmp_path):
+    path, _ = record(tmp_path / "l.mcap", ticks=100, age=lambda e, i: STALE if i % 20 == 0 else LATENCY)  # 5 of 100
     assert gate_session(path).clean
-    path, _ = record(tmp_path / "m.mcap", ticks=100, age=lambda e, i: STALE if i % 10 == 0 else LATENCY)  # 10 of 100
+    six = {0, 17, 34, 51, 68, 85}
+    path, _ = record(tmp_path / "m.mcap", ticks=100, age=lambda e, i: STALE if i in six else LATENCY)  # 6 of 100
     assert failed(gate_session(path)) == {"frame_age"}
 
 
@@ -185,3 +186,32 @@ def test_a_long_dropout_in_a_long_episode_is_not_averaged_away(tmp_path):
     assert failed(r) == {"stream_rate"}, r.render()
     (f,) = r.failed[0].findings
     assert f.stream == CAM and f.episode_id == ep and "silent for 3.03 s" in f.message
+
+
+# review round 3
+
+def test_a_stream_with_no_nominal_rate_that_misses_a_whole_episode_fails_it(tmp_path):
+    path, ids = record(tmp_path / "none.mcap", episodes=3, cam_hz=None,
+                       frame=lambda e, i: None if e == 1 else jpeg(1000 * e + i))
+    r = gate_session(path)
+    assert failed(r) == {"stream_rate"} and {f.episode_id for f in r.failed[0].findings} == {ids[1]}, r.render()
+    assert "delivered nothing" in r.render()
+    path, _ = record(tmp_path / "ok.mcap", episodes=3, cam_hz=None)
+    assert gate_session(path).clean
+
+
+def test_ten_frozen_frames_across_motion_fail_as_a_whole(tmp_path):
+    # 10 identical frames while the arm moves 0.18 rad: the repeats before it crossed the tolerance count too
+    path, _ = record(tmp_path / "ten.mcap", frame=lambda e, i: jpeg(20) if 20 <= i < 30 else jpeg(i))
+    r = gate_session(path)
+    assert failed(r) == {"repeated_frames"}, r.render()
+    path, _ = record(tmp_path / "nine.mcap", frame=lambda e, i: jpeg(20) if 20 <= i < 29 else jpeg(i))
+    assert gate_session(path).clean  # nine are under the limit
+
+
+def test_exceptions_may_be_any_iterable(tmp_path):
+    path, _ = record(tmp_path / "both.mcap", frame=lambda e, i: jpeg(1), age=lambda e, i: STALE)
+    bad = gate_session(path)
+    assert failed(bad) == {"repeated_frames", "frame_age"}
+    r = gate_session(path, exceptions=iter([exc_for(bad, "integrity", session_id=bad.session_id)]))
+    assert r.passed and {c.name for c in r.excepted} == {"repeated_frames", "frame_age"}

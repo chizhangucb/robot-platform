@@ -241,7 +241,8 @@ def gate_session(path: str | Path, config: GateConfig | None = None, *,
         _order(state, episode_at, cfg),
         _warm_up(state, episodes, cfg),
     ]
-    results = [_apply(r, exceptions, reader.meta.session_id, reader.meta.station_id) for r in results]
+    excs = list(exceptions)  # any iterable, read once for every check
+    results = [_apply(r, excs, reader.meta.session_id, reader.meta.station_id) for r in results]
     dur = None
     if reader.ended_at_ns is not None and reader.meta.started_at_ns:
         dur = (reader.ended_at_ns - reader.meta.started_at_ns) / _NS
@@ -322,8 +323,8 @@ def _named(check: str, findings: list[Finding]) -> CheckResult:
 def _stream_rate(state, episodes, cfg: GateConfig) -> CheckResult:
     """Each sensor stream, in each episode. In the first episode the rate counts from the stream's first sample (a
     late start there is ``warm_up``'s); in every later one from the episode start, so a stream that starts late in a
-    later episode, or delivers nothing in one, is named for it. A stream with no nominal rate is judged only for
-    delivering nothing."""
+    later episode, or delivers nothing in one, is named for it. A stream with no nominal rate has no rate to meet,
+    but its silences are judged against its own median sample period, so an episode it delivers nothing in fails."""
     findings: list[Finding] = []
     sensors = [s for s in state.values() if s.info.kind in _SENSOR_KINDS]
     ends = [max(s.times) for s in sensors if s.times]
@@ -334,10 +335,14 @@ def _stream_rate(state, episodes, cfg: GateConfig) -> CheckResult:
             nominal = f"nominal {hz:g} Hz" if hz else "no nominal rate"
             findings.append(Finding("", f"delivered no samples ({nominal})", name))
             continue
-        if not hz:
-            continue
         times = sorted(st.times)
         first = times[0]
+        if hz:
+            period = 1 / hz
+        else:  # no nominal rate: the stream's own median period stands in, for silences only
+            steps = sorted(b - a for a, b in itertools.pairwise(times))
+            period = steps[len(steps) // 2] / _NS if steps else 0.0
+        limit = max(cfg.max_gap_s, 3 * period)
         if episodes:
             windows = []
             for k, (s, e, ep) in enumerate(episodes):
@@ -348,21 +353,24 @@ def _stream_rate(state, episodes, cfg: GateConfig) -> CheckResult:
             windows = [(first, max(ends), None)]
         for lo, hi, ep in windows:
             span = (hi - lo) / _NS
-            expected = span * hz
-            if expected < 1:
-                continue
             i, j = bisect.bisect_left(times, lo), bisect.bisect_right(times, hi)
             got = j - i
-            if got < cfg.min_rate_ratio * expected:
+            if not hz:
+                if not got and span > limit:
+                    findings.append(Finding("", f"delivered nothing in {span:.2f} s of this episode (no nominal "
+                                            "rate)", name, ep))
+                    continue
+            elif span * hz < 1:
+                continue
+            elif got < cfg.min_rate_ratio * span * hz:
                 findings.append(Finding("", f"delivered {got / span:.1f} Hz of nominal {hz:g} Hz "
                                         f"({got} samples in {span:.2f} s)", name, ep))
                 continue
             edges = [lo, *times[i:j], hi]
             silent, at = max((b - a, a) for a, b in itertools.pairwise(edges))
-            if silent / _NS > max(cfg.max_gap_s, 3 / hz):
-                findings.append(Finding("", f"silent for {silent / _NS:.2f} s from t={at} (limit "
-                                        f"{max(cfg.max_gap_s, 3 / hz):.2f} s), though {got / span:.1f} Hz over the "
-                                        "episode", name, ep))
+            if silent / _NS > limit:
+                findings.append(Finding("", f"silent for {silent / _NS:.2f} s from t={at} (limit {limit:.2f} s), "
+                                        f"though {got / span:.1f} Hz over the episode", name, ep))
     return _named("stream_rate", findings)
 
 
@@ -454,10 +462,12 @@ class _Motion:
 
 def _repeated(state, reader: SessionReader, episode_at, cfg: GateConfig) -> CheckResult:
     """A run of identical samples is a fault only while the arm moves: a still scene draws identical frames and a
-    resting arm repeats its reading. Motion is judged per episode, for the part of the run inside it: a sample counts
-    when the arm has moved since the first sample of that part. A run with at least ``max_repeat_run - 1`` such
-    repeats over all its parts is frozen, and named for each episode (or the gap between episodes) where it repeated
-    while the arm moved, so an idle episode the run reaches is not blamed for motion elsewhere."""
+    resting arm repeats its reading. Motion is judged per episode, for the part of the run inside it: when the arm
+    moves more than the tolerance from where it was at that part's first sample, every repeat in the part counts
+    (counting only the repeats after the crossing would raise the repeat limit by however many frames the motion
+    took). A run with at least ``max_repeat_run - 1`` counted repeats over all its parts is frozen, and named for each
+    episode (or the gap between episodes) whose part moved, so an idle episode the run reaches is not blamed for
+    motion elsewhere."""
     findings: list[Finding] = []
     if not any(st.runs for st in state.values()):
         return _named("repeated_frames", findings)
@@ -469,24 +479,26 @@ def _repeated(state, reader: SessionReader, episode_at, cfg: GateConfig) -> Chec
             parts = []
             for ep, group in itertools.groupby(times, key=episode_at):
                 ts = list(group)
-                moved = sum(1 for t in ts[1:] if (motion.joint(st.info.role, value[0], ts[0], t) if is_joint
-                                                   else motion.camera(ts[0], t)))
+                spans = any(motion.joint(st.info.role, value[0], ts[0], t) if is_joint else motion.camera(ts[0], t)
+                            for t in ts[1:])
+                moved = len(ts) - 1 if spans else 0  # every repeat in a part the arm moved through
                 parts.append((ep, moved, ts))
             if sum(p[1] for p in parts) < cfg.max_repeat_run - 1:
                 continue
             for ep, moved, ts in parts:
                 if moved:
                     findings.append(Finding("", f"{len(times)} identical samples in a row from t={times[0]} to "
-                                            f"t={times[-1]}; {moved} of them repeated while the arm moved here "
-                                            f"(t={ts[0]} to t={ts[-1]})", st.info.topic, ep))
+                                            f"t={times[-1]}; the arm moved during the {moved + 1} of them from "
+                                            f"t={ts[0]} to t={ts[-1]}", st.info.topic, ep))
     return _named("repeated_frames", findings)
 
 
 def _frame_age(state, episode_at, cfg: GateConfig) -> CheckResult:
     """Per stream and per episode (samples between episodes are one more group), so one stale episode among many
     is not averaged away and a short episode is judged too. A group fails when its 95th percentile age (nearest
-    rank, which under 20 samples is the oldest) is over the limit and at least two of its samples are: one late
-    write alone never fails a group, so a group of one sample cannot fail."""
+    rank: the ceil(0.95 n)-th youngest sample, so 5 of 100 late pass and 6 fail; under 20 samples it is the oldest)
+    is over the limit and at least two of its samples are: one late write alone never fails a group, so a group of
+    one sample cannot fail."""
     findings = []
     limit = cfg.max_frame_age_s * _NS
     for st in state.values():
@@ -497,7 +509,7 @@ def _frame_age(state, episode_at, cfg: GateConfig) -> CheckResult:
             by_ep.setdefault(episode_at(t), []).append(age)
         for ep, group in by_ep.items():
             ages = sorted(group)
-            p95 = ages[min(len(ages) - 1, int(0.95 * len(ages)))]
+            p95 = ages[math.ceil(0.95 * len(ages)) - 1]  # nearest rank: 95 of 100 samples at or under it
             late = len(ages) - bisect.bisect_right(ages, limit)
             if p95 > limit and late >= 2:
                 findings.append(Finding("", f"95th percentile age {p95 / _NS * 1000:.0f} ms, limit "
@@ -577,10 +589,9 @@ def covers(exc: CheckException, check: str, finding: Finding, session_id: str, s
     return exc.session_id == session_id
 
 
-def _apply(result: CheckResult, exceptions: Iterable[CheckException], session_id: str, station_id: str) -> CheckResult:
+def _apply(result: CheckResult, excs: Sequence[CheckException], session_id: str, station_id: str) -> CheckResult:
     if result.status != "fail":
         return result
-    excs = list(exceptions)
     findings = []
     for f in result.findings:
         by = next((e.id for e in excs if covers(e, result.name, f, session_id, station_id)), None)
