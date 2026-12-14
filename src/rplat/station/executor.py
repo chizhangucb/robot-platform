@@ -223,9 +223,7 @@ class Call:
     chunk: ActionChunk | None = None
     error: str | None = None
     stale_reported: bool = False
-    recorded: bool = False  # set by ``mark_recorded`` only once every part of the reply is in the session file
-    written: set[str] = field(default_factory=set)  # parts already in the file, so a retry never writes one twice
-    record_error: str | None = None  # the last recording failure, kept while the reply stays pending
+    recorded: bool = False  # handed over to be recorded (``arrived``): once, never again
     abandoned: bool = False  # given up on at close or reset: a reply that comes back later is dropped and logged
 
 
@@ -286,10 +284,14 @@ class ChunkExecutor:
             self._problems.append({"what": what, "policy_call_id": call.call_id, "error": f"{type(e).__name__}: {e}"})
 
     def problems(self) -> list[dict[str, Any]]:
-        """Bookkeeping failures since the last time this was asked (latency, clock, worker), to record as events."""
+        """Bookkeeping failures not yet recorded (latency, clock, worker). They stay listed until
+        ``problems_recorded``, so one is only dropped once its event is written."""
         with self._lock:
-            out, self._problems = self._problems, []
-            return out
+            return list(self._problems)
+
+    def problems_recorded(self, n: int) -> None:
+        with self._lock:
+            del self._problems[:n]
 
     def _run(self, call: Call, inp: PolicyInput) -> None:
         """One call, start to finish. Whatever fails (the policy, the latency source, the clock, anything else),
@@ -388,23 +390,24 @@ class ChunkExecutor:
         return self._in_flight is not None
 
     def arrived(self) -> list[Call]:
-        """Calls back and not yet recorded: this episode's, and any a reset forgot before they were recorded. A
-        call stays here until ``mark_recorded``, so a recording that fails is tried again."""
+        """Calls back since the last time this was asked, to record: this episode's, and any a reset forgot. Each is
+        handed over once (no retry: a failed write ends the recording, it is never written twice)."""
         with self._lock:
-            self._dropped = [c for c in self._dropped if not c.recorded]
-            return self._dropped + [c for c in self._calls if not c.recorded]
-
-    def mark_recorded(self, call: Call) -> None:
-        """Every part of the reply is in the session file."""
-        with self._lock:
-            call.recorded = True
-            call.record_error = None
+            out = self._dropped + [c for c in self._calls if not c.recorded]
+            self._dropped = []
+            for c in out:
+                c.recorded = True
+            return out
 
     def abandoned(self) -> list[Call]:
-        """Calls given up on since the last time this was asked (close or reset timed out), to record."""
+        """Calls given up on (close or reset timed out) whose ``call_abandoned`` event is not written yet. They stay
+        listed until ``abandoned_recorded``."""
         with self._lock:
-            out, self._abandoned = self._abandoned, []
-            return out
+            return list(self._abandoned)
+
+    def abandoned_recorded(self, calls: Sequence[Call]) -> None:
+        with self._lock:
+            self._abandoned = [c for c in self._abandoned if c not in calls]
 
     def _abandon(self) -> Call | None:
         """Give up on the call in flight, if any. Caller holds the lock."""
@@ -508,17 +511,22 @@ class ChunkExecutor:
         return took
 
     def close(self) -> None:
-        """Wait for a call in flight (up to the reset timeout), then stop the worker. Never blocks forever on a hung
-        policy: a call still running after the wait is abandoned (``abandoned``, for the loop to record before the
-        file seals), and its reply, if it ever comes, is dropped and logged. A reply that finishes during the wait
-        is in ``arrived`` after this returns."""
+        """Stop the worker, within one deadline: the reset timeout, counted from the start of the wait and shared by
+        the wait and the join, never spent twice. A call still running at the deadline is abandoned
+        (``abandoned``, for the loop to record before the file seals) and its reply, if it ever comes, is dropped and
+        logged. A reply that finishes before the deadline is in ``arrived`` after this returns."""
         self._closed = True
+        deadline = time.monotonic() + self._reset_timeout
         if self._worker is not None and self._worker.is_alive():
-            self.wait(self._reset_timeout)
+            idle = self.wait(self._reset_timeout)
+            if not idle:
+                with self._lock:
+                    self._abandon()  # at the deadline: given up on now, before anything else can deliver it
             try:
-                self._jobs.put(None, timeout=self._reset_timeout)
+                self._jobs.put(None, timeout=0)  # never blocks; the worker ends after the call it is in, if any
             except queue.Full:
                 pass
-            self._worker.join(timeout=self._reset_timeout)
+            if idle:
+                self._worker.join(timeout=max(0.0, deadline - time.monotonic()))
         with self._lock:
             self._abandon()

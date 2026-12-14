@@ -170,9 +170,7 @@ def test_reset_waits_for_a_call_in_flight_and_drops_its_reply_from_picking():
         assert not ex.in_flight
         handed = ex.arrived()  # still handed over, to be recorded (PR 26 round 3)
         assert len(handed) == 1 and handed[0].chunk is not None
-        assert ex.arrived() == handed  # pending until recorded (round 4)
-        ex.mark_recorded(handed[0])
-        assert not ex.arrived()
+        assert not ex.arrived()  # once: never handed twice (round 5, no retries)
         now = time.monotonic_ns()
         assert ex.pick(now, now, prev=np.zeros(6)).target is None  # but never picked: the old episode's chunk is gone
     finally:

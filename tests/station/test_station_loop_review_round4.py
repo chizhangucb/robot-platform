@@ -1,5 +1,4 @@
-"""PR 26 review round 4 (Codex), the recording path: a reply is recorded only when every part is written, retried
-until close, and an explicit ``record_failed`` if it never is; a hung call is ``call_abandoned`` and its late
+"""PR 26 review round 4 (Codex), the recording path: a hung call is ``call_abandoned`` and its late
 reply never touches a sealed file; no failure in the worker strands a call or kills the worker unseen."""
 import dataclasses
 import logging
@@ -66,74 +65,8 @@ def request(r, ex):
                       anchor=np.zeros(6), consumed=())
 
 
-# ---------------------------------------------------------------- 1. recorded only once every part is written
-
-
-def test_a_futures_write_that_fails_once_is_retried_and_nothing_is_written_twice(tmp_path):
-    p = Futures()
-    r = rig(tmp_path, p, episode_s=0.04)
-    ex = r.loop.executor
-    calls = [ex.request(inp(p), obs_ns=r.loop._now(), anchor=np.zeros(6), consumed=()) for _ in range(2)]
-    original = r.writer.predicted_states
-    attempts = []
-
-    def fail_once(*a, **kw):
-        attempts.append(1)
-        if len(attempts) == 1:
-            raise OSError("transient recording failure")
-        return original(*a, **kw)
-
-    r.writer.predicted_states = fail_once
-    try:
-        r.loop.close()  # the close flush retries; never raises for a reply
-        assert all(c.recorded for c in calls)
-        r.writer.close()
-        chunks, futures = topics(r)
-        for c in calls:
-            assert chunks.count(c.call_id) == 1 and futures.count(c.call_id) == 1
-        assert not events(r, "record_failed")
-    finally:
-        r.writer.predicted_states = original
-        r.writer.close()
-
-
-def test_a_reply_that_never_records_gets_record_failed_at_close(tmp_path):
-    p = Futures()
-    r = rig(tmp_path, p, episode_s=0.04)
-    call = r.loop.executor.request(inp(p), obs_ns=r.loop._now(), anchor=np.zeros(6), consumed=())
-
-    def broken(*a, **kw):
-        raise OSError("disk full")
-
-    r.writer.predicted_states = broken
-    r.loop.close()
-    r.writer.close()
-    failed = events(r, "record_failed")
-    assert failed == [{"policy_call_id": call.call_id, "error": "OSError: disk full"}]
-    chunks, futures = topics(r)
-    assert chunks.count(call.call_id) == 1 and call.call_id not in futures
-
-
-def test_a_write_that_fails_mid_episode_is_retried_on_the_next_tick(tmp_path):
-    p = Futures()
-    r = rig(tmp_path, p, episode_s=0.2)
-    original = r.writer.predicted_states
-    attempts = []
-
-    def fail_once(*a, **kw):
-        attempts.append(1)
-        if len(attempts) == 1:
-            raise OSError("transient")
-        return original(*a, **kw)
-
-    r.writer.predicted_states = fail_once
-    res = r.loop.run_episode(ic())
-    r.loop.close()
-    r.writer.close()
-    assert res.end_reason == "finished"
-    chunks, futures = topics(r)
-    assert sorted(chunks) == sorted(futures) and len(set(chunks)) == len(chunks)
-    assert not events(r, "record_failed")
+# ---------------------------------------------------------------- 1. (round 5 replaced retries: no retry, a failed
+# write ends the recording; see test_station_loop_review_round5.py)
 
 
 # ---------------------------------------------------------------- 2. a hung call is abandoned, explicitly
