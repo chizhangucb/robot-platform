@@ -710,12 +710,14 @@ def _hidden_copies(parents: Sequence[Path]) -> list[tuple[Path, str]]:
     return out
 
 
-def _holds(path: Path, export_id: str) -> bool:
-    """Whether ``path`` still holds the export ``export_id`` (its manifest says so): never retract another one."""
+def _holder(path: Path) -> str | None:
+    """The export id the manifest at ``path`` names, or None when that cannot be read (missing, unreadable, cut
+    short, not an object): then nobody can say whose it is."""
     try:
-        return json.loads((path / MANIFEST).read_text(encoding="utf-8")).get("export_id") == export_id
+        got = json.loads((path / MANIFEST).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
+        return None
+    return got.get("export_id") if isinstance(got, dict) and isinstance(got.get("export_id"), str) else None
 
 
 def pending_retractions(ds: Datasets, extra: Sequence[Path] = ()) -> list[dict[str, Any]]:
@@ -737,15 +739,22 @@ def retry_retractions(ds: Datasets, extra: Sequence[Path] = ()) -> list[dict[str
         done.add(ev.id)
         reason = str(ev.data.get("reason") or "retraction retried")
         path = Path(str(ev.data.get("path") or ""))
-        if ev.data.get("path") and path.exists() and _holds(path, ev.id):
-            try:
-                os.replace(path, _hidden(path, ev.id))
-            except OSError as e:
+        if ev.data.get("path") and path.exists():
+            holder = _holder(path)
+            if holder is None:  # cannot tell whose it is: neither moved nor called retracted (fail closed)
                 out.append({"export_id": ev.id, "path": str(path), "state": "still readable",
-                            "detail": f"{type(e).__name__}: {e}"})
+                            "detail": f"its manifest {path / MANIFEST} cannot be read, so whether the directory "
+                                      "is this export cannot be told: left as is, retried next time"})
                 continue
-        elif ev.data.get("path") and path.exists():
-            reason += f" (its path now holds another export or something else, left alone: {path})"
+            if holder == ev.id:
+                try:
+                    os.replace(path, _hidden(path, ev.id))
+                except OSError as e:
+                    out.append({"export_id": ev.id, "path": str(path), "state": "still readable",
+                                "detail": f"{type(e).__name__}: {e}"})
+                    continue
+            else:
+                reason += f" (its path now holds export {holder}, left alone: {path})"
         hidden = _hidden(path, ev.id)
         notes = _finish_retraction(ds, hidden, ev.id, reason)
         out.append({"export_id": ev.id, "path": str(path), "state": "unfinished" if notes else "retracted",

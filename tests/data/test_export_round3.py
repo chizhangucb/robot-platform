@@ -147,19 +147,45 @@ def test_a_failed_delete_after_the_cancel_is_retried_at_the_next_export(world, t
     assert [r["state"] for r in done.retractions] == ["retracted"] and not hidden(tmp_path)
 
 
-def test_a_retry_never_retracts_another_export_at_the_same_path(world, tmp_path, monkeypatch):
+def _failed_retraction(world, tmp_path, monkeypatch):
     rev, ids = revision(world, pattern_specs(1))
     out = tmp_path / "out"
     revoke_once_visible(world, ids, out, monkeypatch, fail_rename=OSError(5, "I/O error"))
     with pytest.raises(RetractionFailed):
         export_revision(world.ds, rev, "lerobot", out)
     monkeypatch.undo()
-    shutil.rmtree(out)  # removed by hand, and something else written there since
+    return out, world.ds.meta.find(Event, type=RETRACTION_FAILED)[0]
+
+
+def test_a_retry_never_retracts_another_export_at_the_same_path(world, tmp_path, monkeypatch):
+    out, failed = _failed_retraction(world, tmp_path, monkeypatch)
+    shutil.rmtree(out)  # removed by hand, and another export written there since
     out.mkdir()
-    (out / "keep.txt").write_text("someone else's")
+    (out / base.MANIFEST).write_text('{"export_id": "ev_0000000000000000"}')
     got = base.retry_retractions(world.ds)
-    assert [r["state"] for r in got] == ["retracted"] and (out / "keep.txt").exists()
+    assert [r["state"] for r in got] == ["retracted"] and (out / base.MANIFEST).exists()
     assert types(world) == [CANCELLED_EVENT]
+
+
+@pytest.mark.parametrize("damage", ["unreadable", "truncated", "missing"])
+def test_a_retry_that_cannot_read_the_manifest_never_claims_retracted(world, tmp_path, monkeypatch, damage):
+    """Grok round 3: an unreadable or cut-short manifest was taken as "another export's directory", so the event
+    was marked cancelled while the parquet files stayed published. Not knowing whose it is leaves it all as is."""
+    out, failed = _failed_retraction(world, tmp_path, monkeypatch)
+    manifest = out / base.MANIFEST
+    if damage == "unreadable":
+        manifest.chmod(0)
+    elif damage == "truncated":
+        manifest.write_bytes(manifest.read_bytes()[:24])
+    else:
+        manifest.unlink()
+    try:
+        got = base.retry_retractions(world.ds)
+    finally:
+        if manifest.exists():
+            manifest.chmod(0o644)
+    assert [r["state"] for r in got] == ["still readable"] and "cannot be read" in got[0]["detail"]
+    assert out.exists() and types(world) == [RETRACTION_FAILED]
 
 
 def test_the_cli_exits_3_and_prints_the_path_when_a_retraction_fails(world, tmp_path, monkeypatch):

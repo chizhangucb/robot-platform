@@ -181,3 +181,28 @@ def test_upgrade_of_a_mid_delete_store_fences_and_is_idempotent(tmp_path):
     with pytest.raises(Fenced):
         again.put(dependents()["revision"])
     again.put(Event(workspace_id=WS, type="new_consumer", data={"session": other}))  # not fenced
+
+
+def test_a_backfill_never_puts_back_a_fence_cancelled_meanwhile(tmp_path):
+    """Grok round 3: the backfill read the fence events, then inserted their rows in a later transaction, so a
+    cancel landing between the two was undone (the session stayed fenced for good). The rows are checked again
+    against each event, under the write lock, in the transaction that inserts them."""
+    from sqlalchemy import func, select
+
+    from rplat.adapters.meta._sql import Fence
+
+    store = SQLiteStore(str(tmp_path / "m.sqlite"))
+    ev = fence(store)
+    db = store._db
+    real = db._fence_bodies
+
+    def cancel_meanwhile():
+        bodies = real()
+        store.update(Event, ev.id, type="raw_session_delete_cancelled")
+        return bodies
+
+    db._fence_bodies = cancel_meanwhile
+    db._backfill_fences()
+    with store.engine.connect() as c:
+        assert c.execute(select(func.count()).select_from(Fence)).scalar() == 0
+    store.put(dependents()["trial"])  # the lift is real

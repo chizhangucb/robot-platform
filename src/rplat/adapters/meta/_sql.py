@@ -188,8 +188,21 @@ class SQLRecords:
         if not rows:
             return
         with self._lock, self.Session.begin() as s:
-            for i in range(0, len(rows), 500):
+            if not self._sqlite:  # waits for a fence write in flight (ROW EXCLUSIVE), as _check_fence does
+                s.execute(text("LOCK TABLE fences IN SHARE ROW EXCLUSIVE MODE"))
+            for i in range(0, len(rows), 500):  # SQLite: this first write takes the database write lock
                 s.execute(upsert(Fence).values(rows[i:i + 500]).on_conflict_do_nothing())
+            # Read again under the lock: an event cancelled (or changed) since the read above keeps only the rows
+            # it fences now, so a lifted fence is never put back.
+            ids = sorted({r["src_id"] for r in rows})
+            now: dict[str, set[str]] = {i: set() for i in ids}
+            for i in range(0, len(ids), 500):
+                for body in s.scalars(select(Row.body).where(Row.kind == "event", Row.id.in_(ids[i:i + 500]))):
+                    e = Event.model_validate_json(body)
+                    now[e.id] = set(fence_ids(e) or ())
+            for src, keep in now.items():
+                s.execute(delete(Fence).where(Fence.src_id == src, Fence.dst_id.not_in(sorted(keep)))
+                          if keep else delete(Fence).where(Fence.src_id == src))
 
     def _fence_bodies(self) -> list[str]:
         like = [Row.body.like(f'%"type":"{t}"%') for t in sorted(FENCE_EVENTS)]
