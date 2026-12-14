@@ -15,19 +15,25 @@ class TokenLedger:
     short expiry."""
 
     def __init__(self) -> None:
-        self._used: set[str] = set()
+        self._used: dict[str, int] = {}  # token id -> its expiry (wall ns)
         self._lock = threading.Lock()
 
     def is_used(self, token_id: str) -> bool:
         return token_id in self._used
 
-    def consume(self, token_id: str) -> bool:
-        """Mark it spent. False when it already was."""
+    def consume(self, token_id: str, expires_at_ns: int, now_ns: int) -> bool:
+        """Mark it spent. False when it already was. Forgets tokens past their expiry: the expiry check refuses
+        those anyway, so the ledger stays as small as the tokens still alive."""
         with self._lock:
             if token_id in self._used:
                 return False
-            self._used.add(token_id)
+            for t in [t for t, exp in self._used.items() if exp <= now_ns]:
+                del self._used[t]
+            self._used[token_id] = expires_at_ns
             return True
+
+    def __len__(self) -> int:
+        return len(self._used)
 
 
 def token_problems(token: object, *, station_id: str | None, now_ns: int, ledger: TokenLedger,

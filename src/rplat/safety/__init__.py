@@ -14,7 +14,8 @@ What System 0 enforces:
   real device a valid start token: right station, not expired, short lived, never used before (ADR 0005).
 - Per command, in order: joint limits, step limit, speed limit (real time between commands, never negative),
   workspace limit through forward kinematics, a final clip to the joint limits, optional force limit. The robot
-  gets its own copy; the returned commanded and applied actions are read-only. The leader arm gets the same
+  gets its own copy, System 0 keeps read-only ones, and the returned ``Step`` holds the caller's own copies.
+  Speed is measured between actual writes: the time stamped is the one read just before each write. The leader arm gets the same
   joint, step and speed limits.
 - Watchdog: its own thread. No command for ``watchdog_s`` while started means hold.
 - Hold, on the watchdog, an abnormal exit from ``running()``, a bad command or a failed write: the latch is set,
@@ -32,7 +33,7 @@ from __future__ import annotations
 
 from rplat.safety.latch import StopLatch
 from rplat.safety.limits import MAX_WATCHDOG_S, SafetyLimits
-from rplat.safety.stations import StationParts, station_latch, station_parts
+from rplat.safety.stations import StationParts, forget_station, reset_stations, station_latch, station_parts
 from rplat.safety.system0 import (
     CLAMPS,
     MAX_POSE_AGE_S,
@@ -49,6 +50,6 @@ from rplat.safety.tokens import MAX_TOKEN_LIFETIME_NS, TokenLedger, token_proble
 
 __all__ = [
     "CLAMPS", "GateRefused", "MAX_POSE_AGE_S", "MAX_TOKEN_LIFETIME_NS", "MAX_WATCHDOG_S", "NotAtSafePose",
-    "NotStarted", "SafetyError", "SafetyLimits", "SafetyPartMissing", "StationParts", "Step", "StopLatch",
+    "NotStarted", "SafetyError", "SafetyLimits", "SafetyPartMissing", "StationParts", "Step", "StopLatch", "forget_station", "reset_stations",
     "StopLatched", "System0", "TokenLedger", "station_latch", "station_parts", "token_problems",
 ]

@@ -35,7 +35,8 @@ class SafetyLimits:
     - ``max_step``: how far one command may move a joint from the last applied command.
     - ``max_speed``: units per second, checked against the real time between commands.
     - ``workspace``: optional ``((x, y, z) lo, (x, y, z) hi)`` box in meters, checked through forward kinematics.
-    - ``max_force``: optional, newtons, checked through a force reading before every write.
+    - ``max_force``: optional, newtons, the largest force magnitude (either sign), checked through a force reading
+      before every write.
     - ``safe_pose``: where torque may be turned off, within ``safe_pose_tol`` on every joint. None: never.
     """
 

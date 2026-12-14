@@ -295,9 +295,11 @@ def test_a_failing_fk_or_force_read_holds(which):
     r = fake_arm()
     calls = [0]
 
+    passes = 2 if which == "fk" else 1  # start reads fk at the gate and again after torque on; force at the gate
+
     def boom(*a):
         calls[0] += 1
-        if calls[0] > 1:  # the gate's force read passes, the command's fails
+        if calls[0] > passes:  # start's reads pass, the command's fails
             raise ZeroDivisionError("sensor gone")
         return 1.0
 
