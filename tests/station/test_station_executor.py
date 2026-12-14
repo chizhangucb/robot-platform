@@ -151,7 +151,7 @@ def test_a_short_horizon_or_wrong_columns_are_refused():
         ex.pick(20_000_000, 20_000_000, prev=np.zeros(6))
 
 
-def test_reset_waits_for_a_call_in_flight_and_drops_its_reply():
+def test_reset_waits_for_a_call_in_flight_and_drops_its_reply_from_picking():
     gate = threading.Event()
 
     class Slow(Counting):
@@ -167,9 +167,11 @@ def test_reset_waits_for_a_call_in_flight_and_drops_its_reply():
         threading.Timer(0.05, gate.set).start()
         ex.reset()  # waits for the call, then resets the policy
         assert p.resets == 1 and p.calls == 0
-        assert not ex.in_flight and not ex.arrived()
+        assert not ex.in_flight
+        handed = ex.arrived()  # still handed over once, to be recorded (PR 26 round 3)
+        assert len(handed) == 1 and handed[0].chunk is not None and not ex.arrived()
         now = time.monotonic_ns()
-        assert ex.pick(now, now, prev=np.zeros(6)).target is None  # the old episode's chunk is gone
+        assert ex.pick(now, now, prev=np.zeros(6)).target is None  # but never picked: the old episode's chunk is gone
     finally:
         gate.set()
         ex.close()

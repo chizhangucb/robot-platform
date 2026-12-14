@@ -367,8 +367,8 @@ class System0:
         if not self._watchdog.alive:
             self._hold("watchdog is not running")
             raise StopLatched(self.latch.reason)
-        silence = now - self._watchdog.last_ns
-        if silence > self._watchdog.timeout_ns:
+        if self._watchdog.expired(now):  # the watchdog thread's own rule (at or past the timeout)
+            silence = now - self._watchdog.last_ns
             self._hold(f"watchdog: no command for {silence / 1e9:.3f} s (limit {self.limits.watchdog_s} s)")
             raise StopLatched(self.latch.reason)
 
@@ -464,7 +464,12 @@ class System0:
             # Time in fk, force or a slow bus write is never speed budget.
             done = self._clock_ns()
             self._prev_ns = done
-            self._watchdog.last_ns = done
+            # the watchdog counts from when the write started, and a write that returned past the timeout never
+            # feeds it: the watchdog had expired before this command reached the arm, so it latches instead
+            if not self._watchdog.feed(t_write, done):
+                self._hold(f"watchdog: the write returned {(done - t_write) / 1e9:.3f} s after it started, past "
+                           f"the watchdog time {self.limits.watchdog_s} s")
+                raise StopLatched(self.latch.reason)
             if self.latch.trips != self._trips_at_start:
                 self._end_start(self.latch.last_reason)  # a stop landed during the write: no write after it
             c = self.counts

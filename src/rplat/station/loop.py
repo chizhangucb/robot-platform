@@ -465,15 +465,16 @@ class ControlLoop:
             self._warm_up(index)  # ends with the policy reset
         else:
             self.executor.reset()
+        self._flush_calls(wait=False)  # a reply that finished during the reset's own wait
         self.observer.reset()
         self._gate_pending, self._sent_calls, self._sent_late = True, set(), 0
 
-        self.s0.start(self._token_for(index))
         lateness: list[int] = []
         first_step = self._step
         t0, k, last_k = clock.mono_ns(), 0, -1
         episode_open = False
-        try:
+        self.s0.start(self._token_for(index))
+        try:  # the very next statement after start: whatever fails from here, the finally below stops motion
             if initial_condition is not None and self.robot.has("reset_scene"):
                 self.s0.scene_reset(initial_condition)  # through System 0: a recorded write, never a new robot
                 self._event("scene_reset", {"initial_condition": self._ic(initial_condition)})
@@ -624,11 +625,14 @@ class ControlLoop:
             "system0_ms": _percentiles(list(self._s0_cost)), "sent_late": self._sent_late}, episode_id=None)
         self._step += 1
 
-    def _flush_calls(self, reason: str = "replied after its episode") -> None:
-        """Wait for a call still running, record every reply not yet recorded (chunk and futures), and mark each
-        as not executed (``chunk_unused``). Before a reset or a close drops them."""
+    def _flush_calls(self, *, wait: bool = True, reason: str = "replied after its episode") -> None:
+        """Record every reply not yet recorded (chunk and futures), and mark each as not executed
+        (``chunk_unused``). With ``wait``, first wait for a call still running. Runs again after any later wait
+        (the reset's, the worker's on close), so a reply that finishes at any point before close returns is
+        recorded."""
         try:
-            self.executor.wait(self.settings.first_call_timeout_s)
+            if wait:
+                self.executor.wait(self.settings.first_call_timeout_s)
             for c in self._record_chunks():
                 self._event("chunk_unused", {"policy_call_id": c.call_id, "reason": reason})
         except SealedError:
@@ -637,11 +641,15 @@ class ControlLoop:
             self._episode_calls = []
 
     def close(self) -> None:
-        """Record any reply still outstanding, then stop the policy worker."""
+        """Record any reply still outstanding, stop the policy worker (it waits for a call in flight), then
+        record whatever finished during that wait."""
         try:
             self._flush_calls()
         finally:
-            self.executor.close()
+            try:
+                self.executor.close()
+            finally:
+                self._flush_calls(wait=False)
 
 
 # ---------------------------------------------------------------- jitter from the file

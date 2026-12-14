@@ -13,6 +13,15 @@ A chunk row is meant for one moment. The control loop (A06) refuses a row whose 
 - A stale row is not a fault: no latch, no stop, the next row goes through the checks as usual.
 - Everything else is unchanged: the order of the limits, what latches, the stop gate before the write.
 
+## The watchdog in the same change
+
+Review of the deadline found a way a hold could hide an expired watchdog, so version 2 also tightens how System 0 feeds it. No shape changes (the fingerprint is the same); it enforces the watchdog rule that was already there.
+
+- One expiry rule everywhere: silence at or past the timeout (`Watchdog.expired`). The thread used `>=`, the write gate `>`; a write landing exactly at the timeout could feed an expired watchdog. Both use the one rule now.
+- A feed checks expiry first and only then stamps, under the watchdog's lock, the same lock the thread's trip decision takes (`Watchdog.feed`). Once expired, the watchdog trips and nothing revives it: a write that returns past the timeout (a 400 ms bus write across a 200 ms watchdog) latches and raises `StopLatched` instead of stamping, even if the thread has not woken yet.
+- The stamp is when the write started, not when it returned: time stuck in a write is never watchdog credit.
+- System 0 has one feed path, the end of `command`, so this covers rows, stale holds, homing and the loop's own holds alike.
+
 ## What it touches
 
 - The control loop passes each policy row's deadline (`rplat.station.loop`) and records a stale `Step` as a stale row. It keeps its own margin, so System 0 refuses rarely, and keeps `row_sent_late` as a backstop for a write that itself returns past the deadline (the deadline guards when the write starts).

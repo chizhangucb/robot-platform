@@ -260,6 +260,7 @@ class ChunkExecutor:
         self._done = threading.Condition(self._lock)  # notified whenever a call finishes
         self._gen = 0
         self._calls: list[Call] = []  # this episode's calls in request order
+        self._dropped: list[Call] = []  # replies a reset forgot before they were recorded: ``arrived`` still gives them
         self._current: Call | None = None  # the chunk running now
         self._ticks_on_current = 0
         self._in_flight: Call | None = None  # the one call outstanding: idle means this is None, nothing else
@@ -336,9 +337,11 @@ class ChunkExecutor:
         return self._in_flight is not None
 
     def arrived(self) -> list[Call]:
-        """Calls of this episode that came back since the last time this was asked (to record their chunks)."""
+        """Calls that came back since the last time this was asked (to record their chunks): this episode's, and
+        any a reset forgot before they were recorded."""
         with self._lock:
-            out = [c for c in self._calls if not c.recorded]
+            out = self._dropped + [c for c in self._calls if not c.recorded]
+            self._dropped = []
             for c in out:
                 c.recorded = True
             return out
@@ -415,6 +418,7 @@ class ChunkExecutor:
                 raise PolicyError(f"a policy call did not finish within {self._reset_timeout} s: the policy cannot "
                                   "be reset, so the next episode does not start")
             self._gen += 1
+            self._dropped += [c for c in self._calls if not c.recorded]  # forgotten for picking, never for recording
             self._calls, self._current, self._ticks_on_current = [], None, 0
         self.policy.reset()  # only the loop thread starts calls, and it is here: none runs during the reset
 
@@ -432,6 +436,8 @@ class ChunkExecutor:
         return took
 
     def close(self) -> None:
+        """Wait for a call in flight (up to the reset timeout), then stop the worker. A reply that finishes during
+        the wait is in ``arrived`` after this returns."""
         if self._worker is not None and self._worker.is_alive():
             self.wait(self._reset_timeout)
             self._jobs.put(None)
