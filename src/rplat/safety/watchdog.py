@@ -9,8 +9,11 @@ from typing import Callable
 class Watchdog:
     """Trips once when no command has arrived for ``timeout_s`` while armed, then calls ``on_trip(silence_s)``.
 
-    System 0 writes ``last_ns`` on every command (a plain store, the cheapest feed there is). The thread sleeps
-    until the deadline, never longer than a tenth of the timeout, and checks again on waking.
+    System 0 feeds it on every command through ``feed``, never by writing ``last_ns``. One rule decides expiry
+    everywhere (``expired``: silence at or past the timeout), for the thread, for System 0's write gate and for a
+    feed, and the thread's decision and a feed's check-then-stamp run under one lock: once the watchdog has expired,
+    nothing revives it. The thread sleeps until the deadline, never longer than a tenth of the timeout, and checks
+    again on waking.
     """
 
     def __init__(self, timeout_s: float, on_trip: Callable[[float], None],
@@ -24,6 +27,23 @@ class Watchdog:
         self._clock_ns = clock_ns
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()  # the thread's trip decision and a feed's check-then-stamp
+
+    def expired(self, now_ns: int) -> bool:
+        """The one expiry rule: no command for the timeout or longer, or the thread already tripped."""
+        return self.tripped or now_ns - self.last_ns >= self.timeout_ns
+
+    def feed(self, write_started_ns: int, now_ns: int) -> bool:
+        """A command was written: it started at ``write_started_ns`` and returned by ``now_ns``. Stamps the start,
+        unless the watchdog expired by ``now_ns`` (a slow write past the timeout), in which case it trips instead
+        and returns False: the caller holds. Never stamps over an expiry."""
+        with self._lock:
+            if self.expired(now_ns):
+                self.tripped = True
+                self._stop.set()
+                return False
+            self.last_ns = write_started_ns
+            return True
 
     @property
     def alive(self) -> bool:
@@ -33,9 +53,10 @@ class Watchdog:
     def arm(self, now_ns: int) -> None:
         if self.alive:
             raise RuntimeError("watchdog is already armed")
-        self.last_ns = now_ns
-        self.tripped = False
-        self._stop = threading.Event()
+        with self._lock:
+            self.last_ns = now_ns
+            self.tripped = False
+            self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, args=(self._stop,), name="system0-watchdog", daemon=True)
         self._thread.start()
 
@@ -48,10 +69,14 @@ class Watchdog:
         cap = self.timeout_ns / 10 / 1e9
         try:
             while not stop.is_set():
-                silence = self._clock_ns() - self.last_ns
-                if silence >= self.timeout_ns:
-                    self.tripped = True
-                    stop.set()
+                now = self._clock_ns()  # outside the lock: a slow clock never blocks a feed
+                with self._lock:
+                    silence = now - self.last_ns
+                    trip = self.expired(now) and not stop.is_set()
+                    if trip:
+                        self.tripped = True
+                        stop.set()
+                if trip:
                     self._on_trip(silence / 1e9)
                     return
                 stop.wait(max(min((self.timeout_ns - silence) / 1e9, cap), 0.0005))
