@@ -1,1 +1,1 @@
-import boto3
+import boto3  # noqa: F401
