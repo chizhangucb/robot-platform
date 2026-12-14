@@ -28,7 +28,7 @@ curl -i localhost:8000/anything      # 401
 
 ## Railway
 
-Settings live in `railway.toml` (Dockerfile build, `/health` check, restart on failure).
+Project `rplat`, service `rplat`, address `https://rplat-production.up.railway.app`. Settings live in `railway.toml` (Dockerfile build, `/health` check, restart on failure). Railway warns that `railway.toml` is deprecated in favor of `.railway/railway.ts`; it still built and deployed. Migrate later.
 
 CLI, from the repo root (needs `railway login` done by a person):
 
@@ -39,7 +39,7 @@ railway up --service rplat           # deploy the current checkout
 railway domain --service rplat       # public address
 ```
 
-Build from main (dashboard, if the CLI cannot do it):
+Build from main. The CLI (5.44) cannot attach a GitHub repo to an existing service, so use the dashboard. Do it after the F09 PR merges, since main has no Dockerfile before that:
 
 1. Project `rplat`, service `rplat`, Settings, Source, Connect Repo: `chizhangucb/robot-platform`.
 2. Branch: `main`. Turn on automatic deploys.
