@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from rplat.api.auth import Forbidden, NotFound, bearer, requires
+from rplat.slots.base import AuthError
 
 router = APIRouter()
 
@@ -37,8 +38,12 @@ class AddAgent(BaseModel):
 
 
 def _run(fn: Callable[[], Any]) -> Any:
+    """Each operation checks the login again, fresh (the route's own check may have used a cached one), so a
+    login signed out since then gets 401 here too."""
     try:
         return fn()
+    except AuthError:
+        raise HTTPException(401, "login required", headers={"WWW-Authenticate": "Bearer"}) from None
     except NotFound as e:
         raise HTTPException(404, str(e)) from None
     except Forbidden as e:
