@@ -8,7 +8,7 @@ Starting prefixes (F06 owns the full table): `ws` workspace, `mem` member, `site
 
 ## Considered Options
 
-- Keep 12 hex characters: 48 bits is too few for ids made offline across a fleet. Ten million ids of one type have about an 18% chance of a collision.
+- Keep 12 hex characters: 48 bits is too few for ids made offline across a fleet. Ten million ids of one type have a 16.3% chance of a collision.
 - UUIDv4: 36 characters, noisy in URLs and logs.
 - ULID or UUIDv7: sortable by time, which helps Postgres index locality, but leaks creation time and is longer. Records already carry `created_at`.
 - Ids scoped to a workspace, or sequence numbers: need a central counter, which an offline station does not have, and would need rewriting if records ever move between workspaces.

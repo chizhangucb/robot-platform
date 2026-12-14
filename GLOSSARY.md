@@ -121,7 +121,7 @@ The model that turns observations into robot actions.
 _Avoid_: Model (too broad), controller, agent
 
 **Action spec**:
-A policy's statement of what its actions mean: named components, space, reference, rotation form and frame.
+A policy's statement of what its actions mean: named components, the arm each part drives, space, reference, rotation form and frame.
 _Avoid_: Action space (one part of it), action config
 
 **Action chunk**:
