@@ -1,7 +1,7 @@
 """Split the suite for CI: timing tests run alone, the rest run in parallel shards.
 
-A test module is a timing module when it sits under ``tests/station`` or its source names a clock or a
-latency figure (see ``TIMING_WORDS``). Those tests are marked ``timing`` and CI runs them in a serial
+A test module is a timing module when it sits under ``tests/station`` or its source names a clock, a
+latency figure or a real sleep (see ``TIMING_WORDS``). Those tests are marked ``timing`` and CI runs them in a serial
 job of their own, so no other test shares their runner. Everything else is ``not timing`` and CI splits
 it with ``--shard K/N`` (each module lands in exactly one shard, picked from a hash of its path) and runs
 each shard with pytest-xdist. The selection errs toward serial: a module that merely mentions a clock
@@ -18,7 +18,7 @@ import pytest
 
 TESTS = Path(__file__).resolve().parent
 TIMING_DIRS = ("station",)
-TIMING_WORDS = re.compile(r"perf|jitter|latency|p9[59]|monotonic")
+TIMING_WORDS = re.compile(r"perf|jitter|latency|p9[59]|monotonic|sleep\(")
 
 
 def _rel(path: Path) -> Path:

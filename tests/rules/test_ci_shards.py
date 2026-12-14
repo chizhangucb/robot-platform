@@ -63,6 +63,8 @@ def test_module_outside_tests_is_refused(tmp_path):
     "schema/test_schema_hardening.py",  # perf_counter budget
     "safety/test_review_edges.py",  # monotonic deadline loop
     "data/test_raw_perf.py",
+    "data/test_retention_fence.py",  # orders two threads with a real sleep
+    "lessons/motion_safety/test_abnormal_exit_holds_with_torque_on_and_sends_nothing.py",  # real sleeps
 ])
 def test_timing_modules_are_marked(rel):
     assert ci_shards.is_timing_module(TESTS / rel)
@@ -74,8 +76,10 @@ def test_plain_modules_are_not_marked(rel):
 
 
 def test_every_module_asserting_on_the_clock_is_marked():
-    """Any module that reads a wall clock for a figure runs alone. New perf tests get this for free."""
-    clocky = [m for m in MODULES if any(w in m.read_text(encoding="utf-8") for w in ("perf_counter", "monotonic"))]
+    """Any module that reads a wall clock for a figure, or sleeps to order threads, runs alone. New perf tests
+    get this for free."""
+    clocky = [m for m in MODULES
+              if any(w in m.read_text(encoding="utf-8") for w in ("perf_counter", "monotonic", "sleep("))]
     assert clocky
     assert [m for m in clocky if not ci_shards.is_timing_module(m)] == []
 
