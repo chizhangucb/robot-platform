@@ -1,0 +1,32 @@
+{
+  "schema": {
+    "1": {
+      "sha256": "98b4599ac23b1bd89098a58e19b4e733b8047c8dfec7efa384aa97311923dc62",
+      "adr": "docs/adr/0010-contract-freeze.md"
+    },
+    "2": {
+      "sha256": "58df523195681b4e3de70f2d6c0600485722978e876768c1b680c2e5909b7f76",
+      "adr": "docs/adr/0011-policy-futures-and-planner-trials.md"
+    },
+    "3": {
+      "sha256": "6f50f7cb9d5eded4da3c2e5f048c08a1f133f6507f799d8dcbcbdccded7e68a1",
+      "adr": "docs/adr/0011-policy-futures-and-planner-trials.md"
+    }
+  },
+  "slots": {
+    "1": {
+      "sha256": "9be6de4211f8065288f334c3670e60aa9969fe2219ea1c091724f53e668bb47d",
+      "adr": "docs/adr/0010-contract-freeze.md"
+    },
+    "2": {
+      "sha256": "3161613e4375d67207c39b4bff7af0dfce83c57fa511a36ee4dd65d0f30a724a",
+      "adr": "docs/adr/0011-policy-futures-and-planner-trials.md"
+    }
+  },
+  "system0": {
+    "1": {
+      "sha256": "c616328100f7f843f6a9483f15ef980c1188b3868ec4d4b9ed61a283d11566b1",
+      "adr": "docs/adr/0010-contract-freeze.md"
+    }
+  }
+}

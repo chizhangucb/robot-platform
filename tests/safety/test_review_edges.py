@@ -17,7 +17,6 @@ from rplat.schema import StartToken, new_id
 from rplat.slots import Identity
 
 PERSON = Identity(subject="reviewer", kind="person")
-WALL = 1_800_000_000_000_000_000
 WORKSPACE = new_id("ws")
 
 
@@ -37,9 +36,11 @@ class BenchArm(FakeArm):
 
 
 def token(station, **kw):
+    """A good token on the real wall clock: System 0 reads no other clock once a real device is attached."""
+    now = time.time_ns()
     fields = dict(workspace_id=WORKSPACE, station_id=station, member_id=new_id("mem"),
-                  method="station_button", issued_at_ns=WALL - 1_000_000_000,
-                  expires_at_ns=WALL + 30_000_000_000)
+                  method="station_button", issued_at_ns=now - 1_000_000_000,
+                  expires_at_ns=now + 30_000_000_000)
     fields.update(kw)
     return StartToken(**fields)
 
@@ -62,7 +63,6 @@ def env():
         settings.setdefault("watchdog_s", 2.0)
         settings.setdefault("max_step", 0.1)
         lim = SafetyLimits.from_equipment(robot.equipment(), **settings)
-        kw.setdefault("wall_ns", lambda: WALL)
         if not real_time:
             kw.setdefault("clock_ns", clock)
         s0 = System0(robot, lim, **kw)
@@ -282,22 +282,22 @@ def test_stop_while_start_is_reading_cannot_be_ignored(env, sta):
 
 
 @pytest.mark.parametrize("bad", [
-    {"station_id": new_id("sta")}, {"workspace_id": new_id("ws")},
-    {"expires_at_ns": WALL}, {"issued_at_ns": WALL + 1},
-    {"expires_at_ns": WALL + 121_000_000_000},
+    lambda now: {"station_id": new_id("sta")}, lambda now: {"workspace_id": new_id("ws")},
+    lambda now: {"expires_at_ns": now}, lambda now: {"issued_at_ns": now + 10_000_000_000},
+    lambda now: {"expires_at_ns": now + 121_000_000_000},
 ])
 def test_token_scope_expiry_future_and_lifetime_fail_closed(env, sta, bad):
     _, build = env
-    s0 = build(robot=BenchArm(), station_id=sta, workspace_id=WORKSPACE)
+    s0 = build(robot=BenchArm(), station_id=sta, workspace_id=WORKSPACE, real_time=True)
     with pytest.raises(GateRefused):
-        s0.start(token(sta, **bad))
+        s0.start(token(sta, **bad(time.time_ns())))
     assert not s0.armed and s0.robot.sent == []
 
 
 def test_default_ledger_prevents_reuse_across_two_system0_instances(env, sta):
     _, build = env
     tok = token(sta)
-    a, b = [build(robot=BenchArm(), station_id=sta, workspace_id=WORKSPACE) for _ in range(2)]
+    a, b = [build(robot=BenchArm(), station_id=sta, workspace_id=WORKSPACE, real_time=True) for _ in range(2)]
     a.start(tok)
     a.stop()
     with pytest.raises(GateRefused, match="already used"):
@@ -307,7 +307,7 @@ def test_default_ledger_prevents_reuse_across_two_system0_instances(env, sta):
 def test_two_instances_racing_to_consume_token_only_start_once(env, sta):
     _, build = env
     tok = token(sta)
-    systems = [build(robot=BenchArm(), station_id=sta, workspace_id=WORKSPACE) for _ in range(2)]
+    systems = [build(robot=BenchArm(), station_id=sta, workspace_id=WORKSPACE, real_time=True) for _ in range(2)]
     barrier, outcomes = threading.Barrier(2), []
 
     def start(s0):

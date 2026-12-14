@@ -3,6 +3,8 @@
 Adapted from the review's own tests where System 0 now refuses outright: a baseline outside the workspace and a
 leader outside the joint limits are refused or held, never written, so those tests accept the refusal too.
 """
+import time
+
 import numpy as np
 import pytest
 
@@ -334,7 +336,7 @@ def test_forget_station_and_reconnect_cannot_replay_a_spent_token():
     class BenchArm(FakeArm):  # real: FAKE is not stated on this class
         pass
 
-    wall = 1_800_000_000_000_000_000
+    wall = time.time_ns()  # a real device: System 0 reads the real wall clock only
     sid, ws = new_id("sta"), new_id("ws")
     tok = StartToken(workspace_id=ws, station_id=sid, member_id=new_id("mem"), method="station_button",
                      issued_at_ns=wall - 1_000_000_000, expires_at_ns=wall + 59_000_000_000)
@@ -343,7 +345,7 @@ def test_forget_station_and_reconnect_cannot_replay_a_spent_token():
         r = BenchArm()
         r.connect()
         return System0(r, SafetyLimits.from_equipment(r.equipment(), watchdog_s=2), station_id=sid,
-                       workspace_id=ws, wall_ns=lambda: wall)
+                       workspace_id=ws)
 
     s = connect()
     s.start(tok)

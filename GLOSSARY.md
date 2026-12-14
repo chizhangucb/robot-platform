@@ -136,6 +136,10 @@ _Avoid_: Model call, inference, query
 The model that decides which task or skill comes next.
 _Avoid_: Agent, brain, orchestrator
 
+**Planner config**:
+One planner set up to run a task: adapter, settings and the skill checkpoints it may call. A trial runs a checkpoint or a planner config.
+_Avoid_: Agent config, planner checkpoint
+
 **Skill**:
 A reusable motion a planner can call, scripted or learned.
 _Avoid_: Tool, primitive, action
@@ -175,11 +179,11 @@ A planned, scored episode that belongs to a trial plan.
 _Avoid_: Test, run, eval episode
 
 **Trial plan**:
-A frozen list of trials: which checkpoints, which initial conditions, in what order.
+A frozen list of trials: which checkpoints or planner configs, which initial conditions, in what order.
 _Avoid_: Eval config, test plan, benchmark
 
 **Comparison**:
-A paired, interleaved result between two checkpoints under one trial plan, always shown with its interval.
+A paired, interleaved result between two checkpoints or planner configs under one trial plan, always shown with its interval.
 _Avoid_: A/B test, benchmark, eval
 
 **Judge**:

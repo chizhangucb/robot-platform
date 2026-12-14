@@ -27,7 +27,7 @@ from rplat.schema.base import (
     WriteOnce,
     now,
 )
-from rplat.schema.ids import event_id, new_id
+from rplat.schema.ids import event_id, new_id, stream_id
 from rplat.schema.vocab import (
     NON_TRAINING_PHASES,
     ControlSource,
@@ -90,7 +90,7 @@ class PolicyLoad(Model):
     """Index summary of one ``policy_load`` event. A session can load several checkpoints."""
 
     checkpoint_id: Ref("ck")
-    norm_stats_id: Ref("ns")
+    norm_stats_id: Ref("ns") | None  # always stated; None only for a policy that reads raw values (scripted)
     inference_config: FrozenMap() = {}
     action_spec: ActionSpec
     action_spec_sha256: Sha256
@@ -107,9 +107,10 @@ class Session(Record):
     """One continuous run on one station under one snapshot. One immutable MCAP file (ADR 0007)."""
 
     KIND = "session"
-    station_id: Ref("sta")
-    snapshot_id: Ref("snap")
-    snapshot_digest: Sha256
+    # lineage: fixed when the session is made, never repointed
+    station_id: Annotated[Ref("sta"), Field(frozen=True)]
+    snapshot_id: Annotated[Ref("snap"), Field(frozen=True)]
+    snapshot_digest: Annotated[Sha256, Field(frozen=True)]
     mode: SessionMode
     operator_id: Ref("mem") | None = None
     # tool versions
@@ -119,7 +120,7 @@ class Session(Record):
     planner_version: str = ""
     tool_server_version: str = ""
     # from policy_load events
-    policy_loads: tuple[PolicyLoad, ...] = ()
+    policy_loads: tuple[PolicyLoad, ...] = ()  # mutable: one more at every policy_load event
     # raw file, index only
     started_at_ns: TimeNs | None = None
     ended_at_ns: TimeNs | None = None  # mutable
@@ -145,15 +146,17 @@ class Episode(Record):
     """One attempt at a task, from start pose to outcome."""
 
     KIND = "episode"
-    session_id: Ref("ses")
-    station_id: Ref("sta")
-    index: Annotated[int, Field(ge=0)]
+    # lineage, from the raw file: fixed when the episode is made, never repointed. Outcomes and labels change.
+    session_id: Annotated[Ref("ses"), Field(frozen=True)]
+    station_id: Annotated[Ref("sta"), Field(frozen=True)]
+    index: Annotated[int, Field(ge=0, frozen=True)]
     # from the episode_start and episode_end events
-    task_id: Ref("task") | None = None  # the task version's own id
-    task_version: Version | None = None
-    trial_plan_id: Ref("tp") | None = None
-    trial_index: Annotated[int, Field(ge=0)] | None = None
-    checkpoint_id: Ref("ck") | None = None
+    task_id: Annotated[Ref("task") | None, Field(frozen=True)] = None  # the task version's own id
+    task_version: Annotated[Version | None, Field(frozen=True)] = None
+    trial_plan_id: Annotated[Ref("tp") | None, Field(frozen=True)] = None
+    trial_index: Annotated[int | None, Field(ge=0, frozen=True)] = None
+    checkpoint_id: Annotated[Ref("ck") | None, Field(frozen=True)] = None
+    planner_config_id: Annotated[Ref("plc") | None, Field(frozen=True)] = None  # when a planner ran the episode
     source: EpisodeSource = "real"
     initial_condition: InitialCondition = Field(default_factory=InitialCondition)
     start_time_ns: TimeNs | None = None
@@ -178,6 +181,11 @@ class Episode(Record):
             raise ValueError("task_version needs a task_id")
         if self.trial_index is not None and self.trial_plan_id is None:
             raise ValueError("trial_index needs a trial_plan_id")
+        runs = (self.checkpoint_id is not None) + (self.planner_config_id is not None)
+        if self.trial_plan_id is not None and runs != 1:
+            raise ValueError("a trial episode runs exactly one of checkpoint_id and planner_config_id")
+        if runs > 1:
+            raise ValueError("an episode runs a checkpoint or a planner config, not both")
         if None not in (self.start_time_ns, self.end_time_ns) and self.end_time_ns < self.start_time_ns:
             raise ValueError("end_time_ns is before start_time_ns")
         if self.derived_from == self.id:
@@ -278,11 +286,15 @@ class Frame(Scoped):
 
 
 class Stream(Record):
-    """One topic of a session's raw file, as the index lists it."""
+    """One topic of a session's raw file, as the index lists it.
+
+    Its id is derived from session id and topic (ADR 0009), like an event's, so rebuilding the index from the raw
+    file gives the same stream ids and a second rebuild is a no-op, not a duplicate.
+    """
 
     KIND = "stream"
-    session_id: Ref("ses")
-    topic: Name
+    session_id: Annotated[Ref("ses"), Field(frozen=True)]
+    topic: Annotated[Name, Field(frozen=True)]
     schema_name: Name
     kind: Name  # joint_states, action_commanded, action_applied, control_step, camera, ... (open)
     role: DeviceRole | None = None
@@ -291,6 +303,21 @@ class Stream(Record):
     message_count: Annotated[int, Field(ge=0)] = 0
     first_log_time_ns: TimeNs | None = None
     last_log_time_ns: TimeNs | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fill_id(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("id") is None:
+            ses, topic = data.get("session_id"), data.get("topic")
+            if isinstance(ses, str) and isinstance(topic, str) and ses and topic and "\x00" not in ses + topic:
+                return {**data, "id": stream_id(ses, topic)}
+        return data
+
+    @model_validator(mode="after")
+    def _derived(self) -> "Stream":
+        if self.id != stream_id(self.session_id, self.topic):
+            raise ValueError("a stream has the id derived from its session id and topic")
+        return self
 
 
 class Event(Record):
@@ -364,16 +391,19 @@ class PolicyCall(Record):
     """One request to a policy and the action chunk it returned. The chunk data stays in the raw file."""
 
     KIND = "policy_call"
-    session_id: Ref("ses")
-    episode_id: Ref("ep") | None = None
-    checkpoint_id: Ref("ck")
-    action_spec_sha256: Sha256
+    # lineage: fixed when the call is recorded, never repointed
+    session_id: Annotated[Ref("ses"), Field(frozen=True)]
+    episode_id: Annotated[Ref("ep") | None, Field(frozen=True)] = None
+    checkpoint_id: Annotated[Ref("ck"), Field(frozen=True)]
+    action_spec_sha256: Annotated[Sha256, Field(frozen=True)]
     horizon: Annotated[int, Field(ge=1)]
     dt: Annotated[float, Field(gt=0)]
     request_time_ns: TimeNs
     response_time_ns: TimeNs
     obs_capture_time_ns: TimeNs  # capture time of the newest observation consumed
     observations: tuple[ObservationRef, ...] = ()
+    # raw file topics holding what the policy predicted with this chunk (ADR 0007), empty when it predicts nothing
+    predicted_topics: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def _order(self) -> "PolicyCall":

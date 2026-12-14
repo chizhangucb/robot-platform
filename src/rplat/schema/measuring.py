@@ -24,21 +24,44 @@ class Judge(Record):
     validation_evidence: str = ""  # comparison against human labels, when validated
 
 
+Contender = Ref("ck") | Ref("plc")  # what a trial runs and a comparison compares: a checkpoint or a planner config
+
+
+def _one_contender(owner: str, checkpoint_id: str | None, planner_config_id: str | None) -> str:
+    if (checkpoint_id is None) == (planner_config_id is None):
+        raise ValueError(f"{owner} runs exactly one of checkpoint_id and planner_config_id")
+    return checkpoint_id or planner_config_id  # type: ignore[return-value]
+
+
 class TrialSpec(Model):
     index: Annotated[int, Field(ge=0)]
-    checkpoint_id: Ref("ck")
+    # what the trial runs: exactly one. A planner config names the skill checkpoints it may call.
+    checkpoint_id: Ref("ck") | None = None
+    planner_config_id: Ref("plc") | None = None
     station_id: Ref("sta")
     pair: Annotated[int, Field(ge=0)]  # trials in a pair share the initial condition
     initial_condition: InitialCondition = Field(default_factory=InitialCondition)
 
+    @model_validator(mode="after")
+    def _runs_one(self) -> "TrialSpec":
+        _one_contender(f"trial {self.index}", self.checkpoint_id, self.planner_config_id)
+        return self
+
+    @property
+    def contender(self) -> str:
+        """The checkpoint or planner config id this trial runs."""
+        return self.checkpoint_id or self.planner_config_id  # type: ignore[return-value]
+
 
 class TrialPlan(WriteOnce):
-    """A frozen list of trials: which checkpoints, which initial conditions, on which stations, in what order."""
+    """A frozen list of trials: which checkpoints or planner configs, which initial conditions, on which stations,
+    in what order. Switching planner is a planner config plus a comparison, the same as switching checkpoint."""
 
     KIND = "trial_plan"
     task_id: Ref("task")
     task_version: Version
-    checkpoint_ids: Annotated[tuple[Ref("ck"), ...], Field(min_length=1)]
+    checkpoint_ids: tuple[Ref("ck"), ...] = ()
+    planner_config_ids: tuple[Ref("plc"), ...] = ()
     trials: Annotated[tuple[TrialSpec, ...], Field(min_length=1)]
     judge_id: Ref("jdg") | None = None
     sequential: bool = True  # early stop allowed
@@ -47,10 +70,12 @@ class TrialPlan(WriteOnce):
 
     @model_validator(mode="after")
     def _trials(self) -> "TrialPlan":
-        known = set(self.checkpoint_ids)
+        known = set(self.checkpoint_ids) | set(self.planner_config_ids)
+        if not known:
+            raise ValueError("a trial plan names at least one checkpoint or planner config")
         for t in self.trials:
-            if t.checkpoint_id not in known:
-                raise ValueError(f"trial {t.index} uses a checkpoint not in the plan")
+            if t.contender not in known:
+                raise ValueError(f"trial {t.index} runs a checkpoint or planner config not in the plan")
         idx = [t.index for t in self.trials]
         if len(set(idx)) != len(idx):
             raise ValueError("trial indices repeat")
@@ -61,11 +86,13 @@ class Trial(Record):
     """A planned, scored episode that belongs to a trial plan."""
 
     KIND = "trial"
-    plan_id: Ref("tp")
-    index: Annotated[int, Field(ge=0)]
-    checkpoint_id: Ref("ck")
-    station_id: Ref("sta")
-    episode_id: Ref("ep") | None = None
+    # lineage, from its trial plan: fixed when the trial is made, never repointed
+    plan_id: Annotated[Ref("tp"), Field(frozen=True)]
+    index: Annotated[int, Field(ge=0, frozen=True)]
+    checkpoint_id: Annotated[Ref("ck") | None, Field(frozen=True)] = None  # exactly one of these two
+    planner_config_id: Annotated[Ref("plc") | None, Field(frozen=True)] = None
+    station_id: Annotated[Ref("sta"), Field(frozen=True)]
+    episode_id: Ref("ep") | None = None  # set when the trial runs
     initial_condition: InitialCondition = Field(default_factory=InitialCondition)
     in_coverage: bool | None = None  # placement inside training support
     success: bool | None = None  # None until judged
@@ -74,14 +101,25 @@ class Trial(Record):
     interventions: Annotated[int, Field(ge=0)] = 0
     exception_ids: tuple[Ref("exc"), ...] = ()  # a skipped check excludes it from clean comparisons
 
+    @model_validator(mode="after")
+    def _runs_one(self) -> "Trial":
+        _one_contender(f"trial {self.index}", self.checkpoint_id, self.planner_config_id)
+        return self
+
+    @property
+    def contender(self) -> str:
+        """The checkpoint or planner config id this trial ran."""
+        return self.checkpoint_id or self.planner_config_id  # type: ignore[return-value]
+
 
 class Comparison(Record):
-    """A paired, interleaved result between two checkpoints under one trial plan, always with its interval."""
+    """A paired, interleaved result between two contenders (checkpoints or planner configs) under one trial plan,
+    always with its interval."""
 
     KIND = "comparison"
     plan_id: Ref("tp")
-    baseline_id: Ref("ck")
-    candidate_id: Ref("ck")
+    baseline_id: Contender
+    candidate_id: Contender
     n_baseline: Annotated[int, Field(ge=0)]
     n_candidate: Annotated[int, Field(ge=0)]
     p_baseline: Probability
@@ -92,6 +130,7 @@ class Comparison(Record):
     decision: ComparisonDecision
     exploratory: bool = False  # under-powered
     snapshot_digest_ok: bool = True
+    twin_id: Ref("tw") | None = None  # validity scope of a sim verdict (B08): the twin and so its fidelity level
     excluded_trial_ids: tuple[Ref("tr"), ...] = ()
 
     @model_validator(mode="after")

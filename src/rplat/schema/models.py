@@ -26,15 +26,37 @@ class Checkpoint(Record):
     """One trained policy, stored with its execution settings."""
 
     KIND = "checkpoint"
-    task_id: Ref("task")
-    policy_adapter: Name
-    execution: ExecutionSettings
-    parent_id: Ref("ck") | None = None
-    dataset_revision_id: Ref("ds") | None = None
-    recipe_id: Ref("rcp") | None = None
-    training_job_id: Ref("job") | None = None
-    artifact_key: str | None = None
+    # what it is and where it came from: fixed when it is made. A changed policy is a new checkpoint.
+    task_id: Annotated[Ref("task"), Field(frozen=True)]
+    policy_adapter: Annotated[Name, Field(frozen=True)]
+    execution: Annotated[ExecutionSettings, Field(frozen=True)]
+    parent_id: Annotated[Ref("ck") | None, Field(frozen=True)] = None
+    dataset_revision_id: Annotated[Ref("ds") | None, Field(frozen=True)] = None
+    recipe_id: Annotated[Ref("rcp") | None, Field(frozen=True)] = None
+    training_job_id: Annotated[Ref("job") | None, Field(frozen=True)] = None
+    artifact_key: str | None = None  # mutable: set once the artifact is uploaded
     metrics: FrozenMap(float) = {}  # finite only: a diverged run is a TrainingJob status, not a NaN
+
+    @model_validator(mode="after")
+    def _trained_needs_stats(self) -> "Checkpoint":
+        if self.dataset_revision_id is not None and self.execution.norm_stats_id is None:
+            raise ValueError("a checkpoint trained on a dataset revision states its norm_stats_id (ADR 0008)")
+        return self
+
+
+class PlannerConfig(WriteOnce):
+    """One planner set up to run a task: adapter, settings and the skill checkpoints it may call.
+
+    What a trial runs when the planner is what is being compared (C06): switching planner is a new planner config
+    plus a comparison, the same as switching checkpoint.
+    """
+
+    KIND = "planner_config"
+    task_id: Ref("task")
+    adapter: Name  # planner adapter, such as rule or frontier
+    version: str = ""  # adapter or model version it was built for
+    config: FrozenMap() = {}
+    skill_checkpoint_ids: tuple[Ref("ck"), ...] = ()  # policy-backed skills it may call
 
 
 class Recipe(WriteOnce):

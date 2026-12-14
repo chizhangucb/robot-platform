@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 class PolicyInput:
     """What one policy call reads: one array per observation spec key, plus the instruction."""
 
-    observations: Mapping[str, Any]  # key -> numpy array of the spec's shape
+    observations: Mapping[str, Any]  # key -> numpy array of the spec's shape, (history, *shape) above 1 sample
     instruction: str = ""
     time_ns: int = 0  # capture time of the newest observation
 
@@ -31,8 +31,11 @@ def check_input(spec: Sequence["ObservationPart"], inp: PolicyInput) -> None:
         if part.key not in inp.observations:
             raise ValueError(f"observation {part.key!r} is missing")
         a = np.asarray(inp.observations[part.key])
-        if part.shape and tuple(a.shape) != tuple(part.shape):
-            raise ValueError(f"observation {part.key!r} has shape {tuple(a.shape)}, spec says {tuple(part.shape)}")
+        lead = (part.history,) if part.history > 1 else ()  # oldest sample first
+        want = lead + tuple(part.shape)
+        got = tuple(a.shape) if part.shape else tuple(a.shape[:len(lead)])
+        if got != want:
+            raise ValueError(f"observation {part.key!r} has shape {tuple(a.shape)}, spec says {want}")
         if a.dtype.kind == "f" and not np.all(np.isfinite(a)):
             raise ValueError(f"observation {part.key!r} holds NaN or infinity")
     extra = set(inp.observations) - {p.key for p in spec}
@@ -45,7 +48,9 @@ def check_input(spec: Sequence["ObservationPart"], inp: PolicyInput) -> None:
 class Policy(Adapter, abc.ABC):
     """System 1: maps observations to an action chunk. Declares its observation and action specs (ADR 0008)."""
 
-    KNOWN_CAPABILITIES = frozenset({"chunks", "language", "save", "remote"})
+    #: language: reads the instruction. predicted_futures: chunks carry predicted states or frames. history: some
+    #: observation part has ``history`` above 1.
+    KNOWN_CAPABILITIES = frozenset({"chunks", "language", "save", "remote", "predicted_futures", "history"})
     FLAG_ONLY_CAPABILITIES = frozenset({"remote"})
     CAPABILITY_METHODS = {"save": ("save",)}
 
