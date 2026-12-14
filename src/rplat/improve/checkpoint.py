@@ -4,7 +4,9 @@ Training (``train_checkpoint``, ``rplat train``):
 
 1. The revision's newest norm stats are verified for it (``verify_stats``, A03), the model-free audit passes
    (``audit_view``), and every training episode's rights are read from both copies (index and meta store): any
-   restriction training does not understand refuses the run.
+   restriction training does not understand refuses the run. Rights are read again, from every copy, after the
+   frames are read, after the export is written and right before the job is submitted (any change refuses the
+   run), and after the job finishes, before the checkpoint record (any change fails the job, with no record).
 2. Frames are read only through the revision's ``TrainingView`` with its use checks, so held-out and eval
    episodes never reach training. The station facts the frames were recorded under (control rate, the arm's joints
    and command space) come from each session's snapshot record and must agree across sessions.
@@ -241,6 +243,10 @@ class ExportedView:
     frames: int
     snapshot_ids: list[str]
     provenance: list[str]
+    #: every copy's rights, per episode and source, as read before the first frame: training is decided on them.
+    #: Read again after the frames, before the job is submitted and before its checkpoint is recorded: any change
+    #: refuses
+    rights: dict[str, str] = field(default_factory=dict)
 
 
 def _arm_binding(meta: Any, ds: Any, session_id: str, arm: str) -> tuple[float, Any, Any]:
@@ -263,23 +269,29 @@ def _arm_binding(meta: Any, ds: Any, session_id: str, arm: str) -> tuple[float, 
     return float(snap.control_hz), arms[0], snap
 
 
-def _rights_problems(ds: Any, episode_id: str) -> list[str]:
+def _rights_problems(ds: Any, episode_id: str, read: dict[str, Any] | None = None) -> list[str]:
     """Restrictions on an episode or any episode it was derived from, read from every copy (index and meta store).
-    Training understands no restriction words yet, so any restriction refuses it."""
+    Training understands no restriction words yet, so any restriction refuses it. ``read`` collects the rights of
+    every copy as read, per episode, so a later read can tell whether any changed."""
     from rplat.schema import Episode
 
     out, cur, seen = [], episode_id, set()
     while cur is not None and cur not in seen:
         seen.add(cur)
-        copies = []
+        copies, stores = [], []
         if ds.index is not None:
             try:
                 copies.append(ds.index.episode(cur))
+                stores.append("index")
             except KeyError:
                 pass
         got = ds.meta.try_get(Episode, cur)
         if got is not None:
             copies.append(got)
+            stores.append("meta")
+        if read is not None:
+            read[cur] = canonical([[s, e.rights.model_dump(mode="json"), e.derived_from]
+                                   for s, e in zip(stores, copies)])
         if not copies:
             out.append(f"episode {cur} is in no store: its rights cannot be read")
             break
@@ -295,6 +307,22 @@ def _rights_problems(ds: Any, episode_id: str) -> list[str]:
     return out
 
 
+def _rights_read(ds: Any, episode_ids: Sequence[str]) -> tuple[list[str], dict[str, str]]:
+    """(problems, what was read) for every episode and its sources, from every copy."""
+    read: dict[str, str] = {}
+    return [p for e in episode_ids for p in _rights_problems(ds, e, read)], read
+
+
+def _rights_again(ds: Any, episode_ids: Sequence[str], decided: Mapping[str, str], when: str) -> list[str]:
+    """Rights read again ``when``: any restriction, or any change in any copy since the rights training was decided
+    on (``decided``, from ``_rights_read`` before the first frame was read), is a problem named with its episode."""
+    problems, now = _rights_read(ds, episode_ids)
+    changed = sorted(e for e in set(now) | set(decided) if now.get(e) != decided.get(e))
+    if changed:
+        problems.append(f"the rights of episode {', '.join(changed)} changed since training was decided")
+    return [f"{when}: {p}" for p in problems]
+
+
 def export_view(ds: Any, revision: Any, ns: Any, stats_art: Mapping[str, Any], dest: Path) -> ExportedView:
     """Write the revision's training view as a dataset directory for the trainer. Everything is read through the
     ``TrainingView``, each episode checked for use as it is read."""
@@ -307,7 +335,7 @@ def export_view(ds: Any, revision: Any, ns: Any, stats_art: Mapping[str, Any], d
     eval_ids = set(revision.episodes_in("eval"))
     if not view.episodes:
         raise TrainingRefused(f"revision {revision.id} has no training episodes")
-    problems = [p for ep in view.episodes for p in _rights_problems(ds, ep.id)]
+    problems, rights = _rights_read(ds, [ep.id for ep in view.episodes])
     if problems:
         raise TrainingRefused(problems)
     states, actions, eps, steps, weights = [], [], [], [], []
@@ -354,9 +382,10 @@ def export_view(ds: Any, revision: Any, ns: Any, stats_art: Mapping[str, Any], d
             eps.append(k)
             steps.append(f.step)
             weights.append(f.weight)
-    # rights again, after every frame was read and before any is written: a restriction stored while the frames
-    # were read refuses the export (validity flags are checked at each read by the view itself)
-    problems = [p for ep in view.episodes for p in _rights_problems(ds, ep.id)]
+    # rights again, after every frame was read and before any is written: a restriction or any other rights change
+    # stored while the frames were read refuses the export (validity flags are checked at each read by the view
+    # itself). ``train_checkpoint`` reads them again once the bytes are final
+    problems = _rights_again(ds, [ep.id for ep in view.episodes], rights, "after the frames were read")
     if problems:
         raise TrainingRefused(problems)
     if not order or [o for o in order if o.startswith(f"{arm}/")] != [f"{arm}/{j}" for j in joints]:
@@ -375,7 +404,7 @@ def export_view(ds: Any, revision: Any, ns: Any, stats_art: Mapping[str, Any], d
                                "episode": np.asarray(eps, dtype=np.int64), "step": np.asarray(steps, dtype=np.int64),
                                "weight": np.asarray(weights, dtype=np.float64)})
     full = {**info, "joint_order": order, "command_space": command_space}
-    return ExportedView(full, [e.id for e in view.episodes], len(states), snaps, sorted(provenance))
+    return ExportedView(full, [e.id for e in view.episodes], len(states), snaps, sorted(provenance), rights)
 
 
 # ---------------------------------------------------------------- training
@@ -535,6 +564,10 @@ def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, me
                        command=(sys.executable, "-c", JOB_CODE, "--recipe", str(rfile),
                                 "--data", str(data_dir), "--out", str(out_dir)),
                        env=dict(THREAD_ENV), workdir=str(stage))
+        # the export's bytes are final: the decision to train rests on rights read now, right before the job starts
+        problems = _rights_again(ds, exported.episodes, exported.rights, "before the job was submitted")
+        if problems:
+            raise TrainingRefused(problems)
         cid = compute.submit(spec)
         try:
             st = compute.wait(cid, timeout=recipe.max_seconds + wait_slack_s)
@@ -573,6 +606,11 @@ def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, me
         ck_id = checkpoint_id_for(rev.workspace_id, rev.task_id, rev.id, ex)
         key = artifact_key(rev.workspace_id, sha)
         _commit_artifact(blob, key, data, sha)
+        # a restriction (or any rights change) that landed while the job ran: the job fails, no checkpoint record
+        # names the artifact (the blob stays unreferenced, see the module doc)
+        problems = _rights_again(ds, exported.episodes, exported.rights, "after the job finished")
+        if problems:
+            raise TrainingFailed(f"training job {cid}: " + "; ".join(problems), job_id)
         existing = meta.try_get(Checkpoint, ck_id)
         reused = existing is not None
         if existing is None:
