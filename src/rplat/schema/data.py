@@ -463,35 +463,59 @@ def lineage_of(episodes: Iterable[Episode]) -> dict[str, str | None]:
 def _source_of(lineage: Lineage, episode_id: str) -> str | None:
     try:
         return lineage[episode_id] if isinstance(lineage, Mapping) else lineage(episode_id)
-    except KeyError:
+    except LookupError:
         raise ValueError(f"no lineage for episode {episode_id}: cannot show it is not held out") from None
 
 
-def assert_disjoint(revision: DatasetRevision, held_out: HeldOutSet, lineage: Lineage) -> None:
-    """Refuse a revision that could train on a held-out episode or on anything derived from one.
+class _Roots:
+    """Root of each episode's ``derived_from`` chain, one walk per chain. A cycle is broken data and refused."""
 
-    A held-out episode, or an episode whose ``derived_from`` chain reaches one, may sit in the revision only
-    inside a split whose role is ``eval``. ``lineage`` maps every episode id of the revision (and its ancestors) to
-    its ``derived_from``; an episode it does not know is refused, never assumed clean. The dataset gate (A03) calls
-    this before any training job.
+    def __init__(self, lineage: Lineage) -> None:
+        self._lineage = lineage
+        self._root: dict[str, str] = {}
+
+    def __call__(self, episode_id: str) -> str:
+        path: list[str] = []
+        on_path: set[str] = set()
+        cur = episode_id
+        while cur not in self._root:
+            if cur in on_path:
+                raise ValueError(f"lineage has a cycle through episode {cur}")
+            path.append(cur)
+            on_path.add(cur)
+            src = _source_of(self._lineage, cur)
+            if src is None:
+                self._root[cur] = cur
+                break
+            cur = src
+        root = self._root[cur]
+        for e in path:
+            self._root[e] = root
+        return root
+
+
+def assert_disjoint(revision: DatasetRevision, held_out: HeldOutSet, lineage: Lineage) -> None:
+    """Refuse a revision that could train on a held-out episode or on anything sharing its origin.
+
+    Every episode traces back through ``derived_from`` to a root: the episode as captured. An episode outside the
+    revision's ``eval`` splits is refused when its root is the root of any held-out episode, which covers the
+    held-out episode itself, its ancestors, its descendants and its siblings (two trims of one capture).
+    ``lineage`` maps every episode id of the revision and of the held-out set (and their ancestors) to its
+    ``derived_from``; an episode it does not know is refused, never assumed clean, and so is a cycle. The dataset
+    gate (A03) calls this before any training job.
     """
     if revision.workspace_id != held_out.workspace_id:
         raise ValueError("revision and held-out set are in different workspaces")
     if revision.held_out_set_id is not None and revision.held_out_set_id != held_out.id:
         raise ValueError(f"revision pins held-out set {revision.held_out_set_id}, not {held_out.id}")
-    held = set(held_out.episode_ids)
+    root = _Roots(lineage)
+    held_roots = {root(e): e for e in held_out.episode_ids}
     scoring_only = set(revision.episodes_in("eval"))
     leaked = []
     for ep in revision.episode_ids:
-        if ep in scoring_only:
-            continue
-        seen: set[str] = set()
-        cur: str | None = ep
-        while cur is not None and cur not in seen:
-            if cur in held:
-                leaked.append(ep if cur == ep else f"{ep} (derived from held-out {cur})")
-                break
-            seen.add(cur)
-            cur = _source_of(lineage, cur)
+        r = root(ep)
+        if ep not in scoring_only and r in held_roots:
+            held = held_roots[r]
+            leaked.append(ep if ep == held else f"{ep} (shares origin {r} with held-out {held})")
     if leaked:
         raise ValueError(f"held-out episodes could train in revision {revision.id}: {sorted(leaked)}")

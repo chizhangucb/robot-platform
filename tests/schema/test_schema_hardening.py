@@ -185,9 +185,9 @@ def test_a_derived_copy_of_a_held_out_episode_cannot_train():
     eps = [held, copy1, copy2, clean]
     rev = DatasetRevision(workspace_id=WS, name="r", task_id=task, episode_ids=[copy2.id, clean.id],
                          splits=[{"name": "train", "role": "train", "episode_ids": [copy2.id, clean.id]}])
-    with pytest.raises(ValueError, match=f"derived from held-out {held.id}"):
+    with pytest.raises(ValueError, match=f"shares origin {held.id} with held-out {held.id}"):
         assert_disjoint(rev, ho, lineage_of(eps))
-    with pytest.raises(ValueError, match="derived from held-out"):
+    with pytest.raises(ValueError, match="shares origin"):
         assert_disjoint(rev, ho, lambda i: lineage_of(eps)[i])
 
 
@@ -201,6 +201,65 @@ def test_a_derived_copy_in_an_eval_split_passes():
     assert_disjoint(rev, ho, lineage_of([held, c, clean]))
 
 
+def _family():
+    """A captured, D1 and D2 trimmed from A, DD trimmed from D1, and an unrelated episode."""
+    a = _ep()
+    d1, d2 = a.derive(), a.derive()
+    dd = d1.derive()
+    other = _ep()
+    return a, d1, d2, dd, other, lineage_of([a, d1, d2, dd, other])
+
+
+def _train(*eps):
+    ids = [e.id for e in eps]
+    return DatasetRevision(workspace_id=WS, name="r", task_id=new_id("task"), episode_ids=ids,
+                           splits=[{"name": "train", "role": "train", "episode_ids": ids}])
+
+
+def _hold(*eps):
+    return HeldOutSet(workspace_id=WS, name="ho", task_id=new_id("task"), episode_ids=[e.id for e in eps],
+                      locked_by=new_id("mem"))
+
+
+@pytest.mark.parametrize("held,train", [
+    ("a", "d1"), ("a", "dd"),  # descendant of held-out
+    ("d1", "a"), ("dd", "a"), ("dd", "d1"),  # ancestor of held-out
+    ("d1", "d2"), ("dd", "d2"), ("d2", "dd"),  # sibling or cousin: same capture, other trim
+])
+def test_anything_sharing_an_origin_with_a_held_out_episode_cannot_train(held, train):
+    a, d1, d2, dd, other, lin = _family()
+    eps = {"a": a, "d1": d1, "d2": d2, "dd": dd}
+    with pytest.raises(ValueError, match="shares origin"):
+        assert_disjoint(_train(eps[train], other), _hold(eps[held]), lin)
+
+
+def test_unrelated_episodes_pass():
+    a, d1, d2, dd, other, lin = _family()
+    assert_disjoint(_train(other), _hold(d1, dd), lin)
+
+
+def test_held_out_episodes_need_lineage_too():
+    a, d1, d2, dd, other, lin = _family()
+    with pytest.raises(ValueError, match="no lineage"):
+        assert_disjoint(_train(other), _hold(d1), {other.id: None})
+    with pytest.raises(ValueError, match="no lineage"):
+        assert_disjoint(_train(other), _hold(d1), lambda i: [][0])
+
+
+def test_a_long_shared_chain_is_walked_once():
+    import time
+    chain = [new_id("ep") for _ in range(50_000)]
+    lin = {chain[i]: chain[i - 1] for i in range(1, len(chain))} | {chain[0]: None}
+    lone = new_id("ep")
+    lin[lone] = None
+    tail = chain[-2000:]
+    rev = DatasetRevision(workspace_id=WS, name="r", task_id=new_id("task"), episode_ids=tail)
+    ho = HeldOutSet(workspace_id=WS, name="ho", task_id=new_id("task"), episode_ids=[lone], locked_by=new_id("mem"))
+    t0 = time.perf_counter()
+    assert_disjoint(rev, ho, lin)
+    assert time.perf_counter() - t0 < 1.0
+
+
 def test_unknown_lineage_is_refused_not_assumed_clean():
     task, held, ho = _setup()
     stranger = new_id("ep")
@@ -209,11 +268,15 @@ def test_unknown_lineage_is_refused_not_assumed_clean():
         assert_disjoint(rev, ho, {})
 
 
-def test_a_lineage_cycle_ends():
-    task, held, ho = _setup()
-    a, b = new_id("ep"), new_id("ep")
+@pytest.mark.parametrize("shape", ["self", "pair", "tail"])
+def test_a_lineage_cycle_is_refused_even_when_nothing_is_held_out(shape):
+    task = new_id("task")
+    a, b, c = new_id("ep"), new_id("ep"), new_id("ep")
+    lin = {"self": {a: a}, "pair": {a: b, b: a}, "tail": {a: b, b: c, c: b}}[shape]
     rev = DatasetRevision(workspace_id=WS, name="r", task_id=task, episode_ids=[a])
-    assert_disjoint(rev, ho, {a: b, b: a})
+    ho = HeldOutSet(workspace_id=WS, name="ho", task_id=task, episode_ids=[], locked_by=new_id("mem"))
+    with pytest.raises(ValueError, match="cycle"):
+        assert_disjoint(rev, ho, lin)
 
 
 # ---- 5. versions cannot replace themselves ----
@@ -335,3 +398,98 @@ def test_rollout_plan_is_fixed_once_made():
         with pytest.raises(ValidationError):
             setattr(ro, field, value)
     assert ro.canary == a and ro.current_stage == 1
+
+
+# ---- review round 3: FrozenDict and the store ----
+
+
+def test_frozen_dict_never_hands_out_its_backing_dict():
+    rec = Recipe(workspace_id=WS, key="pick", name="pick", rung="bc", trainer="local",
+                 config={"max_force": 1, "nested": {"x": [1, 2]}})
+    deep = copy.deepcopy(rec)
+    rec.config.__reduce__()[1][0]["max_force"] = 999
+    assert rec.config["max_force"] == 1 and deep.config["max_force"] == 1
+    with pytest.raises(TypeError):
+        rec.config.__init__({"max_force": 777})
+    assert rec.config["max_force"] == 1
+    with pytest.raises(TypeError):
+        rec.config._d["max_force"] = 5
+    snap = StationSnapshot(workspace_id=WS, station_id=new_id("sta"), version=1,
+                           devices=fresh(StationSnapshot).devices, safety_profile={"max_force": 1})
+    snap.safety_profile.__reduce__()[1][0]["max_force"] = 999
+    assert snap.digest == snap.content_digest()
+    StationSnapshot.model_validate(snap)
+
+
+def test_put_cannot_move_a_mutable_record_or_change_created_at():
+    s = SQLiteStore()
+    st = Station(workspace_id=WS, name="bench")
+    s.put(st)
+    moved = Station.model_validate(st.model_dump() | {"workspace_id": new_id("ws")})
+    with pytest.raises(ValueError, match="workspace_id or created_at"):
+        s.put(moved)
+    redated = Station.model_validate(st.model_dump() | {"created_at": st.created_at.replace(year=2000)})
+    with pytest.raises(ValueError, match="workspace_id or created_at"):
+        s.put(redated)
+    assert s.get(Station, st.id) == st
+
+
+def test_an_equal_write_once_record_with_reordered_maps_is_a_no_op():
+    s = SQLiteStore()
+    d1 = Recipe(workspace_id=WS, key="act", name="a", rung="act", trainer="t", config={"a": 1, "b": 2})
+    d2 = Recipe.model_validate(d1.model_dump() | {"config": {"b": 2, "a": 1}})
+    assert d1 == d2 and d1.model_dump_json() != d2.model_dump_json()
+    s.put(d1)
+    s.put(d2)
+    assert s.get(Recipe, d1.id) == d1
+
+
+def _race(tmp_path, first, second):
+    """Writer A reads (finds nothing) and waits; writer B inserts; then A writes. As Codex's round 3 probe."""
+    import threading
+
+    from sqlalchemy import event
+    path = str(tmp_path / "records.sqlite")
+    a, b = SQLiteStore(path), SQLiteStore(path)
+    started, done, errors = threading.Event(), threading.Event(), []
+
+    @event.listens_for(a.engine, "before_cursor_execute")
+    def hold(conn, cursor, statement, *args):
+        if statement.lstrip().startswith(("SELECT", "INSERT")) and not started.is_set():
+            started.set()
+            assert done.wait(timeout=5)
+
+    def other():
+        try:
+            assert started.wait(timeout=5)
+            b.put(second)
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+        finally:
+            done.set()
+
+    t = threading.Thread(target=other)
+    t.start()
+    try:
+        a.put(first)
+        result = None
+    except ValueError as e:
+        result = e
+    t.join()
+    assert not errors, errors
+    return a, result
+
+
+def test_a_concurrent_different_write_once_put_is_refused(tmp_path):
+    original = Task(workspace_id=WS, key="pick", name="pick", success_criteria="original")
+    replacement = Task.model_validate(original.model_dump() | {"success_criteria": "replacement"})
+    store, refused = _race(tmp_path, replacement, original)
+    assert isinstance(refused, ValueError) and "write-once" in str(refused)
+    assert store.get(Task, original.id).success_criteria == "original"
+
+
+def test_a_concurrent_equal_write_once_put_is_a_no_op(tmp_path):
+    original = Task(workspace_id=WS, key="pick", name="pick", success_criteria="original")
+    store, refused = _race(tmp_path, original, Task.model_validate(original.model_dump()))
+    assert refused is None
+    assert store.get(Task, original.id) == original

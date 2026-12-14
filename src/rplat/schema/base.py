@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator, Mapping
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import Annotated, Any, ClassVar
 
 from pydantic import (
@@ -40,12 +41,20 @@ def Ref(prefix: str):  # noqa: N802 (reads as a type)
 
 
 class FrozenDict(Mapping):
-    """A read-only mapping that pickles and copies (``MappingProxyType`` does neither)."""
+    """A read-only mapping that pickles and copies (``MappingProxyType`` alone does neither).
+
+    The backing dict is held only behind a read-only view, and nothing hands it out: pickling gets a copy.
+    """
 
     __slots__ = ("_d",)
 
     def __init__(self, data: Mapping[str, Any] = ()) -> None:
-        object.__setattr__(self, "_d", dict(data))
+        try:
+            object.__getattribute__(self, "_d")
+        except AttributeError:
+            object.__setattr__(self, "_d", MappingProxyType(dict(data)))
+        else:
+            raise TypeError("FrozenDict is read-only: it cannot be initialised again")
 
     def __getitem__(self, key: str) -> Any:
         return self._d[key]
@@ -57,13 +66,13 @@ class FrozenDict(Mapping):
         return len(self._d)
 
     def __repr__(self) -> str:
-        return f"FrozenDict({self._d!r})"
+        return f"FrozenDict({dict(self._d)!r})"
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError("FrozenDict is read-only")
 
     def __reduce__(self):
-        return (FrozenDict, (self._d,))
+        return (FrozenDict, (dict(self._d),))
 
     def __copy__(self) -> "FrozenDict":
         return self

@@ -10,6 +10,7 @@ import threading
 from typing import Any
 
 from sqlalchemy import Column, DateTime, Index, String, Text, create_engine, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from rplat.schema import Record, WriteOnce
@@ -54,14 +55,30 @@ class _SQLStore(MetaStore):
 
     def put(self, record: Record) -> Record:
         row = self._row(record)
+        if isinstance(record, WriteOnce):
+            return self._put_write_once(record, row)
         with self._lock, self.Session.begin() as s:
-            if isinstance(record, WriteOnce):
-                old = s.get(Row, (row["kind"], row["id"]))
-                if old is not None:
-                    if old.body == row["body"]:
-                        return record  # the same record again (a retried sync): nothing changes
-                    raise ValueError(f"{row['kind']} {row['id']} is write-once and already stored")
+            old = s.get(Row, (row["kind"], row["id"]))
+            if old is not None:
+                stored = type(record).model_validate_json(old.body)
+                if stored.workspace_id != record.workspace_id or stored.created_at != record.created_at:
+                    raise ValueError(f"{row['kind']} {row['id']}: a put cannot change workspace_id or created_at")
             s.merge(Row(**row))
+        return record
+
+    def _put_write_once(self, record: Record, row: dict[str, Any]) -> Record:
+        """Plain INSERT, never merge: the primary key decides which writer was first, across store instances."""
+        try:
+            with self._lock, self.Session.begin() as s:
+                s.add(Row(**row))
+        except IntegrityError:
+            with self.Session() as s:
+                old = s.get(Row, (row["kind"], row["id"]))
+            if old is None:
+                raise
+            if type(record).model_validate_json(old.body) == record:
+                return record  # an equal record again (a retried or concurrent sync): nothing changes
+            raise ValueError(f"{row['kind']} {row['id']} is write-once and already stored") from None
         return record
 
     def get(self, cls: type[Record], id: str) -> Record:
