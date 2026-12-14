@@ -1,0 +1,20 @@
+{
+  "schema": {
+    "1": {
+      "sha256": "55ffa9f2df69093f6c4aeb204f211014b9e6855ff4da911d7deab466f07f4120",
+      "adr": "docs/adr/0010-contract-freeze.md"
+    }
+  },
+  "slots": {
+    "1": {
+      "sha256": "2c5f2170e418a7c98b7ce69b320d9c5aae65016e4c2732781442b5b98a672b43",
+      "adr": "docs/adr/0010-contract-freeze.md"
+    }
+  },
+  "system0": {
+    "1": {
+      "sha256": "85def8776eef804789bb697b03a764b3ea78419f3d2af3977dacd3fa0411bb7d",
+      "adr": "docs/adr/0010-contract-freeze.md"
+    }
+  }
+}

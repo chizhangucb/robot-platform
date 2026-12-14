@@ -112,6 +112,11 @@ def event_id(session_id: str, topic: str, sequence: int) -> str:
     return derived_id("ev", session_id, topic, str(seq))
 
 
+def stream_id(session_id: str, topic: str) -> str:
+    """Stream id rebuilt from a raw session file: session id and topic, one stream per topic."""
+    return derived_id("strm", session_id, topic)
+
+
 def is_id(value: object, prefix: str | None = None) -> bool:
     if not isinstance(value, str) or not _ID_RE.fullmatch(value):
         return False

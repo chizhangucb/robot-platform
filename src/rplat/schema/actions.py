@@ -119,7 +119,7 @@ class ExecutionSettings(Model):
     horizon: Annotated[int, Field(ge=1)]
     steps_per_call: Annotated[int, Field(ge=1)]
     dt: Annotated[float, Field(gt=0)]
-    norm_stats_id: Ref("ns")
+    norm_stats_id: Ref("ns") | None  # always stated; None only for a policy that reads raw values (scripted)
     key_map: FrozenMap(str)  # our component or observation name -> the policy's own key
     server_version: str | None = None  # remote policies: the openpi commit or GR00T tag it was built for
     extra: FrozenMap() = {}  # ensembling, blending and other adapter settings

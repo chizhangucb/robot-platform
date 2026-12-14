@@ -61,11 +61,12 @@ class Trial(Record):
     """A planned, scored episode that belongs to a trial plan."""
 
     KIND = "trial"
-    plan_id: Ref("tp")
-    index: Annotated[int, Field(ge=0)]
-    checkpoint_id: Ref("ck")
-    station_id: Ref("sta")
-    episode_id: Ref("ep") | None = None
+    # lineage, from its trial plan: fixed when the trial is made, never repointed
+    plan_id: Annotated[Ref("tp"), Field(frozen=True)]
+    index: Annotated[int, Field(ge=0, frozen=True)]
+    checkpoint_id: Annotated[Ref("ck"), Field(frozen=True)]
+    station_id: Annotated[Ref("sta"), Field(frozen=True)]
+    episode_id: Ref("ep") | None = None  # set when the trial runs
     initial_condition: InitialCondition = Field(default_factory=InitialCondition)
     in_coverage: bool | None = None  # placement inside training support
     success: bool | None = None  # None until judged

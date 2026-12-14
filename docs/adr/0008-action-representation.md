@@ -24,7 +24,7 @@ LeRobot export writes the applied action, so its `action` feature is in each arm
 
 ## Stored with a checkpoint
 
-Its execution settings: the action spec, the observation spec, horizon, steps executed per policy call, `dt`, the norm stats id, the key map between our component names and the policy's own keys (GR00T modality keys, openpi observation keys), and for a remote policy the server version it was built for (openpi commit or GR00T tag, note 02). A checkpoint missing any of these does not start.
+Its execution settings: the action spec, the observation spec, horizon, steps executed per policy call, `dt`, the norm stats id (stated as none for a policy that reads raw values, such as a scripted one), the key map between our component names and the policy's own keys (GR00T modality keys, openpi observation keys), and for a remote policy the server version it was built for (openpi commit or GR00T tag, note 02). A checkpoint missing any of these does not start.
 
 ## Considered Options
 

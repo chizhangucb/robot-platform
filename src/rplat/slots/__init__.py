@@ -68,6 +68,10 @@ from rplat.slots.registry import (
 from rplat.slots.sim import Renderer, Simulator
 from rplat.slots.storage import BlobStore, MetaStore, Metrics, check_key
 
+#: frozen by ADR 0010: a change to any slot interface, manifest rule or value type needs a new ADR and a bump here
+#: (``tests/rules/test_contract_freeze.py`` checks it)
+SLOTS_VERSION = 1
+
 # The 18 slots from the spec, in the order people read them.
 INTERFACES: dict[str, type[Adapter]] = {
     "robot": Robot,
@@ -113,4 +117,5 @@ __all__ = [
     "SourceEpisode", "SourceFrame", "StepOutput", "TERMINAL_STATES", "Teleop", "TeleopReading", "TrainResult",
     "Trainer", "Unsupported", "Verdict", "adapters", "check_input", "check_key", "create", "define_slot",
     "describe", "discover", "get", "iter_available", "problems", "register", "unmet",
+    "SLOTS_VERSION",
 ]
