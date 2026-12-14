@@ -30,6 +30,11 @@ The only strict compare-and-set the meta slot has is `put_expecting` on an exist
   - So no applier ever creates a record that a later change may have changed since. A change that loses leaves its inert records behind; they are never live.
   - Only start tokens and events are created when an entry is applied. Nothing changes them afterwards, so a late duplicate writes the same content.
 - **Crash.** A winner that sets the pointer and dies before applying leaves the workspace at `v + 1`, pointing at its entry. The next reader or writer, in any process, applies it and clears it.
+- **Every read that can meet a pointer settles it first.**
+  - Workspace discovery only finds live members, and a new member is inert until applied. So, before it looks, a login's discovery settles every workspace whose pending entry turns on a member for that login's subject or confirmed address. A member added by a change that died is reached on their own first request.
+  - It then reads members after settling. An inert record counts only if the settled state turned it on. One left by a lost entry is never pointed at, so it stays inert and its login gets NotFound.
+  - A read inside a workspace (`_read_person`, `list_members`, a change's answer) is taken at a settled version: settle, read, check nothing committed meanwhile.
+  - `ensure_home` does not settle, and need not: it only creates home records that do not exist yet, never changes one, and decides no access.
 - **Additive only.**
   - The field is optional and defaults to None. It is not a promoted column and has no index.
   - There is no adapter change and no data migration: a version 3 row, which has no such key in its stored body, reads as None.
