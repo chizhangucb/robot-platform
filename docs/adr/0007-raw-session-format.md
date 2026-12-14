@@ -1,6 +1,6 @@
 # Raw sessions: one immutable MCAP file per session
 
-Each session writes exactly one MCAP file. Once sealed it is never rewritten: outcomes, labels and fixes go to the Parquet index or to a derivation. Streams use the schemas from research note 07 so Rerun and Foxglove open the file unchanged (`foxglove.CompressedImage` for cameras, `sensor_msgs/msg/JointState` for joints and actions), plus a few `rplat_msgs` ros2msg types for what no standard schema covers. `log_time` is when the data came into being at the station, because Foxglove plays back and pairs streams in `log_time` order. The writer closes a chunk at every episode end, so a crash loses at most the episode in progress.
+Each session writes exactly one MCAP file. Once sealed it is never rewritten: outcomes, labels and fixes go to the Parquet index or to a derivation. Streams use the schemas from research note 07 so Rerun and Foxglove open the file unchanged (`foxglove.CompressedImage` for cameras, `sensor_msgs/msg/JointState` for joints and actions), plus a few `rplat_msgs` ros2msg types for what no standard schema covers. `log_time` is when the data came into being at the station, because Foxglove plays back and pairs streams in `log_time` order. The writer marks each episode complete with an explicit `episode_commit` record once every sensor stream has caught up, so a crash loses at most the episode in progress.
 
 ## Topics
 
@@ -15,6 +15,7 @@ Each session writes exactly one MCAP file. Once sealed it is never rewritten: ou
 | `/policy/predicted_states` | `rplat_msgs/msg/PredictedStates` | states a policy predicts, by policy call |
 | `/policy/predicted/<role>/image` | `rplat_msgs/msg/PredictedFrame` | one predicted camera frame, by policy call and offset |
 | `/session/events` | `rplat_msgs/msg/Event` | the events listed below |
+| `/session/commits` | `rplat_msgs/msg/Event` | `episode_commit` and `late_sample_dropped`, written only by the writer |
 | `/session/write_times` | `rplat_msgs/msg/WriteTimes` | write time of every message in the chunk it closes |
 
 - `<role>` is the device role from the station snapshot (`follower_left`, `cam_top`). Each arm has its own topics, so one arm can be under takeover while a policy drives another.
@@ -28,7 +29,7 @@ Each session writes exactly one MCAP file. Once sealed it is never rewritten: ou
 
 ## Times
 
-All times are nanoseconds since the Unix epoch (UTC) on the station clock. The station clock is a monotonic clock plus an epoch offset measured at session start. Within a session the offset is only slewed at a bounded rate, never stepped, so an NTP step when an offline station reconnects cannot reorder `log_time`. Each offset measurement is a `clock_sync` event.
+All times are nanoseconds since the Unix epoch (UTC) on the station clock. The station clock is a monotonic clock plus an epoch offset measured at session start. Within a session the offset is only slewed at a bounded rate, never stepped, so an NTP step when an offline station reconnects cannot reorder `log_time`. Each offset measurement is a `clock_sync` event. A station that starts offline with a wrong clock keeps its times in raw; the index applies the correction measured by a later `clock_sync` event, and raw stays untouched.
 
 Wire types differ: MCAP `log_time` and `publish_time` are uint64 ns, ROS header stamps are `builtin_interfaces/Time` (int32 sec plus uint32 nanosec, so they overflow in 2038 as in ROS 2), protobuf stamps are int64 seconds plus int32 nanos, and `rplat_msgs` arrays use int64 ns.
 
@@ -47,19 +48,23 @@ Wire types differ: MCAP `log_time` and `publish_time` are uint64 ns, ROS header 
 
 ## Commit, crash and recovery
 
-- The writer owns chunk boundaries. It sets the `mcap` chunk size above its own budget so the library never closes a chunk on its own, and closes one (with `Writer.flush()`) when the chunk passes 1 MiB, when 1 s has passed, or when an episode ends.
+- The writer owns chunk boundaries. It sets the `mcap` chunk size above its own budget so the library never closes a chunk on its own, and closes one (with `Writer.flush()`) when the chunk passes 1 MiB, when 1 s has passed, or at an episode commit.
 - Every chunk ends with the `WriteTimes` record for its messages, inside the same chunk. So any chunk that reaches the disk whole carries its own write times.
-- An episode is committed when its `episode_end` event is in a closed chunk on disk. The writer closes that chunk after every stream has delivered a sample captured after the end, or after 0.5 s, then calls fsync. Every message of a committed episode has exactly one write time.
+- `episode_end` alone does not commit: a size or time close can fire before lagging samples from inside the episode arrive. After `episode_end` the writer waits until every sensor stream (joint states and cameras, not station-made streams) has delivered a sample captured after the end, or 0.5 s at most. Then it writes an `episode_commit` record (episode id, start and end `log_time`, the last `sequence` written on every topic, and any sensor streams that had not caught up), closes the chunk with it as the last message before `WriteTimes`, and calls fsync.
+- An episode is complete only if its `episode_commit` is in the file. Its messages are those captured between its start and end with a `sequence` at or below the commit's last `sequence` for that topic. Every one of them has exactly one write time.
+- A sample captured inside an episode that arrives after its commit (lag beyond 0.5 s) is still written, but dropped from that episode: the writer adds a `late_sample_dropped` record (episode id, topic, `sequence`), and the index gives the episode the `late_sample_dropped` validity flag.
+- The station does not start the next episode until the previous one is committed, so at most one episode is ever incomplete.
 - The session metadata record is written outside chunks right after the file header, so it survives any crash.
-- A crash leaves an unsealed file: no footer or summary, and the stock `make_reader().iter_messages()` raises on it. Recovery stream-reads every whole chunk into a new sealed file, as a recorded derivation (operation `recover_unsealed`, the hash of the original bytes). The original is kept untouched and flagged unsealed in the index, so "never rewritten" still holds. The open episode has an `episode_start` and no `episode_end` in the recovered file and is marked incomplete.
+- A crash leaves an unsealed file: no footer or summary, and the stock `make_reader().iter_messages()` raises on it. Recovery stream-reads every whole chunk into a new sealed file, as a recorded derivation (operation `recover_unsealed`, the hash of the original bytes). The original is kept untouched and flagged unsealed in the index, so "never rewritten" still holds. An episode with no `episode_commit` in the recovered file is marked incomplete.
 
 ## What the file alone can rebuild
 
 - Metadata record `rplat.session`: session, workspace, station and snapshot ids, snapshot digest, session mode (teleop, autonomous, dagger, watch, trial, sim), operator (member id), format version, rplat version, planner adapter and version, tool server version.
-- `policy_load` event: checkpoint id, norm stats id, inference config, and the action spec with its sha256, so raw chunk columns can be read from the file. One each time a policy is loaded. A session can switch checkpoints (interleaved trials), so this is an event, not metadata. Each chunk also carries its checkpoint id.
+- `policy_load` event: checkpoint id, norm stats id, inference config, and the action spec with its sha256, so raw chunk columns can be read from the file. The spec is stored as a string of canonical JSON (sorted keys, no spaces, UTF-8) and the sha256 is taken over exactly those bytes. One each time a policy is loaded. A session can switch checkpoints (interleaved trials), so this is an event, not metadata. Each chunk also carries its checkpoint id.
 - `episode_start` event: episode id, task id and version, trial plan id and trial index, checkpoint id, source (`real`, `sim`, `generated`), and the initial condition, including the sim seed.
 - `episode_end` event: episode id and why it ended (finished, aborted, stop latch).
 - `takeover_start` and `takeover_end` events: `{"arm": "<role>"}`. `stop_latch` and `stop_latch_cleared`: station wide. `clock_sync`: the measured offset.
+- Event ids are not stored in raw. On rebuild they are derived the same way every time: `ev_` plus the first 80 bits of sha256 over session id, topic and `sequence`, in the ADR 0009 alphabet.
 - So the session, episode, stream and event tables can be rebuilt from the file. Outcomes, labels, validity flags, provenance, rights and allowed exports are not in raw. They live only in the index, because people decide or correct them after capture and the raw file cannot change. The raw file records only facts known at capture: source, station, operator, snapshot.
 
 ## Message definitions
@@ -126,6 +131,7 @@ int64[] write_time
 - `log_time` as write time: Foxglove delivers and pairs streams by `log_time`, so writer buffering skews joints against camera frames. A reviewer check with a 40 ms camera delay measured 60 to 79 ms frame age and 20 capture order inversions.
 - Write time as a field in every message: impossible for the standard schemas without breaking viewers. One record per chunk costs little and keeps ordering intact.
 - Letting the `mcap` library close chunks by size: a chunk can then close between messages and their `WriteTimes` record, and a crash leaves messages with no write time. A review check found 32 of 619 recovered messages like that.
+- `episode_end` in a closed chunk as the commit: a 1 s or 1 MiB close can seal it before a lagging camera frame from inside the episode is written. A review check with 100 ms lag showed it, and the sweep in PR 7 finds it at 100 and 400 ms lag.
 - Repairing the crashed file in place: breaks "never rewritten" and loses the evidence of what the crash left.
 - `sequence` as the step index: two events at the same `log_time` would share a key. A writer counter per channel cannot collide, and the step index moved into `ControlStep`.
 - Wall clock time with NTP steps: a step back on reconnect reorders `log_time` inside one session.
