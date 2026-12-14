@@ -1,0 +1,7 @@
+PASS sim6: 4 checks in 0.03s
+
+BLOCKED sim6: 4 checks in 0.02s
+  identity: cam_front and cam_overhead are swapped: serial sim6-cam-front reports as cam_overhead, serial sim6-cam-overhead reports as cam_front
+  reference_image: cam_front: live view does not match its reference (100% of pixels differ, limit 10%)
+  reference_image: cam_overhead: live view does not match its reference (100% of pixels differ, limit 10%)
+
