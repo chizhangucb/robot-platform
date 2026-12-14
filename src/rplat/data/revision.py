@@ -536,16 +536,33 @@ def _fresh_episode(ds: Datasets, episode_id: str) -> Episode:
     return found[0].model_copy(update={"validity_flags": flags})
 
 
+def _fresh_sources(ds: Datasets, episode_id: str) -> list[str]:
+    """What every stored copy of an episode says it was derived from (index and meta), read now."""
+    out = set()
+    if ds.index is not None:
+        try:
+            out.add(ds.index.episode(episode_id).derived_from)
+        except KeyError:
+            pass
+    got = ds.meta.try_get(Episode, episode_id)
+    if got is not None:
+        out.add(got.derived_from)
+    return sorted(x for x in out if x is not None)
+
+
 def use_problem(ds: Datasets, rev: DatasetRevision, episode_id: str) -> str | None:
     """Why ``episode_id`` must not be read for training now, or None: a refusing flag on it or any source of it,
     or a held-out lock on it, its origin or its session. Read fresh from the index and the meta store on every
     call (no cache), so a flag or a lock written anywhere binds the next call."""
     try:
-        chain, cur, seen = [], episode_id, set()
-        while cur is not None and cur not in seen:
+        chain, todo, seen = [], [episode_id], set()
+        while todo:  # every copy's source counts: the union of the index's and the meta store's links
+            cur = todo.pop(0)
+            if cur in seen:
+                continue
             seen.add(cur)
             chain.append(_fresh_episode(ds, cur))
-            cur = chain[-1].derived_from
+            todo += [s for s in _fresh_sources(ds, cur) if s not in seen]
     except KeyError as e:
         return str(e.args[0])
     for e in chain:

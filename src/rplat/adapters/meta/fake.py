@@ -20,7 +20,7 @@ class _Shared:
         self.links: dict[str, dict[str, tuple[str, str, str]]] = {}  # dst id -> src id -> (kind, workspace, path)
         self.spent: dict[str, int] = {}  # token id -> expiry
         self.versions: dict[tuple[str, str], int] = {}  # (kind, id) -> how many times it was written
-        self.fences: dict[str, set[str]] = {}  # fenced id -> ids of the fence events naming it (integrity.py)
+        self.fences: dict[str, dict[str, str | None]] = {}  # fenced id -> fence event id -> its session
         self.key = f"fake:{id(self)}"
 
 
@@ -75,7 +75,7 @@ class FakeMetaStore(MetaStore):
         return sorted(found, key=lambda r: (r[0], r[1]))
 
     def _set_links(self, record) -> None:
-        from rplat.store.integrity import fence_ids, refs_of, touches_fences
+        from rplat.store.integrity import fence_ids, fence_owner, refs_of, touches_fences
 
         for srcs in self._db.links.values():
             srcs.pop(record.id, None)
@@ -83,15 +83,16 @@ class FakeMetaStore(MetaStore):
             self._db.links.setdefault(dst, {})[record.id] = (record.record_kind(), record.workspace_id, path)
         if touches_fences(record):
             for srcs in self._db.fences.values():
-                srcs.discard(record.id)
+                srcs.pop(record.id, None)
             for dst in fence_ids(record) or ():
-                self._db.fences.setdefault(dst, set()).add(record.id)
+                self._db.fences.setdefault(dst, {})[record.id] = fence_owner(record)
 
     def _check_fence(self, record) -> None:
         """Refuse a record that depends on a fenced id. Called under the lock, right before the write."""
-        from rplat.store.integrity import Fenced, dependent_refs
+        from rplat.store.integrity import Fenced, dependent_refs, fenced_hits
 
-        hits = [r for r in dependent_refs(record) if self._db.fences.get(r)]
+        owners = {r: set(self._db.fences[r].values()) for r in dependent_refs(record) if self._db.fences.get(r)}
+        hits = fenced_hits(record, owners)
         if hits:
             raise Fenced(record, hits)
 

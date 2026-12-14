@@ -150,8 +150,11 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
     chain: list[dict[str, Any]] = []
     reason: str | None = None
     who: str | None = None
-    cur, seen = episode_id, set()
-    while cur is not None and cur not in seen:
+    todo, seen = [episode_id], set()
+    while todo:  # every copy's source is a source: the union of the derivation links of the index and the meta
+        cur = todo.pop(0)
+        if cur in seen:
+            continue
         seen.add(cur)
         try:
             versions = _versions(ds, cur)
@@ -172,7 +175,7 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
                 if why:
                     who = who or _who(ds, episode_id)
                     reason = f"{who}{where}: {why} in the {store}"
-        cur = versions[0][1].derived_from
+        todo += sorted({e.derived_from for _, e in versions if e.derived_from is not None})
     return {"episode_id": episode_id, "format": fmt, "allowed": reason is None, "reason": reason, "chain": chain}
 
 

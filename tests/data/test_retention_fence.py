@@ -300,3 +300,91 @@ def test_an_export_naming_a_session_no_store_holds_keeps_the_workspace(world):
     result = retention.apply(world.ds, RULE, now_ns=NOW)
     assert all(v.keep for v in result.verdicts), result.render()
     assert verdict(result, other.id).reason == retention.UNRESOLVED
+
+
+# ---------------------------------------------------------------- Grok self-check (round 2): blob keys, honest results
+
+
+def _holder_like(src, now):
+    from rplat.schema import Session
+
+    data = src.model_dump()
+    data.update(id=new_id("ses"), ended_at_ns=now, recovered_log_key=None, recovery_derivation_id=None)
+    return Session.model_validate(data)
+
+
+def test_a_session_taking_up_a_fenced_blob_key_is_refused(world, monkeypatch):
+    """A session stored after the holder recheck, just before the blob delete, used to keep a key whose bytes
+    were then deleted. The fence names the keys too: such a session is refused."""
+    from rplat.schema import Session
+
+    ses, _ = session_of(world, "k")
+    new, refused = _holder_like(ses, NOW), []
+    real = world.ds.blob.delete
+
+    def delete(k):
+        try:
+            world.ds.meta.put(new)
+        except Fenced as e:
+            refused.append(str(e))
+        return real(k)
+
+    monkeypatch.setattr(world.ds.blob, "delete", delete)
+    result = retention.apply(world.ds, RULE, now_ns=NOW)
+    assert refused and f"key:{ses.raw_log_key}" in refused[0]
+    assert world.ds.meta.try_get(Session, new.id) is None and verdict(result, ses.id).reason == "deleted"
+
+
+def test_recovery_refuses_a_session_taking_up_the_key_it_deletes(world, monkeypatch):
+    from rplat.schema import Session
+
+    ses, _ = session_of(world, "kr")
+    retention._mark(world.ds, ses, (ses.raw_log_key,), RULE, {ses.id})
+    ev = world.ds.meta.find(Event, type=retention.DELETING)[0]
+    world.ds.meta.update(Event, ev.id, data={**ev.data, "pid": 2**22 + 99})
+    new, refused = _holder_like(ses, NOW), []
+    real = world.ds.blob.delete
+
+    def delete(k):
+        try:
+            world.ds.meta.put(new)
+        except Fenced:
+            refused.append(1)
+        return real(k)
+
+    monkeypatch.setattr(world.ds.blob, "delete", delete)
+    assert [v.reason for v in retention.recover(world.ds, now_ns=NOW)] == ["deleted"]
+    assert refused and world.ds.meta.try_get(Session, new.id) is None
+
+
+def test_a_holder_outside_the_meta_store_after_the_delete_is_reported(world, tmp_path, monkeypatch):
+    """The index is not behind the fence: a session indexed with the key during the delete is reported loudly."""
+    ses, _ = session_of(world, "ki")
+    real = world.ds.blob.delete
+
+    def delete(k):
+        p, _ = record_session(tmp_path / "late.mcap", pattern_specs(1), ws=world.ws)
+        world.index.ingest(p, raw_log_key=ses.raw_log_key)
+        return real(k)
+
+    monkeypatch.setattr(world.ds.blob, "delete", delete)
+    result = retention.apply(world.ds, RULE, now_ns=NOW)
+    v = verdict(result, ses.id)
+    assert v.reason == "deleted" and "is also session" in v.detail
+    late = world.ds.meta.find(Event, type=retention.LATE)
+    assert len(late) == 1 and late[0].data["key_holder"] and late[0].severity == "error"
+
+
+def test_a_check_that_cannot_run_after_the_delete_is_not_reported_as_clean(world, monkeypatch):
+    ses, _ = session_of(world, "u")
+    real = retention.dependents
+
+    def dependents(ds, session_ids=None):
+        if not ds.blob.exists(ses.raw_log_key):
+            raise LookupError("episode index unreadable")
+        return real(ds, session_ids)
+
+    monkeypatch.setattr(retention, "dependents", dependents)
+    v = verdict(retention.apply(world.ds, RULE, now_ns=NOW), ses.id)
+    assert v.reason == "deleted" and "could not run" in v.detail and "unreadable" in v.detail
+    assert world.ds.meta.find(Event, type=retention.LATE)[0].data["unchecked"]

@@ -99,3 +99,17 @@ def test_an_unrelated_record_is_not_refused(store):
     fence(store)
     store.put(Trial(workspace_id=WS, plan_id=new_id("tp"), index=0, checkpoint_id=new_id("ck"), station_id=STA,
                     episode_id=EP2, success=True))
+
+
+def _session(id, key):
+    return Session(id=id, workspace_id=WS, station_id=STA, snapshot_id=new_id("snap"), snapshot_digest="0" * 64,
+                   mode="sim", format_version="1", rplat_version="0", started_at_ns=1, raw_log_key=key)
+
+
+def test_a_session_holding_a_fenced_key_is_refused_unless_it_is_the_one_being_deleted(store):
+    store.put(Event(workspace_id=WS, type="raw_session_deleting", session_id=SES, data={"keys": ["sessions/a.mcap"]}))
+    store.put(_session(SES, "sessions/a.mcap"))  # its own record: allowed
+    other = new_id("ses")
+    with pytest.raises(Fenced, match="key:sessions/a.mcap"):
+        store.put(_session(other, "sessions/a.mcap"))
+    store.put(_session(new_id("ses"), "sessions/b.mcap"))  # another key: allowed

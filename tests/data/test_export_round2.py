@@ -184,3 +184,25 @@ def test_a_refused_derived_episode_is_named_by_its_captured_episode_too(world, t
     with pytest.raises(ExportRefused) as e:
         export_revision(world.ds, rev, "gr00t", tmp_path / "out")
     assert f"captured episode {ids[0]} (as derived episode {derived})" in str(e.value)
+
+
+def test_a_source_named_only_by_the_meta_copy_binds_the_export(world, tmp_path):
+    """Grok self-check: the index copy has no source, the meta copy names one that allows nothing. Every copy's
+    source is a source: refused."""
+    rev, ids = revision(world, pattern_specs(1), formats=("lerobot",))
+    other = world.add(pattern_specs(1), name="forbidden")
+    world.ds.meta.update(Episode, ids[0], derived_from=other[0])
+    d = export_decision(world.ds, ids[0], "lerobot")
+    assert not d["allowed"] and other[0] in [c["episode_id"] for c in d["chain"]]
+    with pytest.raises(ExportRefused, match=other[0]):
+        export_revision(world.ds, rev, "lerobot", tmp_path / "out")
+
+
+def test_a_flagged_source_named_only_by_the_meta_copy_refuses_use(world):
+    from rplat.data.revision import use_problem
+
+    rev, ids = revision(world, pattern_specs(1))
+    other = world.add(pattern_specs(1), name="flagged")
+    world.index.add_label(other[0], "validity_flag", "invalid")
+    world.ds.meta.update(Episode, ids[0], derived_from=other[0])
+    assert "flagged invalid" in use_problem(world.ds, rev, ids[0])

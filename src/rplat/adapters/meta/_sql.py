@@ -58,6 +58,8 @@ from rplat.store.integrity import (
     dependent_refs,
     duplicate_message,
     fence_ids,
+    fence_owner,
+    fenced_hits,
     foreign_message,
     frozen_changes,
     frozen_message,
@@ -134,8 +136,9 @@ class Fence(Base):
     on ``dst_id`` may be written while the row is here."""
 
     __tablename__ = "fences"
-    dst_id = Column(String(40), primary_key=True)
+    dst_id = Column(String(1100), primary_key=True)  # an id, or ``key:<blob key>``
     src_id = Column(String(40), primary_key=True)
+    owner = Column(String(40), nullable=True)  # the session the fence event deletes
 
 
 _ATTEMPTS = 60  # a compare-and-set that loses retries from a fresh read; this many losses in a row is a bug
@@ -185,7 +188,8 @@ class SQLRecords:
             s.execute(insert(Link), links)
         if touches_fences(record):
             s.execute(delete(Fence).where(Fence.src_id == record.id))
-            fenced = [{"dst_id": d, "src_id": record.id} for d in fence_ids(record) or ()]
+            fenced = [{"dst_id": d, "src_id": record.id, "owner": fence_owner(record)}
+                      for d in fence_ids(record) or ()]
             if fenced:
                 s.execute(insert(Fence), fenced)
 
@@ -198,11 +202,13 @@ class SQLRecords:
             return
         if not self._sqlite:
             s.execute(text("LOCK TABLE fences IN SHARE MODE"))
-        hits: set[str] = set()
+        owners: dict[str, set[str | None]] = {}
         for i in range(0, len(refs), 500):
-            hits.update(s.scalars(select(Fence.dst_id).where(Fence.dst_id.in_(refs[i:i + 500]))))
+            for dst, owner in s.execute(select(Fence.dst_id, Fence.owner).where(Fence.dst_id.in_(refs[i:i + 500]))):
+                owners.setdefault(dst, set()).add(owner)
+        hits = fenced_hits(record, owners)
         if hits:
-            raise Fenced(record, sorted(hits))
+            raise Fenced(record, hits)
 
     def _check_refs(self, record: Record) -> None:
         """Refuse a record that names a record stored in another workspace."""

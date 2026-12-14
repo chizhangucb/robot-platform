@@ -423,21 +423,33 @@ def _delete_group(ds: Datasets, rule: Rule, group: list[Verdict], sessions: dict
     for v in group:
         ds.meta.update(Event, marks[v.session_id].id, type=DELETED, severity="info")
         v.reason = "deleted"
-    _late(ds, group, sessions)
+    _late(ds, group, {sid: sessions[sid].workspace_id for sid in sids}, keys)
 
 
-def _late(ds: Datasets, group: list[Verdict], sessions: dict[str, Session]) -> None:
-    """A dependent found after the delete: reported loudly (the fence should make this impossible)."""
+def _late(ds: Datasets, group: list[Verdict], workspaces: dict[str, str], keys: Iterable[str]) -> None:
+    """After the delete: a dependent, or another session holding a deleted key, is reported loudly (the fence
+    should make both impossible; an index-only session is outside the meta store's fence). A check that cannot
+    run is said so: the verdict stays ``deleted`` (the bytes are gone) with the reason in ``detail``."""
+    sids = {v.session_id for v in group}
     try:
-        late = dependents(ds, {v.session_id for v in group})
-    except LookupError:
-        late = {}
+        late = dependents(ds, sids)
+        why = ""
+    except LookupError as e:
+        late, why = {}, f"deleted, but the check after the delete could not run: {e}"
+    holder = _shared_by_others(sids, keys, _holders(_sessions(ds)))
     for v in group:
+        data: dict[str, Any] = {}
         if late.get(v.session_id):
             v.late_dependents = late[v.session_id]
-            ses = sessions[v.session_id]
-            ds.meta.put(Event(workspace_id=ses.workspace_id, type=LATE, session_id=v.session_id, severity="error",
-                              data={"dependents": late[v.session_id]}))
+            data["dependents"] = late[v.session_id]
+        if why:
+            v.detail, data["unchecked"] = why, why
+        if holder:
+            v.detail = "; ".join(x for x in (v.detail, f"deleted, but {holder}") if x)
+            data["key_holder"] = holder
+        if data:
+            ds.meta.put(Event(workspace_id=workspaces[v.session_id], type=LATE, session_id=v.session_id,
+                              severity="error", data=data))
 
 
 def _left_behind(ev: Event, now_ns: int) -> bool:
@@ -508,10 +520,13 @@ def recover(ds: Datasets, *, now_ns: int | None = None) -> list[Verdict]:
             continue
         for k in present:
             ds.blob.delete(k)
+        finished = []
         for s, ev in mine.items():
             ds.meta.update(Event, ev.id, type=DELETED, severity="info")
-            out.append(Verdict(s, False, "deleted", _keys(sessions[s]) if s in sessions else (),
-                               detail="interrupted delete finished"))
+            finished.append(Verdict(s, False, "deleted", _keys(sessions[s]) if s in sessions else (),
+                                    detail="interrupted delete finished"))
+        _late(ds, finished, {s: ev.workspace_id for s, ev in mine.items()}, keys)
+        out += finished
     return out
 
 

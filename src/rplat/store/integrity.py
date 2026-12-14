@@ -124,6 +124,9 @@ FENCE_EVENTS = frozenset({"raw_session_deleting", "raw_session_deleted"})
 NOT_DEPENDENT_EVENTS = frozenset({*FENCE_EVENTS, "raw_session_delete_cancelled", "raw_session_delete_aborted",
                                   "raw_session_deleted_while_referenced", "dataset_refused",
                                   "dataset_export_cancelled"})
+#: A fenced blob key, as a fence row names it: a session record that holds the key is refused unless the session
+#: is itself one of those fencing it (so no session can take up a key retention is deleting).
+KEY_PREFIX = "key:"
 #: Every event type a fence event can become; a write of one of these rewrites the fence rows of its id.
 FENCE_LIFECYCLE = frozenset({*FENCE_EVENTS, "raw_session_delete_cancelled", "raw_session_delete_aborted"})
 
@@ -139,10 +142,24 @@ class Fenced(ValueError):
 
 
 def fence_ids(record: Record) -> list[str] | None:
-    """The ids ``record`` fences if it is a fence event, else None."""
+    """What ``record`` fences if it is a fence event, else None: every id it names, and each blob key in its
+    ``data.keys`` as ``key:<key>``."""
     if record.record_kind() == "event" and getattr(record, "type", None) in FENCE_EVENTS:
-        return sorted(refs_of(record))
+        keys = getattr(record, "data", {}).get("keys") or ()
+        return sorted({*refs_of(record), *(KEY_PREFIX + k for k in keys if isinstance(k, str) and k)})
     return None
+
+
+def fence_owner(record: Record) -> str | None:
+    """The session a fence event deletes (it may name its own keys)."""
+    return getattr(record, "session_id", None)
+
+
+def fenced_hits(record: Record, owners: dict[str, set[str | None]]) -> list[str]:
+    """Which of ``record``'s dependent refs are fenced, given ``owners``: fenced ref -> the sessions whose fences
+    name it. A session naming a fenced blob key is let through only when it is one of those sessions."""
+    return sorted(r for r in dependent_refs(record) if owners.get(r)
+                  and not (r.startswith(KEY_PREFIX) and record.id in owners[r]))
 
 
 def touches_fences(record: Record) -> bool:
@@ -152,10 +169,13 @@ def touches_fences(record: Record) -> bool:
 
 def dependent_refs(record: Record) -> list[str]:
     """The ids ``record`` depends on, which a fence refuses. A session's own records depend on nothing here: the
-    session itself, its streams, its captured episodes (``derived_from`` None), the events read from its file
+    session itself (but a session holding a fenced blob key: ``fenced_hits``), its streams, its captured episodes (``derived_from`` None), the events read from its file
     (``topic`` set) as far as they name their own session, and the events in ``NOT_DEPENDENT_EVENTS``."""
     kind = record.record_kind()
-    if kind in ("session", "stream"):
+    if kind == "session":  # a session depends on nothing here, but the blob keys it holds count
+        return [KEY_PREFIX + k for k in (getattr(record, "raw_log_key", None), getattr(record, "recovered_log_key",
+                                                                                         None)) if k]
+    if kind == "stream":
         return []
     if kind == "episode" and getattr(record, "derived_from", None) is None:
         return []
