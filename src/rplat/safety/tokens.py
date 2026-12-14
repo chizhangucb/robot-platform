@@ -10,8 +10,9 @@ MAX_TOKEN_LIFETIME_NS = 120 * 1_000_000_000
 
 
 class TokenLedger:
-    """Which start tokens are spent. One per process by default (``LEDGER``), so a token starts motion once
-    even across several System 0 objects. Across processes a token is still bounded by its short expiry."""
+    """Which start tokens are spent. One per station (``rplat.safety.station_parts``), so a token starts motion
+    once at its station even across several System 0 objects. Across processes a token is still bounded by its
+    short expiry."""
 
     def __init__(self) -> None:
         self._used: set[str] = set()
@@ -27,9 +28,6 @@ class TokenLedger:
                 return False
             self._used.add(token_id)
             return True
-
-
-LEDGER = TokenLedger()
 
 
 def token_problems(token: object, *, station_id: str | None, now_ns: int, ledger: TokenLedger,

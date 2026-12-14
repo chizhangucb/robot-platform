@@ -46,11 +46,17 @@ class Watchdog:
 
     def _run(self, stop: threading.Event) -> None:
         cap = self.timeout_ns / 10 / 1e9
-        while not stop.is_set():
-            silence = self._clock_ns() - self.last_ns
-            if silence >= self.timeout_ns:
+        try:
+            while not stop.is_set():
+                silence = self._clock_ns() - self.last_ns
+                if silence >= self.timeout_ns:
+                    self.tripped = True
+                    stop.set()
+                    self._on_trip(silence / 1e9)
+                    return
+                stop.wait(max(min((self.timeout_ns - silence) / 1e9, cap), 0.0005))
+        except BaseException:  # noqa: BLE001 (a thread that ends here has already tripped)
+            if not stop.is_set():  # the check itself failed: that is a trip too, never a silent exit
                 self.tripped = True
                 stop.set()
-                self._on_trip(silence / 1e9)
-                return
-            stop.wait(max(min((self.timeout_ns - silence) / 1e9, cap), 0.0005))
+                self._on_trip(float("nan"))

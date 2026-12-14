@@ -15,7 +15,7 @@ def test_a_wild_policy_chunk_is_clamped_on_every_step(system0, robot):
         st = s0.command(row)
         assert np.all(st.applied <= np.asarray(lim.hi)) and np.all(np.abs(st.applied - prev) <= 0.05 + 1e-12)
         prev = st.applied
-    assert s0.counts["step"] + s0.counts["speed"] == 10 and s0.counts["joint"] == 10
+    assert s0.counts["step"] == 10 and s0.counts["joint"] == 10
 
 
 def test_policy_chunks_go_through_the_same_limits(system0, robot):

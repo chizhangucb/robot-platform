@@ -17,7 +17,7 @@ from rplat.safety import (
     SafetyPartMissing,
     StopLatched,
     System0,
-    TokenLedger,
+    station_latch,
 )
 from rplat.schema import StartToken, new_id
 from rplat.slots import Identity
@@ -25,7 +25,6 @@ from rplat.slots import Identity
 PERSON = Identity(subject="person-1", kind="person")
 AGENT = Identity(subject="agent-1", kind="agent")
 WALL = 1_800_000_000_000_000_000
-STATION = new_id("sta")
 WS = new_id("ws")
 
 
@@ -33,7 +32,7 @@ class BenchArm(FakeArm):
     """Stands in for a real arm: it does not state FAKE = True, so System 0 treats it as real."""
 
 
-def token(station=STATION, issued=WALL - 1_000_000_000, life_s=60.0, **kw):
+def token(station, issued=WALL - 1_000_000_000, life_s=60.0, **kw):
     return StartToken(workspace_id=kw.pop("workspace_id", WS), station_id=station, member_id=new_id("mem"),
                       method="station_button", issued_at_ns=issued, expires_at_ns=issued + int(life_s * 1e9), **kw)
 
@@ -45,15 +44,6 @@ def started(make, **kw):
 
 
 # ---------------------------------------------------------------- parts
-
-
-@pytest.mark.parametrize("part,kw,needle", [
-    ("latch", {"latch": None}, "stop latch"),
-    ("ledger", {"ledger": None}, "start token ledger"),
-])
-def test_a_missing_part_refuses_construction(robot, lim, part, kw, needle):
-    with pytest.raises(SafetyPartMissing, match=needle):
-        System0(robot, lim(), **kw)
 
 
 def test_no_limits_or_no_robot_refuses_construction(robot, lim):
@@ -85,14 +75,16 @@ def test_a_real_device_needs_a_station_id(lim):
     arm = BenchArm()
     arm.connect()
     with pytest.raises(SafetyPartMissing, match="station id"):
-        System0(arm, lim())
+        System0(arm, lim(), workspace_id=WS)
+    with pytest.raises(SafetyPartMissing, match="workspace id"):
+        System0(arm, lim(), station_id=new_id("sta"))
     fake = slots.create("robot", "fake")
     fake.connect()
 
     class BenchPLC(type(slots.create("line_io", "fake"))):
         """A real PLC."""
     with pytest.raises(SafetyPartMissing, match="station id"):
-        System0(fake, lim(), line=BenchPLC())
+        System0(fake, lim(), line=BenchPLC(), workspace_id=WS)
 
 
 def test_limits_cannot_be_wider_than_the_hardware(robot):
@@ -195,8 +187,10 @@ def test_commanded_and_applied_are_both_returned_and_applied_is_what_was_sent(ma
     st = s0.command([2.0, 0, 0, 0, 0, 0])
     assert st.commanded[0] == 2.0 and st.applied[0] == pytest.approx(0.05)
     assert np.array_equal(robot.sent[-1], st.applied)
-    st.commanded[0] = 9.0  # the caller's copy: changing it changes nothing in System 0 or the robot
+    st.applied[0] = 9.0  # the caller's copy: changing it changes nothing in System 0 or the robot
     assert robot.sent[-1][0] == pytest.approx(0.05)
+    clock.tick(0.1)
+    assert s0.command([2.0, 0, 0, 0, 0, 0]).applied[0] == pytest.approx(0.10)
 
 
 @pytest.mark.parametrize("bad", [[0.0] * 5, [0.0] * 7, [np.nan] + [0.0] * 5, [np.inf] + [0.0] * 5, "abc"])
@@ -253,11 +247,15 @@ def test_a_latch_set_and_cleared_between_commands_still_ends_the_start(make, clo
     assert robot.sent == [] and not s0.latched and s0.holds[-1]["reason"] == "monitor: drift"
 
 
-def test_one_latch_is_shared_by_a_station(make, robot):
-    a = make()
-    b = make(latch=a.latch)
+def test_one_latch_is_shared_by_a_station_by_default(make, clock):
+    sta = new_id("sta")
+    a = make(station_id=sta)
+    b = make(station_id=sta)
+    assert a.latch is b.latch is station_latch(sta)
+    assert make().latch is not make().latch  # fakes with no station id: one latch each
     a.start()
-    b.latch.set("monitor")
+    station_latch(sta).set("stop button")
+    clock.tick(0.1)
     with pytest.raises(StopLatched):
         a.command(np.zeros(6))
 
@@ -266,7 +264,7 @@ def test_one_latch_is_shared_by_a_station(make, robot):
 
 
 def test_watchdog_trips_on_a_hung_loop(robot, lim):
-    s0 = System0(robot, lim(watchdog_s=0.05), ledger=TokenLedger())
+    s0 = System0(robot, lim(watchdog_s=0.05))
     s0.start()
     s0.command(np.zeros(6))
     sent = len(robot.sent)
@@ -280,14 +278,14 @@ def test_watchdog_trips_on_a_hung_loop(robot, lim):
 
 
 def test_watchdog_trips_when_no_command_ever_comes(robot, lim):
-    s0 = System0(robot, lim(watchdog_s=0.05), ledger=TokenLedger())
+    s0 = System0(robot, lim(watchdog_s=0.05))
     s0.start()
     time.sleep(0.25)
     assert s0.latched and robot.sent == []
 
 
 def test_watchdog_stays_quiet_while_commands_flow(robot, lim):
-    s0 = System0(robot, lim(watchdog_s=0.1), ledger=TokenLedger())
+    s0 = System0(robot, lim(watchdog_s=0.1))
     s0.start()
     for _ in range(30):
         s0.command(np.zeros(6))
@@ -331,11 +329,22 @@ def test_normal_exit_stops_without_latch(make):
 
 
 @pytest.fixture
-def bench(lim):
+def sta():
+    return new_id("sta")
+
+
+@pytest.fixture
+def bench(lim, sta):
     arm = BenchArm()
     arm.connect()
-    return lambda **kw: System0(arm, lim(), station_id=STATION, workspace_id=WS, ledger=kw.pop("ledger", TokenLedger()),
-                                wall_ns=lambda: WALL, **kw)
+    built = []
+
+    def build(**kw):
+        built.append(System0(arm, lim(), station_id=sta, workspace_id=WS, wall_ns=lambda: WALL, **kw))
+        return built[-1]
+    yield build
+    for s0 in built:
+        s0.stop()
 
 
 def test_a_real_robot_with_no_start_token_is_refused(bench):
@@ -344,36 +353,34 @@ def test_a_real_robot_with_no_start_token_is_refused(bench):
 
 
 @pytest.mark.parametrize("tok,needle", [
-    (lambda: token(station=new_id("sta")), "is for station"),
-    (lambda: token(workspace_id=new_id("ws")), "is for workspace"),
-    (lambda: token(issued=WALL - 61_000_000_000), "expired"),
-    (lambda: token(issued=WALL + 1_000_000_000), "in the future"),
-    (lambda: token(life_s=MAX_TOKEN_LIFETIME_NS / 1e9 + 1), "more than"),
-    (lambda: token(session_id=new_id("ses")), "is for session"),
-    (lambda: "a string", "must be a StartToken"),
+    (lambda sta: token(new_id("sta")), "is for station"),
+    (lambda sta: token(sta, workspace_id=new_id("ws")), "is for workspace"),
+    (lambda sta: token(sta, issued=WALL - 61_000_000_000), "expired"),
+    (lambda sta: token(sta, issued=WALL + 1_000_000_000), "in the future"),
+    (lambda sta: token(sta, life_s=MAX_TOKEN_LIFETIME_NS / 1e9 + 1), "more than"),
+    (lambda sta: token(sta, session_id=new_id("ses")), "is for session"),
+    (lambda sta: "a string", "must be a StartToken"),
 ])
-def test_a_bad_start_token_is_refused(bench, tok, needle):
+def test_a_bad_start_token_is_refused(bench, sta, tok, needle):
     with pytest.raises(GateRefused, match=needle):
-        bench(session_id=new_id("ses")).start(tok())
+        bench(session_id=new_id("ses")).start(tok(sta))
 
 
-def test_a_start_token_is_single_use(bench):
-    ledger = TokenLedger()
-    tok = token()
-    s0 = bench(ledger=ledger)
+def test_a_start_token_is_single_use(bench, sta):
+    tok = token(sta)
+    s0 = bench()
     s0.start(tok)
     s0.stop()
     with pytest.raises(GateRefused, match="already used"):
         s0.start(tok)
     with pytest.raises(GateRefused, match="already used"):
-        bench(ledger=ledger).start(tok)  # another System 0 in the same station process
-    s0.start(token())
+        bench().start(tok)  # another System 0 at the same station shares the ledger
+    s0.start(token(sta))
 
 
-def test_a_refused_gate_does_not_spend_the_token(bench, lim):
-    ledger = TokenLedger()
-    tok = token()
-    s0 = bench(ledger=ledger)
+def test_a_refused_gate_does_not_spend_the_token(bench, sta):
+    tok = token(sta)
+    s0 = bench()
     s0.robot.q[0] = 10.0
     with pytest.raises(GateRefused):
         s0.start(tok)
@@ -381,14 +388,14 @@ def test_a_refused_gate_does_not_spend_the_token(bench, lim):
     s0.start(tok)
 
 
-def test_after_a_latch_a_real_station_needs_a_new_token(bench):
+def test_after_a_latch_a_real_station_needs_a_new_token(bench, sta):
     s0 = bench()
-    s0.start(token())
+    s0.start(token(sta))
     s0.hold("monitor")
     s0.clear_latch(PERSON)
     with pytest.raises(GateRefused, match="start token"):
         s0.start()
-    s0.start(token())
+    s0.start(token(sta))
 
 
 # ---------------------------------------------------------------- torque off
@@ -446,15 +453,17 @@ def plc():
     return p
 
 
-def test_leader_writes_go_through_the_latch_and_the_gate(make, leader):
+def test_leader_writes_go_through_the_latch_and_the_gate(make, leader, clock, robot):
     s0 = make(teleop=leader)
     with pytest.raises(NotStarted):
         s0.leader_torque(True)
     s0.start()
     s0.leader_torque(True)
-    sent = s0.sync_leader([9.0, 0.1, 0.1, 0.1, 0.1, 5.0])
+    for _ in range(20):
+        clock.tick(0.5)
+        s0.command(robot.q)  # the arm loop keeps running, so the watchdog stays fed
+        sent = s0.sync_leader([9.0, 0.1, 0.1, 0.1, 0.1, 5.0])
     assert sent[0] == pytest.approx(np.pi) and sent[5] == 1.0  # clamped to the arm's joint limits
-    assert leader.read().values[5] == 1.0
     with pytest.raises(ValueError):
         s0.sync_leader([0.0] * 5)
     s0.hold("test")

@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+import time
+from typing import Any, Callable
 
 from rplat.slots import ArmProfile, EquipmentProfile, JointSpec, Observation, Robot, register
 
@@ -23,7 +24,7 @@ class FakeArm(Robot):
     CAPABILITIES = frozenset({"reset_scene", "success_signal", "torque_control"})
     FAKE = True
 
-    def __init__(self, role: str = "follower"):
+    def __init__(self, role: str = "follower", clock: Callable[[], float] = time.monotonic):
         import numpy as np
 
         self._eq = fake_equipment(role)
@@ -34,6 +35,7 @@ class FakeArm(Robot):
         self.scene: Any = None
         self.sent: list[Any] = []
         self.torque_on = True
+        self._clock = clock
 
     def equipment(self) -> EquipmentProfile:
         return self._eq
@@ -62,7 +64,7 @@ class FakeArm(Robot):
         if not self.connected:
             raise RuntimeError("robot is not connected")
         self.ticks += 1
-        return Observation(t=self.ticks * 0.01, joints=self.q.copy())
+        return Observation(t=self._clock(), joints=self.q.copy())
 
     def act(self, action: Any) -> None:
         t = self._target(action)
@@ -78,7 +80,7 @@ class FakeArm(Robot):
         arm = self._eq.arms[0]
         return [{"role": arm.role, "kind": "arm", "serial": arm.serial}]
 
-    def reset(self, initial_condition: Any | None = None) -> None:
+    def reset_scene(self, initial_condition: Any | None = None) -> None:
         self.q[:] = 0.0
         self.scene = initial_condition
 

@@ -49,7 +49,7 @@ def _marked() -> frozenset[str]:
 
 
 def test_motor_writes_are_marked():
-    assert _marked() == {"act", "set_torque", "torque_leader", "sync_to", "write_output"}
+    assert _marked() == {"act", "reset_scene", "set_torque", "torque_leader", "sync_to", "write_output"}
 
 
 def test_marked_names_mean_one_thing():
@@ -290,6 +290,9 @@ def test_motor_write_rule_leaves_other_code_alone(code):
     "importlib.import_module('rplat.safety.conformance')",
     "import rplat.safety\nrplat.safety.conformance.fake_act(r, t)",
     "from rplat import safety\nsafety.conformance.fake_act(r, t)",
+    "from ..safety import conformance",
+    "from ..safety.conformance import fake_act",
+    "from .. import safety\nsafety.conformance.fake_act(r, t)",
 ])
 def test_fake_writes_outside_conformance_fail(repo, code):
     src(repo, "station/loop.py", code + "\n")

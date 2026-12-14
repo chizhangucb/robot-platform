@@ -32,6 +32,11 @@ def fake_set_torque(robot: Robot, on: bool) -> None:
     robot.set_torque(on)
 
 
+def fake_reset_scene(robot: Robot, initial_condition: Any = None) -> None:
+    _fake_only(robot, Robot, "reset_scene")
+    robot.reset_scene(initial_condition)
+
+
 def fake_torque_leader(device: Teleop, on: bool) -> None:
     _fake_only(device, Teleop, "torque_leader")
     device.torque_leader(on)

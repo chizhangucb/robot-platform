@@ -1,17 +1,21 @@
 import pytest
 
 from rplat import slots
-from rplat.safety import SafetyLimits, System0, TokenLedger
+from rplat.safety import SafetyLimits, System0
 
 
 class Clock:
-    """A monotonic clock the test moves by hand. The watchdog reads it too, so it never trips unless moved."""
+    """A monotonic clock the test moves by hand. The watchdog and the fake robot read it too, so the watchdog
+    never trips unless the test moves it, and pose readings are always fresh."""
 
     def __init__(self, ns: int = 1_000_000_000):
         self.ns = ns
 
     def __call__(self) -> int:
         return self.ns
+
+    def seconds(self) -> float:
+        return self.ns / 1e9
 
     def tick(self, s: float) -> None:
         self.ns += int(s * 1e9)
@@ -23,8 +27,8 @@ def clock():
 
 
 @pytest.fixture
-def robot():
-    r = slots.create("robot", "fake")
+def robot(clock):
+    r = slots.create("robot", "fake", clock=clock.seconds)
     r.connect()
     return r
 
@@ -43,12 +47,11 @@ def lim(robot):
 
 @pytest.fixture
 def make(robot, clock):
-    """System 0 over the fake robot on the hand clock, with its own token ledger."""
+    """System 0 over the fake robot on the hand clock."""
     built = []
 
     def build(limits=None, **kw):
         kw.setdefault("clock_ns", clock)
-        kw.setdefault("ledger", TokenLedger())
         built.append(System0(kw.pop("robot", robot), limits or limits_for(robot), **kw))
         return built[-1]
     yield build

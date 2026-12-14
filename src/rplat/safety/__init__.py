@@ -7,16 +7,22 @@ inside this package; ``tests/rules`` fails on any other reference. Conformance w
 
 What System 0 enforces:
 
-- Parts: limits with a mandatory watchdog, a stop latch, a start token ledger, and for a real station a station
-  id. Any part missing refuses construction (``SafetyPartMissing``).
+- Parts: limits with a mandatory watchdog, fk for a workspace limit, a force reading for a force limit, and for
+  a real station its station id and workspace id. Any part missing refuses construction (``SafetyPartMissing``).
+  One stop latch and one start token ledger per station (``station_parts``), shared by every System 0 there.
 - Motion gate (``start``): latch clear, arm readable and inside its limits, force under its limit, and for any
   real device a valid start token: right station, not expired, short lived, never used before (ADR 0005).
-- Per command: joint limits, step limit, speed limit (real time between commands), workspace limit through
-  forward kinematics, optional force limit. Returns the commanded and the applied action.
+- Per command, in order: joint limits, step limit, speed limit (real time between commands, never negative),
+  workspace limit through forward kinematics, a final clip to the joint limits, optional force limit. The robot
+  gets its own copy; the returned commanded and applied actions are read-only. The leader arm gets the same
+  joint, step and speed limits.
 - Watchdog: its own thread. No command for ``watchdog_s`` while started means hold.
 - Hold, on the watchdog, an abnormal exit from ``running()``, a bad command or a failed write: the latch is set,
   torque stays on, nothing more is sent. Only a person clears the latch, and motion needs a new start after.
-- Torque off only when stopped and the arm reads at the configured safe pose.
+- A stop set at any moment after ``start`` begins (any thread) cancels the start or ends the run; no write
+  begins after it.
+- Torque off only when stopped and a fresh pose reading (``Observation.t``) is at the configured safe pose.
+- ``scene_reset`` only on fakes (sim, replay): a real arm is never teleported.
 
 Software enforcement runs at the control rate. A hardwired stop that cuts motor power is still required on real
 stations. Out of scope: Python internals (``object.__setattr__``, private attributes, ``getattr`` with a name in
@@ -26,8 +32,10 @@ from __future__ import annotations
 
 from rplat.safety.latch import StopLatch
 from rplat.safety.limits import MAX_WATCHDOG_S, SafetyLimits
+from rplat.safety.stations import StationParts, station_latch, station_parts
 from rplat.safety.system0 import (
     CLAMPS,
+    MAX_POSE_AGE_S,
     GateRefused,
     NotAtSafePose,
     NotStarted,
@@ -37,10 +45,10 @@ from rplat.safety.system0 import (
     StopLatched,
     System0,
 )
-from rplat.safety.tokens import LEDGER, MAX_TOKEN_LIFETIME_NS, TokenLedger, token_problems
+from rplat.safety.tokens import MAX_TOKEN_LIFETIME_NS, TokenLedger, token_problems
 
 __all__ = [
-    "CLAMPS", "GateRefused", "LEDGER", "MAX_TOKEN_LIFETIME_NS", "MAX_WATCHDOG_S", "NotAtSafePose", "NotStarted",
-    "SafetyError", "SafetyLimits", "SafetyPartMissing", "Step", "StopLatch", "StopLatched", "System0",
-    "TokenLedger", "token_problems",
+    "CLAMPS", "GateRefused", "MAX_POSE_AGE_S", "MAX_TOKEN_LIFETIME_NS", "MAX_WATCHDOG_S", "NotAtSafePose",
+    "NotStarted", "SafetyError", "SafetyLimits", "SafetyPartMissing", "StationParts", "Step", "StopLatch",
+    "StopLatched", "System0", "TokenLedger", "station_latch", "station_parts", "token_problems",
 ]

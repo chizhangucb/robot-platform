@@ -98,7 +98,7 @@ class EquipmentProfile:
 @dataclass
 class Observation:
     """One control tick of sensor data. ``joints`` follows ``EquipmentProfile.joint_order``."""
-    t: float
+    t: float  # when it was read: seconds on the station monotonic clock (time.monotonic)
     joints: "np.ndarray"
     images: dict[str, "np.ndarray"] = field(default_factory=dict)  # role -> HxWx3 uint8
     leader_joints: "np.ndarray | None" = None  # when a leader arm is attached
@@ -115,7 +115,7 @@ class Robot(Adapter, abc.ABC):
 
     KNOWN_CAPABILITIES = frozenset({"reset_scene", "success_signal", "ee_pose", "torque_control"})
     CAPABILITY_METHODS = {
-        "reset_scene": ("reset",),
+        "reset_scene": ("reset_scene",),
         "success_signal": ("task_success",),
         "ee_pose": ("solve_ik",),
         "torque_control": ("set_torque",),
@@ -129,9 +129,12 @@ class Robot(Adapter, abc.ABC):
     @abc.abstractmethod
     def connect(self) -> None: ...
     @abc.abstractmethod
-    def disconnect(self) -> None: ...
+    def disconnect(self) -> None:
+        """Close the connection. Never moves the arm and never turns torque off: an arm left by a crash or a
+        disconnect keeps holding its pose (torque goes off only through System 0, at a verified safe pose)."""
     @abc.abstractmethod
-    def observe(self) -> Observation: ...
+    def observe(self) -> Observation:
+        """The arm's joints now. ``Observation.t`` is when they were read, on the station monotonic clock."""
     @abc.abstractmethod
     @motor_write
     def act(self, action: "np.ndarray") -> None:
@@ -143,8 +146,10 @@ class Robot(Adapter, abc.ABC):
         """Discovered devices: [{role, kind, serial, ...}] bound by stable id."""
     def calibration(self) -> dict[str, Any]:
         return {}
-    def reset(self, initial_condition: Any | None = None) -> None:
-        """Bring the scene to an initial condition (sim, replay). Capability ``reset_scene``."""
+    @motor_write
+    def reset_scene(self, initial_condition: Any | None = None) -> None:
+        """Bring the scene to an initial condition (sim, replay). It moves the arm, so it is a motor write: only
+        rplat.safety calls it. Never turns torque off. Capability ``reset_scene``."""
         raise self._unsupported("reset_scene")
     def task_success(self) -> bool | None:
         """Ground-truth success when the adapter can know it. Capability ``success_signal``."""

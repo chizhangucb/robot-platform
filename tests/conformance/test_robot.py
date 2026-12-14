@@ -4,7 +4,7 @@ import pytest
 from harness import assert_may_move, lacks, may_move, needs, needs_motion, slot_targets
 from robot_checks import check_robot_basics
 
-from rplat.safety.conformance import fake_act, fake_set_torque
+from rplat.safety.conformance import fake_act, fake_reset_scene, fake_set_torque
 from rplat.slots import Unsupported
 
 pytestmark = slot_targets("robot")
@@ -56,13 +56,33 @@ def test_act_refuses_a_wrong_shape_or_non_finite_target(robot):
 def test_reset_scene(robot):
     needs(robot, "reset_scene")
     needs_motion(robot)
-    robot.reset(None)
-    assert np.all(np.isfinite(robot.observe().joints))
+    fake_reset_scene(robot, None)
+    q = np.asarray(robot.observe().joints, dtype=float)
+    assert np.all(np.isfinite(q))
+    fake_act(robot, q)  # torque is still on: a reset never turns it off
 
 
 def test_success_signal(robot):
     needs(robot, "success_signal")
     assert isinstance(robot.task_success(), bool)
+
+
+def test_disconnect_keeps_the_pose_and_torque(robot):
+    """A disconnect never moves the arm or turns torque off (the LeRobot SO-101 default does: B13 must not)."""
+    needs_motion(robot)
+    assert_may_move(robot)
+    before = np.asarray(robot.observe().joints, dtype=float)
+    robot.disconnect()
+    robot.connect()
+    after = np.asarray(robot.observe().joints, dtype=float)
+    assert np.allclose(before, after)
+    fake_act(robot, after)  # with torque off this raises RuntimeError
+
+
+def test_observation_time_is_the_station_monotonic_clock(robot):
+    import time
+    t = robot.observe().t
+    assert abs(time.monotonic() - t) < 1.0
 
 
 def test_torque_control(robot):
@@ -85,7 +105,7 @@ def test_ee_pose(robot):
 
 
 @pytest.mark.parametrize("cap,call", [
-    ("reset_scene", lambda r: r.reset(None)),
+    ("reset_scene", lambda r: fake_reset_scene(r, None)),
     ("success_signal", lambda r: r.task_success()),
     ("ee_pose", lambda r: r.solve_ik("x", (0.0,) * 7)),
     ("torque_control", lambda r: fake_set_torque(r, True)),

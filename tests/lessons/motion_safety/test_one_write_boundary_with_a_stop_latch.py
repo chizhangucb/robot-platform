@@ -12,7 +12,7 @@ from rplat.slots import Identity
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "rules"))
 import rules_lib  # noqa: E402
 
-MARKED = frozenset({"act", "set_torque", "torque_leader", "sync_to", "write_output"})
+MARKED = frozenset({"act", "reset_scene", "set_torque", "torque_leader", "sync_to", "write_output"})
 
 
 def test_a_second_write_path_fails_the_rules_check(tmp_path):

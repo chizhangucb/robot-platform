@@ -169,14 +169,26 @@ def motor_write_findings(root: Path, names: frozenset[str],
     return found
 
 
-def imports_fake_writes(source: str) -> bool:
+def _absolute(node: ast.ImportFrom, package: str) -> str:
+    """The module an ImportFrom names, with a relative one resolved against ``package`` (dotted)."""
+    if node.level == 0:
+        return node.module or ""
+    parts = package.split(".") if package else []
+    base = parts[: len(parts) - (node.level - 1)] if node.level - 1 <= len(parts) else []
+    return ".".join([*base, *([node.module] if node.module else [])])
+
+
+def imports_fake_writes(source: str, package: str = "") -> bool:
+    """``package`` is the dotted package of the file (``rplat.station`` for src/rplat/station/loop.py)."""
     pkg, _, leaf = FAKE_WRITES_MODULE.rpartition(".")
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import) and any(a.name == FAKE_WRITES_MODULE or a.name.startswith(FAKE_WRITES_MODULE + ".")
                                                 for a in node.names):
             return True
-        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            if node.module == FAKE_WRITES_MODULE or (node.module == pkg and any(a.name == leaf for a in node.names)):
+        if isinstance(node, ast.ImportFrom):
+            mod = _absolute(node, package)
+            if mod == FAKE_WRITES_MODULE or mod.startswith(FAKE_WRITES_MODULE + ".") or (
+                    mod == pkg and any(a.name == leaf for a in node.names)):
                 return True
         if isinstance(node, ast.Call) and any(isinstance(a, ast.Constant) and a.value == FAKE_WRITES_MODULE
                                               for a in node.args):  # importlib.import_module("...")
@@ -195,7 +207,9 @@ def fake_writes_findings(root: Path) -> list[str]:
         if path.suffix != ".py" or r.startswith(FAKE_WRITES_ALLOWED):
             continue
         text = read_text(path)
-        if text is not None and imports_fake_writes(text):
+        parts = Path(r).parent.parts
+        package = ".".join(parts[1:] if parts[:1] == ("src",) else parts)
+        if text is not None and imports_fake_writes(text, package):
             found.append(f"rule motor-write: {r} imports {FAKE_WRITES_MODULE}; only tests/conformance may")
     return found
 

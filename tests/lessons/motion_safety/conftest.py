@@ -1,7 +1,7 @@
 import pytest
 
 from rplat import slots
-from rplat.safety import SafetyLimits, System0, TokenLedger
+from rplat.safety import SafetyLimits, System0
 
 
 @pytest.fixture
@@ -19,8 +19,7 @@ def system0(robot):
     def build(**kw):
         extra = {k: kw.pop(k) for k in ("fk", "force", "teleop", "line") if k in kw}
         kw.setdefault("watchdog_s", 0.5)
-        built.append(System0(robot, SafetyLimits.from_equipment(robot.equipment(), **kw), ledger=TokenLedger(),
-                             **extra))
+        built.append(System0(robot, SafetyLimits.from_equipment(robot.equipment(), **kw), **extra))
         return built[-1]
     yield build
     for s0 in built:
