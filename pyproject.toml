@@ -1,0 +1,43 @@
+[project]
+name = "rplat"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=2.20.0",
+    "boto3>=1.44.23",
+    "fastapi>=0.168.0",
+    "httpx>=0.29.0",
+    "jinja2>=3.1.6",
+    "mcap>=1.7.0",
+    "mcp>=2.3.0",
+    "msgpack>=1.2.4",
+    "mujoco>=4.1.0",
+    "numpy>=2.5.5",
+    "pillow>=13.0.0",
+    "pyarrow>=26.0.1",
+    "pydantic>=2.14.4",
+    "pymodbus>=3.16.3",
+    "python-multipart>=0.0.34",
+    "pyyaml>=6.0.4",
+    "pyzmq>=27.3.0",
+    "scipy>=1.18.1",
+    "sqlalchemy>=2.1.10",
+    "typer>=0.29.3",
+    "uvicorn[standard]>=0.56.0",
+    "websockets>=17.4",
+]
+
+[project.scripts]
+rplat = "rplat:main"
+
+[build-system]
+requires = ["uv_build>=0.11.23,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "moto>=5.2.7",
+    "pytest>=9.2.0",
+]

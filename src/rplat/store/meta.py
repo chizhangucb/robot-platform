@@ -1,0 +1,127 @@
+"""Metadata store adapters. One SQLAlchemy implementation serves SQLite (default,
+offline) and Postgres (Supabase or self-hosted) by URL.
+
+Records are stored as JSON in a single ``records`` table keyed by (kind, id), with
+the common filter fields promoted to indexed columns. ``find`` filters on any field.
+"""
+from __future__ import annotations
+
+import json
+import threading
+from typing import Any
+
+from sqlalchemy import Column, DateTime, Index, String, Text, create_engine, select, update
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+from rplat.schema import Record
+from rplat.slots import MetaStore, register
+
+Base = declarative_base()
+_PROMOTED = ("station_id", "task_id", "session_id", "plan_id", "site_id")
+
+
+class Row(Base):
+    __tablename__ = "records"
+    kind = Column(String(40), primary_key=True)
+    id = Column(String(40), primary_key=True)
+    created_at = Column(DateTime(timezone=True), index=True)
+    station_id = Column(String(40), index=True)
+    task_id = Column(String(40), index=True)
+    session_id = Column(String(40), index=True)
+    plan_id = Column(String(40), index=True)
+    site_id = Column(String(40), index=True)
+    body = Column(Text, nullable=False)
+
+
+Index("ix_kind_station", Row.kind, Row.station_id)
+
+
+class _SQLStore(MetaStore):
+    def __init__(self, url: str):
+        kw: dict[str, Any] = {}
+        if url.startswith("sqlite"):
+            kw["connect_args"] = {"check_same_thread": False}
+        self.engine = create_engine(url, future=True, **kw)
+        Base.metadata.create_all(self.engine)
+        self.Session = sessionmaker(self.engine, future=True)
+        self._lock = threading.RLock()
+
+    def _row(self, r: Record) -> dict[str, Any]:
+        d = {"kind": r.record_kind(), "id": r.id, "created_at": r.created_at,
+             "body": r.model_dump_json()}
+        for f in _PROMOTED:
+            d[f] = getattr(r, f, None)
+        return d
+
+    def put(self, record: Record) -> Record:
+        with self._lock, self.Session.begin() as s:
+            s.merge(Row(**self._row(record)))
+        return record
+
+    def get(self, cls: type[Record], id: str) -> Record:
+        with self.Session() as s:
+            row = s.get(Row, (cls.record_kind(), id))
+            if row is None:
+                raise KeyError(f"{cls.record_kind()} {id} not found")
+            return cls.model_validate_json(row.body)
+
+    def try_get(self, cls: type[Record], id: str | None) -> Record | None:
+        if not id:
+            return None
+        try:
+            return self.get(cls, id)
+        except KeyError:
+            return None
+
+    def find(self, cls: type[Record], **where: Any) -> list[Record]:
+        q = select(Row).where(Row.kind == cls.record_kind())
+        rest = {}
+        for k, v in where.items():
+            if k in _PROMOTED:
+                q = q.where(getattr(Row, k) == v)
+            else:
+                rest[k] = v
+        q = q.order_by(Row.created_at)
+        with self.Session() as s:
+            out = [cls.model_validate_json(r.body) for r in s.scalars(q)]
+        if rest:
+            out = [r for r in out if all(_get(r, k) == v for k, v in rest.items())]
+        return out
+
+    def all(self, cls: type[Record]) -> list[Record]:
+        return self.find(cls)
+
+    def update(self, cls: type[Record], id: str, **fields: Any) -> Record:
+        with self._lock:
+            cur = self.get(cls, id)
+            new = cur.model_copy(update=fields)
+            new = cls.model_validate(new.model_dump())  # re-validate
+            self.put(new)
+            return new
+
+
+def _get(obj: Any, dotted: str) -> Any:
+    for part in dotted.split("__"):
+        obj = getattr(obj, part) if not isinstance(obj, dict) else obj.get(part)
+    return obj
+
+
+@register("meta", "sqlite")
+class SQLiteStore(_SQLStore):
+    def __init__(self, path: str = ":memory:"):
+        super().__init__("sqlite://" if path == ":memory:" else f"sqlite:///{path}")
+
+
+@register("meta", "postgres")
+class PostgresStore(_SQLStore):
+    """Postgres, including Supabase (use its connection string)."""
+    REQUIRES = ["env:RPLAT_PG_URL", "pkg:psycopg"]
+
+    def __init__(self, url: str | None = None):
+        import os
+        url = url or os.environ["RPLAT_PG_URL"]
+        if url.startswith("postgres://"):
+            url = "postgresql+psycopg://" + url[len("postgres://"):]
+        elif url.startswith("postgresql://"):
+            url = "postgresql+psycopg://" + url[len("postgresql://"):]
+        super().__init__(url)
