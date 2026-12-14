@@ -280,3 +280,82 @@ def test_the_arm_binding_carries_the_pinned_asset_hashes_and_a_changed_pin_chang
                                      30.0, 1)
     assert changed.digest != world.enrolled.digest
     assert snap.diff_snapshots(world.enrolled, changed) == ["follower: params changed"]
+
+
+# round 2
+
+@pytest.mark.parametrize("args", [("enroll", "sim6"), ("snapshot", "sim6"), ("check", "sim6"),
+                                  ("restore", "sim6", "--role", "follower")])
+def test_the_fake_gate_runs_before_the_platform_opens_or_creates_anything(tmp_path, monkeypatch, args):
+    from unittest.mock import patch
+
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    from rplat.station import discovery
+
+    home = tmp_path / "fresh"
+    monkeypatch.setenv("RPLAT_HOME", str(home))
+    monkeypatch.setenv("RPLAT_ALLOW_FAKES", "0")
+    calls = []
+    real = discovery.require_allowed
+
+    def gate(*a, **kw):
+        calls.append("GATE")
+        return real(*a, **kw)
+
+    def sql(conn, cursor, statement, *rest):
+        calls.append(statement.strip().splitlines()[0])
+
+    event.listen(Engine, "before_cursor_execute", sql)
+    try:
+        with patch.object(discovery, "require_allowed", gate):
+            r = run("station", *args)
+    finally:
+        event.remove(Engine, "before_cursor_execute", sql)
+    assert r.exit_code == 2 and "fake" in r.output
+    assert calls == ["GATE"], calls
+    assert not home.exists()
+
+
+def test_a_bundle_edited_in_storage_with_its_digest_kept_is_a_named_block(world):
+    import json
+
+    b = snap.latest_bundle(world.platform.blob, world.station.id)
+    key = f"stations/{world.station.id}/bundle/v{b.version}.json"
+    doc = json.loads(world.platform.blob.get(key))
+    doc["cameras"][0]["rows"] += 1
+    world.platform.blob.put(key, json.dumps(doc).encode())
+    with pytest.raises(snap.BundleError, match="does not match its digest"):
+        snap.latest_bundle(world.platform.blob, world.station.id)
+    r = world.check(snapshot=True)
+    assert not r.passed
+    f = next(f for f in r.findings if f.check == "snapshot")
+    assert "does not match its digest" in f.detail
+    world.platform.blob.put(key, b"not json")
+    assert "cannot be read" in next(f for f in world.check().findings if f.check == "snapshot").detail
+
+
+def test_a_reference_image_changed_in_storage_is_a_named_block(world):
+    key = next(d.reference_image for d in world.enrolled.devices if d.role == "cam_front")
+    world.platform.blob.put(key, world.platform.blob.get(key) + b"x")
+    r = world.check()
+    assert any(f.check == "reference_image" and f.roles == ("cam_front",) and "no longer matches" in f.detail
+               for f in r.findings)
+
+
+def test_cli_snapshot_and_enroll_name_a_bad_bundle_without_a_traceback(cli_home):
+    import json
+
+    from rplat.platform import Platform
+
+    run("station", "enroll", "sim6")
+    blob = Platform().blob
+    (key,) = [k for k in blob.list("stations/") if k.endswith("/bundle/v1.json")]
+    doc = json.loads(blob.get(key))
+    doc["cameras"][0]["columns"] += 1
+    blob.put(key, json.dumps(doc).encode())
+    for cmd in (("snapshot", "sim6"), ("enroll", "sim6")):
+        r = run("station", *cmd)
+        assert r.exit_code == 1 and "does not match its digest" in r.output
+    assert run("station", "check", "sim6").exit_code == 1

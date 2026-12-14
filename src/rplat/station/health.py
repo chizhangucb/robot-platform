@@ -15,7 +15,7 @@ from typing import Any, Callable, Iterable
 from rplat.schema import StationSnapshot
 from rplat.station import calibration as cal
 from rplat.station.discovery import Finding, Found, check_identity
-from rplat.station.snapshot import diff_roles, diff_snapshots
+from rplat.station.snapshot import BundleError, bundle_image_problems, diff_roles, diff_snapshots, latest_bundle
 
 CHECKS = ("identity", "reference_image", "stream_health", "calibration", "snapshot")
 PIXEL_DELTA = 0.12  # a pixel counts as changed when any channel moves more than this (0..1)
@@ -195,13 +195,19 @@ def run_check(*, station: str, expected: StationSnapshot | None, found: tuple[Fo
         serials = {d.role: d.serial for d in expected.devices}
         found_all += check_calibrations([c.role for c in expected.calibrations], device, files, serials)
         report.enrolled_digest = expected.digest
-        if live_snapshot is not None:
-            live = live_snapshot()
-            report.live_digest = live.digest
-            if live.digest != expected.digest:
-                changes = diff_snapshots(expected, live) or ["content differs"]
-                found_all.append(Finding("snapshot", diff_roles(changes), "the station differs from its enrolled "
-                                         f"snapshot: {'; '.join(changes)}"))
+        try:
+            bundle = latest_bundle(blob, expected.station_id)
+            for role, why in (bundle_image_problems(blob, bundle) if bundle else ()):
+                found_all.append(Finding("reference_image", (role,), why))
+            if live_snapshot is not None:
+                live = live_snapshot()
+                report.live_digest = live.digest
+                if live.digest != expected.digest:
+                    changes = diff_snapshots(expected, live) or ["content differs"]
+                    found_all.append(Finding("snapshot", diff_roles(changes), "the station differs from its enrolled "
+                                             f"snapshot: {'; '.join(changes)}"))
+        except BundleError as e:
+            found_all.append(Finding("snapshot", (), str(e)))
     for f in found_all:
         by = next((s for s in skips if s.covers(f)), None)
         (report.waived.append((f, by)) if by else report.findings.append(f))

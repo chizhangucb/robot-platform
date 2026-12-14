@@ -67,12 +67,39 @@ def reference_key(station_id: str, version: int, role: str) -> str:
     return f"{_bundle_prefix(station_id)}v{version}/{role}.png"
 
 
+class BundleError(ValueError):
+    """A stored camera bundle whose content does not match its own digest, or that cannot be read."""
+
+
 def latest_bundle(blob: Any, station_id: str) -> CameraBundle | None:
+    """The newest stored bundle. Its digest is recomputed from its content: a bundle edited in storage is refused."""
     pat = re.compile(re.escape(_bundle_prefix(station_id)) + r"v(\d+)\.json$")
     versions = [int(m.group(1)) for k in blob.list(_bundle_prefix(station_id)) if (m := pat.match(k))]
     if not versions:
         return None
-    return CameraBundle.model_validate_json(blob.get(f"{_bundle_prefix(station_id)}v{max(versions)}.json"))
+    key = f"{_bundle_prefix(station_id)}v{max(versions)}.json"
+    try:
+        bundle = CameraBundle.model_validate_json(blob.get(key))
+    except ValueError as e:  # includes pydantic's validation error
+        raise BundleError(f"camera bundle {key} cannot be read: {type(e).__name__}") from None
+    if bundle.digest != bundle.content_digest():
+        raise BundleError(f"camera bundle {key}: its content does not match its digest "
+                          f"(stored {bundle.digest[:12]}, content {bundle.content_digest()[:12]})")
+    return bundle
+
+
+def bundle_image_problems(blob: Any, bundle: CameraBundle) -> list[tuple[str, str]]:
+    """(role, problem) for each reference image present in storage whose bytes no longer match the bundle's hash.
+    A missing image is the reference check's to name."""
+    out = []
+    for c in bundle.cameras:
+        try:
+            data = blob.get(c.reference_key)
+        except (KeyError, FileNotFoundError):
+            continue
+        if hashlib.sha256(data).hexdigest() != c.reference_sha256:
+            out.append((c.role, f"{c.role}: reference image {c.reference_key} no longer matches the bundle's hash"))
+    return out
 
 
 def save_bundle(blob: Any, station_id: str, bundle: CameraBundle) -> None:

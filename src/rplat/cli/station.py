@@ -21,7 +21,7 @@ TARGETS = ("sim6",)
 
 class _Ctx:
     def __init__(self, target: str, config: Path | None, workspace: str | None):
-        from rplat.config import ConfigError
+        from rplat.config import Config, ConfigError
         from rplat.platform import Platform
         from rplat.station import calibration as cal
         from rplat.station.discovery import load_wiring, require_allowed
@@ -30,14 +30,12 @@ class _Ctx:
         if target not in TARGETS:
             raise typer.BadParameter(f"unknown station {target!r}; known: {', '.join(TARGETS)}", param_hint="STATION")
         try:
-            self.platform = Platform()
-            self.wiring = load_wiring(config)
-        except ConfigError as e:
-            typer.echo(str(e), err=True)
-            raise typer.Exit(2) from None
-        self.allow_fakes = self.platform.config.allow_fakes
-        try:  # the same fake gate for every station command, before anything is read or written
+            cfg = Config.load(create_home=False)
+            self.allow_fakes = cfg.allow_fakes
+            # the fake gate, before the platform opens its store or anything is created or written
             require_allowed("robot", "sim6", self.allow_fakes)
+            self.wiring = load_wiring(config)
+            self.platform = Platform(Config.load())  # creates the home folder, only now the gate has passed
         except ConfigError as e:
             typer.echo(str(e), err=True)
             raise typer.Exit(2) from None
@@ -86,7 +84,7 @@ def register(app: typer.Typer) -> None:
             try:
                 done = snap.enroll(c.platform.meta, c.platform.blob, c.station, live.found(), live.sensors, c.files,
                                    c.device, c.wiring.control_hz, replace=replace)
-            except snap.EnrollRefused as e:
+            except (snap.EnrollRefused, snap.BundleError) as e:
                 typer.echo(str(e), err=True)
                 raise typer.Exit(1) from None
         saved = done.snapshot
@@ -105,11 +103,15 @@ def register(app: typer.Typer) -> None:
 
         c = _Ctx(target, config, workspace)
         cur = snap.current_snapshot(c.platform.meta, c.station)
-        with c.live() as live:
-            s = _live_snapshot(c, live, 1 if cur is None else cur.version)
-            changed = cur is not None and cur.digest != s.digest
-            if changed:
-                s = _live_snapshot(c, live, cur.version + 1)
+        try:
+            with c.live() as live:
+                s = _live_snapshot(c, live, 1 if cur is None else cur.version)
+                changed = cur is not None and cur.digest != s.digest
+                if changed:
+                    s = _live_snapshot(c, live, cur.version + 1)
+        except snap.BundleError as e:
+            typer.echo(str(e), err=True)
+            raise typer.Exit(1) from None
         out = {"station": target, "digest": s.digest, "version": s.version, "enrolled_digest": cur.digest if cur else None,
                "changed": cur is None or changed, "changes": snap.diff_snapshots(cur, s) if changed else [],
                "dependents": snap.dependents(c.platform.meta, cur.id) if changed else []}
