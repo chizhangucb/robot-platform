@@ -51,7 +51,9 @@ class _Ctx:
         from rplat.station.discovery import SimStation
 
         try:
-            return SimStation(self.wiring.nominal() if nominal else self.wiring, self.allow_fakes)
+            sim = SimStation(self.wiring.nominal() if nominal else self.wiring, self.allow_fakes)
+            sim.safety_profile()  # settings that do not fit the arm are a config error, before anything opens
+            return sim
         except ConfigError as e:
             typer.echo(str(e), err=True)
             raise typer.Exit(2) from None
@@ -61,13 +63,13 @@ def _live_snapshot(ctx: _Ctx, live, version: int):
     from rplat.station import snapshot as snap
 
     return snap.live_snapshot(ctx.platform.meta, ctx.platform.blob, ctx.station, live.found(), ctx.device,
-                              ctx.wiring.control_hz, version)
+                              ctx.wiring.control_hz, version, safety_profile=live.safety_profile())
 
 
 def register(app: typer.Typer) -> None:
     grp = typer.Typer(help="Station devices, snapshot and health.", no_args_is_help=True)
     Target = typer.Argument(..., help=f"Which station: {', '.join(TARGETS)}.")
-    Config = typer.Option(None, "--config", "-c", help="Station config (YAML): cameras, renderer, size, control_hz.")
+    Config = typer.Option(None, "--config", "-c", help="Station config (YAML): cameras, renderer, size, control_hz, safety.")
     Workspace = typer.Option(None, "--workspace", help="Workspace id (default: the local one).")
 
     @grp.command("enroll")
@@ -83,7 +85,8 @@ def register(app: typer.Typer) -> None:
         with c.live(nominal=True) as live:
             try:
                 done = snap.enroll(c.platform.meta, c.platform.blob, c.station, live.found(), live.sensors, c.files,
-                                   c.device, c.wiring.control_hz, replace=replace)
+                                   c.device, c.wiring.control_hz, replace=replace,
+                                   safety_profile=live.safety_profile())
             except (snap.EnrollRefused, snap.BundleError) as e:
                 typer.echo(str(e), err=True)
                 raise typer.Exit(1) from None

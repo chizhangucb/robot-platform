@@ -217,10 +217,12 @@ def diff_snapshots(old: StationSnapshot, new: StationSnapshot) -> list[str]:
 
 
 def live_snapshot(meta: Any, blob: Any, station: Station, found: tuple[Found, ...], device: Any, control_hz: float,
-                  version: int, bundle: CameraBundle | None = None) -> StationSnapshot:
-    """The station as it is now, built against the latest camera bundle (or ``bundle``)."""
+                  version: int, bundle: CameraBundle | None = None,
+                  safety_profile: dict[str, Any] | None = None) -> StationSnapshot:
+    """The station as it is now, built against the latest camera bundle (or ``bundle``), with its safety profile
+    (``rplat.station.limits``)."""
     return build_snapshot(station, version, found, bundle or latest_bundle(blob, station.id),
-                          device_calibrations(found, device), control_hz)
+                          device_calibrations(found, device), control_hz, safety_profile)
 
 
 class EnrollRefused(RuntimeError):
@@ -239,7 +241,7 @@ class Enrolled:
 
 
 def enroll(meta: Any, blob: Any, station: Station, found: tuple[Found, ...], sensors: Any, files: Any, device: Any,
-           control_hz: float, replace: bool = False) -> Enrolled:
+           control_hz: float, replace: bool = False, safety_profile: dict[str, Any] | None = None) -> Enrolled:
     """Record the station as it should be: a reference image per camera (one versioned bundle), the calibration
     file from the device, and a snapshot that becomes current. Enrolling an unchanged station changes nothing.
 
@@ -253,7 +255,7 @@ def enroll(meta: Any, blob: Any, station: Station, found: tuple[Found, ...], sen
     arms = [f for f in found if f.kind == "arm"]
     if cur is not None:
         changes += diff_snapshots(cur, live_snapshot(meta, blob, station, found, device, control_hz, cur.version,
-                                                     bundle=bundle))
+                                                     bundle=bundle, safety_profile=safety_profile))
         for f in arms:
             try:
                 same = files.has(f.role) and files.read(f.role, f.serial) == device.read_calibration(f.role)
@@ -278,7 +280,9 @@ def enroll(meta: Any, blob: Any, station: Station, found: tuple[Found, ...], sen
         new_bundle(blob, station.id, refs)
     for f in arms:
         files.write(f.role, f.serial, device.read_calibration(f.role))
-    s = live_snapshot(meta, blob, station, found, device, control_hz, 1 if cur is None else cur.version, bundle=bundle)
+    s = live_snapshot(meta, blob, station, found, device, control_hz, 1 if cur is None else cur.version, bundle=bundle,
+                      safety_profile=safety_profile)
     if cur is not None and cur.digest != s.digest:
-        s = live_snapshot(meta, blob, station, found, device, control_hz, cur.version + 1, bundle=bundle)
+        s = live_snapshot(meta, blob, station, found, device, control_hz, cur.version + 1, bundle=bundle,
+                          safety_profile=safety_profile)
     return Enrolled(save_snapshot(meta, station, s), replaced)

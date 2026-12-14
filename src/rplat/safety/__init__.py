@@ -12,7 +12,9 @@ What System 0 enforces:
   One stop latch per station (``station_parts``), shared by every System 0 there. Spent start tokens are kept
   process wide (``SPENT``) until they expire, apart from the station registry.
 - Motion gate (``start``): latch clear, arm readable and inside its limits, force under its limit, and for any
-  real device a valid start token: right station, not expired, short lived, never used before (ADR 0005).
+  real device a valid start token: right station, not expired, short lived, never used before (ADR 0005), and
+  spent tokens kept in the station's own store (``SPENT`` bound to the store the station named with
+  ``SPENT.own_store``), so no other process of that station can replay one.
 - Per command, in order: joint limits, step limit, speed limit (real time between commands, never negative),
   workspace limit through forward kinematics, a final clip to the joint limits, optional force limit. The robot
   gets its own copy, System 0 keeps read-only ones, and the returned ``Step`` holds the caller's own copies.
@@ -50,8 +52,9 @@ from rplat.safety.system0 import (
 from rplat.safety.tokens import MAX_TOKEN_LIFETIME_NS, SPENT, TokenLedger, token_problems
 
 #: frozen by ADR 0010: a change to System 0's write API, ``Step``, ``SafetyLimits``, the station registry or the
-#: fixed bounds needs a new ADR and a bump here (``tests/rules/test_contract_freeze.py`` checks it)
-SYSTEM0_API_VERSION = 1
+#: fixed bounds needs a new ADR and a bump here (``tests/rules/test_contract_freeze.py`` checks it).
+#: 2 (ADR 0014): ``command(..., deadline_ns=)`` and ``Step.stale``.
+SYSTEM0_API_VERSION = 2
 
 __all__ = [
     "CLAMPS", "GateRefused", "MAX_POSE_AGE_S", "MAX_TOKEN_LIFETIME_NS", "MAX_WATCHDOG_S", "NotAtSafePose",

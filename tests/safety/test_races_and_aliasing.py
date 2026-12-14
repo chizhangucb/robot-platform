@@ -134,12 +134,21 @@ def test_a_hold_during_a_stuck_write_stops_every_later_write():
     s0.start()
     s0.command(np.asarray(r.q))
     r.stuck = True
-    t = threading.Thread(target=lambda: s0.command(np.asarray(r.q)))
+    raised = []
+
+    def stuck_command():
+        try:
+            s0.command(np.asarray(r.q))
+        except StopLatched as e:
+            raised.append(e)
+
+    t = threading.Thread(target=stuck_command)
     t.start()
     time.sleep(0.05)
     s0.hold("monitor")  # gives up on the lock after watchdog_s / 4, sets the latch only
     assert s0.latched
     t.join()
+    assert raised  # the write returned past the watchdog time (PR 26 round 3): it never feeds an expired watchdog
     sent = len(r.sent)
     assert not s0.armed  # the stuck write saw the stop when it returned
     with pytest.raises(StopLatched):
