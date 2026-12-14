@@ -108,7 +108,29 @@ def extra_targets(slot: str) -> list[Target]:
         out.append(Target("s3_moto+quota", S3BlobStore, _behind_quota(S3BlobStore, _s3_under_moto), network=False,
                           available=moto_ready))
         return out
+    if slot == "login":
+        return [Target("supabase_stub", _supabase_cls(), _supabase_under_stub, network=False,
+                       available=lambda: (True, ""))]
     return []
+
+
+def _supabase_cls() -> type:
+    from rplat.adapters.login.supabase import SupabaseLogin
+
+    return SupabaseLogin
+
+
+@contextlib.contextmanager
+def _supabase_under_stub(workdir: Path):
+    """The Supabase login adapter against a local stand-in for Supabase (no socket); mail lands in its outbox."""
+    from rplat.adapters.login._supabase_stub import SupabaseStub
+    from rplat.adapters.login.supabase import SupabaseLogin
+
+    stub = SupabaseStub()
+    a = SupabaseLogin(url="http://supabase.stub", anon_key=stub.anon_key, service_key=stub.service_key,
+                      transport=stub.transport())
+    a.inbox = lambda email: stub.outbox[email]
+    yield a
 
 
 def targets(slot: str) -> list[Target]:

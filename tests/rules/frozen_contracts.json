@@ -11,6 +11,10 @@
     "3": {
       "sha256": "6f50f7cb9d5eded4da3c2e5f048c08a1f133f6507f799d8dcbcbdccded7e68a1",
       "adr": "docs/adr/0011-policy-futures-and-planner-trials.md"
+    },
+    "4": {
+      "sha256": "b2df90d71a69334da6af4ce4d3a5e9d3a58ec8a01c18b82d03e69587d265fd09",
+      "adr": "docs/adr/0013-workspace-membership-entry.md"
     }
   },
   "slots": {
