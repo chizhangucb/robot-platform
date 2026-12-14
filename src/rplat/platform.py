@@ -29,8 +29,17 @@ class Platform:
             built[slot] = cls(**choice.config)
         c.check_all()  # refuse a bad trainer, planner or sync name now, not when the first job runs
         self.meta = built["meta"]
-        self.blob = built["blob"]
+        # every blob store sits behind the storage cap, whichever adapter or caller supplied it
+        from rplat.store.quota import wrap
+
+        self.blob = wrap(built["blob"], self.meta, cap=c.cap_bytes, warn_fraction=c.warn_fraction,
+                         emit=self._storage_event)
         self.metrics = built["metrics"]
+
+    def _storage_event(self, type: str, severity: str, data: dict[str, Any]) -> None:
+        from rplat.store.quota import SYSTEM_WORKSPACE_ID
+
+        self.event(type, workspace_id=SYSTEM_WORKSPACE_ID, severity=severity, **data)
 
     @classmethod
     def ephemeral(cls, home: str | Path) -> "Platform":

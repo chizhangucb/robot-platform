@@ -55,6 +55,20 @@ def _s3_under_moto(workdir: Path):
             assert client.list_objects_v2(Bucket="rplat-conformance").get("KeyCount", 0) == 0
 
 
+def _behind_quota(cls: type, inner_factory: Callable[[Path], ContextManager[Any]]):
+    """The same adapter wrapped by the storage cap (SQLite usage ledger, cap far above what a test writes)."""
+
+    @contextlib.contextmanager
+    def factory(workdir: Path):
+        from rplat.adapters.meta.sqlite import SQLiteStore
+        from rplat.store.quota import wrap
+
+        with inner_factory(workdir) as inner:
+            yield wrap(inner, SQLiteStore(str(workdir / "usage.sqlite")), cap=10**9)
+
+    return factory
+
+
 def extra_targets(slot: str) -> list[Target]:
     """Extra ways to run an adapter offline, beside its own ``for_conformance``."""
     if slot == "blob":
@@ -65,7 +79,13 @@ def extra_targets(slot: str) -> list[Target]:
             why = unmet("pkg:moto")
             return not why, why
 
-        return [Target("s3_moto", S3BlobStore, _s3_under_moto, network=False, available=moto_ready)]
+        out = [Target("s3_moto", S3BlobStore, _s3_under_moto, network=False, available=moto_ready)]
+        for name, cls in sorted(slots.adapters("blob").items()):
+            if not _network(cls):  # the real-service run of s3 is checked live, not here
+                out.append(Target(f"{name}+quota", cls, _behind_quota(cls, cls.for_conformance), network=False))
+        out.append(Target("s3_moto+quota", S3BlobStore, _behind_quota(S3BlobStore, _s3_under_moto), network=False,
+                          available=moto_ready))
+        return out
     return []
 
 

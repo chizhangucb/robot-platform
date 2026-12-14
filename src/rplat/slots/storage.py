@@ -40,6 +40,9 @@ class BlobStore(Adapter, abc.ABC):
     @abc.abstractmethod
     def delete(self, key: str) -> None:
         """Remove ``key``. Removing a missing key is not an error."""
+    def sizes(self, prefix: str = "") -> dict[str, int]:
+        """Key -> size in bytes for every key under ``prefix``. Adapters override this to avoid reading each object."""
+        return {k: len(self.get(k)) for k in self.list(prefix)}
     def put_file(self, key: str, path: str) -> None:
         with open(path, "rb") as f:
             self.put(key, f.read())

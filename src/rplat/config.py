@@ -18,11 +18,18 @@ import yaml
 
 CHOOSABLE = ("meta", "blob", "metrics", "trainer", "planner")  # slots the platform builds from config today
 REQUIRED = ("meta", "blob")
-YAML_KEYS = frozenset({"home", "allow_fakes", "sync", *CHOOSABLE})
+QUOTA_KEYS = frozenset({"cap_bytes", "warn_fraction"})  # the storage cap (rplat.store.quota); it has no off switch
+YAML_KEYS = frozenset({"home", "allow_fakes", "sync", "quota", *CHOOSABLE})
 
 
 class ConfigError(ValueError):
     """A configuration that names something that does not exist or is not allowed."""
+
+
+def _cap(v: Any, what: str) -> int:
+    if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+        raise ConfigError(f"{what} must be a positive whole number of bytes, got {v!r}")
+    return v
 
 
 @dataclass
@@ -45,6 +52,8 @@ class Config:
     planner: SlotChoice | None = None
     sync: SlotChoice | None = None   # optional remote blob/meta to mirror into (offline-first)
     allow_fakes: bool = field(default_factory=lambda: _truthy(os.environ.get("RPLAT_ALLOW_FAKES")))
+    cap_bytes: int = 8 * 10**9  # blob storage cap; default sits under R2's free 10 GB
+    warn_fraction: float = 0.8
 
     def resolve(self, choice: SlotChoice, slot: str) -> SlotChoice:
         cfg = dict(choice.config)
@@ -139,6 +148,17 @@ class Config:
                 if not isinstance(d["allow_fakes"], bool):
                     raise ConfigError(f"{p}: allow_fakes must be true or false, got {d['allow_fakes']!r}")
                 c.allow_fakes = d["allow_fakes"]
+            if "quota" in d:
+                q = d["quota"]
+                if not isinstance(q, dict) or set(map(str, q)) - QUOTA_KEYS:
+                    raise ConfigError(f"{p}: quota must be a mapping with keys {sorted(QUOTA_KEYS)}, got {q!r}")
+                if "cap_bytes" in q:
+                    c.cap_bytes = _cap(q["cap_bytes"], f"{p}: quota.cap_bytes")
+                if "warn_fraction" in q:
+                    wf = q["warn_fraction"]
+                    if isinstance(wf, bool) or not isinstance(wf, (int, float)) or not 0 < wf <= 1:
+                        raise ConfigError(f"{p}: quota.warn_fraction must be a number in (0, 1], got {wf!r}")
+                    c.warn_fraction = float(wf)
             for slot in (*CHOOSABLE, "sync"):
                 if slot in d:
                     v = d[slot]
@@ -149,6 +169,12 @@ class Config:
                         raise ConfigError(f"{p}: {slot} must be {{adapter: <name>, config: {{...}}}}, got {v!r}")
                     cfg = v.get("config") if v is not None else None
                     setattr(c, slot, None if v is None else SlotChoice(v["adapter"], {} if cfg is None else cfg))
+        if os.environ.get("RPLAT_QUOTA_BYTES"):
+            try:
+                c.cap_bytes = _cap(int(os.environ["RPLAT_QUOTA_BYTES"]), "RPLAT_QUOTA_BYTES")
+            except ValueError:
+                raise ConfigError(f"RPLAT_QUOTA_BYTES must be a whole number of bytes, got "
+                                  f"{os.environ['RPLAT_QUOTA_BYTES']!r}") from None
         for slot in CHOOSABLE:
             env = os.environ.get(f"RPLAT_{slot.upper()}")
             if env:

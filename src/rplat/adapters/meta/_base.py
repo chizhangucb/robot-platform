@@ -33,3 +33,11 @@ class SQLBackedStore(MetaStore):
 
     def update(self, cls, id, **fields):
         return self._db.update(cls, id, **fields)
+
+    def usage_ledger(self) -> Any:
+        """The storage quota's usage tables, in this same database (see ``rplat.store.quota``)."""
+        if getattr(self, "_ledger", None) is None:
+            from rplat.adapters.meta._ledger import SQLLedger
+
+            self._ledger = SQLLedger(self.engine)
+        return self._ledger
