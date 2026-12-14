@@ -154,14 +154,37 @@ def check_value(key: str, value: Any) -> tuple[float, ...] | None:
 
 
 class SceneValue(BaseModel):
+    """A value and its source. A list value may also say where each element came from (``elements``, one source per
+    element): then ``source`` is the weakest of them (the first of the lowest rank), so everything that reads ranks
+    reads the weakest element, never a stronger neighbour's. Without ``elements`` every element has ``source``."""
+
     model_config = ConfigDict(frozen=True, extra="forbid")
     value: Value
     source: Source
+    elements: tuple[Source, ...] | None = None
 
     @field_validator("value", mode="before")
     @classmethod
     def _ok(cls, v: Any) -> Any:
         return _finite(v)
+
+    @model_validator(mode="after")
+    def _weakest(self) -> "SceneValue":
+        if self.elements is not None:
+            if not isinstance(self.value, tuple) or len(self.elements) != len(self.value):
+                raise ValueError("elements needs one source per element of a list value")
+            if self.source != min(self.elements, key=lambda e: e.rank):
+                raise ValueError("a value's source must be the weakest of its elements' sources")
+        return self
+
+    def element_source(self, i: int) -> Source:
+        return self.elements[i] if self.elements is not None else self.source
+
+    def dump(self) -> dict[str, Any]:
+        """Plain form for files and the digest: ``elements`` only when there are some, so a scene without them keeps
+        the digest it always had."""
+        d = self.model_dump(mode="json", exclude_none=True)
+        return d
 
 
 def _check_key(key: Any) -> str:
@@ -224,8 +247,30 @@ class Scene(BaseModel):
         """A new scene with ``key`` set. The source is required here too: no ref, no change."""
         if not ref:
             raise SceneError(f"scene value {key!r} has no source ref")
-        raw = {k: v.model_dump(mode="json") for k, v in self.values.items()}
+        raw = {k: v.dump() for k, v in self.values.items()}
         raw[key] = {"value": value, "source": {"tag": tag, "ref": ref}}
+        return Scene.build(self.twin_of, raw)
+
+    def with_element(self, key: str, index: int, number: Any, tag: str, ref: str | None = None) -> "Scene":
+        """A new scene with element ``index`` of the list value at ``key`` set, and only that element's source changed.
+        The value's own source becomes the weakest of its elements', so setting one element can never raise the rank of
+        its neighbours."""
+        if not ref:
+            raise SceneError(f"scene value {key!r} has no source ref")
+        cur = self.values.get(key)
+        if cur is None or not isinstance(cur.value, tuple):
+            raise SceneError(f"scene value {key!r} is not a list")
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(cur.value):
+            raise SceneError(f"scene value {key!r} has no element {index!r}")
+        if tag not in SOURCE_TAGS:
+            raise SceneError(f"unknown source tag {tag!r}; tags: {', '.join(SOURCE_TAGS)}")
+        elems = [cur.element_source(i) for i in range(len(cur.value))]
+        elems[index] = Source(tag=tag, ref=ref)
+        vals = list(cur.value)
+        vals[index] = number
+        raw = {k: v.dump() for k, v in self.values.items()}
+        raw[key] = {"value": vals, "source": min(elems, key=lambda e: e.rank).model_dump(),
+                    "elements": [e.model_dump() for e in elems]}
         return Scene.build(self.twin_of, raw)
 
     # ---------------------------------------------------------------- reading
@@ -246,7 +291,7 @@ class Scene(BaseModel):
 
     def digest(self) -> str:
         """sha256 over the scene's content as canonical JSON: any changed value or source changes it."""
-        body = {"twin_of": self.twin_of, "values": {k: v.model_dump(mode="json") for k, v in self.values.items()}}
+        body = {"twin_of": self.twin_of, "values": {k: v.dump() for k, v in self.values.items()}}
         return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     # ---------------------------------------------------------------- files
@@ -254,7 +299,9 @@ class Scene(BaseModel):
     def to_yaml(self) -> str:
         body = {"twin_of": self.twin_of,
                 "values": {k: {"value": list(v.value) if isinstance(v.value, tuple) else v.value,
-                               "source": {"tag": v.source.tag, "ref": v.source.ref}} for k, v in self.values.items()}}
+                               "source": {"tag": v.source.tag, "ref": v.source.ref},
+                               **({"elements": [{"tag": e.tag, "ref": e.ref} for e in v.elements]} if v.elements else {})}
+                           for k, v in self.values.items()}}
         return yaml.safe_dump(body, sort_keys=False)
 
     @classmethod

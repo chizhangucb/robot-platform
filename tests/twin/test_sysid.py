@@ -126,16 +126,18 @@ def test_a_held_out_set_under_the_contact_minimum_is_refused(sim6_scene):
 def test_a_bad_fit_fails_the_contact_gate(sim6_scene):
     r, *_ = fit(sim6_scene, real_sim=toy_extra, tolerance=0.002)  # the model cannot explain the real thing
     assert r.usable and not r.within_tolerance
-    calibrated = sysid.apply(sim6_scene, r)
-    g = sysid.contact_check(r, calibrated)
+    with pytest.raises(SysIdRefused, match="over the tolerance"):
+        sysid.apply(sim6_scene, r)  # a poor fit is never written into the scene
+    g = sysid.contact_check(r, sim6_scene)  # but the gate says so, with numbers
     assert g.gate == "contact" and not g.passed and g.value == pytest.approx(r.heldout_rms)
 
 
 def test_a_good_fit_passes_the_contact_gate_on_its_held_out_trials(sim6_scene):
     r, *_ = fit(sim6_scene, noise=0.0002)
-    g = sysid.contact_check(r, sysid.apply(sim6_scene, r))
+    new = sysid.apply(sim6_scene, r)
+    g = sysid.contact_check(r, sim6_scene, new)
     assert g.passed and g.n == len(r.heldout_trials) and g.value == pytest.approx(r.heldout_rms)
-    assert g.scene_digest == sysid.apply(sim6_scene, r).digest()
+    assert g.scene_digest == new.digest() == sysid.contact_check(r, sim6_scene).scene_digest
 
 
 def test_an_unidentifiable_parameter_is_reported_and_blocks_the_gate(sim6_scene):
@@ -170,9 +172,12 @@ def test_a_fit_that_did_not_converge_is_reported_and_blocks_the_gate(sim6_scene)
 def test_apply_writes_identified_values_with_a_source_naming_the_run(sim6_scene):
     r, *_ = fit(sim6_scene)
     new = sysid.apply(sim6_scene, r)
-    for key in (MASS, ROLL):
-        assert new.values[key].source.tag == "identified" and new.values[key].source.ref == f"sysid:{r.run_id}"
+    assert new.values[MASS].source.tag == "identified" and new.values[MASS].source.ref == f"sysid:{r.run_id}"
     assert new.get(MASS) == pytest.approx(r.fitted[0])
+    # the fitted element has its own source; the vector is only as strong as its weakest element (the unfitted two)
+    assert new.values[ROLL].element_source(2).tag == "identified" and new.values[ROLL].element_source(2).ref == f"sysid:{r.run_id}"
+    assert new.values[ROLL].element_source(0) == sim6_scene.values[ROLL].source
+    assert new.values[ROLL].source == sim6_scene.values[ROLL].source and new.values[ROLL].source.rank == 1
     friction = new.get(ROLL)
     assert friction[0] == sim6_scene.get(ROLL)[0] and friction[1] == sim6_scene.get(ROLL)[1]  # other elements stay
     assert friction[2] == pytest.approx(r.fitted[1])
@@ -188,16 +193,27 @@ def test_apply_refuses_another_scene(sim6_scene):
         sysid.apply(other, r)
 
 
-def test_contact_check_refuses_a_scene_that_is_not_the_fitted_one(sim6_scene):
+def test_contact_check_refuses_a_scene_that_is_not_what_the_fit_makes(sim6_scene):
     r, *_ = fit(sim6_scene)
+    new = sysid.apply(sim6_scene, r)
     with pytest.raises(SysIdRefused):
-        sysid.contact_check(r, sim6_scene)  # the uncalibrated scene
-    wrong = sysid.apply(sim6_scene, r).with_value(MASS, 0.05, "identified", f"sysid:{r.run_id}")
+        sysid.contact_check(r, sim6_scene, sim6_scene)  # the uncalibrated scene
+    wrong = new.with_value(MASS, 0.05, "identified", f"sysid:{r.run_id}")
     with pytest.raises(SysIdRefused):
-        sysid.contact_check(r, wrong)
-    forged = sysid.apply(sim6_scene, r).with_value(MASS, r.fitted[0], "measured", "ruler")
+        sysid.contact_check(r, sim6_scene, wrong)
+    forged = new.with_value(MASS, r.fitted[0], "measured", "ruler")
     with pytest.raises(SysIdRefused):
-        sysid.contact_check(r, forged)
+        sysid.contact_check(r, sim6_scene, forged)
+    with pytest.raises(SysIdRefused, match="another scene"):
+        sysid.contact_check(r, new)  # the base must be the scene the fit started from
+
+
+def test_a_scene_changed_after_apply_cannot_ride_the_old_predictions(sim6_scene):
+    r, *_ = fit(sim6_scene)
+    new = sysid.apply(sim6_scene, r)
+    moved = new.with_value("physics.gravity_mps2", (0.0, 0.0, -1.0), "default", "edited")  # the real rms would be far off
+    with pytest.raises(SysIdRefused, match="not the one"):
+        sysid.contact_check(r, sim6_scene, moved)
 
 
 # ----------------------------------------------------------------------------------- saved results are re-checked

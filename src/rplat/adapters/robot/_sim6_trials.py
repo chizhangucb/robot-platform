@@ -99,3 +99,21 @@ def observe(trial_list: Sequence[Mapping[str, float]], seed: int, noise_m: float
     rng = np.random.default_rng([seed, 2])
     h = HIDDEN if hidden is None else hidden
     return [simulate(h, t) + float(rng.normal(0.0, noise_m)) for t in trial_list]
+
+
+def public_measurements() -> dict[str, Any]:
+    """What a person measuring the stand-in real station could read off it: every scene value except the two the
+    twin must identify. Geometry, cameras, the arm's gains and damping, gravity, the table and tray friction, and the
+    ball's sliding and torsional friction (elements 0 and 1). Never ``physics.ball.mass_kg`` or the ball's rolling
+    friction (element 2): those are in ``HIDDEN`` and reach the twin only through system ID."""
+    from rplat.adapters.robot._sim6_scene import raw_scene_values
+
+    out: dict[str, Any] = {}
+    for key, item in raw_scene_values().items():
+        if key == "physics.ball.mass_kg":
+            continue
+        if key == "physics.ball.friction":
+            out[f"{key}[0]"], out[f"{key}[1]"] = HIDDEN[key][0], HIDDEN[key][1]  # the real values, not the cell's
+            continue
+        out[key] = item["value"]
+    return out

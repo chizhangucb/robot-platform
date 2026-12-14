@@ -3,6 +3,8 @@
   rplat twin build sim6                       write scene.yaml (every value with a source) and record an L1 twin
   rplat twin status sim6                      level, gates passed, what the twin may and may not decide
   rplat twin gate sim6 geometry -e ev.json    run an evidence gate (geometry, contact, image, in that order)
+  rplat twin measure sim6 file.json           write measured values (source: measured) into the scene
+  rplat twin standin sim6 --out DIR           write the stand-in real station's public measurements (for the live proof)
   rplat twin calibrate sim6                   fit the twin's mass and friction to a stand-in real sim, report the residual
   rplat twin decide sim6 contact_outcome      exit 1 when the twin's level is too low for that decision
 """
@@ -232,6 +234,7 @@ def register(app: typer.Typer) -> None:
                   seed: int = typer.Option(1, "--seed", help="Seed for the trials, the noise and the split."),
                   tolerance: float = typer.Option(0.01, "--tolerance", help="Held-out rms residual allowed, meters."),
                   noise: float = typer.Option(0.0005, "--noise", help="Reading noise on the real outcomes, meters."),
+                  restarts: int = typer.Option(3, "--restarts", help="Extra fits from random starts (the best cost wins)."),
                   max_seconds: float = typer.Option(300.0, "--max-seconds", help="Stop and fail above this (at most 300)."),
                   as_json: bool = JsonOption) -> None:
         """Fit the twin's ball mass and rolling friction to a real sim whose values the twin is not told, and print how
@@ -249,7 +252,8 @@ def register(app: typer.Typer) -> None:
         try:
             tr = real.trials(trials, seed)
             res = sysid.identify(scene, real.simulate, specs, tr, real.observe(tr, seed, noise_m=noise), seed=seed,
-                                 tolerance=tolerance, noise_floor=max(noise, 1e-6), max_seconds=max_seconds)
+                                 tolerance=tolerance, noise_floor=max(noise, 1e-6), max_seconds=max_seconds,
+                                 restarts=restarts)
         except (sysid.SysIdError, ValueError) as e:
             typer.echo(f"{type(e).__name__}: {e}", err=True)
             raise typer.Exit(1) from None
@@ -260,10 +264,10 @@ def register(app: typer.Typer) -> None:
         if res.usable and res.within_tolerance:
             try:
                 fitted = sysid.apply(scene, res)
+                gate = sysid.contact_check(res, scene, fitted)
             except (sysid.SysIdRefused, SceneError) as e:
                 typer.echo(str(e), err=True)
                 raise typer.Exit(1) from None
-            gate = sysid.contact_check(res, fitted)
             fitted.save(t.scene_path)
             (t.dir / "sysid.json").write_text(res.to_json(), encoding="utf-8")
             (t.dir / "contact_evidence.json").write_text(json.dumps(
@@ -272,12 +276,59 @@ def register(app: typer.Typer) -> None:
             report.update(written=True, contact=gate.text())
         text = res.text() + f"\nelapsed {res.elapsed_s:.1f} s"
         if report["written"]:
+            st = _status(t)
+            missing = [g for g in ("geometry", "contact") if g not in st["gates_passed"]]
             text += (f"\nwrote {t.scene_path} (identified values), sysid.json and contact_evidence.json in {t.dir}\n"
-                     f"{report['contact']}\nthe scene changed, so gates are stale: rerun geometry, then "
-                     f"`rplat twin gate {target} contact -e {t.dir / 'contact_evidence.json'}`")
+                     f"{report['contact']}\n" + _text(st) + "\ngates still to run for L2, in order: " + ", ".join(missing)
+                     + f"; the contact evidence is {t.dir / 'contact_evidence.json'}")
+            report["status"] = st
         emit(report, wants_json(ctx, as_json), text)
         if not report["written"]:
             raise typer.Exit(1)
+
+    @grp.command("measure")
+    def measure_cmd(ctx: typer.Context, target: str = Target,
+                    file: Path = typer.Argument(..., help="JSON: {\"ref\": \"where it came from\", \"values\": {key: number}}."),
+                    workspace: str = Workspace,
+                    tag: str = typer.Option("measured", "--tag", help="measured, scan or calibration."),
+                    as_json: bool = JsonOption) -> None:
+        """Write measured values into the scene, each with a source tag and a ref. A key is a scene key or key[i] for one
+        element of a list. A value that system ID fitted is refused; the file is applied whole or not at all. The scene's
+        digest changes, so gates recorded before are stale."""
+        from rplat.twin.gates import GateError
+        from rplat.twin.measure import MeasureError, measure
+        from rplat.twin.scene import SceneError
+
+        t = _Twin(target, workspace)
+        scene, _state = t.load()
+        try:
+            ev = _evidence(file)
+            if set(ev) != {"ref", "values"}:
+                raise MeasureError('the measurement file holds exactly "ref" and "values"')
+            new = measure(scene, ev["values"], ev["ref"], tag)
+        except (MeasureError, SceneError, GateError, OSError, json.JSONDecodeError, UnicodeDecodeError, KeyError) as e:
+            typer.echo(f"{type(e).__name__}: {e}", err=True)
+            raise typer.Exit(1) from None
+        new.save(t.scene_path)
+        s = _status(t)
+        emit({**s, "measured": len(ev["values"])}, wants_json(ctx, as_json), f"measured {len(ev['values'])} values ({tag}, {ev['ref']})\n" + _text(s))
+
+    @grp.command("standin")
+    def standin(target: str = Target, out: Path = typer.Option(..., "--out", help="Directory for the files."),
+                as_json: bool = JsonOption) -> None:
+        """Write what a person measuring the stand-in real sim6 could read off it: measurement.json (for `twin measure`)
+        and geometry.json (evidence for the geometry gate). The ball's mass and rolling friction are not in them."""
+        from rplat.adapters.robot import _sim6_trials as real
+
+        if target not in TARGETS:
+            raise typer.BadParameter(f"unknown station {target!r}; known: {', '.join(TARGETS)}", param_hint="STATION")
+        vals = real.public_measurements()
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "measurement.json").write_text(json.dumps({"ref": "standin-measurements-1", "values": vals}, indent=1, allow_nan=False),
+                                              encoding="utf-8")
+        geo = {k: v for k, v in vals.items() if k.startswith("geometry.")}
+        (out / "geometry.json").write_text(json.dumps({"reference": geo, "tolerance": 0.002}, indent=1, allow_nan=False), encoding="utf-8")
+        typer.echo(f"wrote {out / 'measurement.json'} ({len(vals)} values) and {out / 'geometry.json'} ({len(geo)} values)")
 
     @grp.command("decide")
     def decide(ctx: typer.Context, target: str = Target, decision: str = typer.Argument(..., help="What the twin is asked."),
