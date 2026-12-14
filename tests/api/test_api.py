@@ -1,4 +1,6 @@
 """What a caller sees from the API: health is open, everything else needs login, it starts offline."""
+import re
+
 import pytest
 from fastapi import APIRouter, Request
 from fastapi.testclient import TestClient
@@ -85,4 +87,5 @@ def test_starts_on_sqlite_and_local_folder_with_no_network(tmp_path, monkeypatch
 
 def test_serve_command_is_discovered():
     r = CliRunner().invoke(build_app(), ["serve", "--help"])
-    assert r.exit_code == 0 and "--port" in r.output
+    out = re.sub(r"\x1b\[[0-9;]*m", "", r.output)  # CI sets GITHUB_ACTIONS, which makes typer color option names
+    assert r.exit_code == 0 and "--port" in out
