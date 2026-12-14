@@ -45,8 +45,8 @@ class IntegrityGate(PipelineStep):
                     f"{c.name} ({(c.findings[0].stream or 'session')}: {c.findings[0].message})" for c in bad)
                 continue
             kept.append(ep.id)
-            ids = [f.excepted_by for c in report.excepted for f in c.findings if f.excepted_by]
+            ids = report.exceptions_for(ep.id)
             if ids:
-                excepted[ep.id] = tuple(dict.fromkeys(ids))
+                excepted[ep.id] = ids
         return StepOutput(kept=tuple(kept), dropped=dropped,
                           artifacts={"kept": len(kept), "dropped": len(dropped), "excepted": excepted})

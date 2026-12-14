@@ -76,8 +76,11 @@ def test_an_exception_covers_only_its_check_and_its_scope(tmp_path):
                                    reason="x", session_id=new_id("ses"))
     assert not gate_session(path, exceptions=[other_check, other_session]).passed
     whole = CheckException(workspace_id=bad.workspace_id, check="integrity", skipped_by=new_id("mem"), reason="x",
-                           station_id=bad.station_id)
-    assert gate_session(path, exceptions=[whole]).passed
+                           session_id=bad.session_id)
+    assert gate_session(path, exceptions=[whole]).passed  # "integrity" names every check
+    on_station = CheckException(workspace_id=bad.workspace_id, check="integrity", skipped_by=new_id("mem"),
+                                reason="x", station_id=bad.station_id)  # no end: it would excuse every later session
+    assert not gate_session(path, exceptions=[on_station]).passed
 
 
 def test_an_episode_exception_covers_that_episode_only(tmp_path):

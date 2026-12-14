@@ -36,8 +36,7 @@ def test_the_step_drops_a_session_it_cannot_check_and_an_invalid_episode(tmp_pat
 def test_an_excepted_session_goes_on_and_is_listed(tmp_path):
     path, (ep1, ep2) = build(tmp_path / "bad.mcap", "stale_camera")
     r = gate_session(path)
-    exc = CheckException(workspace_id=r.workspace_id, check="frame_age", skipped_by=new_id("mem"), reason="x",
-                         session_id=r.session_id)
+    exc = exc_for(r, "frame_age", session_id=r.session_id)
     eps = [episode(r.workspace_id, r.session_id, r.station_id, e, i) for i, e in enumerate((ep1, ep2))]
     step = slots.create("pipeline_step", "integrity")
     assert step.run(eps, {"sessions": {r.session_id: str(path)}}).kept == ()
@@ -45,7 +44,7 @@ def test_an_excepted_session_goes_on_and_is_listed(tmp_path):
     assert out.kept == (ep1, ep2) and out.artifacts["excepted"] == {ep1: (exc.id,), ep2: (exc.id,)}
 
 
-# ---- an exception excludes the session's trials from clean comparisons
+# ---- an exception excludes the trials it covered from clean comparisons
 
 class World:
     def __init__(self):
@@ -63,30 +62,42 @@ class World:
                       judge_id=plan.judge_id, episode_id=episodes.get(s.index)) for s in plan.trials]
 
 
-def test_a_gate_exception_leaves_its_trials_out_of_a_clean_comparison():
+def exc_for(report, check, **scope):
+    return CheckException(workspace_id=report.workspace_id, check=check, skipped_by=new_id("mem"), reason="x", **scope)
+
+
+def test_a_gate_exception_leaves_its_trials_out_of_a_clean_comparison(tmp_path):
+    path, (e1, e2) = build(tmp_path / "bad.mcap", "stale_camera")
+    bad = gate_session(path)
     w = World()
     plan = w.plan(10)
-    session, episodes = new_id("ses"), {0: new_id("ep"), 1: new_id("ep")}  # trial 0 and 1 are pair 0
-    trials = w.trials(plan, episodes)
+    trials = w.trials(plan, {0: e1, 1: e2})  # trials 0 and 1 are pair 0
     clean = compare(plan, trials, w.a, w.b)
     assert clean.pairs.n == 10 and clean.pairs_excluded == 0
-    exc = CheckException(workspace_id=w.ws, check="frame_age", skipped_by=new_id("mem"), reason="x", session_id=session)
-    linked = trials_with_exceptions(trials, [exc], {e: session for e in episodes.values()})
+    exc = exc_for(bad, "frame_age", session_id=bad.session_id)
+    report = gate_session(path, exceptions=[exc])
+    linked = trials_with_exceptions(trials, [exc], {bad.session_id: report}, {e1: bad.session_id, e2: bad.session_id})
     assert [t.index for t in linked if t.exception_ids] == [0, 1] and linked[0].exception_ids == (exc.id,)
     r = compare(plan, linked, w.a, w.b)
     assert r.pairs.n == 9 and r.pairs_excluded == 1
     assert set(r.comparison.excluded_trial_ids) == {linked[0].id, linked[1].id}
-    other = CheckException(workspace_id=w.ws, check="frame_age", skipped_by=new_id("mem"), reason="x",
-                           session_id=new_id("ses"))
-    assert trials_with_exceptions(trials, [other], {e: session for e in episodes.values()}) == trials
 
 
-def test_a_station_or_trial_exception_links_too():
+def test_the_link_matches_on_check_and_scope(tmp_path):
+    path, (e1, e2) = build(tmp_path / "bad.mcap", "stale_camera")
+    bad = gate_session(path)
     w = World()
-    plan = w.plan(4)
-    trials = w.trials(plan, {})
-    by_trial = CheckException(workspace_id=w.ws, check="x", skipped_by=new_id("mem"), reason="x", trial_id=trials[2].id)
-    assert [t.id for t in trials_with_exceptions(trials, [by_trial]) if t.exception_ids] == [trials[2].id]
-    by_station = CheckException(workspace_id=w.ws, check="x", skipped_by=new_id("mem"), reason="x",
-                                station_id=w.station)
-    assert all(t.exception_ids for t in trials_with_exceptions(trials, [by_station]))
+    trials = w.trials(w.plan(4), {0: e1, 1: e2})
+    sessions = {e1: bad.session_id, e2: bad.session_id}
+
+    def linked(*excs):
+        report = gate_session(path, exceptions=excs)
+        return [t.index for t in trials_with_exceptions(trials, excs, {bad.session_id: report}, sessions)
+                if t.exception_ids]
+
+    assert linked(exc_for(bad, "frame_age", episode_id=e1)) == [0]  # one episode: one trial
+    assert linked(exc_for(bad, "warm_up", session_id=bad.session_id)) == []  # a check that passed
+    assert linked(exc_for(bad, "frame_age", session_id=new_id("ses"))) == []  # another session
+    assert linked(exc_for(bad, "frame_age", station_id=bad.station_id)) == []  # a station scope has no end
+    assert linked(exc_for(bad, "frame_age", episode_id=new_id("ep"))) == []  # an episode not in this session
+    assert linked(exc_for(bad, "frame_age", trial_id=trials[3].id)) == [3]  # a trial names itself

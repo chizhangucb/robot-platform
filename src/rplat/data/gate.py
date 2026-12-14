@@ -5,10 +5,11 @@ Six checks read the raw file and name what is wrong with it:
 - ``stream_rate``: a sensor stream delivers at least ``min_rate_ratio`` of its nominal rate inside each episode, from
   its first sample on. A stream that never delivers (a dead camera, the thing a commit's ``late_streams`` only hints at,
   ADR 0007) fails here too.
-- ``repeated_frames``: a camera hands over the same bytes, or a joint stream the same reading while the arm is
-  commanded to move, ``max_repeat_run`` times in a row (a frozen driver).
+- ``repeated_frames``: a camera hands over the same bytes, or a joint stream the same reading, ``max_repeat_run``
+  times in a row while an arm is commanded to move (a frozen driver). A still scene draws identical frames, so a
+  repeat during a hold or between episodes is not a fault.
 - ``frame_age``: how long a sensor sample sat before it was written (write time minus capture time) is within
-  ``max_frame_age_s`` at the 95th percentile.
+  ``max_frame_age_s`` at the 95th percentile, per stream and per episode.
 - ``missing_fields``: a sensor message with no data, no frame id, no or short joint values, a non-finite value, or a
   control step with no commanded action.
 - ``timestamp_order``: a stream's capture times strictly increase in write order, its in-message stamp equals its
@@ -30,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from rplat.data import msgs
-from rplat.data.session import SessionReader, commanded_topic, episode_spans
+from rplat.data.session import SessionReader, episode_spans
 from rplat.schema import CheckException, Trial
 
 CHECKS = ("stream_rate", "repeated_frames", "frame_age", "missing_fields", "timestamp_order", "warm_up")
@@ -52,6 +53,7 @@ class GateConfig:
     max_repeat_run: int = 10  # identical samples in a row
     max_frame_age_s: float = 0.1  # 95th percentile of write time minus capture time
     warm_up_s: float = 1.0  # first sample of every sensor stream, after the first episode starts
+    min_age_samples: int = 10  # fewer samples than this in an episode (or between episodes) are not judged for age
     examples: int = 3  # how many samples a finding names
 
 
@@ -109,6 +111,12 @@ class GateReport:
         """Failed checks that name this episode or the whole session."""
         return tuple(c for c in self.failed
                      if any(f.excepted_by is None and f.episode_id in (None, episode_id) for f in c.findings))
+
+    def exceptions_for(self, episode_id: str) -> tuple[str, ...]:
+        """Ids of the exceptions that cover a finding naming this episode or the whole session."""
+        seen = dict.fromkeys(f.excepted_by for c in self.checks for f in c.findings
+                             if f.excepted_by and f.episode_id in (None, episode_id))
+        return tuple(seen)
 
     def require(self) -> "GateReport":
         """Block at use: raise ``GateBlocked`` naming each failed check unless the session passed."""
@@ -183,6 +191,11 @@ def gate_session(path: str | Path, config: GateConfig | None = None, *,
             return episodes[i][2]
         return None
 
+    def episodes_in(lo: int, hi: int) -> list[str | None]:
+        """Every episode a time range overlaps (``[None]`` when it sits between episodes)."""
+        out = [ep for s, e, ep in episodes if s <= hi and (e is None or e >= lo)]
+        return out or [None]
+
     state = {t: _Stream(i) for t, i in infos.items() if i.kind in _SENSOR_KINDS + _STATION_KINDS}
     decoders = {t: msgs.schema(i.schema_name).decode for t, i in infos.items() if i.kind in _SENSOR_KINDS}
     commanded_times: dict[str, set[int]] = {}
@@ -212,8 +225,8 @@ def gate_session(path: str | Path, config: GateConfig | None = None, *,
 
     results = [
         _stream_rate(state, episodes, cfg),
-        _repeated(state, reader, episode_at, cfg),
-        _frame_age(state, cfg),
+        _repeated(state, reader, episodes_in, cfg),
+        _frame_age(state, episode_at, cfg),
         _missing(state, commanded_times, control_times, episode_at, cfg),
         _order(state, episode_at, cfg),
         _warm_up(state, episodes, cfg),
@@ -320,44 +333,58 @@ def _stream_rate(state, episodes, cfg: GateConfig) -> CheckResult:
     return _named("stream_rate", findings)
 
 
-def _repeated(state, reader: SessionReader, episode_at, cfg: GateConfig) -> CheckResult:
+def _repeated(state, reader: SessionReader, episodes_in, cfg: GateConfig) -> CheckResult:
+    """Runs of identical samples count only while an arm is commanded to move: a still scene draws identical frames
+    and a resting arm repeats its reading, but a stream that repeats while the arm moves is frozen. A run is named
+    for every episode it overlaps."""
     findings: list[Finding] = []
+    if not any(st.runs for st in state.values()):
+        return _named("repeated_frames", findings)
+    commanded = {s.info.role: s.info.topic for s in state.values() if s.info.kind == "action_commanded"}
+    cmd = {role: _command_track(reader, topic) for role, topic in commanded.items()}
     for st in state.values():
-        if not st.runs:
-            continue
-        runs = st.runs
-        if st.info.kind == "joint_states":  # a resting arm repeats itself: only a commanded move makes it a fault
-            runs = _moving(reader, st.info.role, runs)
-        for lo, hi, n in runs:
-            findings.append(Finding("", f"{n} identical samples in a row from t={lo} to t={hi}", st.info.topic,
-                                    episode_at(lo)))
+        # a joint stream follows its own arm; a camera follows any arm
+        tracks = [cmd[st.info.role]] if st.info.kind == "joint_states" and st.info.role in cmd else list(cmd.values())
+        for lo, hi, n in st.runs:
+            if not any(_moves(track, lo, hi) for track in tracks):
+                continue
+            for ep in episodes_in(lo, hi):
+                findings.append(Finding("", f"{n} identical samples in a row from t={lo} to t={hi}, while the arm "
+                                        "is commanded to move", st.info.topic, ep))
     return _named("repeated_frames", findings)
 
 
-def _moving(reader: SessionReader, role: str | None, runs):
-    """The runs during which the arm's commanded action changed."""
-    cmd = [(m.log_time_ns, tuple(m.data["position"] or m.data["velocity"]))
-           for m in reader.messages([commanded_topic(role or "")])]
-    times = [c[0] for c in cmd]
-    out = []
-    for lo, hi, n in runs:
-        window = [c[1] for c in cmd[bisect.bisect_left(times, lo):bisect.bisect_right(times, hi)]]
-        if window and any(max(col) - min(col) > 1e-6 for col in zip(*window)):
-            out.append((lo, hi, n))
-    return out
+def _command_track(reader: SessionReader, topic: str) -> tuple[list[int], list[tuple[float, ...]]]:
+    rows = [(m.log_time_ns, tuple(m.data["position"] or m.data["velocity"])) for m in reader.messages([topic])]
+    return [r[0] for r in rows], [r[1] for r in rows]
 
 
-def _frame_age(state, cfg: GateConfig) -> CheckResult:
+def _moves(track, lo: int, hi: int) -> bool:
+    """Did the commanded action change between ``lo`` and ``hi``?"""
+    times, values = track
+    window = values[bisect.bisect_left(times, lo):bisect.bisect_right(times, hi)]
+    return bool(window) and any(max(col) - min(col) > 1e-6 for col in zip(*window))
+
+
+def _frame_age(state, episode_at, cfg: GateConfig) -> CheckResult:
+    """The 95th percentile of write time minus capture time, per stream and per episode, so one stale episode among
+    many is not averaged away. Samples between episodes are judged together when there are enough of them."""
     findings = []
     for st in state.values():
         if not st.ages:
             continue
-        ages = sorted(st.ages)
-        p95 = ages[min(len(ages) - 1, int(0.95 * len(ages)))] / _NS
-        if p95 > cfg.max_frame_age_s:
-            findings.append(Finding("", f"95th percentile age {p95 * 1000:.0f} ms, limit "
-                                    f"{cfg.max_frame_age_s * 1000:.0f} ms (max {ages[-1] / _NS * 1000:.0f} ms)",
-                                    st.info.topic))
+        by_ep: dict[str | None, list[int]] = {}
+        for t, age in zip(st.times, st.ages):
+            by_ep.setdefault(episode_at(t), []).append(age)
+        for ep, group in by_ep.items():
+            if len(group) < cfg.min_age_samples:
+                continue
+            ages = sorted(group)
+            p95 = ages[min(len(ages) - 1, int(0.95 * len(ages)))] / _NS
+            if p95 > cfg.max_frame_age_s:
+                findings.append(Finding("", f"95th percentile age {p95 * 1000:.0f} ms, limit "
+                                        f"{cfg.max_frame_age_s * 1000:.0f} ms (max {ages[-1] / _NS * 1000:.0f} ms)",
+                                        st.info.topic, ep))
     return _named("frame_age", findings)
 
 
@@ -411,12 +438,22 @@ def _warm_up(state, episodes, cfg: GateConfig) -> CheckResult:
 
 
 def covers(exc: CheckException, check: str, finding: Finding, session_id: str, station_id: str) -> bool:
-    """Does this recorded exception cover this finding of this session?"""
+    """Does this recorded exception cover this finding of this session?
+
+    - An episode-scoped exception covers only findings that name that episode.
+    - A session-scoped one (no episode) covers the whole session, and only when it names this session.
+    - A station-scoped one covers nothing here: the record has no end, so it would excuse every later session on the
+      station. Name the session.
+    - An exception for another check, or one scoped to a trial, covers nothing here."""
     if exc.check not in (check, ALL_CHECKS):
         return False
-    if exc.session_id == session_id or exc.station_id == station_id:
-        return True
-    return exc.episode_id is not None and exc.episode_id == finding.episode_id
+    if exc.session_id is not None and exc.session_id != session_id:
+        return False
+    if exc.station_id is not None and exc.station_id != station_id:
+        return False
+    if exc.episode_id is not None:
+        return finding.episode_id == exc.episode_id
+    return exc.session_id == session_id
 
 
 def _apply(result: CheckResult, exceptions: Iterable[CheckException], session_id: str, station_id: str) -> CheckResult:
@@ -432,24 +469,25 @@ def _apply(result: CheckResult, exceptions: Iterable[CheckException], session_id
 
 
 def trials_with_exceptions(trials: Sequence[Trial], exceptions: Iterable[CheckException],
+                           reports: Mapping[str, GateReport] | None = None,
                            episode_sessions: Mapping[str, str] | None = None) -> list[Trial]:
-    """The trials with ``exception_ids`` filled in from the recorded exceptions that cover them.
+    """The trials with ``exception_ids`` filled in from the exceptions that covered a failed check.
 
-    A trial is covered by an exception that names the trial, its episode, its station, or the session its episode ran
-    in (``episode_sessions``: episode id -> session id). ``eval.compare`` leaves a trial with ``exception_ids`` out of
-    every clean comparison, so this is the link between a skipped gate check and the comparison. Trials already
-    carrying ids keep them."""
-    excs = list(exceptions)
-    sessions = episode_sessions or {}
+    ``reports`` are the gate reports (made with these exceptions) by session id, and ``episode_sessions`` maps an
+    episode id to its session. A trial gets an exception id only when its episode's report has a finding that
+    exception covered, for that episode or the whole session: an exception for a check that passed, for another
+    episode or for another session never reaches it. An exception that names the trial itself links directly.
+    ``eval.compare`` leaves a trial with ``exception_ids`` out of every clean comparison. Trials already carrying
+    ids keep them."""
+    known = {e.id: e for e in exceptions}
+    reports, sessions = reports or {}, episode_sessions or {}
     out = []
     for t in trials:
         ids = list(t.exception_ids)
-        for e in excs:
-            hit = (e.trial_id == t.id or (e.episode_id is not None and e.episode_id == t.episode_id)
-                   or (e.station_id is not None and e.station_id == t.station_id)
-                   or (e.session_id is not None and t.episode_id is not None
-                       and sessions.get(t.episode_id) == e.session_id))
-            if hit and e.id not in ids:
+        report = reports.get(sessions.get(t.episode_id or "", ""))
+        found = report.exceptions_for(t.episode_id) if report is not None and t.episode_id else ()
+        for e in known.values():
+            if (e.trial_id == t.id or e.id in found) and e.id not in ids:
                 ids.append(e.id)
         out.append(t.model_copy(update={"exception_ids": tuple(ids)}) if ids != list(t.exception_ids) else t)
     return out

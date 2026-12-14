@@ -55,6 +55,8 @@ def build(path: Path, fault: str | None = None, *, episodes: int = 2) -> tuple[P
     def joint(t: int, k: int, *, empty: bool = False) -> None:
         if fault in ("frozen_joint", "frozen_joint_rest") and e == 0 and k > 20:
             k = 20  # the driver keeps handing over its last reading
+        if fault == "static_scene":
+            k = 0
         w.joint_states("follower", at(t), [] if empty else [0.01 * k] * len(JOINTS),
                        [] if empty else [0.1] * len(JOINTS))
 
@@ -86,7 +88,13 @@ def build(path: Path, fault: str | None = None, *, episodes: int = 2) -> tuple[P
                 data, latency = jpeg(n * 2 + (c == "cam_side")), LATENCY
                 if c == "cam_top" and fault == "frozen_camera" and first and i >= 20:
                     data = jpeg(20)
-                if c == "cam_side" and fault == "stale_camera":
+                if c == "cam_top" and fault == "frozen_camera_each" and i >= 20:
+                    data = jpeg(20 + e)  # frozen in every episode, a different frame in each
+                if c == "cam_top" and fault == "frozen_camera_both" and n >= 20:
+                    data = jpeg(20)  # frozen from the first episode through the last
+                if fault == "static_scene":
+                    data = jpeg(1)  # a still scene draws the same frame
+                if c == "cam_side" and (fault == "stale_camera" or (fault == "stale_last" and e == episodes - 1)):
                     latency = 250_000_000
                 if c == "cam_top" and fault == "empty_camera_frames" and first and 10 <= i < 25:
                     data = b""
@@ -94,6 +102,8 @@ def build(path: Path, fault: str | None = None, *, episodes: int = 2) -> tuple[P
             clock.t = t + LATENCY
             rest = fault == "frozen_joint_rest" and first and n > 20  # at rest: the command stops moving too
             cmd = [0.02 * (20 if rest else n)] * 3
+            if fault == "static_scene":
+                cmd = [0.0] * 3
             w.action_commanded("follower", t, cmd)
             w.action_applied("follower", t + 1000, cmd)
             w.control_step("follower", t, n, control_source="human", takeover_phase="autonomous",
@@ -105,7 +115,8 @@ def build(path: Path, fault: str | None = None, *, episodes: int = 2) -> tuple[P
         joint(cur, n)
         for c in cams:
             if not (c == "cam_side" and fault == "dead_camera"):
-                w.image(c, at(cur), jpeg(n * 2))
+                same = fault == "static_scene" or (fault == "frozen_camera_both" and c == "cam_top")
+                w.image(c, at(cur), jpeg(1 if fault == "static_scene" else 20 if same else n * 2))
         cur += 700_000_000  # the idle gap between episodes, past the commit wait
         clock.t = cur
         w.poll()
