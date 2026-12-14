@@ -17,7 +17,8 @@ provenance, instead of refusing the whole dataset. Nothing is ever repaired.
 
 Rights. The source (hub repo and commit, or directory and a hash of its files), the licence as stated and the hash of
 every file read are recorded in ``provenance()``. A missing or unclear licence (``other``, ``unknown``) is passed on
-as ``unknown``, and so is a README and ``info.json`` that disagree (both values are recorded); the index then never
+as ``unknown``, and so is more than one licence: a README list naming two, or a README and ``info.json`` that
+disagree (every value is recorded as stated), and a README front matter that cannot be read. The index then never
 allows an export of those episodes until a person decides (ADR 0015).
 
 One read. Every file is read once into memory; the hash recorded and the bytes parsed are the same buffer, so a file
@@ -29,8 +30,9 @@ when the dataset states it, else from the caller (``source=``); with neither the
 
 Units. The platform's joint unit is the radian and the integrity gate's motion tolerances are in radians. LeRobot
 does not say what its numbers are (SO-101 datasets use a -100..100 scale, others degrees or radians), so nothing is
-assumed: the unit comes from the dataset's metadata (a ``unit`` on the action or state feature, or ``units`` in
-``info.json``) or from the caller (``units=``), and with neither the import is refused. ``radians`` and ``degrees``
+assumed: every stream's unit comes from the dataset's metadata (a ``unit`` on the action or state feature, or
+``units`` in ``info.json`` for both) or from the caller (``units=``); a stream with neither is refused, and so is a
+stated value that is not a supported unit (named with its stream, never dropped). ``radians`` and ``degrees``
 (converted to radians) are the stated unit; ``raw`` keeps the numbers untouched with the unit unknown, and the gate's
 radian tolerances then do not fit them (the output says so). Values beyond +-7 under ``radians`` only add a warning.
 """
@@ -189,23 +191,49 @@ def _names(feature: Mapping[str, Any]) -> list[str] | None:
     return [x.removesuffix(".pos") for x in n]
 
 
-def _front_matter_license(raw: bytes | None) -> str | list[str] | None:
+def _front_matter_license(raw: bytes | None) -> tuple[Any, str | None]:
+    """(the README front matter's ``license`` as stated, why the front matter cannot be read). No README or no front
+    matter states nothing; a front matter that cannot be read is a problem, never "nothing stated"."""
     if raw is None:
-        return None
+        return None, None
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
-        return None
+        return None, "README.md is not UTF-8"
+    if not re.match(r"\A---\r?\n", text):
+        return None, None
     m = re.match(r"\A---\r?\n(.*?)\r?\n---", text, re.S)
     if not m:
-        return None
+        return None, "README.md front matter is not closed"
     import yaml
 
     try:
         card = yaml.safe_load(m.group(1))
     except yaml.YAMLError:
-        return None
-    return card.get("license") if isinstance(card, dict) else None
+        return None, "README.md front matter is not YAML"
+    if card is None:
+        return None, None
+    if not isinstance(card, dict):
+        return None, "README.md front matter is not a mapping"
+    return card.get("license"), None
+
+
+def _jsonable(v: Any) -> Any:
+    """A stated value as it can be recorded: strings, numbers and lists of them as they are, anything else as text."""
+    if v is None or isinstance(v, (str, int, float, bool)):
+        return v
+    if isinstance(v, list):
+        return [_jsonable(x) for x in v]
+    return repr(v)
+
+
+def _licence_names(v: Any) -> tuple[list[str], bool]:
+    """(every licence a field names, whether any of them is not a name at all). A list names each of its items."""
+    if v is None:
+        return [], False
+    items = v if isinstance(v, list) else [v]
+    names = [x.strip() for x in items if isinstance(x, str) and x.strip()]
+    return names, len(names) != len(items)
 
 
 def _matrix(col: Any, width: int, what: str, problems: list[str]) -> Any:
@@ -344,28 +372,32 @@ class LeRobotImport(DataSource):
         return self._blobs[rel]
 
     def _license(self, info: Mapping[str, Any]) -> None:
-        """The licence claimed, from the README front matter and ``info.json``. They must agree: two different
-        answers are no answer (unknown), and both are kept."""
+        """The licence claimed, from the README front matter and ``info.json``. Every licence they name must be one
+        and the same clear licence: several (a list of two in the README, or a README and an ``info.json`` that
+        disagree) is a conflict, and a conflict, an unclear value or an unreadable front matter is unknown. Every
+        value is kept as stated."""
         from rplat.data.index import clean_license
 
-        readme = _front_matter_license(self._blobs.get("README.md"))
-        stated = {"readme": readme, "info": info.get("license")}
-
-        def one(v: Any) -> str | None:
-            if isinstance(v, list):
-                v = v[0] if len(v) == 1 else None  # several licences: no single clear one
-            return v.strip() if isinstance(v, str) and v.strip() else None
-
-        r, i = one(readme), one(stated["info"])
-        self.license_readme, self.license_info = r, i
-        self.license_conflict = r is not None and i is not None and r.lower() != i.lower()
-        self.license_stated = r if r is not None else i
-        self.license_source = "readme" if r is not None else ("info" if i is not None else "none")
-        self.license = None if self.license_conflict else clean_license(self.license_stated)
-        if self.license_conflict:
+        readme, unreadable = _front_matter_license(self._blobs.get("README.md"))
+        stated_info = info.get("license")
+        self.license_readme, self.license_info = _jsonable(readme), _jsonable(stated_info)
+        r, r_odd = _licence_names(readme)
+        i, i_odd = _licence_names(stated_info)
+        firsts: dict[str, str] = {}
+        for x in [*r, *i]:  # the README's spelling first
+            firsts.setdefault(x.lower(), x)
+        distinct = list(firsts.values())
+        self.license_conflict = len(distinct) > 1
+        self.license_stated = distinct[0] if len(distinct) == 1 else (distinct or None)
+        where = [w for w, names in (("readme", r), ("info", i)) if names]
+        if unreadable:
+            self.license_source = f"unreadable: {unreadable}"
+        elif self.license_conflict:
             self.license_source = "conflict"
-        elif self.license is None:
-            self.license_source = "none"
+        else:
+            self.license_source = " and ".join(where) or "none"
+        clear = len(distinct) == 1 and not (r_odd or i_odd or unreadable)
+        self.license = clean_license(distinct[0]) if clear else None
 
     def _source(self, info: Mapping[str, Any], given: str | None, problems: list[str]) -> tuple[str, str]:
         """real or sim, from what the dataset states or what the caller says. Never from a name."""
@@ -385,24 +417,46 @@ class LeRobotImport(DataSource):
 
     def _units(self, info: Mapping[str, Any], feats: Mapping[str, Any], given: str | None,
                problems: list[str]) -> tuple[str, str]:
-        """The unit the numbers are in, from the dataset's metadata or the caller. Nothing is assumed."""
-        meta = {_unit_from(f.get(k)) for f in (feats.get("action"), feats.get("observation.state"))
-                if isinstance(f, dict) for k in ("unit", "units")}
-        meta |= {_unit_from(info.get(k)) for k in ("unit", "units") if k in info}
-        meta.discard(None)
-        if len(meta) > 1:
-            problems.append(f"the dataset's metadata names different units: {sorted(meta)}")
+        """The unit the numbers are in. Every stream's unit must be explicit and supported: stated on its feature
+        (``unit`` or ``units``), by ``info.json`` for all of them, or by the caller. A value that is not a supported
+        unit is refused with the stream and the value named, never dropped or defaulted. Nothing is assumed."""
+        top = [(f"meta/info.json {k}", info[k]) for k in ("unit", "units") if k in info]
+        per: dict[str, str | None] = {}
+        bad = False
+        for name in ("action", "observation.state"):
+            f = feats.get(name)
+            own = [(f"{name} {k}", f[k]) for k in ("unit", "units") if isinstance(f, dict) and k in f]
+            found = set()
+            for where, v in [*own, *top]:
+                u = _unit_from(v)
+                if u is None:
+                    problems.append(f"{where} {v!r} is not a supported unit (expected radians or degrees, "
+                                    f"spelled {sorted(UNIT_NAMES)})")
+                    bad = True
+                else:
+                    found.add(u)
+            if len(found) > 1:
+                problems.append(f"{name}: the dataset's metadata names different units: {sorted(found)}")
+                bad = True
+            per[name] = next(iter(found)) if len(found) == 1 else None
+        if bad:
+            return "unknown", "invalid"
+        stated = {v for v in per.values() if v is not None}
+        if len(stated) > 1:
+            problems.append("the dataset's metadata names different units for action and observation.state: "
+                            + ", ".join(f"{k} {v}" for k, v in per.items()))
             return "unknown", "conflict"
-        stated = next(iter(meta)) if meta else None
-        if stated and given and given != "raw" and given != stated:
-            problems.append(f"metadata says {stated} but units={given!r} was given")
         if given:
+            if stated and given != "raw" and given not in stated:
+                problems.append(f"metadata says {next(iter(stated))} but units={given!r} was given")
             return given, "stated by the importer"
-        if stated:
-            return stated, "stated in the dataset's metadata"
-        problems.append("the dataset does not state its joint unit and none is assumed: pass units='radians', "
-                        "'degrees' or 'raw' (--units); the values in the data are checked against that after")
-        return "unknown", "unknown"
+        missing = [k for k, v in per.items() if v is None]
+        if missing:
+            problems.append(f"the dataset does not state its joint unit for {' and '.join(missing)} and none is "
+                            "assumed: pass units='radians', 'degrees' or 'raw' (--units); the values in the data are "
+                            "checked against that after")
+            return "unknown", "unknown"
+        return next(iter(stated)), "stated in the dataset's metadata"
 
     # ---- setup
 
@@ -550,7 +604,8 @@ class LeRobotImport(DataSource):
         _, bad = self._read()
         units, basis = self.resolved_units()
         return {"provenance": f"{self.origin}@{self.revision}", "origin": self.origin, "revision": self.revision,
-                "license": self.license, "license_stated": self.license_stated, "license_source": self.license_source,
+                "license": self.license, "license_stated": _jsonable(self.license_stated),
+                "license_source": self.license_source,
                 "license_readme": self.license_readme, "license_info": self.license_info,
                 "license_conflict": self.license_conflict, "source": self.source, "source_basis": self.source_basis,
                 "warnings": self.warnings(), "importer": "lerobot_import",

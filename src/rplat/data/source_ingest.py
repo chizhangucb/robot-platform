@@ -7,13 +7,15 @@ and the dataset checks exactly as captured data does. There is no other path in 
 - The raw session is the unit of separation: by default every episode gets its own session, so a split can put any
   two episodes on opposite sides. ``group="dataset"`` puts them all in one session instead, which keeps them on one
   side of a split (use it when episodes of one recording are correlated).
-- Fail closed and all or nothing. Every episode is checked before anything is written: a frame with a non-finite
-  value, a wrong width, a joint order that differs between episodes, a time that does not rise or an unknown word
-  refuses the whole batch (``SinkRefused``). Sessions are then written into a hidden staging folder inside the raw
-  folder (``rebuild`` never looks there) and moved into place only when every one is complete. Any failure,
-  including Ctrl-C, removes what was staged and what was moved. Each session's ``source_import`` event also names
-  the import and how many sessions it has, so ``Index.rebuild`` leaves out the sessions of an import that is
-  missing some (a crash between two moves).
+- Fail closed and all or nothing, at every instruction. Every episode is checked before anything is written: a
+  frame with a non-finite value, a wrong width, a joint order that differs between episodes, a time that does not
+  rise or an unknown word refuses the whole batch (``SinkRefused``). The import then takes its lock, writes its
+  sessions into a hidden staging folder, records them in its raw journal (``pending``) and moves them into the raw
+  folder. They are not part of anything yet: an import is committed only by the index switch that publishes all its
+  sessions with their invalid labels (``index_and_gate_all``), after which its journal says ``committed``. A
+  rebuild indexes committed imports only. An import that stops before its switch, however it stops (an exception,
+  Ctrl-C, a kill), is removed: by itself when it can, else by the next import or rebuild, which sweep every import
+  that is neither running nor committed (``rplat.data.import_journal``).
 - Rights and provenance travel with the session as a ``source_import`` event in the raw file (where the data came
   from, the revision, the licence claimed, the import time, the hash of every source file). That event is the
   immutable record of what the importer claimed (ADR 0015). The index starts ``Episode.rights`` from it, most
@@ -40,6 +42,16 @@ from typing import Any
 
 import numpy as np
 
+from rplat.data.import_journal import (
+    COMMITTED,
+    PENDING,
+    STAGING,
+    ImportLock,
+    Journal,
+    _drop_journal,
+    sweep,
+    write_journal,
+)
 from rplat.data.index import IMPORT_EVENT
 from rplat.data.session import SessionMeta, SessionWriter
 from rplat.schema import new_id
@@ -49,7 +61,8 @@ from rplat.slots import SourceEpisode
 EPISODE_GAP_NS = 1_000_000_000  # between two episodes of one session
 LINEAGE_CALL = "lineage/policy_call_id"  # observation key: the policy call a step came from (a ``pc_`` id)
 LINEAGE_OFFSET = "lineage/chunk_offset"  # observation key: the step's place in that call's chunk (an int >= 0)
-STAGING = ".staging-"  # prefix of the hidden folder an import is written into; a rebuild only globs ``*.mcap``
+__all__ = ["STAGING", "SinkRefused", "Target", "Written", "IndexedSession", "write_sessions", "index_and_gate_all",
+           "index_and_gate", "import_sessions", "abandon", "validate_episodes", "check_episode"]
 
 
 class SinkRefused(ValueError):
@@ -88,6 +101,11 @@ class Written:
     episode_ids: tuple[str, ...]
     frames: int
     data_seconds: float  # how long the data runs, the number the import rate divides
+    import_id: str = ""  # the import this session belongs to; it is committed with the others or not at all
+
+
+#: imports this process wrote and has not committed or abandoned yet: import id -> its lock and its sessions
+_OPEN: dict[str, tuple[ImportLock, Path, dict[str, str]]] = {}
 
 
 @dataclass
@@ -197,11 +215,14 @@ def validate_episodes(episodes: Iterable[SourceEpisode]) -> list[tuple[SourceEpi
 def write_sessions(episodes: Iterable[SourceEpisode], target: Target, provenance: Mapping[str, Any], *,
                    nominal_hz: float, group: str = "episode", now_ns: Callable[[], int] = _station_clock_ns,
                    on_session: Callable[[Written], None] | None = None) -> list[Written]:
-    """Write ``episodes`` as raw sessions under ``target.raw_dir``, all or nothing. ``provenance`` is recorded in
-    every session's ``source_import`` event; it needs ``provenance`` (a name such as ``hf:org/name@rev``) and may
-    carry a ``license`` claim for the whole batch, ``restrictions`` and anything else that is JSON; each episode's
-    own ``rights`` are recorded beside it. Nothing here decides a licence: the index does. Returns what was written,
-    in order. On any failure, an interrupt included, no session file is left in ``raw_dir``."""
+    """Write ``episodes`` as raw sessions under ``target.raw_dir``, as one import that is not committed yet.
+    ``provenance`` is recorded in every session's ``source_import`` event; it needs ``provenance`` (a name such as
+    ``hf:org/name@rev``) and may carry a ``license`` claim for the whole batch, ``restrictions`` and anything else
+    that is JSON; each episode's own ``rights`` are recorded beside it. Nothing here decides a licence: the index does.
+
+    Returns what was written, in order. The import stays open (its lock held by this process) until
+    ``index_and_gate_all`` commits it or ``abandon`` drops it. On any failure here, an interrupt included, this
+    import's files are removed; if this process dies first, the next import or rebuild sweeps them."""
     if group not in ("episode", "dataset"):
         raise ValueError("group is 'episode' or 'dataset'")
     if not (isinstance(nominal_hz, (int, float)) and math.isfinite(nominal_hz) and nominal_hz > 0):
@@ -213,30 +234,63 @@ def write_sessions(episodes: Iterable[SourceEpisode], target: Target, provenance
     checked = validate_episodes(episodes)  # all of it, before one byte is written
     batches = [[c] for c in checked] if group == "episode" else ([checked] if checked else [])
     import_id = uuid.uuid4().hex
-    target.raw_dir.mkdir(parents=True, exist_ok=True)
-    stage = target.raw_dir / f"{STAGING}{import_id}"
-    stage.mkdir()
-    moved: list[Path] = []
+    raw = target.raw_dir
+    raw.mkdir(parents=True, exist_ok=True)
+    lock = ImportLock.acquire(raw, import_id)  # before anything of this import exists: it is in flight from here
+    files: dict[str, str] = {}
     ok = False
     try:
+        stage = raw / f"{STAGING}{import_id}"
+        stage.mkdir()
         staged = [_write(b, target, stage, {**provenance, "import_id": import_id, "import_sessions": len(batches)},
                          nominal_hz, now_ns) for b in batches]
+        files = {w.session_id: w.path.name for w in staged}
+        write_journal(raw, Journal(import_id, PENDING, files))  # names every file before the first one moves
         out = []
         for w in staged:  # same folder tree, so each move is one atomic rename
-            final = target.raw_dir / w.path.name
+            final = raw / w.path.name
             os.replace(w.path, final)
-            moved.append(final)
-            out.append(Written(w.session_id, final, w.episode_ids, w.frames, w.data_seconds))
+            out.append(Written(w.session_id, final, w.episode_ids, w.frames, w.data_seconds, import_id))
+        os.rmdir(stage)
+        _OPEN[import_id] = (lock, raw, files)
         ok = True
     finally:
-        shutil.rmtree(stage, ignore_errors=True)
         if not ok:
-            for p in moved:
-                p.unlink(missing_ok=True)
+            _drop(raw, import_id, lock, files)
     for w in out:
         if on_session:
             on_session(w)
     return out
+
+
+def _drop(raw: Path, import_id: str, lock: ImportLock, files: Mapping[str, str]) -> None:
+    """Remove an import this process holds and has not committed: its files, staging folder, journal and lock.
+    Never a file a published index row references (it is not published: nothing of it is switched in yet)."""
+    _OPEN.pop(import_id, None)
+    try:
+        for name in files.values():
+            (raw / name).unlink(missing_ok=True)
+        shutil.rmtree(raw / f"{STAGING}{import_id}", ignore_errors=True)
+        _drop_journal(raw, import_id)
+    finally:
+        lock.release(remove=True)
+        _tidy(raw)
+
+
+def _tidy(raw: Path) -> None:
+    """Remove the journal folder when nothing is left in it."""
+    try:
+        (raw / ".imports").rmdir()
+    except OSError:
+        pass  # not empty, or gone
+
+
+def abandon(written: Sequence[Written]) -> None:
+    """Drop an open import without committing it: its raw files, journal and lock go."""
+    for iid in {w.import_id for w in written}:
+        held = _OPEN.get(iid)
+        if held is not None:
+            _drop(held[1], iid, held[0], held[2])
 
 
 def _write(batch: Sequence[tuple[SourceEpisode, _Shape]], target: Target, folder: Path,
@@ -300,36 +354,83 @@ class IndexedSession:
 
 
 def index_and_gate(written: Written, index: Any, *, meta: Any = None) -> IndexedSession:
-    """Index one written session, then run the integrity gate on it. An episode a failed check names is flagged
-    ``invalid`` in the index, so it never trains or scores; the data is not hidden or altered."""
+    """``index_and_gate_all`` for an import of one session. An import of several commits them together."""
+    return index_and_gate_all([written], index, meta=meta)[0]
+
+
+def index_and_gate_all(written: Sequence[Written], index: Any, *, meta: Any = None,
+                       report: list[str] | None = None) -> list[IndexedSession]:
+    """Commit an open import: gate every session, then publish all its rows with the failing episodes flagged
+    ``invalid`` in one index switch, the commit point. Then its journal says committed and its lock goes.
+
+    ``written`` must be every session of one import this process wrote. Before committing, every other import in the
+    raw folder that is neither running nor committed is swept (a named line for each goes in ``report``). All or
+    nothing: if anything fails or is interrupted before the switch, the index is unchanged and this import's files are
+    removed; if the switch landed, the import is in, whatever happens after it."""
     from rplat.data.gate import gate_session
 
-    index.ingest(written.path, meta=meta)
-    report = gate_session(written.path)
-    flagged = []
-    for ep in index.episodes(report.session_id):
-        if report.failed_for(ep.id) and "invalid" not in ep.validity_flags:
-            index.add_label(ep.id, "validity_flag", "invalid")
-            flagged.append(ep.id)
-    return IndexedSession(written, report.passed, tuple(c.name for c in report.failed), tuple(flagged), report)
+    ids = {w.import_id for w in written}
+    if len(ids) != 1 or "" in ids or next(iter(ids)) not in _OPEN:
+        raise ValueError("index_and_gate_all commits one open import written by this process: "
+                         f"got import ids {sorted(ids)}")
+    (import_id,) = ids
+    lock, raw, files = _OPEN[import_id]
+    if {w.session_id for w in written} != set(files) or len(written) != len(files):
+        raise ValueError(f"import {import_id} has {len(files)} sessions; all of them are committed together, "
+                         f"got {len(written)}")
+    from rplat.data.session import sha256_file
 
-
-def index_and_gate_all(written: Sequence[Written], index: Any, *, meta: Any = None) -> list[IndexedSession]:
-    """Gate every session, then index them all in one step with the failing episodes flagged ``invalid``. All or
-    nothing: if anything fails or is interrupted, the index is unchanged and the raw files of this import are
-    removed. (A kill that leaves them behind is covered by ``Index.rebuild``, which gates import sessions itself.)"""
-    from rplat.data.gate import gate_session
-
-    ok = False
+    state: bool | None = False  # published by the switch: True, not: False, cannot tell: None
+    sha: dict[str, str] = {}
     try:
+        with index._locked():
+            swept = sweep(raw, index, skip=frozenset({import_id}))
+        if report is not None:
+            report.extend(swept.lines)
         reports = [gate_session(w.path) for w in written]
         invalid = [e for w, r in zip(written, reports) for e in w.episode_ids if r.failed_for(e)]
-        index.ingest_many([w.path for w in written], invalid=invalid, meta=meta)
-        ok = True
+        builts = [index._prepare(w.path) for w in written]
+        sha = {b.session.id: b.session.raw_sha256 for b in builts}
+
+        def still_mine() -> None:  # what is switched in is what was gated, byte for byte
+            for sid, digest in sha.items():
+                if sha256_file(raw / files[sid]) != digest:
+                    raise RuntimeError(f"{files[sid]} changed while it was imported")
+
+        index.publish(builts, invalid=invalid, check=still_mine)  # the commit point
+        state = True
     finally:
-        if not ok:
-            for w in written:
-                w.path.unlink(missing_ok=True)
+        if state is not True:  # did the switch land before whatever stopped us? the index says, not a flag
+            state = _published(index, files)
+        _OPEN.pop(import_id, None)
+        if state is False:
+            _drop(raw, import_id, lock, files)
+        elif state is None:
+            lock.release()  # cannot tell: keep everything; the next sweep decides with the index readable
+        else:
+            try:
+                if set(sha) == set(files):
+                    write_journal(raw, Journal(import_id, COMMITTED, files, sha))
+            finally:
+                lock.release(remove=True)
     bad = set(invalid)
     return [IndexedSession(w, r.passed, tuple(c.name for c in r.failed),
                            tuple(e for e in w.episode_ids if e in bad), r) for w, r in zip(written, reports)]
+
+
+def _published(index: Any, files: Mapping[str, str]) -> bool | None:
+    try:
+        return bool(set(files) & {r["session_id"] for r in index.rows("session")})
+    except Exception:  # noqa: BLE001 - cannot tell
+        return None
+
+
+def import_sessions(episodes: Iterable[SourceEpisode], target: Target, provenance: Mapping[str, Any], index: Any, *,
+                    nominal_hz: float, group: str = "episode", meta: Any = None,
+                    report: list[str] | None = None) -> list[IndexedSession]:
+    """Write, gate and commit one import: ``write_sessions`` then ``index_and_gate_all``, all or nothing."""
+    written = write_sessions(episodes, target, provenance, nominal_hz=nominal_hz, group=group)
+    try:
+        return index_and_gate_all(written, index, meta=meta, report=report)
+    finally:
+        abandon(written)  # a no-op once committed; drops it if the commit never started

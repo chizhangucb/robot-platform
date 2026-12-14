@@ -6,7 +6,7 @@ import hashlib
 
 import numpy as np
 import pytest
-from import_helpers import edit_info, edit_rows, write_dataset
+from import_helpers import edit_info, edit_rows, rights_people, write_dataset
 from rplat.adapters.data_source._recorded import write_fixture
 from rplat.adapters.data_source.lerobot_import import ImportRefused, LeRobotImport
 from rplat.adapters.data_source.rollout import RolloutSource
@@ -21,7 +21,6 @@ from rplat.data.source_ingest import (
     STAGING,
     SinkRefused,
     Target,
-    index_and_gate,
     index_and_gate_all,
     write_sessions,
 )
@@ -33,8 +32,8 @@ from typer.testing import CliRunner
 HZ = 30.0
 
 
-def target(root, mode=None):
-    return Target(new_id("ws"), new_id("sta"), new_id("snap"), "ab" * 32, root, mode)
+def target(root, mode=None, ws=None):
+    return Target(ws or new_id("ws"), new_id("sta"), new_id("snap"), "ab" * 32, root, mode)
 
 
 def mcaps(d):
@@ -81,19 +80,19 @@ def kind(request):
     return request.param
 
 
-def unknown_origin(tmp_path, mode, **kw):
+def unknown_origin(tmp_path, mode, ws=None, **kw):
     """An imported dataset with no licence, as sessions in ``mode`` driven by a scripted skill."""
     root = write_dataset(tmp_path / "ds", episodes=2, frames=30, license=None)
     src = LeRobotImport(root, control_source="scripted_skill", **kw)
     raw = tmp_path / "raw"
-    written = write_sessions(src.episodes(99), target(raw, mode), src.provenance(), nominal_hz=src.fps)
+    written = write_sessions(src.episodes(99), target(raw, mode, ws), src.provenance(), nominal_hz=src.fps)
     idx = Index(tmp_path / "idx")
     index_and_gate_all(written, idx)
     return raw, idx
 
 
-def copy_through_sink(eps, tmp_path, name="copy", mode=None, group="episode"):
-    written = write_sessions(eps, target(tmp_path / name, mode), {"provenance": f"copy:{name}"}, nominal_hz=HZ,
+def copy_through_sink(eps, tmp_path, name="copy", mode=None, group="episode", ws=None):
+    written = write_sessions(eps, target(tmp_path / name, mode, ws), {"provenance": f"copy:{name}"}, nominal_hz=HZ,
                              group=group)
     idx = Index(tmp_path / f"{name}_idx")
     index_and_gate_all(written, idx)
@@ -143,9 +142,10 @@ def test_data_captured_here_stays_free_to_label_when_carried(tmp_path, kind):
 
 def test_a_person_s_decision_on_the_origin_is_carried(tmp_path, kind):
     cls, mode = kind
-    raw, idx = unknown_origin(tmp_path, mode)
+    people = rights_people(tmp_path)
+    raw, idx = unknown_origin(tmp_path, mode, ws=people.ws)
     for e in idx.episodes():
-        idx.add_label(e.id, "license", "cc-by-4.0", member_id=new_id("mem"))
+        idx.add_label(e.id, "license", "cc-by-4.0", member_id=people.admin, meta=people.meta)
     eps = list(cls(raw, tmp_path / "idx").episodes(9))
     copy = copy_through_sink(eps, tmp_path)
     assert {e.rights.license for e in copy.episodes()} == {"cc-by-4.0"}
@@ -185,25 +185,27 @@ def test_an_import_that_claims_nothing_is_unknown(tmp_path):
 
 
 def test_a_person_clears_an_unknown_licence_in_the_index_and_raw_keeps_the_claim(tmp_path):
+    people = rights_people(tmp_path)
     root = write_dataset(tmp_path / "ds", episodes=1, frames=20, license=None)
     src = LeRobotImport(root)
-    written = write_sessions(src.episodes(9), target(tmp_path / "raw"), src.provenance(), nominal_hz=src.fps)
+    written = write_sessions(src.episodes(9), target(tmp_path / "raw", ws=people.ws), src.provenance(),
+                             nominal_hz=src.fps)
     idx = Index(tmp_path / "idx")
     index_and_gate_all(written, idx)
     (e,) = idx.episodes()
     claim_before = [x for x in SessionReader(written[0].path).events() if x["type"] == "source_import"][0]["data"]
     with pytest.raises(ValueError, match="who made it"):
-        idx.add_label(e.id, "license", "mit")
+        idx.add_label(e.id, "license", "mit", meta=people.meta)
     for bad in ("other", "unknown", "", "  "):
         with pytest.raises(ValueError, match="not a clear licence"):
-            idx.add_label(e.id, "license", bad, member_id="mem_x")
-    idx.add_label(e.id, "license", "mit", member_id="mem_x", time_ns=5)
+            idx.add_label(e.id, "license", bad, member_id=people.admin, meta=people.meta)
+    idx.add_label(e.id, "license", "mit", member_id=people.admin, time_ns=5, meta=people.meta)
     now = idx.episode(e.id)
     assert now.rights.license == "mit" and LICENSE_UNKNOWN not in now.rights.restrictions
     idx.add_label(e.id, "allowed_export", "lerobot")
     assert idx.episode(e.id).allowed_exports == ("lerobot",)
     row = [r for r in idx.rows("label") if r["key"] == "license"]
-    assert len(row) == 1 and row[0]["member_id"] == "mem_x" and row[0]["time_ns"] == 5  # who and when
+    assert len(row) == 1 and row[0]["member_id"] == people.admin and row[0]["time_ns"] == 5  # who and when
     # the raw file is untouched: it still holds what the import claimed, and the decision survives a rebuild
     claim_after = [x for x in SessionReader(written[0].path).events() if x["type"] == "source_import"][0]["data"]
     assert claim_after == claim_before and claim_after["license"] is None
@@ -212,12 +214,13 @@ def test_a_person_clears_an_unknown_licence_in_the_index_and_raw_keeps_the_claim
 
 
 def test_a_conflict_is_cleared_the_same_way_and_the_latest_decision_wins(tmp_path):
+    people = rights_people(tmp_path)
     idx = copy_through_sink([ep(rights={"license": "mit"}), ep(rights={"license": "gpl-3.0"})], tmp_path, "c",
-                            group="dataset")
+                            group="dataset", ws=people.ws)
     e = idx.episodes()[0]
     assert LICENSE_CONFLICT in e.rights.restrictions
-    idx.add_label(e.id, "license", "mit", member_id="mem_a", time_ns=1)
-    idx.add_label(e.id, "license", "gpl-3.0", member_id="mem_b", time_ns=2)
+    idx.add_label(e.id, "license", "mit", member_id=people.admin, time_ns=1, meta=people.meta)
+    idx.add_label(e.id, "license", "gpl-3.0", member_id=people.admin, time_ns=2, meta=people.meta)
     now = idx.episode(e.id).rights
     assert now.license == "gpl-3.0" and not {LICENSE_CONFLICT, LICENSE_UNKNOWN} & set(now.restrictions)
 
@@ -316,45 +319,65 @@ def test_an_interrupt_while_indexing_changes_nothing(tmp_path, monkeypatch):
     def interrupted(*a, **kw):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(Index, "ingest_many", interrupted)
+    monkeypatch.setattr(Index, "publish", interrupted)
     with pytest.raises(KeyboardInterrupt):
         index_and_gate_all(written, idx)
-    assert mcaps(raw) == [] and idx.sessions() == []
+    assert mcaps(raw) == [] and idx.sessions() == [] and everything(raw) == []
 
 
 def test_a_rebuild_never_indexes_part_of_an_import(tmp_path):
     raw = tmp_path / "raw"
-    written = write_sessions([ep(), ep(), ep()], target(raw), PROV, nominal_hz=HZ)
-    other = write_sessions([ep()], target(raw), PROV, nominal_hz=HZ)  # a second, complete import
-    written[1].path.unlink()  # a crash between two moves, or a lost file
     idx = Index(tmp_path / "idx")
-    ids = idx.rebuild(raw)
+    written = write_sessions([ep(), ep(), ep()], target(raw), PROV, nominal_hz=HZ)
+    index_and_gate_all(written, idx)
+    other = write_sessions([ep()], target(raw), PROV, nominal_hz=HZ)  # a second, complete import
+    index_and_gate_all(other, idx)
+    written[1].path.unlink()  # a lost file of a committed import
+    fresh = Index(tmp_path / "idx2")  # an index rebuilt from raw alone: the journals say what committed
+    ids = fresh.rebuild(raw)
     assert ids == [other[0].session_id]
-    assert set(idx.incomplete_imports) == {written[0].session_id, written[2].session_id}
-    assert all("incomplete: 2 of 3" in why for why in idx.incomplete_imports.values())
+    assert set(fresh.incomplete_imports) == {written[0].session_id, written[2].session_id}
+    assert all("incomplete: 2 of 3" in why for why in fresh.incomplete_imports.values())
+    assert written[0].path.exists() and written[2].path.exists()  # committed data is never swept
 
 
-def test_a_staging_folder_left_by_a_kill_is_never_indexed(tmp_path):
+def test_a_staging_folder_left_by_a_kill_is_never_indexed_and_is_swept(tmp_path):
     raw = tmp_path / "raw"
+    idx = Index(tmp_path / "idx")
     (w,) = write_sessions([ep()], target(raw), PROV, nominal_hz=HZ)
-    stage = raw / f"{STAGING}deadbeef"
+    index_and_gate_all([w], idx)
+    stage = raw / f"{STAGING}{'d' * 32}"
     stage.mkdir()
     (stage / w.path.name.replace("ses_", "ses_x")).write_bytes(w.path.read_bytes())
-    idx = Index(tmp_path / "idx")
     assert idx.rebuild(raw) == [w.session_id]
+    assert not stage.exists() and any("swept uncommitted import " + "d" * 32 in x for x in idx.swept)
 
 
-def test_a_rebuild_gates_an_import_that_was_killed_before_it_flagged(tmp_path):
+def test_a_rebuild_of_a_lost_index_gates_a_committed_import_in_the_same_switch(tmp_path):
     root = write_dataset(tmp_path / "ds", episodes=2, frames=60)
     edit_rows(root, lambda c: c.__setitem__("observation.state", [list(c["observation.state"][5])] * len(c["action"])))
     src = LeRobotImport(root)
     raw = tmp_path / "raw"
-    write_sessions(src.episodes(9), target(raw), src.provenance(), nominal_hz=src.fps)  # killed before the index
-    idx = Index(tmp_path / "idx")
+    written = write_sessions(src.episodes(9), target(raw), src.provenance(), nominal_hz=src.fps)
+    index_and_gate_all(written, Index(tmp_path / "lost"))
+    idx = Index(tmp_path / "idx")  # the index is gone; the raw journal says the import committed
     assert len(idx.rebuild(raw)) == 2
     assert all("invalid" in e.validity_flags for e in idx.episodes())
     idx.rebuild(raw)  # and a second rebuild adds nothing twice
     assert sum(1 for r in idx.rows("label") if r["value"] == "invalid") == 2
+
+
+def test_an_import_killed_before_its_switch_is_never_indexed_and_is_swept(tmp_path):
+    from rplat.data import source_ingest
+
+    raw = tmp_path / "raw"
+    written = write_sessions([ep(), ep()], target(raw), PROV, nominal_hz=HZ)  # moved in, never committed
+    lock = source_ingest._OPEN.pop(written[0].import_id)[0]
+    lock.release()  # the process died: the OS drops its lock, nothing else runs
+    idx = Index(tmp_path / "idx")
+    assert idx.rebuild(raw) == [] and idx.sessions() == []
+    assert mcaps(raw) == [] and everything(raw) == []
+    assert idx.swept == [f"swept uncommitted import {written[0].import_id}: 2 raw file(s) removed"]
 
 
 def test_the_command_flags_failing_episodes_in_the_same_step(tmp_path, monkeypatch):
@@ -514,8 +537,7 @@ def test_a_rollout_copy_reads_back_as_frames_with_its_lineage(tmp_path, kind):
         assert {f.control_source for f in back} == {"policy"} and {f.takeover_phase for f in back} == {"autonomous"}
     # a second generation reads the copy again
     idx = Index(tmp_path / "out_idx")
-    for w in written:
-        index_and_gate(w, idx)
+    index_and_gate_all(written, idx)
     again = list((cls(tmp_path / "out", tmp_path / "out_idx")).episodes(9))
     assert len(again) == 2
 

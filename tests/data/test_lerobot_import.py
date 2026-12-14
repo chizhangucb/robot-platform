@@ -448,7 +448,7 @@ def test_imported_sessions_go_through_the_dataset_checks_like_captured_ones(tmp_
     """No bypass: a failed episode is dropped by the integrity step and refused when added by hand."""
     from dataset_helpers import World
     from rplat.data.revision import RevisionRefused, add_episodes
-    from rplat.data.source_ingest import Target, index_and_gate, write_sessions
+    from rplat.data.source_ingest import Target, index_and_gate_all, write_sessions
 
     good = write_dataset(tmp_path / "good", episodes=2, frames=60)
     bad = write_dataset(tmp_path / "bad", episodes=1, frames=60)
@@ -460,8 +460,8 @@ def test_imported_sessions_go_through_the_dataset_checks_like_captured_ones(tmp_
         t = Target(w.ws or "ws_000000000000000b", "sta_00000000000000aa", "snap_00000000000000aa", "ab" * 32,
                    tmp_path / "world" / "raw")
         w.ws = t.workspace_id
-        for r in map(lambda x: index_and_gate(x, w.index), write_sessions(src.episodes(9), t, src.provenance(),
-                                                                          nominal_hz=src.fps)):
+        for r in index_and_gate_all(write_sessions(src.episodes(9), t, src.provenance(), nominal_hz=src.fps),
+                                    w.index):
             assert r.gate_passed == (name == "good")  # the bad one really fails the gate
             ids.setdefault(name, []).append((r.written.session_id, r.written.episode_ids[0], r.written.path))
             w.ds.paths[r.written.session_id] = r.written.path

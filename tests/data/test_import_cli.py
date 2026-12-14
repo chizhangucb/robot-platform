@@ -101,7 +101,8 @@ def test_the_same_revision_is_not_imported_twice(ds, home):
 def test_unknown_licence_is_reported_as_unknown_and_no_export(tmp_path, home):
     root = write_dataset(tmp_path / "nolic", episodes=1, frames=20, license=None)
     code, out = run("import", "lerobot", str(root))
-    assert code == 0 and "licence unknown" in out and "no export is ever allowed" in out
+    assert code == 0 and "licence unknown (from none)" in out
+    assert "no export is allowed until a workspace admin labels the licence" in out and "ever" not in out
     (ep,) = Index(home / "index").episodes()
     assert ep.rights.license is None and ep.allowed_exports == ()
 

@@ -74,98 +74,117 @@ def register(app: typer.Typer) -> None:
         """Import a LeRobot dataset as sessions. Each session goes through the integrity gate; an episode a failed
         check names is flagged invalid in the index. Exit 0 when every session passed, 1 when any failed, 2 when
         the dataset or the fetch is refused. No code from the dataset is ever run, and no video is read."""
-        from rplat.adapters.data_source.lerobot_import import (
-            FetchRefused,
-            ImportRefused,
-            LeRobotImport,
-            fetch_dataset,
-        )
+        from rplat.adapters.data_source.lerobot_import import FetchRefused, fetch_dataset
         from rplat.config import Config
-        from rplat.data.index import Index
-        from rplat.data.source_ingest import (
-            SinkRefused,
-            Target,
-            index_and_gate_all,
-            validate_episodes,
-            write_sessions,
-        )
-        from rplat.platform import Platform
-        from rplat.station.snapshot import LOCAL_WORKSPACE_ID
-
-        def refuse(msg: str) -> "typer.Exit":
-            typer.echo(f"refused: {msg}", err=True)
-            return typer.Exit(2)
 
         cfg = Config.load()
-        origin, rev, fetched = None, None, None
+        fetched = None
         path = Path(source).expanduser()
         if path.is_dir():
-            root = path
+            root, origin, rev = path, None, None
         elif HUB_REPO.match(source) and not source.startswith((".", "/", "~")):
             try:
                 fetched = fetch_dataset(source, cfg.home / "imports", revision=revision, max_bytes=max_mb * MB)
             except FetchRefused as e:
-                raise refuse(str(e)) from None
+                raise _refuse(str(e)) from None
             except Exception as e:  # noqa: BLE001 - a network failure is a refusal with its reason, never a traceback
-                raise refuse(f"could not read the hub: {type(e).__name__}: {e}") from None
+                raise _refuse(f"could not read the hub: {type(e).__name__}: {e}") from None
             root, origin, rev = fetched.root, f"hf:{source}", fetched.commit
         else:
-            raise refuse(f"{source!r} is neither a dataset folder nor a hub dataset id (org/name)")
+            raise _refuse(f"{source!r} is neither a dataset folder nor a hub dataset id (org/name)")
         try:
-            src = LeRobotImport(root, origin=origin, revision=rev, role=role, source=episode_source, units=units,
-                                joints=[j.strip() for j in joints.split(",")] if joints else None, skip_bad=skip_bad)
-            prov = src.provenance()
-            eps = list(src.episodes(limit))
-        except ImportRefused as e:
-            raise refuse("the dataset cannot be imported: " + "; ".join(e.reasons)) from None
-        if not eps:
-            raise refuse("no episodes to import")
-        try:
-            validate_episodes(eps)  # everything is checked before a station, a snapshot or a byte is written
-        except SinkRefused as e:
-            raise refuse(str(e)) from None
-        platform = Platform(cfg)
-        idx = Index(index or cfg.home / "index")
-        before = _already(idx, src.origin, src.revision)
-        if before and not reimport:
-            raise refuse(f"{src.origin}@{src.revision[:19]} is already imported ({len(before)} sessions, e.g. "
-                         f"{before[0]}); pass --reimport to import it again")
-        ws = workspace or LOCAL_WORKSPACE_ID
-        station, snap = _station_for(platform, ws, src.origin, src.revision, role, src.joints, src.fps,
-                                  prov["units"])
-        target = Target(workspace_id=ws, station_id=station.id, snapshot_id=snap.id, snapshot_digest=snap.digest,
-                        raw_dir=raw_dir or cfg.home / "sessions")
-        t0 = time.perf_counter()
-        try:
-            written = write_sessions(eps, target, prov, nominal_hz=src.fps, group=group)
-        except (SinkRefused, ValueError) as e:
-            raise refuse(str(e)) from None
-        t_write = time.perf_counter() - t0
-        try:
-            results = index_and_gate_all(written, idx, meta=platform.meta)  # all or nothing, interrupts included
-        except Exception as e:  # noqa: BLE001 - the raw files are already removed; say why
-            raise refuse(f"nothing was imported: {type(e).__name__}: {e}") from None
-        took = time.perf_counter() - t0
-        data_s = sum(w.data_seconds for w in written)
-        failed = [r for r in results if not r.gate_passed]
-        out = {"origin": src.origin, "revision": src.revision, "license": src.license or "unknown",
-               "license_source": src.license_source, "units": prov["units"], "units_basis": prov["units_basis"],
-               "source": prov["source"], "source_basis": prov["source_basis"], "warnings": prov["warnings"],
-               "license_conflict": prov["license_conflict"],
-               "imported_at_ns": written and _imported_at(written[0].path),
-               "episodes_imported": sum(len(w.episode_ids) for w in written),
-               "episodes_refused": prov["refused_episodes"], "not_imported": prov["not_imported"]["video_or_image_features"],
-               "fetched_bytes": fetched.bytes if fetched else 0, "data_seconds": data_s, "import_seconds": took,
-               "write_seconds": t_write, "rate_x_real_time": data_s / took if took else None,
-               "sessions": [{"session_id": r.written.session_id, "episodes": list(r.written.episode_ids),
-                             "frames": r.written.frames, "gate": "pass" if r.gate_passed else "fail",
-                             "failed_checks": list(r.failed_checks), "flagged_invalid": list(r.flagged),
-                             "raw": str(r.written.path)} for r in results]}
-        emit(out, wants_json(ctx, as_json), _render(out, fetched))
-        if failed:
-            raise typer.Exit(1)
+            _import(ctx, cfg, root, origin, rev, fetched, group=group, limit=limit, role=role,
+                    episode_source=episode_source, units=units, joints=joints, skip_bad=skip_bad, reimport=reimport,
+                    workspace=workspace, as_json=as_json, index=index, raw_dir=raw_dir)
+        finally:
+            if fetched is not None:  # no cache: the download is never reused, refused or not (its hashes are recorded)
+                _remove_download(fetched.root, cfg.home / "imports")
 
     app.add_typer(grp, name="import")
+
+
+def _refuse(msg: str) -> "typer.Exit":
+    typer.echo(f"refused: {msg}", err=True)
+    return typer.Exit(2)
+
+
+def _remove_download(root: Path, imports: Path) -> None:
+    """Remove a hub download, only ever inside ``<home>/imports``."""
+    import shutil
+
+    root, imports = Path(root).resolve(), Path(imports).resolve()
+    if imports in root.parents:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def _import(ctx: Any, cfg: Any, root: Path, origin: str | None, rev: str | None, fetched: Any, *, group: str,
+            limit: int, role: str, episode_source: str | None, units: str | None, joints: str | None, skip_bad: bool,
+            reimport: bool, workspace: str | None, as_json: bool, index: Path | None, raw_dir: Path | None) -> None:
+    from rplat.adapters.data_source.lerobot_import import ImportRefused, LeRobotImport
+    from rplat.data.index import Index
+    from rplat.data.source_ingest import SinkRefused, Target, import_sessions, validate_episodes
+    from rplat.platform import Platform
+    from rplat.station.snapshot import LOCAL_WORKSPACE_ID
+
+    try:
+        src = LeRobotImport(root, origin=origin, revision=rev, role=role, source=episode_source, units=units,
+                            joints=[j.strip() for j in joints.split(",")] if joints else None, skip_bad=skip_bad)
+        prov = src.provenance()
+        eps = list(src.episodes(limit))
+    except ImportRefused as e:
+        raise _refuse("the dataset cannot be imported: " + "; ".join(e.reasons)) from None
+    if not eps:
+        raise _refuse("no episodes to import")
+    try:
+        validate_episodes(eps)  # everything is checked before a station, a snapshot or a byte is written
+    except SinkRefused as e:
+        raise _refuse(str(e)) from None
+    platform = Platform(cfg)
+    idx = Index(index or cfg.home / "index")
+    before = _already(idx, src.origin, src.revision)
+    if before and not reimport:
+        raise _refuse(f"{src.origin}@{src.revision[:19]} is already imported ({len(before)} sessions, e.g. "
+                      f"{before[0]}); pass --reimport to import it again")
+    ws = workspace or LOCAL_WORKSPACE_ID
+    station, snap = _station_for(platform, ws, src.origin, src.revision, role, src.joints, src.fps, prov["units"])
+    target = Target(workspace_id=ws, station_id=station.id, snapshot_id=snap.id, snapshot_digest=snap.digest,
+                    raw_dir=raw_dir or cfg.home / "sessions")
+    swept: list[str] = []
+    t0 = time.perf_counter()
+    try:
+        results = import_sessions(eps, target, prov, idx, nominal_hz=src.fps, group=group, meta=platform.meta,
+                                  report=swept)  # committed by one index switch, or not at all
+    except KeyboardInterrupt:
+        new = sorted(set(_already(idx, src.origin, src.revision)) - set(before))  # the index says, not a flag
+        typer.echo(f"interrupted after the import was committed: {len(new)} sessions are in the index" if new else
+                   "interrupted: nothing was imported (what was written is removed, now or by the next import or "
+                   "rebuild)", err=True)
+        raise typer.Exit(130) from None
+    except (SinkRefused, ValueError) as e:
+        raise _refuse(f"nothing was imported: {e}") from None
+    except Exception as e:  # noqa: BLE001 - nothing of this import is left (or the next import sweeps it); say why
+        raise _refuse(f"nothing was imported: {type(e).__name__}: {e}") from None
+    took = time.perf_counter() - t0
+    written = [r.written for r in results]
+    data_s = sum(w.data_seconds for w in written)
+    failed = [r for r in results if not r.gate_passed]
+    out = {"origin": src.origin, "revision": src.revision, "license": src.license or "unknown",
+           "license_source": src.license_source, "license_stated": prov["license_stated"],
+           "units": prov["units"], "units_basis": prov["units_basis"],
+           "source": prov["source"], "source_basis": prov["source_basis"], "warnings": prov["warnings"],
+           "license_conflict": prov["license_conflict"], "swept": swept,
+           "imported_at_ns": written and _imported_at(written[0].path),
+           "episodes_imported": sum(len(w.episode_ids) for w in written),
+           "episodes_refused": prov["refused_episodes"], "not_imported": prov["not_imported"]["video_or_image_features"],
+           "fetched_bytes": fetched.bytes if fetched else 0, "data_seconds": data_s, "import_seconds": took,
+           "rate_x_real_time": data_s / took if took else None,
+           "sessions": [{"session_id": r.written.session_id, "episodes": list(r.written.episode_ids),
+                         "frames": r.written.frames, "gate": "pass" if r.gate_passed else "fail",
+                         "failed_checks": list(r.failed_checks), "flagged_invalid": list(r.flagged),
+                         "raw": str(r.written.path)} for r in results]}
+    emit(out, wants_json(ctx, as_json), _render(out, fetched))
+    if failed:
+        raise typer.Exit(1)
 
 
 def _imported_at(path: Path) -> int | None:
@@ -179,11 +198,14 @@ def _imported_at(path: Path) -> int | None:
 
 def _render(d: dict, fetched: Any) -> str:
     when = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime((d["imported_at_ns"] or 0) / 1e9))
-    lines = [f"imported {d['episodes_imported']} episodes as {len(d['sessions'])} sessions from {d['origin']}",
+    lines = [*(f"  {x}" for x in d["swept"]),
+             f"imported {d['episodes_imported']} episodes as {len(d['sessions'])} sessions from {d['origin']}",
              f"  revision {d['revision']}",
              f"  licence {d['license']} (from {d['license_source']})  imported {when}",
              "  rights: " + ("recorded; no export is allowed until a person labels one"
-                             if d["license"] != "unknown" else "licence UNKNOWN, recorded as such: no export is ever allowed")]
+                             if d["license"] != "unknown" else
+                             "licence UNKNOWN, recorded as such: no export is allowed until a workspace admin labels "
+                             "the licence and then an export (ADR 0015)")]
     lines.append(f"  source {d['source']} ({d['source_basis']})")
     lines.append(f"  units {d['units']} ({d['units_basis']})")
     for w in d["warnings"]:

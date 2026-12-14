@@ -7,12 +7,18 @@ and give the same rows (event and stream ids are derived, ADR 0009). What people
 a rebuild leaves alone, and ``episodes()`` lays them over the rebuilt rows.
 
 Each table row keeps a few columns to query by and ``record_json``, the whole schema record, so reading back is
-lossless. A table is replaced as a whole file (write, fsync, rename), and a lock file keeps two writers apart.
+lossless. The tables are published as generations: ``manifest.json`` names the file of each table, a change writes
+new files under new names and switches the manifest with one rename, so a reader sees one generation or the next,
+never a mix, and a crash at any point leaves the last one whole (rows and their labels go in together). A lock file
+keeps two writers apart.
 """
 from __future__ import annotations
 
 import fcntl
+import json
 import os
+import re
+import secrets
 import time
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -24,6 +30,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from rplat.data.import_journal import fsync_dir
 from rplat.data.session import (
     COMMITS,
     WRITE_TIMES,
@@ -53,6 +60,9 @@ TABLES = ("session", "episode", "stream", "event", "label")
 RAW_TABLES = ("session", "episode", "stream", "event")  # rebuilt from the raw files
 SINGLE_LABELS = ("outcome", "failure_label", "judge_id")  # the latest one wins
 MULTI_LABELS = ("label", "validity_flag", "allowed_export")  # each one adds
+MANIFEST = "manifest.json"  # names the file of each table in the current generation
+_TABLE_FILE = re.compile(r"^(session|episode|stream|event|label)(-[0-9a-f]+)?\.parquet$")
+_READ_TRIES = 50  # a read that keeps meeting a switch starts again, this many times at most
 RIGHTS_LABELS = ("license",)  # a person's decision about the licence (ADR 0015): the latest wins, a member is required
 
 _S, _I = pa.string(), pa.int64()
@@ -95,12 +105,16 @@ LICENSE_CONFLICT = "license_conflict"  # in ``Rights.restrictions``: the sources
 BASIS_CAPTURE = "station_capture"  # a carried claim whose origin was captured here: no licence is needed to carry it
 
 
-def _csv(v: object) -> tuple[str, ...]:
+def _csv(v: object) -> tuple[tuple[str, ...], bool]:
+    """(the restrictions a claim names, whether any part of it is not a restriction name). Nothing unreadable is
+    dropped: it is kept as text and makes the licence unknown."""
+    if v is None:
+        return (), False
     if isinstance(v, str):
-        return tuple(x for x in v.split(",") if x)
+        return tuple(x for x in v.split(",") if x), False
     if isinstance(v, (list, tuple)):
-        return tuple(x for x in v if isinstance(x, str) and x)
-    return ()
+        return tuple(x if isinstance(x, str) else repr(x) for x in v if x != ""), any(not isinstance(x, str) for x in v)
+    return (repr(v),), True
 
 
 def rights_claim(r: Rights, origin: str = "", revision: str = "") -> dict[str, str]:
@@ -132,13 +146,17 @@ def claimed_rights(data: dict[str, Any], episode_id: str | None = None) -> Right
     record). A claim that names no licence at all is unknown. Only a claim carried from data captured here
     (``basis`` station_capture) may have no licence."""
     prov, owner = data.get("provenance"), data.get("owner")
-    entries = [e.get("rights") if isinstance(e.get("rights"), dict) else {} for e in data.get("episodes", [])
-               if isinstance(e, dict)]
+    listed = data.get("episodes", [])
+    odd = not isinstance(listed, list) or any(not isinstance(e, dict) for e in listed)  # unreadable: unknown
+    entries = [e.get("rights") if isinstance(e.get("rights"), dict) else {} for e in
+               (listed if isinstance(listed, list) else []) if isinstance(e, dict)]
     claims = [clean_license(data["license"])] if "license" in data else []
-    captured = bool(entries)
-    restrictions = list(_csv(data.get("restrictions")))
+    captured = bool(entries) and not odd
+    batch, bad = _csv(data.get("restrictions"))
+    restrictions, odd = list(batch), odd or bad
     for entry in entries:  # the session is the unit: every episode in it counts, the most restrictive claim wins
-        restrictions += _csv(entry.get("restrictions"))
+        more, bad = _csv(entry.get("restrictions"))
+        restrictions, odd = restrictions + list(more), odd or bad
         if entry.get("basis") == BASIS_CAPTURE:
             continue
         captured = False
@@ -148,6 +166,8 @@ def claimed_rights(data: dict[str, Any], episode_id: str | None = None) -> Right
     lic = next(iter(clear)) if claims and None not in claims and len(clear) == 1 else None
     if len(clear) > 1 and None not in claims:
         restrictions.append(LICENSE_CONFLICT)
+    if odd:
+        lic = None
     if lic is None and not (captured and not claims):
         restrictions.append(LICENSE_UNKNOWN)
     return Rights(provenance=prov if isinstance(prov, str) and prov else "import_unrecorded",
@@ -173,6 +193,10 @@ def exports_blocked(ep: Episode) -> bool:
 def _dt(ns: int) -> datetime:
     """A time derived from the file, never from the clock, so a rebuild gives the same record."""
     return datetime.fromtimestamp(ns / 1e9, tz=timezone.utc)
+
+
+class IndexCorrupt(SessionError):
+    """The index manifest cannot be read. Nothing is guessed: fix or rebuild the index."""
 
 
 class RebuildError(SessionError):
@@ -285,39 +309,112 @@ class Index:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.incomplete_imports: dict[str, str] = {}  # session id -> why the last rebuild left it out
+        self.swept: list[str] = []  # what the last rebuild swept or rolled forward, one line per import
+        self._depth = 0  # how deep this object holds the writer lock
 
     # ---------------------------------------------------------------- tables
 
+    def _manifest(self) -> dict[str, str]:
+        """Table -> file name of the current generation. An index written before generations has no manifest:
+        its ``<table>.parquet`` files are the current generation."""
+        try:
+            doc = json.loads((self.root / MANIFEST).read_bytes())
+        except FileNotFoundError:
+            return {t: f"{t}.parquet" for t in TABLES if (self.root / f"{t}.parquet").exists()}
+        except (OSError, ValueError) as e:
+            raise IndexCorrupt(f"{self.root / MANIFEST} cannot be read ({type(e).__name__})") from None
+        tables = doc.get("tables") if isinstance(doc, dict) else None
+        if not (isinstance(tables, dict) and set(tables) <= set(TABLES)
+                and all(isinstance(v, str) and _TABLE_FILE.match(v) for v in tables.values())):
+            raise IndexCorrupt(f"{self.root / MANIFEST} is not an index manifest")
+        return dict(tables)
+
+    def table_path(self, table: str) -> Path | None:
+        """The file that holds ``table`` in the current generation, None while it has no rows yet."""
+        name = self._manifest().get(table)
+        return self.root / name if name else None
+
     def _path(self, table: str) -> Path:
-        return self.root / f"{table}.parquet"
+        """The current file of ``table`` (where it would go, while it has none)."""
+        return self.table_path(table) or self.root / f"{table}.parquet"
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
-        with open(self.root / ".lock", "a") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
+        """The writer lock. Reentrant within this object, so a step that already holds it can call one that takes it."""
+        if self._depth:
+            self._depth += 1
             try:
                 yield
             finally:
+                self._depth -= 1
+            return
+        with open(self.root / ".lock", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self._depth = 1
+            try:
+                yield
+            finally:
+                self._depth = 0
                 fcntl.flock(f, fcntl.LOCK_UN)
 
+    def snapshot(self, tables: Sequence[str] = TABLES) -> dict[str, list[dict[str, Any]]]:
+        """The rows of ``tables``, all from one generation: never one table from before a switch and one after."""
+        for _ in range(_READ_TRIES):
+            man = self._manifest()
+            try:
+                return {t: (pq.read_table(self.root / man[t], schema=_SCHEMAS[t]).to_pylist() if t in man else [])
+                        for t in tables}
+            except FileNotFoundError:
+                continue  # a writer switched and removed the old files meanwhile: read the new generation
+        raise IndexCorrupt(f"{self.root}: the index kept changing while it was read; try again")
+
     def rows(self, table: str) -> list[dict[str, Any]]:
-        p = self._path(table)
-        return pq.read_table(p, schema=_SCHEMAS[table]).to_pylist() if p.exists() else []
-
-    def _stage(self, table: str, rows: Sequence[dict[str, Any]]) -> Path:
-        tmp = self._path(table).with_suffix(".parquet.tmp")
-        pq.write_table(pa.Table.from_pylist(list(rows), schema=_SCHEMAS[table]), tmp, compression="zstd")
-        with open(tmp, "rb") as f:
-            os.fsync(f.fileno())
-        return tmp
-
-    def _write(self, table: str, rows: Sequence[dict[str, Any]]) -> None:
-        os.replace(self._stage(table, rows), self._path(table))
+        return self.snapshot((table,))[table]
 
     def table(self, name: str) -> pa.Table:
         """One table as a pyarrow table, for queries."""
-        p = self._path(name)
-        return pq.read_table(p) if p.exists() else _SCHEMAS[name].empty_table()
+        for _ in range(_READ_TRIES):
+            path = self.table_path(name)
+            if path is None:
+                return _SCHEMAS[name].empty_table()
+            try:
+                return pq.read_table(path)
+            except FileNotFoundError:
+                continue
+        raise IndexCorrupt(f"{self.root}: the index kept changing while it was read; try again")
+
+    def _commit(self, changes: dict[str, Sequence[dict[str, Any]]]) -> None:
+        """Publish a new generation: the tables in ``changes`` replaced, the rest as they are. Each new table goes in
+        a file of its own name and is fsynced; then one rename of the manifest switches every table at once (the
+        commit point). Files no generation names any more are removed after. The caller holds the lock."""
+        assert self._depth, "the index lock is held by the caller"
+        man = self._manifest()
+        gen = f"{time.time_ns():x}{secrets.token_hex(4)}"
+        for table, rows in changes.items():
+            name = f"{table}-{gen}.parquet"
+            path = self.root / name
+            pq.write_table(pa.Table.from_pylist(list(rows), schema=_SCHEMAS[table]), path, compression="zstd")
+            with open(path, "rb") as f:
+                os.fsync(f.fileno())
+            man[table] = name
+        tmp = self.root / f"{MANIFEST}.tmp"
+        with open(tmp, "wb") as f:
+            f.write(json.dumps({"format": 1, "generation": gen, "tables": man}, sort_keys=True).encode())
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.root / MANIFEST)  # the commit point: readers see the old generation or this one
+        fsync_dir(self.root)
+        self._collect(man)
+
+    def _collect(self, man: dict[str, str]) -> None:
+        keep = set(man.values())
+        for p in self.root.iterdir():
+            if (_TABLE_FILE.match(p.name) and p.name not in keep) or p.name.endswith(".parquet.tmp"):
+                p.unlink(missing_ok=True)
+
+    def _write(self, table: str, rows: Sequence[dict[str, Any]]) -> None:
+        with self._locked():
+            self._commit({table: rows})
 
     # ---------------------------------------------------------------- ingest
 
@@ -328,36 +425,45 @@ class Index:
         built = self._prepare(Path(raw_path), raw_log_key)
         if built.recovery is not None and meta is not None:
             meta.put(built.recovery.derivation)
-        self._replace([built])
+        self.publish([built])
         return built
 
     def ingest_many(self, raw_paths: Sequence[str | Path], *, invalid: Iterable[str] = (), meta: Any = None) -> list[Built]:
-        """Index several raw files in one step: every file is read first, then all rows (and the ``invalid``
-        validity labels for the named episodes) are put in place together, so a failure or an interrupt leaves the
-        index as it was. This is how an import is committed."""
+        """Index several raw files in one generation: every file is read first, then all rows and the ``invalid``
+        validity labels for the named episodes are switched in together, so a failure or an interrupt at any point
+        leaves the index as it was."""
         builts = [self._prepare(Path(p)) for p in raw_paths]
-        bad = set(invalid) - {e.id for b in builts for e in b.episodes}
-        if bad:
-            raise KeyError(f"no such episodes among the files: {sorted(bad)}")
         if meta is not None:
             for b in builts:
                 if b.recovery is not None:
                     meta.put(b.recovery.derivation)
+        self.publish(builts, invalid=invalid)
+        return builts
+
+    def publish(self, builts: Sequence[Built], *, invalid: Iterable[str] = (),
+                check: Any = None) -> None:
+        """Put the rows of ``builts`` (replacing those sessions) and an ``invalid`` validity label for each episode
+        named in ``invalid`` in one new generation. ``check`` runs under the lock right before the switch; an
+        exception from it switches nothing."""
+        invalid = set(invalid)
+        bad = invalid - {e.id for b in builts for e in b.episodes}
+        if bad:
+            raise KeyError(f"no such episodes among the files: {sorted(bad)}")
         ids = {b.session.id for b in builts}
         new = [self._rows(b) for b in builts]
-        flags = [{"workspace_id": e.workspace_id, "session_id": e.session_id, "episode_id": e.id,
-                  "key": "validity_flag", "value": "invalid", "member_id": None, "time_ns": time.time_ns()}
-                 for b in builts for e in b.episodes if e.id in set(invalid)]
         with self._locked():
-            staged = {}
-            for table in RAW_TABLES:
-                keep = [r for r in self.rows(table) if r["session_id"] not in ids]
-                staged[table] = self._stage(table, [*keep, *(r for n in new for r in n[table])])
+            if check is not None:
+                check()
+            cur = self.snapshot()
+            changes: dict[str, list[dict[str, Any]]] = {
+                t: [*(r for r in cur[t] if r["session_id"] not in ids), *(r for n in new for r in n[t])]
+                for t in RAW_TABLES}
+            have = {(x["episode_id"], x["value"]) for x in cur["label"] if x["key"] == "validity_flag"}
+            flags = [_invalid_row(e) for b in builts for e in b.episodes
+                     if e.id in invalid and (e.id, "invalid") not in have]
             if flags:
-                staged["label"] = self._stage("label", [*self.rows("label"), *flags])
-            for table, tmp in staged.items():
-                os.replace(tmp, self._path(table))
-        return builts
+                changes["label"] = [*cur["label"], *flags]
+            self._commit(changes)
 
     def _prepare(self, raw_path: Path, raw_log_key: str | None = None) -> Built:
         """Read one raw file into records. Writes the recovered copy of an unsealed file, never the index."""
@@ -397,65 +503,65 @@ class Index:
                        "log_time_ns": e.log_time_ns, "record_json": rec(e)} for e in built.events],
         }
 
-    def _replace(self, builts: Sequence[Built], *, everything: bool = False) -> None:
-        """Put the rows of ``builts`` in the four tables, replacing those sessions (or, with ``everything``, all
-        rows). Every new table file is written and fsynced before any is renamed into place."""
-        ids = {b.session.id for b in builts}
-        new = [self._rows(b) for b in builts]
-        with self._locked():
-            staged = {}
-            for table in RAW_TABLES:
-                keep = [] if everything else [r for r in self.rows(table) if r["session_id"] not in ids]
-                staged[table] = self._stage(table, [*keep, *(r for n in new for r in n[table])])
-            for table, tmp in staged.items():
-                os.replace(tmp, self._path(table))
-
     def rebuild(self, raw_dir: str | Path, *, meta: Any = None) -> list[str]:
         """Replace the four rebuilt tables with what every raw file in ``raw_dir`` gives. Labels are kept. Returns
         the session ids. A recovered copy (``*.recovered.mcap``) is never indexed on its own: its original is.
 
         All or nothing: every file is read first, and one that cannot be read fails the whole rebuild with
-        ``RebuildError`` naming each bad file, leaving the old index exactly as it was."""
-        files = sorted(p for p in Path(raw_dir).glob("*.mcap") if not p.name.endswith(".recovered.mcap"))
-        builts, bad = [], {}
-        for p in files:
-            try:
-                builts.append(self._prepare(p))
-            except Exception as e:  # noqa: BLE001 - report every bad file, whatever is wrong with it
-                bad[p.name] = f"{type(e).__name__}: {e}"
-        seen: dict[str, tuple[str, Built]] = {}
-        unique = []
-        paths: dict[str, Path] = {}
-        for p, b in zip((f for f in files if f.name not in bad), builts):
-            sid = b.session.id
-            if sid in seen:
-                other, first = seen[sid]
-                if first.session.raw_sha256 != b.session.raw_sha256:
-                    bad[p.name] = f"session {sid} is also in {other} with different bytes"
-                    bad.setdefault(other, f"session {sid} is also in {p.name} with different bytes")
-                continue  # the same file twice: one session, as ingest would leave it
-            seen[sid] = (p.name, b)
-            paths[sid] = p
-            unique.append(b)
-        builts = unique
-        if bad:
-            raise RebuildError(bad)
-        builts, self.incomplete_imports = _complete_imports(builts)
-        flags = self._gate_imports(builts, paths)
-        if meta is not None:
+        ``RebuildError`` naming each bad file, leaving the old index exactly as it was.
+
+        Imports (ADR 0015). Only a committed import is indexed: its index switch landed (its sessions are in the
+        current index) or its raw journal says committed, and every session it names is there with the bytes it
+        committed. Its failing episodes get their ``invalid`` labels in the same generation as the episodes. An
+        import that is not committed is never indexed; once nothing runs it any more, it is swept after the switch
+        (``swept`` has a line for each). Why each session was left out is in ``incomplete_imports``."""
+        from rplat.data.import_journal import sweep
+
+        raw = Path(raw_dir)
+        with self._locked():  # an import publishing meanwhile waits: what is published cannot move under the decision
+            files = sorted(p for p in raw.glob("*.mcap") if not p.name.endswith(".recovered.mcap"))
+            builts, bad = [], {}
+            for p in files:
+                try:
+                    builts.append(self._prepare(p))
+                except Exception as e:  # noqa: BLE001 - report every bad file, whatever is wrong with it
+                    bad[p.name] = f"{type(e).__name__}: {e}"
+            seen: dict[str, tuple[str, Built]] = {}
+            unique = []
+            paths: dict[str, Path] = {}
+            for p, b in zip((f for f in files if f.name not in bad), builts):
+                sid = b.session.id
+                if sid in seen:
+                    other, first = seen[sid]
+                    if first.session.raw_sha256 != b.session.raw_sha256:
+                        bad[p.name] = f"session {sid} is also in {other} with different bytes"
+                        bad.setdefault(other, f"session {sid} is also in {p.name} with different bytes")
+                    continue  # the same file twice: one session, as ingest would leave it
+                seen[sid] = (p.name, b)
+                paths[sid] = p
+                unique.append(b)
+            if bad:
+                raise RebuildError(bad)
+            published = {r["session_id"] for r in self.rows("session")}
+            builts, self.incomplete_imports, leftovers = _committed_imports(unique, raw, published)
+            flags = self._gate_imports(builts, paths)
+            if meta is not None:
+                for b in builts:
+                    if b.recovery is not None:
+                        meta.put(b.recovery.derivation)
+            changes: dict[str, list[dict[str, Any]]] = {t: [] for t in RAW_TABLES}
             for b in builts:
-                if b.recovery is not None:
-                    meta.put(b.recovery.derivation)
-        self._replace(builts, everything=True)
-        if flags:
-            with self._locked():
-                self._write("label", [*self.rows("label"), *flags])
+                for t, rows in self._rows(b).items():
+                    changes[t] += rows
+            if flags:
+                changes["label"] = [*self.rows("label"), *flags]
+            self._commit(changes)  # episodes and their invalid labels switch in together
+            self.swept = sweep(raw, self, extra_files=leftovers).lines
         return [b.session.id for b in builts]
 
     def _gate_imports(self, builts: Sequence[Built], paths: dict[str, Path]) -> list[dict[str, Any]]:
         """Validity labels for the episodes of imported sessions that fail the integrity gate and are not yet
-        flagged. An import flags them when it commits; this makes a rebuild give the same answer even when the
-        import was killed before it could."""
+        flagged. An import flags them in its commit; this gives a rebuild of a lost index the same answer."""
         from rplat.data.gate import gate_session
 
         have = {(x["episode_id"], x["value"]) for x in self.rows("label") if x["key"] == "validity_flag"}
@@ -464,9 +570,7 @@ class Index:
             if not any(e.type == IMPORT_EVENT for e in b.events):
                 continue
             report = gate_session(paths[b.session.id])
-            out += [{"workspace_id": e.workspace_id, "session_id": e.session_id, "episode_id": e.id,
-                     "key": "validity_flag", "value": "invalid", "member_id": None, "time_ns": time.time_ns()}
-                    for e in b.episodes if report.failed_for(e.id) and (e.id, "invalid") not in have]
+            out += [_invalid_row(e) for e in b.episodes if report.failed_for(e.id) and (e.id, "invalid") not in have]
         return out
 
     # ---------------------------------------------------------------- read
@@ -501,51 +605,56 @@ class Index:
 
     def episodes(self, session_id: str | None = None) -> list[Episode]:
         """Episodes with what people decided laid over what the file recorded."""
-        labels = self.rows("label")
-        out = [_decided(Episode.model_validate_json(r["record_json"]), labels) for r in self.rows("episode")
+        snap = self.snapshot(("episode", "label"))  # one generation: an episode never without its labels
+        out = [_decided(Episode.model_validate_json(r["record_json"]), snap["label"]) for r in snap["episode"]
                if session_id is None or r["session_id"] == session_id]
         return sorted(out, key=lambda e: (e.session_id, e.index))
 
     def episode(self, episode_id: str) -> Episode:
         """One episode, read fresh, with what people decided laid over it."""
-        for r in self.rows("episode"):
+        snap = self.snapshot(("episode", "label"))
+        for r in snap["episode"]:
             if r["episode_id"] == episode_id:
-                return _decided(Episode.model_validate_json(r["record_json"]), self.rows("label"))
+                return _decided(Episode.model_validate_json(r["record_json"]), snap["label"])
         raise KeyError(f"no episode {episode_id} in the index")
 
     # ---------------------------------------------------------------- what people decide
 
     def add_label(self, episode_id: str, key: str, value: str, *, member_id: str | None = None,
-                  time_ns: int | None = None) -> None:
+                  time_ns: int | None = None, meta: Any = None) -> None:
         """Record a decision about an episode. Keys: outcome, failure_label, judge_id (the latest wins) and
         label, validity_flag, allowed_export (each adds). ``license`` is a person's decision about the rights of an
-        episode with no clear licence (needs ``member_id``; the latest one wins and clears ``license_unknown``): the
-        raw file keeps what the import claimed, the index holds what was decided, who decided it and when
-        (ADR 0015). The raw file is never touched."""
+        episode with no clear licence: the latest one wins and clears ``license_unknown``. It needs ``member_id``, a
+        live person member of the episode's workspace holding a role in ``RIGHTS_ROLES``, checked in ``meta`` (the
+        workspace member and role store, A13). The raw file keeps what the import claimed, the index holds what was
+        decided, who decided it and when (ADR 0015). The raw file is never touched."""
         if key not in (*SINGLE_LABELS, *MULTI_LABELS, *RIGHTS_LABELS):
             raise ValueError(f"unknown label key {key!r}, expected one of "
                              f"{[*SINGLE_LABELS, *MULTI_LABELS, *RIGHTS_LABELS]}")
         if key == "license":
             if clean_license(value) is None:
-                raise ValueError(f"{value!r} is not a clear licence: a rights decision names one (not 'other' or "
-                                 "'unknown')")
+                raise RightsRefused(f"{value!r} is not a clear licence: a rights decision names one (not 'other' or "
+                                    "'unknown')")
             if not member_id:
-                raise ValueError("a rights decision records who made it: member_id is required")
+                raise RightsRefused("a rights decision records who made it: member_id is required")
         if key == "outcome" and value not in OUTCOMES:
             raise ValueError(f"unknown outcome {value!r}, expected one of {sorted(OUTCOMES)}")
         if key == "validity_flag" and value not in VALIDITY_FLAGS:
             raise ValueError(f"unknown validity flag {value!r}, expected one of {sorted(VALIDITY_FLAGS)}")
-        row = next((r for r in self.rows("episode") if r["episode_id"] == episode_id), None)
-        if row is None:
-            raise KeyError(f"no episode {episode_id} in the index")
-        if key == "allowed_export" and exports_blocked(_decided(Episode.model_validate_json(row["record_json"]),
-                                                                self.rows("label"))):
-            raise ValueError(f"episode {episode_id} has no clear licence (rights unknown): no export is allowed")
-        new = {"workspace_id": row["workspace_id"], "session_id": row["session_id"], "episode_id": episode_id,
-               "key": key, "value": value, "member_id": member_id,
-               "time_ns": time.time_ns() if time_ns is None else time_ns}
-        with self._locked():
-            self._write("label", [*self.rows("label"), new])
+        with self._locked():  # check and write in one step: no switch lands between them
+            snap = self.snapshot(("episode", "label"))
+            row = next((r for r in snap["episode"] if r["episode_id"] == episode_id), None)
+            if row is None:
+                raise KeyError(f"no episode {episode_id} in the index")
+            if key == "license":
+                check_rights_decider(meta, row["workspace_id"], member_id)
+            if key == "allowed_export" and exports_blocked(_decided(Episode.model_validate_json(row["record_json"]),
+                                                                    snap["label"])):
+                raise ValueError(f"episode {episode_id} has no clear licence (rights unknown): no export is allowed")
+            new = {"workspace_id": row["workspace_id"], "session_id": row["session_id"], "episode_id": episode_id,
+                   "key": key, "value": value, "member_id": member_id,
+                   "time_ns": time.time_ns() if time_ns is None else time_ns}
+            self._commit({"label": [*snap["label"], new]})
 
     def set_outcome(self, episode_id: str, outcome: str, *, member_id: str | None = None,
                     judge_id: str | None = None) -> None:
@@ -554,23 +663,120 @@ class Index:
             self.add_label(episode_id, "judge_id", judge_id, member_id=member_id)
 
 
-def _complete_imports(builts: Sequence[Built]) -> tuple[list[Built], dict[str, str]]:
-    """Drop the sessions of an import that did not finish. An import writes ``import_id`` and ``import_sessions``
-    (how many sessions the whole import has) into each session's ``source_import`` event; fewer files than that
-    means a crash or an interrupt left it half done, and none of its sessions is indexed. Returns the sessions
-    kept and, for each one dropped, why."""
-    marks: dict[str, tuple[int, list[Built]]] = {}
-    for b in builts:
-        ev = next((e for e in b.events if e.type == IMPORT_EVENT), None)
-        d = dict(ev.data) if ev is not None else {}
-        if isinstance(d.get("import_id"), str) and isinstance(d.get("import_sessions"), int):
-            marks.setdefault(d["import_id"], (d["import_sessions"], []))[1].append(b)
+class RightsRefused(ValueError):
+    """A licence decision that cannot be recorded: not a clear licence, or not made by a member who may decide."""
+
+
+#: the roles whose holder may decide what an episode's licence is (ADR 0015). A rights decision is a call about the
+#: workspace's legal position, so it sits with the role that governs the workspace (ADR 0012), not with data work.
+RIGHTS_ROLES = frozenset({"admin"})
+
+
+def check_rights_decider(meta: Any, workspace_id: str, member_id: str | None) -> None:
+    """Refuse (``RightsRefused``) unless ``member_id`` is a live person member of ``workspace_id`` whose person holds a
+    role in ``RIGHTS_ROLES``, read through A13's member and role store at one settled version of the workspace's
+    membership. No store, no such workspace, an unknown, removed or agent member, or too little role: refused."""
+    if meta is None:
+        raise RightsRefused(f"no workspace member store to check {member_id!r} against: a rights decision needs one")
+    from rplat.api.auth import Access, NotFound
+    from rplat.store.scope import scoped
+
+    access = Access(meta, None, cache_s=0)
+    store = scoped(meta, workspace_id)
+
+    def read() -> tuple[Any, set[str]]:
+        m = access._member(store, member_id)  # NotFound when missing or removed
+        return m, {r.name for r in access._roles_of_all(store, access._person_of(store, m))}
+
+    try:
+        member, roles = access._settled_read(workspace_id, read)
+    except NotFound:
+        raise RightsRefused(f"member {member_id!r} is not a member of workspace {workspace_id}") from None
+    except KeyError:
+        raise RightsRefused(f"workspace {workspace_id} has no member store record: nobody there can decide rights") \
+            from None
+    if member.kind != "person":
+        raise RightsRefused(f"member {member_id} is an agent: a person decides rights")
+    if not roles & RIGHTS_ROLES:
+        raise RightsRefused(f"member {member_id} holds {sorted(roles) or 'no role'}; deciding rights needs "
+                            f"{' or '.join(sorted(RIGHTS_ROLES))}")
+
+
+def _invalid_row(e: Episode) -> dict[str, Any]:
+    return {"workspace_id": e.workspace_id, "session_id": e.session_id, "episode_id": e.id, "key": "validity_flag",
+            "value": "invalid", "member_id": None, "time_ns": time.time_ns()}
+
+
+def import_of(built: Built) -> tuple[bool, str | None, int | None]:
+    """(is an import, its import id, how many sessions it said it has) from the session's ``source_import`` event."""
+    ev = next((e for e in built.events if e.type == IMPORT_EVENT), None)
+    if ev is None:
+        return False, None, None
+    d = dict(ev.data)
+    iid = d.get("import_id") if isinstance(d.get("import_id"), str) and d.get("import_id") else None
+    n = d.get("import_sessions")
+    return True, iid, n if isinstance(n, int) and not isinstance(n, bool) else None
+
+
+def _committed_imports(builts: Sequence[Built], raw: Path, published: set[str]
+                       ) -> tuple[list[Built], dict[str, str], dict[str, list[str]]]:
+    """Keep captured sessions and the sessions of committed, complete imports. Returns what is kept, why each
+    other session was left out, and the raw file names of each import that is not committed (to be swept)."""
+    from rplat.data.import_journal import COMMITTED, JournalError, read_journal
+
+    by_import: dict[str, list[Built]] = {}
+    keep: list[Built] = []
     drop: dict[str, str] = {}
-    for iid, (want, have) in marks.items():
-        if len(have) != want:
+    for b in builts:
+        is_import, iid, _ = import_of(b)
+        if not is_import:
+            keep.append(b)
+        elif iid is None:  # written before imports had ids: only what an index already listed
+            if b.session.id in published:
+                keep.append(b)
+            else:
+                drop[b.session.id] = "an import with no import id that no index listed: not indexed, left in place"
+        else:
+            by_import.setdefault(iid, []).append(b)
+    leftovers: dict[str, list[str]] = {}
+    for iid, have in sorted(by_import.items()):
+        try:
+            j = read_journal(raw, iid)
+        except JournalError as e:
+            j, unreadable = None, str(e)
+        else:
+            unreadable = None
+        committed = (j is not None and j.state == COMMITTED) or any(b.session.id in published for b in have)
+        if not committed:
+            why = unreadable or f"import {iid} is not committed (in flight, or stopped before its index switch)"
             for b in have:
-                drop[b.session.id] = f"import {iid} is incomplete: {len(have)} of {want} sessions found"
-    return [b for b in builts if b.session.id not in drop], drop
+                drop[b.session.id] = why
+            if unreadable is None:
+                leftovers[iid] = [Path(b.session.raw_log_key or "").name for b in have]
+            continue
+        found = {b.session.id: b for b in have}
+        problem = None
+        if j is not None:
+            want = set(j.files)
+            if not want >= set(found):
+                problem = f"import {iid}: {', '.join(sorted(set(found) - want))} not named by its journal"
+            elif want != set(found):
+                problem = f"import {iid} is incomplete: {len(found)} of {len(want)} sessions found"
+            elif j.state == COMMITTED:
+                changed = sorted(s for s, b in found.items() if j.sha256.get(s) != b.session.raw_sha256)
+                if changed:
+                    problem = f"import {iid}: {', '.join(changed)} no longer hold the bytes the import committed"
+        else:  # published, journal lost: the count each session carries
+            n = import_of(have[0])[2]
+            if n is None or n != len(found):
+                problem = f"import {iid} is incomplete: {len(found)} of {n if n is not None else '?'} sessions found"
+        if problem:
+            for b in have:
+                drop[b.session.id] = problem
+            continue
+        keep += have
+    order = {id(b): i for i, b in enumerate(builts)}
+    return sorted(keep, key=lambda b: order[id(b)]), drop, leftovers
 
 
 # ---------------------------------------------------------------- what `rplat session show` prints
