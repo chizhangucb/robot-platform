@@ -4,6 +4,11 @@ Every geom of the cell becomes a filled silhouette (a disc for a sphere, the con
 cylinder or capsule), drawn far to near with one colour per part. It is what CI and headless servers use when the
 MuJoCo renderer has no GL context. It draws what the cell's cameras would see, in the same pinhole geometry, so a
 ball in view stays in view. No lighting, no shadows, no depth image.
+
+The backdrop follows the camera too: each pixel's ray is tilted into the world, so the sky darkens toward a horizon
+and a faint compass banding turns with the heading. A camera that moves or turns, the wrist camera above all, always
+changes its picture, even when only sky is in view. (The integrity gate reads identical frames while the arm is
+commanded to move as a frozen camera.)
 """
 from __future__ import annotations
 
@@ -85,6 +90,23 @@ class FlatRenderer(Renderer):
             raise TypeError(f"the flat renderer draws the sim6 cell, not {type(robot).__qualname__}")
         return robot
 
+    @staticmethod
+    def _backdrop(cam_pos: Any, cam_rot: Any, f: float, width: int, height: int, np: Any):
+        """Sky above the horizon, floor below it, banded by compass heading, from the camera's own orientation."""
+        dx = ((np.arange(width, dtype=np.float32) + 0.5 - width / 2) / f)[None, :]
+        dy = (-(np.arange(height, dtype=np.float32) + 0.5 - height / 2) / f)[:, None]
+        cam_rot = cam_rot.astype(np.float32)
+        # world ray of each pixel: cam_rot @ (dx, dy, -1); the camera looks down its own -z axis
+        wx = cam_rot[0, 0] * dx + cam_rot[0, 1] * dy - cam_rot[0, 2]
+        wy = cam_rot[1, 0] * dx + cam_rot[1, 1] * dy - cam_rot[1, 2]
+        wz = cam_rot[2, 0] * dx + cam_rot[2, 1] * dy - cam_rot[2, 2]
+        n = np.sqrt(wx * wx + wy * wy + wz * wz)
+        e = wz / n  # sine of the elevation, -1 down to 1 up
+        shade = np.where(e >= 0, 0.78 + 0.22 * e, 1.1 + 0.3 * e)[..., None]
+        base = np.where((e >= 0)[..., None], np.array([200, 214, 235], np.float32), np.array([78, 87, 107], np.float32))
+        band = 7.0 * np.sin(9.0 * wx / n + 5.0 * wy / n)  # compass banding: slides and turns with the heading
+        return np.clip(base * shade + band[..., None], 0, 255).astype(np.uint8)
+
     def render(self, robot: Robot, camera: str, width: int, height: int) -> Any:
         import numpy as np
 
@@ -96,9 +118,7 @@ class FlatRenderer(Renderer):
             raise ValueError("width and height must be whole numbers from 1 to 4096")
         cam_pos, cam_rot, fovy = poses[camera]
         f = (height / 2) / math.tan(math.radians(fovy) / 2)
-        top, bottom = np.array([200, 214, 235], float), np.array([78, 87, 107], float)
-        t = np.linspace(0, 1, height)[:, None, None]
-        img = np.broadcast_to(top * (1 - t) + bottom * t, (height, width, 3)).astype(np.uint8).copy()
+        img = self._backdrop(cam_pos, cam_rot, f, width, height, np)
         prims = cell.primitives()
         dist = [float(np.linalg.norm(p["pos"] - cam_pos)) for p in prims]
         for i in sorted(range(len(prims)), key=lambda k: (-prims[k]["layer"], -dist[k])):
