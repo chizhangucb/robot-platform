@@ -30,10 +30,11 @@ class Platform:
         c.check_all()  # refuse a bad trainer, planner or sync name now, not when the first job runs
         self.meta = built["meta"]
         # every blob store sits behind the storage cap, whichever adapter or caller supplied it
-        from rplat.store.quota import wrap
+        from rplat.store.quota import DEFAULT_CAP_BYTES, QuotaBlobStore, wrap
 
-        self.blob = wrap(built["blob"], self.meta, cap=c.cap_bytes, warn_fraction=c.warn_fraction,
-                         emit=self._storage_event)
+        raw = built["blob"]._inner if isinstance(built["blob"], QuotaBlobStore) else built["blob"]
+        cap = c.cap_bytes if c.cap_bytes is not None else (DEFAULT_CAP_BYTES if raw.REMOTE else None)
+        self.blob = wrap(raw, self.meta, cap=cap, warn_fraction=c.warn_fraction, emit=self._storage_event)
         self.metrics = built["metrics"]
 
     def _storage_event(self, type: str, severity: str, data: dict[str, Any]) -> None:

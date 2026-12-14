@@ -20,6 +20,7 @@ class S3BlobStore(BlobStore):
 
     REQUIRES = ("env:RPLAT_S3_BUCKET",)
     BLOCKS = "cloud file storage and sync"
+    REMOTE = True
 
     def __init__(self, bucket: str | None = None, endpoint_url: str | None = None, prefix: str = "",
                  region: str | None = None, client: Any = None):
@@ -47,6 +48,10 @@ class S3BlobStore(BlobStore):
             yield store
         finally:
             store.delete_all_under_prefix()
+
+    def store_id(self) -> str:
+        endpoint = getattr(getattr(self.s3, "meta", None), "endpoint_url", "") or ""
+        return f"s3:{endpoint}/{self.bucket}/{self.prefix}"
 
     def _k(self, key: str) -> str:
         return f"{self.prefix}{check_key(key)}"

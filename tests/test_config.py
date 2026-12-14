@@ -15,7 +15,7 @@ def clean_env(monkeypatch, tmp_path):
 
 def test_defaults_build_a_local_platform(tmp_path):
     p = Platform(Config(home=tmp_path))
-    assert type(p.meta).__name__ == "SQLiteStore" and type(p.blob.inner).__name__ == "LocalBlobStore"  # behind the storage cap
+    assert type(p.meta).__name__ == "SQLiteStore" and type(p.blob._inner).__name__ == "LocalBlobStore"  # behind the storage cap
     assert p.metrics is None
     assert Config(home=tmp_path).choices() == {"meta": "sqlite", "blob": "local", "metrics": None,
                                                "trainer": None, "planner": None}

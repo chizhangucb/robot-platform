@@ -27,6 +27,9 @@ class LocalBlobStore(BlobStore):
     def for_conformance(cls, workdir: Path) -> Iterator["LocalBlobStore"]:
         yield cls(str(workdir / "blobs"))
 
+    def store_id(self) -> str:
+        return f"local:{self.root.resolve()}"
+
     def _p(self, key: str) -> Path:
         if check_key(key).endswith(_TMP):
             raise ValueError(f"bad blob key {key!r}: {_TMP} is reserved for partial writes")

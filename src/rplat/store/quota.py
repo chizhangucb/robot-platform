@@ -4,16 +4,20 @@ Cloudflare cannot hard-cap R2 spend, so the platform does: every blob store the 
 ``QuotaBlobStore`` (``Platform`` does it, so no adapter choice skips it). A write that would pass the cap is
 refused before any byte is uploaded, and a write whose usage cannot be read is refused too (fail closed).
 
-- Usage lives in the meta store: a total and one size per key, kept by a ledger (``meta.usage_ledger()``).
-- A write reserves its size delta in the ledger in one transaction before the upload and gives it back if the
-  upload fails, so two writers cannot both pass the cap. An overwrite counts only the size difference; a delete
-  releases the key's bytes.
+- Usage lives in the meta store, kept per blob store (adapter plus bucket plus prefix, or root path): a total and
+  one row per key. Two stores on one database never share a total, keys or a reconcile.
+- A write reserves in the ledger, under the store's write lock, before the upload: a key holds the larger of its
+  stored size and any size in flight, and bytes are given back only after an upload has succeeded. If an upload
+  errors, the object is looked at: landed means the new size counts, untouched means the reservation is undone,
+  anything else keeps the larger size until ``rplat storage check``. Two writers cannot both pass the cap.
+- The cap applies to remote adapters by default (8 GB); a local folder store has none unless configured.
 - The write path never lists the bucket. ``reconcile`` compares the ledger with a real listing and corrects it
   (``rplat storage check``).
 - Crossing 80 percent of the cap raises one warning event; a refused write raises one too.
 
 R2 free tier: 10 GB-month of Standard storage, 1M Class A and 10M Class B operations a month
 (https://developers.cloudflare.com/r2/pricing/, confirmed 2026-12-14). The default cap sits under it.
+
 """
 from __future__ import annotations
 
@@ -28,7 +32,8 @@ log = logging.getLogger("rplat.quota")
 
 GB = 10**9
 R2_FREE_TIER_BYTES = 10 * GB  # Standard storage free per month
-DEFAULT_CAP_BYTES = 8 * GB
+DEFAULT_CAP_BYTES = 8 * GB  # applies to remote adapters; a local folder store has none unless configured
+MAX_CAP_BYTES = 2**63 - 1  # the ledger column is a signed 64-bit integer
 DEFAULT_WARN_FRACTION = 0.8
 ROOT_PREFIX = "(root)"
 SYSTEM_WORKSPACE_ID = "ws_" + "0" * 16  # platform-level events (alerts) belong to no customer workspace
@@ -61,25 +66,71 @@ def prefix_of(key: str) -> str:
 class Reservation:
     key: str
     size: int
-    old: int | None  # the size the ledger held for this key before, None when absent
-    delta: int
+    old: int | None  # the stored size the ledger held for this key before, None when it knew of none
+    delta: int  # bytes added to the total by this reservation
     used_before: int
     used_after: int
 
 
-class UsageLedger:
-    """What a meta store keeps for the quota: total bytes plus one size per key. Atomic on ``reserve``."""
+@dataclass(frozen=True)
+class Row:
+    """One key in the ledger. ``held`` is what the total counts for it: at least ``size`` and any size in flight."""
 
-    def reserve(self, key: str, size: int, cap: int) -> Reservation:
-        """Count ``size`` for ``key`` against ``cap`` or raise ``QuotaExceeded``. One atomic step."""
+    size: int | None  # last stored size, None when nothing is stored yet
+    held: int
+    inflight: int
+
+
+# The rules for a row, shared by every ledger so memory and SQL cannot differ.
+def row_reserve(row: Row | None, size: int) -> Row:
+    row = row or Row(None, 0, 0)
+    return Row(row.size, max(row.held, size), row.inflight + 1)
+
+
+def row_commit(row: Row, size: int) -> Row:
+    infl = max(row.inflight - 1, 0)
+    return Row(size, row.held if infl else size, infl)
+
+
+def row_rollback(row: Row) -> Row | None:
+    infl = max(row.inflight - 1, 0)
+    if infl:
+        return Row(row.size, row.held, infl)
+    return None if row.size is None else Row(row.size, row.size, 0)
+
+
+def row_keep(row: Row, size: int) -> Row:
+    """Unsure what is stored: count the larger of the two until a reconcile."""
+    infl = max(row.inflight - 1, 0)
+    big = max(row.size or 0, size)
+    return Row(big, max(row.held, big) if infl else big, infl)
+
+
+def row_release(row: Row) -> Row | None:
+    return Row(None, row.held, row.inflight) if row.inflight else None
+
+
+class UsageLedger:
+    """What a meta store keeps for the quota of ONE blob store: its total plus one row per key."""
+
+    def reserve(self, key: str, size: int, cap: int | None) -> Reservation:
+        """Count ``size`` for ``key`` against ``cap`` (None: no cap) or raise ``QuotaExceeded``. One atomic step."""
         raise NotImplementedError
 
-    def revert(self, r: Reservation) -> None:
-        """Undo a reservation whose upload failed (only if the key still holds its reserved size)."""
+    def commit(self, r: Reservation) -> None:
+        """The upload landed at ``r.size``."""
+        raise NotImplementedError
+
+    def rollback(self, r: Reservation) -> None:
+        """The upload did not happen: give the reservation back."""
+        raise NotImplementedError
+
+    def keep(self, r: Reservation) -> None:
+        """Unsure whether the upload landed: count the larger size."""
         raise NotImplementedError
 
     def release(self, key: str) -> int:
-        """Forget ``key``; returns the bytes given back."""
+        """Forget ``key``'s stored bytes after a delete; returns the bytes given back."""
         raise NotImplementedError
 
     def used(self) -> int:
@@ -89,10 +140,11 @@ class UsageLedger:
         raise NotImplementedError
 
     def replace(self, sizes: dict[str, int]) -> None:
-        """Make the ledger equal to ``sizes`` (a real listing)."""
+        """Make this store's rows equal ``sizes`` (a real listing). Other stores are untouched."""
         raise NotImplementedError
 
     def sizes(self) -> dict[str, int]:
+        """Key -> stored size, for keys with something stored."""
         raise NotImplementedError
 
 
@@ -101,35 +153,50 @@ class MemoryLedger(UsageLedger):
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._sizes: dict[str, int] = {}
+        self._rows: dict[str, Row] = {}
         self._total = 0
 
-    def reserve(self, key: str, size: int, cap: int) -> Reservation:
+    def _set(self, key: str, new: Row | None) -> None:
+        old = self._rows.get(key)
+        self._total = max(0, self._total + (new.held if new else 0) - (old.held if old else 0))
+        if new is None:
+            self._rows.pop(key, None)
+        else:
+            self._rows[key] = new
+
+    def reserve(self, key: str, size: int, cap: int | None) -> Reservation:
         with self._lock:
-            old = self._sizes.get(key)
-            delta = size - (old or 0)
-            if delta > 0 and self._total + delta > cap:
+            old = self._rows.get(key)
+            new = row_reserve(old, size)
+            delta = new.held - (old.held if old else 0)
+            if cap is not None and delta > 0 and self._total + delta > cap:
                 raise QuotaExceeded(key, size, self._total, cap)
             before = self._total
-            self._total = max(0, self._total + delta)
-            self._sizes[key] = size
-            return Reservation(key, size, old, delta, before, self._total)
+            self._set(key, new)
+            return Reservation(key, size, old.size if old else None, delta, before, self._total)
 
-    def revert(self, r: Reservation) -> None:
+    def _apply(self, r: Reservation, fn: Callable[..., Row | None], *args: Any) -> None:
         with self._lock:
-            if self._sizes.get(r.key) != r.size:
-                return
-            if r.old is None:
-                del self._sizes[r.key]
-            else:
-                self._sizes[r.key] = r.old
-            self._total = max(0, self._total - r.delta)
+            row = self._rows.get(r.key)
+            if row is not None:
+                self._set(r.key, fn(row, *args))
+
+    def commit(self, r: Reservation) -> None:
+        self._apply(r, row_commit, r.size)
+
+    def rollback(self, r: Reservation) -> None:
+        self._apply(r, row_rollback)
+
+    def keep(self, r: Reservation) -> None:
+        self._apply(r, row_keep, r.size)
 
     def release(self, key: str) -> int:
         with self._lock:
-            n = self._sizes.pop(key, 0)
-            self._total = max(0, self._total - n)
-            return n
+            row = self._rows.get(key)
+            if row is None:
+                return 0
+            self._set(key, row_release(row))
+            return row.size or 0
 
     def used(self) -> int:
         with self._lock:
@@ -138,35 +205,45 @@ class MemoryLedger(UsageLedger):
     def by_prefix(self) -> dict[str, int]:
         with self._lock:
             out: dict[str, int] = {}
-            for k, n in self._sizes.items():
-                out[prefix_of(k)] = out.get(prefix_of(k), 0) + n
+            for k, row in self._rows.items():
+                out[prefix_of(k)] = out.get(prefix_of(k), 0) + row.held
             return out
 
     def replace(self, sizes: dict[str, int]) -> None:
         with self._lock:
-            self._sizes = dict(sizes)
+            self._rows = {k: Row(n, n, 0) for k, n in sizes.items()}
             self._total = sum(sizes.values())
 
     def sizes(self) -> dict[str, int]:
         with self._lock:
-            return dict(self._sizes)
+            return {k: r.size for k, r in self._rows.items() if r.size is not None}
 
 
 class QuotaBlobStore:
     """Marker mixin: see ``wrap``. Instances are real ``BlobStore`` subclasses of the wrapped adapter's kind."""
 
 
+_UNKNOWN = object()
+
+
+def check_cap(cap: Any) -> int | None:
+    """A cap is None (no cap) or a positive whole number of bytes that fits a signed 64-bit column."""
+    if cap is None:
+        return None
+    if isinstance(cap, bool) or not isinstance(cap, int) or not 0 < cap <= MAX_CAP_BYTES:
+        raise ValueError(f"storage cap must be a whole number of bytes from 1 to {MAX_CAP_BYTES}, got {cap!r}")
+    return cap
+
+
 def _make_class(inner_cls: type) -> type:
     """A BlobStore class that declares exactly the wrapped adapter's capabilities, so manifests and ``has`` agree."""
 
     class _Quota(QuotaBlobStore, BlobStore):
-        def __init__(self, inner: BlobStore, ledger: UsageLedger, cap: int = DEFAULT_CAP_BYTES,
+        def __init__(self, inner: BlobStore, ledger: UsageLedger, cap: int | None = DEFAULT_CAP_BYTES,
                      warn_fraction: float = DEFAULT_WARN_FRACTION, emit: Emit | None = None):
-            if not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0:
-                raise ValueError(f"storage cap must be a positive number of bytes, got {cap!r}")
             if not 0 < warn_fraction <= 1:
                 raise ValueError(f"warn fraction must be in (0, 1], got {warn_fraction!r}")
-            self.inner, self.ledger, self.cap = inner, ledger, cap
+            self._inner, self._ledger, self.cap = inner, ledger, check_cap(cap)
             self.warn_fraction, self._emit = warn_fraction, emit
 
         # ---- events ----
@@ -178,12 +255,15 @@ def _make_class(inner_cls: type) -> type:
             except Exception:  # an alert that cannot be stored must never decide whether a write happens
                 log.exception("could not record storage event %s", type)
 
+        def store_id(self) -> str:
+            return self._inner.store_id()
+
         # ---- writes ----
         def put(self, key: str, data: bytes) -> None:
             check_key(key)
             data = bytes(data)
             try:
-                res = self.ledger.reserve(key, len(data), self.cap)
+                res = self._ledger.reserve(key, len(data), self.cap)
             except QuotaExceeded as e:
                 log.warning("%s", e)
                 self._event("storage_write_refused", "warn", key=key, requested=len(data), used=e.used, cap=e.cap)
@@ -194,53 +274,103 @@ def _make_class(inner_cls: type) -> type:
                 raise QuotaUnavailable(f"storage usage cannot be read, so writing {key!r} is blocked "
                                        f"({type(e).__name__}: {e})") from e
             try:
-                self.inner.put(key, data)
+                self._inner.put(key, data)
             except BaseException:
-                try:
-                    self.ledger.revert(res)
-                except Exception:
-                    log.exception("could not give back %d reserved bytes for %r; run `rplat storage check`",
-                                  res.delta, key)
+                self._after_failed_upload(res)
                 raise
-            warn_at = self.cap * self.warn_fraction
-            if res.used_before < warn_at <= res.used_after:
+            try:
+                self._ledger.commit(res)
+            except Exception:  # the upload landed; the reservation is already counted, which is the safe side
+                log.exception("could not settle the reservation for %r; run `rplat storage check`", key)
+            if self.cap is not None and res.used_before < self.cap * self.warn_fraction <= res.used_after:
                 self._event("storage_quota_warning", "warn", used=res.used_after, cap=self.cap,
                             percent=round(100 * res.used_after / self.cap, 1))
 
+        def _after_failed_upload(self, res: Reservation) -> None:
+            """The upload raised, but may have landed (a lost response). Look before giving bytes back."""
+            try:
+                actual: Any = self._inner.sizes(res.key).get(res.key)
+            except Exception:
+                actual = _UNKNOWN
+            try:
+                if actual is not _UNKNOWN and actual == res.size:
+                    self._ledger.commit(res)  # it landed
+                elif actual is not _UNKNOWN and actual == res.old:
+                    self._ledger.rollback(res)  # it did not: the object is as before
+                else:
+                    self._ledger.keep(res)
+                    log.warning("upload of %r failed and what is stored is unclear; counting the larger size until "
+                                "`rplat storage check`", res.key)
+                    self._event("storage_usage_uncertain", "warn", key=res.key, requested=res.size)
+            except Exception:
+                log.exception("could not settle the reservation for %r; run `rplat storage check`", res.key)
+
         def delete(self, key: str) -> None:
             check_key(key)
-            self.inner.delete(key)
+            self._inner.delete(key)
             try:
-                self.ledger.release(key)
+                self._ledger.release(key)
             except Exception:
                 log.exception("could not release bytes for deleted %r; run `rplat storage check`", key)
 
         # ---- pass-through reads ----
         def get(self, key: str) -> bytes:
-            return self.inner.get(key)
+            return self._inner.get(key)
 
         def exists(self, key: str) -> bool:
-            return self.inner.exists(key)
+            return self._inner.exists(key)
 
         def list(self, prefix: str = "") -> list[str]:
-            return self.inner.list(prefix)
+            return self._inner.list(prefix)
 
         def sizes(self, prefix: str = "") -> dict[str, int]:
-            return self.inner.sizes(prefix)
+            return self._inner.sizes(prefix)
 
         def path(self, key: str) -> str:
-            return self.inner.path(key)
+            return self._inner.path(key)
+
+        # ---- bucket lifecycle (S3-compatible adapters only) ----
+        def get_lifecycle(self) -> list[dict[str, Any]]:
+            fn = getattr(self._inner, "get_lifecycle", None)
+            if fn is None:
+                raise self._unsupported("lifecycle")
+            return fn()
+
+        def apply_lifecycle(self) -> list[dict[str, Any]]:
+            fn = getattr(self._inner, "apply_lifecycle", None)
+            if fn is None:
+                raise self._unsupported("lifecycle")
+            return fn()
 
         # ---- reading and fixing usage ----
         def status(self, top: int = 5) -> dict[str, Any]:
-            used = self.ledger.used()
-            by = sorted(self.ledger.by_prefix().items(), key=lambda kv: (-kv[1], kv[0]))[:top]
-            return {"used_bytes": used, "cap_bytes": self.cap, "percent": round(100 * used / self.cap, 2),
-                    "warn_at_percent": round(100 * self.warn_fraction, 1),
+            used = self._ledger.used()
+            by = sorted(self._ledger.by_prefix().items(), key=lambda kv: (-kv[1], kv[0]))[:top]
+            return {"store": self.store_id(), "used_bytes": used, "cap_bytes": self.cap,
+                    "percent": None if self.cap is None else round(100 * used / self.cap, 2),
+                    "warn_at_percent": None if self.cap is None else round(100 * self.warn_fraction, 1),
                     "largest_prefixes": [{"prefix": p, "bytes": n} for p, n in by]}
 
         def reconcile(self, apply: bool = True) -> dict[str, Any]:
-            return reconcile(self, apply)
+            """Compare this store's ledger with a real listing. With ``apply`` the ledger is made to match it.
+
+            Only this store's rows change. Run when nothing is writing: a write that lands between the listing and
+            the correction can be lost from the count until the next check.
+            """
+            real = self._inner.sizes()
+            ledger = self._ledger.sizes()
+            before = self._ledger.used()
+            real_total = sum(real.values())
+            drift = {
+                "missing_from_ledger": sorted(k for k in real if k not in ledger),
+                "not_in_bucket": sorted(k for k in ledger if k not in real),
+                "size_differs": sorted(k for k in real if k in ledger and real[k] != ledger[k]),
+            }
+            if apply:
+                self._ledger.replace(real)
+            return {"store": self.store_id(), "ledger_bytes_before": before, "real_bytes": real_total,
+                    "drift_bytes": real_total - before, "objects": len(real), "drift": drift, "corrected": apply,
+                    "cap_bytes": self.cap}
 
     _Quota.__name__ = _Quota.__qualname__ = f"Quota{inner_cls.__name__}"
     _Quota.__doc__ = f"{inner_cls.__name__} behind the storage cap."
@@ -254,35 +384,18 @@ def _make_class(inner_cls: type) -> type:
 _CLASSES: dict[type, type] = {}
 
 
-def wrap(inner: BlobStore, meta: Any, *, cap: int = DEFAULT_CAP_BYTES, warn_fraction: float = DEFAULT_WARN_FRACTION,
-         emit: Emit | None = None) -> BlobStore:
-    """``inner`` behind the cap, with usage kept in ``meta``. Already wrapped stores are returned unchanged."""
+def wrap(inner: BlobStore, meta: Any, *, cap: int | None = DEFAULT_CAP_BYTES,
+         warn_fraction: float = DEFAULT_WARN_FRACTION, emit: Emit | None = None) -> BlobStore:
+    """``inner`` behind ``cap`` (None: no cap), with usage kept in ``meta`` for this store alone.
+
+    A store that is already wrapped is unwrapped and wrapped again, so the cap, warning point and event callback
+    given here always win over whatever an earlier wrapper had.
+    """
     if isinstance(inner, QuotaBlobStore):
-        return inner
+        inner = inner._inner
     make = getattr(meta, "usage_ledger", None)
     if make is None:
         raise ValueError(f"meta adapter {type(meta).__name__} cannot keep storage usage (no usage_ledger()); "
                          "the cap cannot be enforced, so it is refused")
     cls = _CLASSES.setdefault(type(inner), _make_class(type(inner)))
-    return cls(inner, make(), cap, warn_fraction, emit)
-
-
-def reconcile(store: Any, apply: bool = True) -> dict[str, Any]:
-    """Compare the ledger with a real listing of the bucket. With ``apply`` the ledger is made to match it.
-
-    Run when nothing is writing: a write that lands between the listing and the correction can be lost from the
-    count until the next check.
-    """
-    real = store.inner.sizes()
-    ledger = store.ledger.sizes()
-    before = store.ledger.used()
-    real_total = sum(real.values())
-    drift = {
-        "missing_from_ledger": sorted(k for k in real if k not in ledger),
-        "not_in_bucket": sorted(k for k in ledger if k not in real),
-        "size_differs": sorted(k for k in real if k in ledger and real[k] != ledger[k]),
-    }
-    if apply:
-        store.ledger.replace(real)
-    return {"ledger_bytes_before": before, "real_bytes": real_total, "drift_bytes": real_total - before,
-            "objects": len(real), "drift": drift, "corrected": apply, "cap_bytes": store.cap}
+    return cls(inner, make(inner.store_id()), cap, warn_fraction, emit)

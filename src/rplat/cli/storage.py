@@ -4,6 +4,7 @@ from __future__ import annotations
 import typer
 
 from rplat.cli import JsonOption, emit, wants_json
+from rplat.slots import Unsupported
 
 
 def _platform():
@@ -28,7 +29,8 @@ def register(app: typer.Typer) -> None:
     def status(ctx: typer.Context, as_json: bool = JsonOption, top: int = typer.Option(5, help="Prefixes to list.")) -> None:
         """Used bytes, the cap, and the largest prefixes."""
         s = _platform().blob.status(top)
-        lines = [f"used {_human(s['used_bytes'])} of {_human(s['cap_bytes'])} ({s['percent']}%)"]
+        cap = "no cap" if s["cap_bytes"] is None else f"of {_human(s['cap_bytes'])} ({s['percent']}%)"
+        lines = [f"used {_human(s['used_bytes'])} {cap}"]
         lines += [f"  {_human(p['bytes']):>10}  {p['prefix']}" for p in s["largest_prefixes"]] or ["  (nothing stored)"]
         emit(s, wants_json(ctx, as_json), "\n".join(lines))
 
@@ -48,11 +50,11 @@ def register(app: typer.Typer) -> None:
     def lifecycle(ctx: typer.Context, as_json: bool = JsonOption,
                   apply: bool = typer.Option(False, "--apply", help="Set the rules (S3-compatible blob only).")) -> None:
         """Show, or with --apply set, the rules that expire tmp/ and conformance-test/ after 1 day."""
-        inner = _platform().blob.inner
-        if not hasattr(inner, "get_lifecycle"):
-            raise typer.BadParameter(f"{type(inner).__name__} has no bucket lifecycle (only S3-compatible blob does)")
+        blob = _platform().blob
         try:
-            rules = inner.apply_lifecycle() if apply else inner.get_lifecycle()
+            rules = blob.apply_lifecycle() if apply else blob.get_lifecycle()
+        except Unsupported:
+            raise typer.BadParameter("this blob adapter has no bucket lifecycle (only S3-compatible blob does)") from None
         except Exception as e:
             if getattr(e, "response", {}).get("Error", {}).get("Code") == "AccessDenied":
                 typer.echo("Access denied: this key can read and write objects but not bucket lifecycle. Use an R2 token "

@@ -27,8 +27,8 @@ class ConfigError(ValueError):
 
 
 def _cap(v: Any, what: str) -> int:
-    if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
-        raise ConfigError(f"{what} must be a positive whole number of bytes, got {v!r}")
+    if isinstance(v, bool) or not isinstance(v, int) or not 0 < v <= 2**63 - 1:
+        raise ConfigError(f"{what} must be a whole number of bytes from 1 to {2**63 - 1}, got {v!r}")
     return v
 
 
@@ -52,7 +52,7 @@ class Config:
     planner: SlotChoice | None = None
     sync: SlotChoice | None = None   # optional remote blob/meta to mirror into (offline-first)
     allow_fakes: bool = field(default_factory=lambda: _truthy(os.environ.get("RPLAT_ALLOW_FAKES")))
-    cap_bytes: int = 8 * 10**9  # blob storage cap; default sits under R2's free 10 GB
+    cap_bytes: int | None = None  # None: 8 GB for remote blob adapters (under R2's free 10 GB), no cap for local
     warn_fraction: float = 0.8
 
     def resolve(self, choice: SlotChoice, slot: str) -> SlotChoice:

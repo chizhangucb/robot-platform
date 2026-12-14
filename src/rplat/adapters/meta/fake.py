@@ -15,7 +15,7 @@ class _Shared:
         self.lock = threading.RLock()
         self.rows: dict[tuple[str, str], tuple[str, Any, int]] = {}  # (kind, id) -> (json, created_at, seq)
         self.seq = itertools.count()
-        self.ledger: Any = None
+        self.ledgers: dict[str, Any] = {}
 
 
 @register("meta", "fake")
@@ -31,14 +31,12 @@ class FakeMetaStore(MetaStore):
     def reopen(self) -> "FakeMetaStore":
         return FakeMetaStore(self._db)
 
-    def usage_ledger(self):
-        """The storage quota's in-memory usage, shared by every ``reopen``."""
+    def usage_ledger(self, store: str):
+        """The storage quota's in-memory usage for one blob store, shared by every ``reopen``."""
         from rplat.store.quota import MemoryLedger
 
         with self._db.lock:
-            if self._db.ledger is None:
-                self._db.ledger = MemoryLedger()
-            return self._db.ledger
+            return self._db.ledgers.setdefault(store, MemoryLedger())
 
     def put(self, record):
         from rplat.schema import WriteOnce

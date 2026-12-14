@@ -1,110 +1,138 @@
 """The storage quota's usage tables, kept in the same database as the meta records.
 
-Imported only when a SQL meta adapter is asked for its ledger, so discovery never pulls in SQLAlchemy.
-One row holds the total; one row per blob key holds its size. A reservation is one transaction: the total
-is raised only if it stays under the cap (``UPDATE ... WHERE used + delta <= cap``), which the database
-serialises, so concurrent writers cannot both pass the cap.
+Usage is kept per blob store (``store`` is the adapter plus bucket plus prefix, or root path): one row holds a
+store's total, one row per (store, key) holds its stored size, the bytes the total counts for it, and how many
+uploads are in flight. Every change is one transaction that first takes the store's write lock (an UPDATE of its
+total row: a database write lock on SQLite, a row lock on Postgres) and only then reads, so concurrent
+writers on one store are serialised and never act on a stale size. The row rules live in ``rplat.store.quota``.
 """
 from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import BigInteger, Column, MetaData, String, Table, case, delete, func, insert, select, update
+from sqlalchemy import BigInteger, Column, Integer, MetaData, String, Table, delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
-from rplat.store.quota import QuotaExceeded, QuotaUnavailable, Reservation, UsageLedger, prefix_of
+from rplat.store.quota import (
+    QuotaExceeded,
+    QuotaUnavailable,
+    Reservation,
+    Row,
+    UsageLedger,
+    prefix_of,
+    row_commit,
+    row_keep,
+    row_release,
+    row_reserve,
+    row_rollback,
+)
 
 _md = MetaData()
-_total = Table("blob_usage", _md, Column("name", String(20), primary_key=True), Column("used", BigInteger, nullable=False))
-_objects = Table("blob_objects", _md, Column("key", String(1024), primary_key=True),
-                 Column("prefix", String(255), nullable=False, index=True), Column("size", BigInteger, nullable=False))
-_TOTAL = "total"
+_stores = Table("blob_ledger_stores", _md, Column("store", String(1200), primary_key=True),
+                Column("used", BigInteger, nullable=False))
+_objects = Table("blob_ledger_objects", _md, Column("store", String(1200), primary_key=True),
+                 Column("key", String(1024), primary_key=True), Column("prefix", String(255), nullable=False),
+                 Column("size", BigInteger, nullable=True), Column("held", BigInteger, nullable=False),
+                 Column("inflight", Integer, nullable=False))
 
 
 class SQLLedger(UsageLedger):
-    def __init__(self, engine: Any):
-        self.engine = engine
+    """The ledger of one blob store."""
+
+    def __init__(self, engine: Any, store: str):
+        self.engine, self.store = engine, store
         _md.create_all(engine)
         try:
             with engine.begin() as c:
-                c.execute(insert(_total).values(name=_TOTAL, used=0))
+                c.execute(insert(_stores).values(store=store, used=0))
         except IntegrityError:
             pass  # already there
 
-    def _used(self, c: Any) -> int:
-        v = c.execute(select(_total.c.used).where(_total.c.name == _TOTAL)).scalar()
-        if v is None:
-            raise QuotaUnavailable("storage usage total is missing from the meta store")
-        return int(v)
+    # ---- helpers, all inside one transaction ----
+    def _lock(self, c: Any) -> int:
+        """Take this store's write lock and return its total."""
+        if c.execute(update(_stores).where(_stores.c.store == self.store).values(used=_stores.c.used)).rowcount != 1:
+            raise QuotaUnavailable("this store's usage total is missing from the meta store")
+        return int(c.execute(select(_stores.c.used).where(_stores.c.store == self.store)).scalar())
 
-    def reserve(self, key: str, size: int, cap: int) -> Reservation:
-        for attempt in range(3):
-            try:
-                with self.engine.begin() as c:
-                    old = c.execute(select(_objects.c.size).where(_objects.c.key == key)).scalar()
-                    delta = size - (int(old) if old is not None else 0)
-                    t = _total.c.used
-                    if delta > 0:
-                        hit = c.execute(update(_total).where(_total.c.name == _TOTAL, t + delta <= cap)
-                                        .values(used=t + delta)).rowcount
-                        if hit == 0:
-                            raise QuotaExceeded(key, size, self._used(c), cap)  # also raises if total is missing
-                    else:
-                        if c.execute(update(_total).where(_total.c.name == _TOTAL)
-                                     .values(used=case((t + delta < 0, 0), else_=t + delta))).rowcount == 0:
-                            raise QuotaUnavailable("storage usage total is missing from the meta store")
-                    if old is None:
-                        c.execute(insert(_objects).values(key=key, prefix=prefix_of(key), size=size))
-                    else:
-                        c.execute(update(_objects).where(_objects.c.key == key).values(size=size))
-                    after = self._used(c)
-                return Reservation(key, size, None if old is None else int(old), delta, after - delta, after)
-            except IntegrityError:
-                if attempt == 2:  # another writer inserted the same new key first: look again
-                    raise
-        raise AssertionError("unreachable")
+    def _row(self, c: Any, key: str) -> Row | None:
+        r = c.execute(select(_objects.c.size, _objects.c.held, _objects.c.inflight)
+                      .where(_objects.c.store == self.store, _objects.c.key == key)).first()
+        return None if r is None else Row(None if r[0] is None else int(r[0]), int(r[1]), int(r[2]))
 
-    def revert(self, r: Reservation) -> None:
+    def _write(self, c: Any, key: str, old: Row | None, new: Row | None, used: int) -> int:
+        """Store ``new`` for ``key`` and move the total by the change in held bytes. Returns the new total."""
+        where = (_objects.c.store == self.store, _objects.c.key == key)
+        if new is None:
+            if old is not None:
+                c.execute(delete(_objects).where(*where))
+        elif old is None:
+            c.execute(insert(_objects).values(store=self.store, key=key, prefix=prefix_of(key), size=new.size,
+                                              held=new.held, inflight=new.inflight))
+        else:
+            c.execute(update(_objects).where(*where).values(size=new.size, held=new.held, inflight=new.inflight))
+        used = max(0, used + (new.held if new else 0) - (old.held if old else 0))
+        c.execute(update(_stores).where(_stores.c.store == self.store).values(used=used))
+        return used
+
+    def _change(self, key: str, fn: Any, *args: Any) -> int:
         with self.engine.begin() as c:
-            cur = c.execute(select(_objects.c.size).where(_objects.c.key == r.key)).scalar()
-            if cur is None or int(cur) != r.size:
-                return  # someone else wrote the key since: leave the count high, `rplat storage check` fixes it
-            if r.old is None:
-                c.execute(delete(_objects).where(_objects.c.key == r.key))
-            else:
-                c.execute(update(_objects).where(_objects.c.key == r.key).values(size=r.old))
-            t = _total.c.used
-            c.execute(update(_total).where(_total.c.name == _TOTAL)
-                      .values(used=case((t - r.delta < 0, 0), else_=t - r.delta)))
+            used = self._lock(c)
+            old = self._row(c, key)
+            if old is None:
+                return 0
+            self._write(c, key, old, fn(old, *args), used)
+            return old.size or 0
+
+    # ---- the ledger ----
+    def reserve(self, key: str, size: int, cap: int | None) -> Reservation:
+        with self.engine.begin() as c:
+            used = self._lock(c)
+            old = self._row(c, key)
+            new = row_reserve(old, size)
+            delta = new.held - (old.held if old else 0)
+            if cap is not None and delta > 0 and used + delta > cap:
+                raise QuotaExceeded(key, size, used, cap)
+            after = self._write(c, key, old, new, used)
+        return Reservation(key, size, old.size if old else None, delta, used, after)
+
+    def commit(self, r: Reservation) -> None:
+        self._change(r.key, row_commit, r.size)
+
+    def rollback(self, r: Reservation) -> None:
+        self._change(r.key, row_rollback)
+
+    def keep(self, r: Reservation) -> None:
+        self._change(r.key, row_keep, r.size)
 
     def release(self, key: str) -> int:
-        with self.engine.begin() as c:
-            n = c.execute(select(_objects.c.size).where(_objects.c.key == key)).scalar()
-            if n is None:
-                return 0
-            c.execute(delete(_objects).where(_objects.c.key == key))
-            t = _total.c.used
-            c.execute(update(_total).where(_total.c.name == _TOTAL)
-                      .values(used=case((t - int(n) < 0, 0), else_=t - int(n))))
-            return int(n)
+        return self._change(key, row_release)
 
     def used(self) -> int:
         with self.engine.connect() as c:
-            return self._used(c)
+            v = c.execute(select(_stores.c.used).where(_stores.c.store == self.store)).scalar()
+        if v is None:
+            raise QuotaUnavailable("this store's usage total is missing from the meta store")
+        return int(v)
 
     def by_prefix(self) -> dict[str, int]:
         with self.engine.connect() as c:
-            rows = c.execute(select(_objects.c.prefix, func.sum(_objects.c.size)).group_by(_objects.c.prefix)).all()
+            rows = c.execute(select(_objects.c.prefix, func.sum(_objects.c.held))
+                             .where(_objects.c.store == self.store).group_by(_objects.c.prefix)).all()
         return {p: int(n) for p, n in rows}
 
     def sizes(self) -> dict[str, int]:
         with self.engine.connect() as c:
-            return {k: int(n) for k, n in c.execute(select(_objects.c.key, _objects.c.size))}
+            return {k: int(n) for k, n in c.execute(
+                select(_objects.c.key, _objects.c.size).where(_objects.c.store == self.store,
+                                                              _objects.c.size.is_not(None)))}
 
     def replace(self, sizes: dict[str, int]) -> None:
         with self.engine.begin() as c:
-            c.execute(delete(_objects))
-            rows = [{"key": k, "prefix": prefix_of(k), "size": n} for k, n in sizes.items()]
+            self._lock(c)
+            c.execute(delete(_objects).where(_objects.c.store == self.store))
+            rows = [{"store": self.store, "key": k, "prefix": prefix_of(k), "size": n, "held": n, "inflight": 0}
+                    for k, n in sizes.items()]
             for i in range(0, len(rows), 500):
                 c.execute(insert(_objects), rows[i:i + 500])
-            c.execute(update(_total).where(_total.c.name == _TOTAL).values(used=sum(sizes.values())))
+            c.execute(update(_stores).where(_stores.c.store == self.store).values(used=sum(sizes.values())))

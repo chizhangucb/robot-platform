@@ -4,16 +4,17 @@ Cloudflare cannot hard-cap R2 spend, so the platform does it.
 
 ## What it does
 
-- Every blob store `Platform` builds sits behind a byte quota (`rplat.store.quota`), whichever adapter is chosen.
+- Every blob store `Platform` holds sits behind a byte quota (`rplat.store.quota`), whichever adapter is chosen or supplied. A store wrapped elsewhere is wrapped again with the platform's cap and events. A rules test (`tests/rules/test_blob_construction.py`) fails if code outside `rplat.adapters`, `rplat.store`, `rplat.platform` builds a blob adapter.
 - A write that would pass the cap is refused before any byte is uploaded (`QuotaExceeded`), logged on `rplat.quota`, and raises a `storage_write_refused` event.
 - If usage cannot be read, writes are blocked (`QuotaUnavailable`). Reads and deletes still work.
-- Usage is kept in the meta store (tables `blob_usage`, `blob_objects`, in the same database as the records). A write reserves its size delta in one transaction before upload and gives it back if the upload fails, so concurrent writers cannot both pass the cap.
+- Usage is kept in the meta store (tables `blob_ledger_stores`, `blob_ledger_objects`, in the same database as the records), per blob store: adapter plus bucket plus prefix, or the root path. A local folder and an R2 bucket on one home each have their own total, keys and reconcile.
+- A write takes the store's write lock, reserves before upload, and a key counts the larger of its stored size and any size in flight. Bytes are given back only after an upload succeeds. If an upload errors, the object is checked: landed counts, untouched is rolled back, unclear keeps the larger size until `rplat storage check`.
 - Overwrites count the size difference. Deletes give the bytes back.
 - Crossing 80 percent of the cap raises one `storage_quota_warning` event.
 
 ## Cap
 
-- Default 8 GB (decimal, 8 000 000 000 bytes). R2 Standard storage is free up to 10 GB-month, 1M Class A and 10M Class B operations a month ([pricing](https://developers.cloudflare.com/r2/pricing/), checked 2026-12-14).
+- Default 8 GB (decimal, 8 000 000 000 bytes) for remote adapters (`s3`). The local folder store has no cap by default (it costs nothing) and takes one if `quota.cap_bytes` is set; a configured cap applies to whichever adapter is in use. Largest allowed cap: 2^63-1. R2 Standard storage is free up to 10 GB-month, 1M Class A and 10M Class B operations a month ([pricing](https://developers.cloudflare.com/r2/pricing/), checked 2026-12-14).
 - Change it in `rplat.yaml`:
   ```yaml
   quota:
