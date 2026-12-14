@@ -44,6 +44,8 @@ class SprtDesign:
     def __post_init__(self) -> None:
         if not (0 < self.alpha < 1 and 0 < self.beta < 1 and 0.5 < self.q1 < 1):
             raise ValueError("need 0 < alpha < 1, 0 < beta < 1, 0.5 < q1 < 1")
+        if self.beta >= 1 - self.alpha / 2:
+            raise ValueError("beta must be below 1 - alpha/2, or the upper line falls below the lower one")
 
     @property
     def upper(self) -> float:

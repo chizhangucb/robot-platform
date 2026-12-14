@@ -108,6 +108,9 @@ def check_settings(*, alpha: float, min_effect: float, beta: float = 0.2, discor
                                ("beta", beta, 0, False), ("discordance", discordance, 0, True)):
         if not (isinstance(v, (int, float)) and lo < v < 1 or hi_ok and v == 1):
             raise ValueError(f"{name} must be strictly between 0 and 1{' (1 allowed)' if hi_ok else ''}, got {v!r}")
+    if beta >= 1 - alpha / 2:  # the sequential test runs each side at alpha / 2: its lines would cross
+        raise ValueError(f"beta must be below 1 - alpha/2 = {1 - alpha / 2:g} so the sequential test's lines do not "
+                         f"cross, got beta {beta!r} with alpha {alpha!r}")
 
 
 def check_spec(plan: TrialPlan, baseline_id: str, candidate_id: str) -> int:

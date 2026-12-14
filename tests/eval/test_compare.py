@@ -234,3 +234,20 @@ def test_no_difference_from_the_sequential_test_says_what_it_assumed(world):
     r = compare(plan, world.trials(plan, lambda c, p: p % 4 == 0 if c == world.a else p % 4 == 2), world.a, world.b)
     assert r.sequential.decision == "no_difference"
     assert "assuming 0.5 of pairs differ" in r.settings["no_difference_means"]
+
+
+def test_settings_that_cross_the_sequential_lines_are_refused(world):
+    """Codex's reproducer: beta 0.99 at alpha 0.05 put the upper line below the lower, and a run where the baseline
+    won every pair came out as candidate_better."""
+    plan = world.plan(25)
+    trials = world.trials(plan, lambda c, p: c == world.a)  # the baseline wins every pair
+    with pytest.raises(ValueError, match="beta must be below"):
+        compare(plan, trials, world.a, world.b, beta=0.99)
+    with pytest.raises(ValueError, match="beta must be below"):
+        validate_comparison(compare(plan, trials, world.a, world.b).comparison, plan, trials, beta=0.99)
+    assert compare(plan, trials, world.a, world.b, beta=0.97).comparison.decision == "candidate_worse"
+    from rplat.eval import sequential
+    with pytest.raises(ValueError, match="beta must be below"):
+        sequential.SprtDesign(alpha=0.05, beta=0.99, q1=0.6)
+    with pytest.raises(ValueError, match="beta must be below"):
+        P.check_settings(alpha=0.5, min_effect=0.1, beta=0.75)
