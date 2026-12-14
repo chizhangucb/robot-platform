@@ -2,9 +2,11 @@
 import json
 
 import pytest
+from b08_helpers import good_geom
 from typer.testing import CliRunner
 
 from rplat.cli import build_app
+from rplat.twin.scene import scene_from_sim6
 
 runner = CliRunner()
 
@@ -17,6 +19,11 @@ def home(tmp_path, monkeypatch):
 
 def run(*args):
     return runner.invoke(build_app(), list(args))
+
+
+def _write(path, reference):
+    path.write_text(json.dumps({"reference": reference, "tolerance": 0.001}))
+    return path
 
 
 def test_status_without_a_twin_says_how_to_build_one():
@@ -54,7 +61,9 @@ def test_gate_out_of_order_is_refused_and_in_order_is_recorded(tmp_path):
     r = run("twin", "gate", "sim6", "contact", "-e", str(contact))
     assert r.exit_code == 1 and "needs the geometry gate" in r.output
     geo = tmp_path / "g.json"
-    geo.write_text(json.dumps({"reference": {"geometry.ball.radius_m": 0.02}, "tolerance": 0.001}))
+    one = run("twin", "gate", "sim6", "geometry", "-e", str(_write(geo, {"geometry.ball.radius_m": 0.02})))
+    assert one.exit_code == 1 and "geometry: FAIL" in one.output  # one key does not cover the station's geometry
+    geo.write_text(json.dumps({"reference": good_geom(scene_from_sim6(), off=0), "tolerance": 0.001}))
     r = run("twin", "gate", "sim6", "geometry", "-e", str(geo))
     assert r.exit_code == 0 and "geometry: pass" in r.output and "gates passed: geometry" in r.output
     # a passed gate on an all-default scene does not lift the level: the evidence ranks do not allow L2

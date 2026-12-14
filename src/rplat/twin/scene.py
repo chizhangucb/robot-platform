@@ -35,15 +35,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Any
 
-import numbers
-
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
+
+from rplat.twin._num import finite
 
 __all__ = ["SOURCE_TAGS", "SECTIONS", "NUMERIC_SECTIONS", "RANGES", "Scene", "SceneError", "SceneValue", "Source",
            "check_value", "scene_from_sim6", "base_keys", "base_shapes"]
@@ -106,16 +105,11 @@ Value = Scalar | tuple[float | int, ...]
 
 
 def _number(x: Any) -> float:
-    """A finite real number as a float, or ValueError. Checked on the value as given, before anything converts it:
-    a bool (Python's or NumPy's) and text are refused, never read as 1.0, 0.0 or a parsed number."""
-    if isinstance(x, bool) or not isinstance(x, numbers.Real):
-        raise ValueError(f"a scene number must be an int or a float, got {x!r}")
-    try:
-        f = float(x)
-    except OverflowError:
-        raise ValueError(f"a scene number must be finite, got {x!r}") from None
-    if not math.isfinite(f):
-        raise ValueError(f"a scene number must be finite, got {x!r}")
+    """A finite number as a float, or ValueError, through the shared check (``rplat.twin._num``): checked as given,
+    so a bool and text are refused, never read as 1.0, 0.0 or a parsed number."""
+    f = finite(x)
+    if f is None:
+        raise ValueError(f"a scene number must be a finite number (an int or a float), got {x!r}")
     return f
 
 
@@ -181,7 +175,7 @@ class Scene(BaseModel):
     """The values of one twin, each with its source."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
-    twin_of: Annotated[str, StringConstraints(min_length=1)]
+    twin_of: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     values: Mapping[str, SceneValue] = Field(default_factory=dict)
 
     @field_validator("values")

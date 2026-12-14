@@ -19,11 +19,11 @@ false against every threshold and so read as an easy task; it is refused instead
 """
 from __future__ import annotations
 
-import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from rplat.twin._num import finite, whole
 from rplat.twin.gates import GATES, TwinState
 from rplat.twin.scene import Scene, base_keys
 
@@ -99,7 +99,7 @@ def _lacks(level: str, scene: Scene, passed: tuple[str, ...]) -> list[str]:
 
 def assess(scene: Scene, state: TwinState) -> Assessment:
     digest = scene.digest()
-    passed = state.passed_gates(digest)
+    passed = state.held_gates(scene)
     level, blockers = None, {}
     gone = sorted(base_keys(scene.twin_of) - set(scene.values))
     if gone:  # every level covers the station's whole base scene: deleting values cannot raise a level
@@ -131,19 +131,26 @@ def may_decide(level: str | None) -> dict[str, bool]:
     return out
 
 
-def _is_count(x: Any) -> bool:
-    return isinstance(x, int) and not isinstance(x, bool)
-
-
-def check_result(successes: Any, n: Any, hard: Any = None, reference_rate: Any = None) -> None:
-    """Refuse (``VerdictRefused``) counts, hardness or a reference rate that cannot be judged."""
-    if not (_is_count(n) and _is_count(successes) and n > 0 and 0 <= successes <= n):
+def check_result(successes: Any, n: Any, hard: Any = None, reference_rate: Any = None) -> tuple[int, int, float | None]:
+    """Refuse (``VerdictRefused``) counts, hardness or a reference rate that cannot be judged, through the shared
+    number check (``rplat.twin._num``: NumPy numbers count, bools and text do not). Returns successes, n and the
+    rate as plain Python numbers."""
+    s, total = whole(successes), whole(n)
+    if s is None or total is None or total <= 0 or not 0 <= s <= total:
         raise VerdictRefused(f"a sim result needs whole numbers 0 <= successes <= n and n > 0, got {successes!r}/{n!r}")
     if hard is not None and not isinstance(hard, bool):
         raise VerdictRefused(f"hard must be True, False or None, got {hard!r}")
-    if reference_rate is not None and (isinstance(reference_rate, bool) or not isinstance(reference_rate, (int, float))
-                                       or not math.isfinite(reference_rate) or not 0.0 <= reference_rate <= 1.0):
-        raise VerdictRefused(f"a reference rate must be a finite number in 0..1, got {reference_rate!r}")
+    rate = None
+    if reference_rate is not None:
+        rate = finite(reference_rate)
+        if rate is None or not 0.0 <= rate <= 1.0:
+            raise VerdictRefused(f"a reference rate must be a finite number in 0..1, got {reference_rate!r}")
+    return s, total, rate
+
+
+def _name(x: Any) -> str | None:
+    """A name with its surrounding blanks stripped, or None when nothing is left or it is not text."""
+    return (x.strip() or None) if isinstance(x, str) else None
 
 
 def too_good_flags(successes: int, n: int, *, hard: bool | None = None, reference_rate: float | None = None) -> tuple[str, ...]:
@@ -152,7 +159,7 @@ def too_good_flags(successes: int, n: int, *, hard: bool | None = None, referenc
     still hard. A task counts as easy only with a reference rate above ``HARD_BELOW``; with no reference rate, a
     perfect result has unknown hardness and is flagged too. Few trials do not excuse a flag: 2/2 on a hard task is
     as much a reason to look as 30/30. Bad numbers are refused (``check_result``), never read as easy."""
-    check_result(successes, n, hard, reference_rate)
+    successes, n, reference_rate = check_result(successes, n, hard, reference_rate)
     flags = []
     rate = successes / n
     if hard or (reference_rate is not None and reference_rate <= HARD_BELOW):
@@ -196,16 +203,21 @@ class SimVerdict:
             raise VerdictRefused(f"{self.decision} needs a twin at {need} or better, got {self.twin_level!r}")
         if not isinstance(self.scene_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", self.scene_digest):
             raise VerdictRefused(f"a verdict names the scene it was earned on (a sha256 digest), got {self.scene_digest!r}")
-        if not isinstance(self.twin_of, str) or not self.twin_of:
+        if _name(self.twin_of) is None:
             raise VerdictRefused(f"a verdict names the station its twin copies, got {self.twin_of!r}")
+        if self.twin_id is not None and _name(self.twin_id) is None:
+            raise VerdictRefused(f"a twin id, when given, is a name, got {self.twin_id!r}")
         gates = tuple(self.gates_passed) if isinstance(self.gates_passed, (tuple, list)) else None
         need_gates = LEVEL_GATES[self.twin_level]
         if gates is None or gates != GATES[:len(gates)] or gates[:len(need_gates)] != need_gates:
             raise VerdictRefused(f"a twin at {self.twin_level} has passed {', '.join(need_gates) or 'no gates'} in order; "
                                  f"this verdict lists {self.gates_passed!r}")
-        if not isinstance(self.task, str) or not self.task.strip():
+        if _name(self.task) is None:
             raise VerdictRefused(f"a verdict names the task it was earned on, got {self.task!r}")
-        check_result(self.successes, self.n)
+        successes, n, _ = check_result(self.successes, self.n)
+        for f, v in (("twin_of", _name(self.twin_of)), ("task", _name(self.task)), ("successes", successes), ("n", n),
+                     ("gates_passed", tuple(self.gates_passed))):
+            object.__setattr__(self, f, v)  # stripped names and plain Python numbers
         if self.flags:
             raise TooGoodToBeTrue(f"a flagged result is not a verdict ({', '.join(self.flags)})")
 
@@ -229,9 +241,10 @@ def issue_verdict(scene: Scene, state: TwinState, decision: str, *, task: str, s
     """A verdict the twin may issue, with its validity scope. The level is assessed here from the scene and the gate
     record, never taken from the caller. Refused (``VerdictRefused``) when the decision needs a higher level, and
     refused as ``TooGoodToBeTrue`` when the result is flagged."""
-    if not isinstance(task, str) or not task.strip():
+    if _name(task) is None:
         raise VerdictRefused(f"a verdict names the task it was earned on, got {task!r}")
-    check_result(successes, n, hard, reference_rate)
+    task = _name(task)
+    successes, n, reference_rate = check_result(successes, n, hard, reference_rate)
     assessment = assess(scene, state)
     need = required_level(decision)
     if assessment.level is None or LEVELS.index(assessment.level) < LEVELS.index(need):

@@ -10,15 +10,19 @@ images). Where that evidence comes from is the caller's job: B09 fits contact an
 the image pairs.
 
 Bad numbers fail closed. Evidence that is empty, not finite, the wrong type or out of range is refused (GateError)
-where it enters, and every reduction over per-item errors refuses a non-finite one instead of skipping it (Python's
-``max`` and NumPy's ``nanmax`` both skip a NaN). A ``GateResult`` cannot hold a pass its own numbers contradict, and a
-gate record read from disk is checked the same way.
+where it enters, every number through the one shared check (``rplat.twin._num``), and every reduction over per-item
+errors refuses a non-finite one instead of skipping it (Python's ``max`` and NumPy's ``nanmax`` both skip a NaN). A
+``GateResult`` cannot hold a pass its own numbers contradict, and a gate record read from disk is checked the same way.
+
+Coverage is derived, never stored. What a gate must compare on a scene (``required``) comes from the scene and the
+station's pinned base manifest: every geometry value of the manifest and every measured one, every camera of the
+manifest and the scene. The evaluators use it, and so does ``TwinState.held_gates``, which is what the level counts:
+a saved result whose compared items do not cover it does not hold, whatever its stored lists say.
 """
 from __future__ import annotations
 
 import json
 import math
-import numbers
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -27,9 +31,11 @@ from typing import Any
 
 import numpy as np
 
-from rplat.twin.scene import Scene, check_value
+from rplat.twin._num import finite, is_number, whole
+from rplat.twin.scene import Scene, base_shapes, check_value
 
-__all__ = ["GATES", "GateError", "GateOrderError", "GateResult", "TwinState", "geometry_gate", "contact_gate", "image_gate"]
+__all__ = ["GATES", "GateError", "GateOrderError", "GateResult", "TwinState", "geometry_gate", "contact_gate", "image_gate",
+           "required", "covers"]
 
 GATES = ("geometry", "contact", "image")
 MIN_CONTACT_SAMPLES = 5
@@ -54,12 +60,30 @@ IMAGE_DTYPES = (np.dtype(np.uint8), np.dtype(np.uint16))
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
-def _is_count(x: Any) -> bool:
-    return isinstance(x, int) and not isinstance(x, bool)
+def required(gate: str, scene: Scene) -> frozenset[str]:
+    """What ``gate`` must compare on ``scene``, from the scene and the station's pinned base manifest only: for
+    geometry, every geometry key of the manifest and every geometry value of rank 2 or better; for image, every camera
+    named in the manifest or the scene. Contact compares outcomes, not keys (its floor is ``MIN_CONTACT_SAMPLES``)."""
+    keys = set(base_shapes(scene.twin_of)) | set(scene.values)
+    if gate == "geometry":
+        return frozenset({k for k in base_shapes(scene.twin_of) if k.startswith("geometry.")}
+                         | {k for k, v in scene.section("geometry").items() if v.source.rank >= 2})
+    if gate == "image":
+        return frozenset(k.split(".")[1] for k in keys if k.startswith("cameras."))
+    if gate == "contact":
+        return frozenset()
+    raise GateError(f"unknown gate {gate!r}")
 
 
-def _is_real(x: Any) -> bool:
-    return isinstance(x, (int, float)) and not isinstance(x, bool)
+def covers(result: GateResult, scene: Scene) -> bool:
+    """Whether a result compared everything ``required`` asks on this scene, read from the items it actually compared
+    (its per-item errors), never from its stored missing or uncovered lists."""
+    if result.gate == "contact":
+        return result.n >= MIN_CONTACT_SAMPLES
+    compared = set(result.detail["errors"])
+    if result.gate == "geometry" and not compared <= set(scene.section("geometry")):
+        return False
+    return required(result.gate, scene) <= compared
 
 
 @dataclass(frozen=True)
@@ -85,13 +109,18 @@ class GateResult:
             raise GateError(f"{self.gate} result: scene digest must be a sha256 hex digest")
         if not isinstance(self.passed, bool):
             raise GateError(f"{self.gate} result: passed must be true or false, got {self.passed!r}")
-        if not _is_real(self.value) or not math.isfinite(self.value) or self.value < 0:
+        value, tol, n = finite(self.value), finite(self.tolerance), whole(self.n)
+        if value is None or value < 0:
             raise GateError(f"{self.gate} result: value must be a finite number of 0 or more, got {self.value!r}")
-        if not _is_real(self.tolerance) or not math.isfinite(self.tolerance) or not 0 < self.tolerance <= MAX_TOLERANCE[self.gate]:
+        if tol is None or not 0 < tol <= MAX_TOLERANCE[self.gate]:
             raise GateError(f"{self.gate} result: tolerance must be above 0 and up to {MAX_TOLERANCE[self.gate]}, "
                             f"got {self.tolerance!r}")
-        if not _is_count(self.n) or self.n < 1:
+        if n is None or n < 1:
             raise GateError(f"{self.gate} result: n must be a whole number of 1 or more, got {self.n!r}")
+        # NumPy numbers are numbers; the record keeps plain Python ones so it saves as JSON
+        object.__setattr__(self, "value", value)
+        object.__setattr__(self, "tolerance", tol)
+        object.__setattr__(self, "n", n)
         if self.metric != METRICS[self.gate]:
             raise GateError(f"{self.gate} result: metric must be {METRICS[self.gate]!r}, got {self.metric!r}")
         value, n, passed = self._derive()
@@ -108,9 +137,11 @@ class GateResult:
         if not isinstance(d, dict) or set(d) != keys:
             raise GateError(f"{gate} result: detail must hold exactly {', '.join(sorted(keys))}")
         if gate == "contact":
-            ms, enough = d["min_samples"], d["enough_samples"]
-            if not _is_count(ms) or ms < MIN_CONTACT_SAMPLES or not isinstance(enough, bool) or enough != (self.n >= ms):
-                raise GateError(f"{gate} result: min_samples {ms!r} and enough_samples {enough!r} do not fit n={self.n}")
+            ms, enough = whole(d["min_samples"]), d["enough_samples"]
+            if ms is None or ms < MIN_CONTACT_SAMPLES or not isinstance(enough, bool) or enough != (self.n >= ms):
+                raise GateError(f"{gate} result: min_samples {d['min_samples']!r} and enough_samples {enough!r} do not "
+                                f"fit n={self.n}")
+            object.__setattr__(self, "detail", {"min_samples": ms, "enough_samples": enough})
             return self.value, self.n, enough and self.value <= self.tolerance
         lists = [d[k] for k in keys - {"errors"}]
         if not all(isinstance(v, list) and all(isinstance(x, str) for x in v) for v in lists):
@@ -119,9 +150,13 @@ class GateResult:
         if not isinstance(errors, dict) or not all(isinstance(k, str) for k in errors):
             raise GateError(f"{gate} result: errors map a name to a number")
         top = 1.0 if gate == "image" else math.inf
+        clean = {}
         for k, e in errors.items():
-            if not _is_real(e) or not math.isfinite(e) or not 0 <= e <= top:
+            clean[k] = finite(e)
+            if clean[k] is None or not 0 <= clean[k] <= top:
                 raise GateError(f"{gate} result: error for {k!r} must be a finite number in 0..{top}, got {e!r}")
+        object.__setattr__(self, "detail", {**d, "errors": clean, **{k: list(d[k]) for k in keys - {"errors"}}})
+        errors = clean
         if gate == "image":
             if not errors:
                 raise GateError("image result: no view was compared")
@@ -137,11 +172,12 @@ class GateResult:
 
 
 def _tol(gate: str, tol: float) -> float:
-    if not _is_real(tol) or not math.isfinite(tol) or tol <= 0:
+    t = finite(tol)
+    if t is None or t <= 0:
         raise GateError(f"tolerance must be a positive number, got {tol!r}")
-    if tol > MAX_TOLERANCE[gate]:
+    if t > MAX_TOLERANCE[gate]:
         raise GateError(f"the {gate} gate accepts a tolerance up to {MAX_TOLERANCE[gate]}, got {tol}")
-    return float(tol)
+    return t
 
 
 def _strict(x: Any, what: str) -> None:
@@ -157,7 +193,7 @@ def _strict(x: Any, what: str) -> None:
     if isinstance(x, (list, tuple)):
         for item in x:
             _strict(item, what)
-    elif isinstance(x, (bool, np.bool_)) or not isinstance(x, numbers.Real):
+    elif not is_number(x):
         raise GateError(f"{what}: must be numbers, got {x!r:.60}")
 
 
@@ -186,15 +222,14 @@ def _worst(errors: Mapping[str, float], what: str) -> float:
 
 
 def geometry_gate(scene: Scene, reference: Mapping[str, Any], tolerance: float) -> GateResult:
-    """Real measurements (key -> number or list of numbers, in the scene's units) against the scene. Every geometry
-    value whose source is measured, scanned or better (rank 2+) must be in the reference, so the gate cannot pass on
-    a handful of easy keys. A key the scene lacks fails the gate; an empty reference, a key from another section, and
-    a measurement that is not finite or out of its unit's range are refused."""
+    """Real measurements (key -> number or list of numbers, in the scene's units) against the scene. Everything
+    ``required`` names (the manifest's geometry and every measured geometry value) must be in the reference, so the
+    gate cannot pass on a handful of easy keys. A key the scene lacks fails the gate; an empty reference, a key from
+    another section, and a measurement that is not finite or out of its unit's range are refused."""
     tol = _tol("geometry", tolerance)
     if not isinstance(reference, Mapping) or not reference:
         raise GateError("the geometry gate needs real measurements (key -> number) to compare with")
-    required = sorted(k for k, v in scene.section("geometry").items() if v.source.rank >= 2)
-    uncovered = [k for k in required if k not in reference]
+    uncovered = sorted(k for k in required("geometry", scene) if k not in reference)
     errors, missing = {}, []
     for key, real in reference.items():
         if not isinstance(key, str) or not key.startswith("geometry."):
@@ -225,8 +260,10 @@ def contact_gate(scene: Scene, predicted: Sequence[float], observed: Sequence[fl
     same trials in the same order). Passes when the RMS residual is within ``tolerance`` and there are enough pairs.
     ``min_samples`` can ask for more pairs than ``MIN_CONTACT_SAMPLES``, never fewer."""
     tol = _tol("contact", tolerance)
-    if not _is_count(min_samples) or min_samples < MIN_CONTACT_SAMPLES:
+    ms = whole(min_samples)
+    if ms is None or ms < MIN_CONTACT_SAMPLES:
         raise GateError(f"min_samples must be a whole number of {MIN_CONTACT_SAMPLES} or more, got {min_samples!r}")
+    min_samples = ms
     p, o = _numbers(predicted, "predicted"), _numbers(observed, "observed")
     if p.ndim != 1 or o.ndim != 1 or p.size != o.size:
         raise GateError(f"the contact gate needs two flat lists of the same length, got shapes {p.shape} and {o.shape}")
@@ -239,10 +276,23 @@ def contact_gate(scene: Scene, predicted: Sequence[float], observed: Sequence[fl
                       {"min_samples": min_samples, "enough_samples": enough})
 
 
-def _unit(img: Any, view: str) -> np.ndarray:
+def _pixels(img: Any, view: str) -> np.ndarray:
+    """An image as an array, its elements checked before conversion like any other evidence: a bool or object array,
+    or a list holding a bool or text anywhere (``[[False, 0.0]]`` would become a float array), is refused."""
+    if isinstance(img, np.ndarray):
+        if img.dtype.kind not in "uif":
+            raise GateError(f"view {view!r}: pixels must be numbers, got {img.dtype}")
+        return img
+    _strict(img, f"view {view!r}")
+    try:
+        return np.asarray(img)
+    except (ValueError, TypeError) as e:
+        raise GateError(f"view {view!r}: not an image ({e})") from None
+
+
+def _unit(a: np.ndarray, view: str) -> np.ndarray:
     """Pixels scaled to 0..1 by the dtype's range (uint8 by 255, uint16 by 65535), never by the pixels themselves.
     Only uint8, uint16 and float in 0..1 are read; an empty image is refused."""
-    a = np.asarray(img)
     if a.ndim not in (2, 3) or a.size == 0:
         raise GateError(f"view {view!r}: not an image (shape {a.shape}); need height x width [x channels], non-empty")
     if a.dtype in IMAGE_DTYPES:
@@ -260,21 +310,21 @@ def image_gate(scene: Scene, pairs: Mapping[str, tuple[Any, Any]], tolerance: fl
                views: Sequence[str] | None = None) -> GateResult:
     """Per view, a simulated image and a real one of the same scene from the same pose (same shape and dtype). Passes
     when every required view is present and its mean absolute difference (0 to 1) is within ``tolerance``. The
-    required views are the scene's cameras plus any ``views`` names: naming views adds to them, never replaces them,
-    so no camera can be left out."""
+    required views are ``required`` (every camera of the manifest and the scene) plus any ``views`` names: naming views
+    adds to them, never replaces them, so no camera can be left out."""
     tol = _tol("image", tolerance)
     if not isinstance(pairs, Mapping) or not pairs:
         raise GateError("the image gate needs at least one view pair")
     if views is not None and (isinstance(views, str) or not all(isinstance(v, str) for v in views)):
         raise GateError(f"views must be a list of view names, got {views!r}")
-    need = sorted({k.split(".")[1] for k in scene.section("cameras")} | set(views or ()))
+    need = sorted(required("image", scene) | set(views or ()))
     if not need:
         raise GateError("the image gate needs at least one required view: the scene has no cameras and none were named")
     errors, missing = {}, [v for v in need if v not in pairs]
     for view, pair in pairs.items():
         if not isinstance(view, str) or not isinstance(pair, (tuple, list)) or len(pair) != 2:
             raise GateError(f"view {view!r}: give a view name and a (sim, real) pair")
-        sim, real = np.asarray(pair[0]), np.asarray(pair[1])
+        sim, real = _pixels(pair[0], view), _pixels(pair[1], view)
         if sim.dtype != real.dtype or sim.shape != real.shape:
             raise GateError(f"view {view!r}: images differ in shape or dtype")
         errors[view] = float(np.mean(np.abs(_unit(sim, view) - _unit(real, view))))
@@ -308,8 +358,19 @@ class TwinState:
         r = self.results.get(gate)
         return bool(r and r["scene"] == scene_digest and r["result"]["passed"])
 
+    def held_gates(self, scene: Scene) -> tuple[str, ...]:
+        """Gates that hold on this scene, in order: recorded as passed on its digest and covering what ``required``
+        derives from the scene and its manifest. This, not the stored pass alone, is what a level counts."""
+        digest, out = scene.digest(), []
+        for g in GATES:
+            if not self.passed(g, digest) or not covers(GateResult(**self.results[g]["result"]), scene):
+                break
+            out.append(g)
+        return tuple(out)
+
     def passed_gates(self, scene_digest: str) -> tuple[str, ...]:
-        """Gates passed on this scene, counted only while every earlier gate also holds."""
+        """Gates recorded as passed on this digest, in order (what ``can_run`` checks). The level counts
+        ``held_gates``, which also checks coverage against the scene."""
         out = []
         for g in GATES:
             if not self.passed(g, scene_digest):

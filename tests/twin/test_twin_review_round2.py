@@ -233,7 +233,8 @@ def test_named_views_add_to_the_cameras_and_never_replace_them(sim6_scene):
 
 
 def test_the_image_gate_needs_a_required_view():
-    no_cams = Scene.build("sim6", {"geometry.ball.radius_m": {"value": 0.02, "source": {"tag": "asset", "ref": "x"}}})
+    # a station with no pinned manifest and a scene with no cameras: nothing says which views to require
+    no_cams = Scene.build("bench0", {"geometry.ball.radius_m": {"value": 0.02, "source": {"tag": "asset", "ref": "x"}}})
     img = np.zeros((4, 4), np.uint8)
     with pytest.raises(GateError, match="required view"):
         gates.image_gate(no_cams, {"v": (img, img)}, 0.05, [])

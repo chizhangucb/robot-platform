@@ -26,8 +26,9 @@ def test_level_by_deletion_is_refused(sim6_scene):
         "physics.ball.mass_kg": {"value": 0.02, "source": {"tag": "measured", "ref": "scale"}},
         "cameras.front.fovy_deg": {"value": 55.0, "source": {"tag": "calibration", "ref": "cal"}}})
     st, d = TwinState(), tiny.digest()
-    st.record(gates.geometry_gate(tiny, {"geometry.ball.radius_m": 0.02}, 0.001), d)
-    st.record(gates.contact_gate(tiny, [0.1] * 5, [0.1] * 5, 0.01), d)
+    geo = gates.geometry_gate(tiny, {"geometry.ball.radius_m": 0.02}, 0.001)
+    assert not geo.passed and "geometry.table.pos_m" in geo.detail["uncovered"]  # the manifest's geometry is required
+    st.record(geo, d)
     a = fid.assess(tiny, st)
     assert a.level is None and "missing" in a.blockers["L1"][0]
     with pytest.raises(fid.VerdictRefused, match="missing"):
