@@ -1,3 +1,6 @@
+import numpy as np
+
+from rplat.twin import gates
 from rplat.twin.scene import Scene
 
 
@@ -13,3 +16,21 @@ def upgrade(scene: Scene, level: str) -> Scene:
     if level == "L3":
         raw["visual.splat.digest"] = {"value": "abc", "source": {"tag": "capture", "ref": "test-capture"}}
     return Scene.build(scene.twin_of, raw)
+
+
+def good_geom(scene, off=0.001):
+    """A reference that covers every measured geometry value, each off by ``off``."""
+    out = {}
+    for k, v in scene.section("geometry").items():
+        out[k] = [x + off for x in v.value] if isinstance(v.value, tuple) else v.value + off
+    return out
+
+
+def run_all(scene, state, image=True):
+    d = scene.digest()
+    state.record(gates.geometry_gate(scene, good_geom(scene), 0.002), d)
+    state.record(gates.contact_gate(scene, [0.1] * 6, [0.101] * 6, 0.01), d)
+    if image:
+        img = np.full((4, 4, 3), 100, np.uint8)
+        views = {c: (img, img + 2) for c in ("overhead", "front", "wrist")}
+        state.record(gates.image_gate(scene, views, 0.05), d)

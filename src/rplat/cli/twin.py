@@ -32,7 +32,7 @@ class _Twin:
             raise typer.Exit(2) from None
         self.name = target
         self.workspace = workspace or LOCAL_WORKSPACE_ID
-        self.dir = self.platform.workdir("twins", target)
+        self.dir = self.platform.workdir("twins", self.workspace, target)  # a workspace never sees another's twin
         self.scene_path = self.dir / "scene.yaml"
         self.state_path = self.dir / "gates.json"
         self.station = ensure_station(self.platform.meta, target, self.workspace)
@@ -56,12 +56,15 @@ class _Twin:
             typer.echo(str(e), err=True)
             raise typer.Exit(1) from None
 
-    def sync(self, scene, assessment):
-        """Keep the Twin record in step with the computed level and scene."""
+    def sync(self, assessment):
+        """Keep the Twin record in step with the computed level. A scene that reaches no level (base values missing)
+        gets no record written: the schema has no "none" level and we do not make one up."""
         from rplat.schema import Twin
 
-        level = assessment.level or "L1"  # the record always states a level; an incomplete scene is reported by status
         rec = self.twin_record()
+        level = assessment.level
+        if level is None:
+            return rec
         if rec is None:
             return self.platform.meta.put(Twin(workspace_id=self.workspace, station_id=self.station.id, fidelity_level=level,
                                                scene_digest=assessment.scene_digest))
@@ -75,9 +78,9 @@ def _status(t: _Twin) -> dict:
 
     scene, state = t.load()
     a = fid.assess(scene, state)
-    rec = t.sync(scene, a)
+    rec = t.sync(a)
     may = fid.may_decide(a.level)
-    return {"station": t.name, "twin_id": rec.id, "level": a.level, "scene_digest": a.scene_digest,
+    return {"station": t.name, "twin_id": rec.id if rec else None, "record_level": rec.fidelity_level if rec else None, "level": a.level, "scene_digest": a.scene_digest,
             "gates_passed": list(a.gates_passed), "stale_gates": list(a.stale_gates),
             "may_decide": sorted(d for d, ok in may.items() if ok),
             "may_not_decide": {d: ("real trials" if d in fid.NEEDS_REAL_TRIALS else fid.DECISIONS[d])
@@ -86,7 +89,7 @@ def _status(t: _Twin) -> dict:
 
 
 def _text(s: dict) -> str:
-    lines = [f"twin of {s['station']} ({s['twin_id']}): level {s['level'] or 'none'}",
+    lines = [f"twin of {s['station']} ({s['twin_id'] or 'no record'}): level {s['level'] or 'none'}",
              f"scene {s['scene_digest'][:12]}",
              "gates passed: " + (", ".join(s["gates_passed"]) or "none")]
     if s["stale_gates"]:
@@ -150,14 +153,14 @@ def register(app: typer.Typer) -> None:
             if name == "geometry":
                 res = gates.geometry_gate(scene, ev["reference"], ev["tolerance"])
             elif name == "contact":
-                res = gates.contact_gate(ev["predicted"], ev["observed"], ev["tolerance"])
+                res = gates.contact_gate(scene, ev["predicted"], ev["observed"], ev["tolerance"])
             else:
                 import numpy as np
                 from PIL import Image
 
                 pairs = {v: (np.asarray(Image.open(p["sim"]).convert("RGB")), np.asarray(Image.open(p["real"]).convert("RGB")))
                          for v, p in ev["views"].items()}
-                res = gates.image_gate(pairs, ev["tolerance"], ev.get("required"))
+                res = gates.image_gate(scene, pairs, ev["tolerance"], ev.get("required"))
             state.record(res, scene.digest())
         except (gates.GateOrderError, gates.GateError, OSError, KeyError, json.JSONDecodeError) as e:
             typer.echo(f"{type(e).__name__}: {e}" if not isinstance(e, gates.GateOrderError) else str(e), err=True)
@@ -171,21 +174,42 @@ def register(app: typer.Typer) -> None:
 
     @grp.command("decide")
     def decide(ctx: typer.Context, target: str = Target, decision: str = typer.Argument(..., help="What the twin is asked."),
-               workspace: str = Workspace, as_json: bool = JsonOption) -> None:
-        """Say whether this twin may take a decision. Exit 1 when its level is too low (or no twin may take it)."""
+               workspace: str = Workspace,
+               task: str = typer.Option(None, "--task", help="With --successes and --n: check a result too."),
+               successes: int = typer.Option(None, "--successes", help="Successes in the sim result."),
+               n: int = typer.Option(None, "--n", help="Trials in the sim result."),
+               hard: bool = typer.Option(False, "--hard", help="The task is hard."),
+               reference_rate: float = typer.Option(None, "--reference-rate", help="Real or scripted baseline success rate."),
+               as_json: bool = JsonOption) -> None:
+        """Say whether this twin may take a decision. Exit 1 when its level is too low, no twin may take it, or a
+        result given with --task --successes --n looks too good to be true."""
         from rplat.twin import fidelity as fid
 
         t = _Twin(target, workspace)
         scene, state = t.load()
         a = fid.assess(scene, state)
+        scope = None
         try:
             need = fid.required_level(decision)
-            ok = a.level is not None and fid.LEVELS.index(a.level) >= fid.LEVELS.index(need)
-            why = "" if ok else f"needs {need}; twin is at {a.level_name}. " + "; ".join(a.blockers.get(need, ["a lower level first"]))
+            if (successes is None) != (n is None) or (successes is not None and not task):
+                raise typer.BadParameter("--successes, --n and --task go together", param_hint="--successes")
+            if successes is not None:
+                v = fid.issue_verdict(scene, state, decision, task=task, successes=successes, n=n, hard=True if hard else None,
+                                      reference_rate=reference_rate)
+                scope = v.scope
+            else:
+                lacking = a.level is None or fid.LEVELS.index(a.level) < fid.LEVELS.index(need)
+                if lacking:
+                    raise fid.VerdictRefused(f"needs {need}; twin is at {a.level_name}. "
+                                             + "; ".join(a.blockers.get(need, a.blockers.get("L1", ["a lower level first"]))))
+            ok, why = True, ""
         except fid.VerdictRefused as e:
-            need, ok, why = None, False, str(e)
-        emit({"station": target, "decision": decision, "allowed": ok, "needs": need, "level": a.level, "why": why},
-             wants_json(ctx, as_json), f"{decision}: {'allowed' if ok else 'BLOCKED'} at {a.level_name}" + (f" ({why})" if why else ""))
+            need = fid.DECISIONS.get(decision)
+            ok, why = False, str(e)
+        emit({"station": target, "decision": decision, "allowed": ok, "needs": need, "level": a.level, "why": why,
+              "scope": scope}, wants_json(ctx, as_json),
+             f"{decision}: {'allowed' if ok else 'BLOCKED'} at {a.level_name}" + (f" ({why})" if why else "")
+             + (f"\n{scope}" if scope else ""))
         if not ok:
             raise typer.Exit(1)
 

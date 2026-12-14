@@ -11,7 +11,7 @@ number is never read apart from what it is good for. A verdict that needs a high
 refused. No twin level may decide promotion or safety clearance: those need real trials (ADR 0005, 0006).
 
 "Too good to be true": a perfect result on a task that is hard, or whose hardness nobody stated, is flagged and the
-verdict is not accepted until a person looks.
+verdict is refused (TooGoodToBeTrue) until a person looks.
 """
 from __future__ import annotations
 
@@ -19,10 +19,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from rplat.twin.gates import GATES, TwinState
-from rplat.twin.scene import Scene
+from rplat.twin.scene import Scene, base_keys
 
 __all__ = ["LEVELS", "DECISIONS", "NEEDS_REAL_TRIALS", "Assessment", "SimVerdict", "VerdictRefused", "assess",
-           "issue_verdict", "too_good_flags", "may_decide", "required_level"]
+           "issue_verdict", "too_good_flags", "TooGoodToBeTrue", "may_decide", "required_level"]
 
 LEVELS = ("L1", "L2", "L3")
 LEVEL_GATES: dict[str, tuple[str, ...]] = {"L1": (), "L2": GATES[:2], "L3": GATES}
@@ -50,13 +50,17 @@ DECISIONS: dict[str, str] = {
 #: decisions no twin may take at any level
 NEEDS_REAL_TRIALS = frozenset({"promotion", "safety_clearance"})
 
-PERFECT_MIN_TRIALS = 5  # fewer trials than this and a perfect score is not remarkable
+PERFECT_MIN_TRIALS = 3  # fewer trials than this and a perfect score says nothing either way
 HARD_BELOW = 0.8  # a reference success rate at or under this counts as a hard task
 FAR_ABOVE_REFERENCE = 0.25  # sim rate this far above the reference rate is flagged too
 
 
 class VerdictRefused(ValueError):
     """A sim verdict the twin may not issue."""
+
+
+class TooGoodToBeTrue(VerdictRefused):
+    """A result that looks too good for its task; a person looks before it counts as a verdict."""
 
 
 @dataclass(frozen=True)
@@ -92,6 +96,10 @@ def assess(scene: Scene, state: TwinState) -> Assessment:
     digest = scene.digest()
     passed = state.passed_gates(digest)
     level, blockers = None, {}
+    gone = sorted(base_keys(scene.twin_of) - set(scene.values))
+    if gone:  # every level covers the station's whole base scene: deleting values cannot raise a level
+        blockers["L1"] = [f"scene is missing {len(gone)} base values: {', '.join(gone[:3])}" + (" ..." if len(gone) > 3 else "")]
+        return Assessment(scene.twin_of, digest, None, passed, state.stale_gates(digest), blockers)
     for lv in LEVELS:
         lacks = _lacks(lv, scene, passed)
         if lacks:
@@ -119,16 +127,20 @@ def may_decide(level: str | None) -> dict[str, bool]:
 
 
 def too_good_flags(successes: int, n: int, *, hard: bool | None = None, reference_rate: float | None = None) -> tuple[str, ...]:
-    """Reasons a sim result looks too good. ``hard`` says the task is hard; when it is None the reference rate (a real
-    or scripted baseline) decides, and when neither is given hardness is unknown."""
+    """Reasons a sim result looks too good. A task is hard when the caller says so or its reference rate (a real or
+    scripted baseline) is at or under ``HARD_BELOW``; either is enough, and ``hard=False`` against a low reference is
+    still hard. A task counts as easy only with a reference rate above ``HARD_BELOW``; with no reference rate, a
+    perfect result has unknown hardness and is flagged too."""
     flags = []
     rate = successes / n if n else 0.0
-    is_hard = hard if hard is not None else (reference_rate <= HARD_BELOW if reference_rate is not None else None)
-    if n >= PERFECT_MIN_TRIALS and successes == n:
-        if is_hard:
-            flags.append("perfect_on_hard_task")
-        elif is_hard is None:
-            flags.append("perfect_hardness_unknown")
+    if hard or (reference_rate is not None and reference_rate <= HARD_BELOW):
+        known = "hard"
+    elif reference_rate is not None and not hard:
+        known = "easy"
+    else:
+        known = "unknown"
+    if n >= PERFECT_MIN_TRIALS and successes == n and known != "easy":
+        flags.append("perfect_on_hard_task" if known == "hard" else "perfect_hardness_unknown")
     if reference_rate is not None and n >= PERFECT_MIN_TRIALS and rate - reference_rate > FAR_ABOVE_REFERENCE:
         flags.append("far_above_reference")
     return tuple(flags)
@@ -136,7 +148,7 @@ def too_good_flags(successes: int, n: int, *, hard: bool | None = None, referenc
 
 @dataclass(frozen=True)
 class SimVerdict:
-    """A sim result with the scope it is valid in. ``accepted`` is False while a too-good flag stands."""
+    """A sim result with the scope it is valid in. A flagged result never becomes a verdict: it is refused."""
 
     decision: str
     required_level: str
@@ -166,17 +178,23 @@ class SimVerdict:
                 "rate": self.rate, "flags": list(self.flags), "accepted": self.accepted, "scope": self.scope}
 
 
-def issue_verdict(assessment: Assessment, decision: str, *, task: str, successes: int, n: int, twin_id: str | None = None,
-                  hard: bool | None = None, reference_rate: float | None = None) -> SimVerdict:
-    """A verdict the twin may issue, with its validity scope, or ``VerdictRefused``."""
+def issue_verdict(scene: Scene, state: TwinState, decision: str, *, task: str, successes: int, n: int,
+                  twin_id: str | None = None, hard: bool | None = None, reference_rate: float | None = None) -> SimVerdict:
+    """A verdict the twin may issue, with its validity scope. The level is assessed here from the scene and the gate
+    record, never taken from the caller. Refused (``VerdictRefused``) when the decision needs a higher level, and
+    refused as ``TooGoodToBeTrue`` when the result is flagged."""
+    assessment = assess(scene, state)
     need = required_level(decision)
     if assessment.level is None or LEVELS.index(assessment.level) < LEVELS.index(need):
         raise VerdictRefused(f"{decision} needs a twin at {need} or better; this twin of {assessment.twin_of} is at "
                              f"{assessment.level_name}. Still lacking for {need}: "
-                             + "; ".join(assessment.blockers.get(need, ["a lower level first"])))
+                             + "; ".join(assessment.blockers.get(need, assessment.blockers.get("L1", ["a lower level first"]))))
     if not isinstance(n, int) or isinstance(n, bool) or n <= 0 or not isinstance(successes, int) or not 0 <= successes <= n:
         raise VerdictRefused(f"a verdict needs 0 <= successes <= n and n > 0, got {successes}/{n}")
     flags = too_good_flags(successes, n, hard=hard, reference_rate=reference_rate)
+    if flags:
+        raise TooGoodToBeTrue(f"{successes}/{n} on {task} looks too good to be true ({', '.join(flags)}); "
+                              "state the task's hardness and a real reference rate, and have a person look")
     scope = (f"valid for {decision} on {task} at {assessment.level} (twin of {assessment.twin_of}, scene "
              f"{assessment.scene_digest[:12]}, gates {', '.join(assessment.gates_passed) or 'none'}), "
              f"{successes}/{n} trials; not valid for promotion or any decision above {assessment.level}")

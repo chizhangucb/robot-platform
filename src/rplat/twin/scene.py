@@ -38,7 +38,7 @@ from typing import Annotated, Any
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
-__all__ = ["SOURCE_TAGS", "SECTIONS", "Scene", "SceneError", "SceneValue", "Source", "scene_from_sim6"]
+__all__ = ["SOURCE_TAGS", "SECTIONS", "Scene", "SceneError", "SceneValue", "Source", "scene_from_sim6", "base_keys"]
 
 #: tag -> rank. The rank is the fidelity level (1 to 3) the evidence can support.
 SOURCE_TAGS: dict[str, int] = {"default": 1, "asset": 1, "datasheet": 1, "measured": 2, "scan": 2, "calibration": 2,
@@ -195,7 +195,17 @@ class Scene(BaseModel):
 
 
 def scene_from_sim6() -> Scene:
-    """The L1 scene of sim6: ``asset`` geometry and cameras, ``default`` physics (see the adapter's helper)."""
+    """The L1 scene of sim6, read from its pinned MJCF: geometry and cameras tagged ``asset``, physics tagged ``default``."""
     from rplat.adapters.robot._sim6_scene import raw_scene_values
 
     return Scene.build("sim6", raw_scene_values())
+
+
+def base_keys(twin_of: str) -> frozenset[str]:
+    """The keys every twin of this station must hold, pinned in ``base_keys.json`` (a test checks it against the
+    station's own scene). A scene missing any of them is not a twin of that station at any level."""
+    path = Path(__file__).with_name("base_keys.json")
+    try:
+        return frozenset(json.loads(path.read_text(encoding="utf-8"))[twin_of])
+    except KeyError:
+        raise SceneError(f"no pinned key manifest for {twin_of!r}") from None

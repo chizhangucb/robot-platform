@@ -1,8 +1,10 @@
 """sim6's scene values, read from its pinned MJCF with MuJoCo (the twin package may not import the SDK itself).
 
-``raw_scene_values()`` gives ``{key: {"value": .., "source": {"tag": .., "ref": ..}}}`` for ``rplat.twin.scene``:
-geometry and camera poses are ``asset`` values, the physics settings are the ``default`` block of that file (nobody
-has checked them against a real arm).
+``raw_scene_values()`` gives ``{key: {"value": .., "source": {"tag": .., "ref": ..}}}`` for ``rplat.twin.scene``.
+Everything is read from the MJCF: geometry and camera poses are tagged ``asset`` (drawn by hand in that file). The
+physics values (gravity, time step, masses, friction, joint damping, actuator gains) are the file's settings, set
+by its author and never checked against a real arm, so they are tagged ``default``, whether they come from the
+file's ``<default>`` block or from an explicit attribute.
 """
 from __future__ import annotations
 
