@@ -18,6 +18,7 @@ import secrets
 import stat
 import threading
 import time
+import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -179,16 +180,24 @@ class SessionWriter:
         self._pending: _Pending | None = None
         self._committed: list[tuple[int, int, str]] = []  # start, end, id of committed episodes, in order
         self._closed = False
+        self.read_only = False  # set by close(): the sealed file was made read-only
         self.meta = meta
         if not meta.started_at_ns:
             meta.started_at_ns = self._clock()
         if self.path.exists():
             raise SessionError(f"{self.path} exists: a session file is written once, recover or read it instead")
         self._fw = FileWriter(self.path, profile="rplat")
-        self._fw.metadata(META, meta.to_record())  # outside chunks, right after the header: survives any crash
-        self._fw.sync()
-        for kind, topic in (("events", EVENTS), ("commits", COMMITS), ("write_times", WRITE_TIMES)):
-            self.add_stream(topic, kind=kind)
+        try:  # a constructor that fails removes the file it created (Ctrl-C included): no session half made
+            self._fw.metadata(META, meta.to_record())  # outside chunks, right after the header: survives any crash
+            self._fw.sync()
+            for kind, topic in (("events", EVENTS), ("commits", COMMITS), ("write_times", WRITE_TIMES)):
+                self.add_stream(topic, kind=kind)
+        except BaseException:
+            try:
+                self._fw.abandon()
+            finally:
+                self.path.unlink(missing_ok=True)
+            raise
 
     # ---------------------------------------------------------------- streams
 
@@ -422,16 +431,20 @@ class SessionWriter:
             self._after_write()
             return seq
 
-    def end_episode(self, reason: str = "finished", *, t_ns: int | None = None) -> int:
+    def end_episode(self, reason: str = "finished", *, t_ns: int | None = None,
+                    extra: Mapping[str, Any] | None = None) -> int:
         """Write ``episode_end``. The episode is not complete until its commit: that follows once every sensor
-        stream delivers a sample captured after the end, or after ``commit_wait_s``."""
+        stream delivers a sample captured after the end, or after ``commit_wait_s``. ``extra`` adds fields to the
+        event's data (``outcome_evidence``), never replacing ``episode_id`` or ``reason``."""
         with self._lock:
             self._check_open()
             if self._episode is None:
                 raise EpisodeError("no episode is open")
             ep, start = self._episode
             t = self._clock() if t_ns is None else t_ns
-            seq = self._event(EVENTS, "episode_end", {"episode_id": ep, "reason": reason}, ep, t)
+            if extra and {"episode_id", "reason"} & set(extra):
+                raise ValueError("extra may not replace episode_id or reason")
+            seq = self._event(EVENTS, "episode_end", {**(extra or {}), "episode_id": ep, "reason": reason}, ep, t)
             self._episode = None
             self._pending = _Pending(ep, start, t, self._clock())
             self._after_write()
@@ -482,7 +495,14 @@ class SessionWriter:
             self._fw.metadata(META_END, {"ended_at_ns": str(self._clock())})
             self._fw.finish()
             self._closed = True
-        os.chmod(self.path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+        try:
+            os.chmod(self.path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+        except OSError as e:  # finish() sealed it: a file left writable is a warning, never a seal failure
+            self.read_only = False
+            warnings.warn(f"{self.path} is sealed but could not be made read-only: {type(e).__name__}: {e}",
+                          stacklevel=2)
+        else:
+            self.read_only = True
 
     def abandon(self) -> None:
         """Drop the file handle without a footer, as a crash would. The file stays unsealed."""

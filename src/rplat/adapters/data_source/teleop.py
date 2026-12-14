@@ -13,8 +13,6 @@ from pathlib import Path
 
 from rplat.slots import DataSource, SourceEpisode, SourceFrame, register
 
-JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
-
 
 @register("data_source", "teleop")
 class TeleopDataSource(DataSource):
@@ -43,29 +41,37 @@ class TeleopDataSource(DataSource):
 
         from rplat.adapters.teleop.sim_leader import SimLeader
 
-        names = tuple(f"{self.arm}/{j}" for j in JOINTS)
         t = [1_000_000_000]
         dev = SimLeader(arm=self.arm, waypoints=[(0.3,) * 6], speed=0.5, clock_ns=lambda: t[0])
+        joints = tuple(dev.action_spec().parts[0].components)  # the device states its joint names: used by name
         dev.connect()
-        dev.begin((0.0,) * 6)
-        q = np.zeros(6, dtype=np.float32)
+        dev.begin((0.0,) * len(joints))
+        q = np.zeros(len(joints), dtype=np.float32)
         frames = []
+        last = None
         for _ in range(self.n_frames):
             t[0] += round(1e9 / self.rate_hz)
             r = dev.read()
-            frames.append(SourceFrame(time_ns=r.time_ns, observations={f"{self.arm}/joint_states": q.copy()},
+            last = _time_ns(r.time_ns, last, "simulated leader")
+            frames.append(SourceFrame(time_ns=last, observations={f"{self.arm}/joint_states": q.copy()},
                                       control_source="human", action=tuple(float(v) for v in r.values)))
             q = np.asarray(r.values, dtype=np.float32)
         dev.disconnect()
-        yield SourceEpisode(source="sim", frames=tuple(frames), action_names=names, task="teleop_demo",
+        yield SourceEpisode(source="sim", frames=tuple(frames), action_names=tuple(f"{self.arm}/{j}" for j in joints),
+                            task="teleop_demo",
                             rights={"license": "internal", "origin": "rplat teleop data source (simulated leader)"})
 
     def _from_files(self) -> Iterator[SourceEpisode]:
+        """Committed episodes of sealed files. A sample that came after its episode's commit is not part of it
+        (ADR 0007): joint states are filtered with ``rplat.data.loader.after_commit``, the A03 loader's own check.
+        Joints are matched by name: the observation is in the joint state message's own name order, and each
+        action is the commanded action put into that same order by the commanded stream's names."""
         import bisect
 
         import numpy as np
 
-        from rplat.data.session import SessionReader, episode_spans, joint_topic
+        from rplat.data.loader import after_commit
+        from rplat.data.session import SessionReader, commanded_topic, episode_spans, joint_topic
 
         for path in self.sessions:
             rd = SessionReader(path)
@@ -74,7 +80,9 @@ class TeleopDataSource(DataSource):
             events = rd.events()
             if any(e["type"] == "record_failed" for e in events):
                 raise ValueError(f"{path}: its recording failed, so it is not read as a data source")
+            late = after_commit(rd)
             spans = episode_spans(events)
+            infos = rd.streams()
             by_ep: dict[str, list] = {}
             for fr in rd.frames():
                 if fr.episode_id is not None:
@@ -86,22 +94,52 @@ class TeleopDataSource(DataSource):
                 if not frames:
                     raise ValueError(f"{path}: episode {ep_id} has a commit but no control steps")
                 arm = frames[0].arm
-                states = [(m.log_time_ns, tuple(m.data["position"])) for m in rd.messages([joint_topic(arm)])]
+                jnames, states = None, []
+                for m in rd.messages([joint_topic(arm)]):
+                    if late(m.topic, m.log_time_ns, m.sequence):
+                        continue  # captured inside an episode, written after its commit: not part of it
+                    names = tuple(m.data["name"])
+                    if jnames is None:
+                        jnames = names
+                    elif names != jnames:
+                        raise ValueError(f"{path}: {arm} joint states change their joint names: {list(jnames)} "
+                                         f"then {list(names)}")
+                    states.append((m.log_time_ns, tuple(m.data["position"])))
+                cnames = next((tuple(i.names) for i in infos if i.topic == commanded_topic(arm)), ())
+                if (jnames is None or len(set(jnames)) != len(jnames) or set(cnames) != set(jnames)
+                        or len(cnames) != len(jnames)):
+                    raise ValueError(f"{path}: {arm} joint names {list(jnames or ())} and commanded names "
+                                     f"{list(cnames)} do not match one to one: joints are matched by name only")
+                to_joint = [cnames.index(n) for n in jnames]
                 times = [x[0] for x in states]
                 out = []
                 for fr in sorted(frames, key=lambda f: f.log_time_ns):
                     i = bisect.bisect_right(times, fr.log_time_ns) - 1
                     if i < 0:
                         raise ValueError(f"{path}: episode {ep_id} step {fr.step} has no joint state before it")
+                    if len(fr.commanded) != len(cnames):
+                        raise ValueError(f"{path}: episode {ep_id} step {fr.step} commands {len(fr.commanded)} "
+                                         f"values for {len(cnames)} joints")
                     out.append(SourceFrame(time_ns=fr.log_time_ns,
                                            observations={f"{arm}/joint_states": np.asarray(states[i][1],
                                                                                                 dtype="float32")},
-                                           control_source=fr.control_source, action=tuple(fr.commanded)))
-                if len({f.time_ns for f in out}) != len(out):
-                    raise ValueError(f"{path}: episode {ep_id} repeats a capture time")
-                joints = rd.streams()
-                names = next((s.names for s in joints if s.topic == joint_topic(arm)), ())
+                                           control_source=fr.control_source,
+                                           action=tuple(float(fr.commanded[k]) for k in to_joint)))
+                last = None
+                for f in out:
+                    last = _time_ns(f.time_ns, last, f"{path}: episode {ep_id}")
                 yield SourceEpisode(source=sp["start_data"].get("source", "sim"), frames=tuple(out),
-                                    action_names=tuple(f"{arm}/{n}" for n in names), task=sp["start_data"].get(
+                                    action_names=tuple(f"{arm}/{n}" for n in jnames), task=sp["start_data"].get(
                                         "task_id") or "",
                                     rights={"license": "internal", "origin": f"rplat session {rd.meta.session_id}"})
+
+
+def _time_ns(t, last: int | None, where: str) -> int:
+    """A frame time as int ns: a finite whole number strictly after ``last``, or ValueError naming why."""
+    import math
+
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or t != math.floor(t):
+        raise ValueError(f"{where}: time {t!r} is not a finite whole number of ns")
+    if last is not None and int(t) <= last:
+        raise ValueError(f"{where}: time {int(t)} does not follow {last}: a capture time repeats or goes back")
+    return int(t)

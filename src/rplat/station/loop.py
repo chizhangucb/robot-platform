@@ -57,7 +57,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -284,7 +284,8 @@ class ControlLoop:
                  token_for: Callable[[int], Any] | None = None, control_source: str = "policy",
                  record_checkpoint: bool = True,
                  placement: Callable[[], Mapping[str, Any]] | None = None,
-                 tick_guard: Callable[[int], None] | None = None):
+                 tick_guard: Callable[[int], None] | None = None,
+                 judge: Callable[[], tuple[bool, Mapping[str, Any]]] | None = None):
         if control_source not in ("policy", "human"):
             raise ValueError(f"control_source is policy or human, got {control_source!r}")
         #: who the episode's rows come from: ``human`` when the "policy" is a teleop driver (``rplat.station.collect``)
@@ -298,6 +299,10 @@ class ControlLoop:
         #: called once per tick of an open episode with the station time (ns), after the policy worker check; whatever
         #: it raises ends the episode held (a teleop source that stalled)
         self._tick_guard = tick_guard
+        #: decides a finished episode's outcome and gives the facts it read, in one read (``rplat.station.collect``):
+        #: recorded as ``outcome_evidence`` in the ``episode_end`` event, so the label can be checked from the file.
+        #: None keeps A06's way (``robot.task_success()`` after the end, nothing more recorded)
+        self._judge = judge
         self.robot, self.s0, self.policy = robot, system0, policy
         self.w = _GuardedWriter(writer, lambda: self._now())
         self.settings, self.clock, self.sensors = settings, clock, sensors
@@ -753,8 +758,20 @@ class ControlLoop:
                 self._event("chunk_unused", {"policy_call_id": cid, "reason": "no row of it was executed"})
         self._episode_calls = []
         if episode_open:
-            self.w.end_episode(result.end_reason, t_ns=self._now())
-            if self.robot.has("success_signal") and result.end_reason == "finished":
+            if self._judge is not None:
+                evidence = None
+                if result.end_reason == "finished":
+                    try:
+                        ok, facts = self._judge()
+                        result.outcome = "success" if ok else "failure"
+                        evidence = {"outcome": result.outcome, **facts}
+                    except Exception:  # noqa: BLE001 (no verdict is unknown, never a guess)
+                        result.outcome = "unknown"
+                self.w.end_episode(result.end_reason, t_ns=self._now(),
+                                   extra={"outcome_evidence": evidence} if evidence else None)
+            else:
+                self.w.end_episode(result.end_reason, t_ns=self._now())
+            if self._judge is None and self.robot.has("success_signal") and result.end_reason == "finished":
                 try:
                     result.outcome = "success" if self.robot.task_success() else "failure"
                 except Exception:  # noqa: BLE001 (no verdict is unknown, never a guess)
@@ -842,6 +859,129 @@ class StationBlocked(RuntimeError):
         self.report = report
 
 
+# What a run's session file is when the run returns or is interrupted.
+FILE_NOT_ENDED = "not ended"
+FILE_INDEXED = "sealed and indexed"
+FILE_NOT_INDEXED = "sealed, not indexed: the next collect, run or index rebuild indexes it"
+FILE_FAILED = "sealed, recording failed: never indexed"
+FILE_UNSEALED = "unsealed: a crash left it; it is recovered when it is indexed"
+FILE_STATES = (FILE_NOT_ENDED, FILE_INDEXED, FILE_NOT_INDEXED, FILE_FAILED, FILE_UNSEALED)
+
+
+class SessionInterrupted(KeyboardInterrupt):
+    """Ctrl-C during a recorded run, raised once the file is sealed and (when it could be) indexed. ``result`` is
+    the run's result so far: ``result.path`` is the session file and ``result.file_state`` what state it is in."""
+
+    def __init__(self, result: Any):
+        self.result = result
+        super().__init__(f"interrupted: session {result.path} is {result.file_state}")
+
+
+@dataclass
+class Ended:
+    """How a run's session ended: ``closed`` (``ControlLoop.close``, None when it did not return), ``sealed`` (read
+    from the file itself), ``indexable`` (sealed, no recording failure), what went wrong while ending, and a
+    Ctrl-C (or other ``BaseException``) that came while ending, to raise once the session is indexed."""
+
+    closed: Any
+    sealed: bool
+    indexable: bool
+    problems: list[str]
+    interrupt: BaseException | None
+
+
+def _steps(steps: Sequence[tuple[str, Callable[[], Any]]], problems: list[str],
+           caught: list[BaseException]) -> list[Any]:
+    """Run every step, each one in a ``finally`` of the one before, whatever it raises (Ctrl-C included)."""
+    out: list[Any] = [None] * len(steps)
+
+    def run(i: int) -> None:
+        if i == len(steps):
+            return
+        what, fn = steps[i]
+        try:
+            out[i] = fn()
+        except BaseException as e:  # noqa: BLE001 - every step runs; the first interrupt is raised later
+            problems.append(f"{what}: {type(e).__name__}: {e}")
+            caught.append(e)
+        finally:
+            run(i + 1)
+
+    run(0)
+    return out
+
+
+def file_sealed(path: Any) -> bool:
+    """Whether the file at ``path`` is sealed, read from the file: what ``finish()`` wrote is what counts."""
+    from rplat.data.session import SessionReader
+
+    try:
+        return SessionReader(path).sealed
+    except Exception:  # noqa: BLE001 - a missing or unreadable file is not sealed
+        return False
+
+
+def end_session(loop: Any, writer: Any, path: Any, release: Sequence[tuple[str, Callable[[], Any]]]) -> Ended:
+    """Close the loop, seal the file, then every ``release`` step (device disconnect, sim close). Each runs whatever
+    the one before raised, Ctrl-C included. Sealing and indexing are two steps: the file is sealed if ``finish()``
+    sealed it, whatever ``close()`` raised after that (a file left writable is a warning). It is indexable if
+    sealed and nothing says the recording failed."""
+    from rplat.data.session import SessionReader
+
+    problems: list[str] = []
+    caught: list[BaseException] = []
+    got = _steps([("closing the loop failed", loop.close), ("sealing the file failed", writer.close), *release], problems, caught)
+    closed = got[0]
+    sealed = file_sealed(path)
+    failed = closed is not None and closed.record_failure is not None
+    if closed is None and any(isinstance(e, Exception) for e in caught[:1]):
+        failed = True  # the loop could not say how the recording ended: never indexed as whole
+    if sealed and not failed:
+        try:
+            failed = any(e["type"] == "record_failed" for e in SessionReader(path).events())
+        except Exception as e:  # noqa: BLE001
+            problems.append(f"reading the sealed file: {type(e).__name__}: {e}")
+            failed = True
+    interrupt = next((e for e in caught if not isinstance(e, Exception)), None)
+    return Ended(closed, sealed, sealed and not failed, problems, interrupt)
+
+
+def index_session(platform: Any, path: Any) -> Any:
+    """Index one sealed session file and store its session and episode records. Returns what ``ingest`` built."""
+    from rplat.data.index import Index
+
+    built = Index(platform.home / "index").ingest(path, meta=platform.meta)
+    platform.meta.put(built.session)
+    for ep in built.episodes:
+        platform.meta.put(ep)
+    return built
+
+
+def index_pending(platform: Any) -> list[str]:
+    """Index every sealed session file under ``sessions/`` that a run left unindexed (it was interrupted while
+    indexing), skipping unsealed files (a run may still be writing them) and failed recordings. A file counts as
+    indexed when a session row names it (``raw_log_key``), not by its name. Returns the session ids indexed."""
+    from rplat.data.index import Index
+    from rplat.data.session import SessionReader
+
+    folder = platform.home / "sessions"
+    if not folder.exists():
+        return []
+    known = {r["raw_log_key"] for r in Index(platform.home / "index").rows("session")}
+    done = []
+    for p in sorted(folder.glob("*.mcap")):
+        if p.name.endswith(".recovered.mcap") or f"sessions/{p.name}" in known:
+            continue
+        try:
+            rd = SessionReader(p)
+            if not rd.sealed or any(e["type"] == "record_failed" for e in rd.events()):
+                continue
+        except Exception:  # noqa: BLE001 - not a readable session: left for a rebuild to report
+            continue
+        done.append(index_session(platform, p).session.id)
+    return done
+
+
 @dataclass
 class SessionResult:
     session_id: str
@@ -855,12 +995,15 @@ class SessionResult:
     jitter: dict[str, Any] = field(default_factory=dict)
     stopped: str | None = None  # why the run ended early
     enrolled: bool = False  # the station was enrolled on first use
+    file_state: str = FILE_NOT_ENDED  # what the session file is now (``FILE_STATES``)
+    caught_up: list[str] = field(default_factory=list)  # sealed sessions an earlier run left unindexed, indexed now
 
     def to_dict(self) -> dict[str, Any]:
         return {"session_id": self.session_id, "path": self.path, "station_id": self.station_id,
                 "snapshot_id": self.snapshot_id, "snapshot_digest": self.snapshot_digest,
                 "checkpoint_id": self.checkpoint_id, "rate_hz": self.rate_hz, "stopped": self.stopped,
-                "enrolled": self.enrolled, "jitter": self.jitter,
+                "enrolled": self.enrolled, "jitter": self.jitter, "file_state": self.file_state,
+                "caught_up": self.caught_up,
                 "episodes": [{"episode_id": e.episode_id, "index": e.index, "end_reason": e.end_reason,
                               "outcome": e.outcome, "ticks": e.ticks, "home_ticks": e.home_ticks, "flags": e.flags,
                               "skipped": e.skipped, "lateness_ms": e.lateness_ms} for e in self.episodes]}
@@ -973,33 +1116,41 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
     if not report.passed:
         raise StationBlocked(report)
 
+    caught_up = index_pending(platform)  # sealed sessions an interrupted run left unindexed
     clock: RealClock | SimClock = SimClock() if sim_time else RealClock()
     rate = float(expected.control_hz)
-    sim = SimStation(wiring, allow_fakes, clock=clock.seconds).open()
-    robot, sensors = sim.robot, sim.sensors
-    limits = limits_from_profile(expected.safety_profile, robot.equipment())
-    task = ensure_task(meta, workspace_id)
-    role = robot.equipment().arms[0].role
-    policy = scripted_policy(role, rate, horizon)
-    ck = ensure_checkpoint(meta, task, policy, policy_name, steps_per_call)
-    session_id = new_id("ses")
-    path = platform.home / "sessions" / f"{session_id}.mcap"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    smeta = SessionMeta(session_id=session_id, workspace_id=workspace_id, station_id=station.id,
-                        snapshot_id=expected.id, snapshot_digest=expected.digest, mode="sim", planner_adapter="none",
-                        started_at_ns=clock.mono_ns() + clock.offset_ns)
-    writer = SessionWriter(path, smeta, clock_ns=lambda: clock.mono_ns() + clock.offset_ns)
-    out = SessionResult(session_id, str(path), station.id, expected.id, expected.digest, ck.id, rate, enrolled=enrolled)
-    holder: dict[str, ControlLoop] = {}
-    kw: dict[str, Any] = {} if clock.real else {"clock_ns": clock.mono_ns}
-    s0 = System0(robot, limits, station_id=station.id, workspace_id=workspace_id, session_id=session_id,
-                 on_event=lambda e: holder["loop"].on_system0_event(e) if "loop" in holder else None, **kw)
-    settings = LoopSettings(rate_hz=rate, steps_per_call=steps_per_call, episode_s=episode_s, auto_home=auto_home)
-    loop = ControlLoop(robot=robot, system0=s0, policy=policy, writer=writer, profile=expected.safety_profile,
-                       settings=settings, clock=clock, checkpoint=ck, sensors=sensors, instruction=task.instruction,
-                       threaded=threaded, sim_latency_s=sim_latency_s)
-    holder["loop"] = loop
-    start = [x for r, x in zip(limits.joint_order, loop.start_pose.pose) if r.startswith(f"{role}/")]
+    sim, writer = None, None
+    try:  # whatever fails while building (Ctrl-C included) leaves no live sim and no session file
+        sim = SimStation(wiring, allow_fakes, clock=clock.seconds).open()
+        robot, sensors = sim.robot, sim.sensors
+        limits = limits_from_profile(expected.safety_profile, robot.equipment())
+        task = ensure_task(meta, workspace_id)
+        role = robot.equipment().arms[0].role
+        policy = scripted_policy(role, rate, horizon)
+        ck = ensure_checkpoint(meta, task, policy, policy_name, steps_per_call)
+        session_id = new_id("ses")
+        path = platform.home / "sessions" / f"{session_id}.mcap"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        smeta = SessionMeta(session_id=session_id, workspace_id=workspace_id, station_id=station.id,
+                            snapshot_id=expected.id, snapshot_digest=expected.digest, mode="sim",
+                            planner_adapter="none", started_at_ns=clock.mono_ns() + clock.offset_ns)
+        writer = SessionWriter(path, smeta, clock_ns=lambda: clock.mono_ns() + clock.offset_ns)
+        out = SessionResult(session_id, str(path), station.id, expected.id, expected.digest, ck.id, rate,
+                            enrolled=enrolled, caught_up=caught_up)
+        holder: dict[str, ControlLoop] = {}
+        kw: dict[str, Any] = {} if clock.real else {"clock_ns": clock.mono_ns}
+        s0 = System0(robot, limits, station_id=station.id, workspace_id=workspace_id, session_id=session_id,
+                     on_event=lambda e: holder["loop"].on_system0_event(e) if "loop" in holder else None, **kw)
+        settings = LoopSettings(rate_hz=rate, steps_per_call=steps_per_call, episode_s=episode_s, auto_home=auto_home)
+        loop = ControlLoop(robot=robot, system0=s0, policy=policy, writer=writer, profile=expected.safety_profile,
+                           settings=settings, clock=clock, checkpoint=ck, sensors=sensors, instruction=task.instruction,
+                           threaded=threaded, sim_latency_s=sim_latency_s)
+        holder["loop"] = loop
+        start = [x for r, x in zip(limits.joint_order, loop.start_pose.pose) if r.startswith(f"{role}/")]
+    except BaseException:
+        abandon_setup(writer, sim)
+        raise
+    interrupt: BaseException | None = None
     try:
         loop.setup()
         for i in range(episodes):
@@ -1010,28 +1161,61 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
                 on_episode(res)
     except (Stopped, StartPoseBlocked, SafetyError, PolicyError, RecordingFailed) as e:
         out.stopped = f"{type(e).__name__}: {e}"
+    except BaseException as e:  # Ctrl-C or anything unexpected: the session is still sealed and indexed first
+        interrupt = e
+        out.stopped = f"interrupted: {type(e).__name__}: {e}".rstrip(": ")
     finally:
-        sealed = False
-        try:
-            closed = loop.close()
-        finally:
-            try:
-                writer.close()  # seals what it can
-                sealed = True
-            except Exception as e:  # noqa: BLE001
-                out.stopped = out.stopped or f"sealing the file failed: {type(e).__name__}: {e}"
-            sim.close()
-    if closed.record_failure is not None or closed.abandoned:
+        ended = end_session(loop, writer, path, [("closing the simulator failed", sim.close)])
+    interrupt = interrupt or ended.interrupt
+    closed = ended.closed
+    if ended.problems:
+        out.stopped = out.stopped or "; ".join(ended.problems)
+    if closed is not None and (closed.record_failure is not None or closed.abandoned):
         out.stopped = out.stopped or f"recording failed: {closed.record_failure}; abandoned calls {closed.abandoned}"
-    if not sealed or closed.record_failure is not None or not SessionReader(path).sealed:
-        return out  # a failed or unsealed recording is never indexed
-    idx = Index(platform.home / "index")
-    built = idx.ingest(path, meta=meta)
-    meta.put(built.session)
-    for ep in built.episodes:
-        meta.put(ep)
-    for res in out.episodes:
-        if res.episode_id and res.outcome != "unknown":
-            idx.set_outcome(res.episode_id, res.outcome)
-    out.jitter = jitter(path)
+    out.file_state = FILE_NOT_INDEXED if ended.indexable else FILE_FAILED if ended.sealed else FILE_UNSEALED
+    try:
+        if ended.indexable:
+            idx = Index(platform.home / "index")
+            index_session(platform, path)
+            out.file_state = FILE_INDEXED
+            for res in out.episodes:
+                if res.episode_id and res.outcome != "unknown":
+                    idx.set_outcome(res.episode_id, res.outcome)
+            out.jitter = jitter(path)
+    except BaseException as e:
+        if isinstance(e, Exception) and interrupt is None:
+            raise
+        interrupt = interrupt or e
+    if interrupt is not None:
+        raise_interrupt(interrupt, out)
     return out
+
+
+def abandon_setup(writer: Any, sim: Any, release: Sequence[tuple[str, Callable[[], Any]]] = ()) -> None:
+    """A run whose setup failed (Ctrl-C included): no episode ran, so the session file is removed, then every
+    ``release`` step and the simulator close, each whatever the one before raised."""
+    problems: list[str] = []
+    caught: list[BaseException] = []
+
+    def drop() -> None:
+        if writer is not None:
+            path = writer.path
+            try:
+                writer.abandon()
+            finally:
+                path.unlink(missing_ok=True)  # no episode was run: nothing to keep
+
+    _steps([("removing the session file failed", drop), *release,
+            ("closing the simulator failed", sim.close if sim is not None else (lambda: None))], problems, caught)
+    first = next((e for e in caught if not isinstance(e, Exception)), None)
+    if first is not None:
+        raise first
+
+
+def raise_interrupt(e: BaseException, out: Any) -> None:
+    """Raise what interrupted a run once its session is sealed and indexed: Ctrl-C as ``SessionInterrupted``
+    (carrying the result), anything else as itself with the session path and state added as a note."""
+    if isinstance(e, KeyboardInterrupt) and not isinstance(e, SessionInterrupted):
+        raise SessionInterrupted(out) from e
+    e.add_note(f"session {out.path} is {out.file_state}")
+    raise e

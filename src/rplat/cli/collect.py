@@ -20,11 +20,13 @@ STATIONS = ("sim6",)
 def _text(r) -> str:
     j = r.jitter.get("lateness_ms", {})
     lines = [f"session {r.session_id}  station {r.station_id}  snapshot {r.snapshot_id}  teleop {r.teleop}",
-             f"  file {r.path}",
+             f"  file {r.path}  ({r.file_state})",
              f"  {r.committed} episodes committed  {r.rate_hz:g} Hz  lateness p50 {j.get('p50', 0):.3f} ms  "
              f"p99 {j.get('p99', 0):.3f} ms  max {j.get('max', 0):.3f} ms"]
     if r.enrolled:
         lines.append("  station enrolled on first use")
+    if r.caught_up:
+        lines.append(f"  indexed {len(r.caught_up)} sealed session(s) an interrupted run left: {', '.join(r.caught_up)}")
     for e in r.episodes:
         labels = " ".join(f"{k}={v}" for k, v in r.labels.get(e.episode_id or "", []))
         lines.append(f"  #{e.index} {e.episode_id}  {e.end_reason}  {e.outcome}  {e.ticks} ticks  [{labels}]")
@@ -61,7 +63,7 @@ def register(app: typer.Typer) -> None:
         from rplat.station.coverage import SIM6_BALL_GRID, Grid
         from rplat.station.discovery import load_wiring, require_allowed
         from rplat.station.executor import LoadRefused
-        from rplat.station.loop import StationBlocked
+        from rplat.station.loop import SessionInterrupted, StationBlocked
         from rplat.station.snapshot import LOCAL_WORKSPACE_ID
 
         if station not in STATIONS:
@@ -95,6 +97,10 @@ def register(app: typer.Typer) -> None:
                                     placement=placement, grid=g, tags=tuple(label), stall_s=stall_s,
                                     allow_fakes=cfg.allow_fakes, sim_time=sim_time, threaded=not sim_time,
                                     device_kwargs={"keys": keys} if keys else None)
+        except SessionInterrupted as e:  # Ctrl-C: the session is sealed and indexed first; say where it is
+            emit(e.result.to_dict(), wants_json(ctx, as_json), _text(e.result))
+            typer.echo(f"interrupted: session {e.result.path} is {e.result.file_state}", err=True)
+            raise typer.Exit(130) from None
         except StationBlocked as e:
             typer.echo(f"station check did not pass, nothing moved:\n{e}", err=True)
             raise typer.Exit(1) from None

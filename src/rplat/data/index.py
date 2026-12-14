@@ -7,14 +7,16 @@ and give the same rows (event and stream ids are derived, ADR 0009). What people
 a rebuild leaves alone, and ``episodes()`` lays them over the rebuilt rows.
 
 Each table row keeps a few columns to query by and ``record_json``, the whole schema record, so reading back is
-lossless. A table is replaced as a whole file (write, fsync, rename), and a lock file keeps two writers apart.
+lossless. A table is replaced as a whole file (write, fsync, rename), and a lock file keeps two writers apart: a
+label's checks and its write are one locked step, and a rebuild reads and replaces under the lock. A label whose
+episode a rebuild no longer finds is moved to a sixth table, ``label_dropped``, never deleted or left orphaned.
 """
 from __future__ import annotations
 
 import fcntl
 import os
 import time
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -72,12 +74,20 @@ _SCHEMAS: dict[str, pa.Schema] = {
                         ("topic", _S), ("sequence", _I), ("type", _S), ("log_time_ns", _I), ("record_json", _S)]),
     "label": pa.schema([("workspace_id", _S), ("session_id", _S), ("episode_id", _S), ("key", _S), ("value", _S),
                         ("member_id", _S), ("time_ns", _I)]),
+    # labels a rebuild took out because their episode is no longer in the raw files: kept here, never deleted
+    "label_dropped": pa.schema([("workspace_id", _S), ("session_id", _S), ("episode_id", _S), ("key", _S),
+                                ("value", _S), ("member_id", _S), ("time_ns", _I), ("dropped_ns", _I),
+                                ("reason", _S)]),
 }
 
 
 def _dt(ns: int) -> datetime:
     """A time derived from the file, never from the clock, so a rebuild gives the same record."""
     return datetime.fromtimestamp(ns / 1e9, tz=timezone.utc)
+
+
+class LabelRefused(ValueError):
+    """A label that cannot be attached: the recording is unsealed, failed, or the episode is not committed."""
 
 
 class RebuildError(SessionError):
@@ -189,6 +199,7 @@ class Index:
     def __init__(self, root: str | Path):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
+        self.dropped_labels: list[dict[str, Any]] = []  # labels the last rebuild moved to ``label_dropped``
 
     # ---------------------------------------------------------------- tables
 
@@ -276,49 +287,72 @@ class Index:
     def _replace(self, builts: Sequence[Built], *, everything: bool = False) -> None:
         """Put the rows of ``builts`` in the four tables, replacing those sessions (or, with ``everything``, all
         rows). Every new table file is written and fsynced before any is renamed into place."""
+        with self._locked():
+            self._replace_locked(builts, everything=everything)
+
+    def _replace_locked(self, builts: Sequence[Built], *, everything: bool = False,
+                        extra: Mapping[str, Sequence[dict[str, Any]]] | None = None) -> None:
+        """``_replace`` for a caller that holds the lock. ``extra`` tables are staged and renamed with the rest."""
         ids = {b.session.id for b in builts}
         new = [self._rows(b) for b in builts]
-        with self._locked():
-            staged = {}
-            for table in RAW_TABLES:
-                keep = [] if everything else [r for r in self.rows(table) if r["session_id"] not in ids]
-                staged[table] = self._stage(table, [*keep, *(r for n in new for r in n[table])])
-            for table, tmp in staged.items():
-                os.replace(tmp, self._path(table))
+        staged = {}
+        for table in RAW_TABLES:
+            keep = [] if everything else [r for r in self.rows(table) if r["session_id"] not in ids]
+            staged[table] = self._stage(table, [*keep, *(r for n in new for r in n[table])])
+        for table, rows in (extra or {}).items():
+            staged[table] = self._stage(table, rows)
+        for table, tmp in staged.items():
+            os.replace(tmp, self._path(table))
 
     def rebuild(self, raw_dir: str | Path, *, meta: Any = None) -> list[str]:
         """Replace the four rebuilt tables with what every raw file in ``raw_dir`` gives. Labels are kept. Returns
         the session ids. A recovered copy (``*.recovered.mcap``) is never indexed on its own: its original is.
 
         All or nothing: every file is read first, and one that cannot be read fails the whole rebuild with
-        ``RebuildError`` naming each bad file, leaving the old index exactly as it was."""
-        files = sorted(p for p in Path(raw_dir).glob("*.mcap") if not p.name.endswith(".recovered.mcap"))
-        builts, bad = [], {}
-        for p in files:
-            try:
-                builts.append(self._prepare(p))
-            except Exception as e:  # noqa: BLE001 - report every bad file, whatever is wrong with it
-                bad[p.name] = f"{type(e).__name__}: {e}"
-        seen: dict[str, tuple[str, Built]] = {}
-        unique = []
-        for p, b in zip((f for f in files if f.name not in bad), builts):
-            sid = b.session.id
-            if sid in seen:
-                other, first = seen[sid]
-                if first.session.raw_sha256 != b.session.raw_sha256:
-                    bad[p.name] = f"session {sid} is also in {other} with different bytes"
-                    bad.setdefault(other, f"session {sid} is also in {p.name} with different bytes")
-                continue  # the same file twice: one session, as ingest would leave it
-            seen[sid] = (p.name, b)
-            unique.append(b)
-        builts = unique
-        if bad:
-            raise RebuildError(bad)
-        if meta is not None:
-            for b in builts:
-                if b.recovery is not None:
-                    meta.put(b.recovery.derivation)
-        self._replace(builts, everything=True)
+        ``RebuildError`` naming each bad file, leaving the old index exactly as it was.
+
+        The whole rebuild, the reads included, holds the index lock: an ingest or a label that comes while it runs
+        waits and lands after it, so nothing ingested in between is dropped. A label whose episode is not in the
+        rebuilt tables is moved to the ``label_dropped`` table (with the reason), never left pointing at nothing;
+        ``dropped_labels`` lists the ones this rebuild moved."""
+        with self._locked():
+            files = sorted(p for p in Path(raw_dir).glob("*.mcap") if not p.name.endswith(".recovered.mcap"))
+            builts, bad = [], {}
+            for p in files:
+                try:
+                    builts.append(self._prepare(p))
+                except Exception as e:  # noqa: BLE001 - report every bad file, whatever is wrong with it
+                    bad[p.name] = f"{type(e).__name__}: {e}"
+            seen: dict[str, tuple[str, Built]] = {}
+            unique = []
+            for p, b in zip((f for f in files if f.name not in bad), builts):
+                sid = b.session.id
+                if sid in seen:
+                    other, first = seen[sid]
+                    if first.session.raw_sha256 != b.session.raw_sha256:
+                        bad[p.name] = f"session {sid} is also in {other} with different bytes"
+                        bad.setdefault(other, f"session {sid} is also in {p.name} with different bytes")
+                    continue  # the same file twice: one session, as ingest would leave it
+                seen[sid] = (p.name, b)
+                unique.append(b)
+            builts = unique
+            if bad:
+                raise RebuildError(bad)
+            if meta is not None:
+                for b in builts:
+                    if b.recovery is not None:
+                        meta.put(b.recovery.derivation)
+            kept_eps = {e.id for b in builts for e in b.episodes}
+            labels = self.rows("label")
+            gone = [r for r in labels if r["episode_id"] not in kept_eps]
+            extra: dict[str, list[dict[str, Any]]] = {}
+            if gone:
+                now = time.time_ns()
+                extra["label"] = [r for r in labels if r["episode_id"] in kept_eps]
+                extra["label_dropped"] = [*self.rows("label_dropped"), *(
+                    {**r, "dropped_ns": now, "reason": "rebuild: the episode is not in any raw file"} for r in gone)]
+            self._replace_locked(builts, everything=True, extra=extra)
+            self.dropped_labels = gone
         return [b.session.id for b in builts]
 
     # ---------------------------------------------------------------- read
@@ -368,7 +402,7 @@ class Index:
     # ---------------------------------------------------------------- what people decide
 
     def add_label(self, episode_id: str, key: str, value: str, *, member_id: str | None = None,
-                  time_ns: int | None = None) -> None:
+                  time_ns: int | None = None, committed_only: bool = False) -> None:
         """Record a decision about an episode. Keys: outcome, failure_label, judge_id (the latest wins) and
         label, validity_flag, allowed_export (each adds). The raw file is never touched."""
         if key not in (*SINGLE_LABELS, *MULTI_LABELS):
@@ -377,14 +411,34 @@ class Index:
             raise ValueError(f"unknown outcome {value!r}, expected one of {sorted(OUTCOMES)}")
         if key == "validity_flag" and value not in VALIDITY_FLAGS:
             raise ValueError(f"unknown validity flag {value!r}, expected one of {sorted(VALIDITY_FLAGS)}")
-        row = next((r for r in self.rows("episode") if r["episode_id"] == episode_id), None)
-        if row is None:
-            raise KeyError(f"no episode {episode_id} in the index")
-        new = {"workspace_id": row["workspace_id"], "session_id": row["session_id"], "episode_id": episode_id,
-               "key": key, "value": value, "member_id": member_id,
-               "time_ns": time.time_ns() if time_ns is None else time_ns}
-        with self._locked():
+        with self._locked():  # the episode is read under the lock that the write holds: a rebuild cannot slip between
+            row = next((r for r in self.rows("episode") if r["episode_id"] == episode_id), None)
+            if row is None:
+                raise KeyError(f"no episode {episode_id} in the index")
+            if committed_only:
+                self._check_committed(row)
+            new = {"workspace_id": row["workspace_id"], "session_id": row["session_id"], "episode_id": episode_id,
+                   "key": key, "value": value, "member_id": member_id,
+                   "time_ns": time.time_ns() if time_ns is None else time_ns}
             self._write("label", [*self.rows("label"), new])
+
+    def _check_committed(self, row: Mapping[str, Any]) -> None:
+        """Under the lock: the episode's recording is sealed and did not fail, and the episode has its commit."""
+        ep, sid = row["episode_id"], row["session_id"]
+        ses = next((r for r in self.rows("session") if r["session_id"] == sid), None)
+        if ses is None or ses["sealed"] is not True:
+            raise LabelRefused(f"episode {ep}: its recording is not sealed, so it is not labelled")
+        events = [r for r in self.rows("event") if r["session_id"] == sid]
+        if any(r["type"] == "record_failed" for r in events):
+            raise LabelRefused(f"episode {ep}: its recording failed, so it is not labelled")
+        if "incomplete" in (row["validity_flags"] or ()) or not any(
+                r["type"] == "episode_commit" and r["episode_id"] == ep for r in events):
+            raise LabelRefused(f"episode {ep}: it has no commit, so it is not labelled")
+
+    def label_committed(self, episode_id: str, key: str, value: str, *, member_id: str | None = None) -> None:
+        """``add_label`` for an episode that must be committed in a sealed, unfailed recording, checked and written
+        in one locked step (``LabelRefused`` otherwise; ``KeyError`` for an unknown episode)."""
+        self.add_label(episode_id, key, value, member_id=member_id, committed_only=True)
 
     def set_outcome(self, episode_id: str, outcome: str, *, member_id: str | None = None,
                     judge_id: str | None = None) -> None:

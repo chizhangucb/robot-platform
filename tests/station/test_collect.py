@@ -1,5 +1,6 @@
 """A07: teleop in the control loop, hands-free collection, labels after commit, coverage of placements."""
 import hashlib
+from pathlib import Path
 import threading
 
 import pytest
@@ -141,17 +142,31 @@ def test_teleop_rows_are_tagged_human_and_the_episode_has_no_checkpoint(tmp_path
 
 
 def test_teleop_commands_go_through_system0_only(tmp_path):
-    r = teleop_rig(tmp_path, SimLeader(waypoints=[(3.0,) * 6], speed=5.0, tremor=0.0), episode_s=1.0)
-    r.loop.run_episode(ic())
+    """A fast device inside the read bound is followed only as fast as System 0 lets the arm move."""
+    r = teleop_rig(tmp_path, SimLeader(waypoints=[(1.0, 0.5, 1.0, 0.5, 0.5, 0.5)], speed=4.0, tremor=0.0),
+                   episode_s=1.0)
+    res = r.loop.run_episode(ic())
     r.loop.close()
     r.writer.close()
-    assert len(r.robot.sent) > 0
+    assert res.end_reason == "finished" and len(r.robot.sent) > 0
     import numpy as np
 
     app = [np.asarray(f.applied) for f in SessionReader(r.path).frames() if f.applied is not None]
     steps = [np.abs(b - a).max() for a, b in zip(app, app[1:])]
-    assert max(steps) <= max(r.s0.limits.max_step) + 1e-9  # a device asking for the moon is held to System 0's step
-    assert max(steps) > 0.01 and np.abs(app[-1] - app[0]).max() < 3.0  # it moved, and only as fast as allowed
+    assert max(steps) <= max(r.s0.limits.max_step) + 1e-9  # never faster than System 0's step
+    assert max(steps) > 0.01  # it moved
+
+
+def test_a_device_asking_for_the_moon_is_refused_not_followed(tmp_path):
+    """Round 1 finding 1: a target far from the arm used to be followed at System 0's step limit and the episode
+    ended finished. Now the reading is refused with a named reason and the episode is aborted."""
+    r = teleop_rig(tmp_path, SimLeader(waypoints=[(3.0,) * 6], speed=50.0, tremor=0.0), episode_s=1.0)
+    with pytest.raises(PolicyError, match=r"refused \(jump\)"):
+        r.loop.run_episode(ic())
+    r.loop.close()
+    r.writer.close()
+    assert r.s0.latched
+    assert [e["data"]["reason"] for e in SessionReader(r.path).events() if e["type"] == "episode_end"] == ["aborted"]
 
 
 # ---------------------------------------------------------------- a bad source never ends finished
@@ -369,42 +384,35 @@ def test_a_label_is_a_new_row_and_the_sealed_session_is_unchanged(tmp_path):
     assert sha(r.path) == before and SessionReader(r.path).sealed
 
 
-class _Stub:
-    """An index that answers with chosen facts, to check what a label refuses."""
+@pytest.mark.parametrize("bad,why", [("unsealed", "not sealed"), ("failed", "failed"),
+                                     ("no_commit", "no commit"), ("incomplete", "no commit")])
+def test_a_label_on_an_unsealed_failed_or_uncommitted_recording_is_refused(tmp_path, bad, why):
+    from rplat.data.index import Built
+    from rplat.schema import Event
 
-    def __init__(self, sealed=True, failed=False, commit=True, flags=()):
-        from types import SimpleNamespace as N
-        self.s, self.failed, self.commit = N(sealed=sealed), failed, commit
-        self.e = N(session_id="ses_x", validity_flags=tuple(flags))
-        self.added = []
-
-    def episode(self, i):
-        if i == "missing":
-            raise KeyError(i)
-        return self.e
-
-    def session(self, i):
-        return self.s
-
-    def events(self, session_id, *, episode_id=None, type=None):
-        return [1] if (type == "record_failed" and self.failed) or (type == "episode_commit" and self.commit) else []
-
-    def add_label(self, *a, **k):
-        self.added.append(a)
-
-
-@pytest.mark.parametrize("stub,why", [
-    (_Stub(sealed=False), "not sealed"), (_Stub(failed=True), "failed"), (_Stub(commit=False), "no commit"),
-    (_Stub(flags=("incomplete",)), "no commit")])
-def test_a_label_on_an_unsealed_failed_or_uncommitted_recording_is_refused(stub, why):
+    p, r = collect(tmp_path, episodes=1)
+    idx = Index(p.home / "index")
+    good = idx._prepare(Path(r.path))
+    ses, eps, evs = good.session, good.episodes, good.events
+    if bad == "unsealed":
+        ses = ses.model_copy(update={"sealed": False})
+    elif bad == "failed":
+        evs = [*evs, Event(workspace_id=ses.workspace_id, session_id=ses.id, type="record_failed",
+                           log_time_ns=evs[-1].log_time_ns, data={"error": "disk full"})]
+    elif bad == "no_commit":
+        evs = [e for e in evs if e.type != "episode_commit"]
+    else:
+        eps = [e.model_copy(update={"validity_flags": ("incomplete",)}) for e in eps]
+    idx._replace([Built(ses, eps, good.streams, evs)])
+    n = len(idx.rows("label"))
     with pytest.raises(LabelRefused, match=why):
-        attach_label(stub, "ep_x", "label", "x")
-    assert stub.added == []
+        attach_label(idx, eps[0].id, "label", "x")
+    assert len(idx.rows("label")) == n
 
 
-def test_a_label_on_an_unknown_episode_is_refused():
+def test_a_label_on_an_unknown_episode_is_refused(tmp_path):
     with pytest.raises(LabelRefused, match="no episode"):
-        attach_label(_Stub(), "missing", "label", "x")
+        attach_label(Index(tmp_path / "index"), "ep_missing", "label", "x")
 
 
 def test_a_label_that_is_not_a_known_key_is_refused_by_the_index(tmp_path):

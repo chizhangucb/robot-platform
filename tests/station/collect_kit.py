@@ -35,8 +35,10 @@ def teleop_rig(tmp_path, device, *, episode_s: float = 1.0, stall_s: float = 0.5
     if not real and hasattr(device, "_stamp"):
         device._stamp.clock_ns = now  # a device in sim time reads the loop's clock
     device.connect()
+    max_step = {n.split("/", 1)[1]: s for n, s in zip(limits.joint_order, limits.max_step)}
     driver = TeleopDriver(device, arm=ROLE, joints=[j.name for j in robot.equipment().arms[0].joints],
-                          horizon=horizon, dt=1 / RATE, clock_ns=now, stall_s=stall_s)
+                          horizon=horizon, dt=1 / RATE, clock_ns=now, stall_s=stall_s, max_step=max_step,
+                          steps_per_call=steps_per_call)
     ck = teleop_checkpoint(driver, "test", steps_per_call, task_id=new_id("task"), workspace_id=meta.workspace_id)
     loop = ControlLoop(robot=robot, system0=s0, policy=driver, writer=writer, profile=profile,
                        settings=LoopSettings(rate_hz=RATE, steps_per_call=steps_per_call, episode_s=episode_s),

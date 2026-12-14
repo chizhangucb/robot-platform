@@ -66,10 +66,15 @@ class FileWriter:
     def __init__(self, path: Path, profile: str = ""):
         self.path = Path(path)
         self._f = open(self.path, "xb")
-        self._w = Writer(self._f, chunk_size=NEVER, compression=CompressionType.ZSTD)
-        self._w.start(profile=profile, library="rplat")
-        self._schemas: dict[tuple[str, str, bytes], int] = {}
-        self._f.flush()
+        try:  # a file this constructor created and could not start is removed: nothing half made is left behind
+            self._w = Writer(self._f, chunk_size=NEVER, compression=CompressionType.ZSTD)
+            self._w.start(profile=profile, library="rplat")
+            self._schemas: dict[tuple[str, str, bytes], int] = {}
+            self._f.flush()
+        except BaseException:
+            self._f.close()
+            self.path.unlink(missing_ok=True)
+            raise
 
     def metadata(self, name: str, data: dict[str, str]) -> None:
         self._w.add_metadata(name, data)

@@ -21,7 +21,7 @@ POLICIES = ("scripted",)
 def _text(r) -> str:
     j = r.jitter.get("lateness_ms", {})
     lines = [f"session {r.session_id}  station {r.station_id}  snapshot {r.snapshot_id}",
-             f"  file {r.path}",
+             f"  file {r.path}  ({r.file_state})",
              f"  checkpoint {r.checkpoint_id}  {r.rate_hz:g} Hz  lateness p50 {j.get('p50', 0):.3f} ms  "
              f"p99 {j.get('p99', 0):.3f} ms  max {j.get('max', 0):.3f} ms"]
     if r.enrolled:
@@ -53,7 +53,7 @@ def register(app: typer.Typer) -> None:
         from rplat.platform import Platform
         from rplat.station.discovery import load_wiring, require_allowed
         from rplat.station.executor import LoadRefused
-        from rplat.station.loop import StationBlocked, run_sim_session
+        from rplat.station.loop import SessionInterrupted, StationBlocked, run_sim_session
         from rplat.station.snapshot import LOCAL_WORKSPACE_ID
 
         if station not in STATIONS:
@@ -74,6 +74,10 @@ def register(app: typer.Typer) -> None:
             r = run_sim_session(platform, wiring, episodes=episodes, workspace_id=workspace or LOCAL_WORKSPACE_ID,
                                 policy_name=policy, seed=seed, episode_s=episode_s, steps_per_call=steps_per_call,
                                 horizon=horizon, allow_fakes=cfg.allow_fakes)
+        except SessionInterrupted as e:  # Ctrl-C: the session is sealed and indexed first; say where it is
+            emit(e.result.to_dict(), wants_json(ctx, as_json), _text(e.result))
+            typer.echo(f"interrupted: session {e.result.path} is {e.result.file_state}", err=True)
+            raise typer.Exit(130) from None
         except StationBlocked as e:
             typer.echo(f"station check did not pass, nothing moved:\n{e}", err=True)
             raise typer.Exit(1) from None
