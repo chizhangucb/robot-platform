@@ -10,3 +10,4 @@ __pycache__/
 HANDOFF.md
 .wrangler/
 supabase/.temp/
+MUJOCO_LOG.TXT

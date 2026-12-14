@@ -1,0 +1,296 @@
+"""sim6: a 6 joint SO-101-like arm in MuJoCo, in a cell with a ball and a tray (task: ball into tray).
+
+Registered as a robot, so a station can name it (``slots.create("robot", "sim6")``), and built by the ``mujoco``
+simulator. It declares ``FAKE = True`` on this class: it moves nothing real, so tests and tools may move it, and a
+config that picks it needs ``allow_fakes``. Real motion still goes through System 0 like any other arm.
+
+Selection. A station gets it by name: ``slots.create("robot", "sim6", role=..., control_hz=..., clock=...)``, or
+``slots.create("simulator", "mujoco").build({"robot": "sim6"})`` (the simulator slot, same class). Both are the same
+fake. ``robot`` is not one of the slots ``rplat.yaml`` chooses today (``config.CHOOSABLE``), so the station layer
+(A05) names it in the station config and applies the fake rule itself: ``is_fake(cls)`` and ``allow_fakes``.
+Nothing else is needed to move it: System 0 sees a fake and takes no start token (ADR 0005 is about real arms).
+
+Time. One ``act`` is one control tick: the arm's position targets are set and physics runs ``1 / control_hz`` of sim
+time (the time step is the largest of at most 2 ms that divides the period). ``Observation.t`` is read from ``clock``
+(seconds, ``time.monotonic`` by default), so a station running faster than real time passes its sim clock here and the
+same clock to System 0.
+
+Sim watchdog. After every control tick the physics state is checked: positions and velocities finite and bounded, no
+MuJoCo warning raised. A failure latches ``fault``: ``act`` and ``observe`` raise ``Sim6Fault``, so a diverged
+simulation can never feed numbers to a policy or a recording, and System 0's motion gate refuses to start on an arm
+it cannot read. A station builds a new sim6 after a fault (it is cheap); ``reset_scene`` also clears the flag. (A
+silent controller is System 0's watchdog, not this one.)
+
+Seeds. ``reset_scene`` takes an ``InitialCondition`` (or a mapping with the same keys): ``arm_start[role]``,
+``objects`` (``ball`` and ``tray`` poses, meters), ``seed``. Without a ball pose the seed draws it uniformly within
+``BALL_JITTER`` of the nominal spot, so one seed is one episode: the same seed and the same commands give the same
+trajectory. No seed gives the nominal spot. Lighting and sku are not varied here and are refused if set.
+"""
+from __future__ import annotations
+
+import math
+import time
+from collections import deque
+from collections.abc import Mapping, Sequence
+from typing import Any, Callable
+
+from rplat.slots import ArmProfile, EquipmentProfile, JointSpec, Observation, Robot, register
+
+ASSET = "sim6_cell.xml"
+SO101_JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
+CAMERAS = ("overhead", "front", "wrist")
+
+#: where the arm rests, and where torque may go off: upper arm vertical, forearm forward, gripper closed
+HOME = (0.0, 0.0, 1.4, 0.3, 0.0, 0.0)
+NOMINAL_BALL = (0.20, -0.08)
+BALL_JITTER = 0.02  # meters either way on x and y for a seeded ball
+BALL_RADIUS = 0.02
+TRAY_INNER_HALF = 0.066  # meters from the tray centre to the inside of a wall
+TRAY_WALL_TOP = 0.014
+TRAY_FLOOR_TOP = 0.004
+MAX_JOINT_RATE = 3.0  # rad/s the servos are stated to manage (the profile's max_velocity)
+MAX_SPEED_SANITY = 200.0  # rad/s or m/s: faster than this anywhere is a diverged simulation
+
+#: The scripted baseline for ball into tray: lower a closed gripper behind the ball, sweep it round the base so the
+#: ball rolls ahead of it over the tray's low wall (the jaw tip passes above the wall), lift, go home. Found by inverse
+#: kinematics on the nominal ball spot; it succeeds for balls near that spot and misses the rest (about 8 in 10
+#: seeded balls), which is what makes it a baseline. Joint poses in ``SO101_JOINTS`` order, radians. Use with
+#: ``SCRIPTED_SPEED``.
+SCRIPTED_WAYPOINTS = (
+    (-0.5805, 0.5563, 0.7620, 1.5817, 0.0, 0.0),
+    (-0.5805, 0.5609, 1.0467, 1.3424, 0.0, 0.0),
+    (-0.5805, 0.6178, 1.0682, 1.3140, 0.0, 0.0),
+    (-0.1703, 0.6178, 1.0682, 1.3140, 0.0, 0.0),
+    (0.2398, 0.6178, 1.0682, 1.3140, 0.0, 0.0),
+    (0.6500, 0.6178, 1.0682, 1.3140, 0.0, 0.0),
+    (0.6500, 0.5563, 0.7620, 1.5817, 0.0, 0.0),
+    HOME,  # then back to rest, clear of the tray
+)
+SCRIPTED_SPEED = 0.8  # rad/s along the path (max-norm): the whole path fits in 500 ticks at 50 Hz
+
+
+class Sim6Fault(RuntimeError):
+    """The simulation diverged (NaN, runaway speed or a MuJoCo warning). Latched until ``reset_scene``."""
+
+
+def ball_in_tray(ball_pos: Sequence[float], tray_pos: Sequence[float], radius: float = BALL_RADIUS) -> bool:
+    """Ground truth: the ball's centre is inside the tray's inner footprint and the ball is below the wall top, so
+    it rests in the tray, not on a wall, in the air or on the table beside it."""
+    bx, by, bz = (float(v) for v in ball_pos[:3])
+    tx, ty = float(tray_pos[0]), float(tray_pos[1])
+    inside = abs(bx - tx) <= TRAY_INNER_HALF and abs(by - ty) <= TRAY_INNER_HALF
+    return inside and bz <= TRAY_FLOOR_TOP + radius + 0.01
+
+
+def _positive(v: float, what: str) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not (math.isfinite(v) and v > 0):
+        raise ValueError(f"{what} must be a finite number > 0, got {v!r}")
+    return float(v)
+
+
+@register("robot", "sim6")
+class Sim6Arm(Robot):
+    """A 6 joint SO-101-like arm in a MuJoCo cell with a ball and a tray. Sim only."""
+
+    CAPABILITIES = frozenset({"reset_scene", "success_signal"})
+    FAKE = True  # stated on the class itself: FAKE is never inherited
+    REQUIRES = ("pkg:mujoco",)
+    BLOCKS = "simulated station sim6"
+
+    def __init__(self, role: str = "follower", control_hz: float = 50.0,
+                 clock: Callable[[], float] = time.monotonic, asset_root: Any = None,
+                 initial_condition: Any | None = None):
+        import mujoco
+        import numpy as np
+
+        from rplat import assets
+
+        self._np, self._mj = np, mujoco
+        hz = _positive(control_hz, "control_hz")
+        path = assets.asset_path(ASSET) if asset_root is None else assets.asset_path(ASSET, asset_root)
+        self.model = mujoco.MjModel.from_xml_path(str(path))
+        base_dt = float(self.model.opt.timestep)
+        self._substeps = max(1, math.ceil(1.0 / (hz * base_dt) - 1e-9))
+        self.model.opt.timestep = 1.0 / (hz * self._substeps)
+        self.data = mujoco.MjData(self.model)
+        self.control_hz = hz
+        self.role = role
+        self.joint_names = list(SO101_JOINTS)
+        m = self.model
+        self._jid = [m.joint(n).id for n in SO101_JOINTS]
+        self._qadr = np.array([m.jnt_qposadr[i] for i in self._jid])
+        self._lo = np.array([m.jnt_range[i][0] for i in self._jid])
+        self._hi = np.array([m.jnt_range[i][1] for i in self._jid])
+        self._ball_adr = int(m.jnt_qposadr[m.joint("ball_free").id])
+        self._ball_body = m.body("ball").id
+        self._tray_body = m.body("tray").id
+        self._tray_home = m.body_pos[self._tray_body].copy()
+        self._cam_id = {n: m.camera(n).id for n in CAMERAS}
+        specs = tuple(JointSpec(n, float(a), float(b), max_velocity=MAX_JOINT_RATE)
+                      for n, a, b in zip(SO101_JOINTS, self._lo, self._hi))
+        arm = ArmProfile(role=role, joints=specs, command_spaces=("joint_position",), rate_hz=hz,
+                         serial=f"sim6-{role}", model="sim6")
+        self._eq = EquipmentProfile(arms=(arm,), model="sim6")
+        self._clock = clock
+        self.connected = False
+        self.fault: str | None = None
+        self.sent: deque[Any] = deque(maxlen=100_000)  # recent targets received: tests count writes against System 0
+        self.resets: list[Any] = []
+        self._reset(initial_condition)  # the scene it starts in: HOME, the nominal ball unless a condition says else
+        self.resets.clear()
+
+    # ------------------------------------------------------------ slot interface
+
+    def equipment(self) -> EquipmentProfile:
+        return self._eq
+
+    def connect(self) -> None:
+        self.connected = True
+
+    def disconnect(self) -> None:
+        self.connected = False  # the arm keeps its pose and the physics state
+
+    def devices(self) -> list[dict[str, Any]]:
+        arm = self._eq.arms[0]
+        return [{"role": arm.role, "kind": "arm", "serial": arm.serial, "adapter": "sim6",
+                 "joint_names": list(self.joint_names), "command_space": "joint_position"}]
+
+    def _pose(self, values: Any, what: str) -> Any:
+        np = self._np
+        t = np.asarray(values, dtype=float)
+        if t.shape != (self._eq.dof,):
+            raise ValueError(f"{what} has shape {t.shape}, this arm takes ({self._eq.dof},)")
+        if not np.all(np.isfinite(t)):
+            raise ValueError(f"{what} holds NaN or infinity")
+        return t
+
+    def _need_ready(self) -> None:
+        if not self.connected:
+            raise RuntimeError("robot is not connected")
+        if self.fault:
+            raise Sim6Fault(f"simulation faulted: {self.fault} (reset_scene clears it)")
+
+    def observe(self) -> Observation:
+        self._need_ready()
+        d = self.data
+        ball = d.xpos[self._ball_body].copy()
+        return Observation(t=self._clock(), joints=d.qpos[self._qadr].copy(),
+                           extra={"ball": ball, "sim_time": float(d.time), "in_tray": self.task_success()})
+
+    def act(self, action: Any) -> None:
+        self._need_ready()
+        target = self._np.clip(self._pose(action, "target"), self._lo, self._hi)  # servos stop at their limits
+        self.sent.append(target.copy())
+        d = self.data
+        d.ctrl[:] = target
+        for _ in range(self._substeps):
+            self._mj.mj_step(self.model, d)
+        why = self._health()
+        if why:
+            self.fault = why
+            raise Sim6Fault(f"simulation faulted: {why}")
+
+    def reset_scene(self, initial_condition: Any | None = None) -> None:
+        """Arm to ``arm_start[role]`` (else HOME), ball and tray to ``objects`` (else the seed's draw, else nominal).
+        Clears a fault. Any mistake in the condition raises before anything changes."""
+        self._reset(initial_condition)
+
+    def _reset(self, ic: Any | None) -> None:
+        get = (lambda k, dflt=None: ic.get(k, dflt)) if isinstance(ic, Mapping) else (lambda k, dflt=None: getattr(ic, k, dflt))
+        if ic is not None and (get("lighting") or get("sku")):
+            raise ValueError("sim6 does not vary lighting or sku; leave them unset")
+        start = (get("arm_start", {}) or {}).get(self.role)
+        q = self._pose(HOME if start is None else start, "arm_start")
+        if (q < self._lo).any() or (q > self._hi).any():
+            raise ValueError("arm_start is outside the joint limits")
+        objects = dict(get("objects", {}) or {})
+        unknown = set(objects) - {"ball", "tray"}
+        if unknown:
+            raise ValueError(f"sim6 has objects ball and tray, not {sorted(unknown)}")
+        seed = get("seed")
+        ball = objects.get("ball")
+        if ball is None:
+            ball = self._seeded_ball(seed)
+        else:
+            ball = tuple(float(v) for v in ball)
+            if len(ball) not in (2, 3, 7) or not all(math.isfinite(v) for v in ball):
+                raise ValueError("ball pose is [x, y], [x, y, z] or [x, y, z, qw, qx, qy, qz] in meters")
+        tray = objects.get("tray")
+        if tray is not None:
+            tray = tuple(float(v) for v in tray)
+            if len(tray) < 2 or not all(math.isfinite(v) for v in tray):
+                raise ValueError("tray pose is [x, y] (or more) in meters")
+        self._apply_scene(tuple(q), ball, tray)
+        self.resets.append(ic)
+
+    def task_success(self) -> bool:
+        return ball_in_tray(self.data.xpos[self._ball_body], self.data.xpos[self._tray_body])
+
+    # ------------------------------------------------------------ scene, truth, watchdog
+
+    def _seeded_ball(self, seed: int | None) -> tuple[float, float]:
+        if seed is None:
+            return NOMINAL_BALL
+        rng = self._np.random.default_rng(int(seed))
+        dx, dy = rng.uniform(-BALL_JITTER, BALL_JITTER, size=2)
+        return (NOMINAL_BALL[0] + float(dx), NOMINAL_BALL[1] + float(dy))
+
+    def _apply_scene(self, q: Sequence[float], ball: Sequence[float], tray: Sequence[float] | None) -> None:
+        m, d = self.model, self.data
+        self._mj.mj_resetData(m, d)
+        d.qpos[self._qadr] = q
+        d.ctrl[:] = q  # the servos hold where the arm starts
+        b = list(ball) + ([BALL_RADIUS] if len(ball) == 2 else [])
+        quat = list(ball[3:7]) if len(ball) == 7 else [1.0, 0.0, 0.0, 0.0]
+        d.qpos[self._ball_adr:self._ball_adr + 3] = b[:3]
+        d.qpos[self._ball_adr + 3:self._ball_adr + 7] = quat
+        m.body_pos[self._tray_body] = self._tray_home
+        if tray is not None:
+            m.body_pos[self._tray_body][:2] = tray[:2]
+        self._mj.mj_forward(m, d)
+        self.fault = None
+
+    def _health(self) -> str | None:
+        np, d = self._np, self.data
+        if not (np.isfinite(d.qpos).all() and np.isfinite(d.qvel).all()):
+            return "non-finite position or velocity"
+        if np.abs(d.qvel).max() > MAX_SPEED_SANITY:
+            return f"runaway velocity {float(np.abs(d.qvel).max()):.0f}"
+        if d.warning.number.any():
+            i = int(np.nonzero(d.warning.number)[0][0])
+            return f"MuJoCo warning {self._mj.mjtWarning(i).name}"
+        return None
+
+    def truth(self) -> dict[str, Any]:
+        """Ground-truth facts for the judge (``Evidence.facts``): the ball and the tray as the physics has them."""
+        d = self.data
+        ball = [float(v) for v in d.xpos[self._ball_body]]
+        tray = [float(v) for v in d.xpos[self._tray_body]]
+        return {"in_tray": ball_in_tray(ball, tray), "ball_pos": ball, "tray_pos": tray,
+                "ball_radius": BALL_RADIUS, "sim_time": float(d.time)}
+
+    # ------------------------------------------------------------ what a renderer needs (no vendor type leaves here)
+
+    def camera_names(self) -> tuple[str, ...]:
+        return CAMERAS
+
+    def camera_poses(self) -> dict[str, tuple[Any, Any, float]]:
+        """name -> (position (3,), rotation (3, 3) camera axes as columns, fovy degrees), in the world frame."""
+        d, m = self.data, self.model
+        return {n: (d.cam_xpos[i].copy(), d.cam_xmat[i].reshape(3, 3).copy(), float(m.cam_fovy[i]))
+                for n, i in self._cam_id.items()}
+
+    def primitives(self) -> list[dict[str, Any]]:
+        """Every visible geom as a plain record: kind, centre, rotation, size, colour, layer (0 front, 2 far back)."""
+        d, m = self.data, self.model
+        kinds = {self._mj.mjtGeom.mjGEOM_SPHERE: "sphere", self._mj.mjtGeom.mjGEOM_BOX: "box",
+                 self._mj.mjtGeom.mjGEOM_CAPSULE: "capsule", self._mj.mjtGeom.mjGEOM_CYLINDER: "cylinder"}
+        out = []
+        for g in range(m.ngeom):
+            kind = kinds.get(self._mj.mjtGeom(m.geom_type[g]))
+            rgba = m.mat_rgba[m.geom_matid[g]] if m.geom_matid[g] >= 0 else m.geom_rgba[g]
+            if kind is None or rgba[3] <= 0:
+                continue
+            out.append({"kind": kind, "pos": d.geom_xpos[g].copy(), "mat": d.geom_xmat[g].reshape(3, 3).copy(),
+                        "size": m.geom_size[g].copy(), "rgba": rgba.copy(), "layer": int(m.geom_group[g])})
+        return out
