@@ -104,6 +104,32 @@ def test_a_failed_twins_cleanup_never_deletes_the_artifact_a_successful_twin_com
     assert list((trained.platform.home / "work" / "training").iterdir()) == []  # its own staging is gone
 
 
+def test_a_rights_restriction_stored_while_frames_are_read_refuses_the_export(trained, monkeypatch):
+    """Round 1 Grok pass: rights were read once, before the frames. A restriction stored while an episode's frames
+    were read was exported and trained on (a validity flag at the same moment was refused)."""
+    from rplat.data.loader import TrainingView
+    from rplat.schema import Episode
+
+    meta = trained.platform.meta
+    real = TrainingView.episode_frames
+    hit = []
+
+    def restrict_at_read(view, ep):
+        if not hit:
+            cur = meta.get(Episode, ep.id)
+            meta.update(Episode, ep.id, rights=cur.rights.model_copy(update={"restrictions": ("no_train",)}))
+            hit.append(ep.id)
+        return real(view, ep)
+
+    monkeypatch.setattr(TrainingView, "episode_frames", restrict_at_read)
+    cks, jobs = len(meta.find(Checkpoint)), len(meta.find(TrainingJob))
+    with pytest.raises(TrainingRefused, match="rights restrictions"):
+        train_checkpoint(trained.platform, revision_id=trained.revised.revision.id, recipe=recipe(seed=21),
+                         member_id=trained.member)
+    assert hit and len(meta.find(Checkpoint)) == cks and len(meta.find(TrainingJob)) == jobs
+    assert list((trained.platform.home / "work" / "training").iterdir()) == []
+
+
 # ---------------------------------------------------------------- 2. a job is over only when its group is gone
 
 

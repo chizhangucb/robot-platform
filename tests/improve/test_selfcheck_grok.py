@@ -143,7 +143,8 @@ def test_status_read_while_a_cancel_reaps_is_not_terminal_until_the_group_is_gon
     t.start()
     assert stopping.wait(10)
     during = c.status(jid)
-    assert not during.done and during.state == "running" and "stopping its process group" in during.detail
+    assert not during.done and during.state == "running"
+    assert during.detail == "cancel requested: stopping its process group"
     assert jid in c.active()
     go.set()
     t.join(20)

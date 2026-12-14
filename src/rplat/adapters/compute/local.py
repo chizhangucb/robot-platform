@@ -214,7 +214,8 @@ class LocalCompute(Compute):
         stragglers = why == "exited" and not _group_gone(j.proc)
         if why != "exited" or stragglers:
             with self._lock:
-                j.detail = f"{'left processes running' if stragglers else why}: stopping its process group"
+                said = {"cancelled": "cancel requested", "timed out": f"past its {j.spec.max_seconds:g} s cap"}
+                j.detail = f"{'left processes running' if stragglers else said[why]}: stopping its process group"
         gone = _group_gone(j.proc) or _stop_group(j.proc)
         while not gone:  # never report an end while a process of the job is alive
             with self._lock:

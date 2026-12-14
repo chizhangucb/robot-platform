@@ -354,6 +354,11 @@ def export_view(ds: Any, revision: Any, ns: Any, stats_art: Mapping[str, Any], d
             eps.append(k)
             steps.append(f.step)
             weights.append(f.weight)
+    # rights again, after every frame was read and before any is written: a restriction stored while the frames
+    # were read refuses the export (validity flags are checked at each read by the view itself)
+    problems = [p for ep in view.episodes for p in _rights_problems(ds, ep.id)]
+    if problems:
+        raise TrainingRefused(problems)
     if not order or [o for o in order if o.startswith(f"{arm}/")] != [f"{arm}/{j}" for j in joints]:
         raise TrainingRefused([f"the snapshot's joint order {order} does not list arm {arm}'s joints in order"])
     try:
@@ -422,7 +427,10 @@ def checkpoint_id_for(workspace_id: str, task_id: str, revision_id: str, executi
 
 def _commit_artifact(blob: Any, key: str, data: bytes, sha: str) -> None:
     """Commit the staged artifact to its content-addressed key in one atomic ``put`` of the whole bytes. Write-once:
-    an existing blob must hold exactly these bytes. Never deleted on a later failure (see the module doc)."""
+    an existing blob must hold exactly these bytes, or the commit is refused. The check and the put are two steps
+    (the blob slot has no put-if-absent): other bytes landing between them are overwritten by the bytes the key's
+    sha256 names. Such bytes can only be corruption, never another valid artifact, and every reader checks the
+    sha256 (``open_checkpoint``). Never deleted on a later failure (see the module doc)."""
     if blob.exists(key):
         if sha256_hex(blob.get(key)) != sha:
             raise TrainingFailed(f"blob {key} exists with other bytes than its name says: refusing to overwrite")
