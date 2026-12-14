@@ -68,6 +68,18 @@ Up to review round 4 the commit was a create whose exclusivity rested on `create
 
 Requests read membership and logins through short caches (5 s and 30 s). Every change of access, and every start token, reads the login at the login service and the membership at the store, past every cache. A sign-out or a deleted account cannot change access or get a start token.
 
+## Cache staleness
+
+- **The bound.** Another process that cached an answer may keep it after a change for at most `cache_s` from when its read began. That covers a removed person, a removed agent, and roles or stations taken away. A hit never extends an entry. `cache_s` defaults to 5 s and must be 0 to 30 s (`MAX_CACHE_S`); 0 turns the caches off.
+- **The process that makes a change** clears its own caches, so it sees the change at once. A fresh check, or a process with nothing cached, also sees it at once.
+- **Agent keys.** An agent key is good only while its member is live. The login slot's own cache (30 s on Supabase) therefore cannot stretch the window: a key `Access` has not checked within `cache_s` is checked against the member again.
+- **Why it is accepted.** A request costs no store read, and what the window can still reach is reading, and the non-motion runs (data, training, comparison, simulation). Those are the same things the caller could do a moment before the change.
+- **Always fresh and settled, never the cache:**
+  - every check of a permission in `ALWAYS_FRESH`: `member:write`, `station:assign` and `agent:write` (changing who may do what), and `session:start` (what can move an arm). `authorize` forces this itself, so a route's `requires(...)` dependency is fresh for these too and no caller can opt out;
+  - every membership, role, station and agent change: `add_member`, `grant_role`, `assign_stations`, `remove_member` and `add_agent` check the caller with `_admin`;
+  - issuing an agent key: `add_agent` checks the new member is still live after the key exists;
+  - issuing a start token: `issue_start_token` checks before and after.
+
 ## Considered Options
 
 - Admins cannot assign themselves stations (a second Admin must): safer against one compromised Admin, but a one-person workspace could never run its own stations.
