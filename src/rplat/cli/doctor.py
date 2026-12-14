@@ -16,13 +16,13 @@ class Extra:
     name: str
     module: str
     install: str
-    blocks: list[str] = field(default_factory=list)  # "slot:adapter" or a feature name
+    blocks: list[str] = field(default_factory=list)  # what is blocked, in user terms
 
 
 # Optional extras named in PLAN.md. Later PRs that add an extra add a line here.
 EXTRAS: list[Extra] = [
     Extra("lerobot", "lerobot", "uv pip install lerobot",
-          ["policy:act", "policy:smolvla", "trainer:lerobot", "robot:so101"]),
+          ["the ACT and SmolVLA policies", "LeRobot training", "the SO-101 arm"]),
 ]
 
 # What an unavailable adapter blocks, in user terms. Later PRs add a line per adapter.

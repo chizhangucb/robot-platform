@@ -212,3 +212,11 @@ def test_help_cold_start_median_under_500ms():
         subprocess.run([exe, "--help"], capture_output=True, check=True)
         times.append((time.perf_counter() - t) * 1000)
     assert statistics.median(times) < 500, times
+
+
+def test_every_adapter_with_requirements_has_a_blocks_line():
+    from rplat import slots
+    from rplat.cli.doctor import ADAPTER_BLOCKS
+    missing = [f"{slot}:{name}" for slot in slots.SLOTS for name, cls in slots.adapters(slot).items()
+               if cls.REQUIRES and f"{slot}:{name}" not in ADAPTER_BLOCKS]
+    assert missing == [], f"add these to ADAPTER_BLOCKS in rplat/cli/doctor.py: {missing}"
