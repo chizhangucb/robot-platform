@@ -6,11 +6,10 @@ the common filter fields promoted to indexed columns. ``find`` filters on any fi
 """
 from __future__ import annotations
 
-import json
 import threading
 from typing import Any
 
-from sqlalchemy import Column, DateTime, Index, String, Text, create_engine, select, update
+from sqlalchemy import Column, DateTime, Index, String, Text, create_engine, select
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from rplat.schema import Record

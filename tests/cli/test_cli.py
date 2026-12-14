@@ -1,11 +1,11 @@
 """What a user sees from the `rplat` command: help, version, doctor, --json, discovery, startup cost."""
 import json
+import re
 import subprocess
 import sys
 from importlib import metadata
 
 import jsonschema
-import pytest
 from typer.testing import CliRunner
 
 from rplat.cli import build_app
@@ -21,8 +21,10 @@ def run(*args):
 def test_help_exits_zero_and_lists_doctor():
     r = run("--help")
     assert r.exit_code == 0
-    assert "doctor" in r.output
-    assert "--version" in r.output
+    # CI sets GITHUB_ACTIONS, which makes typer emit color codes inside option names
+    out = re.sub(r"\x1b\[[0-9;]*m", "", r.output)
+    assert "doctor" in out
+    assert "--version" in out
 
 
 def test_version_matches_package_metadata():

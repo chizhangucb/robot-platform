@@ -1,6 +1,6 @@
 import numpy as np
 from rplat.platform import Platform
-from rplat.schema import Station, Episode, new_id
+from rplat.schema import Station, new_id
 from rplat.safety import SafeRobot, SafetyLimits, EStopped
 from rplat.slots import Robot, Observation
 from rplat.data.episode import EpisodeBuilder, EpisodeArrays
