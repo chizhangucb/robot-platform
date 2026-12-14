@@ -43,6 +43,7 @@ class Trainer(Adapter, abc.ABC):
     """A post-training method (bc, DAgger weighted, RECAP-lite, ...). Where it runs is the compute slot."""
 
     KNOWN_CAPABILITIES = frozenset({"finetune", "gpu"})
+    FLAG_ONLY_CAPABILITIES = frozenset({"gpu"})
 
     @abc.abstractmethod
     def example_dataset(self, workdir: Path) -> str:
@@ -89,9 +90,14 @@ class OverBudget(ValueError):
 
 
 class Compute(Adapter, abc.ABC):
-    """Where jobs run: local subprocess, a cloud, an on-prem box. Every job is tracked until it ends."""
+    """Where jobs run: local subprocess, a cloud, an on-prem box. Every job is tracked until it ends.
+
+    A job never costs more than its ``max_cost_usd``: ``submit`` refuses an estimate above it, and the adapter
+    stops the job before its charge passes it. An adapter that declares ``paid`` never estimates zero.
+    """
 
     KNOWN_CAPABILITIES = frozenset({"gpu", "paid", "fault_injection"})
+    FLAG_ONLY_CAPABILITIES = frozenset({"gpu"})
     CAPABILITY_METHODS = {"fault_injection": ("fail_next",)}
 
     @abc.abstractmethod
@@ -145,6 +151,7 @@ class Judge(Adapter, abc.ABC):
     """Decides an episode's outcome. Without the evidence it needs it says unknown, never guesses."""
 
     KNOWN_CAPABILITIES = frozenset({"confidence", "images"})
+    FLAG_ONLY_CAPABILITIES = frozenset({"images"})
     KIND: ClassVar[str] = ""  # ground_truth, rule, person, model
 
     @abc.abstractmethod

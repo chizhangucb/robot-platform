@@ -11,10 +11,29 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar, Iterator
+from typing import Any, Callable, ClassVar, Iterator, TypeVar
 
 NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_]*$")
 REQUIREMENT_KINDS = ("env", "pkg", "hardware", "service")
+
+
+F = TypeVar("F", bound=Callable[..., Any])
+MOTOR_WRITE = "__rplat_motor_write__"
+
+
+def motor_write(fn: F) -> F:
+    """Marks a slot method that moves or powers a motor. Only ``rplat.safety`` (System 0) may call one.
+
+    ``tests/rules`` fails on any call to a marked method's name outside ``rplat.safety`` and its named test
+    exemptions. F08 builds the real write boundary on this marker.
+    """
+    setattr(fn, MOTOR_WRITE, True)
+    return fn
+
+
+def motor_write_methods(interface: type) -> tuple[str, ...]:
+    """Names of the marked methods an interface defines."""
+    return tuple(sorted(n for n, f in vars(interface).items() if getattr(f, MOTOR_WRITE, False)))
 
 
 class Unsupported(NotImplementedError):
@@ -32,6 +51,7 @@ class Manifest:
     slot: str
     name: str
     capabilities: frozenset[str]
+    flag_only: frozenset[str]  # declared capabilities with no conformance section
     requires: tuple[str, ...]
     fake: bool
     blocks: str  # what is blocked while it is unavailable, in user terms
@@ -43,7 +63,7 @@ class Manifest:
 
     def to_dict(self) -> dict[str, Any]:
         return {"slot": self.slot, "name": self.name, "capabilities": sorted(self.capabilities),
-                "requires": list(self.requires), "fake": self.fake, "blocks": self.blocks,
+                "flag_only": sorted(self.flag_only), "requires": list(self.requires), "fake": self.fake, "blocks": self.blocks,
                 "summary": self.summary, "origin": self.origin}
 
 
@@ -75,6 +95,9 @@ class Adapter:
     KNOWN_CAPABILITIES: ClassVar[frozenset[str]] = frozenset()
     #: set by each slot interface: capability -> the optional methods an adapter must override to declare it
     CAPABILITY_METHODS: ClassVar[dict[str, tuple[str, ...]]] = {}
+    #: set by each slot interface: capabilities that only describe the adapter (no behaviour a test can check).
+    #: They have no conformance section; doctor marks them "flag only".
+    FLAG_ONLY_CAPABILITIES: ClassVar[frozenset[str]] = frozenset()
     #: set by each slot interface: methods with a refusing default that every registered adapter must override
     REQUIRED_METHODS: ClassVar[tuple[str, ...]] = ()
     #: set by the adapter
@@ -90,7 +113,9 @@ class Adapter:
     @classmethod
     def manifest(cls) -> Manifest:
         doc = (cls.__doc__ or "").strip().splitlines()
-        return Manifest(slot=cls.SLOT, name=cls.ADAPTER_NAME, capabilities=frozenset(cls.CAPABILITIES),
+        caps = frozenset(cls.CAPABILITIES)
+        return Manifest(slot=cls.SLOT, name=cls.ADAPTER_NAME, capabilities=caps,
+                        flag_only=caps & cls.FLAG_ONLY_CAPABILITIES,
                         requires=tuple(cls.REQUIRES), fake=bool(cls.FAKE), blocks=cls.BLOCKS,
                         summary=doc[0] if doc else "", origin=cls.__module__)
 

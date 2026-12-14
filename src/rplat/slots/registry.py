@@ -3,11 +3,13 @@
 - Built in: every public module in ``rplat.adapters.<slot>`` is imported, and its ``@register`` classes land
   here. A new adapter is a new file; no shared list is edited.
 - Outside packages: an entry point in group ``rplat.adapters`` named ``<slot>.<name>`` whose value is the class
-  (``my_pkg.arm:MyArm``). It is registered under that slot and name.
+  (``my_pkg.arm:MyArm``). The class states ``SLOT`` and ``ADAPTER_NAME`` itself, equal to the entry point name:
+  the registry never changes a class, so an entry point cannot rename or alias one.
 - Registration is checked, so a manifest cannot lie: the slot exists, the class implements that slot's
-  interface, every capability is a known word for the slot, and a capability is declared exactly when its
-  methods are implemented. A built-in that fails a check is a bug and raises. An outside one is refused and
-  listed in ``problems()``, so a broken package cannot take the platform down or replace a built-in adapter.
+  interface, every capability is a known word for the slot, a capability is declared exactly when its
+  methods are implemented, and an adapter that writes to motors is a fake or names its hardware.
+- A built-in that fails a check is a bug and raises. An outside one is refused and listed in ``problems()``,
+  so a broken package cannot take the platform down, replace a built-in, or reuse a class under a second name.
 """
 from __future__ import annotations
 
@@ -16,7 +18,7 @@ import pkgutil
 from importlib import metadata
 from typing import Any, Callable
 
-from rplat.slots.base import NAME_PATTERN, REQUIREMENT_KINDS, Adapter
+from rplat.slots.base import MOTOR_WRITE, NAME_PATTERN, REQUIREMENT_KINDS, Adapter
 
 ENTRY_POINT_GROUP = "rplat.adapters"
 
@@ -65,6 +67,10 @@ def _check(slot: str, name: str, cls: type) -> None:
     abstract = sorted(getattr(cls, "__abstractmethods__", ()))
     if abstract:
         raise RegistryError(f"{slot}:{name}: does not implement {abstract}")
+    writes = [m for m, f in vars(iface).items() if getattr(f, MOTOR_WRITE, False) and _defined_below(cls, iface, m)]
+    if writes and not cls.FAKE and not any(r.startswith("hardware:") for r in cls.REQUIRES):
+        raise RegistryError(f"{slot}:{name} implements motor writes {sorted(writes)}: it must be a fake or name its "
+                            "hardware in REQUIRES ('hardware:...'), so no test or tool moves a real arm unasked")
 
 
 def _defined_below(cls: type, iface: type, method: str) -> bool:
@@ -77,22 +83,57 @@ def _defined_below(cls: type, iface: type, method: str) -> bool:
     return False
 
 
-def _add(slot: str, name: str, cls: type) -> None:
-    _check(slot, name, cls)
-    have = _REGISTRY.setdefault(slot, {}).get(name)
+def _registered_as(cls: type) -> tuple[str, str] | None:
+    for slot, found in _REGISTRY.items():
+        for name, c in found.items():
+            if c is cls:
+                return slot, name
+    return None
+
+
+def _taken(slot: str, name: str, cls: type) -> None:
+    have = _REGISTRY.get(slot, {}).get(name)
     if have is not None and (have.__module__, have.__qualname__) != (cls.__module__, cls.__qualname__):
         raise RegistryError(f"{slot}:{name} is already {have.__module__}.{have.__qualname__}")
-    cls.SLOT = slot
-    cls.ADAPTER_NAME = name
-    _REGISTRY[slot][name] = cls
 
 
 def register(slot: str, name: str) -> Callable[[type], type]:
-    """Class decorator for built-in adapters: ``@register("blob", "local")``."""
+    """Class decorator for built-in adapters in ``rplat.adapters``: ``@register("blob", "local")``.
+
+    Outside packages use an entry point instead (module docstring)."""
     def deco(cls: type) -> type:
-        _add(slot, name, cls)
+        _check(slot, name, cls)
+        _taken(slot, name, cls)
+        if not cls.__module__.startswith("rplat.adapters."):
+            raise RegistryError(f"{slot}:{name}: @register is for rplat.adapters; outside packages use an entry "
+                                f"point in group {ENTRY_POINT_GROUP!r}")
+        cls.SLOT = slot  # set once, where the class is defined
+        cls.ADAPTER_NAME = name
+        _REGISTRY.setdefault(slot, {})[name] = cls
         return cls
     return deco
+
+
+def _add_outside(slot: str, name: str, cls: Any) -> None:
+    """Register a class named by an entry point. Checks it and never changes it."""
+    if not isinstance(cls, type):
+        raise RegistryError(f"{slot}:{name}: the entry point must name a class, got {type(cls).__name__}")
+    if cls.__module__.split(".")[0] == "rplat":
+        raise RegistryError(f"{slot}:{name}: an entry point cannot name a built-in class ({cls.__module__})")
+    if _registered_as(cls) is not None:
+        raise RegistryError(f"{slot}:{name}: {cls.__qualname__} is already registered as "
+                            "{}:{}".format(*_registered_as(cls)))
+    own = (cls.__dict__.get("SLOT"), cls.__dict__.get("ADAPTER_NAME"))
+    if own != (slot, name):
+        raise RegistryError(f"{slot}:{name}: the class must state SLOT = {slot!r} and ADAPTER_NAME = {name!r} "
+                            f"itself, it states {own}")
+    _check(slot, name, cls)
+    if name in _REGISTRY.get(slot, {}):
+        have = _REGISTRY[slot][name]
+        if have.__module__.startswith("rplat."):
+            raise RegistryError(f"{slot}:{name} is a built-in adapter and cannot be replaced")
+        raise RegistryError(f"{slot}:{name} is already {have.__module__}.{have.__qualname__}")
+    _REGISTRY.setdefault(slot, {})[name] = cls
 
 
 def _scan_builtin() -> None:
@@ -119,8 +160,10 @@ def _load_entry_points() -> None:
             have = _REGISTRY.get(slot, {}).get(name)
             if have is not None and have.__module__.startswith("rplat."):
                 raise RegistryError(f"{slot}:{name} is a built-in adapter and cannot be replaced")
-            _add(slot, name, ep.load())
-        except Exception as e:  # noqa: BLE001 (an outside package must not take the platform down)
+            _add_outside(slot, name, ep.load())
+        except KeyboardInterrupt:
+            raise
+        except BaseException as e:  # noqa: BLE001 (SystemExit too: an outside package must not take rplat down)
             _PROBLEMS.append({"name": f"{slot}:{name}" if sep else ep.name, "where": where,
                               "reason": f"{type(e).__name__}: {e}"})
 

@@ -46,6 +46,7 @@ class Policy(Adapter, abc.ABC):
     """System 1: maps observations to an action chunk. Declares its observation and action specs (ADR 0008)."""
 
     KNOWN_CAPABILITIES = frozenset({"chunks", "language", "save", "remote"})
+    FLAG_ONLY_CAPABILITIES = frozenset({"remote"})
     CAPABILITY_METHODS = {"save": ("save",)}
 
     @abc.abstractmethod
@@ -79,6 +80,7 @@ class Planner(Adapter, abc.ABC):
     """System 2 seat. tier: none, rule, local_vlm, frontier."""
 
     KNOWN_CAPABILITIES = frozenset({"freeform", "vision"})
+    FLAG_ONLY_CAPABILITIES = frozenset({"vision"})
     CAPABILITY_METHODS = {"freeform": ("complete",)}
     tier: ClassVar[str] = "none"
 
@@ -114,6 +116,7 @@ class Skills(Adapter, abc.ABC):
     the station runs them through System 0, so no skill touches the robot."""
 
     KNOWN_CAPABILITIES = frozenset({"policy_backed"})
+    FLAG_ONLY_CAPABILITIES = frozenset({"policy_backed"})
 
     @abc.abstractmethod
     def skills(self) -> tuple[SkillSpec, ...]: ...

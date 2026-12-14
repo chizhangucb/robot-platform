@@ -1,7 +1,7 @@
 """Robot conformance: equipment profile, observe and act, and each declared capability."""
 import numpy as np
 import pytest
-from harness import lacks, needs, slot_targets
+from harness import assert_may_move, lacks, may_move, needs, needs_motion, slot_targets
 from robot_checks import check_robot_basics
 
 from rplat.slots import Unsupported
@@ -17,8 +17,13 @@ def robot(adapter):
 
 
 def test_basics(adapter):
-    check_robot_basics(adapter)
+    check_robot_basics(adapter, may_move(adapter))
     adapter.disconnect()
+
+
+def test_a_real_robot_names_its_hardware(adapter):
+    if not adapter.FAKE:
+        assert any(r.startswith("hardware:") for r in adapter.REQUIRES)
 
 
 def test_equipment_profile_is_complete(adapter):
@@ -39,6 +44,8 @@ def test_devices_bind_every_arm_by_serial(adapter):
 
 
 def test_act_refuses_a_wrong_shape_or_non_finite_target(robot):
+    needs_motion(robot)
+    assert_may_move(robot)
     dof = robot.equipment().dof
     for bad in (np.zeros(dof + 1), np.zeros(max(dof - 1, 0)), np.full(dof, np.nan), np.full(dof, np.inf)):
         with pytest.raises(ValueError):
@@ -47,6 +54,7 @@ def test_act_refuses_a_wrong_shape_or_non_finite_target(robot):
 
 def test_reset_scene(robot):
     needs(robot, "reset_scene")
+    needs_motion(robot)
     robot.reset(None)
     assert np.all(np.isfinite(robot.observe().joints))
 
@@ -54,13 +62,6 @@ def test_reset_scene(robot):
 def test_success_signal(robot):
     needs(robot, "success_signal")
     assert isinstance(robot.task_success(), bool)
-
-
-def test_leader(robot):
-    needs(robot, "leader")
-    robot.torque_leader(True)
-    robot.drive_leader(np.asarray(robot.observe().joints))
-    robot.torque_leader(False)
 
 
 def test_ee_pose(robot):
@@ -73,7 +74,6 @@ def test_ee_pose(robot):
 @pytest.mark.parametrize("cap,call", [
     ("reset_scene", lambda r: r.reset(None)),
     ("success_signal", lambda r: r.task_success()),
-    ("leader", lambda r: r.torque_leader(True)),
     ("ee_pose", lambda r: r.solve_ik("x", (0.0,) * 7)),
 ])
 def test_undeclared_capabilities_are_refused(robot, cap, call):

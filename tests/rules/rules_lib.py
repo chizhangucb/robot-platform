@@ -114,6 +114,48 @@ def import_boundary_findings(root: Path, allowlist: frozenset[str] = IMPORT_ALLO
     return found
 
 
+# Only System 0 writes to motors. Files outside it that may call a motor-write method, each with why.
+MOTOR_WRITE_SAFE_DIR = "src/rplat/safety/"
+MOTOR_WRITE_EXEMPT = {
+    "tests/test_core.py": "System 0 tests drive SafeRobot over an in-test robot double",
+    "tests/conformance/robot_checks.py": "conformance; writes only to fakes (harness.assert_may_move)",
+    "tests/conformance/test_robot.py": "conformance; writes only to fakes (harness.assert_may_move)",
+    "tests/conformance/test_teleop.py": "conformance; writes only to fakes (harness.assert_may_move)",
+}
+
+
+def motor_write_calls(source: str, names: frozenset[str]) -> list[tuple[int, str]]:
+    """(line, name) for every call of a marked method: ``x.act(...)`` or ``getattr(x, "act")``."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        if isinstance(f, ast.Attribute) and f.attr in names:
+            found.append((node.lineno, f.attr))
+        elif isinstance(f, ast.Name) and f.id == "getattr" and len(node.args) >= 2:
+            a = node.args[1]
+            if isinstance(a, ast.Constant) and a.value in names:
+                found.append((node.lineno, a.value))
+    return found
+
+
+def motor_write_findings(root: Path, names: frozenset[str],
+                         exempt: dict[str, str] | None = None) -> list[str]:
+    exempt = MOTOR_WRITE_EXEMPT if exempt is None else exempt
+    found = []
+    for path in tracked_files(root):
+        r = rel(root, path)
+        if path.suffix != ".py" or r.startswith(MOTOR_WRITE_SAFE_DIR) or r in exempt:
+            continue
+        text = read_text(path)
+        if text is None:
+            continue
+        for line, name in motor_write_calls(text, names):
+            found.append(f"rule motor-write: {r}:{line} calls {name}(); only rplat.safety (System 0) may")
+    return found
+
+
 def secret_findings(root: Path) -> list[str]:
     found = []
     for path in tracked_files(root):

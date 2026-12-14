@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from rplat.adapters.robot.fake import FakeArm
+from rplat.adapters.robot.fake import FakeArm, fake_equipment
 from rplat.slots import Robot, Simulator, register
 
 
@@ -50,14 +50,27 @@ class FakeSimulator(Simulator):
             robot.gain = g  # type: ignore[attr-defined]
 
     def rollout_joints(self, scene: Any, params: dict[str, float], commands: Any, q0: Any, dt: float) -> Any:
+        """Pure numpy on the simulator's own state: it builds no robot and writes to none."""
         import numpy as np
 
-        robot = self.build(scene)
-        self.set_params(robot, params)
-        robot.connect()
-        robot.q = np.asarray(q0, dtype=float).copy()
-        out = []
-        for c in np.asarray(commands, dtype=float):
-            robot.act(c)
-            out.append(robot.q.copy())
-        return np.asarray(out).reshape(len(out), robot.equipment().dof)
+        if not isinstance(scene, dict) or scene.get("robot") != "fake6":
+            raise ValueError("the fake simulator builds only {'robot': 'fake6'} scenes")
+        unknown = set(params) - set(self.PARAMS)
+        if unknown:
+            raise KeyError(f"unknown parameters {sorted(unknown)}")
+        gain = float(params.get("gain", scene.get("gain", 1.0)))
+        if not 0 < gain <= 1:
+            raise ValueError("gain must be in (0, 1]")
+        q = np.asarray(q0, dtype=float).copy()
+        cmds = np.asarray(commands, dtype=float)
+        if cmds.ndim != 2 or cmds.shape[1] != q.shape[0]:
+            raise ValueError(f"commands must be (steps, {q.shape[0]})")
+        if not (np.all(np.isfinite(cmds)) and np.all(np.isfinite(q))):
+            raise ValueError("commands and q0 must be finite")
+        eq = fake_equipment()
+        lo, hi = np.asarray(eq.lo), np.asarray(eq.hi)
+        out = np.empty_like(cmds)
+        for i, c in enumerate(cmds):
+            q = np.clip(q + gain * (c - q), lo, hi)  # the joints stop at their limits
+            out[i] = q
+        return out

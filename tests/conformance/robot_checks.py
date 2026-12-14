@@ -1,10 +1,12 @@
-"""Robot checks shared by the robot, simulator and renderer conformance tests."""
+"""Robot checks shared by the robot and simulator conformance tests."""
 import numpy as np
+from harness import assert_may_move
 
 from rplat.slots import EquipmentProfile, Observation
 
 
-def check_robot_basics(robot) -> None:
+def check_robot_basics(robot, may_move: bool) -> None:
+    """Profile and observation always; one small move inside the limits only when ``may_move`` (fakes)."""
     eq = robot.equipment()
     assert isinstance(eq, EquipmentProfile)
     assert eq.dof == len(eq.joint_order) == len(set(eq.joint_order))
@@ -13,6 +15,9 @@ def check_robot_basics(robot) -> None:
     assert isinstance(obs, Observation)
     q = np.asarray(obs.joints, dtype=float)
     assert q.shape == (eq.dof,) and np.all(np.isfinite(q))
+    if not may_move:
+        return
+    assert_may_move(robot)
     lo, hi = np.asarray(eq.lo), np.asarray(eq.hi)
     target = np.clip(q + 0.01 * (hi - lo), lo, hi)
     robot.act(target)

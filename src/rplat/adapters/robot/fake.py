@@ -1,4 +1,4 @@
-"""In-memory robot: one six-joint arm plus a leader, position control that reaches its target at once."""
+"""In-memory robot: one six-joint arm, position control that reaches its target at once."""
 from __future__ import annotations
 
 import math
@@ -20,7 +20,8 @@ def fake_equipment(role: str = "follower") -> EquipmentProfile:
 class FakeArm(Robot):
     """The arm itself, unregistered: the fake simulator and renderer build their own."""
 
-    CAPABILITIES = frozenset({"reset_scene", "success_signal", "leader"})
+    CAPABILITIES = frozenset({"reset_scene", "success_signal"})
+    FAKE = True
 
     def __init__(self, role: str = "follower"):
         import numpy as np
@@ -28,8 +29,6 @@ class FakeArm(Robot):
         self._eq = fake_equipment(role)
         self.joint_names = [j.name for j in self._eq.arms[0].joints]
         self.q = np.zeros(self._eq.dof)
-        self.leader_q = np.zeros(self._eq.dof)
-        self.leader_torque = False
         self.connected = False
         self.ticks = 0
         self.scene: Any = None
@@ -60,7 +59,7 @@ class FakeArm(Robot):
         if not self.connected:
             raise RuntimeError("robot is not connected")
         self.ticks += 1
-        return Observation(t=self.ticks * 0.01, joints=self.q.copy(), leader_joints=self.leader_q.copy())
+        return Observation(t=self.ticks * 0.01, joints=self.q.copy())
 
     def act(self, action: Any) -> None:
         t = self._target(action)
@@ -69,8 +68,7 @@ class FakeArm(Robot):
 
     def devices(self) -> list[dict[str, Any]]:
         arm = self._eq.arms[0]
-        return [{"role": arm.role, "kind": "arm", "serial": arm.serial},
-                {"role": "leader", "kind": "teleop", "serial": "fake-leader-0001"}]
+        return [{"role": arm.role, "kind": "arm", "serial": arm.serial}]
 
     def reset(self, initial_condition: Any | None = None) -> None:
         self.q[:] = 0.0
@@ -79,17 +77,7 @@ class FakeArm(Robot):
     def task_success(self) -> bool | None:
         return bool(self.q[-1] > 0.5)  # "gripper closed" counts as success in the fake
 
-    def torque_leader(self, on: bool) -> None:
-        self.leader_torque = bool(on)
-
-    def drive_leader(self, target: Any) -> None:
-        if not self.leader_torque:
-            raise RuntimeError("leader torque is off")
-        self.leader_q = self._target(target).copy()
-
 
 @register("robot", "fake")
 class FakeRobot(FakeArm):
-    """In-memory six-joint arm with a leader. Tests only."""
-
-    FAKE = True
+    """In-memory six-joint arm. Tests only."""

@@ -20,6 +20,7 @@ class FakeTeleop(Teleop):
         self.connected = False
         self._n = 0
         self._values = (0.0,) * len(JOINTS)
+        self.torque = False
 
     def action_spec(self):
         from rplat.schema import ActionPart, ActionSpec
@@ -46,9 +47,16 @@ class FakeTeleop(Teleop):
         self._values = vals
         return TeleopReading(time_ns=1_000_000_000 + self._n * 10_000_000, values=vals, engaged=True)
 
+    def torque_leader(self, on: bool) -> None:
+        if not self.connected:
+            raise RuntimeError("teleop device is not connected")
+        self.torque = bool(on)
+
     def sync_to(self, values: tuple[float, ...]) -> None:
         if not self.connected:
             raise RuntimeError("teleop device is not connected")
+        if not self.torque:
+            raise RuntimeError("leader torque is off")
         vals = tuple(float(v) for v in values)
         if len(vals) != len(JOINTS) or not all(math.isfinite(v) for v in vals):
             raise ValueError(f"sync_to takes {len(JOINTS)} finite values")

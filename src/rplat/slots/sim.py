@@ -22,7 +22,8 @@ class Simulator(Adapter, abc.ABC):
     def example_scene(self) -> Any:
         """A small scene this simulator builds, for its conformance test and demos."""
     @abc.abstractmethod
-    def build(self, scene: Any) -> "Robot": ...
+    def build(self, scene: Any) -> "Robot":
+        """A virtual robot in ``scene``. It moves nothing real, so it says ``FAKE = True``."""
     def param_names(self, robot: "Robot") -> tuple[str, ...]:
         """Physical parameters ``set_params`` takes (masses, friction, gains). Capability ``params``."""
         raise self._unsupported("params")
@@ -40,6 +41,7 @@ class Renderer(Adapter, abc.ABC):
     """Draws camera images from sim state (L1, L2: engine renderer; L3: photoreal)."""
 
     KNOWN_CAPABILITIES = frozenset({"depth", "photoreal"})
+    FLAG_ONLY_CAPABILITIES = frozenset({"photoreal"})
     CAPABILITY_METHODS = {"depth": ("render_depth",)}
 
     @abc.abstractmethod

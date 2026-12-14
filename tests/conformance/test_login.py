@@ -14,9 +14,11 @@ def test_bad_tokens_are_refused(adapter, bad):
 
 
 def _inbox(adapter):
+    """A declared email_link runs its section or fails: an adapter must hand its test a way to read the mail."""
     inbox = getattr(adapter, "inbox", None)
-    if inbox is None:
-        pytest.skip(f"login:{adapter.ADAPTER_NAME} gives the test no inbox to read the link from")
+    if not callable(inbox):
+        pytest.fail(f"login:{adapter.ADAPTER_NAME} declares email_link but its for_conformance instance has no "
+                    "inbox(email) -> code, so the link cannot be tested")
     return inbox
 
 

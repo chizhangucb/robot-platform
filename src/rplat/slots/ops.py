@@ -66,6 +66,7 @@ class Login(Adapter, abc.ABC):
     or revoked one, a used or wrong link code."""
 
     KNOWN_CAPABILITIES = frozenset({"email_link", "agent_keys", "google"})
+    FLAG_ONLY_CAPABILITIES = frozenset({"google"})
     CAPABILITY_METHODS = {"email_link": ("start_email_link", "complete_email_link"),
                           "agent_keys": ("issue_agent_key",)}
 

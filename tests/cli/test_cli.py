@@ -90,7 +90,7 @@ def test_doctor_reports_adapter_availability():
     report = build_report(extras=[], adapter_map={"robot": {"needy": Needy}})
     robot = next(s for s in report["slots"] if s["slot"] == "robot")
     assert robot["adapters"] == [{"name": "needy", "available": False, "reason": "missing env RPLAT_TEST_NEVER_SET",
-                                  "fake": False, "capabilities": []}]
+                                  "fake": False, "capabilities": [], "flag_only": []}]
     assert any(m["kind"] == "adapter" and m["name"] == "robot:needy" for m in report["missing"])
 
 
@@ -249,7 +249,7 @@ def test_doctor_names_a_real_adapter_with_an_unmet_need(monkeypatch):
     report = build_report(extras=[])
     blob = next(s for s in report["slots"] if s["slot"] == "blob")
     s3 = next(a for a in blob["adapters"] if a["name"] == "s3")
-    assert s3 == {"name": "s3", "available": False, "reason": "missing env RPLAT_S3_BUCKET", "fake": False,
+    assert s3 == {"name": "s3", "available": False, "reason": "missing env RPLAT_S3_BUCKET", "fake": False, "flag_only": [],
                   "capabilities": []}
     m = next(m for m in report["missing"] if m["name"] == "blob:s3")
     assert m["blocks"] == ["cloud file storage and sync"]

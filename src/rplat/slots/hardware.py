@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from rplat.slots.base import Adapter
+from rplat.slots.base import Adapter, motor_write
 
 if TYPE_CHECKING:
     import numpy as np
@@ -106,13 +106,16 @@ class Observation:
 
 
 class Robot(Adapter, abc.ABC):
-    """The arm or arms at one station. Only System 0 calls ``act``."""
+    """The follower arm or arms at one station. ``act`` is a motor write: only System 0 calls it.
 
-    KNOWN_CAPABILITIES = frozenset({"reset_scene", "success_signal", "leader", "ee_pose"})
+    A registered robot is a fake or names its hardware in ``REQUIRES`` (``hardware:...``), so conformance never
+    moves a real arm: real motion needs a person at the bench (ADR 0005). Leader arms are teleop devices.
+    """
+
+    KNOWN_CAPABILITIES = frozenset({"reset_scene", "success_signal", "ee_pose"})
     CAPABILITY_METHODS = {
         "reset_scene": ("reset",),
         "success_signal": ("task_success",),
-        "leader": ("torque_leader", "drive_leader"),
         "ee_pose": ("solve_ik",),
     }
     REQUIRED_METHODS: ClassVar[tuple[str, ...]] = ("equipment",)
@@ -129,6 +132,7 @@ class Robot(Adapter, abc.ABC):
     @abc.abstractmethod
     def observe(self) -> Observation: ...
     @abc.abstractmethod
+    @motor_write
     def act(self, action: "np.ndarray") -> None:
         """Send an absolute target in each arm's command form, in ``joint_order``. Only rplat.safety calls this.
 
@@ -144,12 +148,6 @@ class Robot(Adapter, abc.ABC):
     def task_success(self) -> bool | None:
         """Ground-truth success when the adapter can know it. Capability ``success_signal``."""
         raise self._unsupported("success_signal")
-    def torque_leader(self, on: bool) -> None:
-        """Enable or disable leader torque. Capability ``leader``."""
-        raise self._unsupported("leader")
-    def drive_leader(self, target: "np.ndarray") -> None:
-        """Move the leader arm toward a joint target. Capability ``leader``. Only rplat.safety calls this."""
-        raise self._unsupported("leader")
     def solve_ik(self, arm: str, pose: tuple[float, ...]) -> tuple[float, ...]:
         """Joint targets for an end-effector pose (meters plus quat_wxyz, ADR 0008). Capability ``ee_pose``."""
         raise self._unsupported("ee_pose")
@@ -220,10 +218,15 @@ class TeleopReading:
 
 
 class Teleop(Adapter, abc.ABC):
-    """A device a person drives the robot with: leader arm, keyboard, gamepad, VR, scripted expert."""
+    """A device a person drives the robot with: leader arm, keyboard, gamepad, VR, scripted expert.
+
+    The one home of leader arm writes (PLAN.md section 4). ``torque_leader`` and ``sync_to`` are motor writes:
+    only System 0 calls them, and a registered device that declares ``leader_sync`` is a fake or names its
+    hardware in ``REQUIRES``.
+    """
 
     KNOWN_CAPABILITIES = frozenset({"leader_sync"})
-    CAPABILITY_METHODS = {"leader_sync": ("sync_to",)}
+    CAPABILITY_METHODS = {"leader_sync": ("torque_leader", "sync_to")}
 
     @abc.abstractmethod
     def action_spec(self) -> "ActionSpec": ...
@@ -233,6 +236,12 @@ class Teleop(Adapter, abc.ABC):
     def disconnect(self) -> None: ...
     @abc.abstractmethod
     def read(self) -> TeleopReading: ...
+    @motor_write
+    def torque_leader(self, on: bool) -> None:
+        """Power the leader's motors on or off. Capability ``leader_sync``. Only rplat.safety calls this."""
+        raise self._unsupported("leader_sync")
+    @motor_write
     def sync_to(self, values: tuple[float, ...]) -> None:
-        """Drive the device to match the follower before handing it control. Capability ``leader_sync``."""
+        """Drive the leader to match the follower before handing it control (needs torque on). Wrong length or
+        NaN: ValueError. Capability ``leader_sync``. Only rplat.safety calls this."""
         raise self._unsupported("leader_sync")

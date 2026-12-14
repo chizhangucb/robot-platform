@@ -91,6 +91,7 @@ def adapter(request, tmp_path):
 
 
 def needs(adapter: Any, capability: str) -> None:
+    """Skip only when the capability is not declared. A declared one runs its section or fails."""
     if not adapter.has(capability):
         pytest.skip(f"{adapter.SLOT}:{adapter.ADAPTER_NAME} does not declare {capability!r}")
 
@@ -98,3 +99,21 @@ def needs(adapter: Any, capability: str) -> None:
 def lacks(adapter: Any, capability: str) -> None:
     if adapter.has(capability):
         pytest.skip(f"{adapter.SLOT}:{adapter.ADAPTER_NAME} declares {capability!r}")
+
+
+MOTION_SKIP = "writes to motors run only on fakes here; real motion needs a person at the arm (ADR 0005)"
+
+
+def may_move(adapter: Any) -> bool:
+    """True only for fakes. Every conformance write to a motor goes through ``assert_may_move`` first."""
+    return bool(getattr(adapter, "FAKE", False))
+
+
+def assert_may_move(adapter: Any) -> None:
+    if not may_move(adapter):
+        raise AssertionError(f"refusing a motor write to non-fake {type(adapter).__qualname__}: {MOTION_SKIP}")
+
+
+def needs_motion(adapter: Any) -> None:
+    if not may_move(adapter):
+        pytest.skip(MOTION_SKIP)

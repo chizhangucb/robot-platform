@@ -42,6 +42,26 @@ def test_import_allowlist_is_empty():
     assert r.IMPORT_ALLOWLIST == frozenset()
 
 
+def _marked() -> frozenset[str]:
+    from rplat import slots
+    from rplat.slots.base import motor_write_methods
+    return frozenset(n for iface in slots.INTERFACES.values() for n in motor_write_methods(iface))
+
+
+def test_motor_writes_are_marked():
+    assert _marked() == {"act", "torque_leader", "sync_to"}
+
+
+def test_repo_motor_writes_only_from_system_0():
+    assert r.motor_write_findings(ROOT, _marked()) == []
+
+
+def test_every_motor_write_exemption_is_used():
+    names = _marked()
+    for path, why in r.MOTOR_WRITE_EXEMPT.items():
+        assert why and r.motor_write_calls((ROOT / path).read_text(), names), f"{path} no longer needs its exemption"
+
+
 def test_repo_has_no_secrets():
     assert r.secret_findings(ROOT) == []
 
@@ -187,3 +207,24 @@ def test_env_tracked_fails(repo):
     (repo / ".env").write_text("A=b")
     git(repo, "add", "-f", ".env")
     assert "rule no-secrets: .env is tracked" in r.env_ignore_findings(repo)
+
+
+# ---- motor writes ----
+
+NAMES = frozenset({"act", "sync_to", "torque_leader"})
+
+
+def test_motor_write_outside_system_0_fails_and_names_file(repo):
+    src(repo, "station/loop.py", "def run(robot, t):\n    robot.act(t)\n")
+    src(repo, "adapters/simulator/x.py", "def roll(r):\n    getattr(r, 'sync_to')([0])\n")
+    assert r.motor_write_findings(repo, NAMES, {}) == [
+        "rule motor-write: src/rplat/adapters/simulator/x.py:2 calls sync_to(); only rplat.safety (System 0) may",
+        "rule motor-write: src/rplat/station/loop.py:2 calls act(); only rplat.safety (System 0) may",
+    ]
+
+
+def test_motor_write_inside_system_0_or_exempt_passes(repo):
+    src(repo, "safety/gate.py", "def go(robot, t):\n    robot.act(t)\n")
+    add(repo, "tests/test_x.py", "def test(r):\n    r.torque_leader(True)\n")
+    src(repo, "policy.py", "def f(p):\n    p.infer(1)\n    x = 'act'\n")
+    assert r.motor_write_findings(repo, NAMES, {"tests/test_x.py": "why"}) == []
