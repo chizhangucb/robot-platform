@@ -1,6 +1,6 @@
 """Write throughput: 3 cameras at 640x480 and 30 fps plus joints at 100 Hz. It fails below real time.
 
-Run ``uv run pytest tests/data/test_perf.py -s`` to print the numbers.
+Run ``uv run pytest tests/data/test_raw_perf.py -s`` to print the numbers.
 """
 import io
 import time
