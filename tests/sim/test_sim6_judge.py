@@ -101,7 +101,7 @@ def test_judge_never_calls_success_on_a_moving_ball_or_before_settling():
     base = {"ball_pos": [0.141, 0.162, 0.024], "tray_pos": [0.141, 0.162, 0.0]}
     for extra in ({"settled_s": 0.0, "ball_speed": 0.2}, {"settled_s": SETTLE_S / 2, "ball_speed": 0.0}, {"ball_speed": 0.2}):
         assert j.judge(Evidence("ep_0000000000000012", "ball_into_tray", {**base, **extra})).outcome == "failure"
-    assert j.judge(Evidence("ep_0000000000000013", "ball_into_tray", {**base, "ball_speed": 0.0})).outcome == "success"
+    assert j.judge(Evidence("ep_0000000000000013", "ball_into_tray", {**base, "ball_speed": 0.0})).outcome == "unknown"
     assert j.judge(Evidence("ep_0000000000000014", "ball_into_tray", base)).outcome == "unknown"
 
 
@@ -123,3 +123,20 @@ def test_during_a_baseline_run_success_is_only_ever_a_ball_at_rest_on_the_tray_f
     assert all(ok == (out == "success") for ok, out in verdicts)
     assert not any(ok for (ok, _), r in zip(verdicts, rolling) if r)
     assert verdicts[-1][0] is True
+
+
+def test_judge_needs_both_rest_signals_when_both_are_given():
+    j = judge()
+    base = {"ball_pos": [0.141, 0.162, 0.024], "tray_pos": [0.141, 0.162, 0.0]}
+
+    def outcome(**extra):
+        return j.judge(Evidence("ep_0000000000000016", "ball_into_tray", {**base, **extra})).outcome
+
+    assert outcome(ball_speed=0.0, settled_s=SETTLE_S) == "success"
+    assert outcome(settled_s=SETTLE_S, ball_speed=1.0) == "failure"  # settled but moving at 1 m/s
+    assert outcome(settled_s=SETTLE_S, ball_speed=REST_SPEED) == "failure"  # at the limit is not under it
+    assert outcome(ball_speed=0.0, settled_s=SETTLE_S / 2) == "failure"
+    assert outcome(ball_speed=0.0) == "unknown"  # still for an instant: not settled
+    assert outcome(settled_s=SETTLE_S) == "success"  # the simulator counts it only while the speed is under the limit
+    assert outcome(settled_s=float("nan")) == "unknown"
+    assert outcome() == "unknown"

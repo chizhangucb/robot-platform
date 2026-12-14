@@ -19,11 +19,15 @@ def cell():
 
 
 def test_on_a_mac_the_mujoco_renderer_must_work():
-    """A broken GL on the Mac fails here, loudly, instead of every mujoco-renderer test skipping and flat taking over."""
+    """A broken GL on the Mac fails here, loudly, instead of every mujoco-renderer test skipping and flat taking over.
+    A sandboxed or headless Mac process sets RPLAT_NO_GL=1 to skip this one test on purpose."""
+    import os
     import sys
 
     if sys.platform != "darwin":
         pytest.skip("only the Mac is expected to have a GL context")
+    if os.environ.get("RPLAT_NO_GL") == "1":
+        pytest.skip("RPLAT_NO_GL=1: a headless Mac run (no window server) is a stated choice; flat renderer only")
     ok, why = slots.get("renderer", "mujoco").available()
     assert ok, f"renderer:mujoco is not available on this Mac: {why}"
 

@@ -7,6 +7,10 @@ from rplat.adapters.robot.sim6 import BALL_RADIUS, REST_SPEED, SETTLE_S, ball_in
 from rplat.slots import Evidence, Judge, Verdict, register
 
 
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 def _xyz(v, n=3):
     try:
         out = tuple(float(x) for x in v)
@@ -46,12 +50,18 @@ class SimTruthJudge(Judge):
             out, why = "failure", "the ball fell off the table"
         elif not ball_in_tray(ball, tray, radius):
             out, why = "failure", "not in the tray"
-        elif isinstance(settled, (int, float)) and not isinstance(settled, bool):
-            ok = settled >= SETTLE_S - 1e-9
-            out, why = ("success", "rests in the tray") if ok else ("failure", f"in the tray but not at rest for {SETTLE_S} s")
-        elif isinstance(speed, (int, float)) and not isinstance(speed, bool):
-            ok = speed < REST_SPEED
-            out, why = ("success", "rests in the tray") if ok else ("failure", "in the tray but still moving")
+        elif _num(settled) or _num(speed):
+            # Rest rule: speed under REST_SPEED AND settled for SETTLE_S, both when both are given. Alone, settled_s
+            # proves rest (the simulator only counts it while the speed is under REST_SPEED); a speed alone proves
+            # only motion (a ball moving is not a success), never rest (one still instant is not settled): unknown.
+            if _num(speed) and speed >= REST_SPEED:
+                out, why = "failure", "in the tray but still moving"
+            elif _num(settled) and settled < SETTLE_S - 1e-9:
+                out, why = "failure", f"in the tray but not at rest for {SETTLE_S} s"
+            elif _num(settled):
+                out, why = "success", "rests in the tray"
+            else:
+                return Verdict("unknown", f"{where}: in the tray and slow, but no settle time to say it stays", 0.0)
         else:
             return Verdict("unknown", f"{where}: in the tray, but nothing says whether it is at rest", 0.0)
         if isinstance(flag, bool) and flag != (out == "success"):
