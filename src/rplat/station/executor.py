@@ -518,10 +518,19 @@ class ChunkExecutor:
         self._closed = True
         deadline = time.monotonic() + self._reset_timeout
         if self._worker is not None and self._worker.is_alive():
+            waited_on = self._in_flight
             idle = self.wait(self._reset_timeout)
             if not idle:
                 with self._lock:
                     self._abandon()  # at the deadline: given up on now, before anything else can deliver it
+                    if waited_on is not None and not waited_on.abandoned:
+                        # it came back between the deadline and this lock: still past the deadline, so dropped
+                        waited_on.abandoned = True
+                        self._abandoned.append(waited_on)
+                        if waited_on in self._calls:
+                            self._calls.remove(waited_on)
+                        log.warning("policy call %s came back after the close deadline: its reply is dropped",
+                                    waited_on.call_id)
             try:
                 self._jobs.put(None, timeout=0)  # never blocks; the worker ends after the call it is in, if any
             except queue.Full:

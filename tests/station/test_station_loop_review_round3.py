@@ -90,10 +90,10 @@ def test_a_reply_finishing_after_the_flush_timeout_is_recorded(tmp_path, path):
 
     def ordered_wait(predicate, timeout=None):
         waits.append("flush" if not waits else path)
-        if len(waits) == 1:
+        if len(waits) == 1 and path == "reset":
             assert not predicate()
-            return False  # the flush's own wait runs out first, every time
-        release.set()  # the reply completes during the close's or the reset's wait
+            return False  # the episode's flush wait runs out first, every time
+        release.set()  # the reply completes during the reset's wait, or close's one wait (round 6)
         return wait_for(predicate, timeout)
 
     ex._done.wait_for = ordered_wait

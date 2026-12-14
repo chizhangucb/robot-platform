@@ -54,6 +54,7 @@ from __future__ import annotations
 import io
 import math
 import sys
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -223,12 +224,16 @@ class _GuardedWriter:
     """The loop's session writer. No retries: the first write that fails (any part: chunk, futures, state, frame,
     event) marks the recording failed, writes one best-effort ``record_failed`` event, and raises
     ``RecordingFailed``; every write after it is a no-op. Nothing is ever written twice, so the file's order is the
-    write order. A write to a sealed file raises ``SealedError`` as before."""
+    write order. A write to a sealed file raises ``SealedError`` as before.
+
+    The check and the write run under one lock, for every thread (the loop, a System 0 callback from the watchdog
+    thread): once the recording is marked failed, nothing else reaches the file."""
 
     def __init__(self, writer: Any, now_ns: Callable[[], int]):
         self.raw = writer
         self._now = now_ns
         self.failure: dict[str, Any] | None = None
+        self._lock = threading.RLock()
 
     def __getattr__(self, name: str) -> Any:
         attr = getattr(self.raw, name)
@@ -236,19 +241,29 @@ class _GuardedWriter:
             return attr
 
         def write(*a: Any, **kw: Any) -> Any:
+            return self.call(name, *a, **kw)[1]
+
+        return write
+
+    def call(self, name: str, *a: Any, **kw: Any) -> tuple[bool, Any]:
+        """One write: (written, what the writer returned). Not written (False) once the recording has failed."""
+        with self._lock:
             if self.failure is not None:
-                return None  # the recording already failed: nothing further is written
+                return False, None  # the recording already failed: nothing further is written
             try:
-                return attr(*a, **kw)
+                return True, getattr(self.raw, name)(*a, **kw)
             except SealedError:
                 raise
             except Exception as e:  # noqa: BLE001
                 self.fail(name, e, kw.get("policy_call_id"))
                 raise RecordingFailed(f"writing {name} failed: {type(e).__name__}: {e}") from e
 
-        return write
-
     def fail(self, part: str, e: BaseException, call_id: str | None = None) -> None:
+        """Mark the recording failed (once) and write the one ``record_failed`` event, best effort."""
+        with self._lock:
+            self._fail(part, e, call_id)
+
+    def _fail(self, part: str, e: BaseException, call_id: str | None) -> None:
         if self.failure is not None:
             return
         self.failure = {"part": part, "error": f"{type(e).__name__}: {e}"}
@@ -331,8 +346,9 @@ class ControlLoop:
         """Station time, ns (what the session file records)."""
         return self.clock.mono_ns() + self.clock.offset_ns
 
-    def _event(self, type_: str, data: Mapping[str, Any] | None = None, **kw: Any) -> None:
-        self.w.event(type_, dict(data or {}), t_ns=self._now(), **kw)
+    def _event(self, type_: str, data: Mapping[str, Any] | None = None, **kw: Any) -> bool:
+        """Write one event. True only if it reached the writer (False: the recording failed earlier)."""
+        return self.w.call("event", type_, dict(data or {}), t_ns=self._now(), **kw)[0]
 
     def on_system0_event(self, e: Mapping[str, Any]) -> None:
         """System 0's own events (motion started or stopped, stop latch set or cleared) into the session file.
@@ -438,13 +454,14 @@ class ControlLoop:
         """Write the executor's problem and abandonment events. Each is taken off its list only after its event is
         written, so a failed write never loses one (the calls stay in ``close``'s result)."""
         for prob in self.executor.problems():
-            self._event("policy_call_problem", prob)
+            if not self._event("policy_call_problem", prob):
+                break  # not written: stays listed
             self.executor.problems_recorded(1)
         now = self._now()
         for c in self.executor.abandoned():
-            self._event("call_abandoned", {"policy_call_id": c.call_id, "request_ns": c.request_ns,
-                                           "waited_s": (now - c.request_ns) / 1e9})
-            self.executor.abandoned_recorded([c])
+            if self._event("call_abandoned", {"policy_call_id": c.call_id, "request_ns": c.request_ns,
+                                              "waited_s": (now - c.request_ns) / 1e9}):
+                self.executor.abandoned_recorded([c])  # only once its marker is in the file
 
     # ------------------------------------------------------------ one tick
 
@@ -529,8 +546,17 @@ class ControlLoop:
         switch = sys.getswitchinterval()
         sys.setswitchinterval(min(switch, SWITCH_INTERVAL_S))
         try:
-            return self._episode(initial_condition, source=source, task_id=task_id, task_version=task_version,
-                                 trial_plan_id=trial_plan_id, trial_index=trial_index)
+            try:
+                result = self._episode(initial_condition, source=source, task_id=task_id,
+                                       task_version=task_version, trial_plan_id=trial_plan_id,
+                                       trial_index=trial_index)
+            except RecordingFailed as e:
+                self._hold_for_recording(str(e))  # a failure in finalisation, after the stop
+                raise
+            if self.w.failure is not None:  # failed where a write is not allowed to raise (a System 0 event)
+                self._hold_for_recording(f"recording failed: {self.w.failure}")
+                raise RecordingFailed(f"recording failed: {self.w.failure}")
+            return result
         finally:
             sys.setswitchinterval(switch)  # whatever failed, from the warm-up to System 0's stop
 
@@ -666,6 +692,12 @@ class ControlLoop:
                 self._finish(result, episode_open, t0, first_step, lateness)
         return result
 
+    def _hold_for_recording(self, reason: str) -> None:
+        """A recording failure ends the episode through the same path as any fault: hold (latch). Once: a failure
+        during the ticks has held already."""
+        if not self.s0.latched:
+            self.s0.hold(f"abnormal exit: RecordingFailed: {reason}")
+
     def _new_episode(self, result: EpisodeResult) -> str:
         from rplat.schema import new_id
 
@@ -731,7 +763,7 @@ class ControlLoop:
         ``call_abandoned``), then record whatever finished in time. Never raises for a recording failure. Returns
         what could not be recorded."""
         try:
-            self._flush_calls()
+            self._flush_calls(wait=False)  # the executor's close does the one wait, on its own deadline
         finally:
             try:
                 self.executor.close()
@@ -947,18 +979,20 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
     except (Stopped, StartPoseBlocked, SafetyError, PolicyError, RecordingFailed) as e:
         out.stopped = f"{type(e).__name__}: {e}"
     finally:
+        sealed = False
         try:
             closed = loop.close()
         finally:
             try:
                 writer.close()  # seals what it can
+                sealed = True
             except Exception as e:  # noqa: BLE001
                 out.stopped = out.stopped or f"sealing the file failed: {type(e).__name__}: {e}"
             sim.close()
     if closed.record_failure is not None or closed.abandoned:
         out.stopped = out.stopped or f"recording failed: {closed.record_failure}; abandoned calls {closed.abandoned}"
-        if closed.record_failure is not None:
-            return out  # the file is incomplete: never indexed as a good session
+    if not sealed or closed.record_failure is not None or not SessionReader(path).sealed:
+        return out  # a failed or unsealed recording is never indexed
     idx = Index(platform.home / "index")
     built = idx.ingest(path, meta=meta)
     meta.put(built.session)
