@@ -16,6 +16,28 @@ class _Shared:
         self.rows: dict[tuple[str, str], tuple[str, Any, int]] = {}  # (kind, id) -> (json, created_at, seq)
         self.seq = itertools.count()
         self.ledgers: dict[str, Any] = {}
+        self.links: dict[str, dict[str, tuple[str, str, str]]] = {}  # dst id -> src id -> (kind, workspace, path)
+        self.spent: dict[str, int] = {}  # token id -> expiry
+
+
+class _FakeSpent:
+    """Spent start tokens shared by every ``reopen``, as the SQL adapters keep them in the database."""
+
+    def __init__(self, db: "_Shared"):
+        self._db = db
+
+    def is_spent(self, token_id: str) -> bool:
+        with self._db.lock:
+            return token_id in self._db.spent
+
+    def spend(self, token_id: str, expires_at_ns: int, now_ns: int) -> bool:
+        with self._db.lock:
+            for t in [t for t, exp in self._db.spent.items() if exp <= now_ns]:
+                del self._db.spent[t]
+            if token_id in self._db.spent:
+                return False
+            self._db.spent[token_id] = expires_at_ns
+            return True
 
 
 @register("meta", "fake")
@@ -38,8 +60,26 @@ class FakeMetaStore(MetaStore):
         with self._db.lock:
             return self._db.ledgers.setdefault(store, MemoryLedger())
 
+    def spent_tokens(self):
+        return _FakeSpent(self._db)
+
+    def referrers(self, dst_id, workspace_id=None):
+        with self._db.lock:
+            found = [(k, src, path) for src, (k, ws, path) in self._db.links.get(dst_id, {}).items()
+                     if workspace_id is None or ws == workspace_id]
+        return sorted(found, key=lambda r: (r[0], r[1]))
+
+    def _set_links(self, record) -> None:
+        from rplat.store.integrity import refs_of
+
+        for srcs in self._db.links.values():
+            srcs.pop(record.id, None)
+        for dst, path in refs_of(record).items():
+            self._db.links.setdefault(dst, {})[record.id] = (record.record_kind(), record.workspace_id, path)
+
     def put(self, record):
         from rplat.schema import WriteOnce
+        from rplat.store.integrity import chain_key, chain_problem, duplicate_message, frozen_changes, frozen_message
 
         if self._before_write is not None:
             self._before_write()
@@ -56,10 +96,26 @@ class FakeMetaStore(MetaStore):
                     raise ValueError(f"{kind} {rid} is write-once and already stored")
                 if stored.workspace_id != record.workspace_id or stored.created_at != record.created_at:
                     raise ValueError(f"{kind} {rid}: a put cannot change workspace_id or created_at")
+                if bad := frozen_changes(stored, record):
+                    raise ValueError(frozen_message(record, bad))
                 self._db.rows[(kind, rid)] = (body, stored.created_at, old[2])
             else:
+                if isinstance(record, WriteOnce):
+                    if problem := chain_problem(record, self._try_get):
+                        raise ValueError(problem)
+                    ck = chain_key(record)
+                    if ck is not None and any(
+                            o.workspace_id == record.workspace_id and chain_key(o) == ck
+                            for o in (cls.model_validate_json(r[0]) for (k, _), r in self._db.rows.items()
+                                      if k == kind)):
+                        raise ValueError(duplicate_message(record))
                 self._db.rows[(kind, rid)] = (body, record.created_at, next(self._db.seq))
+            self._set_links(record)
         return record
+
+    def _try_get(self, cls, id):
+        row = self._db.rows.get((cls.record_kind(), id))
+        return None if row is None else cls.model_validate_json(row[0])
 
     def get(self, cls, id):
         with self._db.lock:

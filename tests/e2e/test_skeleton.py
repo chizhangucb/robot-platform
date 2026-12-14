@@ -653,15 +653,11 @@ def test_corrections_keep_lineage(run):
     assert run.store.update(Stream, run.streams[0].id, message_count=100).message_count == 100
 
 
-@pytest.mark.xfail(strict=True, reason="A09: put still overwrites a stored record whole, frozen fields included. "
-                                       "Strict, so it fails loudly once A09 makes the store refuse it")
 def test_put_cannot_repoint_lineage(run):
     ep = run.episodes[0]
     forged = Episode.model_validate({**ep.model_dump(), "checkpoint_id": new_id("ck")})
-    try:
+    with pytest.raises(ValueError, match="frozen"):
         run.store.put(forged)
-    except (TypeError, ValueError):
-        pass
     assert run.store.reopen().get(Episode, ep.id).checkpoint_id == ep.checkpoint_id
 
 

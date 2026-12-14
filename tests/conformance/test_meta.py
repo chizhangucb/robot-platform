@@ -290,3 +290,167 @@ def test_stampede_cannot_move_a_mutable_record(adapter, round_):
     winners = [i for i, o in enumerate(out) if o == "ok"]
     assert len(winners) == 1, out
     assert adapter.get(Station, base.id).workspace_id == recs[winners[0]].workspace_id
+
+
+# ---- frozen lineage fields (A09) ----
+
+
+def test_a_put_cannot_repoint_frozen_fields(adapter):
+    from rplat.schema import Checkpoint, Episode
+
+    for cls, field, prefix in ((Episode, "checkpoint_id", "ck"), (Checkpoint, "task_id", "task")):
+        rec = BY_CLS[cls]
+        adapter.put(rec)
+        forged = cls.model_validate({**rec.model_dump(), field: new_id(prefix)})
+        with pytest.raises(ValueError, match=f"frozen.*{field}"):
+            adapter.put(forged)
+        assert adapter.reopen().get(cls, rec.id) == rec
+        assert adapter.put(rec) == rec  # the same record again is fine
+
+
+def test_a_put_may_change_unfrozen_fields(adapter):
+    from rplat.schema import Episode
+
+    ep = BY_CLS[Episode]
+    adapter.put(ep)
+    changed = Episode.model_validate({**ep.model_dump(), "labels": ["reviewed"]})
+    adapter.put(changed)
+    assert adapter.get(Episode, ep.id).labels == ("reviewed",)
+
+
+# ---- two simultaneous updates both land (A09) ----
+
+
+def test_two_simultaneous_updates_both_land(adapter):
+    st = adapter.put(Station(workspace_id=WS, name="bench"))
+    other = adapter.reopen()
+    started, done, errors = threading.Event(), threading.Event(), []
+
+    def second():
+        try:
+            assert started.wait(timeout=10)
+            other.update(Station, st.id, status="operating")
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+        finally:
+            done.set()
+
+    def hold(conn, cursor, statement, *_rest):
+        # pause the first update after it has read the row and before it writes: the other update lands in between
+        if statement.lstrip().upper().startswith("UPDATE RECORDS") and not started.is_set():
+            started.set()
+            assert done.wait(timeout=10)
+
+    if hasattr(adapter, "engine"):
+        from sqlalchemy import event
+        event.listen(adapter.engine, "before_cursor_execute", hold)
+    else:
+        started.set()
+    t = threading.Thread(target=second)
+    t.start()
+    try:
+        adapter.update(Station, st.id, name="renamed")
+    finally:
+        t.join()
+        if hasattr(adapter, "engine"):
+            event.remove(adapter.engine, "before_cursor_execute", hold)
+    assert not errors, errors
+    got = adapter.get(Station, st.id)
+    assert (got.name, got.status) == ("renamed", "operating")
+
+
+@pytest.mark.parametrize("round_", range(3))
+def test_many_simultaneous_updates_all_land(adapter, round_):
+    from rplat.schema import Episode
+
+    ep = BY_CLS[Episode]
+    adapter.put(ep)
+    n = 6
+    stores = [adapter] + [adapter.reopen() for _ in range(n - 1)]
+    barrier, errors = threading.Barrier(n), []
+
+    def go(i):
+        barrier.wait(timeout=10)
+        try:
+            stores[i].update(Episode, ep.id, **{("failure_label" if i % 2 else "labels"):
+                                                (f"n{i}" if i % 2 else [f"l{i}"])})
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=go, args=(i,)) for i in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
+    got = adapter.get(Episode, ep.id)
+    assert got.labels and got.failure_label  # an update of one field never undoes another's
+
+
+# ---- version chains (A09) ----
+
+
+def _task(key, version=1, previous=None, ws=WS, **kw):
+    return Task(workspace_id=ws, key=key, name=key, success_criteria="done", version=version,
+                previous_id=previous.id if previous else None, **kw)
+
+
+def test_a_chain_has_one_v1_and_no_gaps(adapter):
+    v1 = adapter.put(_task("chain"))
+    with pytest.raises(ValueError, match="already exists"):
+        adapter.put(_task("chain"))  # a second v1 of the same key
+    assert adapter.put(_task("other-key")).version == 1  # another key has its own v1
+    with pytest.raises(ValueError, match="previous version"):
+        adapter.put(_task("chain", 2, Task.model_validate(v1.model_dump() | {"id": new_id("task")})))  # not stored
+    v2 = adapter.put(_task("chain", 2, v1))
+    with pytest.raises(ValueError, match="no gaps"):
+        adapter.put(_task("chain", 4, v1))  # skips 2 and 3
+    with pytest.raises(ValueError, match="no gaps"):
+        adapter.put(_task("chain", 3, v1))  # names v1, not v2
+    with pytest.raises(ValueError, match="already exists"):
+        adapter.put(_task("chain", 2, v1))  # a fork: a second v2
+    v3 = adapter.put(_task("chain", 3, v2))
+    assert [t.version for t in sorted(adapter.find(Task, key="chain"), key=lambda t: t.version)] == [1, 2, 3]
+    assert v3.previous_id == v2.id
+
+
+def test_a_chain_cannot_follow_another_key_or_workspace(adapter):
+    a1 = adapter.put(_task("a"))
+    with pytest.raises(ValueError, match="no gaps"):
+        adapter.put(_task("b", 2, a1))  # names another key's v1
+    ws2 = new_id("ws")
+    with pytest.raises(ValueError, match="previous version"):
+        adapter.put(_task("a", 2, a1, ws=ws2))  # names a version in another workspace
+    assert adapter.put(_task("a", ws=ws2)).version == 1  # each workspace has its own v1
+
+
+def test_a_recipe_chain_is_checked_too(adapter):
+    def recipe(version=1, previous=None):
+        return Recipe(workspace_id=WS, key="rc", name="rc", rung="act", trainer="t", version=version,
+                      previous_id=previous.id if previous else None)
+
+    r1 = adapter.put(recipe())
+    with pytest.raises(ValueError, match="already exists"):
+        adapter.put(recipe())
+    with pytest.raises(ValueError, match="no gaps"):
+        adapter.put(recipe(3, r1))
+    assert adapter.put(recipe(2, r1)).version == 2
+
+
+def test_an_equal_chained_record_again_is_a_no_op(adapter):
+    v1 = adapter.put(_task("again"))
+    v2 = adapter.put(_task("again", 2, v1))
+    adapter.put(v1)
+    adapter.put(v2)
+    assert len(adapter.find(Task, key="again")) == 2
+
+
+@pytest.mark.parametrize("round_", range(3))
+def test_stampede_of_v1s_has_one_winner(adapter, round_):
+    n = 6
+    stores = [adapter] + [adapter.reopen() for _ in range(n - 1)]
+    recs = [_task(f"race{round_}") for _ in range(n)]
+    out = _stampede(stores, recs)
+    assert not [o for o in out if isinstance(o, tuple)], out
+    assert sum(o == "ok" for o in out) == 1, out
+    assert len(adapter.find(Task, key=f"race{round_}")) == 1

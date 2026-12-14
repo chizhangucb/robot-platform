@@ -39,3 +39,15 @@ class SQLBackedStore(MetaStore):
         from rplat.adapters.meta._ledger import SQLLedger
 
         return SQLLedger(self.engine, store)
+
+    def referrers(self, dst_id: str, workspace_id: str | None = None) -> list[tuple[str, str, str]]:
+        """``(kind, id, field path)`` of every stored record that names ``dst_id`` (lineage and impact queries)."""
+        return self._db.referrers(dst_id, workspace_id)
+
+    def referrers_many(self, dst_ids: list[str], workspace_id: str | None = None) -> list[tuple[str, str, str, str]]:
+        """``referrers`` for many ids at once: ``(dst id, kind, id, field path)``."""
+        return self._db.referrers_many(dst_ids, workspace_id)
+
+    def spent_tokens(self) -> Any:
+        """Spent start tokens in this same database (see ``rplat.store.spent``)."""
+        return self._db.spent_tokens()
