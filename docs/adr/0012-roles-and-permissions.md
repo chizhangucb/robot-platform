@@ -25,12 +25,34 @@ Roles add up: a member holds the union of its roles. Not a member is the same 40
 ## Memberships of people
 
 - A person added by email before signing in is a `Member` with `login_subject = email:<address>`. The first login whose provider says it has confirmed that address claims it: `login_subject` becomes that login's subject, and a `member_bound` event records the address and the subject. A reused or changed address inherits nothing after that.
-- The person is the unit, not the member record. A login can still end up as several members of one workspace (two adds racing, or two of its addresses added apart). It then holds the roles of all of them. Every change of access acts on the whole person: the members bound to its subject, the members waiting for addresses it claimed there, and, through `member_bound`, every subject that claimed those addresses. This errs toward more: when one login gave up an address and another claimed it, removing either takes both.
-- Adding an address that is already a member here (waiting, or claimed) gives the roles to that person. Setting stations sets the person's list (the whole list on the oldest matching role, none on the rest). Removing any of its members removes the person, then looks again and removes anything bound to it in the meantime.
-- Claims are versioned writes (`get_versioned`, then `put_expecting`). A claim whose member was removed after it was read is refused, reads again and claims nothing, so a removal always wins. A start token reads the members and their roles once more just before it is written.
+- The person is the unit, not the member record. A login can still end up as several members of one workspace (two adds racing, or two of its addresses added apart). One function (`_person`) says who the person is: the members bound to its subject, the members waiting for addresses it claimed there, and, through `member_bound` events in that workspace, every subject that claimed those addresses. Authorization and every change use it. A login holds the roles of its whole person, and every change of access acts on the whole person.
+- Two logins that claimed the same address in a workspace are one person there. They share access, and removing either removes both. A login is in a workspace only where a live member names its subject or its confirmed address; a link through events alone brings no one in.
+- Adding an address that is already a member here (waiting, or claimed) gives the roles to that person. Setting stations sets the person's list (the whole list on the oldest matching role, none on the rest). Removing any of its members removes the person.
 - An address added separately that the person never confirmed is a separate entry until they claim it. An Admin sees it in the member list and removes it on its own.
 - We considered merging duplicates into one canonical member instead. Moving roles between records races with removal (a merge that lands after a removal moves access onto a member the removal did not see). Binding them all to the subject and acting on the set moves no roles, so there is nothing to undo.
 - `member_bound` events act as the address index because the frozen `Member` has no email field. A `Member.email` field (optional, an addition) would make that a plain lookup. It is proposed for the next schema bump, not made here.
+
+## Concurrency: one version per workspace
+
+The meta slot writes one record at a time, and a change of access writes several. So changes of membership never write directly. They commit through one version per workspace and a log (`rplat.api.membership_log`).
+
+- **The version.** The workspace's version is the `Workspace` record's row version. The schema has nothing to change on that record after it is made, so only the log moves it on. No schema change was needed.
+- **Committing.** Every change of membership commits at that version: a claim, add, grant, set stations, remove (including revoking an agent's key), add agent, and a start token.
+  - The change settles the workspace (below), then does all its reads and checks at version `v`, and plans its writes without writing.
+  - It commits by creating the log entry for `v`, an `Event` whose id comes from the workspace and `v`. Every meta adapter refuses a put that would change a stored record's `created_at`, so only the first commit for `v` is stored.
+  - A change that loses starts again from its reads. A refusal (not found, forbidden, bad input) counts only if it was read at a settled version; otherwise it starts again too.
+- **Settling.** Whoever finds a log entry at the current version applies it, then moves the version on with `put_expecting`. That can be any reader or writer, in any process.
+  - Applying is idempotent. An update lands only on the row version it was planned against. A create lands only where nothing is stored, with the applier's own `created_at`, so a late applier cannot overwrite it.
+  - A change interrupted half way is finished by the next caller.
+- **No interleaving.** Two changes in one workspace never interleave: the second to commit planned against what the first left. A removal and a claim, two grants, a grant and a station clear all resolve as if one ran after the other.
+- **Reads.**
+  - Authorization reads each workspace at a settled version and checks the version is unchanged after the read.
+  - A read never fills the cache if a write cleared it while the read ran, or if it read a version older than one this process wrote.
+  - Another process's cache can still lag by up to 5 s for ordinary reads; changes and starts never use it.
+- **Start tokens.** A start token commits through the log like a change. Afterwards it reads the version and the person again, fresh. If either moved while it was issued, it is refused, and the caller asks again.
+- **Proof.** `tests/api/test_access_interleavings.py` runs every ordered pair of nine membership operations with the second landing before each store call of the first (about 2,650 schedules). Each must end as one of the two serial orders.
+- **Stalls are safe.** A process that stalls half way through applying an entry cannot undo a later change. An update it lands late is refused by its row version, and a late create is refused by `created_at`.
+- **Known limit.** The exclusive create rests on `created_at`. Two commits for the same version stamped in the same microsecond would overwrite one another instead of one being refused. Each committer reads its entry back and checks its own nonce, which narrows this but does not close it. A real insert-only primitive in the meta slot would close it; that is a slot change, not made here.
 
 ## Fresh reads
 
