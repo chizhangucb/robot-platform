@@ -121,6 +121,7 @@ MOTOR_WRITE_EXEMPT = {
     "tests/conformance/robot_checks.py": "conformance; writes only to fakes (harness.assert_may_move)",
     "tests/conformance/test_robot.py": "conformance; writes only to fakes (harness.assert_may_move)",
     "tests/conformance/test_teleop.py": "conformance; writes only to fakes (harness.assert_may_move)",
+    "tests/conformance/test_line_io.py": "conformance; writes only to fakes (harness.assert_may_move)",
 }
 
 

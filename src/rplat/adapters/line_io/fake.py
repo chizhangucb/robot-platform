@@ -46,7 +46,7 @@ class FakePLC(LineIO):
     def read(self, signal: str) -> Any:
         return self._values[self._spec(signal).name]
 
-    def write(self, signal: str, value: Any) -> None:
+    def write_output(self, signal: str, value: Any) -> None:
         spec = self._spec(signal)
         if spec.direction != "out":
             raise PermissionError(f"{signal!r} is an input: the line sets it")
@@ -55,5 +55,5 @@ class FakePLC(LineIO):
     def inject(self, signal: str, value: Any) -> None:
         spec = self._spec(signal)
         if spec.direction != "in":
-            raise PermissionError(f"{signal!r} is an output: only write sets it")
+            raise PermissionError(f"{signal!r} is an output: only write_output sets it")
         self._values[signal] = self._typed(spec, value)

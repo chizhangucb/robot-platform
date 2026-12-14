@@ -5,7 +5,7 @@ import abc
 from dataclasses import dataclass
 from typing import Any
 
-from rplat.slots.base import Adapter
+from rplat.slots.base import Adapter, motor_write
 
 SIGNAL_DIRECTIONS = ("in", "out")  # in: the line sets it, we read it; out: we set it
 SIGNAL_TYPES = {"bool": bool, "int": int, "float": float}
@@ -25,7 +25,11 @@ class SignalSpec:
 
 
 class LineIO(Adapter, abc.ABC):
-    """PLC and MES signals: part present, cycle start, done, fault."""
+    """PLC and MES signals: part present, cycle start, done, fault.
+
+    Outputs drive conveyors, clamps and grippers, so ``write_output`` is a motor write: only System 0 calls it,
+    and a registered line I/O adapter is a fake or names its hardware in ``REQUIRES``.
+    """
 
     KNOWN_CAPABILITIES = frozenset({"inject"})
     CAPABILITY_METHODS = {"inject": ("inject",)}
@@ -40,7 +44,8 @@ class LineIO(Adapter, abc.ABC):
     def read(self, signal: str) -> Any:
         """Unknown signal: KeyError."""
     @abc.abstractmethod
-    def write(self, signal: str, value: Any) -> None:
+    @motor_write
+    def write_output(self, signal: str, value: Any) -> None:
         """Outputs only: writing an input is PermissionError, a wrong type TypeError, an unknown name KeyError."""
     def inject(self, signal: str, value: Any) -> None:
         """Set an input as the line would (sim and tests). Capability ``inject``."""

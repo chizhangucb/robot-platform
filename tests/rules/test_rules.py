@@ -49,7 +49,17 @@ def _marked() -> frozenset[str]:
 
 
 def test_motor_writes_are_marked():
-    assert _marked() == {"act", "torque_leader", "sync_to"}
+    assert _marked() == {"act", "torque_leader", "sync_to", "write_output"}
+
+
+def test_marked_names_mean_one_thing():
+    """The rule matches by name, so no slot interface may use a marked name for anything else."""
+    from rplat import slots
+    from rplat.slots.base import MOTOR_WRITE
+    for iface in slots.INTERFACES.values():
+        for k in iface.__mro__:
+            for n in _marked() & set(vars(k)):
+                assert getattr(vars(k)[n], MOTOR_WRITE, False), f"{k.__name__}.{n} shares a motor-write name"
 
 
 def test_repo_motor_writes_only_from_system_0():

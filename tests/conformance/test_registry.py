@@ -164,6 +164,7 @@ def _outside_package(root: Path, eps: dict[str, str], source: str, name: str = "
 
 OUTSIDE = '''
 from rplat.adapters.robot.fake import fake_equipment
+from rplat.adapters.line_io.fake import FakePLC
 from rplat.adapters.teleop.fake import FakeTeleop
 from rplat.slots import Metrics, Observation, Robot
 
@@ -214,6 +215,17 @@ class RealLeader(FakeTeleop):
     """A leader arm that syncs, not a fake, with no hardware: requirement."""
     SLOT, ADAPTER_NAME = "teleop", "real_leader"
     FAKE = False
+
+class RealPLC(FakePLC):
+    """A line PLC whose outputs drive a conveyor, not a fake, with no hardware: requirement."""
+    SLOT, ADAPTER_NAME = "line_io", "real_plc"
+    FAKE = False
+
+class BenchPLC(FakePLC):
+    """The same PLC, naming its hardware."""
+    SLOT, ADAPTER_NAME = "line_io", "bench_plc"
+    FAKE = False
+    REQUIRES = ("hardware:plc",)
 '''
 
 OUTSIDE_EPS = {
@@ -227,6 +239,8 @@ OUTSIDE_EPS = {
     "metrics.unnamed": "rplat_outside_demo:Unnamed",
     "robot.remote": "rplat_outside_demo:RemoteArm",
     "teleop.real_leader": "rplat_outside_demo:RealLeader",
+    "line_io.real_plc": "rplat_outside_demo:RealPLC",
+    "line_io.bench_plc": "rplat_outside_demo:BenchPLC",
     "metrics.exits": "rplat_outside_demo.exits:X",
 }
 
@@ -298,7 +312,26 @@ def test_motor_writers_must_be_fakes_or_name_their_hardware(outside):
     reasons = _reasons()
     assert "motor writes ['act']" in reasons["robot:remote"] and "hardware:" in reasons["robot:remote"]
     assert "motor writes ['sync_to', 'torque_leader']" in reasons["teleop:real_leader"]
+    assert "motor writes ['write_output']" in reasons["line_io:real_plc"]
     assert "remote" not in slots.adapters("robot") and "real_leader" not in slots.adapters("teleop")
+    assert "real_plc" not in slots.adapters("line_io") and "bench_plc" in slots.adapters("line_io")
+
+
+def test_conformance_never_writes_outputs_of_a_real_line(tmp_path):
+    src = OUTSIDE + '''
+class Watched(BenchPLC):
+    """Fails any test that writes an output. Pretends its PLC is on the bench, so its tests run."""
+    SLOT, ADAPTER_NAME = "line_io", "watched_plc"
+    @classmethod
+    def available(cls):
+        return True, ""
+    def write_output(self, signal, value):
+        raise AssertionError("wrote a real output")
+'''
+    r = _run_conformance(tmp_path, {"line_io.watched_plc": "rplat_outside_demo:Watched"}, src,
+                         "test_line_io.py", "watched_plc")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "failed" not in r.stdout and " passed" in r.stdout and "ADR 0005" in r.stdout
 
 
 def test_doctor_lists_refused_outside_adapters(outside):

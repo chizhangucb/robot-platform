@@ -1,6 +1,6 @@
 """Line I/O conformance: typed signals, outputs only writable, inputs only set by the line."""
 import pytest
-from harness import lacks, needs, slot_targets
+from harness import assert_may_move, lacks, needs, needs_motion, slot_targets
 
 from rplat.slots import SignalSpec, Unsupported
 from rplat.slots.ops import SIGNAL_TYPES
@@ -18,6 +18,14 @@ def line(adapter):
     adapter.disconnect()
 
 
+@pytest.fixture
+def writable(line):
+    """Outputs move conveyors and grippers: conformance writes them on fakes only (ADR 0005)."""
+    needs_motion(line)
+    assert_may_move(line)
+    return line
+
+
 def test_signals_are_declared(line):
     sigs = line.signals()
     assert sigs and all(isinstance(s, SignalSpec) for s in sigs)
@@ -29,27 +37,35 @@ def test_reads_are_typed(line):
         assert isinstance(line.read(s.name), SIGNAL_TYPES[s.type])
 
 
-def test_outputs_take_their_type_only(line):
-    outs = [s for s in line.signals() if s.direction == "out"]
+def test_outputs_take_their_type_only(writable):
+    outs = [s for s in writable.signals() if s.direction == "out"]
     for s in outs:
-        line.write(s.name, SAMPLE[s.type])
-        assert line.read(s.name) == SAMPLE[s.type]
+        writable.write_output(s.name, SAMPLE[s.type])
+        assert writable.read(s.name) == SAMPLE[s.type]
         with pytest.raises(TypeError):
-            line.write(s.name, WRONG[s.type])
+            writable.write_output(s.name, WRONG[s.type])
 
 
-def test_inputs_cannot_be_written(line):
-    for s in line.signals():
+def test_inputs_cannot_be_written(writable):
+    for s in writable.signals():
         if s.direction == "in":
             with pytest.raises(PermissionError):
-                line.write(s.name, SAMPLE[s.type])
+                writable.write_output(s.name, SAMPLE[s.type])
 
 
 def test_unknown_signal_is_key_error(line):
     with pytest.raises(KeyError):
         line.read("no_such_signal")
+
+
+def test_unknown_output_is_key_error(writable):
     with pytest.raises(KeyError):
-        line.write("no_such_signal", True)
+        writable.write_output("no_such_signal", True)
+
+
+def test_a_real_line_names_its_hardware(adapter):
+    if not adapter.FAKE:
+        assert any(r.startswith("hardware:") for r in adapter.REQUIRES)
 
 
 def test_not_connected_is_refused(adapter):
