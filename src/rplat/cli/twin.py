@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import typer
@@ -129,30 +130,58 @@ class _Twin:
         return rec
 
 
-def _check_sysid_evidence(t: _Twin, scene, ev: dict) -> None:
-    """Contact evidence written by `twin calibrate` is the held-out predictions of one fit, good for one scene. It names
-    that scene (``scene_digest``) and the fit (``run_id``), and is accepted only against exactly that scene and the fit
-    saved next to it, with the saved numbers. Change the scene after calibrating (measure again, edit a value) and the
-    evidence is stale: calibrate again. Evidence with neither key is the caller's own (hand-written predictions and
-    observations), judged as given, as before."""
+BASE_SCENE = "sysid_base_scene.yaml"  # the scene a saved fit was made on, kept so its applied scene can be recomputed
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` whole or not at all: a temp file next to it, then one rename."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _check_sysid_evidence(t: _Twin, scene, ev: dict) -> str:
+    """Where contact evidence comes from, or GateError. Evidence with neither ``scene_digest`` nor ``run_id`` is the
+    caller's own (hand-written predictions and observations): judged as given, as B08 decided, and recorded as
+    ``hand-written`` so status never shows it as calibration. Evidence with exactly one of the two is refused.
+
+    Evidence naming both is checked against what calibrate saved next to the scene, never against its own claims: the
+    saved fit must be the one it names and usable; the current scene must be what that fit made of the saved base scene
+    (the fitted values, their ``identified`` source naming the run, and nothing else changed: recomputed, so a
+    relabelled digest in the evidence buys nothing); the simulator, asked again on the current scene, must run the
+    physics the fit's trials ran; and the numbers and tolerance must be the fit's. Returns ``sysid:<run id>``."""
+    from rplat.adapters.robot import _sim6_trials as real
     from rplat.twin import sysid
-    from rplat.twin.gates import GateError
+    from rplat.twin.gates import HAND_WRITTEN, GateError
+    from rplat.twin.scene import Scene, SceneError
 
     if "scene_digest" not in ev and "run_id" not in ev:
-        return
+        return HAND_WRITTEN
     if not isinstance(ev.get("scene_digest"), str) or not isinstance(ev.get("run_id"), str):
-        raise GateError("calibration evidence names both scene_digest and run_id")
+        raise GateError("calibration evidence must name both scene_digest and run_id")
     if ev["scene_digest"] != scene.digest():
         raise GateError(f"stale contact evidence: computed on scene {ev['scene_digest'][:12]}, the scene is now "
                         f"{scene.digest()[:12]}; run `rplat twin calibrate {t.name}` again")
     try:
         saved = sysid.SysIdResult.from_json((t.dir / "sysid.json").read_text(encoding="utf-8"))
-    except (OSError, sysid.SysIdError) as e:
+        base = Scene.load(t.dir / BASE_SCENE)
+    except (OSError, sysid.SysIdError, SceneError) as e:
         raise GateError(f"no usable saved fit next to the scene ({e}); run `rplat twin calibrate {t.name}`") from None
-    if saved.run_id != ev["run_id"] or not saved.usable:
-        raise GateError(f"contact evidence is from fit {ev['run_id']}, not the saved usable fit {saved.run_id}")
-    if (list(saved.heldout_predicted), list(saved.heldout_observed)) != (list(ev.get("predicted", [])), list(ev.get("observed", []))):
-        raise GateError("contact evidence does not hold the saved fit's held-out numbers")
+    if saved.run_id != ev["run_id"]:
+        raise GateError(f"contact evidence is from fit {ev['run_id']}, not the saved fit {saved.run_id}")
+    if not saved.usable:
+        raise GateError(f"the saved fit {saved.run_id} is not usable: " + "; ".join(saved.blockers))
+    try:
+        sysid.check_calibrated(saved, base, scene, real.effective_config)
+    except sysid.SysIdRefused as e:
+        raise GateError(f"contact evidence from fit {saved.run_id} does not hold on this scene: {e}") from None
+    if (list(saved.heldout_predicted), list(saved.heldout_observed), saved.tolerance) != \
+            (ev.get("predicted"), ev.get("observed"), ev.get("tolerance")):
+        raise GateError("contact evidence does not hold the saved fit's held-out numbers and tolerance")
+    return f"sysid:{saved.run_id}"
 
 
 def _status(t: _Twin) -> dict:
@@ -164,6 +193,7 @@ def _status(t: _Twin) -> dict:
     may = fid.may_decide(a.level)
     return {"station": t.name, "twin_id": rec.id if rec else None, "record_level": rec.fidelity_level if rec else None, "level": a.level, "scene_digest": a.scene_digest,
             "gates_passed": list(a.gates_passed), "stale_gates": list(a.stale_gates),
+            "gate_sources": {g: state.source(g) or "not recorded" for g in a.gates_passed},
             "may_decide": sorted(d for d, ok in may.items() if ok),
             "may_not_decide": {d: ("real trials" if d in fid.NEEDS_REAL_TRIALS else fid.DECISIONS[d])
                                for d, ok in may.items() if not ok},
@@ -173,7 +203,7 @@ def _status(t: _Twin) -> dict:
 def _text(s: dict) -> str:
     lines = [f"twin of {s['station']} ({s['twin_id'] or 'no record'}): level {s['level'] or 'none'}",
              f"scene {s['scene_digest'][:12]}",
-             "gates passed: " + (", ".join(s["gates_passed"]) or "none")]
+             "gates passed: " + (", ".join(f"{g} ({s['gate_sources'][g]})" for g in s["gates_passed"]) or "none")]
     if s["stale_gates"]:
         lines.append("stale gates (scene changed since): " + ", ".join(s["stale_gates"]))
     lines.append("may decide: " + (", ".join(s["may_decide"]) or "nothing"))
@@ -237,21 +267,22 @@ def register(app: typer.Typer) -> None:
             if name == "geometry":
                 res = gates.geometry_gate(scene, ev["reference"], ev["tolerance"])
             elif name == "contact":
-                _check_sysid_evidence(t, scene, ev)
+                source = _check_sysid_evidence(t, scene, ev)
                 res = gates.contact_gate(scene, ev["predicted"], ev["observed"], ev["tolerance"])
             else:
                 if not isinstance(ev["views"], dict) or not all(isinstance(p, dict) for p in ev["views"].values()):
                     raise gates.GateError('image evidence: "views" maps a view name to {"sim": path, "real": path}')
                 pairs = {v: (_load_png(p["sim"]), _load_png(p["real"])) for v, p in ev["views"].items()}
                 res = gates.image_gate(scene, pairs, ev["tolerance"], ev.get("required"))
-            state.record(res, scene.digest())
+            state.record(res, scene.digest(), source if name == "contact" else gates.HAND_WRITTEN)
         except (gates.GateOrderError, gates.GateError, OSError, KeyError, json.JSONDecodeError, UnicodeDecodeError) as e:
             typer.echo(f"{type(e).__name__}: {e}" if not isinstance(e, gates.GateOrderError) else str(e), err=True)
             raise typer.Exit(1) from None
         state.save(t.state_path)
         s = _status(t)
         emit({"gate": res.gate, "passed": res.passed, "metric": res.metric, "value": res.value, "tolerance": res.tolerance,
-              "n": res.n, "status": s}, wants_json(ctx, as_json), res.text() + "\n" + _text(s))
+              "n": res.n, "source": state.source(res.gate), "status": s}, wants_json(ctx, as_json),
+             res.text() + f" [evidence: {state.source(res.gate)}]\n" + _text(s))
         if not res.passed:
             raise typer.Exit(1)
 
@@ -261,7 +292,8 @@ def register(app: typer.Typer) -> None:
                   seed: int = typer.Option(1, "--seed", help="Seed for the trials, the noise and the split."),
                   tolerance: float = typer.Option(0.01, "--tolerance", help="Held-out rms residual allowed, meters."),
                   noise: float = typer.Option(0.0005, "--noise", help="Reading noise on the real outcomes, meters."),
-                  restarts: int = typer.Option(3, "--restarts", help="Extra fits from random starts (the best cost wins)."),
+                  restarts: int = typer.Option(3, "--restarts", help="Extra fits from random starts (the best cost wins). "
+                                               "Below 1 the run is exploration only: a fit needs 2 finished starts."),
                   max_seconds: float = typer.Option(300.0, "--max-seconds", help="Stop and fail above this (at most 300)."),
                   as_json: bool = JsonOption) -> None:
         """Fit the twin's ball mass and rolling friction to a real sim whose values the twin is not told, and print how
@@ -280,28 +312,35 @@ def register(app: typer.Typer) -> None:
             tr = real.trials(trials, seed)
             res = sysid.identify(scene, real.simulate, specs, tr, real.observe(tr, seed, noise_m=noise), seed=seed,
                                  tolerance=tolerance, noise_floor=max(noise, 1e-6), max_seconds=max_seconds,
-                                 restarts=restarts)
+                                 restarts=restarts, sim_config=real.effective_config)
         except (sysid.SysIdError, ValueError) as e:
             typer.echo(f"{type(e).__name__}: {e}", err=True)
             raise typer.Exit(1) from None
+        phys = (res.sim_config or {}).get("physics", {})
+        ran = {k: phys.get(k) for k in ("physics.timestep_s", "physics.gravity_mps2")}
         report = {"run_id": res.run_id, "usable": res.usable, "within_tolerance": res.within_tolerance,
                   "fit_rms": res.fit_rms, "heldout_rms": res.heldout_rms, "tolerance": res.tolerance,
                   "fitted": res.values(), "statuses": res.statuses, "blockers": list(res.blockers),
+                  "starts_ok": res.starts_ok, "scatter_n": res.scatter_n, "trials_ran_with": ran,
                   "elapsed_s": res.elapsed_s, "written": False}
         if res.usable and res.within_tolerance:
             try:
                 fitted = sysid.apply(scene, res)
-                gate = sysid.contact_check(res, scene, fitted)
+                gate = sysid.contact_check(res, scene, fitted, real.effective_config)
             except (sysid.SysIdRefused, SceneError) as e:
                 typer.echo(str(e), err=True)
                 raise typer.Exit(1) from None
-            fitted.save(t.scene_path)
-            (t.dir / "sysid.json").write_text(res.to_json(), encoding="utf-8")
-            (t.dir / "contact_evidence.json").write_text(json.dumps(
+            # the scene last: until it is written, the evidence names a scene that does not exist and is refused
+            _write_atomic(t.dir / BASE_SCENE, scene.to_yaml())
+            _write_atomic(t.dir / "sysid.json", res.to_json())
+            _write_atomic(t.dir / "contact_evidence.json", json.dumps(
                 {"predicted": list(res.heldout_predicted), "observed": list(res.heldout_observed),
-                 "tolerance": res.tolerance, "scene_digest": fitted.digest(), "run_id": res.run_id}, indent=2, allow_nan=False), encoding="utf-8")
+                 "tolerance": res.tolerance, "scene_digest": fitted.digest(), "run_id": res.run_id}, indent=2, allow_nan=False))
+            _write_atomic(t.scene_path, fitted.to_yaml())
             report.update(written=True, contact=gate.text())
-        text = res.text() + f"\nelapsed {res.elapsed_s:.1f} s"
+        text = (res.text() + f"\ntrials ran with: time step {ran['physics.timestep_s']} s, gravity "
+                f"{ran['physics.gravity_mps2']} m/s^2 (every physics value they used is under sim_config in the result)"
+                f"\nelapsed {res.elapsed_s:.1f} s")
         if report["written"]:
             st = _status(t)
             missing = [g for g in ("geometry", "contact") if g not in st["gates_passed"]]

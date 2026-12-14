@@ -296,6 +296,6 @@ def test_start_counts_survive_the_file_and_are_checked(sim6_scene):
         with pytest.raises(SysIdError):
             SysIdResult.from_json(json.dumps(d))
     d = json.loads(r.to_json())
-    d["starts_ok"] = 1  # claims fewer finished: still a valid file, and now not usable
+    d["starts_ok"] = d["scatter_n"] = 1  # claims fewer finished: still a valid file, and now not usable
     d["failures"] = d["failures"] + ["x"] * 6
     assert not SysIdResult.from_json(json.dumps(d)).usable

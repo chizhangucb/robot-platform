@@ -12,13 +12,22 @@ What the result reports, all derived from its own numbers and never stored as a 
 * ``fit_rms`` and ``heldout_rms``: root mean square residual, outcome units.
 * per parameter a status: ``ok``; ``at_bound`` (the fit stopped on a bound, so the true value may lie beyond it);
   ``collinear`` (its estimate correlates more than ``MAX_CORRELATION`` with another parameter's: the trials only
-  fix a combination of the two); ``unidentifiable`` (the trials cannot pin it down: its standard error is above ``MAX_REL_STD_ERR`` of its
-  allowed range or ``MAX_REL_VALUE_ERR`` of its own value, or the trials do not vary it at all).
+  fix a combination of the two); ``unidentifiable`` (the trials cannot pin it down: its standard error is above
+  ``MAX_REL_STD_ERR`` of its allowed range, or the trials do not vary it at all); ``imprecise`` (pinned against its
+  range, but its standard error is above ``MAX_REL_VALUE_ERR`` of ``max(|value|, scale)``: see ``ParamSpec.scale``,
+  which keeps the rule meaningful for a value at or near 0). A blocker names the rule with the error bar, the value
+  and the limit.
 * ``converged``: the optimizer's own exit status.
+* ``starts_ok`` and ``scatter_n``: how many starts finished, and how many independent starts reached the winning cost
+  (the error bar's restart scatter spans them). Both must be at least ``MIN_STARTS``: one start has no scatter, and an
+  error bar from the Jacobian alone was too small to trust (review round 1).
+* ``sim_config``: what the simulator really ran (time step, gravity, every physics value), when it can say
+  (``identify(sim_config=...)``). It is part of the run id, and evidence built on the fit is checked against it.
 
-A fit with any parameter not ``ok`` or an optimizer that did not converge is not usable: ``apply`` refuses to write it
-into the scene and ``contact_check`` refuses to make contact evidence from it. A usable fit that is still too far off
-on the held-out trials is written, and fails the contact gate: the gate, not this module, judges the residual.
+A fit with any parameter not ``ok``, an optimizer that did not converge or too few starts is not usable: ``apply``
+refuses to write it into the scene and ``contact_check`` refuses to make contact evidence from it. A usable fit that
+is still too far off on the held-out trials is written, and fails the contact gate: the gate, not this module, judges
+the residual. ``check_calibrated`` says whether a scene is still the one a fit made (values, sources, digest, physics).
 What a fit writes into the scene carries the source tag ``identified`` and a ref naming the run (``sysid:<run id>``),
 the digest of the inputs, so the value can be traced to the result file that holds its residuals.
 
@@ -31,6 +40,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -44,14 +54,18 @@ from rplat.twin.gates import MAX_TOLERANCE, MIN_CONTACT_SAMPLES, GateError, Gate
 from rplat.twin.scene import Scene, SceneError, check_value
 
 __all__ = ["SysIdError", "SysIdTimeout", "SysIdRefused", "ParamSpec", "SysIdResult", "identify", "apply", "contact_check",
-           "MAX_SECONDS", "MAX_REL_STD_ERR", "MAX_REL_VALUE_ERR", "MAX_CORRELATION", "AT_BOUND_FRACTION", "SOURCE_TAG", "DIFF_STEP", "RESTARTS"]
+           "check_calibrated", "MAX_SECONDS", "MAX_REL_STD_ERR", "MAX_REL_VALUE_ERR", "MAX_CORRELATION",
+           "AT_BOUND_FRACTION", "SOURCE_TAG", "DIFF_STEP", "RESTARTS", "MIN_STARTS", "SCALE_SHARE", "MIN_NOISE_FLOOR"]
 
 MAX_SECONDS = 300.0
 MAX_CORRELATION = 0.999  # two parameters whose estimates correlate more than this cannot be told apart: collinear
 DIFF_STEP = 0.02  # finite-difference step as a share of a parameter's range; the outcome is only smooth at about this scale
 RESTARTS = 3  # extra fits from seeded random starts; the best cost wins, and their scatter floors the error bars
-MAX_REL_VALUE_ERR = 0.05  # ...and above this share of the fitted value too: two error bars then stay inside 10 percent
+MIN_STARTS = 2  # a usable fit needs this many finished starts, and this many reaching its cost: one start has no scatter
 MAX_REL_STD_ERR = 0.10  # a standard error above this share of the allowed range means the trials cannot pin it down
+MAX_REL_VALUE_ERR = 0.05  # ...and above this share of max(|value|, scale) it is imprecise: two error bars stay inside 10 percent
+SCALE_SHARE = 0.1  # a parameter's default scale: this share of its bounds' width (see ParamSpec.scale)
+MIN_NOISE_FLOOR = math.sqrt(sys.float_info.min)  # about 1.5e-154: its square is still a normal float, never 0
 AT_BOUND_FRACTION = 1e-3  # within this share of the range of a bound counts as on the bound
 SOURCE_TAG = "identified"
 _CONVERGED = (1, 2, 3, 4)  # scipy least_squares exit statuses that mean converged
@@ -80,13 +94,19 @@ def _num(x: Any, what: str) -> float:
 
 @dataclass(frozen=True)
 class ParamSpec:
-    """One value to fit: a scene key (and, for a list value, which element), its bounds, and nothing else. The start
-    point is the scene's own value, which must lie strictly inside the bounds."""
+    """One value to fit: a scene key (and, for a list value, which element), its bounds and its scale. The start
+    point is the scene's own value, which must lie strictly inside the bounds.
+
+    ``scale`` is the parameter's typical magnitude, in its own units, for the precision rule: a fit is ``imprecise``
+    when its standard error is above ``MAX_REL_VALUE_ERR`` of ``max(|value|, scale)``. Without it a value of 0 could
+    never pass (5 percent of 0 is 0) and a value near 0 would need an error bar near 0. It defaults to ``SCALE_SHARE``
+    of the bounds' width (0.0095 kg for a 0.005 to 0.1 kg mass); give it when the parameter's natural size is known."""
 
     key: str
     lower: float
     upper: float
     index: int | None = None
+    scale: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.key, str) or not self.key.startswith("physics."):
@@ -100,6 +120,10 @@ class ParamSpec:
         object.__setattr__(self, "upper", hi)
         if self.index is not None:
             object.__setattr__(self, "index", int(self.index))
+        sc = SCALE_SHARE * (hi - lo) if self.scale is None else finite(self.scale)
+        if sc is None or not sc > 0 or not math.isfinite(sc):
+            raise SysIdError(f"{self.key}: scale must be a finite number above 0, got {self.scale!r}")
+        object.__setattr__(self, "scale", sc)
         for edge in (lo, hi):  # a bound the scene would refuse as a value (negative mass, ...) is refused here
             try:
                 check_value(self.key, edge if self.index is None else [edge])
@@ -133,7 +157,7 @@ class ParamSpec:
             values[self.key] = tuple(cur)
 
     def as_dict(self) -> dict[str, Any]:
-        return {"key": self.key, "lower": self.lower, "upper": self.upper, "index": self.index}
+        return {"key": self.key, "lower": self.lower, "upper": self.upper, "index": self.index, "scale": self.scale}
 
 
 def _trial(t: Any, what: str) -> dict[str, float]:
@@ -160,12 +184,26 @@ def _rms(x: Sequence[float]) -> float:
     return r
 
 
+def _config(cfg: Any) -> dict[str, Any] | None:
+    """A simulator's own account of what it ran, as plain JSON (so a saved one compares equal to a fresh one), or
+    None. Refused when it is not a non-empty mapping of finite JSON values."""
+    if cfg is None:
+        return None
+    if not isinstance(cfg, Mapping) or not cfg:
+        raise SysIdError(f"a sim config is a non-empty mapping, got {cfg!r:.60}")
+    try:
+        return json.loads(json.dumps(cfg, sort_keys=True, allow_nan=False))
+    except (TypeError, ValueError) as e:
+        raise SysIdError(f"a sim config must be plain finite JSON values ({e})") from None
+
+
 def _run_id(scene_digest: str, params: Sequence[Mapping[str, Any]], trials: Sequence[Mapping[str, float]],
-            observed: Sequence[float], seed: int, holdout: Sequence[int], settings: Sequence[float]) -> str:
-    """The digest of everything that decides the result: scene, parameters, trials, outcomes, seed, split, and the
-    settings (tolerance, noise floor, evaluation cap, restarts)."""
+            observed: Sequence[float], seed: int, holdout: Sequence[int], settings: Sequence[float],
+            sim_config: Mapping[str, Any] | None) -> str:
+    """The digest of everything that decides the result: scene, parameters, trials, outcomes, seed, split, the
+    settings (tolerance, noise floor, evaluation cap, restarts) and the physics the simulator ran."""
     body = {"scene": scene_digest, "params": list(params), "trials": list(trials), "observed": list(observed),
-            "seed": seed, "holdout": sorted(holdout), "settings": list(settings)}
+            "seed": seed, "holdout": sorted(holdout), "settings": list(settings), "sim_config": sim_config}
     return "sysid-" + hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:12]
 
 
@@ -198,7 +236,9 @@ class SysIdResult:
     max_corr: tuple[float, ...]  # per parameter: its largest absolute correlation with another fitted parameter
     starts_ok: int  # how many of the ``restarts + 1`` starts (the scene's own plus the random ones) finished
     failures: tuple[str, ...]  # why each failed start, or failed probe, failed (an unstable sim under extreme values)
+    scatter_n: int  # how many independent starts reached the winning cost: the error bars' restart scatter spans them
     elapsed_s: float = 0.0
+    sim_config: Mapping[str, Any] | None = None  # what the simulator ran at the fitted values, when it can say
 
     def __post_init__(self) -> None:
         if len(self.params) == 0 or not all(isinstance(p, ParamSpec) for p in self.params):
@@ -213,9 +253,11 @@ class SysIdResult:
         object.__setattr__(self, "initial", tuple(_num(x, "initial") for x in self.initial))
         object.__setattr__(self, "fitted", tuple(_num(x, "fitted") for x in self.fitted))
         se = []
-        for x in self.std_err:  # inf is a real answer here (the trials do not vary the parameter); NaN and text are not
-            if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, float, np.integer, np.floating)) or math.isnan(float(x)) or float(x) < 0:
-                raise SysIdError(f"std_err must be a number of 0 or more (inf allowed), got {x!r}")
+        for x in self.std_err:  # inf is a real answer (the trials do not vary the parameter); NaN, 0 and text are not
+            if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, float, np.integer, np.floating)) \
+                    or math.isnan(float(x)) or not float(x) > 0:
+                raise SysIdError(f"std_err must be a number above 0 (inf allowed): an error bar of 0 claims a precision "
+                                 f"no fit has, got {x!r}")
             se.append(float(x))
         object.__setattr__(self, "std_err", tuple(se))
         mc = tuple(_num(x, "max_corr") for x in self.max_corr)
@@ -224,8 +266,9 @@ class SysIdResult:
         object.__setattr__(self, "max_corr", mc)
         nf = _num(self.noise_floor, "noise_floor")
         me, rs = whole(self.max_evals), whole(self.restarts)
-        if nf <= 0 or me is None or me < 1 or rs is None or not 0 <= rs <= 20:
-            raise SysIdError("noise_floor must be above 0, max_evals a whole number of 1 or more, restarts from 0 to 20")
+        if not nf >= MIN_NOISE_FLOOR or me is None or me < 1 or rs is None or not 0 <= rs <= 20:
+            raise SysIdError(f"noise_floor must be {MIN_NOISE_FLOOR:.3g} or more, max_evals a whole number of 1 or more, "
+                             "restarts from 0 to 20")
         object.__setattr__(self, "noise_floor", nf)
         object.__setattr__(self, "max_evals", me)
         object.__setattr__(self, "restarts", rs)
@@ -237,6 +280,11 @@ class SysIdResult:
             raise SysIdError("failures must list a reason for every failed start")
         object.__setattr__(self, "starts_ok", ok)
         object.__setattr__(self, "failures", tuple(self.failures))
+        sn = whole(self.scatter_n)
+        if sn is None or not 1 <= sn <= ok:
+            raise SysIdError(f"scatter_n must be from 1 to starts_ok ({ok}), got {self.scatter_n!r}")
+        object.__setattr__(self, "scatter_n", sn)
+        object.__setattr__(self, "sim_config", _config(self.sim_config))
         for p, x in zip(self.params, self.fitted):
             if not p.lower <= x <= p.upper:
                 raise SysIdError(f"fitted {p.name} = {x!r} is outside its bounds {p.lower}..{p.upper}")
@@ -291,7 +339,7 @@ class SysIdResult:
         for i, t, o in zip(idx, self.heldout_trials, self.heldout_observed):
             trials[i], obs[i] = t, o
         want = _run_id(self.scene_digest, [p.as_dict() for p in self.params], trials, obs, seed, idx,
-                       (tol, nf, me, rs))
+                       (tol, nf, me, rs), self.sim_config)
         if self.run_id != want:
             raise SysIdError(f"run id {self.run_id!r} does not match the inputs it should name ({want})")
 
@@ -318,14 +366,27 @@ class SysIdResult:
         return self.optimizer_status in _CONVERGED
 
     def status(self, i: int) -> str:
+        return self._judge(i)[0]
+
+    def _judge(self, i: int) -> tuple[str, str]:
+        """A parameter's status and, when it is not ``ok``, the rule it broke with its numbers."""
         p, x, se = self.params[i], self.fitted[i], self.std_err[i]
-        if min(x - p.lower, p.upper - x) <= AT_BOUND_FRACTION * p.span:
-            return "at_bound"  # first: a fit pushed against a bound has a meaningless error bar, and the bound is the news
-        if self.max_corr[i] > MAX_CORRELATION:
-            return "collinear"  # before the error bar: the cause is the news, and a correlation this high inflates it anyway
-        if not (se <= MAX_REL_STD_ERR * p.span and se <= MAX_REL_VALUE_ERR * abs(x)):
-            return "unidentifiable"
-        return "ok"
+        if min(x - p.lower, p.upper - x) <= AT_BOUND_FRACTION * p.span:  # first: on a bound the error bar means nothing
+            return "at_bound", (f"fitted {x:.5g} is within {AT_BOUND_FRACTION:g} of its range of a bound "
+                                f"({p.lower:g}..{p.upper:g}); the true value may lie beyond it")
+        if self.max_corr[i] > MAX_CORRELATION:  # before the error bar: the cause is the news, and it inflates it anyway
+            return "collinear", (f"its estimate correlates {self.max_corr[i]:.4f} with another parameter's (over "
+                                 f"MAX_CORRELATION {MAX_CORRELATION}); the trials fix only a combination of the two")
+        if not math.isfinite(se):
+            return "unidentifiable", "the trials do not move it (error bar inf)"
+        if not se <= MAX_REL_STD_ERR * p.span:
+            return "unidentifiable", (f"error bar {se:.3g} is over MAX_REL_STD_ERR ({MAX_REL_STD_ERR:g}) of its range "
+                                      f"{p.span:.4g}, a limit of {MAX_REL_STD_ERR * p.span:.3g}")
+        limit = MAX_REL_VALUE_ERR * max(abs(x), p.scale)
+        if not se <= limit:
+            return "imprecise", (f"error bar {se:.3g} is over MAX_REL_VALUE_ERR ({MAX_REL_VALUE_ERR:g}) of "
+                                 f"max(|value| {abs(x):.4g}, scale {p.scale:.4g}), a limit of {limit:.3g}")
+        return "ok", ""
 
     @property
     def statuses(self) -> dict[str, str]:
@@ -334,9 +395,19 @@ class SysIdResult:
     @property
     def blockers(self) -> tuple[str, ...]:
         """Why this fit cannot be used as evidence; empty when it can."""
-        out = [f"{k} is {s}" for k, s in self.statuses.items() if s != "ok"]
+        out = []
+        for i, p in enumerate(self.params):
+            s, why = self._judge(i)
+            if s != "ok":
+                out.append(f"{p.name} is {s}: {why}")
         if not self.converged:
             out.append(f"the optimizer did not converge (status {self.optimizer_status})")
+        if self.starts_ok < MIN_STARTS:
+            out.append(f"not usable: needs at least {MIN_STARTS} finished starts, so the error bars hold the scatter "
+                       f"between starts ({self.starts_ok} of {self.restarts + 1} finished)")
+        elif self.scatter_n < MIN_STARTS:
+            out.append(f"not usable: needs at least {MIN_STARTS} starts reaching the best fit for the error bars' "
+                       f"restart scatter; {self.scatter_n} did")
         if 2 * self.starts_ok < self.restarts + 1:
             out.append(f"only {self.starts_ok} of {self.restarts + 1} starts finished (fewer than half): the error bars and "
                        "the check against a worse minimum rest on too little")
@@ -376,7 +447,7 @@ class SysIdResult:
                  f"fit residual (rms, {len(self.fit_trials)} trials): {self.fit_rms:.4g}",
                  f"held-out residual (rms, {len(self.heldout_trials)} trials): {self.heldout_rms:.4g} "
                  f"(tolerance {self.tolerance:.4g})",
-                 f"starts finished: {self.starts_ok} of {self.restarts + 1}"]
+                 f"starts finished: {self.starts_ok} of {self.restarts + 1} ({self.scatter_n} reached the best fit)"]
         for i, p in enumerate(self.params):
             lines.append(f"  {p.name}: {self.initial[i]:.5g} -> {self.fitted[i]:.5g} +/- {self.std_err[i]:.2g} "
                          f"({self.status(i)})")
@@ -390,7 +461,8 @@ class SysIdResult:
                 "initial": list(self.initial), "fitted": list(self.fitted),
                 "std_err": [None if math.isinf(x) else x for x in self.std_err], "max_corr": list(self.max_corr),
                 "noise_floor": self.noise_floor, "max_evals": self.max_evals, "restarts": self.restarts,
-                "starts_ok": self.starts_ok, "failures": list(self.failures),
+                "starts_ok": self.starts_ok, "failures": list(self.failures), "scatter_n": self.scatter_n,
+                "sim_config": self.sim_config,
                 "fit_trials": list(self.fit_trials), "fit_observed": list(self.fit_observed),
                 "fit_predicted": list(self.fit_predicted), "heldout_trials": list(self.heldout_trials),
                 "heldout_observed": list(self.heldout_observed), "heldout_predicted": list(self.heldout_predicted),
@@ -409,7 +481,8 @@ class SysIdResult:
             raise SysIdError(f"result file is not JSON: {e}") from None
         keys = {"scene_digest", "params", "initial", "fitted", "std_err", "fit_trials", "fit_observed", "fit_predicted",
                 "heldout_trials", "heldout_observed", "heldout_predicted", "optimizer_status", "seed", "tolerance",
-                "run_id", "heldout_index", "elapsed_s", "max_corr", "noise_floor", "max_evals", "restarts", "starts_ok", "failures"}
+                "run_id", "heldout_index", "elapsed_s", "max_corr", "noise_floor", "max_evals", "restarts", "starts_ok",
+                "failures", "scatter_n", "sim_config"}
         if not isinstance(d, dict) or set(d) != keys:
             raise SysIdError("result file does not hold exactly the fields of a system ID result")
         if not isinstance(d["failures"], list):
@@ -425,7 +498,7 @@ class SysIdResult:
                        tolerance=d["tolerance"], run_id=d["run_id"], heldout_index=seq("heldout_index"),
                        elapsed_s=d["elapsed_s"], max_corr=seq("max_corr"), noise_floor=d["noise_floor"],
                        max_evals=d["max_evals"], restarts=d["restarts"], starts_ok=d["starts_ok"],
-                       failures=seq("failures"))
+                       failures=seq("failures"), scatter_n=d["scatter_n"], sim_config=d["sim_config"])
         except (TypeError, KeyError) as e:
             raise SysIdError(f"result file is malformed ({type(e).__name__}: {e})") from None
 
@@ -443,7 +516,8 @@ def _values(scene: Scene, specs: Sequence[ParamSpec], xs: Sequence[float]) -> di
 def identify(scene: Scene, simulate: Simulator, params: Sequence[ParamSpec], trials: Sequence[Mapping[str, float]],
              observed: Sequence[float], *, seed: int, tolerance: float, holdout: int | None = None,
              noise_floor: float = 1e-4, max_seconds: float = MAX_SECONDS, max_evals: int = 200,
-             restarts: int = RESTARTS, clock: Callable[[], float] = time.monotonic) -> SysIdResult:
+             restarts: int = RESTARTS, clock: Callable[[], float] = time.monotonic,
+             sim_config: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None) -> SysIdResult:
     """Fit ``params`` of ``scene`` so ``simulate`` reproduces ``observed`` on the fit share of ``trials``, then score
     the rest (the held-out set, ``holdout`` trials, a quarter of them by default and at least the contact gate's
     minimum) with the fitted values. The split is a seeded shuffle: the same seed splits the same way.
@@ -455,13 +529,21 @@ def identify(scene: Scene, simulate: Simulator, params: Sequence[ParamSpec], tri
     that cost about as little as the winner (within the noise).
 
     ``noise_floor`` is the least outcome noise to assume when judging identifiability and equivalence (a perfect fit
-    must not claim infinite precision). The cap ``max_seconds`` is checked after every simulator call and at the end:
-    a run over it raises ``SysIdTimeout`` and returns nothing."""
+    must not claim infinite precision). It must be at least ``MIN_NOISE_FLOOR``, so its square never underflows to 0,
+    and the error bars are worked out in standard deviations, never variances. The cap ``max_seconds`` is checked
+    after every simulator call and at the end: a run over it raises ``SysIdTimeout`` and returns nothing.
+
+    ``sim_config``, when given, is the simulator's own account of what it runs for a set of scene values (time step,
+    gravity, ...). It is asked first, on the scene's values, so a scene the simulator cannot honour is refused before
+    any trial runs, and again at the fitted values, which the result records."""
     t0 = clock()
     limit = _num(max_seconds, "max_seconds")
     floor = _num(noise_floor, "noise_floor")
-    if limit <= 0 or floor <= 0:
-        raise SysIdError("max_seconds and noise_floor must be above 0")
+    if limit <= 0:
+        raise SysIdError("max_seconds must be above 0")
+    if not floor >= MIN_NOISE_FLOOR:  # 0, negative, subnormal or so small its square is 0: the error bars would be 0
+        raise SysIdError(f"noise_floor must be {MIN_NOISE_FLOOR:.3g} or more (its square must not underflow to 0), "
+                         f"got {noise_floor!r}")
     if limit > MAX_SECONDS:
         raise SysIdError(f"a system ID run may take at most {MAX_SECONDS} seconds, got {max_seconds!r}")
     sd, evals, rst = whole(seed), whole(max_evals), whole(restarts)
@@ -469,6 +551,8 @@ def identify(scene: Scene, simulate: Simulator, params: Sequence[ParamSpec], tri
         raise SysIdError("seed must be a whole number of 0 or more, max_evals 1 or more and restarts from 0 to 20")
     if not callable(simulate):
         raise SysIdError("simulate must be a function (values, trial) -> outcome")
+    if sim_config is not None and not callable(sim_config):
+        raise SysIdError("sim_config must be a function (values) -> what the simulator runs")
     if trials is None or observed is None or isinstance(trials, (str, bytes, Mapping)) or isinstance(observed, (str, bytes, Mapping)):
         raise SysIdError("give trials and observed outcomes as lists")
     try:
@@ -494,10 +578,18 @@ def identify(scene: Scene, simulate: Simulator, params: Sequence[ParamSpec], tri
     tol = _num(tolerance, "tolerance")
     if not 0 < tol <= MAX_TOLERANCE["contact"]:
         raise SysIdError(f"tolerance must be above 0 and up to {MAX_TOLERANCE['contact']}, got {tolerance!r}")
+    def describe(vals: Mapping[str, Any], what: str) -> dict[str, Any]:
+        try:
+            return _config(sim_config(vals))
+        except (ValueError, RuntimeError, ArithmeticError) as e:
+            raise SysIdError(f"the simulator cannot run {what} as given: {type(e).__name__}: {e}") from None
+
     x0 = np.array([p.read(scene) for p in specs])
     for p, x in zip(specs, x0):
         if not p.lower < x < p.upper:
             raise SysIdError(f"the scene's {p.name} = {x} is not strictly inside its bounds {p.lower}..{p.upper}")
+    if sim_config is not None:
+        describe(_values(scene, specs, x0), "the scene")  # a scene the simulator cannot honour: refused before any trial
     order = np.random.default_rng([sd, 7]).permutation(n)
     held = sorted(int(i) for i in order[:k])
     fit = [i for i in range(n) if i not in set(held)]
@@ -542,10 +634,11 @@ def identify(scene: Scene, simulate: Simulator, params: Sequence[ParamSpec], tri
     u0 = (x0 - lows) / spans
     rng = np.random.default_rng([sd, 11])
     starts = [u0] + [rng.uniform(0.1, 0.9, size=len(specs)) for _ in range(rst)]  # all drawn first: a failure moves nothing
-    sols, failures = [], []
+    sols, failures, origin = [], [], []  # origin[i]: which start solution i comes from (a polish keeps its start's)
     for k, us in enumerate(starts):
         try:
             sols.append(solve(us))
+            origin.append(k)
         except SysIdTimeout:
             raise
         except SysIdError as e:  # an unstable sim under extreme values: record it, skip the start, never hide it
@@ -553,7 +646,8 @@ def identify(scene: Scene, simulate: Simulator, params: Sequence[ParamSpec], tri
     if not sols:
         raise SysIdError("every start failed: " + "; ".join(failures))
     starts_ok = len(sols)
-    best = min(sols, key=lambda r: r.cost)
+    best_i = min(range(len(sols)), key=lambda i: sols[i].cost)
+    best = sols[best_i]
     margin = 0.1 * 0.5 * len(fit) * floor ** 2  # a probe must beat the winner by more than the noise can explain
 
     def cheaper(u: np.ndarray) -> np.ndarray | None:
@@ -589,21 +683,28 @@ def identify(scene: Scene, simulate: Simulator, params: Sequence[ParamSpec], tri
             status = 0  # something cheaper exists and the fit could not get there
             break
         sols.append(again)
+        origin.append(origin[best_i])
         if again.cost < best.cost:
-            best = again
+            best, best_i = again, len(sols) - 1
             status = int(best.status)
         else:
             status = 0  # something cheaper exists and the fit did not get there: not converged
             break
     else:
         status = 0
-    equal = [r for r in sols if r.cost <= best.cost + 0.5 * len(fit) * floor ** 2]
-    scatter = (np.max([r.x for r in equal], axis=0) - np.min([r.x for r in equal], axis=0)) / 2.0
+    equal = [i for i, r in enumerate(sols) if r.cost <= best.cost + 0.5 * len(fit) * floor ** 2]
+    scatter = (np.max([sols[i].x for i in equal], axis=0) - np.min([sols[i].x for i in equal], axis=0)) / 2.0
+    scatter_n = len({origin[i] for i in equal})  # independent starts that reached the winning cost
     xs = lows + best.x * spans
     fit_pred = predict(xs, fit)
     held_pred = predict(xs, held)  # the first and only time the held-out trials are simulated
     se_unit, corr = _std_err(best.jac, np.asarray(fit_pred) - fit_obs, floor)
     se = np.maximum(se_unit, scatter) * spans
+    zero = [p.name for p, s in zip(specs, se) if not s > 0]
+    if zero:
+        raise SysIdError(f"the error bar of {', '.join(zero)} came out 0: the outcomes are too large or too small for "
+                         "the noise floor to give a real uncertainty; rescale the outcomes or raise the noise floor")
+    cfg = describe(_values(scene, specs, xs), "the fitted values") if sim_config is not None else None
     over()
     return SysIdResult(
         scene_digest=scene.digest(), params=specs, initial=tuple(float(x) for x in x0), fitted=tuple(float(x) for x in xs),
@@ -611,9 +712,10 @@ def identify(scene: Scene, simulate: Simulator, params: Sequence[ParamSpec], tri
         fit_predicted=tuple(fit_pred), heldout_trials=tuple(tr[i] for i in held),
         heldout_observed=tuple(obs[i] for i in held), heldout_predicted=tuple(held_pred), optimizer_status=status,
         seed=sd, tolerance=tol,
-        run_id=_run_id(scene.digest(), [p.as_dict() for p in specs], tr, obs, sd, held, (tol, floor, evals, rst)),
+        run_id=_run_id(scene.digest(), [p.as_dict() for p in specs], tr, obs, sd, held, (tol, floor, evals, rst), cfg),
         heldout_index=tuple(held), noise_floor=floor, max_evals=evals, restarts=rst,
-        max_corr=tuple(float(c) for c in corr), starts_ok=starts_ok, failures=tuple(failures), elapsed_s=clock() - t0)
+        max_corr=tuple(float(c) for c in corr), starts_ok=starts_ok, failures=tuple(failures), scatter_n=scatter_n,
+        elapsed_s=clock() - t0, sim_config=cfg)
 
 
 def _std_err(jac_unit: np.ndarray, resid: np.ndarray, floor: float) -> tuple[np.ndarray, np.ndarray]:
@@ -636,8 +738,9 @@ def _std_err(jac_unit: np.ndarray, resid: np.ndarray, floor: float) -> tuple[np.
         corr[active] = 1.0
         return out, corr
     inv = np.linalg.inv(gram)
-    d = np.diag(inv) * sigma ** 2
-    out[active] = np.where(d >= 0, np.sqrt(np.abs(d)), math.inf)  # in unit coordinates: a share of the range
+    d = np.diag(inv)
+    # in standard deviations, never variances: sigma ** 2 underflows to 0 for a tiny floor, sqrt(d) * sigma does not
+    out[active] = np.where(d >= 0, np.sqrt(np.abs(d)) * sigma, math.inf)  # in unit coordinates: a share of the range
     if gram.shape[0] > 1:
         sd = np.sqrt(np.abs(np.diag(inv)))
         c = np.abs(inv / np.outer(sd, sd))
@@ -679,10 +782,69 @@ def apply(scene: Scene, result: SysIdResult) -> Scene:
     return _write(scene, result)
 
 
-def contact_check(result: SysIdResult, base: Scene, calibrated: Scene | None = None) -> GateResult:
+def check_calibrated(result: SysIdResult, base: Scene, scene: Scene,
+                     describe: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None) -> None:
+    """Refuse (``SysIdRefused``, naming what differs) a ``scene`` that is not the one ``result`` made of ``base``.
+    Everything is recomputed from the scenes and the fit, nothing read from a claim:
+
+    * ``base`` is the scene the fit was made on (its digest is the fit's);
+    * every fitted value in ``scene`` is the fit's value, and its source (or its element's) is ``identified`` with
+      ref ``sysid:<run id>``;
+    * ``scene`` is, digest for digest, what applying the fit to ``base`` gives, so nothing else changed either;
+    * when the fit recorded what the simulator ran (``result.sim_config``), ``describe`` on ``scene``'s values gives
+      the same again. A fit with a recorded config checked without ``describe``, or the other way round, is refused."""
+    if not isinstance(result, SysIdResult):
+        raise SysIdRefused(f"need a SysIdResult, got {type(result).__name__}")
+    if base.digest() != result.scene_digest:
+        raise SysIdRefused(f"the base scene {base.digest()[:12]} is not the one run {result.run_id} was fitted on "
+                           f"({result.scene_digest[:12]})")
+    ref = f"sysid:{result.run_id}"
+    for p, x in zip(result.params, result.fitted):
+        try:
+            now = p.read(scene)
+        except (SysIdError, SceneError) as e:
+            raise SysIdRefused(f"this scene has no fitted {p.name}: {e}") from None
+        if now != x:
+            raise SysIdRefused(f"{p.name} is {now!r} in this scene; run {result.run_id} fitted {x!r}")
+        sv = scene.values[p.key]
+        src = sv.source if p.index is None else sv.element_source(p.index)
+        if (src.tag, src.ref) != (SOURCE_TAG, ref):
+            raise SysIdRefused(f"{p.name} comes from {src.tag} ({src.ref}) in this scene, not from run {result.run_id} "
+                               f"({SOURCE_TAG}, {ref})")
+    made = _write(base, result)
+    if scene.digest() != made.digest():
+        raise SysIdRefused(f"this scene ({scene.digest()[:12]}) is not the one run {result.run_id} makes of its base "
+                           f"({made.digest()[:12]}): a value or a source changed since apply")
+    if result.sim_config is None and describe is None:
+        return
+    if result.sim_config is None or describe is None:
+        raise SysIdRefused(f"run {result.run_id} {'does not say' if result.sim_config is None else 'says'} what physics "
+                           f"its trials ran and the check {'has' if describe is not None else 'has no'} simulator to "
+                           "compare with; both are needed")
+    try:
+        now_cfg = _config(describe({k: v.value for k, v in scene.values.items()}))
+    except (ValueError, RuntimeError, ArithmeticError) as e:
+        raise SysIdRefused(f"the simulator cannot run this scene as given: {type(e).__name__}: {e}") from None
+    if now_cfg != result.sim_config:
+        diff = _diff(result.sim_config, now_cfg)
+        raise SysIdRefused(f"run {result.run_id}'s trials ran other physics than this scene gives: {diff}")
+
+
+def _diff(a: Any, b: Any, path: str = "") -> str:
+    """The first place two JSON values differ, as ``where: a -> b``."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in sorted(set(a) | set(b)):
+            if a.get(k, "<missing>") != b.get(k, "<missing>"):
+                return _diff(a.get(k, "<missing>"), b.get(k, "<missing>"), f"{path}{k}/")
+    return f"{path.rstrip('/') or 'config'}: {a!r:.60} -> {b!r:.60}"
+
+
+def contact_check(result: SysIdResult, base: Scene, calibrated: Scene | None = None,
+                  describe: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None) -> GateResult:
     """The contact gate on the held-out trials: the fitted values' predictions against the real outcomes, on the scene
-    the fit makes of ``base`` (the scene it was fitted on). If ``calibrated`` is given it must be exactly that scene,
-    digest for digest: a scene changed after ``apply`` is refused, since the stored predictions say nothing about it.
+    the fit makes of ``base`` (the scene it was fitted on). If ``calibrated`` is given it must be exactly that scene
+    (``check_calibrated``: the fitted values, their sources, the digest and, with ``describe``, the physics the trials
+    ran): a scene changed after ``apply`` is refused, since the stored predictions say nothing about it.
     Refused (``SysIdRefused``) for a fit that is not usable: such a fit is no evidence, whatever its residual. A usable
     fit whose held-out residual is over the tolerance gives a failed gate result (on the scene it would have made, which
     ``apply`` will not write), not an error."""
@@ -693,8 +855,8 @@ def contact_check(result: SysIdResult, base: Scene, calibrated: Scene | None = N
     if not result.usable:
         raise SysIdRefused("this fit is not usable as contact evidence: " + "; ".join(result.blockers))
     made = _write(base, result)
-    if calibrated is not None and calibrated.digest() != made.digest():
-        raise SysIdRefused(f"this scene is not the one run {result.run_id} makes of its base scene (changed since apply?)")
+    if calibrated is not None:
+        check_calibrated(result, base, calibrated, describe)
     try:
         return contact_gate(made, result.heldout_predicted, result.heldout_observed, result.tolerance)
     except GateError as e:
