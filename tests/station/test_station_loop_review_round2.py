@@ -54,7 +54,8 @@ def test_a_row_exactly_at_its_deadline_is_held(tmp_path):
 
 
 def _force_rig(tmp_path, delays):
-    """A loop whose System 0 reads a force sensor; ``delays(n)`` is how long the n-th force read takes (s)."""
+    """A loop whose System 0 reads a force sensor; ``delays(n)`` is how long the n-th force read takes (s).
+    Returns the rig, the loop and the read counter (``n["reads"]``)."""
     from rplat.data.session import SessionWriter
     from rplat.safety import System0
     from rplat.schema import new_id
@@ -79,21 +80,13 @@ def _force_rig(tmp_path, delays):
     loop = ControlLoop(robot=r.robot, system0=s0, policy=Counting(), writer=r.writer, profile=profile,
                        settings=r.loop.settings, clock=r.clock, checkpoint=r.loop.checkpoint, threaded=False)
     loop.setup()
-    writes = []
-    act = r.robot.act
-
-    def timed_act(target):
-        writes.append(loop._now())
-        return act(target)
-
-    r.robot.act = timed_act
-    return r, loop, writes
+    return r, loop, n
 
 
 def test_a_system0_that_is_slow_every_tick_gets_a_margin_and_rows_never_reach_the_arm_late(tmp_path):
     # every force read takes 12 ms: past half a row (10 ms). The loop measures System 0's cost and holds rows it
     # cannot deliver in time instead of sending them late
-    r, loop, _ = _force_rig(tmp_path, lambda n: 0.012)
+    r, loop, _ = _force_rig(tmp_path, lambda i: 0.012)
     loop.run_episode(ic())
     loop.close()
     r.writer.close()
@@ -110,16 +103,16 @@ def test_a_one_off_slow_system0_call_is_recorded_when_its_row_lands_late(tmp_pat
     # goes out; the write that ended after its deadline is recorded as such, with both times
     state = {"n": None}
 
-    def delays(n):
-        return 0.015 if n == state["n"] else 0.0
+    def delays(i):
+        return 0.015 if i == state["n"] else 0.0
 
-    r, loop, writes = _force_rig(tmp_path, delays)
+    r, loop, reads = _force_rig(tmp_path, delays)
     pick = loop.executor.pick
 
     def arm(*a, **kw):
         pk = pick(*a, **kw)
         if pk.target is not None and state["n"] is None:
-            state["n"] = len(writes) + 2  # the read inside this tick's command (one per command, after start's)
+            state["n"] = reads["reads"] + 1  # the force read inside this tick's command
         return pk
 
     loop.executor.pick = arm
@@ -135,25 +128,27 @@ def test_a_one_off_slow_system0_call_is_recorded_when_its_row_lands_late(tmp_pat
                    "it that is slow once, with no slow calls before, cannot be stopped from the loop. Needs a "
                    "deadline argument in a System 0 API version bump")
 def test_a_one_off_slow_system0_call_never_writes_a_row_past_its_deadline(tmp_path):
-    state = {"n": None, "deadline": None}
+    state = {"n": None}
 
-    def delays(n):
-        return 0.015 if n == state["n"] else 0.0
+    def delays(i):
+        return 0.015 if i == state["n"] else 0.0
 
-    r, loop, writes = _force_rig(tmp_path, delays)
+    r, loop, reads = _force_rig(tmp_path, delays)
     pick = loop.executor.pick
 
     def arm(*a, **kw):
         pk = pick(*a, **kw)
         if pk.target is not None and state["n"] is None:
-            state["n"], state["deadline"], state["at"] = len(writes) + 2, pk.deadline_ns, len(writes)
+            state.update(n=reads["reads"] + 1, deadline=pk.deadline_ns, call=pk.call_id, offset=pk.offset)
         return pk
 
     loop.executor.pick = arm
     loop.run_episode(ic())
     loop.close()
     r.writer.close()
-    assert writes[state["at"]] < state["deadline"]
+    sent = [f for f in r.read().frames() if f.control_source == "policy" and "stale" not in f.flags
+            and f.policy_call_id == state["call"] and f.chunk_offset == state["offset"]]
+    assert all(f.applied_time_ns < state["deadline"] for f in sent)  # written (System 0's own time) in time
 
 
 # ---------------------------------------------------------------- 2. the pose gate on the first executed row
