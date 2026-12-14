@@ -51,14 +51,24 @@ railway up --service rplat           # deploy the current checkout
 railway domain --service rplat       # public address
 ```
 
-Build from main. The CLI (5.44) cannot attach a GitHub repo to an existing service, so use the dashboard. Do it after the F09 PR merges, since main has no Dockerfile before that:
+Build from main. Hooked up 2026-12-14: every push to `main` deploys service `rplat` in production. To redo it (new project, or the link was removed):
 
-1. Project `rplat`, service `rplat`, Settings, Source, Connect Repo: `chizhangucb/robot-platform`.
-2. Branch: `main`. Turn on automatic deploys.
-3. Settings, Networking, Generate Domain.
+1. A person gives Railway's GitHub app access to the repo: GitHub, Settings, Applications, Railway, Configure, account `chizhangucb` (not `not-so-fat`), Repository access, Only select repositories, add `robot-platform`, Save. Until then the next step fails with "User does not have access to the repo". The repo stays private.
+2. Connect the repo. The CLI (5.44) has no command for this, but Railway's API accepts the CLI's own sign-in. One call sets the repo and branch `main`, turns on automatic deploys, and starts a deploy. Read the token from `~/.railway/config.json` (`user.accessToken`) into a variable; never print it.
+
+   ```
+   curl -s https://backboard.railway.com/graphql/v2 \
+     -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+     --data-binary '{"query":"mutation { serviceConnect(id:\"<service id>\", input:{repo:\"chizhangucb/robot-platform\", branch:\"main\"}) { id } }"}'
+   ```
+
+   `railway status` shows the service id. Fallback: the dashboard, project `rplat`, service `rplat`, Settings, Source, Connect Repo, then branch `main` with automatic deploys on.
+3. Domain: keep the existing `rplat-production.up.railway.app`. Only if the service has none, run `railway domain --service rplat` (or Settings, Networking, Generate Domain). A service gets one Railway domain; with one already there, `railway domain` just shows it.
 4. Leave Variables empty. Do not add add-ons or volumes.
 
-Spend: set a usage limit in Railway, Settings, Usage, before relying on this. Chi owns that setting.
+Run CLI commands for this from a scratch folder after `railway link -p rplat -e production`, not inside the repo.
+
+Spend: the workspace has a compute hard limit of $50 and an email alert at $25 (Railway, Usage, set 2026-12-14). The hard limit stops every service in every project in the workspace. Chi owns that setting.
 
 ## Check a deploy
 
