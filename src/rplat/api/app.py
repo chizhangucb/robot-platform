@@ -11,11 +11,13 @@ until A13 lands a real login adapter.
 from __future__ import annotations
 
 import importlib
+import logging
 import os
 import pkgutil
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, WebSocketException
+from starlette.requests import HTTPConnection
 from fastapi.responses import JSONResponse
 
 from rplat.slots.base import AuthError, is_fake
@@ -38,18 +40,32 @@ def build_login(env: dict[str, str] | None = None) -> Any | None:
     return cls()
 
 
-def require_login(request: Request) -> Any:
-    """Dependency: the caller's Identity, or 401."""
-    login = request.app.state.login
-    header = request.headers.get("authorization", "")
+log = logging.getLogger("rplat.api")
+
+
+def _identity(login: Any, header: str) -> Any | None:
+    """The caller's Identity, or None. Fails closed: no login, a bad header or token, or any error from the
+    login slot (logged) means not logged in, never a pass and never a 500."""
     scheme, _, token = header.partition(" ")
     if login is None or scheme.lower() != "bearer" or not token.strip():
-        raise HTTPException(401, "login required", headers={"WWW-Authenticate": "Bearer"})
+        return None
     try:
-        ident = login.verify(token.strip())
+        return login.verify(token.strip())
     except AuthError:
-        raise HTTPException(401, "login required", headers={"WWW-Authenticate": "Bearer"}) from None
-    request.state.identity = ident
+        return None
+    except Exception:
+        log.exception("login slot failed while verifying a token; refusing the caller")
+        return None
+
+
+def require_login(conn: HTTPConnection) -> Any:
+    """Dependency for http and websocket routes: the caller's Identity, or 401 (websocket: close 4401)."""
+    ident = _identity(conn.app.state.login, conn.headers.get("authorization", ""))
+    if ident is None:
+        if conn.scope["type"] == "websocket":
+            raise WebSocketException(code=4401, reason="login required")
+        raise HTTPException(401, "login required", headers={"WWW-Authenticate": "Bearer"})
+    conn.state.identity = ident
     return ident
 
 
@@ -68,6 +84,28 @@ def discover_routes() -> list[tuple[str, Any, bool]]:
     return found
 
 
+class LoginGate:
+    """Pure ASGI middleware. Login is checked before routing, for http and websocket alike, so a logged-out
+    caller learns nothing about which paths, methods or redirects exist: every path but a public http one is
+    refused (http 401, websocket closed 4401 before accept), matched or not."""
+
+    def __init__(self, app: Any, public: frozenset[str]):
+        self.app, self.public = app, public
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        kind = scope["type"]
+        if kind not in ("http", "websocket") or (kind == "http" and scope["path"] in self.public):
+            return await self.app(scope, receive, send)
+        conn = HTTPConnection(scope)
+        if _identity(scope["app"].state.login, conn.headers.get("authorization", "")) is not None:
+            return await self.app(scope, receive, send)
+        if kind == "websocket":
+            await receive()  # websocket.connect
+            return await send({"type": "websocket.close", "code": 4401, "reason": "login required"})
+        await JSONResponse({"detail": "login required"}, status_code=401,
+                           headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
+
+
 def _public_paths(found: list[tuple[str, Any, bool]]) -> frozenset[str]:
     return frozenset(r.path for _, router, public in found if public for r in router.routes if hasattr(r, "path"))
 
@@ -82,16 +120,7 @@ def create_app(platform: Any | None = None, login: Any | None = None) -> FastAPI
     found = discover_routes()
     public = _public_paths(found)
 
-    @app.middleware("http")
-    async def login_gate(request: Request, call_next):
-        # login is checked before routing, so a logged-out caller learns nothing about which paths,
-        # methods or redirects exist: every path but a public one is 401, matched or not
-        if request.scope["path"] not in public:
-            try:
-                require_login(request)
-            except HTTPException as e:
-                return JSONResponse({"detail": e.detail}, status_code=e.status_code, headers=e.headers)
-        return await call_next(request)
+    app.add_middleware(LoginGate, public=public)
 
     for _, router, is_public in found:
         app.include_router(router, dependencies=[] if is_public else [Depends(require_login)])

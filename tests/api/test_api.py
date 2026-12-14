@@ -127,3 +127,73 @@ def test_logged_out_callers_get_401_for_any_method_and_path(protected, method, p
 def test_head_on_health_works(client):
     r = client.head("/health")
     assert r.status_code == 200 and r.content == b""
+
+
+# ---- websockets and login-slot failures ----
+
+
+@pytest.fixture
+def ws_app(parts, monkeypatch):
+    from fastapi import WebSocket
+    p, login = parts
+    r = APIRouter()
+
+    @r.websocket("/live")
+    async def live(ws: WebSocket):
+        await ws.accept()
+        await ws.send_json({"sub": ws.state.identity.subject})
+        await ws.close()
+
+    monkeypatch.setattr(appmod, "discover_routes", lambda: [*_orig(), ("live", r, False)])
+    app = create_app(p, login)
+
+    @app.websocket("/late")  # added after startup, outside discovery: the gate still covers it
+    async def late(ws: WebSocket):
+        await ws.accept()
+        await ws.send_json({"open": True})
+        await ws.close()
+
+    return TestClient(app), login
+
+
+@pytest.mark.parametrize("path", ["/live", "/late", "/nothing"])
+def test_websocket_without_login_is_closed_4401_before_accept(ws_app, path):
+    from starlette.websockets import WebSocketDisconnect
+    c, _ = ws_app
+    with pytest.raises(WebSocketDisconnect) as e, c.websocket_connect(path):
+        pass
+    assert e.value.code == 4401
+    with pytest.raises(WebSocketDisconnect) as e, c.websocket_connect(path, headers={"Authorization": "Bearer nope"}):
+        pass
+    assert e.value.code == 4401
+
+
+def test_websocket_with_login_connects_and_sees_identity(ws_app):
+    c, login = ws_app
+    h = {"Authorization": f"Bearer {login.issue_agent_key('agent:w')}"}
+    with c.websocket_connect("/live", headers=h) as ws:
+        assert ws.receive_json() == {"sub": "agent:w"}
+    with c.websocket_connect("/late", headers=h) as ws:
+        assert ws.receive_json() == {"open": True}
+
+
+class BrokenLogin:
+    def verify(self, token):
+        raise RuntimeError("login service down")
+
+
+def test_login_slot_errors_fail_closed_as_401_and_are_logged(parts, caplog):
+    c = TestClient(create_app(parts[0], BrokenLogin()), raise_server_exceptions=False)
+    h = {"Authorization": "Bearer t"}
+    with caplog.at_level("ERROR", logger="rplat.api"):
+        assert c.get("/anything", headers=h).status_code == 401
+    assert "login service down" in caplog.text
+    assert c.get("/health").status_code == 200
+
+
+def test_login_slot_errors_close_websockets_too(parts, monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+    c = TestClient(create_app(parts[0], BrokenLogin()))
+    with pytest.raises(WebSocketDisconnect) as e, c.websocket_connect("/x", headers={"Authorization": "Bearer t"}):
+        pass
+    assert e.value.code == 4401
