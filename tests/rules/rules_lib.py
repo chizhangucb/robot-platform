@@ -25,13 +25,8 @@ VENDOR_SDKS = frozenset(
     }
 )
 
-# Files outside adapters that import a vendor SDK today. Only ever shrinks. F07 empties it.
-IMPORT_ALLOWLIST = frozenset(
-    {
-        "src/rplat/store/blob.py",
-        "src/rplat/store/meta.py",
-    }
-)
+# Files outside adapters that import a vendor SDK. Emptied by F07 and stays empty: no exceptions.
+IMPORT_ALLOWLIST: frozenset[str] = frozenset()
 
 SECRET_PATTERNS = {
     "aws-access-key-id": re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),

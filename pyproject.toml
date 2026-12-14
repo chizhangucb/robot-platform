@@ -29,6 +29,9 @@ dependencies = [
     "websockets>=17.4",
 ]
 
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2"]
+
 [project.scripts]
 rplat = "rplat.cli:main"
 

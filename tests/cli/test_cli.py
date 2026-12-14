@@ -89,7 +89,8 @@ def test_doctor_reports_adapter_availability():
 
     report = build_report(extras=[], adapter_map={"robot": {"needy": Needy}})
     robot = next(s for s in report["slots"] if s["slot"] == "robot")
-    assert robot["adapters"] == [{"name": "needy", "available": False, "reason": "missing env RPLAT_TEST_NEVER_SET"}]
+    assert robot["adapters"] == [{"name": "needy", "available": False, "reason": "missing env RPLAT_TEST_NEVER_SET",
+                                  "fake": False, "capabilities": []}]
     assert any(m["kind"] == "adapter" and m["name"] == "robot:needy" for m in report["missing"])
 
 
@@ -216,9 +217,39 @@ def test_help_cold_start_median_under_500ms():
     assert statistics.median(times) < 500, times
 
 
-def test_every_adapter_with_requirements_has_a_blocks_line():
+def test_every_adapter_with_requirements_says_what_it_blocks():
     from rplat import slots
     from rplat.cli.doctor import ADAPTER_BLOCKS
     missing = [f"{slot}:{name}" for slot in slots.SLOTS for name, cls in slots.adapters(slot).items()
-               if cls.REQUIRES and f"{slot}:{name}" not in ADAPTER_BLOCKS]
-    assert missing == [], f"add these to ADAPTER_BLOCKS in rplat/cli/doctor.py: {missing}"
+               if cls.REQUIRES and not cls.BLOCKS and f"{slot}:{name}" not in ADAPTER_BLOCKS]
+    assert missing == [], f"set BLOCKS on these adapters: {missing}"
+
+
+def test_manifest_blocks_win_over_the_shared_table():
+    from rplat import slots
+
+    class Own(slots.Adapter):
+        REQUIRES = ["env:RPLAT_TEST_NEVER_SET"]
+        BLOCKS = "its own words"
+
+    report = build_report(extras=[], adapter_map={"blob": {"s3": Own}})
+    assert next(m for m in report["missing"] if m["name"] == "blob:s3")["blocks"] == ["its own words"]
+
+
+def test_doctor_json_lists_all_18_slots_each_with_a_fake():
+    r = run("doctor", "--json")
+    report = json.loads(r.output)
+    assert len(report["slots"]) == 18
+    for s in report["slots"]:
+        assert any(a["fake"] and a["available"] for a in s["adapters"]), s["slot"]
+
+
+def test_doctor_names_a_real_adapter_with_an_unmet_need(monkeypatch):
+    monkeypatch.delenv("RPLAT_S3_BUCKET", raising=False)
+    report = build_report(extras=[])
+    blob = next(s for s in report["slots"] if s["slot"] == "blob")
+    s3 = next(a for a in blob["adapters"] if a["name"] == "s3")
+    assert s3 == {"name": "s3", "available": False, "reason": "missing env RPLAT_S3_BUCKET", "fake": False,
+                  "capabilities": []}
+    m = next(m for m in report["missing"] if m["name"] == "blob:s3")
+    assert m["blocks"] == ["cloud file storage and sync"]

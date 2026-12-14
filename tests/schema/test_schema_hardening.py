@@ -39,7 +39,7 @@ from rplat.schema import (
     new_id,
 )
 from rplat.schema.examples import example_frame, one_of_each
-from rplat.store.meta import SQLiteStore
+from rplat.adapters.meta.sqlite import SQLiteStore
 
 WS = new_id("ws")
 EXAMPLES = one_of_each()
@@ -327,15 +327,6 @@ def test_id_and_workspace_cannot_change_or_be_deleted(cls):
     assert rec.model_dump_json() == before
 
 
-def test_store_update_cannot_move_a_record_to_another_workspace():
-    s = SQLiteStore()
-    st = Station(workspace_id=WS, name="bench")
-    s.put(st)
-    with pytest.raises(TypeError):
-        s.update(Station, st.id, workspace_id=new_id("ws"))
-    assert s.get(Station, st.id).workspace_id == WS
-
-
 def test_frame_workspace_cannot_be_deleted():
     f = example_frame()
     with pytest.raises((AttributeError, TypeError)):
@@ -343,31 +334,7 @@ def test_frame_workspace_cannot_be_deleted():
 
 
 # ---- 7. the store never replaces a write-once record ----
-
-
-@pytest.mark.parametrize("cls", [c for c in BY_CLS if issubclass(c, WriteOnce)], ids=lambda c: c.__name__)
-def test_store_refuses_a_second_put_of_a_write_once_id(cls):
-    s = SQLiteStore()
-    rec = BY_CLS[cls]
-    s.put(rec)
-    s.put(rec)  # the very same record again (a retried sync) changes nothing
-    body = rec.model_dump()
-    body["created_at"] = body["created_at"].replace(year=2000)  # same id, other content
-    if cls is StationSnapshot:
-        body["digest"] = None
-    other = cls.model_validate(body)
-    with pytest.raises(ValueError, match="write-once"):
-        s.put(other)
-    assert s.get(cls, rec.id) == rec
-
-
-def test_store_still_replaces_mutable_records():
-    s = SQLiteStore()
-    st = Station(workspace_id=WS, name="bench")
-    s.put(st)
-    st.status = "operating"
-    s.put(st)
-    assert s.get(Station, st.id).status == "operating"
+# Moved to tests/conformance/test_meta.py (F07), where it runs against every meta adapter.
 
 
 # ---- follow-ups ----
@@ -436,80 +403,6 @@ def test_frozen_dict_never_hands_out_its_backing_dict():
     snap.safety_profile.__reduce__()[1][0]["max_force"] = 999
     assert snap.digest == snap.content_digest()
     StationSnapshot.model_validate(snap)
-
-
-def test_put_cannot_move_a_mutable_record_or_change_created_at():
-    s = SQLiteStore()
-    st = Station(workspace_id=WS, name="bench")
-    s.put(st)
-    moved = Station.model_validate(st.model_dump() | {"workspace_id": new_id("ws")})
-    with pytest.raises(ValueError, match="workspace_id or created_at"):
-        s.put(moved)
-    redated = Station.model_validate(st.model_dump() | {"created_at": st.created_at.replace(year=2000)})
-    with pytest.raises(ValueError, match="workspace_id or created_at"):
-        s.put(redated)
-    assert s.get(Station, st.id) == st
-
-
-def test_an_equal_write_once_record_with_reordered_maps_is_a_no_op():
-    s = SQLiteStore()
-    d1 = Recipe(workspace_id=WS, key="act", name="a", rung="act", trainer="t", config={"a": 1, "b": 2})
-    d2 = Recipe.model_validate(d1.model_dump() | {"config": {"b": 2, "a": 1}})
-    assert d1 == d2 and d1.model_dump_json() != d2.model_dump_json()
-    s.put(d1)
-    s.put(d2)
-    assert s.get(Recipe, d1.id) == d1
-
-
-def _race(tmp_path, first, second):
-    """Writer A reads (finds nothing) and waits; writer B inserts; then A writes. As Codex's round 3 probe."""
-    import threading
-
-    from sqlalchemy import event
-    path = str(tmp_path / "records.sqlite")
-    a, b = SQLiteStore(path), SQLiteStore(path)
-    started, done, errors = threading.Event(), threading.Event(), []
-
-    @event.listens_for(a.engine, "before_cursor_execute")
-    def hold(conn, cursor, statement, *args):
-        if statement.lstrip().startswith(("SELECT", "INSERT")) and not started.is_set():
-            started.set()
-            assert done.wait(timeout=5)
-
-    def other():
-        try:
-            assert started.wait(timeout=5)
-            b.put(second)
-        except BaseException as e:  # noqa: BLE001
-            errors.append(e)
-        finally:
-            done.set()
-
-    t = threading.Thread(target=other)
-    t.start()
-    try:
-        a.put(first)
-        result = None
-    except ValueError as e:
-        result = e
-    t.join()
-    assert not errors, errors
-    return a, result
-
-
-def test_a_concurrent_different_write_once_put_is_refused(tmp_path):
-    original = Task(workspace_id=WS, key="pick", name="pick", success_criteria="original")
-    replacement = Task.model_validate(original.model_dump() | {"success_criteria": "replacement"})
-    store, refused = _race(tmp_path, replacement, original)
-    assert isinstance(refused, ValueError) and "write-once" in str(refused)
-    assert store.get(Task, original.id).success_criteria == "original"
-
-
-def test_a_concurrent_equal_write_once_put_is_a_no_op(tmp_path):
-    original = Task(workspace_id=WS, key="pick", name="pick", success_criteria="original")
-    store, refused = _race(tmp_path, original, Task.model_validate(original.model_dump()))
-    assert refused is None
-    assert store.get(Task, original.id) == original
 
 
 # ---- review round 4: FrozenDict operators and deletion, mutable put race ----
@@ -585,69 +478,11 @@ def test_frozen_dict_behaves_as_a_mapping():
     assert dict(d) == {"a": 1, "b": (2, 3)}
 
 
-def _mutable_race(tmp_path, first, second):
-    """Writer A is held at its first write while writer B stores ``second`` from another store; then A goes on.
-
-    The old check-then-merge put had read "absent" by then, so it overwrote B's row with A's identity.
-    """
-    import threading
-
-    from sqlalchemy import event
-    path = str(tmp_path / "records.sqlite")
-    a, b = SQLiteStore(path), SQLiteStore(path)
-    started, done, errors = threading.Event(), threading.Event(), []
-
-    @event.listens_for(a.engine, "before_cursor_execute")
-    def hold(conn, cursor, statement, *args):
-        if statement.lstrip().startswith(("INSERT", "UPDATE")) and not started.is_set():
-            started.set()
-            assert done.wait(timeout=5)
-
-    def other():
-        try:
-            assert started.wait(timeout=5)
-            b.put(second)
-        except BaseException as e:  # noqa: BLE001
-            errors.append(e)
-        finally:
-            done.set()
-
-    t = threading.Thread(target=other)
-    t.start()
-    try:
-        a.put(first)
-        result = None
-    except ValueError as e:
-        result = e
-    t.join()
-    assert not errors, errors
-    return a, result
-
-
-def test_a_concurrent_put_cannot_move_a_mutable_record(tmp_path):
-    original = Station(workspace_id=WS, name="original")
-    moved = Station.model_validate(original.model_dump() | {"workspace_id": new_id("ws"), "name": "moved",
-                                                            "created_at": original.created_at.replace(year=2000)})
-    store, refused = _mutable_race(tmp_path, moved, original)
-    assert isinstance(refused, ValueError) and "workspace_id or created_at" in str(refused)
-    stored = store.get(Station, original.id)
-    assert stored.workspace_id == WS and stored.created_at == original.created_at and stored.name == "original"
-
-
-def test_a_concurrent_put_of_the_same_mutable_record_updates_it(tmp_path):
-    original = Station(workspace_id=WS, name="original")
-    renamed = Station.model_validate(original.model_dump() | {"name": "renamed", "status": "operating"})
-    store, refused = _mutable_race(tmp_path, renamed, original)
-    assert refused is None
-    stored = store.get(Station, original.id)
-    assert stored.name == "renamed" and stored.workspace_id == WS
-
-
 def test_store_keeps_the_workspace_as_a_column():
     s = SQLiteStore()
     st = Station(workspace_id=WS, name="bench")
     s.put(st)
-    from rplat.store.meta import Row
+    from rplat.adapters.meta._sql import Row
     with s.Session() as sess:
         assert sess.get(Row, ("station", st.id)).workspace_id == WS
 
@@ -656,7 +491,7 @@ def test_store_keeps_the_workspace_as_a_column():
 
 from datetime import datetime, timedelta, timezone  # noqa: E402
 
-from rplat.store.meta import UtcDateTime  # noqa: E402
+from rplat.adapters.meta._sql import UtcDateTime  # noqa: E402
 
 _NOON = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
 _PLUS_ONE = timezone(timedelta(hours=1))
@@ -683,34 +518,6 @@ def test_proof_time_refuses_naive_and_is_kept_in_utc():
         Proof(evidence="ci", by=by, at=_NOON.replace(tzinfo=None))
     p = Proof(evidence="ci", by=by, at=_NOON.astimezone(_PLUS_ONE))
     assert p.at == _NOON and p.at.tzinfo is timezone.utc
-
-
-def _station_at(original, when):
-    return Station.model_validate(original.model_dump() | {"name": "changed", "created_at": when})
-
-
-@pytest.mark.parametrize("raced", [False, True], ids=["sequential", "race"])
-def test_store_identity_guard_compares_instants(tmp_path, raced):
-    original = Station(workspace_id=WS, name="original", created_at=_NOON)
-    other_instant = _station_at(original, _NOON.replace(tzinfo=_PLUS_ONE))  # same wall time, an hour earlier
-    same_instant = _station_at(original, _NOON.astimezone(_PLUS_ONE))  # 13:00+01:00
-    assert other_instant.created_at != _NOON and same_instant.created_at == _NOON
-    for changed, refused in ((other_instant, True), (same_instant, False)):
-        if raced:
-            (tmp_path / str(refused)).mkdir()
-            store, error = _mutable_race(tmp_path / str(refused), changed, original)
-        else:
-            store = SQLiteStore(str(tmp_path / f"seq{refused}.sqlite"))
-            store.put(original)
-            try:
-                store.put(changed)
-                error = None
-            except ValueError as e:
-                error = e
-        stored = store.get(Station, original.id)
-        assert (error is not None) == refused, error
-        assert stored.created_at == _NOON and stored.workspace_id == WS
-        assert stored.name == ("original" if refused else "changed")
 
 
 def test_store_column_holds_one_utc_form_and_refuses_naive():

@@ -38,6 +38,10 @@ def test_repo_import_boundary():
     assert r.import_boundary_findings(ROOT) == []
 
 
+def test_import_allowlist_is_empty():
+    assert r.IMPORT_ALLOWLIST == frozenset()
+
+
 def test_repo_has_no_secrets():
     assert r.secret_findings(ROOT) == []
 

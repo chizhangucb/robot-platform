@@ -25,7 +25,8 @@ EXTRAS: list[Extra] = [
           ["the ACT and SmolVLA policies", "LeRobot training", "the SO-101 arm"]),
 ]
 
-# What an unavailable adapter blocks, in user terms. Later PRs add a line per adapter.
+# What an unavailable adapter blocks, in user terms, for adapters whose manifest does not say (``BLOCKS``).
+# New adapters state ``BLOCKS`` in their own file instead of adding a line here.
 ADAPTER_BLOCKS: dict[str, str] = {
     "blob:s3": "cloud file storage and sync",
     "meta:postgres": "the shared server database",
@@ -43,7 +44,9 @@ REPORT_SCHEMA: dict[str, Any] = {
             "type": "object", "required": ["slot", "adapters"],
             "properties": {"slot": _STR, "adapters": {"type": "array", "items": {
                 "type": "object", "required": ["name", "available", "reason"],
-                "properties": {"name": _STR, "available": {"type": "boolean"}, "reason": _STR}}}}}},
+                "properties": {"name": _STR, "available": {"type": "boolean"}, "reason": _STR,
+                               "fake": {"type": "boolean"},
+                               "capabilities": {"type": "array", "items": _STR}}}}}}},
         "extras": {"type": "array", "items": {
             "type": "object", "required": ["name", "installed", "install", "blocks"],
             "properties": {"name": _STR, "installed": {"type": "boolean"}, "install": _STR,
@@ -63,10 +66,15 @@ def _installed(module: str) -> bool:
         return False
 
 
+def blocks_of(slot: str, name: str, cls: type) -> str:
+    """What an unavailable adapter blocks: its manifest's ``BLOCKS``, else ``ADAPTER_BLOCKS``, else its name."""
+    return getattr(cls, "BLOCKS", "") or ADAPTER_BLOCKS.get(f"{slot}:{name}", f"the {slot} adapter {name}")
+
+
 def build_report(extras: list[Extra] | None = None,
                  adapter_map: dict[str, dict[str, type]] | None = None) -> dict[str, Any]:
     import sys
-    from rplat import slots  # imports numpy: only doctor pays for it
+    from rplat import slots
 
     extras = EXTRAS if extras is None else extras
     missing: list[dict[str, Any]] = []
@@ -76,11 +84,16 @@ def build_report(extras: list[Extra] | None = None,
         rows = []
         for name, cls in sorted(found.items()):
             ok, why = cls.available()
-            rows.append({"name": name, "available": ok, "reason": why})
+            rows.append({"name": name, "available": ok, "reason": why, "fake": bool(getattr(cls, "FAKE", False)),
+                         "capabilities": sorted(getattr(cls, "CAPABILITIES", ()))})
             if not ok:
                 missing.append({"kind": "adapter", "name": f"{slot}:{name}", "reason": why,
-                                "blocks": [ADAPTER_BLOCKS.get(f"{slot}:{name}", f"the {slot} adapter {name}")]})
+                                "blocks": [blocks_of(slot, name, cls)]})
         slot_rows.append({"slot": slot, "adapters": rows})
+    if adapter_map is None:
+        for p in slots.problems():
+            missing.append({"kind": "adapter", "name": p["name"], "reason": f"refused {p['where']}: {p['reason']}",
+                            "blocks": [f"the outside adapter {p['name']}"]})
 
     extra_rows = []
     for e in extras:
@@ -100,7 +113,8 @@ def _render(report: dict[str, Any]) -> str:
         if not s["adapters"]:
             out.append(f"  {s['slot']}: no adapters registered")
             continue
-        parts = [a["name"] + ("" if a["available"] else f" (unavailable: {a['reason']})") for a in s["adapters"]]
+        parts = [a["name"] + (" (tests only)" if a.get("fake") else "")
+                 + ("" if a["available"] else f" (unavailable: {a['reason']})") for a in s["adapters"]]
         out.append(f"  {s['slot']}: " + ", ".join(parts))
     out += ["", "Extras"]
     for e in report["extras"]:
