@@ -9,7 +9,7 @@ from __future__ import annotations
 import threading
 from typing import Any
 
-from sqlalchemy import Column, DateTime, Index, String, Text, create_engine, select
+from sqlalchemy import Column, DateTime, Index, String, Text, create_engine, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
@@ -25,6 +25,7 @@ class Row(Base):
     kind = Column(String(40), primary_key=True)
     id = Column(String(40), primary_key=True)
     created_at = Column(DateTime(timezone=True), index=True)
+    workspace_id = Column(String(40), index=True)
     station_id = Column(String(40), index=True)
     task_id = Column(String(40), index=True)
     session_id = Column(String(40), index=True)
@@ -48,7 +49,7 @@ class _SQLStore(MetaStore):
 
     def _row(self, r: Record) -> dict[str, Any]:
         d = {"kind": r.record_kind(), "id": r.id, "created_at": r.created_at,
-             "body": r.model_dump_json()}
+             "workspace_id": r.workspace_id, "body": r.model_dump_json()}
         for f in _PROMOTED:
             d[f] = getattr(r, f, None)
         return d
@@ -57,14 +58,39 @@ class _SQLStore(MetaStore):
         row = self._row(record)
         if isinstance(record, WriteOnce):
             return self._put_write_once(record, row)
-        with self._lock, self.Session.begin() as s:
-            old = s.get(Row, (row["kind"], row["id"]))
-            if old is not None:
+        return self._put_mutable(record, row)
+
+    def _put_mutable(self, record: Record, row: dict[str, Any]) -> Record:
+        """Identity check and write in one statement, so no other store can slip in between.
+
+        An UPDATE that matches only a row with the same workspace_id and created_at; when it matches nothing, a
+        plain INSERT where the primary key decides. If that INSERT loses to another writer, the stored row is
+        checked: a different identity is refused, the same identity goes round once more to update it.
+        """
+        changes = {k: v for k, v in row.items() if k not in ("kind", "id", "workspace_id", "created_at")}
+        for _ in range(2):
+            try:
+                with self._lock, self.Session.begin() as s:
+                    done = s.execute(
+                        update(Row)
+                        .where(Row.kind == row["kind"], Row.id == row["id"],
+                               Row.workspace_id == row["workspace_id"], Row.created_at == row["created_at"])
+                        .values(**changes)
+                    ).rowcount
+                    if done == 1:
+                        return record
+                    s.add(Row(**row))
+                return record
+            except IntegrityError:
+                with self.Session() as s:
+                    old = s.get(Row, (row["kind"], row["id"]))
+                if old is None:
+                    raise
                 stored = type(record).model_validate_json(old.body)
                 if stored.workspace_id != record.workspace_id or stored.created_at != record.created_at:
-                    raise ValueError(f"{row['kind']} {row['id']}: a put cannot change workspace_id or created_at")
-            s.merge(Row(**row))
-        return record
+                    raise ValueError(
+                        f"{row['kind']} {row['id']}: a put cannot change workspace_id or created_at") from None
+        raise RuntimeError(f"{row['kind']} {row['id']}: stored row has the same identity but could not be updated")
 
     def _put_write_once(self, record: Record, row: dict[str, Any]) -> Record:
         """Plain INSERT, never merge: the primary key decides which writer was first, across store instances."""

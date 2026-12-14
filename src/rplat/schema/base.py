@@ -11,9 +11,8 @@ Anything built that way is checked again by ``model_validate`` and by every reco
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from datetime import datetime, timezone
-from types import MappingProxyType
 from typing import Annotated, Any, ClassVar
 
 from pydantic import (
@@ -41,38 +40,73 @@ def Ref(prefix: str):  # noqa: N802 (reads as a type)
 
 
 class FrozenDict(Mapping):
-    """A read-only mapping that pickles and copies (``MappingProxyType`` alone does neither).
+    """A read-only mapping that pickles and copies.
 
-    The backing dict is held only behind a read-only view, and nothing hands it out: pickling gets a copy.
+    The data is an immutable tuple of ``(key, value)`` pairs, so there is no mutable dict to hand out. Every
+    operator works on copies, the slot is set once and can be neither replaced nor deleted, and there is no
+    ``__dict__``. Lookups scan the pairs: these maps are small settings and labels, not bulk data.
     """
 
-    __slots__ = ("_d",)
+    __slots__ = ("_items",)
 
-    def __init__(self, data: Mapping[str, Any] = ()) -> None:
+    def __init__(self, data: Mapping[str, Any] | Iterable[tuple[str, Any]] = ()) -> None:
         try:
-            object.__getattribute__(self, "_d")
+            object.__getattribute__(self, "_items")
         except AttributeError:
-            object.__setattr__(self, "_d", MappingProxyType(dict(data)))
+            object.__setattr__(self, "_items", tuple(dict(data).items()))
         else:
             raise TypeError("FrozenDict is read-only: it cannot be initialised again")
 
     def __getitem__(self, key: str) -> Any:
-        return self._d[key]
+        for k, v in self._items:
+            if k == key:
+                return v
+        raise KeyError(key)
 
     def __iter__(self) -> Iterator[str]:
-        return iter(self._d)
+        return (k for k, _ in self._items)
 
     def __len__(self) -> int:
-        return len(self._d)
+        return len(self._items)
+
+    def __contains__(self, key: object) -> bool:
+        return any(k == key for k, _ in self._items)
 
     def __repr__(self) -> str:
-        return f"FrozenDict({dict(self._d)!r})"
+        return f"FrozenDict({dict(self._items)!r})"
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError("FrozenDict is read-only")
 
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("FrozenDict is read-only")
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Mapping):
+            return dict(self._items) == dict(other.items())
+        return NotImplemented
+
+    def __ne__(self, other: object) -> bool:
+        eq = self.__eq__(other)
+        return eq if eq is NotImplemented else not eq
+
+    __hash__ = None  # values may be unhashable; equal maps need not hash alike
+
+    def __or__(self, other: object) -> "FrozenDict":
+        if isinstance(other, Mapping):
+            return FrozenDict({**dict(self._items), **dict(other.items())})
+        return NotImplemented
+
+    def __ror__(self, other: object) -> dict:
+        if isinstance(other, Mapping):
+            return {**dict(other.items()), **dict(self._items)}
+        return NotImplemented
+
+    def __ior__(self, other: object):
+        raise TypeError("FrozenDict is read-only")
+
     def __reduce__(self):
-        return (FrozenDict, (dict(self._d),))
+        return (FrozenDict, (dict(self._items),))
 
     def __copy__(self) -> "FrozenDict":
         return self

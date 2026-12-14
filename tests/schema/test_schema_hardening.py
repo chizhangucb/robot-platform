@@ -430,7 +430,7 @@ def test_frozen_dict_never_hands_out_its_backing_dict():
         rec.config.__init__({"max_force": 777})
     assert rec.config["max_force"] == 1
     with pytest.raises(TypeError):
-        rec.config._d["max_force"] = 5
+        rec.config._items[0] = ("max_force", 5)
     snap = StationSnapshot(workspace_id=WS, station_id=new_id("sta"), version=1,
                            devices=fresh(StationSnapshot).devices, safety_profile={"max_force": 1})
     snap.safety_profile.__reduce__()[1][0]["max_force"] = 999
@@ -510,3 +510,143 @@ def test_a_concurrent_equal_write_once_put_is_a_no_op(tmp_path):
     store, refused = _race(tmp_path, original, Task.model_validate(original.model_dump()))
     assert refused is None
     assert store.get(Task, original.id) == original
+
+
+# ---- review round 4: FrozenDict operators and deletion, mutable put race ----
+
+
+class _Grabber:
+    """An operand that tries to mutate whatever the FrozenDict hands to its reflected methods (Codex round 4)."""
+
+    def __eq__(self, other):
+        if isinstance(other, dict):
+            other["max_force"] = 999
+        return False
+
+    __ne__ = __eq__
+
+    def __ror__(self, other):
+        if isinstance(other, dict):
+            other["max_force"] = 888
+        return other
+
+    def __or__(self, other):
+        return self.__ror__(other)
+
+
+def _recipe():
+    return Recipe(workspace_id=WS, key="pick", name="pick", rung="bc", trainer="local", config={"max_force": 1})
+
+
+def test_frozen_dict_operators_never_hand_out_mutable_state():
+    r = _recipe()
+    deep = copy.deepcopy(r)
+    cfg = r.config
+    for attempt in (lambda: cfg == _Grabber(), lambda: cfg != _Grabber(), lambda: cfg | _Grabber(),
+                    lambda: _Grabber() | cfg, lambda: cfg._items == _Grabber(), lambda: cfg._items | _Grabber()):
+        try:
+            attempt()
+        except TypeError:
+            pass
+    assert r.config["max_force"] == deep.config["max_force"] == 1
+    snap = StationSnapshot(workspace_id=WS, station_id=new_id("sta"), version=1,
+                           devices=fresh(StationSnapshot).devices, safety_profile={"max_force": 1})
+    merged = snap.safety_profile | {"max_force": 2}
+    assert isinstance(merged, FrozenDict) and merged["max_force"] == 2
+    left = {"max_force": 3} | snap.safety_profile
+    left["max_force"] = 777
+    assert snap.safety_profile["max_force"] == 1 and snap.digest == snap.content_digest()
+    with pytest.raises(TypeError):
+        cfg |= {"max_force": 5}
+    assert r.config["max_force"] == 1
+
+
+def test_frozen_dict_slot_cannot_be_deleted_or_reinitialised():
+    r = _recipe()
+    deep = copy.deepcopy(r)
+    with pytest.raises(AttributeError):
+        del r.config._items
+    with pytest.raises(TypeError):
+        r.config.__init__({"max_force": 999})
+    with pytest.raises(AttributeError):
+        r.config.__dict__  # noqa: B018
+    with pytest.raises(AttributeError):
+        r.config.extra = 1
+    assert r.config["max_force"] == deep.config["max_force"] == 1
+
+
+def test_frozen_dict_behaves_as_a_mapping():
+    d = FrozenDict({"a": 1, "b": (2, 3)})
+    assert d == {"b": (2, 3), "a": 1} and d != {"a": 1} and d != [("a", 1)]
+    assert list(d) == ["a", "b"] and len(d) == 2 and "a" in d and "z" not in d
+    assert d["b"] == (2, 3) and d.get("z") is None
+    with pytest.raises(KeyError):
+        d["z"]  # noqa: B018
+    assert dict(d) == {"a": 1, "b": (2, 3)}
+
+
+def _mutable_race(tmp_path, first, second):
+    """Writer A is held at its first write while writer B stores ``second`` from another store; then A goes on.
+
+    The old check-then-merge put had read "absent" by then, so it overwrote B's row with A's identity.
+    """
+    import threading
+
+    from sqlalchemy import event
+    path = str(tmp_path / "records.sqlite")
+    a, b = SQLiteStore(path), SQLiteStore(path)
+    started, done, errors = threading.Event(), threading.Event(), []
+
+    @event.listens_for(a.engine, "before_cursor_execute")
+    def hold(conn, cursor, statement, *args):
+        if statement.lstrip().startswith(("INSERT", "UPDATE")) and not started.is_set():
+            started.set()
+            assert done.wait(timeout=5)
+
+    def other():
+        try:
+            assert started.wait(timeout=5)
+            b.put(second)
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+        finally:
+            done.set()
+
+    t = threading.Thread(target=other)
+    t.start()
+    try:
+        a.put(first)
+        result = None
+    except ValueError as e:
+        result = e
+    t.join()
+    assert not errors, errors
+    return a, result
+
+
+def test_a_concurrent_put_cannot_move_a_mutable_record(tmp_path):
+    original = Station(workspace_id=WS, name="original")
+    moved = Station.model_validate(original.model_dump() | {"workspace_id": new_id("ws"), "name": "moved",
+                                                            "created_at": original.created_at.replace(year=2000)})
+    store, refused = _mutable_race(tmp_path, moved, original)
+    assert isinstance(refused, ValueError) and "workspace_id or created_at" in str(refused)
+    stored = store.get(Station, original.id)
+    assert stored.workspace_id == WS and stored.created_at == original.created_at and stored.name == "original"
+
+
+def test_a_concurrent_put_of_the_same_mutable_record_updates_it(tmp_path):
+    original = Station(workspace_id=WS, name="original")
+    renamed = Station.model_validate(original.model_dump() | {"name": "renamed", "status": "operating"})
+    store, refused = _mutable_race(tmp_path, renamed, original)
+    assert refused is None
+    stored = store.get(Station, original.id)
+    assert stored.name == "renamed" and stored.workspace_id == WS
+
+
+def test_store_keeps_the_workspace_as_a_column():
+    s = SQLiteStore()
+    st = Station(workspace_id=WS, name="bench")
+    s.put(st)
+    from rplat.store.meta import Row
+    with s.Session() as sess:
+        assert sess.get(Row, ("station", st.id)).workspace_id == WS
