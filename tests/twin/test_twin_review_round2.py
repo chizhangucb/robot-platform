@@ -350,5 +350,7 @@ def test_a_sim_verdict_cannot_be_built_above_its_level_or_with_flags(sim6_scene)
                 dict(successes=11), dict(n=0), dict(task="")):
         with pytest.raises(fid.VerdictRefused):
             fid.SimVerdict(**{**base, **bad})
-    with pytest.raises(fid.TooGoodToBeTrue):
+    with pytest.raises(fid.VerdictRefused, match="do not match"):  # 5/10 raises no flag: stored ones are refused
         fid.SimVerdict(**base, flags=("perfect_on_hard_task",))
+    with pytest.raises(fid.TooGoodToBeTrue):
+        fid.SimVerdict(**{**base, "successes": 10}, hard=True)

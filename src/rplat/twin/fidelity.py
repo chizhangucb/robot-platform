@@ -177,7 +177,11 @@ def too_good_flags(successes: int, n: int, *, hard: bool | None = None, referenc
 
 @dataclass(frozen=True)
 class SimVerdict:
-    """A sim result with the scope it is valid in. A flagged result never becomes a verdict: it is refused."""
+    """A sim result with the scope it is valid in. A flagged result never becomes a verdict: it is refused.
+
+    Building one, whether ``issue_verdict`` does it or a saved verdict is rebuilt, runs the same checks: the too-good
+    check is re-run from the stored counts, hardness and reference rate, and the scope is re-derived. Stored flags or a
+    stored scope that disagree with them are refused, never trusted."""
 
     decision: str
     required_level: str
@@ -191,6 +195,8 @@ class SimVerdict:
     n: int
     flags: tuple[str, ...] = ()
     scope: str = field(default="")
+    hard: bool | None = None  # what the too-good check was run with, kept so a rebuild runs it again
+    reference_rate: float | None = None
 
     def __post_init__(self) -> None:
         """A verdict cannot claim more than its own fields allow: the decision's level, a twin level at or above it,
@@ -214,12 +220,23 @@ class SimVerdict:
                                  f"this verdict lists {self.gates_passed!r}")
         if _name(self.task) is None:
             raise VerdictRefused(f"a verdict names the task it was earned on, got {self.task!r}")
-        successes, n, _ = check_result(self.successes, self.n)
+        successes, n, rate = check_result(self.successes, self.n, self.hard, self.reference_rate)
         for f, v in (("twin_of", _name(self.twin_of)), ("task", _name(self.task)), ("successes", successes), ("n", n),
-                     ("gates_passed", tuple(self.gates_passed))):
+                     ("gates_passed", tuple(self.gates_passed)), ("reference_rate", rate)):
             object.__setattr__(self, f, v)  # stripped names and plain Python numbers
-        if self.flags:
-            raise TooGoodToBeTrue(f"a flagged result is not a verdict ({', '.join(self.flags)})")
+        flags = too_good_flags(successes, n, hard=self.hard, reference_rate=rate)
+        if flags:
+            raise TooGoodToBeTrue(f"{successes}/{n} on {self.task} looks too good to be true ({', '.join(flags)}); "
+                                  "state the task's hardness and a real reference rate, and have a person look")
+        if not isinstance(self.flags, (tuple, list)) or tuple(self.flags):
+            raise VerdictRefused(f"stored flags {self.flags!r} do not match the result, which raises none")
+        object.__setattr__(self, "flags", ())
+        scope = (f"valid for {self.decision} on {self.task} at {self.twin_level} (twin of {self.twin_of}, scene "
+                 f"{self.scene_digest[:12]}, gates {', '.join(self.gates_passed) or 'none'}), "
+                 f"{successes}/{n} trials; not valid for promotion or any decision above {self.twin_level}")
+        if self.scope not in ("", scope):
+            raise VerdictRefused(f"stored scope {self.scope!r} does not match the verdict's fields")
+        object.__setattr__(self, "scope", scope)
 
     @property
     def rate(self) -> float:
@@ -233,7 +250,21 @@ class SimVerdict:
         return {"decision": self.decision, "required_level": self.required_level, "twin_id": self.twin_id,
                 "twin_of": self.twin_of, "twin_level": self.twin_level, "scene_digest": self.scene_digest,
                 "gates_passed": list(self.gates_passed), "task": self.task, "successes": self.successes, "n": self.n,
-                "rate": self.rate, "flags": list(self.flags), "accepted": self.accepted, "scope": self.scope}
+                "rate": self.rate, "flags": list(self.flags), "accepted": self.accepted, "scope": self.scope,
+                "hard": self.hard, "reference_rate": self.reference_rate}
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "SimVerdict":
+        """Rebuild a saved verdict (``to_dict``). It goes through the same checks as issuing; the derived ``rate`` and
+        ``accepted`` must match what the stored numbers give."""
+        body = {k: v for k, v in d.items() if k not in ("rate", "accepted")}
+        try:
+            v = cls(**body)
+        except TypeError as e:
+            raise VerdictRefused(f"not a saved verdict ({e})") from None
+        if d.get("rate", v.rate) != v.rate or d.get("accepted", True) is not True:
+            raise VerdictRefused(f"stored rate {d.get('rate')!r} or accepted {d.get('accepted')!r} do not match the verdict")
+        return v
 
 
 def issue_verdict(scene: Scene, state: TwinState, decision: str, *, task: str, successes: int, n: int,
@@ -251,12 +282,6 @@ def issue_verdict(scene: Scene, state: TwinState, decision: str, *, task: str, s
         raise VerdictRefused(f"{decision} needs a twin at {need} or better; this twin of {assessment.twin_of} is at "
                              f"{assessment.level_name}. Still lacking for {need}: "
                              + "; ".join(assessment.blockers.get(need, assessment.blockers.get("L1", ["a lower level first"]))))
-    flags = too_good_flags(successes, n, hard=hard, reference_rate=reference_rate)
-    if flags:
-        raise TooGoodToBeTrue(f"{successes}/{n} on {task} looks too good to be true ({', '.join(flags)}); "
-                              "state the task's hardness and a real reference rate, and have a person look")
-    scope = (f"valid for {decision} on {task} at {assessment.level} (twin of {assessment.twin_of}, scene "
-             f"{assessment.scene_digest[:12]}, gates {', '.join(assessment.gates_passed) or 'none'}), "
-             f"{successes}/{n} trials; not valid for promotion or any decision above {assessment.level}")
+    # one path: the too-good check and the scope live in SimVerdict, so issuing and rebuilding cannot diverge
     return SimVerdict(decision, need, twin_id, assessment.twin_of, assessment.level, assessment.scene_digest,
-                      assessment.gates_passed, task, successes, n, flags, scope)
+                      assessment.gates_passed, task, successes, n, hard=hard, reference_rate=reference_rate)

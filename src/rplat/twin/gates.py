@@ -31,7 +31,7 @@ from typing import Any
 
 import numpy as np
 
-from rplat.twin._num import finite, is_number, whole
+from rplat.twin._num import MAX_EXACT_INT, finite, is_number, whole
 from rplat.twin.scene import Scene, base_shapes, check_value
 
 __all__ = ["GATES", "GateError", "GateOrderError", "GateResult", "TwinState", "geometry_gate", "contact_gate", "image_gate",
@@ -185,7 +185,11 @@ def _strict(x: Any, what: str) -> None:
     inside lists and NumPy object arrays, is refused before anything converts it (``np.asarray([False, 0])`` is an
     int array, ``np.asarray("NaN", dtype=float)`` a NaN)."""
     if isinstance(x, np.ndarray):
-        if x.dtype.kind in "iuf":
+        if x.dtype.kind == "f":
+            return
+        if x.dtype.kind in "iu":
+            if x.size and (int(x.max()) > MAX_EXACT_INT or int(x.min()) < -MAX_EXACT_INT):
+                raise GateError(f"{what}: integers beyond 2**53 cannot be compared exactly as floats")
             return
         if x.dtype.kind != "O":
             raise GateError(f"{what}: must be numbers, got {x.dtype}")
@@ -282,12 +286,15 @@ def _pixels(img: Any, view: str) -> np.ndarray:
     if isinstance(img, np.ndarray):
         if img.dtype.kind not in "uif":
             raise GateError(f"view {view!r}: pixels must be numbers, got {img.dtype}")
-        return img
-    _strict(img, f"view {view!r}")
-    try:
-        return np.asarray(img)
-    except (ValueError, TypeError) as e:
-        raise GateError(f"view {view!r}: not an image ({e})") from None
+        a = img
+    else:
+        _strict(img, f"view {view!r}")
+        try:
+            a = np.asarray(img)
+        except (ValueError, TypeError) as e:
+            raise GateError(f"view {view!r}: not an image ({e})") from None
+    # byte order is storage, not depth: a big-endian uint16 (">u2") is the same 16-bit image
+    return a.astype(a.dtype.newbyteorder("="), copy=False)
 
 
 def _unit(a: np.ndarray, view: str) -> np.ndarray:
