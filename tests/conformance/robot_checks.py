@@ -2,6 +2,7 @@
 import numpy as np
 from harness import assert_may_move
 
+from rplat.safety.conformance import fake_act
 from rplat.slots import EquipmentProfile, Observation
 
 
@@ -20,6 +21,6 @@ def check_robot_basics(robot, may_move: bool) -> None:
     assert_may_move(robot)
     lo, hi = np.asarray(eq.lo), np.asarray(eq.hi)
     target = np.clip(q + 0.01 * (hi - lo), lo, hi)
-    robot.act(target)
+    fake_act(robot, target)
     after = np.asarray(robot.observe().joints, dtype=float)
     assert after.shape == (eq.dof,) and np.all(np.isfinite(after))

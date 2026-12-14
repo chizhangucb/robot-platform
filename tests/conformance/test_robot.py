@@ -4,6 +4,7 @@ import pytest
 from harness import assert_may_move, lacks, may_move, needs, needs_motion, slot_targets
 from robot_checks import check_robot_basics
 
+from rplat.safety.conformance import fake_act, fake_set_torque
 from rplat.slots import Unsupported
 
 pytestmark = slot_targets("robot")
@@ -49,7 +50,7 @@ def test_act_refuses_a_wrong_shape_or_non_finite_target(robot):
     dof = robot.equipment().dof
     for bad in (np.zeros(dof + 1), np.zeros(max(dof - 1, 0)), np.full(dof, np.nan), np.full(dof, np.inf)):
         with pytest.raises(ValueError):
-            robot.act(bad)
+            fake_act(robot, bad)
 
 
 def test_reset_scene(robot):
@@ -64,6 +65,18 @@ def test_success_signal(robot):
     assert isinstance(robot.task_success(), bool)
 
 
+def test_torque_control(robot):
+    needs(robot, "torque_control")
+    needs_motion(robot)
+    assert_may_move(robot)
+    q = np.asarray(robot.observe().joints, dtype=float)
+    fake_set_torque(robot, False)
+    with pytest.raises(RuntimeError):
+        fake_act(robot, q)  # torque off: the arm does not move
+    fake_set_torque(robot, True)
+    fake_act(robot, q)
+
+
 def test_ee_pose(robot):
     needs(robot, "ee_pose")
     arm = robot.equipment().arms[0]
@@ -75,6 +88,7 @@ def test_ee_pose(robot):
     ("reset_scene", lambda r: r.reset(None)),
     ("success_signal", lambda r: r.task_success()),
     ("ee_pose", lambda r: r.solve_ik("x", (0.0,) * 7)),
+    ("torque_control", lambda r: fake_set_torque(r, True)),
 ])
 def test_undeclared_capabilities_are_refused(robot, cap, call):
     lacks(robot, cap)

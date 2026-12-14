@@ -1,0 +1,58 @@
+"""Start tokens: proof that a person at the station gave the start (ADR 0005). Single use and expiring."""
+from __future__ import annotations
+
+import threading
+
+from rplat.schema import StartToken
+
+#: a token is good for a short window only: a start given now is not a start for tomorrow
+MAX_TOKEN_LIFETIME_NS = 120 * 1_000_000_000
+
+
+class TokenLedger:
+    """Which start tokens are spent. One per process by default (``LEDGER``), so a token starts motion once
+    even across several System 0 objects. Across processes a token is still bounded by its short expiry."""
+
+    def __init__(self) -> None:
+        self._used: set[str] = set()
+        self._lock = threading.Lock()
+
+    def is_used(self, token_id: str) -> bool:
+        return token_id in self._used
+
+    def consume(self, token_id: str) -> bool:
+        """Mark it spent. False when it already was."""
+        with self._lock:
+            if token_id in self._used:
+                return False
+            self._used.add(token_id)
+            return True
+
+
+LEDGER = TokenLedger()
+
+
+def token_problems(token: object, *, station_id: str | None, now_ns: int, ledger: TokenLedger,
+                   workspace_id: str | None = None, session_id: str | None = None) -> list[str]:
+    """Why ``token`` cannot start motion now, or [] when it can. Spends nothing."""
+    if not isinstance(token, StartToken):
+        return [f"start token must be a StartToken record, got {type(token).__name__}"]
+    out = []
+    if station_id is None:
+        out.append("no station id to check the start token against")
+    elif token.station_id != station_id:
+        out.append(f"start token is for station {token.station_id}, not {station_id}")
+    if workspace_id is not None and token.workspace_id != workspace_id:
+        out.append(f"start token is for workspace {token.workspace_id}, not {workspace_id}")
+    if session_id is not None and token.session_id is not None and token.session_id != session_id:
+        out.append(f"start token is for session {token.session_id}, not {session_id}")
+    if token.expires_at_ns - token.issued_at_ns > MAX_TOKEN_LIFETIME_NS:
+        out.append(f"start token lives {(token.expires_at_ns - token.issued_at_ns) / 1e9:.0f} s, "
+                   f"more than {MAX_TOKEN_LIFETIME_NS / 1e9:.0f} s")
+    if now_ns < token.issued_at_ns:
+        out.append("start token is issued in the future")
+    if now_ns >= token.expires_at_ns:
+        out.append("start token has expired")
+    if ledger.is_used(token.id):
+        out.append("start token was already used")
+    return out

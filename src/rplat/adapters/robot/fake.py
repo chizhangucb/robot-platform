@@ -20,7 +20,7 @@ def fake_equipment(role: str = "follower") -> EquipmentProfile:
 class FakeArm(Robot):
     """The arm itself, unregistered: the fake simulator and renderer build their own."""
 
-    CAPABILITIES = frozenset({"reset_scene", "success_signal"})
+    CAPABILITIES = frozenset({"reset_scene", "success_signal", "torque_control"})
     FAKE = True
 
     def __init__(self, role: str = "follower"):
@@ -33,6 +33,7 @@ class FakeArm(Robot):
         self.ticks = 0
         self.scene: Any = None
         self.sent: list[Any] = []
+        self.torque_on = True
 
     def equipment(self) -> EquipmentProfile:
         return self._eq
@@ -48,6 +49,8 @@ class FakeArm(Robot):
 
         if not self.connected:
             raise RuntimeError("robot is not connected")
+        if not self.torque_on:
+            raise RuntimeError("torque is off: the arm does not move")
         t = np.asarray(target, dtype=float)
         if t.shape != (self._eq.dof,):
             raise ValueError(f"target has shape {t.shape}, this robot takes ({self._eq.dof},)")
@@ -65,6 +68,11 @@ class FakeArm(Robot):
         t = self._target(action)
         self.sent.append(t.copy())
         self.q = t.copy()
+
+    def set_torque(self, on: bool) -> None:
+        if not self.connected:
+            raise RuntimeError("robot is not connected")
+        self.torque_on = bool(on)
 
     def devices(self) -> list[dict[str, Any]]:
         arm = self._eq.arms[0]

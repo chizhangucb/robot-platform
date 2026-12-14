@@ -4,7 +4,7 @@ from __future__ import annotations
 import abc
 import math
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any
 
 from rplat.slots.base import Adapter, motor_write
 
@@ -113,18 +113,18 @@ class Robot(Adapter, abc.ABC):
     Motor writes go only through the methods marked ``@motor_write``; no other method may move or power a motor.
     """
 
-    KNOWN_CAPABILITIES = frozenset({"reset_scene", "success_signal", "ee_pose"})
+    KNOWN_CAPABILITIES = frozenset({"reset_scene", "success_signal", "ee_pose", "torque_control"})
     CAPABILITY_METHODS = {
         "reset_scene": ("reset",),
         "success_signal": ("task_success",),
         "ee_pose": ("solve_ik",),
+        "torque_control": ("set_torque",),
     }
-    REQUIRED_METHODS: ClassVar[tuple[str, ...]] = ("equipment",)
     joint_names: list[str]
 
+    @abc.abstractmethod
     def equipment(self) -> EquipmentProfile:
-        """Arms, joints, limits, command forms, rates and serials. Every registered robot adapter states it."""
-        raise NotImplementedError(f"{type(self).__name__} states no equipment profile")
+        """Arms, joints, limits, command forms, rates and serials. Every robot adapter states it."""
 
     @abc.abstractmethod
     def connect(self) -> None: ...
@@ -152,6 +152,11 @@ class Robot(Adapter, abc.ABC):
     def solve_ik(self, arm: str, pose: tuple[float, ...]) -> tuple[float, ...]:
         """Joint targets for an end-effector pose (meters plus quat_wxyz, ADR 0008). Capability ``ee_pose``."""
         raise self._unsupported("ee_pose")
+    @motor_write
+    def set_torque(self, on: bool) -> None:
+        """Power the arm's motors on or off. With torque off, ``act`` raises RuntimeError. Capability
+        ``torque_control``. Only rplat.safety calls this, and turns torque off only at a verified safe pose."""
+        raise self._unsupported("torque_control")
 
 
 # ---------------------------------------------------------------- sensors
