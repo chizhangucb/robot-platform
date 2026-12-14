@@ -27,7 +27,7 @@ Cloudflare cannot hard-cap R2 spend, so the platform does it.
 ## Commands
 
 - `rplat storage status [--json]`: used, cap, percent, largest top-level prefixes.
-- `rplat storage check [--dry-run] [--json]`: lists the real bucket and makes the recorded usage match. Run it when nothing is writing; a write landing mid-check can be missed until the next one. Run it after anyone writes to the bucket outside the platform, and after a crash or a "could not give back reserved bytes" log line.
+- `rplat storage check [--dry-run] [--force] [--json]`: lists the real bucket and makes the recorded usage match. Safe while writers are active: a key with an upload in flight, or reserved or written after the listing began, is never lowered. Run it after anyone writes to the bucket outside the platform. A process that crashed mid-upload leaves its reservation counted (the safe side); once nothing is writing, `--force` lets the listing win and clears it.
 - `rplat storage lifecycle [--apply]`: shows, or sets, rules that expire `tmp/` and `conformance-test/` after 1 day. Other rules on the bucket are kept. Needs an S3-compatible blob adapter and a key allowed to edit bucket lifecycle.
 
 ## Lifecycle rule on R2

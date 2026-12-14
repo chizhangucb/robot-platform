@@ -36,9 +36,11 @@ def register(app: typer.Typer) -> None:
 
     @grp.command("check")
     def check(ctx: typer.Context, as_json: bool = JsonOption,
-              dry_run: bool = typer.Option(False, "--dry-run", help="Report drift without correcting it.")) -> None:
-        """List the real bucket and make the recorded usage match it. Run when nothing is writing."""
-        r = _platform().blob.reconcile(apply=not dry_run)
+              dry_run: bool = typer.Option(False, "--dry-run", help="Report drift without correcting it."),
+              force: bool = typer.Option(False, "--force", help="Let the listing win over uploads in flight "
+                                         "(clears reservations a crashed process left). Only when nothing is writing.")) -> None:
+        """List the real bucket and make the recorded usage match it. Safe while writers are active."""
+        r = _platform().blob.reconcile(apply=not dry_run, force=force)
         d = r["drift"]
         text = (f"real {_human(r['real_bytes'])} in {r['objects']} objects; recorded was "
                 f"{_human(r['ledger_bytes_before'])} (drift {r['drift_bytes']:+d} B); "

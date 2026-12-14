@@ -32,4 +32,4 @@ class FakeBlobStore(BlobStore):
         self._data.pop(check_key(key), None)
 
     def sizes(self, prefix: str = "") -> dict[str, int]:
-        return {k: len(v) for k, v in sorted(self._data.items()) if k.startswith(prefix)}
+        return {k: len(v) for k, v in sorted(list(self._data.items())) if k.startswith(prefix)}

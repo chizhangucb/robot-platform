@@ -110,6 +110,27 @@ def row_release(row: Row) -> Row | None:
     return Row(None, row.held, row.inflight) if row.inflight else None
 
 
+def merge_listing(rows: dict[str, Row], gens: dict[str, int], real: dict[str, int], since: int,
+                  force: bool = False) -> dict[str, Row]:
+    """The rows after applying a bucket listing taken when the store's generation was ``since``.
+
+    A key with an upload in flight, or changed after the listing started, is never lowered: the larger of the
+    ledger and the listing is kept. Every other key becomes what the listing says; keys only in the ledger go.
+    ``force`` skips the protection: the listing wins (for reservations a crashed process left behind).
+    """
+    out: dict[str, Row] = {}
+    for k, row in rows.items():
+        if not force and (row.inflight > 0 or gens.get(k, 0) > since):
+            seen = real.get(k, 0)
+            size = row.size if row.size is not None and row.size >= seen else (seen if k in real else row.size)
+            out[k] = Row(size, max(row.held, seen, size or 0), row.inflight)
+        elif k in real:
+            out[k] = Row(real[k], real[k], 0)
+    for k, n in real.items():
+        out.setdefault(k, Row(n, n, 0))
+    return out
+
+
 class UsageLedger:
     """What a meta store keeps for the quota of ONE blob store: its total plus one row per key."""
 
@@ -139,8 +160,17 @@ class UsageLedger:
     def by_prefix(self) -> dict[str, int]:
         raise NotImplementedError
 
-    def replace(self, sizes: dict[str, int]) -> None:
-        """Make this store's rows equal ``sizes`` (a real listing). Other stores are untouched."""
+    def generation(self) -> int:
+        """A counter that rises on every change to this store. Read it before taking a bucket listing."""
+        raise NotImplementedError
+
+    def replace(self, sizes: dict[str, int], since: int, force: bool = False) -> None:
+        """Apply a real listing taken when ``generation()`` was ``since`` (see ``merge_listing``). Only this
+        store's rows change, and nothing reserved or written since the listing began is lowered."""
+        raise NotImplementedError
+
+    def audit(self) -> tuple[int, int]:
+        """(the total, the sum of every row's held bytes): equal unless the ledger is corrupt."""
         raise NotImplementedError
 
     def sizes(self) -> dict[str, int]:
@@ -154,10 +184,14 @@ class MemoryLedger(UsageLedger):
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._rows: dict[str, Row] = {}
+        self._gens: dict[str, int] = {}
+        self._gen = 0
         self._total = 0
 
     def _set(self, key: str, new: Row | None) -> None:
         old = self._rows.get(key)
+        self._gen += 1
+        self._gens[key] = self._gen
         self._total = max(0, self._total + (new.held if new else 0) - (old.held if old else 0))
         if new is None:
             self._rows.pop(key, None)
@@ -209,10 +243,21 @@ class MemoryLedger(UsageLedger):
                 out[prefix_of(k)] = out.get(prefix_of(k), 0) + row.held
             return out
 
-    def replace(self, sizes: dict[str, int]) -> None:
+    def generation(self) -> int:
         with self._lock:
-            self._rows = {k: Row(n, n, 0) for k, n in sizes.items()}
-            self._total = sum(sizes.values())
+            return self._gen
+
+    def replace(self, sizes: dict[str, int], since: int, force: bool = False) -> None:
+        with self._lock:
+            self._rows = merge_listing(self._rows, self._gens, sizes, since, force)
+            self._gen += 1
+            self._gens = {k: self._gens.get(k, 0) if k in self._gens and self._gens[k] > since else self._gen
+                          for k in self._rows}
+            self._total = sum(r.held for r in self._rows.values())
+
+    def audit(self) -> tuple[int, int]:
+        with self._lock:
+            return self._total, sum(r.held for r in self._rows.values())
 
     def sizes(self) -> dict[str, int]:
         with self._lock:
@@ -351,12 +396,14 @@ def _make_class(inner_cls: type) -> type:
                     "warn_at_percent": None if self.cap is None else round(100 * self.warn_fraction, 1),
                     "largest_prefixes": [{"prefix": p, "bytes": n} for p, n in by]}
 
-        def reconcile(self, apply: bool = True) -> dict[str, Any]:
+        def reconcile(self, apply: bool = True, force: bool = False) -> dict[str, Any]:
             """Compare this store's ledger with a real listing. With ``apply`` the ledger is made to match it.
 
-            Only this store's rows change. Run when nothing is writing: a write that lands between the listing and
-            the correction can be lost from the count until the next check.
+            Only this store's rows change, and a key reserved, written or in flight since the listing began is never
+            lowered by it, so it is safe to run while writers are active. ``force`` lets the listing win even over
+            those (clears reservations a crashed process left; only when nothing is writing).
             """
+            since = self._ledger.generation()  # before the listing: later changes are never lowered by it
             real = self._inner.sizes()
             ledger = self._ledger.sizes()
             before = self._ledger.used()
@@ -367,7 +414,7 @@ def _make_class(inner_cls: type) -> type:
                 "size_differs": sorted(k for k in real if k in ledger and real[k] != ledger[k]),
             }
             if apply:
-                self._ledger.replace(real)
+                self._ledger.replace(real, since, force)
             return {"store": self.store_id(), "ledger_bytes_before": before, "real_bytes": real_total,
                     "drift_bytes": real_total - before, "objects": len(real), "drift": drift, "corrected": apply,
                     "cap_bytes": self.cap}

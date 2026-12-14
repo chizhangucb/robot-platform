@@ -350,7 +350,8 @@ def test_eight_processes_overwriting_one_key_do_not_drift(tmp_path):
     inner = FakeBlobStore()
     inner.store_id = lambda: "shared"
     ledger = SQLiteStore(db).usage_ledger("shared")
-    assert ledger.used() == sum(ledger.sizes().values()), "total and per-key sizes drifted apart"
+    assert ledger.audit()[0] == ledger.audit()[1], "total and the sum of rows drifted apart"
+    assert ledger.used() == sum(ledger.sizes().values())
     assert ledger.used() in (10, 400_000)
 
 
@@ -492,5 +493,66 @@ def test_crash_between_reserve_and_upload_is_fixed_by_reconcile(tmp_path):
     assert subprocess.run([sys.executable, "-c", code, db, inner.store_id()]).returncode == 9
     with pytest.raises(QuotaExceeded):
         q.put("new", b"x" * 20)  # the leaked reservation blocks writes (the safe side) ...
-    assert q.reconcile()["real_bytes"] == 0 and q.status()["used_bytes"] == 0  # ... until a check
+    q.reconcile()
+    assert q.status()["used_bytes"] == 90  # a plain check never lowers a reservation (it may be a live upload)
+    assert q.reconcile(force=True)["real_bytes"] == 0 and q.status()["used_bytes"] == 0  # --force clears it
     q.put("new", b"x" * 20)
+
+
+def test_reconcile_never_lowers_a_key_with_an_upload_in_flight(s3, tmp_path):
+    q = wrap(s3, SQLiteStore(str(tmp_path / "m.sqlite")), cap=100)
+    q._ledger.reserve("k", 90, 100)  # reserved, upload not finished
+    r = q.reconcile()
+    assert r["real_bytes"] == 0 and q.status()["used_bytes"] == 90
+    s3.put("k", b"x" * 180)  # the upload lands (around the layer, bigger than reserved)
+    q.reconcile()
+    assert q.status()["used_bytes"] == 180  # raised to what is real, never lowered
+    with pytest.raises(QuotaExceeded):
+        q.put("other", b"x" * 1)
+    assert q._ledger.audit()[0] == q._ledger.audit()[1]
+
+
+@pytest.mark.parametrize("meta_cls", ["sqlite", "fake"])
+def test_reconcile_with_a_stale_listing_does_not_undercount_a_newer_write(s3, tmp_path, meta_cls):
+    meta = SQLiteStore(str(tmp_path / "m.sqlite")) if meta_cls == "sqlite" else FakeMetaStore()
+    q = wrap(s3, meta, cap=100)
+    writer = wrap(s3, meta, cap=100)  # another writer on the same store
+    real_sizes = s3.sizes
+
+    def stale_listing(prefix=""):
+        listing = real_sizes(prefix)  # taken now ...
+        writer.put("late", b"x" * 90)  # ... and a write lands before the correction is applied
+        return listing
+
+    s3.sizes = stale_listing
+    q.reconcile()
+    s3.sizes = real_sizes
+    assert q.status()["used_bytes"] == 90 and q._ledger.sizes() == {"late": 90}
+    with pytest.raises(QuotaExceeded):
+        q.put("more", b"x" * 20)
+    q.reconcile()  # a fresh listing now sees it
+    assert q.status()["used_bytes"] == 90
+    assert q._ledger.audit()[0] == q._ledger.audit()[1]
+
+
+def test_reconcile_while_writers_are_active_keeps_total_equal_to_rows(tmp_path):
+    inner = FakeBlobStore()
+    q = wrap(inner, SQLiteStore(str(tmp_path / "m.sqlite")), cap=10**9)
+    stop = threading.Event()
+
+    def writer(i):
+        n = 0
+        while not stop.is_set():
+            q.put(f"w{i}/{n % 5}", b"x" * (10 + n % 7))
+            n += 1
+
+    ts = [threading.Thread(target=writer, args=(i,), daemon=True) for i in range(4)]
+    [t.start() for t in ts]
+    try:
+        for _ in range(15):
+            q.reconcile()
+    finally:
+        stop.set()
+        [t.join(30) for t in ts]
+    q.reconcile()
+    assert q._ledger.audit()[0] == q._ledger.audit()[1] == sum(inner.sizes().values())
