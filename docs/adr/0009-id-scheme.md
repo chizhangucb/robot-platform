@@ -4,7 +4,7 @@ Every record id is a type prefix, an underscore, and 16 characters drawn at rand
 
 Today `rplat.schema.new_id(prefix)` returns `prefix + "_" + secrets.token_hex(6)`: 12 hex characters (48 bits), any prefix string, no check. F06 replaces it. There is no stored data to migrate.
 
-Starting prefixes (F06 owns the full table): `ws` workspace, `mem` member, `site` site, `sta` station, `snap` station snapshot, `tpl` template, `task` task, `ses` session, `ep` episode, `ds` dataset revision, `ck` checkpoint, `job` training job, `pc` policy call, `tp` trial plan, `tr` trial, `cmp` comparison, `pro` promotion, `rnd` round, `ro` rollout, `exp` experiment, `ev` event.
+Starting prefixes (F06 owns the full table): `ws` workspace, `mem` member, `site` site, `sta` station, `snap` station snapshot, `tpl` template, `task` task, `ses` session, `ep` episode, `ds` dataset revision, `ck` checkpoint, `ns` norm stats, `job` training job, `pc` policy call, `tp` trial plan, `tr` trial, `cmp` comparison, `pro` promotion, `rnd` round, `ro` rollout, `exp` experiment, `ev` event.
 
 ## Considered Options
 
