@@ -697,9 +697,8 @@ class Index:
             self._commit({"label": [*snap["label"], new]})
 
     def license_row(self, episode_id: str) -> dict[str, Any] | None:
-        """The latest ``license`` label row of an episode, None when it has none."""
-        rows = [x for x in self.rows("label") if x["episode_id"] == episode_id and x["key"] == "license"]
-        return max(rows, key=lambda x: x["time_ns"]) if rows else None
+        """The ``license`` label row that decides an episode's licence (``latest_license_row``), None when none."""
+        return latest_license_row(self.rows("label"), episode_id)
 
     def set_outcome(self, episode_id: str, outcome: str, *, member_id: str | None = None,
                     judge_id: str | None = None) -> None:
@@ -854,6 +853,14 @@ def _committed_imports(builts: Sequence[Built], raw: Path, published: set[str]
 # ---------------------------------------------------------------- what `rplat session show` prints
 
 
+def latest_license_row(labels: Sequence[dict[str, Any]], episode_id: str) -> dict[str, Any] | None:
+    """The one ``license`` row that decides an episode's licence: the latest by time, and among rows at the same
+    time the last in the table. Every reader (``_decided``, the export check) takes it from here."""
+    rows = sorted((x for x in labels if x["episode_id"] == episode_id and x["key"] == "license"),
+                  key=lambda x: x["time_ns"])  # stable: table order breaks a tie
+    return rows[-1] if rows else None
+
+
 def _decided(ep: Episode, labels: Sequence[dict[str, Any]]) -> Episode:
     """``ep`` with its label rows laid over it: the latest of each single label, every multi label added."""
     mine = sorted((x for x in labels if x["episode_id"] == ep.id), key=lambda x: x["time_ns"])
@@ -868,13 +875,13 @@ def _decided(ep: Episode, labels: Sequence[dict[str, Any]]) -> Episode:
         vals = [x["value"] for x in mine if x["key"] == key]
         if vals:
             update[field_] = tuple(dict.fromkeys([*getattr(ep, field_), *vals]))
-    rows = [x for x in mine if x["key"] == "license"]
-    if rows and clean_license(rows[-1]["value"]) is not None and rows[-1].get("member_id"):
-        # a person named the licence (add_label checked the member): it replaces the claimed one, marks go
+    last = latest_license_row(labels, ep.id)
+    if last is not None and clean_license(last["value"]) is not None and last.get("member_id"):
+        # a person named the licence (the export checks add_label recorded it): it replaces the claim, marks go
         update["rights"] = ep.rights.model_copy(update={
-            "license": rows[-1]["value"].strip(),
+            "license": last["value"].strip(),
             "restrictions": tuple(r for r in ep.rights.restrictions if r not in (LICENSE_UNKNOWN, LICENSE_CONFLICT))})
-    elif rows:  # the latest licence row is not a person's clear decision (written past add_label): unknown
+    elif last is not None:  # the latest licence row is not a person's clear decision (written past add_label): unknown
         update["rights"] = ep.rights.model_copy(update={
             "license": None, "restrictions": tuple(dict.fromkeys([*ep.rights.restrictions, LICENSE_UNKNOWN]))})
     if exports_blocked(ep.model_copy(update=update) if update else ep):

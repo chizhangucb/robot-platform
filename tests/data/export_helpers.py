@@ -30,7 +30,8 @@ def decide_license(index, meta, episode_id: str, license: str) -> None:
     index.add_label(episode_id, "license", license, member_id=admin_of(meta, ws), meta=meta)
 
 
-def side_door_license(index, episode_id: str, value: str, member_id: str | None = None) -> None:
+def side_door_license(index, episode_id: str, value: str, member_id: str | None = None,
+                      time_ns: int | None = None) -> None:
     """A ``license`` row written straight into the index's label table, past ``add_label`` and its checks: what an
     older writer, a hand edit or a bug could leave. Readers must not trust it more than its marks allow."""
     import time
@@ -40,7 +41,8 @@ def side_door_license(index, episode_id: str, value: str, member_id: str | None 
         row = next(r for r in snap["episode"] if r["episode_id"] == episode_id)
         index._commit({"label": [*snap["label"], {"workspace_id": row["workspace_id"], "session_id": row["session_id"],
                                                    "episode_id": episode_id, "key": "license", "value": value,
-                                                   "member_id": member_id, "time_ns": time.time_ns()}]})
+                                                   "member_id": member_id,
+                                                   "time_ns": time.time_ns() if time_ns is None else time_ns}]})
 
 
 def allow(world: World, ids, formats=ALL, member: str | None = None, license: str | None = "internal") -> None:

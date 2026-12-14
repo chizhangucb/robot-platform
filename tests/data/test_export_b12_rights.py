@@ -87,3 +87,29 @@ def test_a_licence_row_with_a_member_written_past_add_label_is_not_a_decision(wo
     assert not (tmp_path / "out").exists()
     allow(world, ids[:1], formats=())  # an Admin decides through add_label: exportable again
     assert export_decision(world.ds, ids[0], "lerobot")["allowed"]
+
+
+@pytest.mark.parametrize("order", ["forged_last", "real_last"])
+def test_the_export_check_and_the_episode_agree_on_which_licence_row_is_latest(world, tmp_path, order):
+    """Grok pass on db1c28f: rows at the same time_ns. The episode read the last one, the export check the first."""
+    import time
+
+    from export_helpers import decide_license
+
+    rev, ids = revision(world, pattern_specs(1))
+    t = time.time_ns()
+    meta = world.platform.meta
+    if order == "forged_last":
+        world.index.add_label(ids[0], "license", "internal", member_id=admin_of(meta, world.ws), meta=meta, time_ns=t)
+        side_door_license(world.index, ids[0], "apache-2.0", member_id="mem_0000000000000000", time_ns=t)
+    else:
+        side_door_license(world.index, ids[0], "apache-2.0", member_id="mem_0000000000000000", time_ns=t)
+        world.index.add_label(ids[0], "license", "internal", member_id=admin_of(meta, world.ws), meta=meta, time_ns=t)
+    world.ds.refresh()
+    d = export_decision(world.ds, ids[0], "lerobot")
+    lic = world.index.episode(ids[0]).rights.license
+    if order == "forged_last":
+        assert lic == "apache-2.0" and not d["allowed"] and "no recorded decision" in d["reason"]
+    else:
+        assert lic == "internal" and d["allowed"], d["reason"]
+    assert decide_license  # the helper the C05 tests use records the same way
