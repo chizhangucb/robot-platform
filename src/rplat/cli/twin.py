@@ -3,11 +3,15 @@
   rplat twin build sim6                       write scene.yaml (every value with a source) and record an L1 twin
   rplat twin status sim6                      level, gates passed, what the twin may and may not decide
   rplat twin gate sim6 geometry -e ev.json    run an evidence gate (geometry, contact, image, in that order)
+  rplat twin measure sim6 file.json           write measured values (source: measured) into the scene
+  rplat twin standin sim6 --out DIR           write the stand-in real station's public measurements (for the live proof)
+  rplat twin calibrate sim6                   fit the twin's mass and friction to a stand-in real sim, report the residual
   rplat twin decide sim6 contact_outcome      exit 1 when the twin's level is too low for that decision
 """
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import typer
@@ -126,6 +130,60 @@ class _Twin:
         return rec
 
 
+BASE_SCENE = "sysid_base_scene.yaml"  # the scene a saved fit was made on, kept so its applied scene can be recomputed
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` whole or not at all: a temp file next to it, then one rename."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _check_sysid_evidence(t: _Twin, scene, ev: dict) -> str:
+    """Where contact evidence comes from, or GateError. Evidence with neither ``scene_digest`` nor ``run_id`` is the
+    caller's own (hand-written predictions and observations): judged as given, as B08 decided, and recorded as
+    ``hand-written`` so status never shows it as calibration. Evidence with exactly one of the two is refused.
+
+    Evidence naming both is checked against what calibrate saved next to the scene, never against its own claims: the
+    saved fit must be the one it names and usable; the current scene must be what that fit made of the saved base scene
+    (the fitted values, their ``identified`` source naming the run, and nothing else changed: recomputed, so a
+    relabelled digest in the evidence buys nothing); the simulator, asked again on the current scene, must run the
+    physics the fit's trials ran; and the numbers and tolerance must be the fit's. Returns ``sysid:<run id>``."""
+    from rplat.adapters.robot import _sim6_trials as real
+    from rplat.twin import sysid
+    from rplat.twin.gates import HAND_WRITTEN, GateError
+    from rplat.twin.scene import Scene, SceneError
+
+    if "scene_digest" not in ev and "run_id" not in ev:
+        return HAND_WRITTEN
+    if not isinstance(ev.get("scene_digest"), str) or not isinstance(ev.get("run_id"), str):
+        raise GateError("calibration evidence must name both scene_digest and run_id")
+    if ev["scene_digest"] != scene.digest():
+        raise GateError(f"stale contact evidence: computed on scene {ev['scene_digest'][:12]}, the scene is now "
+                        f"{scene.digest()[:12]}; run `rplat twin calibrate {t.name}` again")
+    try:
+        saved = sysid.SysIdResult.from_json((t.dir / "sysid.json").read_text(encoding="utf-8"))
+        base = Scene.load(t.dir / BASE_SCENE)
+    except (OSError, sysid.SysIdError, SceneError) as e:
+        raise GateError(f"no usable saved fit next to the scene ({e}); run `rplat twin calibrate {t.name}`") from None
+    if saved.run_id != ev["run_id"]:
+        raise GateError(f"contact evidence is from fit {ev['run_id']}, not the saved fit {saved.run_id}")
+    if not saved.usable:
+        raise GateError(f"the saved fit {saved.run_id} is not usable: " + "; ".join(saved.blockers))
+    try:
+        sysid.check_calibrated(saved, base, scene, real.effective_config)
+    except sysid.SysIdRefused as e:
+        raise GateError(f"contact evidence from fit {saved.run_id} does not hold on this scene: {e}") from None
+    if (list(saved.heldout_predicted), list(saved.heldout_observed), saved.tolerance) != \
+            (ev.get("predicted"), ev.get("observed"), ev.get("tolerance")):
+        raise GateError("contact evidence does not hold the saved fit's held-out numbers and tolerance")
+    return f"sysid:{saved.run_id}"
+
+
 def _status(t: _Twin) -> dict:
     from rplat.twin import fidelity as fid
 
@@ -135,6 +193,7 @@ def _status(t: _Twin) -> dict:
     may = fid.may_decide(a.level)
     return {"station": t.name, "twin_id": rec.id if rec else None, "record_level": rec.fidelity_level if rec else None, "level": a.level, "scene_digest": a.scene_digest,
             "gates_passed": list(a.gates_passed), "stale_gates": list(a.stale_gates),
+            "gate_sources": {g: state.source(g) or "not recorded" for g in a.gates_passed},
             "may_decide": sorted(d for d, ok in may.items() if ok),
             "may_not_decide": {d: ("real trials" if d in fid.NEEDS_REAL_TRIALS else fid.DECISIONS[d])
                                for d, ok in may.items() if not ok},
@@ -144,7 +203,7 @@ def _status(t: _Twin) -> dict:
 def _text(s: dict) -> str:
     lines = [f"twin of {s['station']} ({s['twin_id'] or 'no record'}): level {s['level'] or 'none'}",
              f"scene {s['scene_digest'][:12]}",
-             "gates passed: " + (", ".join(s["gates_passed"]) or "none")]
+             "gates passed: " + (", ".join(f"{g} ({s['gate_sources'][g]})" for g in s["gates_passed"]) or "none")]
     if s["stale_gates"]:
         lines.append("stale gates (scene changed since): " + ", ".join(s["stale_gates"]))
     lines.append("may decide: " + (", ".join(s["may_decide"]) or "nothing"))
@@ -208,22 +267,134 @@ def register(app: typer.Typer) -> None:
             if name == "geometry":
                 res = gates.geometry_gate(scene, ev["reference"], ev["tolerance"])
             elif name == "contact":
+                source = _check_sysid_evidence(t, scene, ev)
                 res = gates.contact_gate(scene, ev["predicted"], ev["observed"], ev["tolerance"])
             else:
                 if not isinstance(ev["views"], dict) or not all(isinstance(p, dict) for p in ev["views"].values()):
                     raise gates.GateError('image evidence: "views" maps a view name to {"sim": path, "real": path}')
                 pairs = {v: (_load_png(p["sim"]), _load_png(p["real"])) for v, p in ev["views"].items()}
                 res = gates.image_gate(scene, pairs, ev["tolerance"], ev.get("required"))
-            state.record(res, scene.digest())
+            state.record(res, scene.digest(), source if name == "contact" else gates.HAND_WRITTEN)
         except (gates.GateOrderError, gates.GateError, OSError, KeyError, json.JSONDecodeError, UnicodeDecodeError) as e:
             typer.echo(f"{type(e).__name__}: {e}" if not isinstance(e, gates.GateOrderError) else str(e), err=True)
             raise typer.Exit(1) from None
         state.save(t.state_path)
         s = _status(t)
         emit({"gate": res.gate, "passed": res.passed, "metric": res.metric, "value": res.value, "tolerance": res.tolerance,
-              "n": res.n, "status": s}, wants_json(ctx, as_json), res.text() + "\n" + _text(s))
+              "n": res.n, "source": state.source(res.gate), "status": s}, wants_json(ctx, as_json),
+             res.text() + f" [evidence: {state.source(res.gate)}]\n" + _text(s))
         if not res.passed:
             raise typer.Exit(1)
+
+    @grp.command("calibrate")
+    def calibrate(ctx: typer.Context, target: str = Target, workspace: str = Workspace,
+                  trials: int = typer.Option(24, "--trials", help="Pushes to run on the real sim (a quarter are held out)."),
+                  seed: int = typer.Option(1, "--seed", help="Seed for the trials, the noise and the split."),
+                  tolerance: float = typer.Option(0.01, "--tolerance", help="Held-out rms residual allowed, meters."),
+                  noise: float = typer.Option(0.0005, "--noise", help="Reading noise on the real outcomes, meters."),
+                  restarts: int = typer.Option(3, "--restarts", help="Extra fits from random starts (the best cost wins). "
+                                               "Below 1 the run is exploration only: a fit needs 2 finished starts."),
+                  max_seconds: float = typer.Option(300.0, "--max-seconds", help="Stop and fail above this (at most 300)."),
+                  as_json: bool = JsonOption) -> None:
+        """Fit the twin's ball mass and rolling friction to a real sim whose values the twin is not told, and print how
+        far off it still is. Writes the fitted values (source: identified, sysid:<run>) and the result next to the
+        scene only when the fit is usable and the held-out residual is within the tolerance; the gates then go stale and
+        the contact evidence is written for `rplat twin gate`. Exit 1 otherwise, with the residual printed anyway."""
+        from rplat.adapters.robot import _sim6_trials as real
+        from rplat.twin import sysid
+        from rplat.twin.scene import SceneError
+
+        t = _Twin(target, workspace)
+        scene, _state = t.load()
+        specs = [sysid.ParamSpec("physics.ball.mass_kg", 0.005, 0.1),
+                 sysid.ParamSpec("physics.ball.friction", 0.001, 0.05, index=2)]
+        try:
+            tr = real.trials(trials, seed)
+            res = sysid.identify(scene, real.simulate, specs, tr, real.observe(tr, seed, noise_m=noise), seed=seed,
+                                 tolerance=tolerance, noise_floor=max(noise, 1e-6), max_seconds=max_seconds,
+                                 restarts=restarts, sim_config=real.effective_config)
+        except (sysid.SysIdError, ValueError) as e:
+            typer.echo(f"{type(e).__name__}: {e}", err=True)
+            raise typer.Exit(1) from None
+        phys = (res.sim_config or {}).get("physics", {})
+        ran = {k: phys.get(k) for k in ("physics.timestep_s", "physics.gravity_mps2")}
+        report = {"run_id": res.run_id, "usable": res.usable, "within_tolerance": res.within_tolerance,
+                  "fit_rms": res.fit_rms, "heldout_rms": res.heldout_rms, "tolerance": res.tolerance,
+                  "fitted": res.values(), "statuses": res.statuses, "blockers": list(res.blockers),
+                  "starts_ok": res.starts_ok, "scatter_n": res.scatter_n, "trials_ran_with": ran,
+                  "elapsed_s": res.elapsed_s, "written": False}
+        if res.usable and res.within_tolerance:
+            try:
+                fitted = sysid.apply(scene, res)
+                gate = sysid.contact_check(res, scene, fitted, real.effective_config)
+            except (sysid.SysIdRefused, SceneError) as e:
+                typer.echo(str(e), err=True)
+                raise typer.Exit(1) from None
+            # the scene last: until it is written, the evidence names a scene that does not exist and is refused
+            _write_atomic(t.dir / BASE_SCENE, scene.to_yaml())
+            _write_atomic(t.dir / "sysid.json", res.to_json())
+            _write_atomic(t.dir / "contact_evidence.json", json.dumps(
+                {"predicted": list(res.heldout_predicted), "observed": list(res.heldout_observed),
+                 "tolerance": res.tolerance, "scene_digest": fitted.digest(), "run_id": res.run_id}, indent=2, allow_nan=False))
+            _write_atomic(t.scene_path, fitted.to_yaml())
+            report.update(written=True, contact=gate.text())
+        text = (res.text() + f"\ntrials ran with: time step {ran['physics.timestep_s']} s, gravity "
+                f"{ran['physics.gravity_mps2']} m/s^2 (every physics value they used is under sim_config in the result)"
+                f"\nelapsed {res.elapsed_s:.1f} s")
+        if report["written"]:
+            st = _status(t)
+            missing = [g for g in ("geometry", "contact") if g not in st["gates_passed"]]
+            text += (f"\nwrote {t.scene_path} (identified values), sysid.json and contact_evidence.json in {t.dir}\n"
+                     f"{report['contact']}\n" + _text(st) + "\ngates still to run for L2, in order: " + ", ".join(missing)
+                     + f"; the contact evidence is {t.dir / 'contact_evidence.json'}")
+            report["status"] = st
+        emit(report, wants_json(ctx, as_json), text)
+        if not report["written"]:
+            raise typer.Exit(1)
+
+    @grp.command("measure")
+    def measure_cmd(ctx: typer.Context, target: str = Target,
+                    file: Path = typer.Argument(..., help="JSON: {\"ref\": \"where it came from\", \"values\": {key: number}}."),
+                    workspace: str = Workspace,
+                    tag: str = typer.Option("measured", "--tag", help="measured, scan or calibration."),
+                    as_json: bool = JsonOption) -> None:
+        """Write measured values into the scene, each with a source tag and a ref. A key is a scene key or key[i] for one
+        element of a list. A value that system ID fitted is refused; the file is applied whole or not at all. The scene's
+        digest changes, so gates recorded before are stale."""
+        from rplat.twin.gates import GateError
+        from rplat.twin.measure import MeasureError, measure
+        from rplat.twin.scene import SceneError
+
+        t = _Twin(target, workspace)
+        scene, _state = t.load()
+        try:
+            ev = _evidence(file)
+            if set(ev) != {"ref", "values"}:
+                raise MeasureError('the measurement file holds exactly "ref" and "values"')
+            new = measure(scene, ev["values"], ev["ref"], tag)
+        except (MeasureError, SceneError, GateError, OSError, json.JSONDecodeError, UnicodeDecodeError, KeyError) as e:
+            typer.echo(f"{type(e).__name__}: {e}", err=True)
+            raise typer.Exit(1) from None
+        new.save(t.scene_path)
+        s = _status(t)
+        emit({**s, "measured": len(ev["values"])}, wants_json(ctx, as_json), f"measured {len(ev['values'])} values ({tag}, {ev['ref']})\n" + _text(s))
+
+    @grp.command("standin")
+    def standin(target: str = Target, out: Path = typer.Option(..., "--out", help="Directory for the files."),
+                as_json: bool = JsonOption) -> None:
+        """Write what a person measuring the stand-in real sim6 could read off it: measurement.json (for `twin measure`)
+        and geometry.json (evidence for the geometry gate). The ball's mass and rolling friction are not in them."""
+        from rplat.adapters.robot import _sim6_trials as real
+
+        if target not in TARGETS:
+            raise typer.BadParameter(f"unknown station {target!r}; known: {', '.join(TARGETS)}", param_hint="STATION")
+        vals = real.public_measurements()
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "measurement.json").write_text(json.dumps({"ref": "standin-measurements-1", "values": vals}, indent=1, allow_nan=False),
+                                              encoding="utf-8")
+        geo = {k: v for k, v in vals.items() if k.startswith("geometry.")}
+        (out / "geometry.json").write_text(json.dumps({"reference": geo, "tolerance": 0.002}, indent=1, allow_nan=False), encoding="utf-8")
+        typer.echo(f"wrote {out / 'measurement.json'} ({len(vals)} values) and {out / 'geometry.json'} ({len(geo)} values)")
 
     @grp.command("decide")
     def decide(ctx: typer.Context, target: str = Target, decision: str = typer.Argument(..., help="What the twin is asked."),

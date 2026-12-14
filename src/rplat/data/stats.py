@@ -32,6 +32,7 @@ from rplat.data.revision import (
     canonical,
     check_revision,
     held_out_ids,
+    store_dependent,
     root_of,
     train_episode_ids,
 )
@@ -146,7 +147,7 @@ def store_stats(ds: Datasets, revision: DatasetRevision, stats: Mapping[str, Any
     ds.blob.put(key, data)
     rec = NormStats(id=ns_id, workspace_id=revision.workspace_id, dataset_revision_id=revision.id,
                     episode_ids=tuple(ids), names=tuple(art["names"]), artifact_key=key, digest=digest)
-    ds.meta.put(rec)
+    store_dependent(ds, rec, f"stats {rec.id}")
     return rec
 
 
