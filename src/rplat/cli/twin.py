@@ -16,6 +16,55 @@ from rplat.cli import JsonOption, emit, wants_json
 
 TARGETS = ("sim6",)
 
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_PALETTE = 3
+
+
+def _evidence(path: Path) -> dict:
+    """The evidence file as a JSON object. ``NaN`` and ``Infinity`` (which Python's json reads) are refused."""
+    from rplat.twin.gates import GateError
+
+    def no_constant(name: str):
+        raise GateError(f"{path}: {name} is not evidence; give finite numbers")
+
+    ev = json.loads(path.read_text(encoding="utf-8"), parse_constant=no_constant)
+    if not isinstance(ev, dict):
+        raise GateError(f"{path}: evidence must be a JSON object")
+    return ev
+
+
+def _load_png(path: str):
+    """A PNG as an array at the file's own bit depth: 8-bit as uint8, 16-bit as uint16. Pillow reads a 16-bit colour
+    PNG as 8-bit without saying so, and an 8-bit conversion clips 16-bit grey, so the depth in the file's header is
+    checked against what was read and a mismatch is refused. A palette PNG is expanded to its colours (comparing
+    palette indices would compare nothing). Other formats are refused: their depth cannot be checked here."""
+    import numpy as np
+    from PIL import Image
+
+    from rplat.twin.gates import GateError
+
+    if not isinstance(path, str) or not path:
+        raise GateError(f"image evidence: a path is a string, got {path!r}")
+    with open(path, "rb") as f:
+        head = f.read(33)
+    if len(head) < 33 or head[:8] != _PNG_SIGNATURE or head[12:16] != b"IHDR":
+        raise GateError(f"{path}: image evidence must be a PNG")
+    depth, colour = head[24], head[25]
+    try:
+        with Image.open(path) as im:
+            im.load()
+            if colour == _PNG_PALETTE:
+                a = np.asarray(im.convert("RGBA" if "transparency" in im.info else "RGB"))
+                depth = 8  # palette entries are 8-bit colours
+            else:
+                a = np.asarray(im)
+    except (OSError, ValueError, Image.DecompressionBombError) as e:
+        raise GateError(f"{path}: cannot read the image ({e})") from None
+    if a.dtype.itemsize * 8 != depth or a.dtype.kind != "u":
+        raise GateError(f"{path}: the file is {depth}-bit but reads as {a.dtype}; use 8-bit, 16-bit grey or a palette "
+                        "PNG so no pixel is clipped or rounded")
+    return a.astype(a.dtype.newbyteorder("="))
+
 
 class _Twin:
     def __init__(self, target: str, workspace: str | None):
@@ -51,10 +100,14 @@ class _Twin:
             typer.echo(f"no twin for {self.name}: run `rplat twin build {self.name}`", err=True)
             raise typer.Exit(1)
         try:
-            return Scene.load(self.scene_path), TwinState.load(self.state_path)
-        except (SceneError, GateError, json.JSONDecodeError) as e:
+            scene, state = Scene.load(self.scene_path), TwinState.load(self.state_path)
+        except (SceneError, GateError, OSError) as e:
             typer.echo(str(e), err=True)
             raise typer.Exit(1) from None
+        if scene.twin_of != self.name:
+            typer.echo(f"{self.scene_path} is a twin of {scene.twin_of!r}, not {self.name!r}", err=True)
+            raise typer.Exit(1)
+        return scene, state
 
     def sync(self, assessment):
         """Keep the Twin record in step with the computed level. A scene that reaches no level (base values missing)
@@ -142,6 +195,8 @@ def register(app: typer.Typer) -> None:
         geometry evidence: {"reference": {"geometry.ball.radius_m": 0.02, ...}, "tolerance": 0.002}
         contact evidence:  {"predicted": [...], "observed": [...], "tolerance": 0.01}
         image evidence:    {"views": {"overhead": {"sim": "a.png", "real": "b.png"}}, "tolerance": 0.05, "required": [...]}
+
+        Images are PNGs read at their own bit depth. "required" adds views to the scene's cameras, never removes one.
         """
         from rplat.twin import gates
 
@@ -149,20 +204,18 @@ def register(app: typer.Typer) -> None:
         scene, state = t.load()
         try:
             state.can_run(name, scene.digest())
-            ev = json.loads(evidence.read_text(encoding="utf-8"))
+            ev = _evidence(evidence)
             if name == "geometry":
                 res = gates.geometry_gate(scene, ev["reference"], ev["tolerance"])
             elif name == "contact":
                 res = gates.contact_gate(scene, ev["predicted"], ev["observed"], ev["tolerance"])
             else:
-                import numpy as np
-                from PIL import Image
-
-                pairs = {v: (np.asarray(Image.open(p["sim"]).convert("RGB")), np.asarray(Image.open(p["real"]).convert("RGB")))
-                         for v, p in ev["views"].items()}
+                if not isinstance(ev["views"], dict) or not all(isinstance(p, dict) for p in ev["views"].values()):
+                    raise gates.GateError('image evidence: "views" maps a view name to {"sim": path, "real": path}')
+                pairs = {v: (_load_png(p["sim"]), _load_png(p["real"])) for v, p in ev["views"].items()}
                 res = gates.image_gate(scene, pairs, ev["tolerance"], ev.get("required"))
             state.record(res, scene.digest())
-        except (gates.GateOrderError, gates.GateError, OSError, KeyError, json.JSONDecodeError) as e:
+        except (gates.GateOrderError, gates.GateError, OSError, KeyError, json.JSONDecodeError, UnicodeDecodeError) as e:
             typer.echo(f"{type(e).__name__}: {e}" if not isinstance(e, gates.GateOrderError) else str(e), err=True)
             raise typer.Exit(1) from None
         state.save(t.state_path)
@@ -191,8 +244,10 @@ def register(app: typer.Typer) -> None:
         scope = None
         try:
             need = fid.required_level(decision)
-            if (successes is None) != (n is None) or (successes is not None and not task):
-                raise typer.BadParameter("--successes, --n and --task go together", param_hint="--successes")
+            given = successes is not None
+            if (n is not None) != given or bool(task) != given or ((hard or reference_rate is not None) and not given):
+                raise typer.BadParameter("--successes, --n and --task go together, and --hard and --reference-rate "
+                                         "need them", param_hint="--successes")
             if successes is not None:
                 v = fid.issue_verdict(scene, state, decision, task=task, successes=successes, n=n, hard=True if hard else None,
                                       reference_rate=reference_rate)

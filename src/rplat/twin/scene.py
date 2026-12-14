@@ -22,6 +22,11 @@ tag                   rank  meaning
 
 Keys are dotted paths. The first part is the section: ``geometry``, ``physics``, ``cameras`` or ``visual``.
 
+A value in ``geometry``, ``physics`` or ``cameras`` is a finite number or a non-empty list of finite numbers (no text,
+no booleans), and a key with a known unit (``radius_m``, ``mass_kg``, ``fovy_deg``, ``range_rad`` and the rest of
+``RANGES``) must be in that unit's range. ``visual`` may also hold text (a splat digest). The same rules check a real
+measurement before a gate compares it (``check_value``).
+
     twin_of: sim6
     values:
       geometry.ball.radius_m: {value: 0.02, source: {tag: asset, ref: "sim6_cell.xml"}}
@@ -38,12 +43,39 @@ from typing import Annotated, Any
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
-__all__ = ["SOURCE_TAGS", "SECTIONS", "Scene", "SceneError", "SceneValue", "Source", "scene_from_sim6", "base_keys"]
+__all__ = ["SOURCE_TAGS", "SECTIONS", "NUMERIC_SECTIONS", "RANGES", "Scene", "SceneError", "SceneValue", "Source",
+           "check_value", "scene_from_sim6", "base_keys"]
 
 #: tag -> rank. The rank is the fidelity level (1 to 3) the evidence can support.
 SOURCE_TAGS: dict[str, int] = {"default": 1, "asset": 1, "datasheet": 1, "measured": 2, "scan": 2, "calibration": 2,
                                "identified": 3, "capture": 3}
 SECTIONS = ("geometry", "physics", "cameras", "visual")
+#: sections whose values are numbers only
+NUMERIC_SECTIONS = ("geometry", "physics", "cameras")
+
+
+def _positive(x: float) -> bool:
+    return x > 0
+
+
+def _not_negative(x: float) -> bool:
+    return x >= 0
+
+
+#: last key part -> (check on every number, what it says). A key whose last part is not here may be any finite number.
+RANGES: dict[str, tuple[Any, str]] = {
+    "radius_m": (_positive, "above 0"),
+    "half_extents_m": (_positive, "above 0"),
+    "floor_half_extents_m": (_positive, "above 0"),
+    "mass_kg": (_positive, "above 0"),
+    "timestep_s": (_positive, "above 0"),
+    "kp": (_positive, "above 0"),
+    "fovy_deg": (lambda x: 0 < x < 180, "between 0 and 180"),
+    "friction": (_not_negative, "0 or more"),
+    "damping": (_not_negative, "0 or more"),
+    "armature": (_not_negative, "0 or more"),
+    "frictionloss": (_not_negative, "0 or more"),
+}
 
 
 class SceneError(ValueError):
@@ -71,12 +103,56 @@ Scalar = float | int | str | bool
 Value = Scalar | tuple[float | int, ...]
 
 
+def _number(x: Any) -> float:
+    """A finite real number (not a bool, not text) as a float, or ValueError."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        raise ValueError(f"a scene number must be an int or a float, got {x!r}")
+    try:
+        f = float(x)
+    except OverflowError:
+        raise ValueError(f"a scene number must be finite, got {x!r}") from None
+    if not math.isfinite(f):
+        raise ValueError(f"a scene number must be finite, got {x!r}")
+    return f
+
+
 def _finite(v: Any) -> Any:
-    items = v if isinstance(v, (tuple, list)) else [v]
-    for x in items:
-        if isinstance(x, float) and not math.isfinite(x):
-            raise ValueError("a scene value must be finite")
+    """Every number in a value finite; a list holds at least one number. Text and booleans pass here; the section
+    rule in ``check_value`` decides where they may stand."""
+    if isinstance(v, (tuple, list)):
+        if not v:
+            raise ValueError("a scene value list must hold at least one number")
+        for x in v:
+            _number(x)
+    elif isinstance(v, (int, float)) and not isinstance(v, bool):
+        _number(v)
     return v
+
+
+def check_value(key: str, value: Any) -> tuple[float, ...] | None:
+    """Refuse a value that cannot stand at ``key``: text or a boolean in a numeric section, a number that is not
+    finite, an empty list, a number out of its unit's range (``RANGES``), a joint range whose low end is not below
+    its high end. Returns the numbers, or None for text in ``visual``. Raises ValueError naming the key."""
+    _check_key(key)
+    section, last = key.split(".", 1)[0], key.rsplit(".", 1)[-1]
+    if isinstance(value, str) and section not in NUMERIC_SECTIONS:
+        return None
+    try:
+        if isinstance(value, (tuple, list)):
+            if not value:
+                raise ValueError("a list needs at least one number")
+            nums = tuple(_number(x) for x in value)
+        else:
+            nums = (_number(value),)
+    except ValueError as e:
+        raise ValueError(f"{key}: {e}") from None
+    if last in RANGES:
+        ok, what = RANGES[last]
+        if not all(ok(x) for x in nums):
+            raise ValueError(f"{key}: every number must be {what}, got {value!r}")
+    if last == "range_rad" and not (len(nums) == 2 and nums[0] < nums[1]):
+        raise ValueError(f"{key}: a joint range is (low, high) with low below high, got {value!r}")
+    return nums
 
 
 class SceneValue(BaseModel):
@@ -90,8 +166,8 @@ class SceneValue(BaseModel):
         return _finite(v)
 
 
-def _check_key(key: str) -> str:
-    parts = key.split(".")
+def _check_key(key: Any) -> str:
+    parts = key.split(".") if isinstance(key, str) else []
     if len(parts) < 2 or any(not p for p in parts) or parts[0] not in SECTIONS:
         raise SceneError(f"scene key {key!r}: use section.name with a section in {', '.join(SECTIONS)}")
     return key
@@ -107,8 +183,8 @@ class Scene(BaseModel):
     @field_validator("values")
     @classmethod
     def _keys(cls, v: Mapping[str, SceneValue]) -> Mapping[str, SceneValue]:
-        for k in v:
-            _check_key(k)
+        for k, sv in v.items():
+            check_value(k, sv.value)
         return dict(sorted(v.items()))
 
     # ---------------------------------------------------------------- building
@@ -126,8 +202,11 @@ class Scene(BaseModel):
                 raise SceneError(f"scene value {key!r} has no source; give a tag ({', '.join(SOURCE_TAGS)}) and a ref")
             try:
                 values[key] = SceneValue.model_validate(item)
+                check_value(key, values[key].value)
             except ValidationError as e:
                 raise SceneError(f"scene value {key!r}: {e.errors()[0]['msg']}") from None
+            except ValueError as e:
+                raise SceneError(f"scene value {e}") from None
         try:
             return cls(twin_of=twin_of, values=values)
         except ValidationError as e:

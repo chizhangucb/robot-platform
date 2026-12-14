@@ -126,7 +126,7 @@ def test_a_flagged_result_is_refused_not_just_marked(sim6_scene):
     assert fid.issue_verdict(sim6_scene, st, "scripted_baseline_smoke", reference_rate=0.97, **kw).flags == ()
     assert fid.issue_verdict(sim6_scene, st, "scripted_baseline_smoke", task="t", successes=19, n=20, hard=True)
     assert fid.too_good_flags(4, 4, hard=True) == ("perfect_on_hard_task",)
-    assert fid.too_good_flags(2, 2, hard=True) == ()  # two trials say nothing either way
+    assert fid.too_good_flags(2, 2, hard=True) == ("perfect_on_hard_task",)  # few trials do not excuse it
 
 
 def test_the_verdict_assesses_the_scene_itself(sim6_scene):
