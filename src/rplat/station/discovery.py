@@ -1,0 +1,192 @@
+"""Find a station's devices and bind them by unique id.
+
+A device is bound by its hardware serial, never by an OS index (``/dev/video0`` moves when a cable is replugged).
+``discover`` lists what is actually plugged in and what role each device reports; ``check_identity`` compares that
+with the bindings a station was enrolled with and names every disagreement. Two cameras that traded places are one
+finding that names both roles.
+
+Fakes are refused unless ``allow_fakes`` is true. ``robot`` is not a slot that config chooses, so the station layer
+applies the same rule as ``Config.check`` itself (``require_allowed``).
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping
+
+import yaml
+
+from rplat.config import ConfigError
+
+SIM_CAMERAS = ("overhead", "front", "wrist")
+WIRING_KEYS = frozenset({"station", "role", "cameras", "renderer", "size", "control_hz"})
+
+
+@dataclass(frozen=True)
+class Found:
+    """A device as discovered: the role it reports and its unique hardware id."""
+
+    role: str
+    kind: str
+    serial: str
+    adapter: str
+    joint_names: tuple[str, ...] = ()
+    command_space: str | None = None
+    shape: tuple[int, ...] = ()
+    rate_hz: float | None = None
+
+
+@dataclass(frozen=True)
+class Finding:
+    """One named reason a check blocks."""
+
+    check: str  # identity, reference_image, stream_health, calibration, enrollment
+    roles: tuple[str, ...]
+    detail: str
+
+    def line(self) -> str:
+        return f"{self.check}: {self.detail}"
+
+
+def require_allowed(slot: str, name: str, allow_fakes: bool) -> type:
+    """The adapter class, refused when it is a fake and fakes are not allowed (a real ``True``, as in Config)."""
+    from rplat import slots
+    from rplat.slots.base import is_fake
+
+    found = slots.adapters(slot)
+    if name not in found:
+        raise ConfigError(f"{slot}: no adapter {name!r}; known: {sorted(found)}")
+    cls = found[name]
+    if is_fake(cls) and allow_fakes is not True:
+        raise ConfigError(f"{slot}: {name!r} is a fake (tests only); set allow_fakes to use it")
+    return cls
+
+
+@dataclass(frozen=True)
+class SimWiring:
+    """How a simulated station is wired. ``cameras`` maps a camera role to the sim camera behind it (default each
+    its own); swap two entries to model two cameras plugged into each other's place."""
+
+    station: str = "sim6"
+    role: str = "follower"
+    cameras: Mapping[str, str] = field(default_factory=lambda: {c: c for c in SIM_CAMERAS})
+    renderer: str = "flat"
+    size: tuple[int, int] = (120, 160)  # rows, columns
+    control_hz: float = 30.0
+
+    def nominal(self) -> "SimWiring":
+        return SimWiring(self.station, self.role, {c: c for c in SIM_CAMERAS}, self.renderer, self.size, self.control_hz)
+
+
+def load_wiring(path: str | Path | None) -> SimWiring:
+    """Read a station config (YAML). No path: the nominal sim6 wiring. Unknown keys and bad values are refused."""
+    if path is None:
+        return SimWiring()
+    try:
+        d = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError) as e:
+        raise ConfigError(f"{path}: cannot read the station config: {' '.join(str(e).split())}") from None
+    d = {} if d is None else d
+    if not isinstance(d, dict):
+        raise ConfigError(f"{path}: must be a mapping, got {type(d).__name__}")
+    unknown = set(map(str, d)) - WIRING_KEYS
+    if unknown:
+        raise ConfigError(f"{path}: unknown keys {sorted(unknown)}; known: {sorted(WIRING_KEYS)}")
+    base = SimWiring()
+    cams = d.get("cameras", dict(base.cameras))
+    if (not isinstance(cams, dict) or set(map(str, cams)) != set(SIM_CAMERAS)
+            or not set(map(str, cams.values())) <= set(SIM_CAMERAS)):
+        raise ConfigError(f"{path}: cameras maps each of {list(SIM_CAMERAS)} to a sim camera in {list(SIM_CAMERAS)}")
+    size = d.get("size", list(base.size))
+    if not (isinstance(size, (list, tuple)) and len(size) == 2
+            and all(isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in size)):
+        raise ConfigError(f"{path}: size is [rows, columns], whole numbers > 0")
+    hz = d.get("control_hz", base.control_hz)
+    if isinstance(hz, bool) or not isinstance(hz, (int, float)) or hz <= 0:
+        raise ConfigError(f"{path}: control_hz must be a number > 0")
+    return SimWiring(str(d.get("station", base.station)), str(d.get("role", base.role)),
+                     {str(k): str(v) for k, v in cams.items()}, str(d.get("renderer", base.renderer)),
+                     (size[0], size[1]), float(hz))
+
+
+class SimStation:
+    """The live devices of a simulated station: a sim6 arm and its three cameras. Open it, read, close it."""
+
+    def __init__(self, wiring: SimWiring, allow_fakes: bool, clock: Callable[[], float] = time.monotonic):
+        from rplat import slots
+
+        require_allowed("robot", "sim6", allow_fakes)
+        self.wiring = wiring
+        self.robot = slots.create("robot", "sim6", role=wiring.role, control_hz=wiring.control_hz, clock=clock)
+        self.sensors = slots.create("sensors", "sim", robot=self.robot, renderer=wiring.renderer, size=wiring.size,
+                                    cameras=dict(wiring.cameras), rate_hz=wiring.control_hz, clock=clock)
+
+    def open(self) -> "SimStation":
+        self.robot.connect()  # a simulation: nothing real moves
+        self.sensors.open()
+        return self
+
+    def close(self) -> None:
+        self.sensors.close()
+        self.robot.disconnect()
+
+    def __enter__(self) -> "SimStation":
+        return self.open()
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def found(self) -> tuple[Found, ...]:
+        return discover(self.robot, self.sensors)
+
+
+def discover(robot: Any, sensors: Any) -> tuple[Found, ...]:
+    """What is plugged in: each arm the robot drives and each camera the sensors read, by serial."""
+    out: list[Found] = []
+    for d in robot.devices():
+        out.append(Found(role=d["role"], kind=d["kind"], serial=d["serial"], adapter=d.get("adapter", ""),
+                         joint_names=tuple(d.get("joint_names", ())), command_space=d.get("command_space")))
+    for m in sensors.modalities():
+        if m.kind == "image":
+            out.append(Found(role=m.role, kind="camera", serial=m.serial, adapter="sim", shape=tuple(m.shape),
+                             rate_hz=m.rate_hz))
+    return tuple(out)
+
+
+def check_identity(expected: Iterable[Any], found: Iterable[Found]) -> list[Finding]:
+    """Compare the enrolled bindings (``DeviceBinding``) with what is found. Every disagreement is named.
+
+    A swap (role A reports B's serial and role B reports A's) is one finding that names both roles."""
+    expected = list(expected)
+    found = list(found)
+    by_role = {f.role: f for f in found}
+    holder = {f.serial: f.role for f in found}  # serial -> the role it reports as
+    want = {b.role: b.serial for b in expected}
+    findings: list[Finding] = []
+    handled: set[str] = set()
+    for b in expected:
+        if b.role in handled:
+            continue
+        got = by_role.get(b.role)
+        if got is not None and got.serial == b.serial:
+            continue
+        other = holder.get(b.serial)  # the role now reporting this role's serial
+        if got is not None and other in want and other != b.role and by_role[other].serial == want[b.role] \
+                and got.serial == want[other]:
+            handled.update((b.role, other))
+            findings.append(Finding("identity", tuple(sorted((b.role, other))),
+                                    f"{b.role} and {other} are swapped: serial {b.serial} reports as {other}, "
+                                    f"serial {got.serial} reports as {b.role}"))
+            continue
+        handled.add(b.role)
+        if got is None:
+            where = f"; serial {b.serial} reports as {other}" if other else ""
+            findings.append(Finding("identity", tuple(r for r in (b.role, other) if r),
+                                    f"{b.role} is missing: no device reports it{where}"))
+        else:
+            where = f" (serial {b.serial} reports as {other})" if other else ""
+            findings.append(Finding("identity", tuple(r for r in (b.role, other) if r),
+                                    f"{b.role} is bound to serial {b.serial} but the device reporting that role "
+                                    f"has serial {got.serial}{where}"))
+    return findings
