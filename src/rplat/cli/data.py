@@ -127,7 +127,111 @@ def register(app: typer.Typer) -> None:
              wants_json(ctx, as_json), f"recorded exception {exc.id}: {check} skipped for "
              + (f"episode {episode}" if episode else f"session {head.session_id}"))
 
+    _register_datasets(grp)
     app.add_typer(grp, name="data")
+
+
+# ---------------------------------------------------------------- dataset revisions (A03)
+
+
+def _datasets(index: Path | None, raw_dir: Path | None):
+    from rplat.data.index import Index
+    from rplat.data.revision import Datasets
+    from rplat.platform import Platform
+
+    platform = Platform()
+    return Datasets.from_platform(platform, index=Index(index or platform.home / "index"), raw_dir=raw_dir)
+
+
+def _revision(ds, rev_id: str):
+    from rplat.schema import DatasetRevision
+
+    try:
+        return ds.meta.get(DatasetRevision, rev_id)
+    except KeyError:
+        typer.echo(f"no dataset revision {rev_id}", err=True)
+        raise typer.Exit(2) from None
+
+
+def _register_datasets(grp: typer.Typer) -> None:
+    IndexOpt = typer.Option(None, "--index", help="Index directory (default: <home>/index).")
+    RawOpt = typer.Option(None, "--raw-dir", help="Where the raw files are (default: <home>).")
+
+    @grp.command("revise")
+    def revise_cmd(ctx: typer.Context, recipe: Path = typer.Option(..., "--recipe", help="A revision recipe (yaml)."),
+                   member: str | None = typer.Option(None, "--member", help="Member id locking a new held-out set."),
+                   as_json: bool = JsonOption, index: Path | None = IndexOpt, raw_dir: Path | None = RawOpt) -> None:
+        """Make a dataset revision from a recipe of pipeline steps. Exit 0 and the revision id, or 1 when a
+        revision is refused (the refusal is logged)."""
+        from rplat.data.derive import RevisionRecipe, revise
+        from rplat.data.revision import RevisionRefused
+
+        try:
+            rc = RevisionRecipe.load(recipe)
+        except (ValueError, OSError) as e:
+            typer.echo(f"recipe {recipe}: {e}", err=True)
+            raise typer.Exit(2) from None
+        ds = _datasets(index, raw_dir)
+        try:
+            done = revise(ds, rc, member_id=member)
+        except RevisionRefused as e:
+            typer.echo(f"refused: {e}", err=True)
+            raise typer.Exit(1) from None
+        except (ValueError, KeyError) as e:
+            typer.echo(f"error: {e}", err=True)
+            raise typer.Exit(2) from None
+        emit(done.to_dict(), wants_json(ctx, as_json), done.render())
+
+    @grp.command("lineage")
+    def lineage_cmd(ctx: typer.Context, revision: str = typer.Argument(..., help="A dataset revision id (ds_...)."),
+                    as_json: bool = JsonOption, index: Path | None = IndexOpt, raw_dir: Path | None = RawOpt) -> None:
+        """Walk a revision back through its derivations to the raw sessions and their file hashes."""
+        from rplat.data.revision import lineage, render_lineage
+
+        ds = _datasets(index, raw_dir)
+        _revision(ds, revision)
+        info = lineage(ds, revision)
+        emit(info, wants_json(ctx, as_json), render_lineage(info))
+
+    @grp.command("add")
+    def add_cmd(ctx: typer.Context, revision: str = typer.Argument(..., help="The revision to build on (ds_...)."),
+                episode: list[str] = typer.Argument(..., help="Episode ids to add."),
+                split: str = typer.Option("train", "--split", help="Split to add them to."),
+                as_json: bool = JsonOption, index: Path | None = IndexOpt, raw_dir: Path | None = RawOpt) -> None:
+        """Make a new revision with more episodes. A revision never changes; the old one stays. Refused (exit 1,
+        logged) when an episode is held out, flagged invalid, test only or forced handoff, or for another task."""
+        from rplat.data.revision import RevisionRefused, add_episodes
+
+        ds = _datasets(index, raw_dir)
+        rev = _revision(ds, revision)
+        role = next((s.role for s in rev.splits if s.name == split), "eval" if split == "eval" else "train")
+        try:
+            new = add_episodes(ds, rev, episode, split=split, role=role)
+        except RevisionRefused as e:
+            typer.echo(f"refused: {e}", err=True)
+            raise typer.Exit(1) from None
+        except KeyError as e:
+            typer.echo(f"error: {e.args[0]}", err=True)
+            raise typer.Exit(2) from None
+        emit({"revision_id": new.id, "parent_id": rev.id, "episodes": len(new.episode_ids)}, wants_json(ctx, as_json),
+             f"revision {new.id} made from {rev.id}: {len(new.episode_ids)} episodes")
+
+    @grp.command("audit")
+    def audit_cmd(ctx: typer.Context, revision: str = typer.Argument(..., help="A dataset revision id (ds_...)."),
+                  recompute: bool = typer.Option(True, "--recompute/--no-recompute",
+                                                 help="Recompute stats from the pinned episodes (default)."),
+                  as_json: bool = JsonOption, index: Path | None = IndexOpt, raw_dir: Path | None = RawOpt) -> None:
+        """Audit what a trainer would read from a revision, without a model: held-out and flagged episodes,
+        frames that must not train, widths, order, and its norm stats if it has them. Exit 1 on a finding."""
+        from rplat.data.loader import audit_view
+        from rplat.data.stats import stats_for
+
+        ds = _datasets(index, raw_dir)
+        rev = _revision(ds, revision)
+        rep = audit_view(ds, rev, stats=stats_for(ds, rev), recompute_stats=recompute)
+        emit(rep.to_dict(), wants_json(ctx, as_json), rep.render())
+        if not rep.ok:
+            raise typer.Exit(1)
 
 
 def _record(idx, report) -> None:

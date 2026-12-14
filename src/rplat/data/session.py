@@ -694,11 +694,12 @@ def _is_recovery_of(path: Path, session_id: str, digest: str) -> bool:
             and md.get(META_RECOVERY, {}).get("source_sha256") == digest)
 
 
-def _accept_recovery(dst: Path, src: Path, session_id: str, digest: str) -> int:
-    if not _is_recovery_of(dst, session_id, digest):
+def _accept_recovery(dst: Path, src: Path, session_id: str, digest: str, want: str) -> None:
+    """Take an existing recovered file only if it is, byte for byte, the recovery of these original bytes (``want``
+    is the sha256 a fresh recovery gives: recovery is deterministic)."""
+    if not _is_recovery_of(dst, session_id, digest) or sha256_file(dst) != want:
         raise SessionError(f"{dst} exists but is not the recovery of {src} (session {session_id}, "
                            f"sha256 {digest[:12]}): refusing to take it for one")
-    return sum(RawFile(dst).message_counts.values())
 
 
 def _clean_dead_parts(dst: Path) -> None:
@@ -716,8 +717,10 @@ def _clean_dead_parts(dst: Path) -> None:
 def recover_unsealed(src: str | Path, dst: str | Path | None = None) -> Recovery:
     """Stream-read every whole chunk of an unsealed file into a new sealed file. The original is not touched.
 
-    The result is a recorded derivation (operation ``recover_unsealed``, the sha256 of the original bytes). It is
-    repeatable: the derivation id comes from the digest, and an existing recovered file is reused after a check.
+    The result is a recorded derivation (operation ``recover_unsealed``, the sha256 of the original bytes, and in
+    its params ``recovered_sha256``, the sha256 of the recovered file: what every later read of the copy is checked
+    against). It is repeatable: recovery is deterministic, the derivation id comes from the digest, and an existing
+    recovered file is reused only when it holds exactly the bytes a fresh recovery gives.
     """
     src = Path(src)
     dst = Path(dst) if dst else recovered_path(src)
@@ -730,39 +733,38 @@ def recover_unsealed(src: str | Path, dst: str | Path | None = None) -> Recovery
     meta = SessionMeta.from_record(meta_rec)
     digest = sha256_file(src)
     count = 0
-    if dst.exists():
-        count = _accept_recovery(dst, src, meta.session_id, digest)
-    else:
-        _clean_dead_parts(dst)
-        part = dst.with_name(f"{dst.name}.{os.getpid()}.{secrets.token_hex(4)}.part")  # one per recovery
+    _clean_dead_parts(dst)
+    part = dst.with_name(f"{dst.name}.{os.getpid()}.{secrets.token_hex(4)}.part")  # one per recovery
+    try:
+        fw = FileWriter(part, profile="rplat")
+        for name, data in raw.metadata:
+            fw.metadata(name, data)
+        fw.metadata(META_RECOVERY, {"session_id": meta.session_id, "source_sha256": digest,
+                                    "operation": "recover_unsealed"})
+        ids = {cid: fw.channel(c.topic, c.schema_name, c.schema_encoding, c.schema_data, c.message_encoding,
+                               c.metadata) for cid, c in sorted(raw.channels.items())}
+        by_channel = {c.topic: cid for cid, c in raw.channels.items()}
+        for m in raw.iter_messages():
+            fw.add(ids[by_channel[m.channel.topic]], m.log_time, m.publish_time, m.sequence, m.data)
+            count += 1
+            if m.channel.topic == WRITE_TIMES:
+                fw.close_chunk()  # a chunk ends with its WriteTimes record, as the writer made it
+        fw.close_chunk()
+        fw.finish()
+        os.chmod(part, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+        if not _is_recovery_of(part, meta.session_id, digest) or sum(RawFile(part).message_counts.values()) != count:
+            raise SessionError(f"the recovery of {src} did not come out sealed and whole: not publishing it")
+        made = sha256_file(part)
         try:
-            fw = FileWriter(part, profile="rplat")
-            for name, data in raw.metadata:
-                fw.metadata(name, data)
-            fw.metadata(META_RECOVERY, {"session_id": meta.session_id, "source_sha256": digest,
-                                        "operation": "recover_unsealed"})
-            ids = {cid: fw.channel(c.topic, c.schema_name, c.schema_encoding, c.schema_data, c.message_encoding,
-                                   c.metadata) for cid, c in sorted(raw.channels.items())}
-            by_channel = {c.topic: cid for cid, c in raw.channels.items()}
-            for m in raw.iter_messages():
-                fw.add(ids[by_channel[m.channel.topic]], m.log_time, m.publish_time, m.sequence, m.data)
-                count += 1
-                if m.channel.topic == WRITE_TIMES:
-                    fw.close_chunk()  # a chunk ends with its WriteTimes record, as the writer made it
-            fw.close_chunk()
-            fw.finish()
-            os.chmod(part, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
-            if not _is_recovery_of(part, meta.session_id, digest) or sum(RawFile(part).message_counts.values()) != count:
-                raise SessionError(f"the recovery of {src} did not come out sealed and whole: not publishing it")
-            try:
-                os.link(part, dst)  # no overwrite: the first whole recovery to get here wins
-            except FileExistsError:
-                count = _accept_recovery(dst, src, meta.session_id, digest)  # the loser takes the winner's, checked
-        finally:
-            part.unlink(missing_ok=True)
+            os.link(part, dst)  # no overwrite: the first whole recovery to get here wins
+        except FileExistsError:
+            _accept_recovery(dst, src, meta.session_id, digest, made)  # an existing one must be these very bytes
+    finally:
+        part.unlink(missing_ok=True)
     deriv = Derivation(
         workspace_id=meta.workspace_id, id=derived_id("drv", "recover_unsealed", digest),
         created_at=datetime.fromtimestamp(meta.started_at_ns / 1e9, tz=timezone.utc), operation="recover_unsealed",
-        params={"messages": count, "torn_tail": raw.torn}, source_ids=[meta.session_id], source_digests={
+        params={"messages": count, "torn_tail": raw.torn, "recovered_sha256": made},
+        source_ids=[meta.session_id], source_digests={
             meta.session_id: digest}, output_id=meta.session_id, rplat_version=str(rplat.__version__))
     return Recovery(dst, digest, deriv, count, raw.torn)
