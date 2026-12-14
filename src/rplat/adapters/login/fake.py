@@ -64,3 +64,8 @@ class FakeLogin(Login):
 
     def revoke(self, token: str) -> None:
         self._tokens.pop(token, None)
+
+    def revoke_subject(self, subject: str) -> None:
+        """Revoke every token issued for ``subject`` (an agent member removed)."""
+        for t in [t for t, (ident, _) in self._tokens.items() if ident.subject == subject]:
+            del self._tokens[t]

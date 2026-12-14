@@ -16,8 +16,18 @@ One container serves the API. Railway builds the `Dockerfile` and checks `/healt
 - The image sets `RPLAT_LOGIN=fake` and `RPLAT_ALLOW_FAKE_LOGIN=1`. This is the fake login adapter, kept in memory.
 - It is there only so the login gate is wired. Nobody can sign in through it from outside (no route issues tokens), so every non-health path answers 401.
 - Scope is the login slot only. Meta and blob are real adapters, and `allow_fakes` stays off.
-- Remove both variables from the `Dockerfile` when A13 lands the real login adapter, and set `RPLAT_LOGIN` to it.
 - With `RPLAT_LOGIN` unset, no login is configured and everything but `/health` is 401.
+
+## Switching to Supabase login (after A13, needs Chi)
+
+A13 landed `rplat.adapters.login.supabase`. Switching the server to it is a step for Chi, since it puts project keys on Railway:
+
+1. Apply `supabase/migrations/20261215000000_login.sql` to the project (agent keys table, row level security on every rplat table).
+2. Railway variables: `RPLAT_LOGIN=supabase`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`.
+3. Remove `RPLAT_LOGIN=fake` and `RPLAT_ALLOW_FAKE_LOGIN=1` from the `Dockerfile`.
+4. Supabase Auth: email sign-ups on; the magic link mail template shows the code (`{{ .Token }}`), or people paste the whole link into `rplat login`.
+
+Then `GET /me` with a signed-in token answers 200 and makes the caller's own workspace on first use.
 
 ## Local check
 
@@ -41,14 +51,24 @@ railway up --service rplat           # deploy the current checkout
 railway domain --service rplat       # public address
 ```
 
-Build from main. The CLI (5.44) cannot attach a GitHub repo to an existing service, so use the dashboard. Do it after the F09 PR merges, since main has no Dockerfile before that:
+Build from main. Hooked up 2026-12-14: every push to `main` deploys service `rplat` in production. To redo it (new project, or the link was removed):
 
-1. Project `rplat`, service `rplat`, Settings, Source, Connect Repo: `chizhangucb/robot-platform`.
-2. Branch: `main`. Turn on automatic deploys.
-3. Settings, Networking, Generate Domain.
+1. A person gives Railway's GitHub app access to the repo: GitHub, Settings, Applications, Railway, Configure, account `chizhangucb` (not `not-so-fat`), Repository access, Only select repositories, add `robot-platform`, Save. Until then the next step fails with "User does not have access to the repo". The repo stays private.
+2. Connect the repo. The CLI (5.44) has no command for this, but Railway's API accepts the CLI's own sign-in. One call sets the repo and branch `main`, turns on automatic deploys, and starts a deploy. Read the token from `~/.railway/config.json` (`user.accessToken`) into a variable; never print it.
+
+   ```
+   curl -s https://backboard.railway.com/graphql/v2 \
+     -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+     --data-binary '{"query":"mutation { serviceConnect(id:\"<service id>\", input:{repo:\"chizhangucb/robot-platform\", branch:\"main\"}) { id } }"}'
+   ```
+
+   `railway status` shows the service id. Fallback: the dashboard, project `rplat`, service `rplat`, Settings, Source, Connect Repo, then branch `main` with automatic deploys on.
+3. Domain: keep the existing `rplat-production.up.railway.app`. Only if the service has none, run `railway domain --service rplat` (or Settings, Networking, Generate Domain). A service gets one Railway domain; with one already there, `railway domain` just shows it.
 4. Leave Variables empty. Do not add add-ons or volumes.
 
-Spend: set a usage limit in Railway, Settings, Usage, before relying on this. Chi owns that setting.
+Run CLI commands for this from a scratch folder after `railway link -p rplat -e production`, not inside the repo.
+
+Spend: the workspace has a compute hard limit of $50 and an email alert at $25 (Railway, Usage, set 2026-12-14). The hard limit stops every service in every project in the workspace. Chi owns that setting.
 
 ## Check a deploy
 

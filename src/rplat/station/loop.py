@@ -1,0 +1,1005 @@
+"""The local control loop: one tick per control period, every command through System 0, every step recorded.
+
+``ControlLoop`` drives one robot at any rate. Its only way to the motors is ``System0``: ``start`` (the motion gate)
+and ``stop`` around each episode, ``scene_reset`` for a simulated scene (so a reset is a recorded write, never a
+new robot built at a pose), and ``command`` once per tick. It never calls a motor write itself.
+
+One episode, all on one tick schedule (tick ``k`` is due at ``t0 + k * period``):
+
+1. Warm the policy up (one call on a real observation, thrown away), then reset it and its observation history
+   (``ChunkExecutor.reset``): nothing carries over. Motion is stopped while this runs.
+2. ``System0.start`` (a real arm needs a start token), then ``scene_reset`` to the initial condition on a sim.
+3. Auto-home: ticks that move the arm to the start pose from the snapshot's safety profile (control source
+   ``scripted_skill``), then hold there until the start-pose gate passes. Off the start pose with auto-home off, or
+   still off after it, the episode does not start (``StartPoseBlocked``).
+4. The first policy call, with the arm held still at the start pose; hold ticks continue until it is back. The
+   start pose is checked again on a fresh reading right before the first policy command: an arm pushed off it while
+   the call ran blocks the episode.
+5. ``episode_start``, then policy ticks: the executor picks each tick's row (``late`` and ``stale`` flags, see
+   ``rplat.station.executor``), System 0 checks and writes it, and the loop records the commanded action, the
+   applied action and the control step with its control source and chunk provenance. After the command it reads
+   the arm and the cameras, records them, and starts the next policy call when one is due.
+6. ``System0.stop``, ``episode_end``, one more sensor sample so the writer can commit the episode, and a
+   ``control_loop`` event with the measured jitter.
+
+Guards sit right before what they guard, with nothing slow between:
+
+- the first call's timeout, before the reply can open the episode;
+- the start-pose gate, on a fresh reading, before the episode opens and again before its first policy row goes out
+  (an opening tick that holds does not count);
+- a row's deadline, on a fresh clock reading, as the last step before ``System0.command``, strict, with a margin for
+  what System 0 itself takes (measured each tick, stored as ``system0_ms``); then System 0 checks the deadline
+  again as its own last step before the motor write (``deadline_ns``, ADR 0014), so a check inside it that is slow
+  once cannot land a row late. ``row_sent_late`` records a write that itself returns past the deadline.
+
+Every reply is recorded with its chunk and futures, even one that comes back after its episode (before the next
+reset, or on ``close``); a reply none of whose rows went out is marked ``chunk_unused``. The interpreter switch
+interval is lowered for an episode and restored whatever fails.
+
+Jitter. A tick's lateness is when it issued its command minus when it was due. The loop never drifts (the schedule
+is absolute); a tick that finishes more than a period late skips the ticks it missed, and the step index skips
+with it, so ``control_step.step - first_step`` is always the schedule index. ``jitter`` recomputes every tick's
+lateness from the recorded control steps and the ``control_loop`` events alone.
+
+Stops. A stop latch during a tick records one ``safety_override`` frame flagged ``stop_latch``, ends the episode
+with reason ``stop_latch`` and raises ``Stopped``. Any other failure holds System 0 (latch set, torque on, nothing
+more sent), ends the episode ``aborted`` and re-raises.
+
+What a policy reads (for A10): only what the station records, by the policy's observation spec: an arm's joint
+states and the camera images (``ObservationSource``), and the task instruction. A policy that asks for the ball's
+position or any other simulator truth is refused at load; to see the ball, a policy declares a camera.
+"""
+from __future__ import annotations
+
+import io
+import math
+import sys
+import threading
+import time
+from collections import deque
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from rplat.data.session import SealedError, SessionReader, joint_topic
+from rplat.safety import SafetyError, StopLatched
+from rplat.station.executor import ActionMap, ChunkExecutor, LoadRefused, ObservationSource, PolicyError, Sample
+from rplat.station.startpose import StartPose, StartPoseBlocked
+
+FIRST_CALL_TIMEOUT_S = 10.0
+SETTLE_S = 1.0  # after auto-home, how long the arm may take to come within the start pose tolerance
+#: while an episode runs, a thread holding the interpreter lock gives it up after this long (Python's default is 5 ms).
+#: Measured with a 46 ms pure-Python policy on its worker thread at 50 Hz: loop lateness p99 10.6 ms at 5 ms,
+#: 1.9 ms at 1 ms, 0.76 ms at 0.5 ms, with the policy call 1 ms slower. A policy that holds the lock inside C code
+#: ignores it: run such a policy in its own process.
+SWITCH_INTERVAL_S = 0.0005
+SPIN_NS = 1_000_000  # spin at least the last millisecond before a tick
+MAX_SPIN_NS = 15_000_000  # and at most this long, however late the OS wakes us
+
+
+class Stopped(RuntimeError):
+    """The stop latch was set during an episode: the run ends, a person clears the latch."""
+
+
+# ---------------------------------------------------------------- clocks
+
+
+class RealClock:
+    """The station's monotonic clock, real time. Station time (what is recorded) is monotonic plus the epoch
+    offset measured once, here (ADR 0007)."""
+
+    real = True
+
+    def __init__(self) -> None:
+        self.offset_ns = time.time_ns() - time.monotonic_ns()
+        self._over: deque[int] = deque([MAX_SPIN_NS // 2], maxlen=50)  # recent oversleeps, ns
+        self._spin = MAX_SPIN_NS // 2 + SPIN_NS
+
+    @staticmethod
+    def mono_ns() -> int:
+        return time.monotonic_ns()
+
+    @staticmethod
+    def seconds() -> float:
+        return time.monotonic()
+
+    def sleep_until(self, t_ns: int) -> None:
+        """Sleep, then spin the last stretch. The stretch is the largest recent oversleep plus a millisecond: an OS
+        sleep can wake several milliseconds late (measured 4 to 9 ms on macOS), a spin does not. The spin yields the
+        interpreter lock each turn, so a policy call on its worker thread is not held up by it."""
+        while True:
+            left = t_ns - time.monotonic_ns()
+            if left <= 0:
+                return
+            if left > self._spin:
+                want = left - self._spin
+                a = time.monotonic_ns()
+                time.sleep(want / 1e9)
+                over = time.monotonic_ns() - a - want
+                self._over.append(over)
+                self._spin = min(MAX_SPIN_NS, max(SPIN_NS, max(self._over) + 1_000_000))
+            else:
+                time.sleep(0)
+
+
+class SimClock:
+    """Sim time: it moves only when the loop waits for the next tick, so a run is as fast as the machine and the
+    same every time. For fakes and simulated stations only (System 0 refuses a custom clock on a real device)."""
+
+    real = False
+
+    def __init__(self, start_ns: int = 1_000_000_000):
+        self.ns = start_ns
+        self.offset_ns = time.time_ns() - start_ns
+
+    def mono_ns(self) -> int:
+        return self.ns
+
+    def seconds(self) -> float:
+        return self.ns / 1e9
+
+    def sleep_until(self, t_ns: int) -> None:
+        self.ns = max(self.ns, t_ns)
+
+    def tick(self, s: float) -> None:
+        self.ns += round(s * 1e9)
+
+
+# ---------------------------------------------------------------- settings and results
+
+
+@dataclass(frozen=True)
+class LoopSettings:
+    rate_hz: float
+    steps_per_call: int = 5
+    episode_s: float = 12.0
+    auto_home: bool = True
+    home_speed: float = 0.5  # joint units per second, the auto-home move (System 0's limits still apply)
+    warm_up: bool = True
+    jpeg_quality: int = 90
+    first_call_timeout_s: float = FIRST_CALL_TIMEOUT_S
+
+    def __post_init__(self) -> None:
+        for what, v in (("rate_hz", self.rate_hz), ("episode_s", self.episode_s), ("home_speed", self.home_speed)):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not (math.isfinite(v) and v > 0):
+                raise ValueError(f"{what} must be a number > 0, got {v!r}")
+
+    @property
+    def period_ns(self) -> int:
+        return round(1e9 / self.rate_hz)
+
+    @property
+    def episode_ticks(self) -> int:
+        return max(1, round(self.episode_s * self.rate_hz))
+
+
+@dataclass
+class EpisodeResult:
+    episode_id: str | None
+    index: int
+    end_reason: str
+    outcome: str = "unknown"
+    ticks: int = 0
+    flags: dict[str, int] = field(default_factory=dict)
+    home_ticks: int = 0
+    lateness_ms: dict[str, float] = field(default_factory=dict)
+    skipped: int = 0
+
+
+def _percentiles(xs: list[int]) -> dict[str, float]:
+    if not xs:
+        return {"p50": 0.0, "p99": 0.0, "max": 0.0}
+    a = np.asarray(xs, dtype=float) / 1e6
+    return {"p50": round(float(np.percentile(a, 50)), 4), "p99": round(float(np.percentile(a, 99)), 4),
+            "max": round(float(a.max()), 4)}
+
+
+# ---------------------------------------------------------------- the loop
+
+
+class RecordingFailed(RuntimeError):
+    """A write to the session file failed. The episode ends (held, like any fault) and nothing more is written."""
+
+
+@dataclass
+class CloseResult:
+    """What ``ControlLoop.close`` could not put in the file: calls given up on whose ``call_abandoned`` event was not
+    written, and the recording failure, if there was one."""
+
+    abandoned: list[str] = field(default_factory=list)
+    record_failure: dict[str, Any] | None = None
+
+
+#: the writer calls that put something in the file; anything else (``committed``, ``meta``) passes through
+_WRITES = frozenset({
+    "add_arm", "add_camera", "add_policy", "add_stream", "begin_episode", "end_episode", "event", "chunk",
+    "predicted_states", "predicted_frame", "joint_states", "image", "action_commanded", "action_applied",
+    "control_step", "poll",
+})
+
+
+class _GuardedWriter:
+    """The loop's session writer. No retries: the first write that fails (any part: chunk, futures, state, frame,
+    event) marks the recording failed, writes one best-effort ``record_failed`` event, and raises
+    ``RecordingFailed``; every write after it is a no-op. Nothing is ever written twice, so the file's order is the
+    write order. A write to a sealed file raises ``SealedError`` as before.
+
+    The check and the write run under one lock, for every thread (the loop, a System 0 callback from the watchdog
+    thread): once the recording is marked failed, nothing else reaches the file."""
+
+    def __init__(self, writer: Any, now_ns: Callable[[], int]):
+        self.raw = writer
+        self._now = now_ns
+        self.failure: dict[str, Any] | None = None
+        self._lock = threading.RLock()
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self.raw, name)
+        if name not in _WRITES:
+            return attr
+
+        def write(*a: Any, **kw: Any) -> Any:
+            return self.call(name, *a, **kw)[1]
+
+        return write
+
+    def call(self, name: str, *a: Any, **kw: Any) -> tuple[bool, Any]:
+        """One write: (written, what the writer returned). Not written (False) once the recording has failed."""
+        with self._lock:
+            if self.failure is not None:
+                return False, None  # the recording already failed: nothing further is written
+            try:
+                return True, getattr(self.raw, name)(*a, **kw)
+            except SealedError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                self.fail(name, e, kw.get("policy_call_id"))
+                raise RecordingFailed(f"writing {name} failed: {type(e).__name__}: {e}") from e
+
+    def fail(self, part: str, e: BaseException, call_id: str | None = None) -> None:
+        """Mark the recording failed (once) and write the one ``record_failed`` event, best effort."""
+        with self._lock:
+            self._fail(part, e, call_id)
+
+    def _fail(self, part: str, e: BaseException, call_id: str | None) -> None:
+        if self.failure is not None:
+            return
+        self.failure = {"part": part, "error": f"{type(e).__name__}: {e}"}
+        if call_id is not None:
+            self.failure["policy_call_id"] = call_id
+        try:  # best effort, once: the file may not take it
+            self.raw.event("record_failed", dict(self.failure), t_ns=self._now())
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class ControlLoop:
+    """One robot, one session file, one policy. ``setup`` once, ``run_episode`` per episode, ``close`` at the end."""
+
+    def __init__(self, *, robot: Any, system0: Any, policy: Any, writer: Any, profile: Mapping[str, Any],
+                 settings: LoopSettings, clock: RealClock | SimClock, checkpoint: Any, sensors: Any = None,
+                 instruction: str = "", threaded: bool = True, sim_latency_s: float | Callable[[int], float] = 0.0,
+                 token_for: Callable[[int], Any] | None = None):
+        self.robot, self.s0, self.policy = robot, system0, policy
+        self.w = _GuardedWriter(writer, lambda: self._now())
+        self.settings, self.clock, self.sensors = settings, clock, sensors
+        self.checkpoint = checkpoint
+        self._token_for = token_for or (lambda i: None)
+        eq = robot.equipment()
+        self.order = list(eq.joint_order)
+        if list(profile["joint_order"]) != self.order:
+            raise LoadRefused(f"the safety profile is for joints {profile['joint_order']}, the robot has {self.order}")
+        from rplat.station.limits import limits_from_profile
+
+        if limits_from_profile(profile, eq) != system0.limits:
+            raise LoadRefused("System 0 runs with other limits than the safety profile given to the loop: both come "
+                              "from the same station snapshot")
+        self.start_pose = StartPose.from_profile(profile)
+        self.arms = {a.role: [self.order.index(f"{a.role}/{j.name}") for j in a.joints] for a in eq.arms}
+        self.cameras: dict[str, tuple[str, tuple[int, ...]]] = {}  # camera role -> (sensor key, shape)
+        if sensors is not None:
+            for m in sensors.modalities():
+                if m.kind == "image":
+                    self.cameras[m.role] = (m.key, tuple(m.shape))
+        ex = checkpoint.execution
+        self._verify(policy, ex)
+        self.period_s = 1.0 / settings.rate_hz
+        self.actions = ActionMap(policy.action_spec(), eq)
+        self.observer = ObservationSource(policy.observation_spec(), eq, {r: s for r, (_, s) in self.cameras.items()},
+                                          self.period_s, instruction)
+        self.futures = "predicted_futures" in getattr(policy, "CAPABILITIES", ())
+        self.executor = ChunkExecutor(policy, self.actions, steps_per_call=ex.steps_per_call, period_s=self.period_s,
+                                      clock_ns=self._now, dt=ex.dt, horizon=ex.horizon, threaded=threaded,
+                                      sim_latency_s=sim_latency_s, futures=self.futures, frame_roles=self.cameras)
+        self._step = 0
+        self._episodes = 0
+        self._applied = None  # last applied command, joint_order
+        self._last_flags: tuple[str, ...] = ()
+        self._s0_cost: deque[int] = deque(maxlen=100)  # ns from System0.command to the end of its write
+        self._margin_ns = 0
+        np.percentile(np.zeros(2), 50)  # numpy loads its percentile code on first use (milliseconds): not mid-tick
+        self._gate_pending = True  # the start-pose gate runs again before the episode's first policy row
+        self._sent_calls: set[str] = set()  # calls whose rows went out this episode
+        self._episode_calls: list[str] = []  # calls recorded this episode
+        self._sent_late = 0
+        self._set_up = False
+
+    @staticmethod
+    def _verify(policy: Any, ex: Any) -> None:
+        """The checkpoint's execution settings are what the policy states, or it does not start (ADR 0008)."""
+        problems = []
+        if policy.action_spec().sha256() != ex.action_spec_sha256:
+            problems.append("the policy's action spec differs from its checkpoint's")
+        if tuple(policy.observation_spec()) != tuple(ex.observation_spec):
+            problems.append("the policy's observation spec differs from its checkpoint's")
+        if ex.steps_per_call + 1 > ex.horizon:
+            problems.append(f"horizon {ex.horizon} cannot cover {ex.steps_per_call} steps per call while the next "
+                            "call runs: it needs steps_per_call + 1 rows")
+        if problems:
+            raise LoadRefused("; ".join(problems))
+
+    # ------------------------------------------------------------ time and records
+
+    def _now(self) -> int:
+        """Station time, ns (what the session file records)."""
+        return self.clock.mono_ns() + self.clock.offset_ns
+
+    def _event(self, type_: str, data: Mapping[str, Any] | None = None, **kw: Any) -> bool:
+        """Write one event. True only if it reached the writer (False: the recording failed earlier)."""
+        return self.w.call("event", type_, dict(data or {}), t_ns=self._now(), **kw)[0]
+
+    def on_system0_event(self, e: Mapping[str, Any]) -> None:
+        """System 0's own events (motion started or stopped, stop latch set or cleared) into the session file.
+        Never raises: System 0 calls it from inside a start or a stop."""
+        try:
+            d = {k: v for k, v in e.items() if k not in ("type", "t_ns")}
+            t = e.get("t_ns")
+            name = {"stop_latch_set": "stop_latch"}.get(e.get("type", ""), e.get("type", "system0"))
+            self.w.event(name, d, t_ns=(t + self.clock.offset_ns) if isinstance(t, int) else self._now())
+        except Exception:  # noqa: BLE001 (a closed file must not turn a stop into a crash)
+            pass
+
+    def setup(self) -> None:
+        """Streams, the clock offset and the policy load. Warm-up runs before every episode (``run_episode``)."""
+        eq = self.robot.equipment()
+        for a in eq.arms:
+            self.w.add_arm(a.role, [j.name for j in a.joints], self.settings.rate_hz)
+        for role in self.cameras:
+            self.w.add_camera(role, self.settings.rate_hz)
+        self.w.add_policy(predicted_states=self.futures, predicted_cameras=list(self.cameras) if self.futures else ())
+        self._event("clock_sync", {"offset_ns": self.clock.offset_ns})
+        ex = self.checkpoint.execution
+        spec = self.policy.action_spec()
+        self._event("policy_load", {
+            "checkpoint_id": self.checkpoint.id, "norm_stats_id": ex.norm_stats_id, "action_spec": spec.canonical_json(),
+            "action_spec_sha256": spec.sha256(), "policy_adapter": self.checkpoint.policy_adapter,
+            "inference_config": {"steps_per_call": ex.steps_per_call, "horizon": ex.horizon, "dt": ex.dt,
+                                 "rate_hz": self.settings.rate_hz}})
+        self._set_up = True
+
+    def _warm_up(self, index: int) -> None:
+        """One call on a real (unrecorded) observation, thrown away, then the policy reset. Before every episode,
+        with motion stopped, so a slow first call (lazy loads, compilation) never stalls a tick."""
+        joints, images = self._read(record=False)
+        self.observer.push(joints, images)
+        inp, _ = self.observer.build(self._now())
+        took = self.executor.warm_up(inp)
+        self._event("policy_warmup", {"checkpoint_id": self.checkpoint.id, "episode_index": index,
+                                      "seconds": round(took, 6)})
+
+    def _read(self, record: bool = True) -> tuple[dict[str, Sample], dict[str, Sample]]:
+        """Read the arm and the cameras now; record them unless ``record`` is False. Returns samples by role."""
+        off = self.clock.offset_ns
+        obs = self.robot.observe()
+        t = round(float(obs.t) * 1e9) + off
+        q = np.asarray(obs.joints, dtype=float)
+        joints: dict[str, Sample] = {}
+        for role, idx in self.arms.items():
+            seq = self.w.joint_states(role, t, q[idx].tolist(), receive_ns=max(t, self._now())) if record else -1
+            joints[role] = Sample(q[idx], (joint_topic(role), t, seq))
+        self._q = q
+        self._q_t = t
+        images: dict[str, Sample] = {}
+        if self.sensors is not None and self.cameras:
+            got = self.sensors.read()
+            from rplat.data.session import camera_topic
+            for role, (key, _) in self.cameras.items():
+                s = got[key]
+                tc = s.capture_time_ns + off
+                seq = -1
+                if record:
+                    seq = self.w.image(role, tc, self._jpeg(s.data), receive_ns=max(tc, s.receive_time_ns + off))
+                images[role] = Sample(s.data, (camera_topic(role), tc, seq))
+        return joints, images
+
+    def _jpeg(self, img: Any) -> bytes:
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.fromarray(np.asarray(img, dtype=np.uint8)).save(buf, format="JPEG", quality=self.settings.jpeg_quality)
+        return buf.getvalue()
+
+    def _record_chunks(self) -> list[Any]:
+        """Record every reply back since the last call: its chunk and predicted futures (ADR 0011), once each. A
+        write that fails raises ``RecordingFailed`` (no retry). Also records the executor's bookkeeping problems and
+        abandoned calls. Returns the calls recorded now."""
+        self._record_problems()
+        out = []
+        for c in self.executor.arrived():
+            if c.chunk is None:
+                continue  # a failed call: nothing to write (its error holds the loop)
+            self._write_reply(c)
+            out.append(c)
+            self._episode_calls.append(c.call_id)
+        return out
+
+    def _write_reply(self, c: Any) -> None:
+        ch = c.chunk
+        self.w.chunk(c.response_ns, policy_call_id=c.call_id, checkpoint_id=self.checkpoint.id,
+                     names=list(ch.names), horizon=ch.horizon, dt=ch.dt, data=list(ch.data),
+                     request_ns=c.request_ns, obs_capture_ns=c.obs_ns,
+                     observations=[r for r in c.consumed if r[2] >= 0])
+        ps = ch.predicted_states
+        if ps is not None:
+            self.w.predicted_states(c.response_ns, policy_call_id=c.call_id, names=list(ps.names),
+                                    horizon=ps.horizon, dt=ps.dt, data=list(ps.data), obs_capture_ns=c.obs_ns)
+        for f in ch.predicted_frames:
+            self.w.predicted_frame(f.role, c.response_ns, policy_call_id=c.call_id, offset=f.offset,
+                                   dt=f.dt if f.dt is not None else ch.dt, image=f.data,
+                                   obs_capture_ns=c.obs_ns, format=f.format)
+
+    def _record_problems(self) -> None:
+        """Write the executor's problem and abandonment events. Each is taken off its list only after its event is
+        written, so a failed write never loses one (the calls stay in ``close``'s result)."""
+        for prob in self.executor.problems():
+            if not self._event("policy_call_problem", prob):
+                break  # not written: stays listed
+            self.executor.problems_recorded(1)
+        now = self._now()
+        for c in self.executor.abandoned():
+            if self._event("call_abandoned", {"policy_call_id": c.call_id, "request_ns": c.request_ns,
+                                              "waited_s": (now - c.request_ns) / 1e9}):
+                self.executor.abandoned_recorded([c])  # only once its marker is in the file
+
+    # ------------------------------------------------------------ one tick
+
+    def _tick(self, target: np.ndarray | None, *, source: str, call_id: str | None = None,
+              offset: int | None = None, flags: tuple[str, ...] = (), deadline_ns: int | None = None) -> int:
+        """Command one step through System 0 and record it. ``target`` None holds the last applied pose.
+
+        The checks that guard a policy row run last, right before ``System0.command``, with nothing slow after
+        them: first the start-pose gate on a fresh reading (until the episode's first policy row actually goes
+        out), then the row's deadline on a fresh clock reading. A row whose deadline is at or within
+        ``system0_margin_ns`` of now is not sent: the tick holds, flagged ``stale``. The margin is what System 0's
+        own work took recently (its checks, a force read, the write), so System 0 rarely has to refuse. The row
+        goes to System 0 with its deadline, and System 0 checks it once more as the last step before the write
+        (API version 2, ADR 0014): a row it refuses is held and recorded the same way. ``row_sent_late`` is the
+        backstop for a write that itself returns past the deadline. Returns when the command was issued (station
+        ns)."""
+        sending_row = target is not None and source == "policy"
+        if sending_row and self._gate_pending:
+            bad = self.start_pose.problems(np.asarray(self.robot.observe().joints, dtype=float))
+            if bad:
+                raise StartPoseBlocked(bad)
+        t_issue = self._now()  # from here to the command: arithmetic only
+        if sending_row and deadline_ns is not None and t_issue + self._margin_ns >= deadline_ns:
+            target, sending_row = None, False
+            flags = tuple(f for f in flags if f != "late") + ("stale",)
+        cmd = self._applied if target is None else target
+        s0_deadline = deadline_ns - self.clock.offset_ns if sending_row and deadline_ns is not None else None
+        try:
+            step = self.s0.command(cmd, deadline_ns=s0_deadline)
+        except StopLatched:
+            self._record_step(t_issue, cmd, None, "safety_override", None, None, ("stop_latch",))
+            raise
+        t_applied = step.t_ns + self.clock.offset_ns
+        self._s0_cost.append(max(0, t_applied - t_issue))
+        self._margin_ns = self.system0_margin_ns()  # for the next tick, computed now, never between check and command
+        self._applied = step.applied
+        commanded = step.commanded
+        if step.stale:  # System 0 found the deadline gone after its own checks: it held, the row never went out
+            sending_row, commanded = False, step.applied
+            flags = tuple(f for f in flags if f != "late") + ("stale",)
+        if sending_row:
+            self._gate_pending = False
+            self._sent_calls.add(call_id)
+            if deadline_ns is not None and t_applied > deadline_ns:  # System 0 took longer than its margin
+                self._event("row_sent_late", {"policy_call_id": call_id, "offset": offset, "deadline_ns": deadline_ns,
+                                              "issued_ns": t_issue, "written_ns": t_applied})
+                self._sent_late += 1
+        flags = tuple(flags) + (("clamped",) if step.clamped else ())
+        self._last_flags = flags
+        self._record_step(t_issue, commanded, (step.applied, t_applied), source, call_id, offset, flags)
+        return t_issue
+
+    def system0_margin_ns(self) -> int:
+        """How long ``System0.command`` takes from the call to the end of the write: the 95th percentile of the
+        last 100 ticks (the median while there are fewer than 20). A single slow call does not hold every row after
+        it; slow calls that keep coming do."""
+        if not self._s0_cost:
+            return 0
+        a = np.asarray(self._s0_cost)
+        return int(np.percentile(a, 95 if len(a) >= 20 else 50))
+
+    def _record_step(self, t_issue: int, commanded: np.ndarray, applied: tuple[np.ndarray, int] | None,
+                     source: str, call_id: str | None, offset: int | None, flags: tuple[str, ...]) -> None:
+        for role, idx in self.arms.items():
+            self.w.action_commanded(role, t_issue, np.asarray(commanded)[idx].tolist())
+            if applied is not None:
+                self.w.action_applied(role, applied[1], applied[0][idx].tolist())
+            self.w.control_step(role, t_issue, self._step, control_source=source, takeover_phase="autonomous",
+                                policy_call_id=call_id or "", chunk_offset=offset, flags=flags,
+                                applied_time_ns=applied[1] if applied is not None else None)
+
+    # ------------------------------------------------------------ one episode
+
+    def run_episode(self, initial_condition: Any = None, *, source: str = "sim", task_id: str | None = None,
+                    task_version: int | None = None, trial_plan_id: str | None = None,
+                    trial_index: int | None = None) -> EpisodeResult:
+        """Reset, home, gate, run one episode, commit it. See the module docstring for the order."""
+        if not self._set_up:
+            raise RuntimeError("setup() first")
+        if self.w.failure is not None:
+            raise RecordingFailed(f"the session's recording failed earlier: {self.w.failure}")
+        switch = sys.getswitchinterval()
+        sys.setswitchinterval(min(switch, SWITCH_INTERVAL_S))
+        try:
+            try:
+                result = self._episode(initial_condition, source=source, task_id=task_id,
+                                       task_version=task_version, trial_plan_id=trial_plan_id,
+                                       trial_index=trial_index)
+            except RecordingFailed as e:
+                self._hold_for_recording(str(e))  # a failure in finalisation, after the stop
+                raise
+            if self.w.failure is not None:  # failed where a write is not allowed to raise (a System 0 event)
+                self._hold_for_recording(f"recording failed: {self.w.failure}")
+                raise RecordingFailed(f"recording failed: {self.w.failure}")
+            return result
+        finally:
+            sys.setswitchinterval(switch)  # whatever failed, from the warm-up to System 0's stop
+
+    def _episode(self, initial_condition: Any, *, source: str, task_id: str | None, task_version: int | None,
+                 trial_plan_id: str | None, trial_index: int | None) -> EpisodeResult:
+        st, clock = self.settings, self.clock
+        period = st.period_ns
+        index = self._episodes
+        self._episodes += 1
+        result = EpisodeResult(None, index, "aborted")
+        self._flush_calls()  # replies of the episode before: recorded before the reset drops them
+        try:
+            if st.warm_up:
+                self._warm_up(index)  # ends with the policy reset
+            else:
+                self.executor.reset()
+        finally:
+            self._flush_calls(wait=False)  # a reply that finished during the reset's wait; an abandoned call
+        self.observer.reset()
+        self._gate_pending, self._sent_calls, self._sent_late = True, set(), 0
+
+        lateness: list[int] = []
+        first_step = self._step
+        t0, k, last_k = clock.mono_ns(), 0, -1
+        episode_open = False
+        self.s0.start(self._token_for(index))
+        try:  # the very next statement after start: whatever fails from here, the finally below stops motion
+            if initial_condition is not None and self.robot.has("reset_scene"):
+                self.s0.scene_reset(initial_condition)  # through System 0: a recorded write, never a new robot
+                self._event("scene_reset", {"initial_condition": self._ic(initial_condition)})
+            clock.sleep_until(clock.mono_ns() + period)  # a new capture time: no two samples of a stream share one
+            joints, images = self._read()
+            self.observer.push(joints, images)
+            self._applied = self._q.copy()
+            t0 = clock.mono_ns() + period
+            path = self.start_pose.path(self._q, st.home_speed, self.period_s) if st.auto_home else []
+            if not st.auto_home:
+                self.start_pose.check(self._q)
+            if path:
+                self._event("auto_home", {"from": self._q.tolist(), "to": list(self.start_pose.pose),
+                                          "ticks": len(path)})
+            hold_target = np.asarray(path[-1]) if path else None
+            settle_left = round(SETTLE_S * st.rate_hz)
+            timeout_ns = round(st.first_call_timeout_s * 1e9)
+            first = None
+            n_policy = 0
+            while True:
+                t_sched = t0 + k * period
+                clock.sleep_until(t_sched)
+                self.executor.check()  # a dead policy worker stops the episode here (held), never goes unseen
+                if self.w.failure is not None:  # a write failed off this thread (a System 0 event)
+                    raise RecordingFailed(f"recording failed: {self.w.failure}")
+                now = clock.mono_ns()
+                self._step = first_step + k
+                if first is not None and not episode_open:
+                    # the timeout first, so a reply that came back too late never opens the episode
+                    waited = (first.response_ns or now + clock.offset_ns) - first.request_ns
+                    if waited > timeout_ns:
+                        raise PolicyError(f"the first policy call took more than {st.first_call_timeout_s} s")
+                    if self.executor.has_chunk(now + clock.offset_ns):
+                        # the gate on a fresh reading: the arm may have been pushed while the first call ran.
+                        # It runs again right before the first policy row that actually goes out (``_tick``).
+                        bad = self.start_pose.problems(np.asarray(self.robot.observe().joints, dtype=float))
+                        if bad:
+                            raise StartPoseBlocked(bad)
+                        first.t_row0_ns = max(t_sched, now) + clock.offset_ns  # held still: rows count from here
+                        self._event("first_chunk", {"policy_call_id": first.call_id, "t_row0_ns": first.t_row0_ns})
+                        self.w.begin_episode(result.episode_id or self._new_episode(result), source=source,
+                                             t_ns=now + clock.offset_ns, task_id=task_id, task_version=task_version,
+                                             trial_plan_id=trial_plan_id, trial_index=trial_index,
+                                             checkpoint_id=self.checkpoint.id,
+                                             initial_condition=self._ic(initial_condition))
+                        episode_open = True
+                if episode_open:
+                    pick = self.executor.pick(t_sched + clock.offset_ns, now + clock.offset_ns, prev=self._applied)
+                    if pick.stale_call is not None:
+                        c = pick.stale_call
+                        self._event("chunk_stale", {"policy_call_id": c.call_id, "offset": pick.offset,
+                                                    "horizon": c.chunk.horizon}, episode_id=result.episode_id)
+                    t_issue = self._tick(pick.target, source="policy", call_id=pick.call_id, offset=pick.offset,
+                                         flags=pick.flags, deadline_ns=pick.deadline_ns)
+                    for f in self._last_flags:
+                        result.flags[f] = result.flags.get(f, 0) + 1
+                    n_policy += 1
+                else:
+                    target = np.asarray(path[k]) if k < len(path) else hold_target
+                    t_issue = self._tick(target, source="scripted_skill")
+                    result.home_ticks += 1
+                lateness.append(t_issue - clock.offset_ns - t_sched)
+                last_k = k
+                joints, images = self._read()
+                self.observer.push(joints, images)
+                self._record_chunks()
+                if episode_open and n_policy >= st.episode_ticks:
+                    break
+                if not episode_open and first is None and k + 1 >= len(path):
+                    bad = self.start_pose.problems(self._q)
+                    if bad:
+                        settle_left -= 1
+                        if settle_left <= 0:
+                            raise StartPoseBlocked(bad)
+                    else:
+                        self._event("start_pose", {"ok": True, "pose": self._q.tolist(),
+                                                   "tol": self.start_pose.tol})
+                        inp, used = self.observer.build(self._q_t)
+                        first = self.executor.request(inp, obs_ns=self._q_t, anchor=self._q, consumed=used)
+                elif episode_open and self.executor.due():
+                    inp, used = self.observer.build(self._q_t)
+                    self.executor.request(inp, obs_ns=self._q_t, anchor=self._q, consumed=used)
+                k += 1
+                late = clock.mono_ns() - (t0 + k * period)
+                if late >= period:
+                    k += late // period  # skip the ticks already missed; the step index skips with them
+            result.end_reason = "finished"
+        except StartPoseBlocked:
+            raise  # not a fault: motion stops normally, the latch stays clear
+        except StopLatched:
+            result.end_reason = "stop_latch"
+            raise Stopped(f"stop latch: {self.s0.latch.reason}") from None
+        except BaseException as e:
+            if not isinstance(e, SafetyError):
+                self.s0.hold(f"abnormal exit: {type(e).__name__}: {e}")
+            raise
+        finally:
+            try:
+                self.s0.stop()
+            finally:
+                result.ticks = len(lateness)
+                result.skipped = (last_k + 1) - len(lateness)
+                result.lateness_ms = _percentiles(lateness)
+                if self._sent_late:
+                    result.flags["sent_late"] = self._sent_late
+                self._finish(result, episode_open, t0, first_step, lateness)
+        return result
+
+    def _hold_for_recording(self, reason: str) -> None:
+        """A recording failure ends the episode through the same path as any fault: hold (latch). Once: a failure
+        during the ticks has held already."""
+        if not self.s0.latched:
+            self.s0.hold(f"abnormal exit: RecordingFailed: {reason}")
+
+    def _new_episode(self, result: EpisodeResult) -> str:
+        from rplat.schema import new_id
+
+        result.episode_id = new_id("ep")
+        return result.episode_id
+
+    @staticmethod
+    def _ic(ic: Any) -> dict[str, Any]:
+        if ic is None:
+            return {}
+        return ic.model_dump(mode="json") if hasattr(ic, "model_dump") else dict(ic)
+
+    def _finish(self, result: EpisodeResult, episode_open: bool, t0: int, first_step: int,
+                lateness: list[int]) -> None:
+        """End the episode, give the writer a sample after the end, wait for the commit, store the jitter. Every
+        reply recorded this episode whose rows never went out is marked ``chunk_unused``."""
+        st = self.settings
+        self._record_chunks()  # replies already back; one still running is recorded before the next reset
+        for cid in self._episode_calls:
+            if cid not in self._sent_calls:
+                self._event("chunk_unused", {"policy_call_id": cid, "reason": "no row of it was executed"})
+        self._episode_calls = []
+        if episode_open:
+            self.w.end_episode(result.end_reason, t_ns=self._now())
+            if self.robot.has("success_signal") and result.end_reason == "finished":
+                try:
+                    result.outcome = "success" if self.robot.task_success() else "failure"
+                except Exception:  # noqa: BLE001 (no verdict is unknown, never a guess)
+                    result.outcome = "unknown"
+            self.clock.sleep_until(self.clock.mono_ns() + st.period_ns)  # a sample captured after the end
+            try:
+                self._read()
+            except Exception:  # noqa: BLE001 (the writer commits after its wait anyway)
+                pass
+            deadline = time.monotonic() + 2.0
+            while self.w.failure is None and not self.w.committed and time.monotonic() < deadline:
+                self.w.poll()
+                time.sleep(0.005)
+        self._event("control_loop", {
+            "rate_hz": st.rate_hz, "period_ns": st.period_ns, "t0_ns": t0 + self.clock.offset_ns,
+            "first_step": first_step, "ticks": len(lateness), "skipped": result.skipped,
+            "lateness_ms": result.lateness_ms, "episode_id": result.episode_id,
+            "system0_ms": _percentiles(list(self._s0_cost)), "sent_late": self._sent_late}, episode_id=None)
+        self._step += 1
+
+    def _flush_calls(self, *, wait: bool = True, reason: str = "replied after its episode") -> None:
+        """Record every reply not yet recorded (chunk and futures), and mark each as not executed
+        (``chunk_unused``). With ``wait``, first wait for a call still running. Runs again after any later wait
+        (the reset's, the worker's on close), so a reply that finishes at any point before close returns is
+        recorded. A recording that failed, or a sealed file, records nothing more."""
+        try:
+            if wait:
+                self.executor.wait(self.settings.first_call_timeout_s)
+            for c in self._record_chunks():
+                self._event("chunk_unused", {"policy_call_id": c.call_id, "reason": reason})
+        except (SealedError, RecordingFailed):
+            pass  # nothing more can be recorded: the record_failed event (if any) says why
+        finally:
+            self._episode_calls = []
+
+    def close(self) -> CloseResult:
+        """Record any reply still outstanding, stop the policy worker (one deadline; a call that hangs past it is
+        ``call_abandoned``), then record whatever finished in time. Never raises for a recording failure. Returns
+        what could not be recorded."""
+        try:
+            self._flush_calls(wait=False)  # the executor's close does the one wait, on its own deadline
+        finally:
+            try:
+                self.executor.close()
+            finally:
+                self._flush_calls(wait=False)
+        return CloseResult([c.call_id for c in self.executor.abandoned()], self.w.failure)
+
+
+# ---------------------------------------------------------------- jitter from the file
+
+
+def jitter(path: Any) -> dict[str, Any]:
+    """Every tick's lateness, recomputed from the recorded control steps and ``control_loop`` events alone:
+    ``log_time - (t0 + (step - first_step) * period)``. Returns per-segment and overall p50, p99 and max (ms)."""
+    from rplat.data.session import control_topic
+
+    r = SessionReader(path)
+    segs = [e["data"] for e in r.events() if e["type"] == "control_loop"]
+    roles = sorted({s.role for s in r.streams() if s.kind == "control_step"})
+    if not roles:
+        return {"ticks": 0, "segments": []}
+    times = {}
+    for m in r.messages([control_topic(roles[0])]):
+        times[m.data["step"]] = m.log_time_ns
+    out, every = [], []
+    for s in segs:
+        late = [times[st] - (s["t0_ns"] + (st - s["first_step"]) * s["period_ns"])
+                for st in sorted(times) if s["first_step"] <= st < s["first_step"] + s["ticks"] + s["skipped"]]
+        every += late
+        out.append({"episode_id": s.get("episode_id"), "ticks": len(late), "skipped": s["skipped"],
+                    "lateness_ms": _percentiles(late)})
+    return {"ticks": len(every), "rate_hz": segs[0]["rate_hz"] if segs else None, "lateness_ms": _percentiles(every),
+            "segments": out}
+
+
+# ---------------------------------------------------------------- a whole session on a simulated station
+
+
+class StationBlocked(RuntimeError):
+    """The station check did not pass: nothing moves. ``report`` names every block."""
+
+    def __init__(self, report: Any):
+        super().__init__(report.text())
+        self.report = report
+
+
+@dataclass
+class SessionResult:
+    session_id: str
+    path: str
+    station_id: str
+    snapshot_id: str
+    snapshot_digest: str
+    checkpoint_id: str
+    rate_hz: float
+    episodes: list[EpisodeResult] = field(default_factory=list)
+    jitter: dict[str, Any] = field(default_factory=dict)
+    stopped: str | None = None  # why the run ended early
+    enrolled: bool = False  # the station was enrolled on first use
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"session_id": self.session_id, "path": self.path, "station_id": self.station_id,
+                "snapshot_id": self.snapshot_id, "snapshot_digest": self.snapshot_digest,
+                "checkpoint_id": self.checkpoint_id, "rate_hz": self.rate_hz, "stopped": self.stopped,
+                "enrolled": self.enrolled, "jitter": self.jitter,
+                "episodes": [{"episode_id": e.episode_id, "index": e.index, "end_reason": e.end_reason,
+                              "outcome": e.outcome, "ticks": e.ticks, "home_ticks": e.home_ticks, "flags": e.flags,
+                              "skipped": e.skipped, "lateness_ms": e.lateness_ms} for e in self.episodes]}
+
+
+TASK_KEY = "ball_into_tray"
+
+
+def ensure_task(meta: Any, workspace_id: str) -> Any:
+    from rplat.schema import Task
+
+    found = [t for t in meta.find(Task, key=TASK_KEY) if t.workspace_id == workspace_id]
+    if found:
+        return max(found, key=lambda t: t.version)
+    return meta.put(Task(workspace_id=workspace_id, key=TASK_KEY, name="ball into tray",
+                         instruction="put the ball in the tray", success_criteria="ball rests in the tray"))
+
+
+def scripted_policy(role: str, rate_hz: float, horizon: int = 10) -> Any:
+    """The scripted ball into tray baseline for sim6 (A04's waypoints and speed), one row per control period."""
+    from rplat import slots
+    from rplat.adapters.robot.sim6 import SCRIPTED_SPEED, SCRIPTED_WAYPOINTS
+
+    p = slots.create("policy", "scripted", arm=role, waypoints=SCRIPTED_WAYPOINTS, speed=SCRIPTED_SPEED,
+                     horizon=horizon, dt=1.0 / rate_hz)
+    p.load(None)
+    return p
+
+
+def checkpoint_for(policy: Any, adapter: str, steps_per_call: int, *, task_id: str, workspace_id: str) -> Any:
+    """The checkpoint a configured policy without trained weights runs as: its execution settings, with its
+    configuration in ``extra`` (the scripted waypoints, speed and tolerance)."""
+    from rplat.schema import Checkpoint, ExecutionSettings
+
+    spec = policy.action_spec()
+    extra = {}
+    if adapter == "scripted":
+        extra = {"waypoints": [list(w) for w in policy.waypoints], "speed": policy.speed, "tol": policy.tol}
+    ex = ExecutionSettings(action_spec=spec, action_spec_sha256=spec.sha256(),
+                           observation_spec=policy.observation_spec(), horizon=getattr(policy, "horizon", 10),
+                           steps_per_call=steps_per_call, dt=getattr(policy, "dt", 1 / 30), norm_stats_id=None,
+                           key_map={}, extra=extra)
+    return Checkpoint(workspace_id=workspace_id, task_id=task_id, policy_adapter=adapter, execution=ex)
+
+
+def ensure_checkpoint(meta: Any, task: Any, policy: Any, adapter: str, steps_per_call: int) -> Any:
+    """The stored checkpoint for this configuration: the same configuration reuses it, any change is a new one."""
+    from rplat.schema import Checkpoint
+
+    want = checkpoint_for(policy, adapter, steps_per_call, task_id=task.id, workspace_id=task.workspace_id)
+    for ck in meta.find(Checkpoint, task_id=task.id):
+        if ck.policy_adapter == adapter and ck.execution == want.execution:
+            return ck
+    return meta.put(want)
+
+
+def own_store(meta: Any, station_id: str) -> None:
+    """Name ``meta``'s database as the store of this station's spent start tokens (System 0 checks it on a real
+    device)."""
+    from rplat.safety import SPENT
+
+    make = getattr(meta, "spent_tokens", None)
+    if make is not None:
+        SPENT.own_store(station_id, make())
+
+
+def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: str, policy_name: str = "scripted",
+                    seed: int = 0, episode_s: float = 12.0, steps_per_call: int = 5, horizon: int = 10,
+                    auto_home: bool = True, sim_time: bool = False, threaded: bool = True,
+                    sim_latency_s: float | Callable[[int], float] = 0.0, allow_fakes: bool = False,
+                    on_episode: Callable[[EpisodeResult], None] | None = None) -> SessionResult:
+    """Check the station, then run ``episodes`` episodes of a policy on a simulated station into one session file,
+    index it and store its records. A station never enrolled is enrolled first (nominal wiring), which only a
+    simulated station allows."""
+    from rplat.data.index import Index
+    from rplat.data.session import SessionMeta, SessionWriter
+    from rplat.safety import System0
+    from rplat.schema import InitialCondition, new_id
+    from rplat.station import calibration as cal
+    from rplat.station import health
+    from rplat.station import snapshot as snap
+    from rplat.station.discovery import SimStation, require_allowed
+    from rplat.station.limits import limits_from_profile
+
+    if isinstance(episodes, bool) or not isinstance(episodes, int) or episodes < 1:
+        raise ValueError("episodes must be a whole number >= 1")
+    if policy_name != "scripted":
+        raise LoadRefused(f"policy {policy_name!r}: only the scripted baseline runs without a trained checkpoint "
+                          "today (trained checkpoints are A10)")
+    require_allowed("robot", "sim6", allow_fakes)
+    meta, blob = platform.meta, platform.blob
+    station = snap.ensure_station(meta, wiring.station, workspace_id)
+    own_store(meta, station.id)
+    folder = platform.workdir("stations", wiring.station)
+    files = cal.CalibrationFile(folder / "calibration", station.id, workspace_id)
+    device = cal.SimCalibrationDevice(folder / "device")
+    enrolled = False
+    if snap.current_snapshot(meta, station) is None:
+        with SimStation(wiring.nominal(), allow_fakes) as live:
+            snap.enroll(meta, blob, station, live.found(), live.sensors, files, device, wiring.control_hz,
+                        safety_profile=live.safety_profile())
+        enrolled = True
+    expected = snap.current_snapshot(meta, station)
+    with SimStation(wiring, allow_fakes) as live:
+        report = health.run_check(
+            station=wiring.station, expected=expected, found=live.found(), sensors=live.sensors, blob=blob, files=files,
+            device=device, live_snapshot=lambda: snap.live_snapshot(
+                meta, blob, station, live.found(), device, wiring.control_hz, expected.version,
+                safety_profile=live.safety_profile()))
+    if not report.passed:
+        raise StationBlocked(report)
+
+    clock: RealClock | SimClock = SimClock() if sim_time else RealClock()
+    rate = float(expected.control_hz)
+    sim = SimStation(wiring, allow_fakes, clock=clock.seconds).open()
+    robot, sensors = sim.robot, sim.sensors
+    limits = limits_from_profile(expected.safety_profile, robot.equipment())
+    task = ensure_task(meta, workspace_id)
+    role = robot.equipment().arms[0].role
+    policy = scripted_policy(role, rate, horizon)
+    ck = ensure_checkpoint(meta, task, policy, policy_name, steps_per_call)
+    session_id = new_id("ses")
+    path = platform.home / "sessions" / f"{session_id}.mcap"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    smeta = SessionMeta(session_id=session_id, workspace_id=workspace_id, station_id=station.id,
+                        snapshot_id=expected.id, snapshot_digest=expected.digest, mode="sim", planner_adapter="none",
+                        started_at_ns=clock.mono_ns() + clock.offset_ns)
+    writer = SessionWriter(path, smeta, clock_ns=lambda: clock.mono_ns() + clock.offset_ns)
+    out = SessionResult(session_id, str(path), station.id, expected.id, expected.digest, ck.id, rate, enrolled=enrolled)
+    holder: dict[str, ControlLoop] = {}
+    kw: dict[str, Any] = {} if clock.real else {"clock_ns": clock.mono_ns}
+    s0 = System0(robot, limits, station_id=station.id, workspace_id=workspace_id, session_id=session_id,
+                 on_event=lambda e: holder["loop"].on_system0_event(e) if "loop" in holder else None, **kw)
+    settings = LoopSettings(rate_hz=rate, steps_per_call=steps_per_call, episode_s=episode_s, auto_home=auto_home)
+    loop = ControlLoop(robot=robot, system0=s0, policy=policy, writer=writer, profile=expected.safety_profile,
+                       settings=settings, clock=clock, checkpoint=ck, sensors=sensors, instruction=task.instruction,
+                       threaded=threaded, sim_latency_s=sim_latency_s)
+    holder["loop"] = loop
+    start = [x for r, x in zip(limits.joint_order, loop.start_pose.pose) if r.startswith(f"{role}/")]
+    try:
+        loop.setup()
+        for i in range(episodes):
+            ic = InitialCondition(seed=seed + i, arm_start={role: start})
+            res = loop.run_episode(ic, source="sim", task_id=task.id, task_version=task.version)
+            out.episodes.append(res)
+            if on_episode is not None:
+                on_episode(res)
+    except (Stopped, StartPoseBlocked, SafetyError, PolicyError, RecordingFailed) as e:
+        out.stopped = f"{type(e).__name__}: {e}"
+    finally:
+        sealed = False
+        try:
+            closed = loop.close()
+        finally:
+            try:
+                writer.close()  # seals what it can
+                sealed = True
+            except Exception as e:  # noqa: BLE001
+                out.stopped = out.stopped or f"sealing the file failed: {type(e).__name__}: {e}"
+            sim.close()
+    if closed.record_failure is not None or closed.abandoned:
+        out.stopped = out.stopped or f"recording failed: {closed.record_failure}; abandoned calls {closed.abandoned}"
+    if not sealed or closed.record_failure is not None or not SessionReader(path).sealed:
+        return out  # a failed or unsealed recording is never indexed
+    idx = Index(platform.home / "index")
+    built = idx.ingest(path, meta=meta)
+    meta.put(built.session)
+    for ep in built.episodes:
+        meta.put(ep)
+    for res in out.episodes:
+        if res.episode_id and res.outcome != "unknown":
+            idx.set_outcome(res.episode_id, res.outcome)
+    out.jitter = jitter(path)
+    return out

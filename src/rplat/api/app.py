@@ -4,9 +4,12 @@
 ``rplat/api/routes/`` that defines ``router``, and mounts it. Every route but a ``PUBLIC`` module's needs a
 login: a bearer token the login slot verifies. With no login adapter configured, nothing passes (401).
 
-Login comes from ``RPLAT_LOGIN`` (an adapter name). The fake login is refused unless
-``RPLAT_ALLOW_FAKE_LOGIN=1``; that flag covers the login slot only, never meta or blob. It is a stopgap
-until A13 lands a real login adapter.
+Login comes from ``RPLAT_LOGIN`` (an adapter name: ``supabase`` on the shared server). The fake login is
+refused unless ``RPLAT_ALLOW_FAKE_LOGIN=1``; that flag covers the login slot only, never meta or blob.
+
+Past login, every non-public route declares what it needs (``rplat.api.auth.requires`` or ``auth.signed_in``)
+and ``create_app`` refuses to start with one that does not. Routes added later are checked at the next request:
+a table with an unchecked route answers 503 to everything (``auth.RouteGuard``).
 """
 from __future__ import annotations
 
@@ -89,11 +92,17 @@ class LoginGate:
     caller learns nothing about which paths, methods or redirects exist: every path but a public http one is
     refused (http 401, websocket closed 4401 before accept), matched or not."""
 
-    def __init__(self, app: Any, public: frozenset[str]):
-        self.app, self.public = app, public
+    def __init__(self, app: Any, public: frozenset[str], guard: Any = None):
+        self.app, self.public, self.guard = app, public, guard
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         kind = scope["type"]
+        if kind in ("http", "websocket") and self.guard is not None and self.guard.problems(scope["app"]):
+            if kind == "websocket":
+                await receive()
+                return await send({"type": "websocket.close", "code": 1011, "reason": "server misconfigured"})
+            return await JSONResponse({"detail": "server misconfigured: a route has no access check"},
+                                      status_code=503)(scope, receive, send)
         if kind not in ("http", "websocket") or (kind == "http" and scope["path"] in self.public):
             return await self.app(scope, receive, send)
         conn = HTTPConnection(scope)
@@ -117,11 +126,19 @@ def create_app(platform: Any | None = None, login: Any | None = None) -> FastAPI
     app = FastAPI(title="rplat", docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     app.state.platform = platform or Platform()
     app.state.login = login if login is not None else build_login()
+    from rplat.api.auth import Access, RouteGuard, check_routes, walk_routes
+
+    app.state.access = Access(app.state.platform.meta, app.state.login) if app.state.login is not None else None
     found = discover_routes()
     public = _public_paths(found)
+    public_ids = [id(r) for _, router, is_public in found if is_public for _, r, _ in walk_routes(router.routes)]
 
-    app.add_middleware(LoginGate, public=public)
+    # the guard re-checks the whole route table whenever it changes, so a route added after this function
+    # returns (on the app, on a discovered router, at startup) is checked too
+    app.add_middleware(LoginGate, public=public, guard=RouteGuard(public_ids))
 
     for _, router, is_public in found:
+        if not is_public:
+            check_routes(router.routes)
         app.include_router(router, dependencies=[] if is_public else [Depends(require_login)])
     return app

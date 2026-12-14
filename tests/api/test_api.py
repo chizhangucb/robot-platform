@@ -2,14 +2,20 @@
 import re
 
 import pytest
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.testclient import TestClient
 
 from rplat.api import create_app
 from rplat.api import app as appmod
+from rplat.api.auth import signed_in
 from rplat.platform import Platform
 from rplat.cli import build_app
 from typer.testing import CliRunner
+
+
+def _person(login, subject):
+    from rplat.slots import Identity
+    return login._issue(Identity(subject=subject, kind="person")).token
 
 
 @pytest.fixture
@@ -36,7 +42,7 @@ def test_other_paths_without_login_are_401(client, path):
 
 def test_bad_token_is_401_and_good_token_reaches_the_route(parts, monkeypatch):
     p, login = parts
-    r = APIRouter()
+    r = APIRouter(dependencies=[Depends(signed_in)])
 
     @r.get("/whoami")
     def whoami(request: Request):
@@ -45,9 +51,11 @@ def test_bad_token_is_401_and_good_token_reaches_the_route(parts, monkeypatch):
     monkeypatch.setattr(appmod, "discover_routes", lambda: [("x", r, False)])
     c = TestClient(create_app(p, login))
     assert c.get("/whoami", headers={"Authorization": "Bearer nope"}).status_code == 401
-    token = login.issue_agent_key("agent:a")
+    orphan = login.issue_agent_key("agent:a")  # an agent key whose member does not exist reaches nothing
+    assert c.get("/whoami", headers={"Authorization": f"Bearer {orphan}"}).status_code == 401
+    token = _person(login, "a")
     ok = c.get("/whoami", headers={"Authorization": f"Bearer {token}"})
-    assert ok.status_code == 200 and ok.json() == {"sub": "agent:a"}
+    assert ok.status_code == 200 and ok.json() == {"sub": "a"}
     assert c.get("/missing", headers={"Authorization": f"Bearer {token}"}).status_code == 404
     login.revoke(token)
     assert c.get("/whoami", headers={"Authorization": f"Bearer {token}"}).status_code == 401
@@ -94,9 +102,9 @@ def test_serve_command_is_discovered():
 @pytest.fixture
 def protected(parts, monkeypatch):
     p, login = parts
-    r = APIRouter()
+    r = APIRouter(dependencies=[Depends(signed_in)])
 
-    @r.get("/stations/{sid}")
+    @r.get("/stations")  # signed_in alone may not sit on a path with ids (auth.route_problems)
     def station(sid: str):
         raise HTTPException(404, f"station {sid} not found", headers={"X-Why": "missing"})
 
@@ -109,8 +117,8 @@ _orig = appmod.discover_routes
 
 def test_a_routes_own_404_detail_and_headers_come_through(protected):
     c, login = protected
-    h = {"Authorization": f"Bearer {login.issue_agent_key('a')}"}
-    r = c.get("/stations/abc", headers=h)
+    h = {"Authorization": f"Bearer {_person(login, 'a')}"}
+    r = c.get("/stations?sid=abc", headers=h)
     assert r.status_code == 404 and r.json() == {"detail": "station abc not found"} and r.headers["x-why"] == "missing"
     assert c.get("/nothing-here", headers=h).status_code == 404
 
@@ -136,7 +144,7 @@ def test_head_on_health_works(client):
 def ws_app(parts, monkeypatch):
     from fastapi import WebSocket
     p, login = parts
-    r = APIRouter()
+    r = APIRouter(dependencies=[Depends(signed_in)])
 
     @r.websocket("/live")
     async def live(ws: WebSocket):
@@ -147,7 +155,8 @@ def ws_app(parts, monkeypatch):
     monkeypatch.setattr(appmod, "discover_routes", lambda: [*_orig(), ("live", r, False)])
     app = create_app(p, login)
 
-    @app.websocket("/late")  # added after startup, outside discovery: the gate still covers it
+    # added after startup, outside discovery: the gate still covers it, and it must declare its check too
+    @app.websocket("/late", dependencies=[Depends(signed_in)])
     async def late(ws: WebSocket):
         await ws.accept()
         await ws.send_json({"open": True})
@@ -170,9 +179,9 @@ def test_websocket_without_login_is_closed_4401_before_accept(ws_app, path):
 
 def test_websocket_with_login_connects_and_sees_identity(ws_app):
     c, login = ws_app
-    h = {"Authorization": f"Bearer {login.issue_agent_key('agent:w')}"}
+    h = {"Authorization": f"Bearer {_person(login, 'w')}"}
     with c.websocket_connect("/live", headers=h) as ws:
-        assert ws.receive_json() == {"sub": "agent:w"}
+        assert ws.receive_json() == {"sub": "w"}
     with c.websocket_connect("/late", headers=h) as ws:
         assert ws.receive_json() == {"open": True}
 

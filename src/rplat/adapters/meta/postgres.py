@@ -39,6 +39,50 @@ def sqlalchemy_url(url: str) -> str:
     return url
 
 
+def rplat_tables() -> list:
+    """Every table the SQL meta adapters create (records, links, the blob ledger, spent start tokens)."""
+    from rplat.adapters.meta import _ledger, _spent
+    from rplat.adapters.meta import _sql as sql
+
+    return [*sql.Base.metadata.tables.values(), *_ledger._md.tables.values(), *_spent._md.tables.values()]
+
+
+_RLS_HOOKED = False
+
+
+def rls_on_create() -> None:
+    """Turn on row level security in the same transaction that creates any rplat table on Postgres.
+
+    Supabase serves every table in the schema through its REST API to the anon key and to every signed-in user;
+    a table this adapter makes at run time (``create_all``) would be open there until the migration ran. With
+    RLS on and no policy, only the owner (this connection) and the service role reach it."""
+    global _RLS_HOOKED
+    if _RLS_HOOKED:
+        return
+    from sqlalchemy import DDL, event
+
+    for t in rplat_tables():
+        event.listen(t, "after_create", DDL(f"ALTER TABLE {t.name} ENABLE ROW LEVEL SECURITY")
+                     .execute_if(dialect="postgresql"))
+    _RLS_HOOKED = True
+
+
+def refuse_open_tables(engine) -> None:
+    """Refuse to run on a schema holding an rplat table without row level security (made by an older rplat):
+    apply ``supabase/migrations/20261215000000_login.sql`` first."""
+    from sqlalchemy import text
+
+    names = [t.name for t in rplat_tables()]
+    with engine.connect() as c:
+        rows = c.execute(text("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                              "WHERE n.nspname = current_schema() AND c.relkind = 'r' "
+                              "AND c.relname = ANY(:names) AND NOT c.relrowsecurity"), {"names": names}).all()
+    if rows:
+        engine.dispose()
+        raise RuntimeError(f"tables {sorted(r[0] for r in rows)} have no row level security, so Supabase's REST API "
+                           "serves them to anyone with the anon key; apply supabase/migrations first")
+
+
 @register("meta", "postgres")
 class PostgresStore(SQLBackedStore):
     """Records in Postgres (Supabase or any). ``schema`` puts the table in that schema instead of public."""
@@ -53,7 +97,9 @@ class PostgresStore(SQLBackedStore):
             raise ValueError(f"bad schema name {schema!r}")
         self.schema = schema
         args = {"options": f"-csearch_path={schema}"} if schema else None
+        rls_on_create()
         self._open(sqlalchemy_url(self.url), args)
+        refuse_open_tables(self.engine)
 
     def reopen(self) -> "PostgresStore":
         return PostgresStore(self.url, self.schema)
