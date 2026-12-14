@@ -329,19 +329,6 @@ class Index:
                 return Session.model_validate_json(r["record_json"])
         raise KeyError(f"no session {session_id} in the index")
 
-    def state(self) -> tuple:
-        """A cheap token that changes whenever an episode or label row is written (each write replaces the table
-        file, so its size, mtime, ctime or inode moves). Readers that cache what they derived from those rows
-        compare it to know when to read again."""
-        out = []
-        for table in ("episode", "label"):
-            try:
-                st = self._path(table).stat()
-                out.append((st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_dev))
-            except FileNotFoundError:
-                out.append(None)
-        return tuple(out)
-
     def recovered_sha256(self, session_id: str) -> str | None:
         """The sha256 of a recovered session's recovered copy, the file its episodes were read from (the
         ``Session`` record holds only the original's hash). None for a session that was not recovered, or one
@@ -367,29 +354,15 @@ class Index:
     def episodes(self, session_id: str | None = None) -> list[Episode]:
         """Episodes with what people decided laid over what the file recorded."""
         labels = self.rows("label")
-        out = []
-        for r in self.rows("episode"):
-            if session_id is not None and r["session_id"] != session_id:
-                continue
-            ep = Episode.model_validate_json(r["record_json"])
-            mine = sorted((x for x in labels if x["episode_id"] == ep.id), key=lambda x: x["time_ns"])
-            update: dict[str, Any] = {}
-            for key in SINGLE_LABELS:
-                vals = [x["value"] for x in mine if x["key"] == key]
-                if vals:
-                    update[key] = vals[-1]
-            for key, field_ in (("label", "labels"), ("validity_flag", "validity_flags"),
-                                ("allowed_export", "allowed_exports")):
-                vals = [x["value"] for x in mine if x["key"] == key]
-                if vals:
-                    update[field_] = tuple(dict.fromkeys([*getattr(ep, field_), *vals]))
-            out.append(ep.model_copy(update=update) if update else ep)
+        out = [_decided(Episode.model_validate_json(r["record_json"]), labels) for r in self.rows("episode")
+               if session_id is None or r["session_id"] == session_id]
         return sorted(out, key=lambda e: (e.session_id, e.index))
 
     def episode(self, episode_id: str) -> Episode:
-        for e in self.episodes():
-            if e.id == episode_id:
-                return e
+        """One episode, read fresh, with what people decided laid over it."""
+        for r in self.rows("episode"):
+            if r["episode_id"] == episode_id:
+                return _decided(Episode.model_validate_json(r["record_json"]), self.rows("label"))
         raise KeyError(f"no episode {episode_id} in the index")
 
     # ---------------------------------------------------------------- what people decide
@@ -421,6 +394,21 @@ class Index:
 
 
 # ---------------------------------------------------------------- what `rplat session show` prints
+
+
+def _decided(ep: Episode, labels: Sequence[dict[str, Any]]) -> Episode:
+    """``ep`` with its label rows laid over it: the latest of each single label, every multi label added."""
+    mine = sorted((x for x in labels if x["episode_id"] == ep.id), key=lambda x: x["time_ns"])
+    update: dict[str, Any] = {}
+    for key in SINGLE_LABELS:
+        vals = [x["value"] for x in mine if x["key"] == key]
+        if vals:
+            update[key] = vals[-1]
+    for key, field_ in (("label", "labels"), ("validity_flag", "validity_flags"), ("allowed_export", "allowed_exports")):
+        vals = [x["value"] for x in mine if x["key"] == key]
+        if vals:
+            update[field_] = tuple(dict.fromkeys([*getattr(ep, field_), *vals]))
+    return ep.model_copy(update=update) if update else ep
 
 
 def describe(session: Session, streams: Iterable[Stream], episodes: Iterable[Episode]) -> dict[str, Any]:

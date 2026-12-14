@@ -280,6 +280,24 @@ class FrameSource:
 # ---------------------------------------------------------------- training view
 
 
+@dataclass(frozen=True)
+class PinnedEpisode:
+    """What a view reads of an episode, copied when the view is built: exactly the digest's ``VIEW_FIELDS`` for
+    episodes. Frozen, with tuples only, so nothing done to the record it came from changes what the view reads."""
+
+    id: str
+    session_id: str
+    arms: tuple[str, ...]
+    start_time_ns: int | None
+    end_time_ns: int | None
+    source: str
+
+    @classmethod
+    def of(cls, ep: Any) -> "PinnedEpisode":
+        return cls(id=str(ep.id), session_id=str(ep.session_id), arms=tuple(ep.arms or ()),
+                   start_time_ns=ep.start_time_ns, end_time_ns=ep.end_time_ns, source=str(ep.source))
+
+
 class TrainingView:
     """The train episodes of a revision as frames, behind the revision checks. Build it with ``training_view``.
 
@@ -287,19 +305,23 @@ class TrainingView:
     every read is pinned to that hash: the bytes are hashed as they are read and only those bytes are parsed, so a
     file replaced after any check is refused, never read.
 
-    The view serves only its own episodes, the revision's train split as they were when it was built (window and
-    arms pinned), and before each episode is read it checks again that the episode is not flagged or held out
-    now (``UseCheck``): a refusal made at use binds every read, so a view built before a lock or a flag refuses
-    with ``RevisionRefused`` from then on."""
+    The view serves only its own episodes, the revision's train split, each pinned when the view is built
+    (``PinnedEpisode``: window, arms, session, source). A record passed in is used only for its id.
+
+    Refusals at use bind every read, from the next episode boundary: at the start of every episode read
+    (``frames`` moving to the next episode, ``episode_frames``, ``len``) the episode is checked again, fresh
+    against the index and the meta store (``use_problem``, no cache), for refusing flags and held-out locks,
+    and refused with ``RevisionRefused``. An episode whose read already started finishes its frames; if a
+    refusal landed while it was read, that is recorded as a ``dataset_refused`` event naming the episode and the
+    refusal, so an audit finds it."""
 
     def __init__(self, ds: "Datasets", revision: "DatasetRevision", episodes: Sequence["Episode"]):
-        from rplat.data.revision import RevisionRefused, UseCheck
+        from rplat.data.revision import RevisionRefused
 
         self.ds = ds
         self.revision = revision
-        self.episodes = tuple(episodes)
+        self.episodes = tuple(PinnedEpisode.of(e) for e in episodes)
         self._by_id = {e.id: e for e in self.episodes}
-        self._use = UseCheck(ds, revision)
         sids = sorted({e.session_id for e in self.episodes})
         problems = [x for x in (ds.raw_problem(s) for s in sids) if x]
         if problems:
@@ -317,30 +339,38 @@ class TrainingView:
             raise ValueError(f"episode {ep.id} has source {ep.source}, which the revision's mix has no weight for")
         return float(mix[ep.source])
 
-    def _own(self, ep: "Episode | str") -> "Episode":
-        """The view's own pinned record of ``ep``, checked for use now; anything else is refused."""
-        from rplat.data.revision import RevisionRefused
+    def _own(self, ep: "Episode | PinnedEpisode | str") -> PinnedEpisode:
+        """The view's pinned record of ``ep``, checked for use now; anything else is refused."""
+        from rplat.data.revision import RevisionRefused, use_problem
 
         eid = ep if isinstance(ep, str) else ep.id
         mine = self._by_id.get(eid)
         if mine is None:
             raise RevisionRefused([f"episode {eid} is not a train episode of revision {self.revision.id}: the view "
                                    "serves only its own"])
-        why = self._use.problem(eid)
+        why = use_problem(self.ds, self.revision, eid)
         if why:
             raise RevisionRefused([why])
         return mine
 
+    def _read(self, mine: PinnedEpisode) -> Iterator[TrainFrame]:
+        """Every frame of one checked episode, then a record if a refusal landed while they were read."""
+        from rplat.data.revision import log_refusal, use_problem
+
+        yield from self.source.frames(mine, self.weight(mine))
+        why = use_problem(self.ds, self.revision, mine.id)
+        if why:
+            log_refusal(self.ds, self.revision.workspace_id, why, revision=self.revision.id, episode_id=mine.id,
+                        read="finished: the refusal landed while its frames were read, it binds from the next "
+                             "episode")
+
     def frames(self) -> Iterator[TrainFrame]:
         for e in self.episodes:
-            mine = self._own(e)
-            yield from self.source.frames(mine, self.weight(mine))
+            yield from self._read(self._own(e))
 
-    def episode_frames(self, ep: "Episode | str") -> list[TrainFrame]:
-        """The frames of one of the view's episodes, inside the window it had when the view was built (the
-        record passed in is used only for its id)."""
-        mine = self._own(ep)
-        return list(self.source.frames(mine, self.weight(mine)))
+    def episode_frames(self, ep: "Episode | PinnedEpisode | str") -> list[TrainFrame]:
+        """The frames of one of the view's episodes, inside the window pinned when the view was built."""
+        return list(self._read(self._own(ep)))
 
     def __len__(self) -> int:
         return sum(int(ok.sum()) for e in self.episodes for (_, _, _, ok) in self.source.arrays(self._own(e)).values())

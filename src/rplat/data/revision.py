@@ -506,56 +506,59 @@ def check_revision(ds: Datasets, rev: DatasetRevision, derivation: Derivation | 
         raise RevisionRefused(list(dict.fromkeys(reasons)))
 
 
-class UseCheck:
-    """The refusals made at use, made again before each episode is read: a refusing flag on the episode or any
-    source of it, or a held-out lock on its session or origin, binds every later read of a view built earlier.
-
-    Cached per episode, and the cache is dropped whenever the state it was read from changes: the index's
-    episode and label tables (``Index.state``, which moves on every write, in this process or another) and the
-    ids of the workspace's held-out sets (one meta store query per read). So no cached verdict outlives a flag
-    or a lock."""
-
-    def __init__(self, ds: Datasets, rev: DatasetRevision):
-        self.ds, self.rev = ds, rev
-        self._state: Any = object()
-        self._verdict: dict[str, str | None] = {}
-        self._held_sessions: dict[str, str] = {}
-        self._held_ids: set[str] = set()
-
-    def _now(self) -> tuple:
-        idx = self.ds.index
-        sets = held_out_sets(self.ds, self.rev.workspace_id)
-        return (idx.state() if idx is not None and hasattr(idx, "state") else None,
-                tuple(sorted(h.id for h in sets))), sets
-
-    def problem(self, eid: str) -> str | None:
-        now, sets = self._now()
-        if now != self._state:
-            self.ds.refresh()
-            self._state, self._verdict = now, {}
-            self._held_ids = {e for h in sets for e in h.episode_ids}
-            self._held_sessions = {self.ds.episode(e).session_id: e for e in sorted(self._held_ids)}
-        if eid not in self._verdict:
-            self._verdict[eid] = self._check(eid)
-        return self._verdict[eid]
-
-    def _check(self, eid: str) -> str | None:
+def _fresh_episode(ds: Datasets, episode_id: str) -> Episode:
+    """An episode as the stores hold it now, nothing cached: the index (with its labels) and the meta store,
+    with the refusing flags of both (a captured episode is mirrored into the meta store, where it can be
+    flagged too)."""
+    found = []
+    if ds.index is not None:
         try:
-            chain = chain_of(self.ds, eid)
-        except KeyError as e:
-            return str(e.args[0])
-        for e in chain:
-            bad = [f for f in REFUSED_FLAGS if f in e.validity_flags]
-            if bad:
-                where = "" if e.id == eid else f" (its source {e.id})"
-                return f"episode {eid}{where} is flagged {', '.join(bad)} now: it never trains"
-        for e in chain:
-            if e.id in self._held_ids:
-                return f"episode {eid} is held out now (episode {e.id}): it never trains"
-            if e.session_id in self._held_sessions:
-                return (f"episode {eid} is in a session held out now ({e.session_id}, episode "
-                        f"{self._held_sessions[e.session_id]}): it never trains")
+            found.append(ds.index.episode(episode_id))
+        except KeyError:
+            pass
+    try:
+        found.append(ds.meta.get(Episode, episode_id))
+    except KeyError:
+        pass
+    if not found:
+        raise KeyError(f"no episode {episode_id} in the index or the meta store")
+    flags = tuple(dict.fromkeys(f for e in found for f in e.validity_flags))
+    return found[0].model_copy(update={"validity_flags": flags})
+
+
+def use_problem(ds: Datasets, rev: DatasetRevision, episode_id: str) -> str | None:
+    """Why ``episode_id`` must not be read for training now, or None: a refusing flag on it or any source of it,
+    or a held-out lock on it, its origin or its session. Read fresh from the index and the meta store on every
+    call (no cache), so a flag or a lock written anywhere binds the next call."""
+    try:
+        chain, cur, seen = [], episode_id, set()
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            chain.append(_fresh_episode(ds, cur))
+            cur = chain[-1].derived_from
+    except KeyError as e:
+        return str(e.args[0])
+    for e in chain:
+        bad = [f for f in REFUSED_FLAGS if f in e.validity_flags]
+        if bad:
+            where = "" if e.id == episode_id else f" (its source {e.id})"
+            return f"episode {episode_id}{where} is flagged {', '.join(bad)} now: it never trains"
+    held = {e for h in held_out_sets(ds, rev.workspace_id) for e in h.episode_ids}
+    if not held:
         return None
+    ours = {e.id for e in chain}
+    for h in sorted(held):
+        if h in ours:
+            return f"episode {episode_id} is held out now (episode {h}): it never trains"
+    sessions = {e.session_id for e in chain}
+    for h in sorted(held):
+        try:
+            sid = _fresh_episode(ds, h).session_id
+        except KeyError:
+            return f"held-out episode {h} is in no store: cannot tell whether episode {episode_id} is held out"
+        if sid in sessions:
+            return f"episode {episode_id} is in a session held out now ({sid}, episode {h}): it never trains"
+    return None
 
 
 def _outside_source(eid: str, chain: Sequence[Episode]) -> list[str]:

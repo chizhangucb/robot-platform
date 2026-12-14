@@ -116,7 +116,7 @@ def test_a_derived_episode_is_refused_when_its_source_is_flagged_later(tmp_path)
     w.add([EpSpec()])
     rev = w.revise([{"step": "trim_idle"}]).revision
     view = training_view(w.ds, rev)
-    derived = [e for e in view.episodes if e.derived_from is not None]
+    derived = [w.ds.episode(e.id) for e in view.episodes if w.ds.episode(e.id).derived_from is not None]
     assert derived
     root = derived[0].derived_from
     assert root in ids

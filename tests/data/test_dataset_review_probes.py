@@ -128,7 +128,7 @@ def test_a_gate_failed_recording_never_trains_whatever_the_recipe_lists(tmp_path
             revise(w.ds, recipe)
         return
     done = revise(w.ds, recipe)
-    roots = {e.id: (e.derived_from or e.id) for e in training_view(w.ds, done.revision).episodes}
+    roots = {e.id: (w.ds.episode(e.id).derived_from or e.id) for e in training_view(w.ds, done.revision).episodes}
     assert not set(roots.values()) & failed
     assert audit_view(w.ds, done.revision).ok
 
