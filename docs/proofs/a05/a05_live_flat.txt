@@ -1,0 +1,10 @@
+PASS sim6: 5 checks in 0.02s
+  snapshot enrolled 847807587ce7b3880d9fbf047c62bcda723ae98b815218f5dc2824397261b075 live 847807587ce7b3880d9fbf047c62bcda723ae98b815218f5dc2824397261b075
+
+BLOCKED sim6: 5 checks in 0.02s
+  snapshot enrolled 847807587ce7b3880d9fbf047c62bcda723ae98b815218f5dc2824397261b075 live d778765da5fca022d6e760b8b01c411cb640e020a1b21b926071d00b1ddce102
+  identity: cam_front and cam_overhead are swapped: serial sim6-cam-front reports as cam_overhead, serial sim6-cam-overhead reports as cam_front
+  reference_image: cam_front: live view does not match its reference (37% of pixels differ, limit 10%)
+  reference_image: cam_overhead: live view does not match its reference (37% of pixels differ, limit 10%)
+  snapshot: the station differs from its enrolled snapshot: cam_front: serial changed; cam_overhead: serial changed
+
