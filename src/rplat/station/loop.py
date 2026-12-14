@@ -51,6 +51,7 @@ position or any other simulator truth is refused at load; to see the ball, a pol
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import math
 import sys
@@ -818,7 +819,17 @@ class ControlLoop:
                 self.executor.close()
             finally:
                 self._flush_calls(wait=False)
-        return CloseResult([c.call_id for c in self.executor.abandoned()], self.w.failure)
+        self._closed_with = CloseResult([c.call_id for c in self.executor.abandoned()], self.w.failure)
+        return self._closed_with
+
+    def mark_whole(self) -> bool:
+        """Write ``recording_complete`` (``WHOLE``), the last thing the loop writes, once ``close`` has returned and
+        no write failed: the file's own positive word that the recording is whole. It goes through the guarded
+        writer, so after any failure it is never written, and a failure writing it leaves it out. True if written."""
+        closed = getattr(self, "_closed_with", None)
+        if closed is None or closed.record_failure is not None or self.w.failure is not None:
+            return False
+        return self._event(WHOLE, {"episodes": self._episodes}) and self.w.failure is None
 
 
 # ---------------------------------------------------------------- jitter from the file
@@ -866,6 +877,9 @@ FILE_NOT_INDEXED = "sealed, not indexed: the next collect, run or index rebuild 
 FILE_FAILED = "sealed, recording failed: never indexed"
 FILE_UNSEALED = "unsealed: a crash left it; it is recovered when it is indexed"
 FILE_STATES = (FILE_NOT_ENDED, FILE_INDEXED, FILE_NOT_INDEXED, FILE_FAILED, FILE_UNSEALED)
+#: the event a run writes last, before sealing, when its recording is whole (``ControlLoop.mark_whole``). Only a
+#: sealed file that has it, and no ``record_failed``, is ever indexed by a run or a catch-up.
+WHOLE = "recording_complete"
 
 
 class SessionInterrupted(KeyboardInterrupt):
@@ -921,64 +935,101 @@ def file_sealed(path: Any) -> bool:
         return False
 
 
-def end_session(loop: Any, writer: Any, path: Any, release: Sequence[tuple[str, Callable[[], Any]]]) -> Ended:
-    """Close the loop, seal the file, then every ``release`` step (device disconnect, sim close). Each runs whatever
-    the one before raised, Ctrl-C included. Sealing and indexing are two steps: the file is sealed if ``finish()``
-    sealed it, whatever ``close()`` raised after that (a file left writable is a warning). It is indexable if
-    sealed and nothing says the recording failed."""
+def recording_problem(path: Any) -> str | None:
+    """Why the session file at ``path`` may not be indexed, or None when it may: it is sealed, says positively that
+    its recording is whole (``WHOLE``) and has no ``record_failed``. Read from the file alone, never from what a
+    failure event might have said: a file without the positive word is never indexed."""
     from rplat.data.session import SessionReader
 
+    try:
+        rd = SessionReader(path)
+        if not rd.sealed:
+            return "not sealed (a run may still be writing it, or a crash left it)"
+        types = {e["type"] for e in rd.events()}
+    except Exception as e:  # noqa: BLE001 - an unreadable file is never indexed
+        return f"cannot be read: {type(e).__name__}: {e}"
+    if "record_failed" in types:
+        return "its recording failed (record_failed)"
+    if WHOLE not in types:
+        return f"no {WHOLE} event: the run that wrote it never said its recording was whole"
+    return None
+
+
+def end_session(loop: Any, writer: Any, path: Any, release: Sequence[tuple[str, Callable[[], Any]]]) -> Ended:
+    """Close the loop, mark the recording whole (only when nothing failed), seal the file, then every ``release``
+    step (device disconnect, sim close). Each runs whatever the one before raised, Ctrl-C included. A Ctrl-C while
+    sealing gets one more try (``close`` is safe to retry) and is raised later. The file is indexable only if it is
+    sealed and says it is whole (``recording_problem``)."""
     problems: list[str] = []
     caught: list[BaseException] = []
-    got = _steps([("closing the loop failed", loop.close), ("sealing the file failed", writer.close), *release], problems, caught)
+
+    def seal() -> None:
+        try:
+            writer.close()
+        except BaseException as e:
+            if isinstance(e, Exception):
+                raise
+            caught.append(e)  # the Ctrl-C is raised once the session is sealed and indexed
+            writer.close()  # one more try: an interrupted close is safe to run again
+
+    got = _steps([("closing the loop failed", loop.close), ("marking the recording whole failed", loop.mark_whole),
+                  ("sealing the file failed", seal), *release], problems, caught)
     closed = got[0]
     sealed = file_sealed(path)
-    failed = closed is not None and closed.record_failure is not None
-    if closed is None and any(isinstance(e, Exception) for e in caught[:1]):
-        failed = True  # the loop could not say how the recording ended: never indexed as whole
-    if sealed and not failed:
-        try:
-            failed = any(e["type"] == "record_failed" for e in SessionReader(path).events())
-        except Exception as e:  # noqa: BLE001
-            problems.append(f"reading the sealed file: {type(e).__name__}: {e}")
-            failed = True
+    why = recording_problem(path) if sealed else "not sealed"
+    if sealed and why is not None and not (closed is not None and closed.record_failure is not None):
+        problems.append(f"not indexed: {why}")
     interrupt = next((e for e in caught if not isinstance(e, Exception)), None)
-    return Ended(closed, sealed, sealed and not failed, problems, interrupt)
+    return Ended(closed, sealed, why is None, problems, interrupt)
 
 
 def index_session(platform: Any, path: Any) -> Any:
-    """Index one sealed session file and store its session and episode records. Returns what ``ingest`` built."""
+    """Index one sealed session file and store its session and episode records. Safe to run again on a file a
+    Ctrl-C left half indexed: the index rows are replaced with the same rows, and only records the meta store does
+    not hold yet are put. Returns what ``ingest`` built."""
     from rplat.data.index import Index
 
     built = Index(platform.home / "index").ingest(path, meta=platform.meta)
-    platform.meta.put(built.session)
-    for ep in built.episodes:
-        platform.meta.put(ep)
+    for rec in (built.session, *built.episodes):
+        if platform.meta.try_get(type(rec), rec.id) is None:
+            platform.meta.put(rec)
     return built
 
 
-def index_pending(platform: Any) -> list[str]:
-    """Index every sealed session file under ``sessions/`` that a run left unindexed (it was interrupted while
-    indexing), skipping unsealed files (a run may still be writing them) and failed recordings. A file counts as
-    indexed when a session row names it (``raw_log_key``), not by its name. Returns the session ids indexed."""
+def index_pending(platform: Any, report: list[str] | None = None) -> list[str]:
+    """Index every session file under ``sessions/`` that a run left unindexed or half indexed (interrupted while
+    indexing). A file is done only when its session row (by ``raw_log_key``) and its meta session and episode
+    records are all present; when only one side is, the missing side is completed. A file is indexed only if it says
+    positively that it is whole (``recording_problem``); every file skipped, or refused while indexing, gets one
+    line in ``report`` naming it and why, and never stops the files after it. Returns the session ids indexed."""
     from rplat.data.index import Index
-    from rplat.data.session import SessionReader
+    from rplat.schema import Episode, Session
 
     folder = platform.home / "sessions"
     if not folder.exists():
         return []
-    known = {r["raw_log_key"] for r in Index(platform.home / "index").rows("session")}
+    idx = Index(platform.home / "index")
+    by_key = {r["raw_log_key"]: r["session_id"] for r in idx.rows("session")}
+    eps: dict[str, list[str]] = {}
+    for r in idx.rows("episode"):
+        eps.setdefault(r["session_id"], []).append(r["episode_id"])
+    have_ses = {s.id for s in platform.meta.find(Session)}
+    have_eps = {e.id for e in platform.meta.find(Episode)}
     done = []
     for p in sorted(folder.glob("*.mcap")):
-        if p.name.endswith(".recovered.mcap") or f"sessions/{p.name}" in known:
+        sid = by_key.get(f"sessions/{p.name}")
+        if p.name.endswith(".recovered.mcap") or (
+                sid is not None and sid in have_ses and all(e in have_eps for e in eps.get(sid, ()))):
             continue
-        try:
-            rd = SessionReader(p)
-            if not rd.sealed or any(e["type"] == "record_failed" for e in rd.events()):
+        why = recording_problem(p)
+        if why is None:
+            try:
+                done.append(index_session(platform, p).session.id)
                 continue
-        except Exception:  # noqa: BLE001 - not a readable session: left for a rebuild to report
-            continue
-        done.append(index_session(platform, p).session.id)
+            except Exception as e:  # noqa: BLE001 - one bad file never stops the good ones after it
+                why = "refused while indexing: " + " ".join(f"{type(e).__name__}: {e}".split())
+        if report is not None:
+            report.append(f"not indexed: sessions/{p.name}: {why}")
     return done
 
 
@@ -997,13 +1048,14 @@ class SessionResult:
     enrolled: bool = False  # the station was enrolled on first use
     file_state: str = FILE_NOT_ENDED  # what the session file is now (``FILE_STATES``)
     caught_up: list[str] = field(default_factory=list)  # sealed sessions an earlier run left unindexed, indexed now
+    catch_up_skipped: list[str] = field(default_factory=list)  # one line per file catch-up did not index, and why
 
     def to_dict(self) -> dict[str, Any]:
         return {"session_id": self.session_id, "path": self.path, "station_id": self.station_id,
                 "snapshot_id": self.snapshot_id, "snapshot_digest": self.snapshot_digest,
                 "checkpoint_id": self.checkpoint_id, "rate_hz": self.rate_hz, "stopped": self.stopped,
                 "enrolled": self.enrolled, "jitter": self.jitter, "file_state": self.file_state,
-                "caught_up": self.caught_up,
+                "caught_up": self.caught_up, "catch_up_skipped": self.catch_up_skipped,
                 "episodes": [{"episode_id": e.episode_id, "index": e.index, "end_reason": e.end_reason,
                               "outcome": e.outcome, "ticks": e.ticks, "home_ticks": e.home_ticks, "flags": e.flags,
                               "skipped": e.skipped, "lateness_ms": e.lateness_ms} for e in self.episodes]}
@@ -1012,14 +1064,17 @@ class SessionResult:
 TASK_KEY = "ball_into_tray"
 
 
-def ensure_task(meta: Any, workspace_id: str) -> Any:
+def ensure_task(meta: Any, workspace_id: str, lock: Any = None) -> Any:
+    """The task, made on first use. Where two runs can come at once, pass the index lock (``Index.locked()``): the
+    find and the put run under it, so the second run reuses the first's task."""
     from rplat.schema import Task
 
-    found = [t for t in meta.find(Task, key=TASK_KEY) if t.workspace_id == workspace_id]
-    if found:
-        return max(found, key=lambda t: t.version)
-    return meta.put(Task(workspace_id=workspace_id, key=TASK_KEY, name="ball into tray",
-                         instruction="put the ball in the tray", success_criteria="ball rests in the tray"))
+    with lock if lock is not None else contextlib.nullcontext():
+        found = [t for t in meta.find(Task, key=TASK_KEY) if t.workspace_id == workspace_id]
+        if found:
+            return max(found, key=lambda t: t.version)
+        return meta.put(Task(workspace_id=workspace_id, key=TASK_KEY, name="ball into tray",
+                             instruction="put the ball in the tray", success_criteria="ball rests in the tray"))
 
 
 def scripted_policy(role: str, rate_hz: float, horizon: int = 10) -> Any:
@@ -1049,15 +1104,17 @@ def checkpoint_for(policy: Any, adapter: str, steps_per_call: int, *, task_id: s
     return Checkpoint(workspace_id=workspace_id, task_id=task_id, policy_adapter=adapter, execution=ex)
 
 
-def ensure_checkpoint(meta: Any, task: Any, policy: Any, adapter: str, steps_per_call: int) -> Any:
-    """The stored checkpoint for this configuration: the same configuration reuses it, any change is a new one."""
+def ensure_checkpoint(meta: Any, task: Any, policy: Any, adapter: str, steps_per_call: int, lock: Any = None) -> Any:
+    """The stored checkpoint for this configuration: the same configuration reuses it, any change is a new one. The
+    find and the put run under ``lock`` (the index lock) where two runs can come at once."""
     from rplat.schema import Checkpoint
 
     want = checkpoint_for(policy, adapter, steps_per_call, task_id=task.id, workspace_id=task.workspace_id)
-    for ck in meta.find(Checkpoint, task_id=task.id):
-        if ck.policy_adapter == adapter and ck.execution == want.execution:
-            return ck
-    return meta.put(want)
+    with lock if lock is not None else contextlib.nullcontext():
+        for ck in meta.find(Checkpoint, task_id=task.id):
+            if ck.policy_adapter == adapter and ck.execution == want.execution:
+                return ck
+        return meta.put(want)
 
 
 def own_store(meta: Any, station_id: str) -> None:
@@ -1095,7 +1152,7 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
                           "today (trained checkpoints are A10)")
     require_allowed("robot", "sim6", allow_fakes)
     meta, blob = platform.meta, platform.blob
-    station = snap.ensure_station(meta, wiring.station, workspace_id)
+    station = snap.ensure_station(meta, wiring.station, workspace_id, Index(platform.home / "index").locked())
     own_store(meta, station.id)
     folder = platform.workdir("stations", wiring.station)
     files = cal.CalibrationFile(folder / "calibration", station.id, workspace_id)
@@ -1116,7 +1173,8 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
     if not report.passed:
         raise StationBlocked(report)
 
-    caught_up = index_pending(platform)  # sealed sessions an interrupted run left unindexed
+    skipped: list[str] = []
+    caught_up = index_pending(platform, skipped)  # sealed sessions an interrupted run left unindexed
     clock: RealClock | SimClock = SimClock() if sim_time else RealClock()
     rate = float(expected.control_hz)
     sim, writer = None, None
@@ -1124,10 +1182,10 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
         sim = SimStation(wiring, allow_fakes, clock=clock.seconds).open()
         robot, sensors = sim.robot, sim.sensors
         limits = limits_from_profile(expected.safety_profile, robot.equipment())
-        task = ensure_task(meta, workspace_id)
+        task = ensure_task(meta, workspace_id, Index(platform.home / "index").locked())
         role = robot.equipment().arms[0].role
         policy = scripted_policy(role, rate, horizon)
-        ck = ensure_checkpoint(meta, task, policy, policy_name, steps_per_call)
+        ck = ensure_checkpoint(meta, task, policy, policy_name, steps_per_call, Index(platform.home / "index").locked())
         session_id = new_id("ses")
         path = platform.home / "sessions" / f"{session_id}.mcap"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1136,7 +1194,7 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
                             planner_adapter="none", started_at_ns=clock.mono_ns() + clock.offset_ns)
         writer = SessionWriter(path, smeta, clock_ns=lambda: clock.mono_ns() + clock.offset_ns)
         out = SessionResult(session_id, str(path), station.id, expected.id, expected.digest, ck.id, rate,
-                            enrolled=enrolled, caught_up=caught_up)
+                            enrolled=enrolled, caught_up=caught_up, catch_up_skipped=skipped)
         holder: dict[str, ControlLoop] = {}
         kw: dict[str, Any] = {} if clock.real else {"clock_ns": clock.mono_ns}
         s0 = System0(robot, limits, station_id=station.id, workspace_id=workspace_id, session_id=session_id,

@@ -5,9 +5,12 @@ session writer, reader and recovery code above it stay free of it. Nothing here 
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import os
+import signal
 import struct
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,6 +63,23 @@ class _Limited(io.RawIOBase):
         return len(data)
 
 
+@contextlib.contextmanager
+def sigint_held() -> Iterator[None]:
+    """Hold a SIGINT that comes while the block runs and deliver it to the handler that was there once the block
+    is done. Signals only reach the main thread: elsewhere this changes nothing."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    came: list[int] = []
+    old = signal.signal(signal.SIGINT, lambda signum, frame: came.append(signum))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, old)
+        if came and callable(old):
+            old(signal.SIGINT, None)
+
+
 class FileWriter:
     """Writes one new MCAP file. The file is created exclusively: an existing file is never opened for writing."""
 
@@ -72,9 +92,12 @@ class FileWriter:
             self._schemas: dict[tuple[str, str, bytes], int] = {}
             self._f.flush()
         except BaseException:
-            self._f.close()
-            self.path.unlink(missing_ok=True)
+            try:
+                self._f.close()
+            finally:
+                self.path.unlink(missing_ok=True)  # even when the close itself fails
             raise
+        self._finished = False
 
     def metadata(self, name: str, data: dict[str, str]) -> None:
         self._w.add_metadata(name, data)
@@ -98,10 +121,16 @@ class FileWriter:
         os.fsync(self._f.fileno())
 
     def finish(self) -> None:
-        """Write the footer and summary (the file is now sealed), fsync and close."""
-        self._w.finish()
-        self.sync()
-        self._f.close()
+        """Write the footer and summary (the file is now sealed), fsync and close. Safe to call again: once it has
+        finished it does nothing, and a Ctrl-C (SIGINT) that comes while it runs is held until it is done, so the
+        library never writes half a footer that a second call would write after."""
+        if self._finished:
+            return
+        with sigint_held():
+            self._w.finish()
+            self.sync()
+            self._f.close()
+            self._finished = True
 
     def abandon(self) -> None:
         """Close the file without a footer, as a crash would leave it. Used by tests only."""

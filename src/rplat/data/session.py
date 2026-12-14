@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import rplat
-from rplat.adapters.mcap_io import FileWriter, RawFile
+from rplat.adapters.mcap_io import FileWriter, RawFile, sigint_held
 from rplat.data import msgs
 from rplat.schema import Derivation, Frame, derived_id
 
@@ -180,6 +180,7 @@ class SessionWriter:
         self._pending: _Pending | None = None
         self._committed: list[tuple[int, int, str]] = []  # start, end, id of committed episodes, in order
         self._closed = False
+        self._end_written = False  # the session end metadata is written once, even if close() runs twice
         self.read_only = False  # set by close(): the sealed file was made read-only
         self.meta = meta
         if not meta.started_at_ns:
@@ -483,8 +484,10 @@ class SessionWriter:
     # ---------------------------------------------------------------- seal
 
     def close(self) -> None:
-        """Commit what is pending, write the footer and fsync. The file is read-only from here on."""
-        with self._lock:
+        """Commit what is pending, write the footer and fsync. The file is read-only from here on. Safe to call
+        again after one that was interrupted (Ctrl-C): each step that finished is not done twice, and a SIGINT
+        that comes while it runs is held until it is done."""
+        with self._lock, sigint_held():
             if self._closed:
                 return
             if self._episode is not None:
@@ -492,17 +495,19 @@ class SessionWriter:
             if self._pending is not None:
                 self._commit(self._pending, session_end=True)
             self._flush_chunk()
-            self._fw.metadata(META_END, {"ended_at_ns": str(self._clock())})
+            if not self._end_written:
+                self._fw.metadata(META_END, {"ended_at_ns": str(self._clock())})
+                self._end_written = True
             self._fw.finish()
             self._closed = True
-        try:
-            os.chmod(self.path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
-        except OSError as e:  # finish() sealed it: a file left writable is a warning, never a seal failure
-            self.read_only = False
-            warnings.warn(f"{self.path} is sealed but could not be made read-only: {type(e).__name__}: {e}",
-                          stacklevel=2)
-        else:
-            self.read_only = True
+            try:
+                os.chmod(self.path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+            except OSError as e:  # finish() sealed it: a file left writable is a warning, never a seal failure
+                self.read_only = False
+                warnings.warn(f"{self.path} is sealed but could not be made read-only: {type(e).__name__}: {e}",
+                              stacklevel=2)
+            else:
+                self.read_only = True
 
     def abandon(self) -> None:
         """Drop the file handle without a footer, as a crash would. The file stays unsealed."""

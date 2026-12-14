@@ -220,6 +220,11 @@ class Index:
             finally:
                 fcntl.flock(f, fcntl.LOCK_UN)
 
+    def locked(self) -> Any:
+        """The index lock, for a check and a write outside the index that must not interleave with another run's
+        (a station or task made on first use). Not re-entrant: nothing inside may take it again."""
+        return self._locked()
+
     def rows(self, table: str) -> list[dict[str, Any]]:
         p = self._path(table)
         return pq.read_table(p, schema=_SCHEMAS[table]).to_pylist() if p.exists() else []

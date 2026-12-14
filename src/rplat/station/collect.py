@@ -276,12 +276,14 @@ class CollectResult:
     gate_passed: bool | None = None  # the integrity gate over the sealed file (None: not run, nothing sealed)
     file_state: str = FILE_NOT_ENDED  # what the session file is now (``rplat.station.loop.FILE_STATES``)
     caught_up: list[str] = field(default_factory=list)  # sealed sessions an earlier run left unindexed, indexed now
+    catch_up_skipped: list[str] = field(default_factory=list)  # one line per file catch-up did not index, and why
 
     def to_dict(self) -> dict[str, Any]:
         return {"session_id": self.session_id, "path": self.path, "station_id": self.station_id,
                 "snapshot_id": self.snapshot_id, "teleop": self.teleop, "rate_hz": self.rate_hz,
                 "stopped": self.stopped, "enrolled": self.enrolled, "committed": self.committed,
                 "gate_passed": self.gate_passed, "file_state": self.file_state, "caught_up": self.caught_up,
+                "catch_up_skipped": self.catch_up_skipped,
                 "jitter": self.jitter, "coverage": self.coverage, "labels": self.labels,
                 "episodes": [{"episode_id": e.episode_id, "index": e.index, "end_reason": e.end_reason,
                               "outcome": e.outcome, "ticks": e.ticks, "home_ticks": e.home_ticks, "flags": e.flags,
@@ -331,7 +333,7 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
     elif slots.is_fake(type(teleop)) and allow_fakes is not True:
         raise ConfigError(f"teleop: {name!r} is a fake (tests only); set allow_fakes to use it")
     meta, blob = platform.meta, platform.blob
-    station = snap.ensure_station(meta, wiring.station, workspace_id)
+    station = snap.ensure_station(meta, wiring.station, workspace_id, Index(platform.home / "index").locked())
     own_store(meta, station.id)
     folder = platform.workdir("stations", wiring.station)
     files = cal.CalibrationFile(folder / "calibration", station.id, workspace_id)
@@ -352,7 +354,8 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
     if not report.passed:
         raise StationBlocked(report)
 
-    caught_up = index_pending(platform)  # sealed sessions an interrupted run left unindexed
+    skipped: list[str] = []
+    caught_up = index_pending(platform, skipped)  # sealed sessions an interrupted run left unindexed
     clock: RealClock | SimClock = SimClock() if sim_time else RealClock()
     now_ns = lambda: clock.mono_ns() + clock.offset_ns  # noqa: E731
     rate = float(expected.control_hz)
@@ -361,7 +364,7 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
         sim = SimStation(wiring, allow_fakes, clock=clock.seconds).open()
         robot, sensors = sim.robot, sim.sensors
         limits = limits_from_profile(expected.safety_profile, robot.equipment())
-        task = ensure_task(meta, workspace_id)
+        task = ensure_task(meta, workspace_id, Index(platform.home / "index").locked())
         arm = robot.equipment().arms[0]
         role = arm.role
         if isinstance(teleop, str):
@@ -385,7 +388,7 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
                             planner_adapter="none", started_at_ns=now_ns())
         writer = SessionWriter(path, smeta, clock_ns=now_ns)
         out = CollectResult(session_id, str(path), station.id, expected.id, name, rate, enrolled=enrolled,
-                            caught_up=caught_up)
+                            caught_up=caught_up, catch_up_skipped=skipped)
         holder: dict[str, ControlLoop] = {}
         kw2: dict[str, Any] = {} if clock.real else {"clock_ns": clock.mono_ns}
         s0 = System0(robot, limits, station_id=station.id, workspace_id=workspace_id, session_id=session_id,

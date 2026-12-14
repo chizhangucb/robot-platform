@@ -27,6 +27,7 @@ def _text(r) -> str:
         lines.append("  station enrolled on first use")
     if r.caught_up:
         lines.append(f"  indexed {len(r.caught_up)} sealed session(s) an interrupted run left: {', '.join(r.caught_up)}")
+    lines += [f"  {line}" for line in r.catch_up_skipped]
     for e in r.episodes:
         labels = " ".join(f"{k}={v}" for k, v in r.labels.get(e.episode_id or "", []))
         lines.append(f"  #{e.index} {e.episode_id}  {e.end_reason}  {e.outcome}  {e.ticks} ticks  [{labels}]")
