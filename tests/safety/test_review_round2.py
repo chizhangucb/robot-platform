@@ -8,6 +8,7 @@ import pytest
 
 from rplat import slots
 from rplat.adapters.robot.fake import FakeArm
+from rplat.adapters.teleop.fake import FakeTeleop
 from rplat.safety import GateRefused, SafetyError, SafetyLimits, StopLatched, System0
 
 
@@ -154,28 +155,29 @@ def test_leader_steps_count_from_its_measured_pose():
 
 @pytest.mark.parametrize("path", ["leader_torque", "sync_leader", "line_output"])
 def test_failed_auxiliary_write_holds_station(path):
+    """The device's bus drops (the fakes raise when disconnected); the failed write holds the whole station."""
     leader = slots.create("teleop", "fake")
     line = slots.create("line_io", "fake")
     leader.connect()
     line.connect()
     s = build(teleop=leader, line=line)
-
-    def io_error(*args):
-        raise OSError("device bus disconnected")
-
     try:
         s.start()
         if path == "leader_torque":
-            leader.torque_leader = io_error
+            leader.disconnect()
             call = lambda: s.leader_torque(True)  # noqa: E731
         elif path == "sync_leader":
-            leader.sync_to = io_error
+            s.leader_torque(True)
+            s.sync_leader([0.] * 6)  # reads the leader; the next sync only writes
+            leader.disconnect()
             call = lambda: s.sync_leader([0.] * 6)  # noqa: E731
         else:
-            line.write_output = io_error
+            line.disconnect()
             call = lambda: s.line_output("done", True)  # noqa: E731
-        with pytest.raises(OSError):
+        with pytest.raises(RuntimeError, match="not connected"):
             call()
+        assert {"leader_torque": "leader torque", "sync_leader": "leader sync", "line_output": "line output"}[path] in \
+            s.holds[-1]["reason"]
         with pytest.raises(StopLatched):
             s.command([0.] * 6)
         assert s.latched and not s.armed and s.robot.sent == []
@@ -224,19 +226,33 @@ def test_arm_speed_counts_between_when_the_robot_received_each_write():
 def test_leader_speed_counts_between_when_the_leader_received_each_write():
     now = [1_000_000_000]
     received = []
-    leader = slots.create("teleop", "fake")
+
+    class ReceiptLeader(FakeTeleop):
+        """Stamps each write when the device takes it (its pose changes), and reads slowly."""
+
+        FAKE = True
+        reading = False
+
+        def read(self):
+            now[0] += 50_000_000
+            self.reading = True
+            try:
+                return super().read()
+            finally:
+                self.reading = False
+
+        @property
+        def _values(self):
+            return self._v
+
+        @_values.setter
+        def _values(self, v):
+            if self.connected and not self.reading:
+                received.append(now[0])  # a write landed
+            self._v = v
+
+    leader = ReceiptLeader()
     leader.connect()
-    real_read, real_sync = leader.read, leader.sync_to
-
-    def slow_read():
-        now[0] += 50_000_000  # the first sync reads the leader slowly
-        return real_read()
-
-    def receipt(values):
-        received.append(now[0])
-        real_sync(values)
-
-    leader.read, leader.sync_to = slow_read, receipt
     robot = slots.create("robot", "fake")
     robot.connect()
     lim = SafetyLimits.from_equipment(robot.equipment(), watchdog_s=2, max_step=10.0)
@@ -249,6 +265,7 @@ def test_leader_speed_counts_between_when_the_leader_received_each_write():
         s.command(robot.q)
         sent.append(s.sync_leader((3.0, 1.5, 1.5, 1.5, 1.5, 1.0)))
     s.stop()
+    assert len(received) == len(sent)
     d = np.abs(np.diff(np.asarray(sent), axis=0))
     dt = np.diff(np.asarray(received, dtype=float) / 1e9)
     assert np.all(d <= np.asarray(lim.max_speed) * dt[:, None] + 1e-12)
