@@ -5,7 +5,6 @@ import sys
 from importlib import metadata
 
 import jsonschema
-import pytest
 from typer.testing import CliRunner
 
 from rplat.cli import build_app
