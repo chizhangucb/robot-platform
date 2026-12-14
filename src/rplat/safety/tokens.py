@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+from typing import Any
 
 from rplat.schema import StartToken
 
@@ -17,9 +18,26 @@ class TokenLedger:
     def __init__(self) -> None:
         self._used: dict[str, int] = {}  # token id -> its expiry (wall ns)
         self._lock = threading.Lock()
+        self._durable: Any = None  # optional shared record of spent tokens (see ``bind``)
+
+    def bind(self, durable: Any) -> None:
+        """Also keep spent tokens in ``durable`` (``is_spent(id)``, ``spend(id, expires_ns, now_ns) -> bool``, as
+        the meta store's ``spent_tokens()``), so another process or a restart sees them. Memory is still checked
+        first. A ``durable`` that raises makes ``consume`` raise: no start on a store that cannot be read.
+        One store per process: binding a different one (its ``key`` differs) while bound raises, so an existing
+        System 0 cannot end up recording spent tokens somewhere else. ``unbind`` first to change it."""
+        with self._lock:
+            if self._durable is not None and getattr(self._durable, "key", id(self._durable)) != getattr(
+                    durable, "key", id(durable)):
+                raise RuntimeError("spent start tokens are already kept in another store in this process; "
+                                   "one process uses one meta store for them")
+            self._durable = durable
+
+    def unbind(self) -> None:
+        self._durable = None
 
     def is_used(self, token_id: str) -> bool:
-        return token_id in self._used
+        return token_id in self._used or (self._durable is not None and bool(self._durable.is_spent(token_id)))
 
     def consume(self, token_id: str, expires_at_ns: int, now_ns: int) -> bool:
         """Mark it spent. False when it already was. Forgets tokens past their expiry: the expiry check refuses
@@ -29,15 +47,19 @@ class TokenLedger:
                 return False
             for t in [t for t, exp in self._used.items() if exp <= now_ns]:
                 del self._used[t]
-            self._used[token_id] = expires_at_ns
+            self._used[token_id] = expires_at_ns  # spent here first: a failing durable store still burns it
+            if self._durable is not None and not self._durable.spend(token_id, expires_at_ns, now_ns):
+                return False  # spent by another process, or before a restart
             return True
 
     def __len__(self) -> int:
         return len(self._used)
 
     def clear(self) -> None:
+        """Tests only: forget every spent token and any binding."""
         with self._lock:
             self._used.clear()
+            self._durable = None
 
 
 #: every start token spent in this process, kept until it expires. Only ``reset_stations`` (tests) clears it.

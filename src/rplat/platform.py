@@ -29,6 +29,9 @@ class Platform:
             built[slot] = cls(**choice.config)
         c.check_all()  # refuse a bad trainer, planner or sync name now, not when the first job runs
         self.meta = built["meta"]
+        from rplat.store.spent import bind_spent_tokens
+
+        bind_spent_tokens(self.meta)  # spent start tokens survive a restart (ADR 0005)
         # every blob store sits behind the storage cap, whichever adapter or caller supplied it
         from rplat.store.quota import DEFAULT_CAP_BYTES, QuotaBlobStore, wrap
 
