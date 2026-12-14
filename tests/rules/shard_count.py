@@ -27,6 +27,8 @@ def collected_count(path: Path) -> int:
     lines = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     if len(lines) != 1:
         raise CountRefused(f"collected count ambiguous: expected one line in {path}, got {len(lines)}")
+    if re.search(r"\berrors?\b", lines[0]):
+        raise CountRefused(f"collection errors: {lines[0]!r}")
     m = COLLECTED.match(lines[0])
     if not m:
         raise CountRefused(f"collected count unreadable: {lines[0]!r}")

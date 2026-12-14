@@ -122,6 +122,8 @@ def test_count_mismatch_is_refused(tmp_path, shards, match):
     ("no tests ran in 0.01s", "unreadable"),
     ("ERROR collecting tests/x.py", "unreadable"),
     ("3294 tests collected in 1s\n3294 tests collected in 1s", "ambiguous"),
+    ("1 test collected, 1 error in 0.04s", "collection errors"),  # an unimportable module is not counted
+    ("3294 tests collected, 2 errors in 1s", "collection errors"),
 ])
 def test_bad_collected_count_is_refused(tmp_path, collected, match):
     write_results(tmp_path, collected=collected, shards={"a": 3294})
