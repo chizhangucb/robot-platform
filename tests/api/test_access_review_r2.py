@@ -245,3 +245,90 @@ def test_revoked_cached_admin_gets_401_from_http_write(tmp_path):
     for method, path, body in [("post", f"/workspaces/{ws}/agents", {"display_name": "b", "roles": ["operator"]}),
                                ("delete", f"/workspaces/{ws}/members/mem_0000000000000000", None)]:
         assert c.request(method, path, headers=h, json=body).status_code == 401
+
+
+# ---- route probes (already held in round 2; kept so they stay held) ----
+
+@pytest.fixture
+def parts(tmp_path):
+    p, login = Platform.ephemeral(tmp_path), FakeLogin()
+    app = appmod.create_app(p, login)
+
+    def sign(email):
+        ch = login.start_email_link(email)
+        return login.complete_email_link(ch, login.inbox(email)).token
+
+    token = sign("owner@example.com")
+    ws = app.state.access.me(token)["workspaces"][0]["workspace_id"]
+    return app, token, ws, sign("outsider@example.com")
+
+
+def _h(t):
+    return {"Authorization": f"Bearer {t}"}
+
+
+def test_late_good_and_bad_routes_and_recovery(parts):
+    from fastapi import Depends
+
+    from rplat.api.auth import requires, signed_in
+
+    app, token, ws, outsider = parts
+    c = TestClient(app)
+    assert c.get("/health").status_code == 200
+
+    @app.get("/workspaces/{workspace_id}/late", dependencies=[Depends(requires("workspace:read"))])
+    def late(workspace_id: str):
+        return {"ok": True}
+
+    assert c.get(f"/workspaces/{ws}/late", headers=_h(token)).status_code == 200
+    assert c.get(f"/workspaces/{ws}/late", headers=_h(outsider)).status_code == 404
+
+    @app.get("/unsafe/{station_id}", dependencies=[Depends(signed_in)])
+    def unsafe(station_id: str):
+        return {"station": station_id}
+
+    for path in ("/health", "/me", "/unsafe/foo"):
+        assert c.get(path, headers=_h(token)).status_code == 503
+    app.router.routes.pop()
+    assert c.get("/health").status_code == 200
+
+
+def test_late_bad_websocket_closes_1011(parts):
+    from fastapi import WebSocket
+    from starlette.websockets import WebSocketDisconnect
+
+    app, token, ws, outsider = parts
+
+    @app.websocket("/unchecked")
+    async def unchecked(socket: WebSocket):
+        await socket.accept()
+
+    c = TestClient(app)
+    with pytest.raises(WebSocketDisconnect) as err, c.websocket_connect("/unchecked", headers=_h(token)):
+        pass
+    assert err.value.code == 1011
+    assert c.get("/health").status_code == 503
+
+
+def test_late_route_on_discovered_router(parts, monkeypatch):
+    from fastapi import APIRouter, Depends
+
+    from rplat.api.auth import requires
+
+    app, token, ws, outsider = parts
+    router = APIRouter()
+
+    @router.get("/workspaces/{workspace_id}/initial", dependencies=[Depends(requires("workspace:read"))])
+    def initial(workspace_id: str):
+        return {}
+
+    orig = appmod.discover_routes
+    monkeypatch.setattr(appmod, "discover_routes", lambda: [*orig(), ("extra", router, False)])
+    c = TestClient(appmod.create_app(app.state.platform, app.state.login))
+    assert c.get("/health").status_code == 200
+
+    @router.get("/workspaces/{workspace_id}/later")
+    def later(workspace_id: str):
+        return {}
+
+    assert c.get("/health").status_code == 503
