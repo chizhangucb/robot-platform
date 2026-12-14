@@ -12,9 +12,11 @@ from dataclasses import dataclass, field
 
 from rplat.eval import plan as _plan
 from rplat.eval import sequential, stats
-from rplat.schema import Comparison, Trial, TrialPlan
+from rplat.schema import Comparison, Event, Trial, TrialPlan
 
-__all__ = ["compare", "validate_comparison", "CompareResult", "ResultError"]
+__all__ = ["compare", "validate_comparison", "save_comparison", "settings_of", "CompareResult", "ResultError"]
+
+SETTINGS_EVENT = "comparison_settings"
 
 
 class ResultError(ValueError):
@@ -27,6 +29,8 @@ class CompareResult:
     pairs: stats.Pairs
     pairs_planned: int
     pairs_pending: int  # pairs with no judged result yet
+    pairs_excluded: int  # pairs left out because a check was skipped
+    settings: dict  # what the sequential test assumed: discordance, beta
     sequential: sequential.SprtResult | None
     exploratory_reasons: tuple[str, ...]
     by_coverage: dict = field(default_factory=dict)  # "in" | "out" | "untagged" -> {"pairs", "diff"}
@@ -66,16 +70,26 @@ def _decide_fixed(pairs: stats.Pairs, lo: float, hi: float) -> str:
 
 
 def compare(plan: TrialPlan, trials: Sequence[Trial], baseline_id: str, candidate_id: str, *,
-            twin_id: str | None = None, discordance: float = sequential.DEFAULT_DISCORDANCE) -> CompareResult:
+            twin_id: str | None = None, discordance: float = sequential.DEFAULT_DISCORDANCE,
+            beta: float = sequential.DEFAULT_BETA) -> CompareResult:
     """The candidate minus the baseline over every complete, clean pair. Raises ``ValueError`` (a bad spec) or
-    ``ResultError`` (results that break it)."""
+    ``ResultError`` (results that break it).
+
+    ``discordance`` is the share of pairs the sequential test assumes differ between the two contenders; it turns
+    ``plan.min_effect`` into the win share the test looks for. A ``no_difference`` from the sequential test means
+    "no difference of ``min_effect`` at that discordance". Its false-alarm rate does not depend on it, but its power
+    does: when the true discordance is higher, a difference of ``min_effect`` is a smaller win share, so the test
+    detects it less often and accepts "no difference" more readily. Simulated for min_effect 0.1, alpha 0.05, beta
+    0.2: power to say better is 0.82 at discordance 0.5 (the default), 0.48 at 0.8 and 0.32 at 1.0, and the test
+    says no_difference in 18%, 51% and 67% of runs. At lower discordance power is higher."""
     planned = _plan.check_spec(plan, baseline_id, candidate_id)
+    _plan.check_settings(alpha=plan.alpha, min_effect=plan.min_effect, beta=beta, discordance=discordance)
     by_index = _check_results(plan, trials)
     level = 1 - plan.alpha
 
     ordered: list[tuple[bool, bool]] = []
     excluded: list[str] = []
-    pending = 0
+    pending = excluded_pairs = 0
     coverage: dict[str, list[tuple[bool, bool]]] = {"in": [], "out": [], "untagged": []}
     for _, specs in _plan.pairs_of(plan, baseline_id, candidate_id):
         got = {s.contender: by_index.get(s.index) for s in specs}
@@ -83,6 +97,7 @@ def compare(plan: TrialPlan, trials: Sequence[Trial], baseline_id: str, candidat
         present = [t for t in (a, b) if t is not None]
         if any(t.exception_ids for t in present):  # a skipped check leaves the pair out of a clean comparison
             excluded += [t.id for t in present]
+            excluded_pairs += 1
             continue
         if a is None or b is None or a.success is None or b.success is None:
             pending += 1
@@ -99,12 +114,12 @@ def compare(plan: TrialPlan, trials: Sequence[Trial], baseline_id: str, candidat
 
     sprt = None
     reasons: list[str] = []
-    done = pairs.n == planned and not pending
+    done = pairs.n + excluded_pairs == planned and not pending  # every planned pair judged or excluded
     if pairs.n == 0:
         decision = "continue"
         reasons.append("no complete pair yet")
     elif plan.sequential:
-        d = sequential.design(plan.alpha, plan.min_effect, discordance)
+        d = sequential.design(plan.alpha, plan.min_effect, discordance, beta)
         sprt = sequential.run(d, ordered)
         decision = sprt.decision
         if decision == "continue" and done:  # ran out of pairs: fall back to the interval, labelled
@@ -116,6 +131,10 @@ def compare(plan: TrialPlan, trials: Sequence[Trial], baseline_id: str, candidat
         decision = "continue"
     if not done and decision == "continue":
         reasons.append(f"{pairs.n} of {planned} pairs judged")
+    if sprt is not None and sprt.decision == "no_difference":
+        note = f"no difference of {plan.min_effect:g} or more, assuming {discordance:g} of pairs differ"
+    else:
+        note = ""
     boundary = sprt is not None and sprt.decision != "continue"
     if not boundary and pairs.n:
         need = stats.pairs_needed(plan.min_effect, plan.alpha, discordance=max(pairs.discordance, plan.min_effect))
@@ -133,13 +152,35 @@ def compare(plan: TrialPlan, trials: Sequence[Trial], baseline_id: str, candidat
         if prs:
             pc = stats.tally([x for x, _ in prs], [y for _, y in prs])
             split[name] = {"pairs": pc.n, "diff": pc.diff}
-    return CompareResult(comparison, pairs, planned, pending, sprt, tuple(reasons), split)
+    return CompareResult(comparison, pairs, planned, pending, excluded_pairs,
+                         {"discordance": discordance, "beta": beta, "no_difference_means": note}, sprt,
+                         tuple(reasons), split)
+
+
+def save_comparison(meta, result: CompareResult):
+    """Write the comparison and, next to it, an event holding what the sequential test assumed (discordance, beta).
+    The comparison record has no field for these (the schema is frozen), and ``validate_comparison`` needs them to
+    reproduce the decision."""
+    c = meta.put(result.comparison)
+    meta.put(Event(workspace_id=c.workspace_id, type=SETTINGS_EVENT, data={
+        "comparison_id": c.id, "discordance": result.settings["discordance"], "beta": result.settings["beta"]}))
+    return c
+
+
+def settings_of(meta, comparison_id: str) -> dict:
+    """The discordance and beta a saved comparison was made with (the defaults if none were saved)."""
+    for e in reversed(meta.find(Event, type=SETTINGS_EVENT)):
+        if e.data.get("comparison_id") == comparison_id:
+            return {"discordance": e.data["discordance"], "beta": e.data["beta"]}
+    return {"discordance": sequential.DEFAULT_DISCORDANCE, "beta": sequential.DEFAULT_BETA}
 
 
 def validate_comparison(comparison: Comparison, plan: TrialPlan, trials: Sequence[Trial] | None = None, *,
-                        tol: float = 1e-9) -> None:
+                        tol: float = 1e-9, discordance: float = sequential.DEFAULT_DISCORDANCE,
+                        beta: float = sequential.DEFAULT_BETA) -> None:
     """Refuse a comparison that does not fit its plan: wrong plan, the same id on both sides, a side the plan does
-    not run. With ``trials``, also recompute it and refuse numbers that differ."""
+    not run. With ``trials``, also recompute it and refuse numbers that differ. Recomputing needs the settings the
+    comparison was made with: pass what ``settings_of`` gives (or what you passed to ``compare``)."""
     if comparison.plan_id != plan.id:
         raise ResultError(f"comparison {comparison.id} is for plan {comparison.plan_id}, not {plan.id}")
     if comparison.workspace_id != plan.workspace_id:
@@ -147,8 +188,8 @@ def validate_comparison(comparison: Comparison, plan: TrialPlan, trials: Sequenc
     _plan.check_spec(plan, comparison.baseline_id, comparison.candidate_id)
     if trials is None:
         return
-    again = compare(plan, trials, comparison.baseline_id, comparison.candidate_id,
-                    twin_id=comparison.twin_id).comparison
+    again = compare(plan, trials, comparison.baseline_id, comparison.candidate_id, twin_id=comparison.twin_id,
+                    discordance=discordance, beta=beta).comparison
     for name in ("n_baseline", "n_candidate", "decision", "exploratory", "excluded_trial_ids"):
         if getattr(again, name) != getattr(comparison, name):
             raise ResultError(f"comparison {comparison.id}: {name} is {getattr(comparison, name)!r}, "

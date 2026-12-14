@@ -24,12 +24,48 @@ def test_each_pair_has_its_own_initial_condition(world):
     assert seeds == [0, 1, 2, 3, 4]
 
 
-def test_three_contenders_rotate(world):
+def test_three_contenders_alternate_for_every_two_and_can_be_compared(world):
     c = new_id("ck")
     plan = P.build_plan(workspace_id=world.ws, task_id=world.task, task_version=1, station_id=world.station,
-                        initial_conditions=world.ics(3), checkpoint_ids=[world.a, world.b, c])
-    leads = [specs[0].contender for _, specs in P.pairs_of(plan)]
-    assert leads == [world.a, world.b, c]
+                        initial_conditions=world.ics(6), checkpoint_ids=[world.a, world.b, c])
+    orders = [[s.contender for s in specs] for _, specs in P.pairs_of(plan)]
+    assert orders[0] == [world.a, world.b, c] and orders[1] == orders[0][::-1]
+    for x, y in ((world.a, world.b), (world.a, c), (world.b, c), (c, world.a)):
+        assert P.check_spec(plan, x, y) == 6
+
+
+def test_check_design_refuses_whatever_check_spec_would(world):
+    """A plan the design check accepts can always be compared: the two cannot disagree."""
+    a, b = world.a, world.b
+    c = new_id("ck")
+    ok = [(0, a), (0, b), (0, c), (1, c), (1, b), (1, a), (2, a), (2, b), (2, c)]
+    stuck = [(0, a), (0, b), (0, c), (1, a), (1, b), (1, c)]  # a before b in both pairs: the old rotation's fault
+    def plan_of(rows):
+        specs = [spec(world, i, pair, who) for i, (pair, who) in enumerate(rows)]
+        return TrialPlan(workspace_id=world.ws, task_id=world.task, task_version=1, checkpoint_ids=[a, b, c],
+                         trials=specs)
+    P.check_design(plan_of(ok))
+    assert P.check_spec(plan_of(ok), a, c) == 3
+    with pytest.raises(ValueError, match="must alternate"):
+        P.check_design(plan_of(stuck))
+    with pytest.raises(ValueError, match="must alternate"):
+        P.check_spec(plan_of(stuck), a, b)
+
+
+def test_statistical_settings_are_checked_before_the_run(world):
+    for kw in ({"alpha": 0.0}, {"alpha": 1.0}, {"min_effect": 0.0}, {"min_effect": 1.0}, {"min_effect": 2.0}):
+        with pytest.raises(ValueError, match="strictly between 0 and 1"):
+            world.plan(2, **kw)  # build refuses
+        bad = TrialPlan.model_validate({**world.plan(2).model_dump(), **kw}) if kw.get("min_effect", 0.5) <= 1 else None
+        if bad is not None:
+            with pytest.raises(ValueError, match="strictly between 0 and 1"):
+                P.check_spec(bad, world.a, world.b)  # a hand-made plan is refused too, before any trial runs
+            with pytest.raises(ValueError, match="strictly between 0 and 1"):
+                P.check_design(bad)
+    for kw in ({"beta": 0.0}, {"beta": 1.0}, {"discordance": 0.0}, {"discordance": 1.5}):
+        with pytest.raises(ValueError, match="strictly between 0 and 1"):
+            P.check_settings(alpha=0.05, min_effect=0.1, **kw)
+    P.check_settings(alpha=0.05, min_effect=0.1, discordance=1.0)
 
 
 def test_planner_configs_and_checkpoints_mix(world):

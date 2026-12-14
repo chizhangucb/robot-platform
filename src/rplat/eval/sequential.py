@@ -13,6 +13,14 @@ Two one-sided tests run side by side, each with level ``alpha / 2``:
 
 A test that reaches its lower line has accepted "no difference" against its alternative and stops. One test
 rejecting decides at once. Both accepting says no difference of ``min_effect`` or more. Otherwise: continue.
+What "no difference" means: the test looks for the win share ``q1`` that a difference of ``min_effect`` gives at an
+ASSUMED discordance (the share of pairs where the contenders differ, default 0.5). So ``no_difference`` says "no
+difference of ``min_effect`` or more, if about that share of pairs differ". The false-alarm rate does not depend on the
+assumption. Power does: if more pairs differ in truth, a difference of ``min_effect`` is a smaller win share than
+``q1`` (``0.5 + min_effect / (2 * discordance)``), so the test finds it less often and accepts "no difference" more
+often. Simulated at min_effect 0.1, alpha 0.05, beta 0.2: power 0.82 at true discordance 0.5, 0.48 at 0.8, 0.32 at 1.0
+(and 1.0 at 0.2). Pass the discordance you expect (``rplat eval compare --discordance``) and keep it with the result.
+
 Wald's bounds are approximate for discrete steps (they overshoot a little); ``simulate`` measures the real error
 rates, and ``tests/eval/test_sequential.py`` checks them.
 """

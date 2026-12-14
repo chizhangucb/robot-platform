@@ -52,18 +52,18 @@ def test_paired_diff_hand_worked():
     p = stats.Pairs(n11=50, n10=10, n01=25, n00=15)
     d, lo, hi = stats.paired_diff_interval(p)
     assert d == pytest.approx(0.15)
-    # phi = (50*15 - 10*25)/sqrt(60*40*75*25) = 500/2121.32 = 0.23570
+    # phi = (50*15 - 10*25 - 100/2)/sqrt(60*40*75*25) = 450/2121.32 = 0.21213 (continuity corrected)
     # Wilson(60,100) = (0.5020, 0.6906); Wilson(75,100) = (0.6570, 0.8245)
     la, ua = stats.wilson(60, 100)
     lb, ub = stats.wilson(75, 100)
     assert (la, ua) == pytest.approx((0.5020, 0.6906), abs=1e-3)
     assert (lb, ub) == pytest.approx((0.6570, 0.8245), abs=1e-3)
-    phi = 500 / math.sqrt(60 * 40 * 75 * 25)
-    assert phi == pytest.approx(0.2357, abs=1e-4)
+    phi = 450 / math.sqrt(60 * 40 * 75 * 25)
+    assert phi == pytest.approx(0.2121, abs=1e-4)
     lo_ref = 0.15 - math.sqrt((0.75 - lb) ** 2 + (ua - 0.6) ** 2 - 2 * phi * (0.75 - lb) * (ua - 0.6))
     hi_ref = 0.15 + math.sqrt((ub - 0.75) ** 2 + (0.6 - la) ** 2 - 2 * phi * (ub - 0.75) * (0.6 - la))
     assert lo == pytest.approx(lo_ref) and hi == pytest.approx(hi_ref)
-    assert (lo, hi) == pytest.approx((0.0365, 0.2582), abs=2e-3)  # worked by hand above
+    assert (lo, hi) == pytest.approx((0.0347, 0.2598), abs=2e-3)  # worked by hand above
 
 
 def test_paired_diff_degenerate_cases():
@@ -102,3 +102,31 @@ def test_pairs_needed_hand_worked():
     assert stats.pairs_needed(0.05) > stats.pairs_needed(0.2)
     with pytest.raises(ValueError):
         stats.pairs_needed(0)
+
+
+# Newcombe 1998 (Stat Med 17:2635), Table III, method 10. Cells as in the paper: a both, b first only, c second only,
+# d neither; the paper's difference is first minus second, here baseline minus candidate.
+NEWCOMBE_TABLE_III = [
+    ((36, 12, 2, 0), 0.0569, 0.3404),
+    ((20, 12, 2, 16), 0.0562, 0.3292),
+    ((35, 14, 0, 1), 0.1461, 0.4175),
+    ((18, 14, 0, 18), 0.1441, 0.3963),
+    ((1, 97, 1, 1), 0.8736, 0.9850),
+    ((1, 98, 0, 1), 0.9171, 0.9916),
+]
+
+
+@pytest.mark.parametrize(("cells", "lo", "hi"), NEWCOMBE_TABLE_III)
+def test_paired_interval_matches_newcombe_table_three_method_10(cells, lo, hi):
+    a, b, c, d = cells
+    diff, low, high = stats.paired_diff_interval(stats.Pairs(n11=a, n10=b, n01=c, n00=d))
+    assert diff == pytest.approx(-(b - c) / (a + b + c + d))
+    assert (-high, -low) == pytest.approx((lo, hi), abs=1e-4)
+
+
+def test_paired_interval_when_every_pair_agrees_is_not_zero_width():
+    # method 8 gives [0, 0] here; the continuity correction on phi gives Wilson-like width
+    for cells, half in (((27, 0, 0, 27), 0.0351), ((15, 0, 0, 15), 0.0615)):
+        d, lo, hi = stats.paired_diff_interval(stats.Pairs(*cells))
+        assert d == 0
+        assert (lo, hi) == pytest.approx((-half, half), abs=5e-4)

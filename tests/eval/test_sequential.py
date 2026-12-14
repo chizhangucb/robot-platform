@@ -100,3 +100,14 @@ def test_no_difference_is_accepted_often_when_there_is_none_and_the_budget_is_lo
     d = sq.design(0.05, 0.1)
     r = sq.simulate(d, q=0.5, discordance=0.5, n_max=2000, reps=1500, seed=9)
     assert r["no_difference"] >= 0.7, r
+
+
+def test_power_falls_when_true_discordance_is_above_the_assumed_one():
+    d = sq.design(0.05, 0.1)  # assumes discordance 0.5
+    power = {}
+    for psi in (0.2, 0.5, 0.8, 1.0):
+        q = 0.5 + 0.1 / (2 * psi)  # a true difference of 0.1 at that discordance
+        power[psi] = sq.simulate(d, q=q, discordance=psi, n_max=5000, reps=2000, seed=9)["candidate_better"]
+    assert power[0.2] > 0.95 and abs(power[0.5] - 0.82) < 0.05
+    assert power[0.8] < 0.6 and power[1.0] < 0.4  # what the docs say
+    assert power[0.2] > power[0.5] > power[0.8] > power[1.0]

@@ -1,6 +1,6 @@
 """Binary-outcome statistics for trials: Wilson intervals, paired difference, rule of three, power.
 
-All written from the textbook formulas (Wilson 1927; Newcombe 1998, method 10 for paired proportions; McNemar's exact
+All written from the textbook formulas (Wilson 1927; Newcombe 1998, Stat Med 17:2635, method 10 for paired proportions; McNemar's exact
 test). Checked against scipy and against hand-worked values in ``tests/eval/test_stats.py``.
 
 Vocabulary: a *pair* is two trials on the same initial condition, one per contender. ``n10`` pairs have only the
@@ -106,7 +106,9 @@ def tally(baseline: Sequence[bool], candidate: Sequence[bool]) -> Pairs:
 
 def paired_diff_interval(pairs: Pairs, level: float = 0.95) -> tuple[float, float, float]:
     """``(difference, low, high)`` for candidate minus baseline, Newcombe's method 10: Wilson intervals for each
-    side, combined with the correlation (phi) the pairing gives. With no pairs: ``(0, -1, 1)``."""
+    side, combined with the correlation (phi) the pairing gives, with phi's numerator continuity corrected
+    (``max(ad - bc - n/2, 0)`` when ``ad > bc``). Without the correction (method 8) a run where every pair agrees
+    would get a zero-width interval. With no pairs: ``(0, -1, 1)``. Checked against Newcombe's Table III."""
     n = pairs.n
     if n == 0:
         return 0.0, -1.0, 1.0
@@ -114,7 +116,10 @@ def paired_diff_interval(pairs: Pairs, level: float = 0.95) -> tuple[float, floa
     la, ua = wilson(pairs.k_baseline, n, level)
     lb, ub = wilson(pairs.k_candidate, n, level)
     denom = (pairs.k_baseline * (n - pairs.k_baseline) * pairs.k_candidate * (n - pairs.k_candidate)) ** 0.5
-    phi = (pairs.n11 * pairs.n00 - pairs.n10 * pairs.n01) / denom if denom > 0 else 0.0
+    num = pairs.n11 * pairs.n00 - pairs.n10 * pairs.n01
+    if num > 0:
+        num = max(num - n / 2, 0.0)
+    phi = num / denom if denom > 0 else 0.0
     phi = max(-1.0, min(1.0, phi))
     d = pb - pa
     lo_term = (pb - lb) ** 2 + (ua - pa) ** 2 - 2 * phi * (pb - lb) * (ua - pa)

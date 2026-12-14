@@ -1,7 +1,8 @@
 import pytest
 
+from rplat import slots
 from rplat.eval import plan as P
-from rplat.eval.compare import ResultError, compare, validate_comparison
+from rplat.eval.compare import ResultError, compare, save_comparison, settings_of, validate_comparison
 from rplat.schema import Comparison, InitialCondition, Trial, new_id
 
 
@@ -163,3 +164,73 @@ def test_stored_comparison_is_checked_against_its_plan_and_trials(world):
         validate_comparison(make(decision="no_difference"), plan, trials)
     with pytest.raises(ResultError, match="ci_diff"):
         validate_comparison(make(ci_diff=(0.0, 1.0)), plan, trials)
+
+
+def excluded(trials, index):
+    return [t.model_copy(update={"exception_ids": (new_id("exc"),)}) if t.index == index else t for t in trials]
+
+
+def test_one_excluded_pair_does_not_block_a_fixed_plan_decision(world):
+    plan = world.plan(900, sequential=False)
+    trials = world.trials(plan, lambda c, p: p % 2 == 0 or (c == world.b and p % 5 == 0))
+    r = compare(plan, excluded(trials, 0), world.a, world.b)
+    assert r.pairs.n == 899 and r.pairs_excluded == 1 and r.pairs_pending == 0
+    assert r.comparison.decision == "candidate_better" and not r.comparison.exploratory
+
+
+def test_one_excluded_pair_does_not_block_the_sequential_fallback(world):
+    plan = world.plan(12)  # never reaches a boundary: falls back to the interval once every pair is judged or excluded
+    trials = world.trials(plan, lambda c, p: p % 2 == 0)
+    clean = compare(plan, trials, world.a, world.b)
+    r = compare(plan, excluded(trials, 0), world.a, world.b)
+    assert clean.comparison.decision == r.comparison.decision == "no_difference"
+    assert r.pairs.n == 11 and r.pairs_excluded == 1
+    assert any("reached no boundary" in x for x in r.exploratory_reasons)
+    assert not any("pairs judged" in x for x in r.exploratory_reasons)
+
+
+def test_a_pending_pair_still_means_continue(world):
+    plan = world.plan(12)
+    trials = [t for t in world.trials(plan, lambda c, p: p % 2 == 0) if t.index != 5]
+    r = compare(plan, trials, world.a, world.b)
+    assert r.comparison.decision == "continue" and r.pairs_pending == 1
+
+
+def test_a_comparison_made_with_other_settings_validates_with_them(world):
+    plan = world.plan(25)
+    trials = world.trials(plan, lambda c, p: c == world.b)
+    r = compare(plan, trials, world.a, world.b, discordance=1.0, beta=0.1)
+    assert r.settings["discordance"] == 1.0 and r.settings["beta"] == 0.1
+    validate_comparison(r.comparison, plan, trials, discordance=1.0, beta=0.1)
+    default = compare(plan, trials, world.a, world.b).comparison
+    assert default.decision != r.comparison.decision or default != r.comparison  # the settings change something here
+    with pytest.raises(ResultError):
+        validate_comparison(r.comparison, plan, trials)  # the defaults do not reproduce it
+
+
+def test_settings_travel_with_a_saved_comparison(world, tmp_path):
+    meta = slots.create("meta", "sqlite", path=str(tmp_path / "m.sqlite"))
+    plan = P.freeze(meta, world.plan(25))
+    trials = world.trials(plan, lambda c, p: c == world.b)
+    r = compare(plan, trials, world.a, world.b, discordance=1.0, beta=0.1)
+    c = save_comparison(meta, r)
+    assert meta.get(Comparison, c.id) == c
+    s = settings_of(meta, c.id)
+    assert s == {"discordance": 1.0, "beta": 0.1}
+    validate_comparison(c, plan, trials, **s)
+    assert settings_of(meta, new_id("cmp")) == {"discordance": 0.5, "beta": 0.2}
+
+
+def test_bad_settings_are_refused_before_counting(world):
+    plan = world.plan(4)
+    for kw in ({"discordance": 0}, {"discordance": 1.2}, {"beta": 0}, {"beta": 1}):
+        with pytest.raises(ValueError, match="strictly between 0 and 1"):
+            compare(plan, [], world.a, world.b, **kw)
+
+
+def test_no_difference_from_the_sequential_test_says_what_it_assumed(world):
+    plan = world.plan(400)
+    # the candidate and the baseline each win every other pair that differs: no lean either way
+    r = compare(plan, world.trials(plan, lambda c, p: p % 4 == 0 if c == world.a else p % 4 == 2), world.a, world.b)
+    assert r.sequential.decision == "no_difference"
+    assert "assuming 0.5 of pairs differ" in r.settings["no_difference_means"]

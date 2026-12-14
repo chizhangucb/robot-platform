@@ -7,8 +7,9 @@ Design, per pair (one initial condition):
 
 - every contender in the plan runs once, on the same initial condition and the same station;
 - trials are interleaved: all trials of pair p come before any of pair p + 1 (indices rise with the pair);
-- the first contender alternates between pairs (for two contenders A, B: A first, then B first, ...), so a drift
-  in the scene or the station over the run hits both sides alike.
+- the run order alternates between pairs: an order, then its reverse, so for every two contenders the one that
+  goes first changes with each pair (two contenders A, B: A first, then B first, ...). A drift in the scene or
+  the station over the run then hits both sides alike.
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ from dataclasses import dataclass
 
 from rplat.schema import InitialCondition, Trial, TrialPlan
 
-__all__ = ["build_plan", "check_design", "check_spec", "freeze", "Coverage", "tag_plan_coverage", "tag_trials",
+__all__ = ["build_plan", "check_design", "check_spec", "check_settings", "freeze", "Coverage", "tag_plan_coverage", "tag_trials",
            "contenders", "pairs_of"]
 
 
@@ -29,7 +30,8 @@ def build_plan(*, workspace_id: str, task_id: str, task_version: int, station_id
                initial_conditions: Sequence[InitialCondition], checkpoint_ids: Sequence[str] = (),
                planner_config_ids: Sequence[str] = (), judge_id: str | None = None, sequential: bool = True,
                alpha: float = 0.05, min_effect: float = 0.1) -> TrialPlan:
-    """A paired, interleaved plan: one pair per initial condition, the first contender alternating."""
+    """A paired, interleaved plan: one pair per initial condition, the run order reversed on every other pair."""
+    check_settings(alpha=alpha, min_effect=min_effect)
     order = [*checkpoint_ids, *planner_config_ids]
     if len(order) < 2:
         raise ValueError("a paired plan needs at least two contenders")
@@ -39,8 +41,7 @@ def build_plan(*, workspace_id: str, task_id: str, task_version: int, station_id
         raise ValueError("a plan needs at least one initial condition")
     trials, index = [], 0
     for pair, ic in enumerate(initial_conditions):
-        k = pair % len(order)
-        for cid in order[k:] + order[:k]:  # rotate: with two contenders, A B then B A
+        for cid in (order if pair % 2 == 0 else order[::-1]):  # an order, then its reverse: A B, B A, A B, ...
             kind = "checkpoint_id" if cid in checkpoint_ids else "planner_config_id"
             trials.append({"index": index, "station_id": station_id, "pair": pair, "initial_condition": ic,
                            kind: cid})
@@ -71,6 +72,7 @@ def pairs_of(plan: TrialPlan, a: str | None = None, b: str | None = None) -> lis
 
 def check_design(plan: TrialPlan) -> None:
     """Refuse a plan that is not paired and interleaved (ValueError, naming the first fault)."""
+    check_settings(alpha=plan.alpha, min_effect=plan.min_effect)
     known = contenders(plan)
     last_index = -1
     for p, specs in pairs_of(plan):
@@ -86,10 +88,26 @@ def check_design(plan: TrialPlan) -> None:
         if [s.index for s in specs] != list(range(specs[0].index, specs[0].index + len(specs))):
             raise ValueError(f"pair {p} is not run back to back")
         last_index = specs[-1].index
-    if len(known) == 2:
-        leads = [specs[0].contender for _, specs in pairs_of(plan)]
-        if any(x == y for x, y in zip(leads, leads[1:])):
-            raise ValueError("the first contender must alternate between pairs")
+    for i, x in enumerate(known):  # so check_spec can never refuse a plan this accepts
+        for y in known[i + 1:]:
+            _check_alternation(plan, x, y)
+
+
+def _check_alternation(plan: TrialPlan, a: str, b: str) -> None:
+    """Whichever of ``a`` and ``b`` runs first must change from one pair to the next."""
+    firsts = []
+    for _, specs in pairs_of(plan, a, b):
+        firsts.append(specs[0].contender)  # pairs_of keeps only a and b, in run order
+    if any(x == y for x, y in zip(firsts, firsts[1:])):
+        raise ValueError(f"the order of {a} and {b} must alternate between pairs")
+
+
+def check_settings(*, alpha: float, min_effect: float, beta: float = 0.2, discordance: float = 0.5) -> None:
+    """Refuse statistical settings that make no sense, before any trial runs."""
+    for name, v, lo, hi_ok in (("alpha", alpha, 0, False), ("min_effect", min_effect, 0, False),
+                               ("beta", beta, 0, False), ("discordance", discordance, 0, True)):
+        if not (isinstance(v, (int, float)) and lo < v < 1 or hi_ok and v == 1):
+            raise ValueError(f"{name} must be strictly between 0 and 1{' (1 allowed)' if hi_ok else ''}, got {v!r}")
 
 
 def check_spec(plan: TrialPlan, baseline_id: str, candidate_id: str) -> int:
@@ -102,13 +120,10 @@ def check_spec(plan: TrialPlan, baseline_id: str, candidate_id: str) -> int:
     for side, cid in (("baseline", baseline_id), ("candidate", candidate_id)):
         if cid not in contenders(plan):
             raise ValueError(f"the {side} {cid} is not run by plan {plan.id}")
-    check_design(plan)
+    check_design(plan)  # includes the alternation of every two contenders
     pairs = pairs_of(plan, baseline_id, candidate_id)
     if not pairs:
         raise ValueError("the plan has no pair holding both contenders")
-    leads = [specs[0].contender for _, specs in pairs]
-    if any(x == y for x, y in zip(leads, leads[1:])):
-        raise ValueError("the first of the two contenders must alternate between pairs")
     return len(pairs)
 
 

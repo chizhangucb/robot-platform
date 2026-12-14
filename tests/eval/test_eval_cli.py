@@ -55,3 +55,29 @@ def test_compare_refuses_the_same_id_twice(world, home):
 def test_compare_refuses_an_unknown_plan(world, home):
     r = runner.invoke(build_app(), ["eval", "compare", world.a, world.b, "--plan", "tp_nope"])
     assert r.exit_code != 0
+
+
+def test_text_output_shows_excluded_pairs_and_the_no_difference_assumption(world, tmp_path, monkeypatch):
+    from rplat.schema import new_id
+
+    monkeypatch.setenv("RPLAT_HOME", str(tmp_path / "home2"))
+    meta = Platform().meta
+    plan = P.freeze(meta, world.plan(400))
+    for t in world.trials(plan, lambda c, p: p % 4 == 0 if c == world.a else p % 4 == 2):
+        meta.put(t.model_copy(update={"exception_ids": (new_id("exc"),)}) if t.index == 0 else t)
+    r = runner.invoke(build_app(), ["eval", "compare", world.a, world.b, "--plan", plan.id])
+    assert r.exit_code == 0, r.output
+    assert "1 excluded" in r.output
+    assert "decision: no_difference" in r.output
+    assert "assuming 0.5 of pairs differ" in r.output and "less power" in r.output
+
+
+def test_saved_comparison_keeps_its_settings(world, home):
+    from rplat.eval.compare import settings_of
+
+    plan, meta = home
+    r = runner.invoke(build_app(), ["--json", "eval", "compare", world.a, world.b, "--plan", plan.id, "--save",
+                                    "--discordance", "0.8", "--beta", "0.1"])
+    assert r.exit_code == 0, r.output
+    cid = json.loads(r.output)["comparison"]["id"]
+    assert settings_of(meta, cid) == {"discordance": 0.8, "beta": 0.1}
