@@ -1,0 +1,127 @@
+"""App factory and route discovery.
+
+``create_app`` builds the platform (SQLite and a local folder by default, no network), finds every module in
+``rplat/api/routes/`` that defines ``router``, and mounts it. Every route but a ``PUBLIC`` module's needs a
+login: a bearer token the login slot verifies. With no login adapter configured, nothing passes (401).
+
+Login comes from ``RPLAT_LOGIN`` (an adapter name). The fake login is refused unless
+``RPLAT_ALLOW_FAKE_LOGIN=1``; that flag covers the login slot only, never meta or blob. It is a stopgap
+until A13 lands a real login adapter.
+"""
+from __future__ import annotations
+
+import importlib
+import logging
+import os
+import pkgutil
+from typing import Any
+
+from fastapi import Depends, FastAPI, HTTPException, WebSocketException
+from starlette.requests import HTTPConnection
+from fastapi.responses import JSONResponse
+
+from rplat.slots.base import AuthError, is_fake
+
+
+def build_login(env: dict[str, str] | None = None) -> Any | None:
+    """The configured login adapter, or None when ``RPLAT_LOGIN`` is unset. A fake needs ``RPLAT_ALLOW_FAKE_LOGIN``."""
+    from rplat import slots
+
+    env = os.environ if env is None else env
+    name = (env.get("RPLAT_LOGIN") or "").strip()
+    if not name:
+        return None
+    found = slots.adapters("login")
+    if name not in found:
+        raise RuntimeError(f"login: no adapter {name!r}; known: {sorted(found)}")
+    cls = found[name]
+    if is_fake(cls) and (env.get("RPLAT_ALLOW_FAKE_LOGIN") or "").strip().lower() not in ("1", "true", "yes", "on"):
+        raise RuntimeError(f"login: {name!r} is a fake (tests only); set RPLAT_ALLOW_FAKE_LOGIN=1 to use it")
+    return cls()
+
+
+log = logging.getLogger("rplat.api")
+
+
+def _identity(login: Any, header: str) -> Any | None:
+    """The caller's Identity, or None. Fails closed: no login, a bad header or token, or any error from the
+    login slot (logged) means not logged in, never a pass and never a 500."""
+    scheme, _, token = header.partition(" ")
+    if login is None or scheme.lower() != "bearer" or not token.strip():
+        return None
+    try:
+        return login.verify(token.strip())
+    except AuthError:
+        return None
+    except Exception:
+        log.exception("login slot failed while verifying a token; refusing the caller")
+        return None
+
+
+def require_login(conn: HTTPConnection) -> Any:
+    """Dependency for http and websocket routes: the caller's Identity, or 401 (websocket: close 4401)."""
+    ident = _identity(conn.app.state.login, conn.headers.get("authorization", ""))
+    if ident is None:
+        if conn.scope["type"] == "websocket":
+            raise WebSocketException(code=4401, reason="login required")
+        raise HTTPException(401, "login required", headers={"WWW-Authenticate": "Bearer"})
+    conn.state.identity = ident
+    return ident
+
+
+def discover_routes() -> list[tuple[str, Any, bool]]:
+    """(module name, router, public) for every module in ``rplat.api.routes`` that defines ``router``."""
+    from rplat.api import routes
+
+    found = []
+    for info in sorted(pkgutil.iter_modules(routes.__path__), key=lambda i: i.name):
+        if info.name.startswith("_"):
+            continue
+        mod = importlib.import_module(f"{routes.__name__}.{info.name}")
+        router = getattr(mod, "router", None)
+        if router is not None:
+            found.append((info.name, router, bool(getattr(mod, "PUBLIC", False))))
+    return found
+
+
+class LoginGate:
+    """Pure ASGI middleware. Login is checked before routing, for http and websocket alike, so a logged-out
+    caller learns nothing about which paths, methods or redirects exist: every path but a public http one is
+    refused (http 401, websocket closed 4401 before accept), matched or not."""
+
+    def __init__(self, app: Any, public: frozenset[str]):
+        self.app, self.public = app, public
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        kind = scope["type"]
+        if kind not in ("http", "websocket") or (kind == "http" and scope["path"] in self.public):
+            return await self.app(scope, receive, send)
+        conn = HTTPConnection(scope)
+        if _identity(scope["app"].state.login, conn.headers.get("authorization", "")) is not None:
+            return await self.app(scope, receive, send)
+        if kind == "websocket":
+            await receive()  # websocket.connect
+            return await send({"type": "websocket.close", "code": 4401, "reason": "login required"})
+        await JSONResponse({"detail": "login required"}, status_code=401,
+                           headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
+
+
+def _public_paths(found: list[tuple[str, Any, bool]]) -> frozenset[str]:
+    return frozenset(r.path for _, router, public in found if public for r in router.routes if hasattr(r, "path"))
+
+
+def create_app(platform: Any | None = None, login: Any | None = None) -> FastAPI:
+    from rplat.platform import Platform
+
+    # redirect_slashes off: a redirect would tell a logged-out caller that a path exists
+    app = FastAPI(title="rplat", docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+    app.state.platform = platform or Platform()
+    app.state.login = login if login is not None else build_login()
+    found = discover_routes()
+    public = _public_paths(found)
+
+    app.add_middleware(LoginGate, public=public)
+
+    for _, router, is_public in found:
+        app.include_router(router, dependencies=[] if is_public else [Depends(require_login)])
+    return app
