@@ -63,7 +63,7 @@ Build from main. Hooked up 2026-12-14: every push to `main` deploys service `rpl
    ```
 
    `railway status` shows the service id. Fallback: the dashboard, project `rplat`, service `rplat`, Settings, Source, Connect Repo, then branch `main` with automatic deploys on.
-3. Domain: keep the existing `rplat-production.up.railway.app`. Only if the service has none, run `railway domain --service rplat` (or Settings, Networking, Generate Domain). Generating again adds a second address.
+3. Domain: keep the existing `rplat-production.up.railway.app`. Only if the service has none, run `railway domain --service rplat` (or Settings, Networking, Generate Domain). A service gets one Railway domain; with one already there, `railway domain` just shows it.
 4. Leave Variables empty. Do not add add-ons or volumes.
 
 Run CLI commands for this from a scratch folder after `railway link -p rplat -e production`, not inside the repo.
