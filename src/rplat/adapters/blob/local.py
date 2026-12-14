@@ -27,6 +27,9 @@ class LocalBlobStore(BlobStore):
     def for_conformance(cls, workdir: Path) -> Iterator["LocalBlobStore"]:
         yield cls(str(workdir / "blobs"))
 
+    def store_id(self) -> str:
+        return f"local:{self.root.resolve()}"
+
     def _p(self, key: str) -> Path:
         if check_key(key).endswith(_TMP):
             raise ValueError(f"bad blob key {key!r}: {_TMP} is reserved for partial writes")
@@ -56,6 +59,9 @@ class LocalBlobStore(BlobStore):
                 if k.startswith(prefix):
                     out.append(k)
         return sorted(out)
+
+    def sizes(self, prefix: str = "") -> dict[str, int]:
+        return {k: (self.root / k).stat().st_size for k in self.list(prefix)}
 
     def delete(self, key: str) -> None:
         self._p(key).unlink(missing_ok=True)

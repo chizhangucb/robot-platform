@@ -81,7 +81,7 @@ def test_starts_on_sqlite_and_local_folder_with_no_network(tmp_path, monkeypatch
     monkeypatch.chdir(tmp_path)  # no rplat.yaml here: defaults
     app = create_app()  # the suite blocks sockets, so this proves it needs none
     assert type(app.state.platform.meta).__name__.lower().startswith("sqlite")
-    assert type(app.state.platform.blob).__name__.lower().startswith("local")
+    assert app.state.platform.blob.ADAPTER_NAME == "local"  # the wrapped adapter, behind the storage cap
     assert TestClient(app).get("/health").status_code == 200
 
 

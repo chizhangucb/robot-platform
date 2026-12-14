@@ -33,3 +33,9 @@ class SQLBackedStore(MetaStore):
 
     def update(self, cls, id, **fields):
         return self._db.update(cls, id, **fields)
+
+    def usage_ledger(self, store: str) -> Any:
+        """The storage quota's usage for one blob store, in this same database (see ``rplat.store.quota``)."""
+        from rplat.adapters.meta._ledger import SQLLedger
+
+        return SQLLedger(self.engine, store)

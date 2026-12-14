@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import abc
 import os
-from typing import TYPE_CHECKING, Any, TypeVar
+import secrets
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 from rplat.slots.base import Adapter
 
@@ -40,6 +41,18 @@ class BlobStore(Adapter, abc.ABC):
     @abc.abstractmethod
     def delete(self, key: str) -> None:
         """Remove ``key``. Removing a missing key is not an error."""
+    #: True for adapters that reach a paid remote service: the storage cap applies to them by default
+    REMOTE: ClassVar[bool] = False
+
+    def store_id(self) -> str:
+        """Names the storage this instance writes to, so usage is counted per store. Adapters that can
+        reach the same storage from two instances override this (bucket and prefix, root path)."""
+        if getattr(self, "_uid", None) is None:
+            self._uid = secrets.token_hex(8)
+        return f"{self.ADAPTER_NAME or type(self).__name__}:instance-{self._uid}"
+    def sizes(self, prefix: str = "") -> dict[str, int]:
+        """Key -> size in bytes for every key under ``prefix``. Adapters override this to avoid reading each object."""
+        return {k: len(self.get(k)) for k in self.list(prefix)}
     def put_file(self, key: str, path: str) -> None:
         with open(path, "rb") as f:
             self.put(key, f.read())

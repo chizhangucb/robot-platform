@@ -47,6 +47,15 @@ def test_list_is_sorted_and_filtered_by_prefix(adapter):
     assert set(adapter.list()) >= {"s/1", "s/2", "s/sub/3", "t/1"}
 
 
+def test_sizes_match_content(adapter):
+    adapter.put("z/one", b"abc")
+    adapter.put("z/two", b"")
+    adapter.put("y/three", ALL_BYTES)
+    assert adapter.sizes("z/") == {"z/one": 3, "z/two": 0}
+    assert adapter.sizes("none/") == {}
+    assert adapter.sizes()["y/three"] == len(ALL_BYTES)
+
+
 @pytest.mark.parametrize("bad", ["", "/abs", "a/../b", "..", "a//b", "./a", "a/", "a\\b", "a\x00b"])
 def test_bad_keys_are_refused_everywhere(adapter, bad):
     for call in (lambda: adapter.put(bad, b"x"), lambda: adapter.get(bad), lambda: adapter.exists(bad),
