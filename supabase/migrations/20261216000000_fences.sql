@@ -6,3 +6,5 @@ create table if not exists fences (
     src_id varchar(40) not null,
     primary key (dst_id, src_id)
 );
+-- No policies: only the service role (the platform itself) reads or writes it, as for every meta table.
+alter table fences enable row level security;

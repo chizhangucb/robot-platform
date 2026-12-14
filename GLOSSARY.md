@@ -114,6 +114,10 @@ _Avoid_: Test set, validation set, eval set
 The chain from any number back to its snapshot, dataset revision, checkpoint and trial plan.
 _Avoid_: Provenance (reserved for data rights), history
 
+**Fence**:
+Retention's mark on a raw session it is deleting or has deleted. While it stands, the meta store refuses any new record that depends on the session or its episodes (ADR 0015).
+_Avoid_: Lock, tombstone
+
 ### Models and improvement
 
 **Policy**:
