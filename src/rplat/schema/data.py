@@ -181,6 +181,11 @@ class Episode(Record):
             raise ValueError("task_version needs a task_id")
         if self.trial_index is not None and self.trial_plan_id is None:
             raise ValueError("trial_index needs a trial_plan_id")
+        runs = (self.checkpoint_id is not None) + (self.planner_config_id is not None)
+        if self.trial_plan_id is not None and runs != 1:
+            raise ValueError("a trial episode runs exactly one of checkpoint_id and planner_config_id")
+        if runs > 1:
+            raise ValueError("an episode runs a checkpoint or a planner config, not both")
         if None not in (self.start_time_ns, self.end_time_ns) and self.end_time_ns < self.start_time_ns:
             raise ValueError("end_time_ns is before start_time_ns")
         if self.derived_from == self.id:

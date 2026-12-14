@@ -111,6 +111,7 @@ class PredictedFrame(Model):
     model_config = {**Model.model_config, "ser_json_bytes": "base64", "val_json_bytes": "base64"}  # image bytes
     role: DeviceRole  # the camera role from the snapshot
     offset: Annotated[int, Field(ge=0)]
+    dt: Annotated[float, Field(gt=0)] | None = None  # seconds per offset (ADR 0007); None: the chunk's dt
     format: Name  # jpeg, png
     data: Annotated[bytes, Field(min_length=1)]
 
@@ -135,6 +136,8 @@ class ObservationPart(Model):
     shape: tuple[Annotated[int, Field(ge=0)], ...] = ()  # one sample
     # samples per call, oldest first (capability ``history``). Above 1 the array is (history, *shape)
     history: Annotated[int, Field(ge=1)] = 1
+    # seconds between those samples; None: one control period (the checkpoint's execution dt)
+    history_dt: Annotated[float, Field(gt=0)] | None = None
 
 
 class ExecutionSettings(Model):

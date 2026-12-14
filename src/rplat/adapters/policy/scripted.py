@@ -1,10 +1,17 @@
 """Scripted policy: moves one arm through fixed joint waypoints at a set speed. The baseline every task starts from.
 
-It reads only the arm's joint state and returns absolute joint position chunks (ADR 0008). Its only state is how far
-along the path it is: which leg it is on, counted only forward. Each call it moves on to the leg nearest the arm
-(searching from the current leg on), then past any waypoint the arm is within ``tol`` of or beyond along its leg.
-So a chunk run only in part (A06 runs a few rows per call), or an arm lagging behind a clamped command, never sends
-the arm back to a waypoint it already went past. ``reset`` starts the path again from the next observed pose. It never normalizes, so its checkpoint states no norm stats (``ExecutionSettings.norm_stats_id = None``).
+It reads only the arm's joint state and returns absolute joint position chunks (ADR 0008). Its only state is its
+progress: arc length along the path from the first pose seen after ``reset`` through every waypoint (lengths in the
+max-norm, so every joint arrives together). Each call it projects the observed pose onto the path, only between the
+last progress and the end of the last chunk, keeps the later of that and the last progress, and plans the next
+chunk forward from there. Progress never decreases, so a chunk run only in part (A06 runs a few rows per call) or an
+arm lagging behind a clamped command is never sent back, and the arm always reaches the last waypoint, on paths
+that double back too.
+
+Where a path doubles back, one pose can lie on it twice. ``PolicyInput.time_ns`` then says how many rows can have
+run since the last call, which bounds the window; without it the later match wins, which can cut a doubled-back
+corner short but never goes back. It never normalizes, so its checkpoint states no norm stats
+(``ExecutionSettings.norm_stats_id = None``).
 """
 from __future__ import annotations
 
@@ -40,8 +47,10 @@ class ScriptedPolicy(Policy):
             raise ValueError(f"horizon must be a whole number >= 1, got {horizon!r}")
         self.waypoints = tuple(wps)
         self.speed, self.tol, self.horizon, self.dt, self.units = float(speed), float(tol), horizon, float(dt), units
-        self._next = 0
-        self._origin = None  # where the first leg starts: the first pose seen after reset
+        self._path = None  # (points, cumulative arc length at each point), built from the first pose seen
+        self._s = 0.0  # progress: arc length along the path, never decreasing
+        self._planned: tuple[float, ...] = ()  # arc length of each row of the last chunk
+        self._t_ns = 0  # capture time of the observation the last chunk was planned from
 
     @property
     def state_key(self) -> str:
@@ -63,40 +72,62 @@ class ScriptedPolicy(Policy):
             raise ValueError("a scripted policy has no artifact: its waypoints are its configuration")
 
     def reset(self) -> None:
-        self._next = 0
-        self._origin = None
+        self._path, self._s, self._planned, self._t_ns = None, 0.0, (), 0
 
-    def _leg_start(self, k: int, wps):
-        return self._origin if k == 0 else wps[k - 1]
+    @property
+    def progress(self) -> float:
+        """Arc length along the path covered so far (max-norm, joint units). Only ever grows until ``reset``."""
+        return self._s
 
-    def _passed(self, k: int, q, wps) -> bool:
-        """Has the arm reached waypoint ``k`` or gone past it along the leg that ends there?"""
+    def _build_path(self, q):
         import numpy as np
 
-        if np.all(np.abs(q - wps[k]) <= self.tol):
-            return True
-        start = self._leg_start(k, wps)
-        leg = wps[k] - start
-        length2 = float(leg @ leg)
-        return length2 > 0 and float((q - start) @ leg) >= length2
+        pts = [q.copy(), *(np.asarray(w, dtype=float) for w in self.waypoints)]
+        arcs = [0.0]
+        for a, b in zip(pts, pts[1:]):
+            arcs.append(arcs[-1] + float(np.max(np.abs(b - a))))
+        self._path = (pts, arcs)
 
-    def _distance_to_leg(self, k: int, q, wps) -> float:
+    def _at(self, s: float):
+        """The pose on the path at arc length ``s`` (clamped to the path)."""
+        pts, arcs = self._path
+        if s >= arcs[-1]:
+            return pts[-1].copy()
+        for k in range(len(pts) - 1):
+            if s <= arcs[k + 1] and arcs[k + 1] > arcs[k]:
+                t = max(0.0, (s - arcs[k]) / (arcs[k + 1] - arcs[k]))
+                return pts[k] + (pts[k + 1] - pts[k]) * t
+        return pts[-1].copy()
+
+    def _window_end(self, t_ns: int) -> float:
+        """How far along the arm can be: the last chunk's end, or the row its elapsed time reaches (plus one)."""
+        if not self._planned:
+            return self._s
+        rows = len(self._planned)
+        if self._t_ns and t_ns > self._t_ns:
+            ran = int((t_ns - self._t_ns) / (self.dt * 1e9) + 0.5)
+            return self._planned[min(max(ran, 1), rows - 1)]
+        return self._planned[-1]
+
+    def _project(self, q, lo: float, hi: float) -> float:
+        """The latest arc length in [lo, hi] whose pose is (within ``tol`` of) nearest to ``q``."""
         import numpy as np
 
-        a, b = self._leg_start(k, wps), wps[k]
-        leg = b - a
-        length2 = float(leg @ leg)
-        t = 0.0 if length2 == 0 else min(1.0, max(0.0, float((q - a) @ leg) / length2))
-        return float(np.linalg.norm(q - (a + t * leg)))
-
-    def _advance(self, q, wps) -> None:
-        """Move ``_next`` forward to where the arm is. It never moves back."""
-        ahead = range(self._next, len(wps))
-        dist = [self._distance_to_leg(k, q, wps) for k in ahead]
-        nearest = min(dist)
-        self._next = next(k for k, d in zip(ahead, dist) if d <= nearest + self.tol)  # the earliest close leg
-        while self._next < len(wps) - 1 and self._passed(self._next, q, wps):
-            self._next += 1  # reached or went past it: head for the next one
+        pts, arcs = self._path
+        found: list[tuple[float, float]] = []  # (distance, arc length), one per leg crossing the window
+        for k in range(len(pts) - 1):
+            a0, a1 = arcs[k], arcs[k + 1]
+            if a1 <= a0 or a1 < lo or a0 > hi:
+                continue
+            a, leg = pts[k], pts[k + 1] - pts[k]
+            t_lo, t_hi = (max(lo, a0) - a0) / (a1 - a0), (min(hi, a1) - a0) / (a1 - a0)
+            t = float((q - a) @ leg) / float(leg @ leg)
+            t = min(t_hi, max(t_lo, t))
+            found.append((float(np.linalg.norm(q - (a + leg * t))), a0 + t * (a1 - a0)))
+        if not found:
+            return lo
+        nearest = min(d for d, _ in found)
+        return max(s for d, s in found if d <= nearest + self.tol)
 
     def infer(self, inp: PolicyInput):
         import numpy as np
@@ -105,25 +136,13 @@ class ScriptedPolicy(Policy):
 
         check_input(self.observation_spec(), inp)
         q = np.asarray(inp.observations[self.state_key], dtype=float)
-        wps = [np.asarray(w, dtype=float) for w in self.waypoints]
-        if self._origin is None:
-            self._origin = q.copy()
-        self._advance(q, wps)
-        rows, pos, k = [], q.copy(), self._next
-        budget = self.speed * self.dt
-        for _ in range(self.horizon):
-            left = budget
-            while True:
-                gap = wps[k] - pos
-                dist = float(np.max(np.abs(gap)))
-                if dist <= left:
-                    pos, left = wps[k].copy(), left - dist
-                    if k == len(wps) - 1 or left <= 0:
-                        break
-                    k += 1
-                else:
-                    pos = pos + gap * (left / dist)  # every joint arrives together
-                    break
-            rows.append(pos.copy())
+        if self._path is None:
+            self._build_path(q)
+        self._s = max(self._s, self._project(q, self._s, self._window_end(inp.time_ns)))
+        total = self._path[1][-1]
+        step = self.speed * self.dt
+        self._planned = tuple(min(total, self._s + step * (i + 1)) for i in range(self.horizon))
+        self._t_ns = inp.time_ns
+        rows = [self._at(s) for s in self._planned]
         return ActionChunk(names=self.action_spec().names, horizon=self.horizon, dt=self.dt,
                            data=tuple(float(x) for x in np.concatenate(rows)))

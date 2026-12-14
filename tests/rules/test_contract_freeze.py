@@ -76,13 +76,20 @@ def _dataclass(cls: type) -> dict[str, Any]:
             "frozen": cls.__dataclass_params__.frozen, "methods": _methods(cls)}
 
 
+_VALUES = frozenset({"default", "examples", "const", "enum"})  # schema keys whose value is data, kept whole
+
+
 def _strip_descriptions(node: Any) -> Any:
     """JSON schema without ``description`` text: pydantic fills it from docstrings, and wording is not contract.
 
-    Only string values are dropped, so a field that happens to be called ``description`` stays.
+    Only the schema's own annotation is dropped: a string ``description`` on a schema node. A field called
+    ``description`` (under ``properties``) and anything inside a default, example, const or enum value stay.
     """
     if isinstance(node, dict):
-        return {k: _strip_descriptions(v) for k, v in node.items() if not (k == "description" and isinstance(v, str))}
+        return {k: (v if k in _VALUES else
+                    {n: _strip_descriptions(s) for n, s in v.items()} if k == "properties" and isinstance(v, dict)
+                    else _strip_descriptions(v))
+                for k, v in node.items() if not (k == "description" and isinstance(v, str))}
     if isinstance(node, list):
         return [_strip_descriptions(v) for v in node]
     return node
@@ -281,6 +288,29 @@ def test_a_field_called_description_still_counts(monkeypatch):
     before = _digest(schema_surface())
     monkeypatch.setattr(schema, "all_json_schemas", renamed)
     assert _digest(schema_surface()) != before
+
+
+def test_a_default_holding_a_description_key_still_counts(monkeypatch):
+    """Codex round 2: a default value is data. A ``description`` key inside it is not docstring text."""
+    from rplat.schema import DeviceBinding
+
+    before = current()["schema"]
+    field = DeviceBinding.model_fields["params"]
+    try:
+        monkeypatch.setattr(field, "default", {"description": "different default"})
+        DeviceBinding.model_rebuild(force=True)
+        binding = DeviceBinding(role="cam", kind="camera", adapter="fake", serial="test")
+        assert dict(binding.params) == {"description": "different default"}
+        assert current()["schema"] != before
+        _blocks()
+    finally:
+        monkeypatch.undo()
+        DeviceBinding.model_rebuild(force=True)
+    assert _strip_descriptions({"description": "x", "default": {"description": "kept"},
+                                "examples": [{"description": "kept"}], "const": {"description": "kept"},
+                                "properties": {"description": {"type": "string", "description": "x"}}}) == {
+        "default": {"description": "kept"}, "examples": [{"description": "kept"}],
+        "const": {"description": "kept"}, "properties": {"description": {"type": "string"}}}
 
 
 def test_a_new_record_field_blocks(monkeypatch):

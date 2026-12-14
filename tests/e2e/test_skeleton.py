@@ -257,7 +257,7 @@ def run_skeleton(tmp_path) -> Run:
             s0.scene_reset(spec_t.initial_condition)
             start = event("episode_start", "events", {
                 "episode_id": ep_id, "task_id": task.id, "task_version": task.version, "trial_plan_id": plan.id,
-                "trial_index": spec_t.index, "checkpoint_id": ck.id, "source": "sim",
+                "trial_index": spec_t.index, "checkpoint_id": ck.id, "planner_config_id": None, "source": "sim",
                 "initial_condition": spec_t.initial_condition.model_dump(mode="json")}, episode_id=ep_id)
             chunk, call, offset, n = None, None, 0, 0
             while n < MAX_STEPS:
@@ -668,23 +668,27 @@ def test_put_cannot_repoint_lineage(run):
 # ---------------------------------------------------------------- the scripted policy never goes back
 
 
-def _drive(policy, start, rows_per_call, follow=1.0, calls=40):
-    """Run partial chunks: ``rows_per_call`` rows per call, the arm covering ``follow`` of each commanded step.
+def _drive(policy, start, rows_per_call, follow=1.0, calls=40, timed=False, clamp=None):
+    """Run partial chunks: ``rows_per_call`` rows per call. The arm covers ``follow`` of each commanded step, or
+    moves at most ``clamp`` per joint per row (as System 0's speed limit does). ``timed`` passes capture times.
 
-    Returns, per call, the pose the policy saw and the rows that ran, plus the final pose.
+    Returns, per call, the pose the policy saw, the rows that ran and the progress after the call, plus every pose
+    the arm passed and the final pose.
     """
     from rplat.slots import PolicyInput
 
-    q, runs = np.asarray(start, dtype=float), []
+    q, runs, poses, t_ns = np.asarray(start, dtype=float), [], [], 1_000_000_000
     policy.reset()
     for i in range(calls):
         seen = q.copy()
-        chunk = policy.infer(PolicyInput({policy.state_key: seen}))
+        chunk = policy.infer(PolicyInput({policy.state_key: seen}, time_ns=t_ns if timed else 0))
         ran = [np.asarray(chunk.row(k)) for k in range(rows_per_call[i % len(rows_per_call)])]
         for target in ran:
-            q = q + (target - q) * follow
-        runs.append((seen, np.asarray(ran)))
-    return runs, q
+            q = q + (np.clip(target - q, -clamp, clamp) if clamp else (target - q) * follow)
+            poses.append(q.copy())
+            t_ns += round(policy.dt * 1e9)
+        runs.append((seen, np.asarray(ran), policy.progress))
+    return runs, poses, q
 
 
 def test_scripted_policy_keeps_its_progress_after_a_partial_chunk():
@@ -704,8 +708,8 @@ def test_scripted_policy_is_monotone_along_an_l_shaped_path(rows, follow):
     from rplat.adapters.policy.scripted import ScriptedPolicy
 
     p = ScriptedPolicy(joints=("x", "y"), waypoints=((0.5, 0.0), (0.5, 0.5)), speed=1, dt=0.1, horizon=5)
-    runs, q = _drive(p, (0.0, 0.0), rows, follow)
-    for seen, ran in runs:  # the path only grows in x then y, so going back means either one shrinking
+    runs, _, q = _drive(p, (0.0, 0.0), rows, follow)
+    for seen, ran, _ in runs:  # the path only grows in x then y, so going back means either one shrinking
         steps = np.diff(np.vstack([seen, ran]), axis=0)
         assert np.all(steps >= -1e-12), f"from {seen} it commanded {ran.tolist()}"
     np.testing.assert_allclose(q, (0.5, 0.5), atol=0.02)  # and it still gets there
@@ -800,3 +804,102 @@ def test_an_observation_part_states_its_history():
         check_input([two], PolicyInput({two.key: np.zeros(6)}))
     with pytest.raises(ValueError):
         ObservationPart(key="x", kind="joint_state", history=0)
+
+
+DOUBLED_BACK = ((0.1,), (0.0,), (0.5,))
+
+
+def test_scripted_policy_does_not_repeat_a_finished_return_leg():
+    """Codex round 2: three rows ran (0.1, 0, 0.1), so both turns are done; 0.5 is ahead."""
+    from rplat.adapters.policy.scripted import ScriptedPolicy
+    from rplat.slots import PolicyInput
+
+    p = ScriptedPolicy(joints=("joint",), waypoints=DOUBLED_BACK, speed=1, dt=0.1, horizon=5)
+    first = p.infer(PolicyInput({p.state_key: np.array([0.0])}))
+    q = first.row(2)
+    again = p.infer(PolicyInput({p.state_key: np.array(q)}))
+    assert again.row(0)[0] > q[0]
+
+
+def test_scripted_policy_with_two_rows_a_call_does_not_loop_on_the_return():
+    from rplat.adapters.policy.scripted import ScriptedPolicy
+    from rplat.slots import PolicyInput
+
+    p = ScriptedPolicy(joints=("joint",), waypoints=DOUBLED_BACK, speed=1, dt=0.1, horizon=5)
+    q = np.array([0.0])
+    for _ in range(10):
+        q = np.array(p.infer(PolicyInput({p.state_key: q})).row(1))
+    assert q[0] == 0.5
+
+
+@pytest.mark.parametrize("timed", [False, True])
+@pytest.mark.parametrize("rows", [(1,), (2,), (3,)])
+def test_scripted_policy_finishes_a_path_that_doubles_back(rows, timed):
+    from rplat.adapters.policy.scripted import ScriptedPolicy
+
+    p = ScriptedPolicy(joints=("joint",), waypoints=DOUBLED_BACK, speed=1, dt=0.1, horizon=5)
+    runs, poses, q = _drive(p, (0.0,), rows, calls=20, timed=timed)
+    progress = [r[2] for r in runs]
+    assert progress == sorted(progress)  # never decreases
+    assert q[0] == 0.5
+    if timed:  # capture times say how many rows ran, so every turn is made, none cut short
+        for w in DOUBLED_BACK:
+            assert min(abs(x[0] - w[0]) for x in poses) <= p.tol
+
+
+L_PATHS = [(((0.5, 0.0), (0.5, 0.5)), 1, 5), (((0.5, 0.0), (0.5, 0.5)), 2, 10),
+           (((0.1, 0.0), (0.1, 0.1), (0.6, 0.1), (0.6, 0.6)), 1, 10)]
+
+
+@pytest.mark.parametrize("wps,speed,horizon", L_PATHS)
+@pytest.mark.parametrize("follow", [1.0, 0.5, 0.3, 0.1, 0.05])
+@pytest.mark.parametrize("rows", [(1,), (2,), (5,), (3, 1)])
+def test_scripted_policy_with_a_lagging_arm_keeps_progress_and_arrives(wps, speed, horizon, follow, rows):
+    """Opus round 2 (lag): progress never decreases and the arm reaches the last waypoint."""
+    from rplat.adapters.policy.scripted import ScriptedPolicy
+
+    p = ScriptedPolicy(joints=("x", "y"), waypoints=wps, speed=speed, dt=0.1, horizon=horizon)
+    runs, _, q = _drive(p, (0.0, 0.0), rows, follow, calls=400)
+    progress = [r[2] for r in runs]
+    assert progress == sorted(progress)
+    assert np.max(np.abs(q - np.asarray(wps[-1]))) <= 0.02
+    if follow == 1.0:  # an arm on the path is never sent back along it
+        for seen, ran, _ in runs:
+            assert np.all(np.diff(np.vstack([seen, ran]), axis=0) >= -1e-12)
+
+
+@pytest.mark.parametrize("ratio", [1, 2, 4, 10, 30])
+@pytest.mark.parametrize("rows", [(1,), (2,), (5,), (3, 1), (10,)])
+def test_scripted_policy_under_a_speed_clamp_keeps_progress_and_arrives(ratio, rows):
+    """Opus round 2 (clamp): the policy asks ``ratio`` times what System 0 lets through, per joint."""
+    from rplat.adapters.policy.scripted import ScriptedPolicy
+
+    p = ScriptedPolicy(joints=("x", "y"), waypoints=((0.5, 0.0), (0.5, 0.5)), speed=ratio, dt=0.1, horizon=10)
+    runs, poses, q = _drive(p, (0.0, 0.0), rows, clamp=0.1, calls=400)
+    progress = [r[2] for r in runs]
+    assert progress == sorted(progress)
+    np.testing.assert_allclose(q, (0.5, 0.5), atol=1e-9)
+    steps = np.diff(np.vstack([(0.0, 0.0), *poses]), axis=0)
+    assert np.all(steps[:, 0] >= -1e-12)  # the first leg's joint never goes back
+    # a per-joint clamp can bend the arm off the path before the corner; pulling it back costs at most one step
+    assert -steps[:, 1].clip(max=0).sum() <= 0.1 + 1e-9
+
+
+def test_episode_start_carries_what_the_episode_ran(run):
+    """A01 rebuilds Episode.checkpoint_id and planner_config_id from the episode_start event (ADR 0007)."""
+    starts = {e.episode_id: e.data for e in run.events if e.type == "episode_start"}
+    for ep in run.episodes:
+        assert (starts[ep.id]["checkpoint_id"], starts[ep.id]["planner_config_id"]) == (ep.checkpoint_id,
+                                                                                         ep.planner_config_id)
+
+
+@pytest.mark.parametrize("contenders", [{"planner_config_id": "plc"}, {"checkpoint_id": None}])
+def test_a_trial_episode_runs_exactly_one_contender(run, contenders):
+    body = run.episodes[0].model_dump(exclude={"id", "created_at"})
+    body.update({k: new_id(v) if v else None for k, v in contenders.items()})
+    with pytest.raises(ValueError, match="exactly one"):
+        Episode(**body)
+    free = {**body, "trial_plan_id": None, "trial_index": None, "checkpoint_id": None, "planner_config_id": None}
+    assert Episode(**free).checkpoint_id is None  # outside a trial plan an episode may name neither
+    with pytest.raises(ValueError, match="not both"):
+        Episode(**{**free, "checkpoint_id": new_id("ck"), "planner_config_id": new_id("plc")})

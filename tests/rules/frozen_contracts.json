@@ -7,6 +7,10 @@
     "2": {
       "sha256": "58df523195681b4e3de70f2d6c0600485722978e876768c1b680c2e5909b7f76",
       "adr": "docs/adr/0011-policy-futures-and-planner-trials.md"
+    },
+    "3": {
+      "sha256": "6f50f7cb9d5eded4da3c2e5f048c08a1f133f6507f799d8dcbcbdccded7e68a1",
+      "adr": "docs/adr/0011-policy-futures-and-planner-trials.md"
     }
   },
   "slots": {
