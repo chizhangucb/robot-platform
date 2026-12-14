@@ -1,0 +1,774 @@
+"""Exports as derived views of one dataset revision.
+
+An export is never a second copy of the truth. It is a view of exactly one revision digest, written in another
+format, and it carries what it was made from: the digest, the exporter version and the allowed-exports decision
+for every episode (``rplat_export.json``, plus a ``dataset_exported`` event in the meta store, which is how
+retention knows the raw sessions behind it are still referenced).
+
+Rules, all fail closed:
+
+- Frames come only from A03's checked path, ``TrainingView`` (``training_view`` with its checks switched on, always): whatever the
+  training view refuses (held-out, gate-failed, invalid, test_only and forced_handoff episodes, raw files whose
+  hash is not the indexed one) is refused here. Nothing here reads a raw file itself, and the view's unchecked
+  form is never used. An export holds the revision's train split, which is what the view serves.
+- The whole job is refused if any episode may not be exported in this format. There is no partial export: no
+  episode is silently dropped, and a refusal names each episode and the reason. An episode may be exported only if
+  every version of it and of each source it was derived from lists the format in ``allowed_exports`` (empty means
+  none), its rights are not unknown, and no restriction forbids exports (``no_export`` or ``no_export:<format>``).
+- The allowed-exports decision is read again before each episode is read, and every refusal that lands while the
+  job runs (a flag, a held-out lock, a rights change, a changed revision) discards the whole export.
+- The output appears in one rename: it is written beside its target and moved into place when complete, and its
+  ``dataset_exported`` event is written first, so there is never an export without an event. If the rename fails
+  the event is marked cancelled. Stale ``.partial-*`` directories of dead processes are swept at the next start.
+- The manifest binds the permission snapshot the export was made under: for every episode and each source it was
+  derived from, the license, restrictions and allowed exports of each copy (index and meta). After the export is
+  visible, the permissions are read again from both copies (with every other check of ``settle``). If anything
+  changed or now refuses, the export is retracted and ``ExportRefused`` is raised (the CLI exits non-zero). So a
+  permission narrowed at any moment of the job, the last write included, never leaves an export that is both
+  readable and recorded as fine.
+- Retraction never claims what is not so. It first renames the export out of its published name to a hidden
+  ``.<name>.retracting-<export id>``, then marks the event ``dataset_export_cancelled`` (only once the published
+  name is gone), then deletes the hidden copy. If the rename fails, the export is still readable: its event becomes
+  ``dataset_export_retraction_failed`` with the error, ``RetractionFailed`` is raised naming the path (the CLI exits
+  3). A retraction that failed or was cut short (a hidden copy left, an event not yet cancelled) is retried at the
+  next export start and by ``rplat retention run --apply``, and reported by both (``retry_retractions``).
+- The meta store refuses the export event if retention is deleting a session it names (a fence, see
+  ``rplat.store.integrity``): refused, nothing visible.
+- The action is the **applied** action (ADR 0008), read through the view. A step with no applied action refuses
+  its episode (named, with the reason) and so the job. The applied-action spec (names, space, reference) is in
+  the manifest.
+- Time is never squashed. Frames the view drops (pause, sync, blend, rewind) leave real gaps. An episode is
+  **split at every gap longer than 1.5 periods into separate exported episodes**, each starting at frame 0, and the
+  mapping (source episode, segment, time range) is recorded in the manifest and in the side table. A recording
+  whose own rate is not the export rate is refused, and so is a piece in which any frame lies more than one period
+  from ``t0 + i * period`` (every frame is checked, not only the ends, so slow steps followed by fast ones do not
+  cancel out): the refusal names the episode, the step and the drift, the rate the piece was really recorded at
+  and after how many frames it slips a period, and the way out (shorter pieces, or recording at the declared rate;
+  resampling is not built). GR00T and RLDS also keep the real capture time of every frame.
+- ``intervention`` is true only on frames of a takeover (phases takeover_start, correcting, handback). A pure
+  teleop demonstration is not an intervention. ``control_source`` is exported as its own field.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from rplat.data.loader import TrainingView, training_view
+from rplat.data.revision import (
+    Datasets,
+    RevisionRefused,
+    log_refusal,
+    root_of,
+    rplat_version,
+    use_problem,
+    verify_revision,
+)
+from rplat.schema import DatasetRevision, Episode, Event, Task
+from rplat.store.integrity import Fenced
+
+#: Bumped when what an export holds or how it is laid out changes.
+EXPORTER_VERSION = "1"
+MANIFEST = "rplat_export.json"
+EXPORT_EVENT = "dataset_exported"
+CANCELLED_EVENT = "dataset_export_cancelled"
+#: An export that had to be retracted but is still readable at its path (the rename out of place failed).
+RETRACTION_FAILED = "dataset_export_retraction_failed"
+RETRACTING = ".retracting-"
+#: Rights values that mean nobody decided: not exportable.
+UNKNOWN = frozenset({"unknown", "unspecified", "undecided"})
+#: Frame rate tolerance: frames are not resampled, so a recording whose rate is further from the export fps than
+#: this is refused (resampling is a derivation of its own, ADR 0008).
+FPS_TOLERANCE = 0.05
+#: The takeover phases (glossary): a frame is an intervention only when it sits in one. Autonomous frames are not,
+#: whoever drove them, and pause, sync, blend and rewind frames never reach a view.
+TAKEOVER_PHASES = frozenset({"takeover_start", "correcting", "handback"})
+#: A gap longer than this many periods between two frames of an episode splits it.
+GAP_PERIODS = 1.5
+
+
+class ExportRefused(RevisionRefused):
+    """An export that must not be made. ``reasons`` names each episode and why."""
+
+
+class RetractionFailed(ExportRefused):
+    """An export that had to be retracted is still readable at ``path``: it could not be moved out of its published
+    name. Its event is ``dataset_export_retraction_failed``; the next export start or retention apply retries it."""
+
+    def __init__(self, reasons: Sequence[str], path: Path):
+        super().__init__(reasons)
+        self.path = path
+
+
+# ---------------------------------------------------------------- the allowed-exports decision
+
+
+def _versions(ds: Datasets, episode_id: str) -> list[tuple[str, Episode]]:
+    """Every stored version of an episode as the stores hold it now, nothing cached: ``(store, record)`` from the
+    index (with its labels) and from the meta store."""
+    found: list[tuple[str, Episode]] = []
+    if ds.index is not None:
+        try:
+            found.append(("index", ds.index.episode(episode_id)))
+        except KeyError:
+            pass
+    got = ds.meta.try_get(Episode, episode_id)
+    if got is not None:
+        found.append(("meta", got))
+    if not found:
+        raise KeyError(f"no episode {episode_id} in the index or the meta store")
+    return found
+
+
+def _rights_problem(e: Episode, fmt: str) -> str | None:
+    r = e.rights
+    lic = r.license
+    if lic is None or not lic.strip() or lic.strip().lower() in UNKNOWN:
+        return f"rights are unknown (license is {lic!r})"
+    for name in ("provenance", "owner", "consent"):
+        v = getattr(r, name)
+        if isinstance(v, str) and v.strip().lower() in UNKNOWN:
+            return f"rights are unknown ({name} is {v!r})"
+    for res in r.restrictions:
+        if res in ("no_export", f"no_export:{fmt}"):
+            return f"rights restrict exports ({res})"
+    return None
+
+
+def _rights_of(e: Episode) -> dict[str, Any]:
+    r = e.rights
+    return {"license": r.license, "restrictions": sorted(r.restrictions), "allowed_exports": sorted(e.allowed_exports),
+            "provenance": r.provenance, "owner": r.owner, "consent": r.consent}
+
+
+def _who(ds: Datasets, episode_id: str) -> str:
+    """How a refusal names an episode: the captured episode a person labels, and the derived id the revision
+    holds when it is not that one."""
+    try:
+        root = root_of(ds, episode_id)
+    except (KeyError, ValueError):
+        return f"episode {episode_id}"
+    return f"episode {episode_id}" if root == episode_id else f"captured episode {root} (as derived episode {episode_id})"
+
+
+def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
+    """Whether ``episode_id`` may be exported as ``fmt``, read fresh from the stores. Returns the decision as
+    plain data (it is written into the manifest): ``allowed``, ``reason`` when not, and each episode of the
+    derivation chain with the permissions each store holds for it (``permissions``: store -> license,
+    restrictions, allowed exports; ``allowed_exports`` repeats the last). Every version, in the index and in the
+    meta store, must allow the format and have known rights: the most restrictive wins. Missing or unknown rights
+    (a license that is None, empty or blank included) mean not allowed. A refusal names the captured episode a
+    person labels, and the derived id too when it is not that one."""
+    chain: list[dict[str, Any]] = []
+    reason: str | None = None
+    who: str | None = None
+    try:
+        root: str | None = root_of(ds, episode_id)
+    except (KeyError, ValueError):
+        root = None
+    todo, seen = [episode_id], set()
+    while todo:  # every copy's source is a source: the union of the derivation links of the index and the meta
+        cur = todo.pop(0)
+        if cur in seen:
+            continue
+        seen.add(cur)
+        try:
+            versions = _versions(ds, cur)
+        except KeyError as e:
+            return {"episode_id": episode_id, "format": fmt, "allowed": False, "reason": str(e.args[0]),
+                    "chain": chain}
+        chain.append({"episode_id": cur,
+                      "allowed_exports": {store: sorted(e.allowed_exports) for store, e in versions},
+                      "permissions": {store: _rights_of(e) for store, e in versions}})
+        # the captured episode is named by ``who`` already: say "its source" only for one in between
+        where = "" if cur == episode_id or cur == root else f" (its source {cur})"
+        for store, e in versions:
+            if reason is None and fmt not in e.allowed_exports:
+                who = who or _who(ds, episode_id)
+                reason = (f"{who}{where} does not allow a {fmt} export in the {store} "
+                          f"(allowed exports: {sorted(e.allowed_exports) or 'none'})")
+            if reason is None:
+                why = _rights_problem(e, fmt)
+                if why:
+                    who = who or _who(ds, episode_id)
+                    reason = f"{who}{where}: {why} in the {store}"
+        todo += sorted({e.derived_from for _, e in versions if e.derived_from is not None})
+    return {"episode_id": episode_id, "format": fmt, "allowed": reason is None, "reason": reason, "chain": chain}
+
+
+# ---------------------------------------------------------------- what is gathered for a writer
+
+
+@dataclass
+class EpisodeData:
+    """One exported episode as arrays, one row per control step, every arm side by side (arms in sorted role
+    order). It is a whole source episode or one gap-free piece of it (``segment``)."""
+
+    episode_id: str  # the revision's episode this was read from (several segments can share it)
+    session_id: str
+    task: str
+    time_ns: np.ndarray  # int64 (n,): the real capture time of every frame
+    state: np.ndarray  # float32 (n, S): the arms' measured joints, concatenated
+    action: np.ndarray  # float32 (n, A): the arms' APPLIED action, concatenated
+    commanded: np.ndarray  # float32 (n, A): what was commanded, kept for the side table
+    intervention: np.ndarray  # bool (n, arms): a takeover frame
+    phase: np.ndarray  # object (n, arms): the takeover phase per arm
+    source: np.ndarray  # object (n, arms): the control source per arm
+    step: np.ndarray  # int64 (n, arms)
+    segment: int = 0
+
+    def __len__(self) -> int:
+        return len(self.time_ns)
+
+    def piece(self, lo: int, hi: int, segment: int) -> "EpisodeData":
+        return EpisodeData(self.episode_id, self.session_id, self.task, self.time_ns[lo:hi], self.state[lo:hi],
+                           self.action[lo:hi], self.commanded[lo:hi], self.intervention[lo:hi], self.phase[lo:hi],
+                           self.source[lo:hi], self.step[lo:hi], segment)
+
+
+@dataclass
+class ExportData:
+    revision: DatasetRevision
+    fmt: str
+    fps: int
+    arms: tuple[str, ...]
+    state_names: tuple[str, ...]
+    action_names: tuple[str, ...]
+    action_spec: dict[str, Any] = field(default_factory=dict)
+    episodes: list[EpisodeData] = field(default_factory=list)
+    decisions: list[dict[str, Any]] = field(default_factory=list)
+    gaps: list[dict[str, Any]] = field(default_factory=list)
+    robot_type: str = "rplat"
+
+    @property
+    def frames(self) -> int:
+        return sum(len(e) for e in self.episodes)
+
+    @property
+    def tasks(self) -> list[str]:
+        return list(dict.fromkeys(e.task for e in self.episodes))
+
+    @property
+    def source_episodes(self) -> list[str]:
+        return list(dict.fromkeys(e.episode_id for e in self.episodes))
+
+
+def _task_text(ds: Datasets, revision: DatasetRevision) -> str:
+    """The sentence a language-conditioned reader sees for the revision's task: the task's instruction, else its
+    name, else the id."""
+    t = ds.meta.try_get(Task, revision.task_id)
+    if t is None:
+        return revision.task_id
+    return t.instruction or t.name
+
+
+def _episode_data(view: TrainingView, ep: Any, task: str, arms: tuple[str, ...],
+                  names: dict[str, tuple[tuple[str, ...], tuple[str, ...]]]) -> EpisodeData:
+    """One episode read through the view (``episode_frames``: refusal check first), arms aligned by time stamp.
+    A step with no applied action refuses the episode."""
+    frames = view.episode_frames(ep)
+    per_arm: dict[str, dict[int, Any]] = {a: {} for a in arms}
+    for f in frames:
+        if f.arm not in per_arm:
+            raise ExportRefused([f"episode {ep.id}: arm {f.arm} is not one of the export's arms {list(arms)}"])
+        per_arm[f.arm][f.time_ns] = f
+    times = sorted(per_arm[arms[0]])
+    for a in arms:
+        if sorted(per_arm[a]) != times:
+            raise ExportRefused([f"episode {ep.id}: the arms do not share their control steps ({a} has "
+                                 f"{len(per_arm[a])} trainable frames, {arms[0]} {len(times)}), so one row would "
+                                 "mix steps"])
+    for a in arms:
+        missing = [f.step for f in per_arm[a].values() if f.applied is None]
+        if missing:
+            raise ExportRefused([f"episode {ep.id}: {len(missing)} step(s) of arm {a} have no applied action "
+                                 f"(first: step {min(missing)}), and an export writes the applied action "
+                                 "(ADR 0008)"])
+    n = len(times)
+    state = np.empty((n, sum(len(names[a][0]) for a in arms)), dtype=np.float32)
+    action = np.empty((n, sum(len(names[a][1]) for a in arms)), dtype=np.float32)
+    cmd = np.empty_like(action)
+    interv = np.zeros((n, len(arms)), dtype=bool)
+    phase = np.empty((n, len(arms)), dtype=object)
+    source = np.empty((n, len(arms)), dtype=object)
+    step = np.zeros((n, len(arms)), dtype=np.int64)
+    for i, t in enumerate(times):
+        s_row, a_row, c_row = [], [], []
+        for j, a in enumerate(arms):
+            f = per_arm[a][t]
+            s_row.extend(f.state)
+            a_row.extend(f.applied)
+            c_row.extend(f.action)
+            interv[i, j] = f.takeover_phase in TAKEOVER_PHASES
+            phase[i, j], source[i, j], step[i, j] = f.takeover_phase, f.control_source, f.step
+        state[i], action[i], cmd[i] = s_row, a_row, c_row
+    return EpisodeData(ep.id, ep.session_id, task, np.array(times, dtype=np.int64), state, action, cmd, interv,
+                       phase, source, step)
+
+
+def _infer_fps(episodes: Sequence[EpisodeData], fps: int | None) -> int:
+    """The export rate: the recorded rate (median step over all episodes), or ``fps`` if it is that rate within
+    the tolerance. Frames are not resampled, so another rate is refused."""
+    dts = [np.diff(e.time_ns) for e in episodes if len(e) > 1]
+    if not dts:
+        raise ExportRefused(["no episode has two trainable frames, so there is no frame rate to export"])
+    rate = 1e9 / float(np.median(np.concatenate(dts)))
+    want = fps or max(1, round(rate))
+    if abs(rate - want) / want > FPS_TOLERANCE:
+        raise ExportRefused([f"the recordings run at {rate:.1f} Hz, not {want} Hz: frames are not resampled on "
+                             "export (that is a derivation of its own, ADR 0008), so pass the recorded rate"])
+    return int(want)
+
+
+def _drift_cause(piece: EpisodeData, fps: int, declared: bool) -> str:
+    """Why a piece drifts, from its measured rate: a recording at another rate, or frame times that wander."""
+    period = 1e9 / fps
+    n = len(piece) - 1
+    mean = float(piece.time_ns[-1] - piece.time_ns[0]) / n
+    rate = 1e9 / mean
+    slip = abs(mean - period)  # ns gained or lost per frame
+    said = f"declared {fps} Hz" if declared else f"exported at {fps} Hz (the nearest whole rate)"
+    if slip * n > period / 2:  # the rate alone accounts for most of a period over the piece
+        after = max(1, int(period // slip))
+        return (f"recorded at {rate:.3f} Hz, {said}, it drifts one period after {after} frames. Way out: derive a "
+                f"revision whose episodes are shorter than {after} frames (trim_idle lead_frames / trail_frames), or "
+                "record at the declared rate. Resampling on export is not built (a derivation of its own, ADR 0008)")
+    return (f"recorded at {rate:.3f} Hz on average ({said}), but its frame times wander (slow steps, then fast "
+            "ones). Way out: trim the episode around that stretch (trim_idle lead_frames / trail_frames) or record "
+            "with a steadier clock. Resampling on export is not built (a derivation of its own, ADR 0008)")
+
+
+def split_at_gaps(e: EpisodeData, fps: int, gaps: list[dict[str, Any]], who: str | None = None, *,
+                  declared: bool = False) -> list[EpisodeData]:
+    """Cut ``e`` wherever two frames are more than ``GAP_PERIODS`` periods apart (the view dropped the frames
+    between, such as a pause). Each piece is gap free; the cuts are appended to ``gaps``. Every frame of a piece
+    must lie within one period of ``t0 + i * period``, or the piece is not at the export rate and is refused, named
+    by episode, step and drift (the ends alone would let slow steps and fast ones cancel out), with the piece's
+    measured rate and the way out. ``declared``: ``fps`` was given by the caller (``--fps``)."""
+    period = 1e9 / fps
+    dt = np.diff(e.time_ns)
+    cuts = [int(i) + 1 for i in np.nonzero(dt > GAP_PERIODS * period)[0]]
+    bounds = [0, *cuts, len(e)]
+    out = []
+    for k, (lo, hi) in enumerate(zip(bounds, bounds[1:])):
+        piece = e.piece(lo, hi, k)
+        if len(piece) > 1:
+            drift = (piece.time_ns - piece.time_ns[0]).astype(np.float64) - np.arange(len(piece)) * period
+            i = int(np.argmax(np.abs(drift)))
+            if abs(drift[i]) > period:
+                raise ExportRefused([f"{who or f'episode {e.episode_id}'}: step {int(piece.step[i, 0])} (frame {i} "
+                                     f"of segment {k}) drifts {drift[i] / 1e6:+.1f} ms from t0 + {i} x {period / 1e6:.2f} "
+                                     f"ms at {fps} Hz, more than one period, so frame_index / fps would not be its "
+                                     f"time: {_drift_cause(piece, fps, declared)}"])
+        out.append(piece)
+    for i in cuts:
+        gaps.append({"episode_id": e.episode_id, "after_time_ns": int(e.time_ns[i - 1]),
+                     "before_time_ns": int(e.time_ns[i]), "gap_ns": int(e.time_ns[i] - e.time_ns[i - 1])})
+    return out
+
+
+def gather(ds: Datasets, revision: DatasetRevision, fmt: str, *, fps: int | None = None,
+           on_episode: Callable[[str], None] | None = None) -> ExportData:
+    """Read the revision's train view into arrays. Everything is checked first and again as it is read; any
+    refusal is an ``ExportRefused`` for the whole job."""
+    ds.refresh()
+    try:
+        view = training_view(ds, revision)  # check_revision runs here, always
+    except RevisionRefused as e:
+        raise ExportRefused(e.reasons) from None
+    decisions = [export_decision(ds, e.id, fmt) for e in view.episodes]
+    refused = [d["reason"] for d in decisions if not d["allowed"]]
+    if refused:
+        raise ExportRefused(refused)
+    if not view.episodes:
+        raise ExportRefused([f"revision {revision.id} has no training episodes to export"])
+    task = _task_text(ds, revision)
+    names: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+    spaces: dict[str, str] = {}
+    arms: tuple[str, ...] | None = None
+    for ep in view.episodes:  # the column layout, from the pinned raw files the view already hashed
+        tr = view.source.tracks(ep.session_id)
+        these = tuple(sorted(r for r in tr.arms if not ep.arms or r in ep.arms))
+        if not these:
+            raise ExportRefused([f"episode {ep.id} has no arm to export"])
+        if arms is None:
+            arms = these
+        elif these != arms:
+            raise ExportRefused([f"episode {ep.id} has arms {list(these)}, the others {list(arms)}: one table "
+                                 "cannot hold both"])
+        for a in these:
+            cols = (tr.arms[a].joint_names, tr.arms[a].action_names)
+            if names.setdefault(a, cols) != cols:
+                raise ExportRefused([f"episode {ep.id}: arm {a} has joints {list(cols[0])}, other episodes "
+                                     f"{list(names[a][0])}: one column would mix joints"])
+            if spaces.setdefault(a, tr.arms[a].applied_space) != tr.arms[a].applied_space:
+                raise ExportRefused([f"episode {ep.id}: arm {a} applies {tr.arms[a].applied_space}, other "
+                                     f"episodes {spaces[a]}"])
+    assert arms is not None
+    whole: list[EpisodeData] = []
+    for ep in view.episodes:
+        again = export_decision(ds, ep.id, fmt)  # rights are read again right before the episode is
+        if not again["allowed"]:
+            raise ExportRefused([again["reason"]])
+        if on_episode:
+            on_episode(ep.id)
+        whole.append(_episode_data(view, ep, task, arms, names))
+    rate = _infer_fps(whole, fps)
+    gaps: list[dict[str, Any]] = []
+    data = [piece for e in whole for piece in split_at_gaps(e, rate, gaps, _who(ds, e.episode_id),
+                                                            declared=fps is not None)]
+    multi = len(arms) > 1
+    sn = tuple(f"{a}/{n}" if multi else n for a in arms for n in names[a][0])
+    an = tuple(f"{a}/{n}" if multi else n for a in arms for n in names[a][1])
+    spec = {"source": "applied action as recorded in the session file (System 0's output)", "reference": "absolute",
+            "arms": {a: {"space": spaces[a], "names": list(names[a][1])} for a in arms}}
+    return ExportData(revision, fmt, rate, arms, sn, an, spec, data, decisions, gaps)
+
+
+def settle(ds: Datasets, data: ExportData, bound: Sequence[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """After everything is read: the revision must still match its digest and no episode may have become
+    refused (a flag, a held-out lock, a session retention is deleting) or not exportable while it was read.
+    Otherwise the whole export is void. Returns the decisions read now (their chains are the permission snapshot).
+    With ``bound`` (the snapshot a manifest holds), any change to it, narrowing or not, also voids the export:
+    the manifest would no longer say what the permissions are."""
+    ds.refresh()
+    reasons: list[str] = []
+    try:
+        verify_revision(ds, data.revision)
+    except RevisionRefused as e:
+        reasons.extend(e.reasons)
+    decisions = []
+    for eid in data.source_episodes:
+        why = use_problem(ds, data.revision, eid)
+        if why:
+            reasons.append(why)
+        d = export_decision(ds, eid, data.fmt)
+        decisions.append(d)
+        if not d["allowed"]:
+            reasons.append(d["reason"])
+    if bound is not None:
+        was = {d["episode_id"]: d["chain"] for d in bound}
+        for d in decisions:
+            if d["allowed"] and was.get(d["episode_id"]) != d["chain"]:
+                reasons.append(f"{_who(ds, d['episode_id'])}: its permissions changed while the export was made "
+                               f"(bound {was.get(d['episode_id'])}, now {d['chain']})")
+    if reasons:
+        raise ExportRefused(list(dict.fromkeys(reasons)))
+    return decisions
+
+
+# ---------------------------------------------------------------- writing, manifest, record
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+@dataclass(frozen=True)
+class Exported:
+    export_id: str
+    format: str
+    path: Path
+    revision_id: str
+    revision_digest: str
+    exporter_version: str
+    episodes: int
+    frames: int
+    fps: int
+    seconds: float
+    source_episodes: int = 0
+    retractions: tuple[dict[str, Any], ...] = ()  # earlier retractions retried at this start
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"export_id": self.export_id, "format": self.format, "path": str(self.path),
+                "revision_id": self.revision_id, "revision_digest": self.revision_digest,
+                "exporter_version": self.exporter_version, "episodes": self.episodes,
+                "source_episodes": self.source_episodes, "frames": self.frames,
+                "fps": self.fps, "seconds": round(self.seconds, 3), "retractions": list(self.retractions)}
+
+    def render(self) -> str:
+        head = (f"export {self.export_id}: {self.format} of revision {self.revision_id} "
+                f"(digest {self.revision_digest[:12]}), {self.episodes} episodes from {self.source_episodes}, "
+                f"{self.frames} frames at {self.fps} fps, {self.seconds:.2f} s -> {self.path}")
+        return "\n".join([head, *(render_retraction(r) for r in self.retractions)])
+
+
+Writer = Callable[[ExportData, Path], dict[str, Any]]
+PARTIAL = ".partial-"
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def stale_partials(parent: Path) -> list[Path]:
+    """``.partial-*`` directories under ``parent`` whose writing process is gone."""
+    out = []
+    if not parent.is_dir():
+        return out
+    for p in sorted(parent.iterdir()):
+        if p.is_dir() and p.name.startswith(".") and PARTIAL in p.name:
+            tail = p.name.rsplit(PARTIAL, 1)[1].split("-")
+            if tail[0].isdigit() and not _alive(int(tail[0])):
+                out.append(p)
+    return out
+
+
+def sweep_partials(parent: Path) -> list[Path]:
+    swept = stale_partials(parent)
+    for p in swept:
+        shutil.rmtree(p, ignore_errors=True)
+    return swept
+
+
+def run_export(ds: Datasets, revision: DatasetRevision, fmt: str, out: str | Path, writer: Writer, *,
+               fps: int | None = None) -> Exported:
+    """Gather (checked), write beside ``out``, settle, write the manifest, record the event, move into place.
+    A refusal anywhere is logged as a ``dataset_refused`` event and raised as ``ExportRefused``; nothing is left
+    at ``out``. The event is written before the export is visible, and cancelled if it never becomes visible. An
+    export that became visible and must go is retracted (see the module doc); ``RetractionFailed`` if it is still
+    readable. Earlier retractions that failed or were cut short are retried first and reported."""
+    out = Path(out)
+    t0 = time.perf_counter()
+    sweep_partials(out.parent)
+    retried = retry_retractions(ds, extra=(out.parent,))
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise ExportRefused([f"{out} exists and is not an empty directory: an export never overwrites"])
+    tmp = out.with_name(f".{out.name}{PARTIAL}{os.getpid()}-{time.monotonic_ns()}")
+    event: Event | None = None
+    visible = False
+    try:
+        data = gather(ds, revision, fmt, fps=fps)
+        tmp.mkdir(parents=True)
+        info = writer(data, tmp)
+        snapshot = settle(ds, data)  # the permissions read last before the manifest: bound into it
+        sessions = sorted({e.session_id for e in data.episodes})
+        export_id = Event(workspace_id=revision.workspace_id, type=EXPORT_EVENT).id
+        source_ids = data.source_episodes
+        manifest = {
+            "export_id": export_id, "format": fmt, "exporter_version": EXPORTER_VERSION,
+            "rplat_version": rplat_version(), "revision_id": revision.id, "revision_digest": revision.digest,
+            "workspace_id": revision.workspace_id, "task_id": revision.task_id, "split": "train", "fps": data.fps,
+            "arms": list(data.arms), "state_names": list(data.state_names), "action_names": list(data.action_names),
+            "action": "applied", "applied_action_spec": data.action_spec, "images": False,
+            "intervention": f"true on takeover frames only (phases {sorted(TAKEOVER_PHASES)}), per arm",
+            "control_source": "its own field, per arm, next to the takeover phase",
+            "timing": f"frames are not resampled; an episode is split at gaps over {GAP_PERIODS} periods; "
+                      "capture time of every frame is kept (time_ns)",
+            "episodes": [{"episode_index": k, "episode_id": e.episode_id, "segment": e.segment,
+                          "session_id": e.session_id, "frames": len(e), "start_time_ns": int(e.time_ns[0]),
+                          "end_time_ns": int(e.time_ns[-1])} for k, e in enumerate(data.episodes)],
+            "gaps": data.gaps, "source_episodes": source_ids,
+            "sessions": sessions, "frames": data.frames,
+            "allowed_exports_decision": snapshot, "permission_snapshot": {
+                "what": "per episode and each source: license, restrictions, allowed exports, per store (index, "
+                        "meta), read after the frames were written; read again after the export became visible",
+                "episodes": {d["episode_id"]: d["chain"] for d in snapshot}},
+            "writer": info,
+            "files": {p.relative_to(tmp).as_posix(): sha256_file(p) for p in sorted(tmp.rglob("*")) if p.is_file()},
+        }
+        (tmp / MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        event = Event(id=export_id, workspace_id=revision.workspace_id, type=EXPORT_EVENT, data={
+            "export_id": export_id, "format": fmt, "path": str(out.resolve()), "revision_id": revision.id,
+            "revision_digest": revision.digest, "exporter_version": EXPORTER_VERSION,
+            "episode_ids": source_ids, "session_ids": sessions, "frames": data.frames})
+        try:
+            ds.meta.put(event)  # the record comes first: there is never an export without it
+        except Fenced as e:  # retention is deleting a session it names: nothing is written
+            event = None
+            raise ExportRefused([f"export {export_id}: {e}"]) from None
+        if out.exists():
+            out.rmdir()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(tmp, out)
+        visible = True
+        settle(ds, data, bound=snapshot)  # read again now that it is visible: any change retracts it
+    except BaseException as e:
+        refused = isinstance(e, RevisionRefused)
+        reason = "; ".join(e.reasons) if refused else f"{type(e).__name__}: {e}"
+        notes: list[str] = []
+        if visible:
+            assert event is not None  # visible only after the event is stored
+            try:
+                notes = _retract(ds, out, event, reason)
+            except RetractionFailed as rf:
+                log_refusal(ds, revision.workspace_id, "; ".join(rf.reasons), operation="export", format=fmt,
+                            revision=revision.id)
+                raise rf from (None if refused else e)
+        else:
+            _discard(ds, tmp, event, reason)
+        if not refused:
+            raise
+        reasons = [*e.reasons, *notes]
+        log_refusal(ds, revision.workspace_id, "; ".join(reasons), operation="export", format=fmt,
+                    revision=revision.id)
+        raise ExportRefused(reasons) from None
+    return Exported(export_id, fmt, out, revision.id, revision.digest, EXPORTER_VERSION, len(data.episodes),
+                    data.frames, data.fps, time.perf_counter() - t0, len(source_ids), tuple(retried))
+
+
+def _discard(ds: Datasets, tmp: Path, event: Event | None, reason: str) -> None:
+    """Roll back an export that never became visible: the directory goes, and the event is marked cancelled with
+    the reason."""
+    shutil.rmtree(tmp, ignore_errors=True)
+    if event is not None:
+        try:
+            ds.meta.update(Event, event.id, type=CANCELLED_EVENT, data={**event.data, "cancelled": reason})
+        except Exception:  # noqa: BLE001 - nothing was visible; the event names a path that never existed
+            pass
+
+
+# ---------------------------------------------------------------- retraction of a visible export
+
+
+def _hidden(path: Path, export_id: str) -> Path:
+    return path.with_name(f".{path.name}{RETRACTING}{export_id}")
+
+
+def _retract(ds: Datasets, out: Path, event: Event, reason: str) -> list[str]:
+    """Take a visible export away (see the module doc): rename out of the published name, then mark the event
+    cancelled, then delete the hidden copy. Returns notes on what is left to retry. ``RetractionFailed`` when the
+    rename fails: the export is still readable, and its event says so."""
+    hidden = _hidden(out, event.id)
+    try:
+        os.replace(out, hidden)
+    except OSError as e:
+        err = f"{type(e).__name__}: {e}"
+        marked = ""
+        try:
+            ds.meta.update(Event, event.id, type=RETRACTION_FAILED, severity="error",
+                           data={**event.data, "retraction_failed": err, "reason": reason})
+        except Exception as e2:  # noqa: BLE001 - said in the refusal: the event still says dataset_exported
+            marked = f"; its event could not be marked either ({type(e2).__name__}: {e2})"
+        raise RetractionFailed([reason, f"export {event.id} is STILL READABLE at {out}: it could not be moved out "
+                                        f"of place ({err}){marked}. The next export start or `rplat retention run "
+                                        "--apply` retries it; remove it by hand if that keeps failing"], out) from None
+    return _finish_retraction(ds, hidden, event.id, reason)
+
+
+def _finish_retraction(ds: Datasets, hidden: Path, export_id: str, reason: str) -> list[str]:
+    """The published name is gone: mark the event cancelled (unless it is), then delete the hidden copy. A step
+    that fails leaves the hidden copy, which a retry finds."""
+    notes = []
+    try:
+        cur = ds.meta.try_get(Event, export_id)
+        if cur is not None and cur.type != CANCELLED_EVENT:
+            ds.meta.update(Event, export_id, type=CANCELLED_EVENT, severity="info",
+                           data={**cur.data, "cancelled": reason})
+    except Exception as e:  # noqa: BLE001 - the hidden copy stays as the record of what is left to do
+        return [f"export {export_id} was moved out of place to {hidden}, but its event could not be marked "
+                f"cancelled ({type(e).__name__}: {e}): the next export start or retention apply finishes it"]
+    try:
+        shutil.rmtree(hidden)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        notes.append(f"export {export_id} is retracted (not readable at its path, event cancelled), but its hidden "
+                     f"copy {hidden} could not be removed ({type(e).__name__}: {e}): the next export start or "
+                     "retention apply retries")
+    return notes
+
+
+def export_parents(ds: Datasets, extra: Sequence[Path] = ()) -> list[Path]:
+    """Every directory an export of this platform was written into: ``<home>/exports``, each export event's
+    parent directory, and ``extra``."""
+    parents: set[Path] = {Path(p) for p in extra}
+    if ds.home is not None:
+        parents.add(Path(ds.home) / "exports")
+    for t in (EXPORT_EVENT, RETRACTION_FAILED, CANCELLED_EVENT):
+        for ev in ds.meta.find(Event, type=t):
+            if isinstance(ev.data.get("path"), str) and ev.data["path"]:
+                parents.add(Path(ev.data["path"]).parent)
+    return sorted(parents)
+
+
+def _hidden_copies(parents: Sequence[Path]) -> list[tuple[Path, str]]:
+    out = []
+    for parent in parents:
+        if parent.is_dir():
+            for p in sorted(parent.iterdir()):
+                if p.name.startswith(".") and RETRACTING in p.name:
+                    out.append((p, p.name.rsplit(RETRACTING, 1)[1]))
+    return out
+
+
+def _holder(path: Path) -> str | None:
+    """The export id the manifest at ``path`` names, or None when that cannot be read (missing, unreadable, cut
+    short, not an object): then nobody can say whose it is."""
+    try:
+        got = json.loads((path / MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return got.get("export_id") if isinstance(got, dict) and isinstance(got.get("export_id"), str) else None
+
+
+def pending_retractions(ds: Datasets, extra: Sequence[Path] = ()) -> list[dict[str, Any]]:
+    """Retractions waiting, without touching anything: events marked retraction failed, and hidden copies."""
+    out = [{"export_id": ev.id, "path": ev.data.get("path"), "state": "pending (still readable)",
+            "detail": ev.data.get("retraction_failed", "")} for ev in ds.meta.find(Event, type=RETRACTION_FAILED)]
+    seen = {r["export_id"] for r in out}
+    out += [{"export_id": eid, "path": str(p), "state": "pending (hidden copy left)", "detail": ""}
+            for p, eid in _hidden_copies(export_parents(ds, extra)) if eid not in seen]
+    return out
+
+
+def retry_retractions(ds: Datasets, extra: Sequence[Path] = ()) -> list[dict[str, Any]]:
+    """Retry every retraction that failed or was cut short, and report each: ``retracted``, ``still readable``
+    (the rename failed again) or ``unfinished`` (a step after the rename failed again)."""
+    out: list[dict[str, Any]] = []
+    done: set[str] = set()
+    for ev in ds.meta.find(Event, type=RETRACTION_FAILED):
+        done.add(ev.id)
+        reason = str(ev.data.get("reason") or "retraction retried")
+        path = Path(str(ev.data.get("path") or ""))
+        if ev.data.get("path") and path.exists():
+            holder = _holder(path)
+            if holder is None:  # cannot tell whose it is: neither moved nor called retracted (fail closed)
+                out.append({"export_id": ev.id, "path": str(path), "state": "still readable",
+                            "detail": f"its manifest {path / MANIFEST} cannot be read, so whether the directory "
+                                      "is this export cannot be told: left as is, retried next time"})
+                continue
+            if holder == ev.id:
+                try:
+                    os.replace(path, _hidden(path, ev.id))
+                except OSError as e:
+                    out.append({"export_id": ev.id, "path": str(path), "state": "still readable",
+                                "detail": f"{type(e).__name__}: {e}"})
+                    continue
+            else:
+                reason += f" (its path now holds export {holder}, left alone: {path})"
+        hidden = _hidden(path, ev.id)
+        notes = _finish_retraction(ds, hidden, ev.id, reason)
+        out.append({"export_id": ev.id, "path": str(path), "state": "unfinished" if notes else "retracted",
+                    "detail": "; ".join(notes)})
+    for hidden, eid in _hidden_copies(export_parents(ds, extra)):
+        if eid in done:
+            continue
+        done.add(eid)
+        notes = _finish_retraction(ds, hidden, eid, "retraction finished by a later run")
+        out.append({"export_id": eid, "path": str(hidden), "state": "unfinished" if notes else "retracted",
+                    "detail": "; ".join(notes)})
+    return out
+
+
+def render_retraction(r: dict[str, Any]) -> str:
+    return (f"earlier export {r['export_id']}: {r['state']} ({r['path']})"
+            + (f": {r['detail']}" if r.get("detail") else ""))

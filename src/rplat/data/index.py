@@ -50,7 +50,7 @@ from rplat.schema.vocab import OUTCOMES, VALIDITY_FLAGS
 
 TABLES = ("session", "episode", "stream", "event", "label")
 RAW_TABLES = ("session", "episode", "stream", "event")  # rebuilt from the raw files
-SINGLE_LABELS = ("outcome", "failure_label", "judge_id")  # the latest one wins
+SINGLE_LABELS = ("outcome", "failure_label", "judge_id", "license")  # the latest one wins; license is Rights.license
 MULTI_LABELS = ("label", "validity_flag", "allowed_export")  # each one adds
 
 _S, _I = pa.string(), pa.int64()
@@ -402,7 +402,9 @@ def _decided(ep: Episode, labels: Sequence[dict[str, Any]]) -> Episode:
     update: dict[str, Any] = {}
     for key in SINGLE_LABELS:
         vals = [x["value"] for x in mine if x["key"] == key]
-        if vals:
+        if vals and key == "license":
+            update["rights"] = ep.rights.model_copy(update={"license": vals[-1]})
+        elif vals:
             update[key] = vals[-1]
     for key, field_ in (("label", "labels"), ("validity_flag", "validity_flags"), ("allowed_export", "allowed_exports")):
         vals = [x["value"] for x in mine if x["key"] == key]
