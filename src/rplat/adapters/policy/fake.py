@@ -65,3 +65,39 @@ class FakePolicy(Policy):
         rows = [q + sign * self.step * (i + 1) for i in range(self.HORIZON)]
         return ActionChunk(names=self.action_spec().names, horizon=self.HORIZON, dt=self.DT,
                            data=tuple(float(x) for x in np.concatenate(rows)))
+
+
+@register("policy", "fake_futures")
+class FakeFuturesPolicy(FakePolicy):
+    """Reads the last two joint samples and returns predicted states and a camera frame with each chunk. Tests only."""
+
+    CAPABILITIES = FakePolicy.CAPABILITIES | {"predicted_futures", "history"}
+    FAKE = True
+    HISTORY = 2
+    FRAME = b"\x89PNG\r\n\x1a\n"  # a stand-in image: the bytes are not decoded here
+
+    def observation_spec(self):
+        from rplat.schema import ObservationPart
+
+        joints, *rest = super().observation_spec()
+        return (ObservationPart(key=joints.key, kind=joints.kind, role=joints.role, shape=joints.shape,
+                                history=self.HISTORY), *rest)
+
+    def infer(self, inp: PolicyInput):
+        import numpy as np
+
+        from rplat.schema import ActionChunk, PredictedFrame, PredictedStates
+
+        check_input(self.observation_spec(), inp)
+        self.calls += 1
+        q = np.asarray(inp.observations[f"{self.arm}/joint_states"], dtype=float)  # (history, 6), oldest first
+        sign = -1.0 if "back" in inp.instruction else 1.0
+        drift = q[-1] - q[0]  # carries on the way it was already moving
+        rows = [q[-1] + (drift + sign * self.step) * (i + 1) for i in range(self.HORIZON)]
+        data = tuple(float(x) for x in np.concatenate(rows))
+        names = self.action_spec().names
+        return ActionChunk(
+            names=names, horizon=self.HORIZON, dt=self.DT, data=data,
+            predicted_states=PredictedStates(names=names, horizon=self.HORIZON, dt=self.DT, data=data),
+            predicted_frames=(PredictedFrame(role="cam_top", offset=self.HORIZON - 1, format="png", data=self.FRAME),),
+        )

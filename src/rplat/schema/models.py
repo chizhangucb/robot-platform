@@ -37,6 +37,27 @@ class Checkpoint(Record):
     artifact_key: str | None = None  # mutable: set once the artifact is uploaded
     metrics: FrozenMap(float) = {}  # finite only: a diverged run is a TrainingJob status, not a NaN
 
+    @model_validator(mode="after")
+    def _trained_needs_stats(self) -> "Checkpoint":
+        if self.dataset_revision_id is not None and self.execution.norm_stats_id is None:
+            raise ValueError("a checkpoint trained on a dataset revision states its norm_stats_id (ADR 0008)")
+        return self
+
+
+class PlannerConfig(WriteOnce):
+    """One planner set up to run a task: adapter, settings and the skill checkpoints it may call.
+
+    What a trial runs when the planner is what is being compared (C06): switching planner is a new planner config
+    plus a comparison, the same as switching checkpoint.
+    """
+
+    KIND = "planner_config"
+    task_id: Ref("task")
+    adapter: Name  # planner adapter, such as rule or frontier
+    version: str = ""  # adapter or model version it was built for
+    config: FrozenMap() = {}
+    skill_checkpoint_ids: tuple[Ref("ck"), ...] = ()  # policy-backed skills it may call
+
 
 class Recipe(WriteOnce):
     """One version of a recipe: a named, configured method for turning data into a checkpoint, on one rung.

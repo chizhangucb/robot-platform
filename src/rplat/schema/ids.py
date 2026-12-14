@@ -44,6 +44,7 @@ PREFIXES: dict[str, str] = {
     "recipe": "rcp",
     "training_job": "job",
     "policy_call": "pc",
+    "planner_config": "plc",
     "round": "rnd",
     "promotion": "pro",
     "rollout": "ro",

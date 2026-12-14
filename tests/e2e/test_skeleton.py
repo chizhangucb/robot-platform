@@ -152,6 +152,7 @@ class Run:
     streams: list[Stream]
     written: list[Record]
     elapsed_s: float
+    robot: Any = None
 
 
 def arm_columns(names: list[str], order: list[str]) -> list[int]:
@@ -325,7 +326,7 @@ def run_skeleton(tmp_path) -> Run:
                                   first_log_time_ns=topics.first[topic], last_log_time_ns=topics.last[topic])))
     return Run(store=store, ws=ws, session=session, snapshot=snapshot, checkpoint=ck, plan=plan, limits=limits,
                episodes=episodes, trials=trials, frames=frames, calls=calls, events=events, streams=streams,
-               written=written, elapsed_s=time.perf_counter() - t_wall)
+               written=written, elapsed_s=time.perf_counter() - t_wall, robot=robot)
 
 
 @pytest.fixture
@@ -552,7 +553,7 @@ def test_gap_b_a_stream_id_is_derived_from_session_and_topic(run):
     (Episode, "checkpoint_id"), (Episode, "session_id"), (Episode, "trial_plan_id"), (Episode, "task_id"),
     (Session, "snapshot_id"), (Session, "snapshot_digest"), (Trial, "checkpoint_id"), (Trial, "plan_id"),
     (Checkpoint, "execution"), (Checkpoint, "dataset_revision_id"), (PolicyCall, "checkpoint_id"),
-    (Stream, "topic"),
+    (Stream, "topic"), (Trial, "planner_config_id"), (Episode, "planner_config_id"),
 ])
 def test_gap_c_lineage_is_never_repointed(run, cls, field):
     """A label changes after capture; what a result came from does not."""
@@ -561,7 +562,8 @@ def test_gap_c_lineage_is_never_repointed(run, cls, field):
     if field.endswith("_id"):
         other = new_id(PREFIXES[{"checkpoint_id": "checkpoint", "session_id": "session", "trial_plan_id":
                                  "trial_plan", "task_id": "task", "snapshot_id": "station_snapshot", "plan_id":
-                                 "trial_plan", "dataset_revision_id": "dataset_revision"}[field]])
+                                 "trial_plan", "dataset_revision_id": "dataset_revision",
+                                 "planner_config_id": "planner_config"}[field]])
     elif field == "snapshot_digest":
         other = "c" * 64
     with pytest.raises(TypeError, match="cannot change"):
@@ -577,3 +579,224 @@ def test_gap_c_outcomes_and_labels_still_change(run):
     assert relabeled.checkpoint_id == ep.checkpoint_id and relabeled.labels == ("too_far",)
     t = run.store.update(Trial, run.trials[0].id, interventions=0)
     assert t.checkpoint_id == run.trials[0].checkpoint_id
+
+
+# ---------------------------------------------------------------- F11 review round 1: each probe is a test
+
+
+def test_every_write_is_one_system_0_step_and_one_frame(tmp_path, monkeypatch):
+    """The arm received exactly what System 0 returned as applied, once per frame, and nothing else."""
+    steps: list[Any] = []
+    resets: list[Any] = []
+    command, scene_reset = System0.command, System0.scene_reset
+
+    def command_spy(self, target):
+        step = command(self, target)
+        steps.append(step)
+        return step
+
+    def scene_reset_spy(self, initial_condition=None):
+        resets.append(initial_condition)
+        return scene_reset(self, initial_condition)
+
+    monkeypatch.setattr(System0, "command", command_spy)
+    monkeypatch.setattr(System0, "scene_reset", scene_reset_spy)
+    r = run_skeleton(tmp_path)
+    sent = r.robot.sent
+    assert len(sent) == len(steps) == len(r.frames) == sum(e.num_frames for e in r.episodes)
+    assert len(r.robot.resets) == len(resets) == len(r.trials) == len(r.episodes) == 2
+    for write, step, frame in zip(sent, steps, r.frames):
+        np.testing.assert_array_equal(write, step.applied)
+        assert tuple(frame.applied) == tuple(step.applied.tolist())
+        assert tuple(frame.commanded) == tuple(step.commanded.tolist())
+
+
+@pytest.mark.parametrize("cls", [ExecutionSettings, PolicyLoad])
+def test_norm_stats_is_required_but_may_be_none(run, cls):
+    value = run.checkpoint.execution if cls is ExecutionSettings else run.session.policy_loads[0]
+    body = value.model_dump()
+    assert body["norm_stats_id"] is None and cls.model_validate(body).norm_stats_id is None
+    body.pop("norm_stats_id")
+    with pytest.raises(ValueError, match="norm_stats_id"):
+        cls.model_validate(body)
+
+
+def test_a_trained_checkpoint_states_its_norm_stats(run):
+    body = run.checkpoint.model_dump(exclude={"id", "created_at"})
+    with pytest.raises(ValueError, match="norm_stats_id"):
+        Checkpoint(**{**body, "dataset_revision_id": new_id("ds")})
+    stats = new_id("ns")
+    trained = Checkpoint(**{**body, "dataset_revision_id": new_id("ds"),
+                            "execution": {**body["execution"], "norm_stats_id": stats}})
+    assert trained.execution.norm_stats_id == stats
+
+
+def test_stream_ids_are_repeatable_and_kept_apart(run):
+    sessions = [new_id("ses") for _ in range(40)]
+    topics = [f"/arm/{i}/joint_states" for i in range(50)]
+    assert len({stream_id(s, t) for s in sessions for t in topics}) == 2000
+    assert stream_id(sessions[0], "/ab/c") != stream_id(sessions[0], "/a/bc")
+    template = run.streams[0].model_dump(exclude={"id", "session_id", "topic"})
+    for s in sessions[:5]:
+        for t in topics[:5]:
+            assert stream_id(s, t) == Stream(**template, session_id=s, topic=t).id
+    with pytest.raises(ValueError, match="NUL"):
+        stream_id(sessions[0], "/a\x00b")
+
+
+def test_corrections_keep_lineage(run):
+    ep, tr = run.episodes[0], run.trials[0]
+    corrected = run.store.update(Episode, ep.id, outcome="failure", labels=["corrected"], failure_label="reviewed")
+    assert corrected.checkpoint_id == ep.checkpoint_id and corrected.outcome == "failure"
+    corrected_trial = run.store.update(Trial, tr.id, success=False)
+    assert corrected_trial.success is False and corrected_trial.checkpoint_id == tr.checkpoint_id
+    assert run.store.update(Stream, run.streams[0].id, message_count=100).message_count == 100
+
+
+@pytest.mark.xfail(strict=True, reason="A09: put still overwrites a stored record whole, frozen fields included. "
+                                       "Strict, so it fails loudly once A09 makes the store refuse it")
+def test_put_cannot_repoint_lineage(run):
+    ep = run.episodes[0]
+    forged = Episode.model_validate({**ep.model_dump(), "checkpoint_id": new_id("ck")})
+    try:
+        run.store.put(forged)
+    except (TypeError, ValueError):
+        pass
+    assert run.store.reopen().get(Episode, ep.id).checkpoint_id == ep.checkpoint_id
+
+
+# ---------------------------------------------------------------- the scripted policy never goes back
+
+
+def _drive(policy, start, rows_per_call, follow=1.0, calls=40):
+    """Run partial chunks: ``rows_per_call`` rows per call, the arm covering ``follow`` of each commanded step.
+
+    Returns, per call, the pose the policy saw and the rows that ran, plus the final pose.
+    """
+    from rplat.slots import PolicyInput
+
+    q, runs = np.asarray(start, dtype=float), []
+    policy.reset()
+    for i in range(calls):
+        seen = q.copy()
+        chunk = policy.infer(PolicyInput({policy.state_key: seen}))
+        ran = [np.asarray(chunk.row(k)) for k in range(rows_per_call[i % len(rows_per_call)])]
+        for target in ran:
+            q = q + (target - q) * follow
+        runs.append((seen, np.asarray(ran)))
+    return runs, q
+
+
+def test_scripted_policy_keeps_its_progress_after_a_partial_chunk():
+    from rplat.adapters.policy.scripted import ScriptedPolicy
+    from rplat.slots import PolicyInput
+
+    p = ScriptedPolicy(joints=("joint",), waypoints=((0.1,), (0.5,)), speed=1, dt=0.1, horizon=5)
+    first = p.infer(PolicyInput({p.state_key: np.array([0.0])}))
+    q = first.row(1)  # two rows ran: the first waypoint is behind the arm
+    again = p.infer(PolicyInput({p.state_key: np.array(q)}))
+    assert again.row(0)[0] >= q[0], "a partial chunk must not send the arm back to a waypoint it passed"
+
+
+@pytest.mark.parametrize("rows", [(1,), (2,), (3, 1), (5,)])
+@pytest.mark.parametrize("follow", [1.0, 0.5])  # 0.5: the arm lags, as when System 0 clamps
+def test_scripted_policy_is_monotone_along_an_l_shaped_path(rows, follow):
+    from rplat.adapters.policy.scripted import ScriptedPolicy
+
+    p = ScriptedPolicy(joints=("x", "y"), waypoints=((0.5, 0.0), (0.5, 0.5)), speed=1, dt=0.1, horizon=5)
+    runs, q = _drive(p, (0.0, 0.0), rows, follow)
+    for seen, ran in runs:  # the path only grows in x then y, so going back means either one shrinking
+        steps = np.diff(np.vstack([seen, ran]), axis=0)
+        assert np.all(steps >= -1e-12), f"from {seen} it commanded {ran.tolist()}"
+    np.testing.assert_allclose(q, (0.5, 0.5), atol=0.02)  # and it still gets there
+
+
+# ---------------------------------------------------------------- contract additions before the freeze (ADR 0011)
+
+
+def test_a_planner_config_is_compared_like_a_checkpoint(run):
+    """C06: switching planner is config plus a comparison. A trial runs a checkpoint or a planner config."""
+    from rplat.schema import Comparison, PlannerConfig
+
+    w = {"workspace_id": run.ws.id}
+    s = run.store
+    ck, old = run.checkpoint, run.plan
+    station = run.trials[0].station_id
+    plc = PlannerConfig(**w, task_id=old.task_id, adapter="rule", config={"max_steps": 3},
+                        skill_checkpoint_ids=[ck.id])
+    s.put(plc)
+    ics = [t.initial_condition for t in old.trials]
+    plan = TrialPlan(**w, task_id=old.task_id, task_version=old.task_version, checkpoint_ids=[ck.id],
+                     planner_config_ids=[plc.id], trials=[
+                         *({"index": 2 * i, "checkpoint_id": ck.id, "station_id": station, "pair": i,
+                            "initial_condition": ic} for i, ic in enumerate(ics)),
+                         *({"index": 2 * i + 1, "planner_config_id": plc.id, "station_id": station, "pair": i,
+                            "initial_condition": ic} for i, ic in enumerate(ics))])
+    s.put(plan)
+    trials = [Trial(**w, plan_id=plan.id, index=t.index, checkpoint_id=t.checkpoint_id,
+                    planner_config_id=t.planner_config_id, station_id=station, initial_condition=t.initial_condition)
+              for t in plan.trials]
+    for t in trials:
+        s.put(t)
+    cmp = Comparison(**w, plan_id=plan.id, baseline_id=ck.id, candidate_id=plc.id, n_baseline=2, n_candidate=2,
+                     p_baseline=0.5, p_candidate=0.5, ci_diff=(-0.9, 0.9), p_value=1.0, decision="continue",
+                     exploratory=True)
+    s.put(cmp)
+    back = s.reopen()
+    assert back.get(Comparison, cmp.id) == cmp and back.get(PlannerConfig, plc.id) == plc
+    assert {t.contender for t in back.find(Trial, plan_id=plan.id)} == {ck.id, plc.id}
+    assert [t.contender for t in plan.trials].count(plc.id) == 2
+    # the skeleton's own plan still names checkpoints only, and reads back unchanged
+    assert back.get(TrialPlan, old.id) == old and old.planner_config_ids == ()
+
+
+def test_a_trial_runs_exactly_one_contender(run):
+    from rplat.schema import TrialSpec
+
+    t = run.trials[0].model_dump(exclude={"id", "created_at"})
+    for bad in ({"planner_config_id": new_id("plc")}, {"checkpoint_id": None}):
+        with pytest.raises(ValueError, match="exactly one"):
+            Trial(**{**t, **bad})
+    spec = run.plan.trials[0].model_dump()
+    with pytest.raises(ValueError, match="exactly one"):
+        TrialSpec(**{**spec, "checkpoint_id": None})
+    body = run.plan.model_dump(exclude={"id", "created_at"})
+    with pytest.raises(ValueError, match="not in the plan"):
+        TrialPlan(**{**body, "trials": [{**spec, "checkpoint_id": None, "planner_config_id": new_id("plc")}]})
+    with pytest.raises(ValueError, match="at least one"):
+        TrialPlan(**{**body, "checkpoint_ids": []})
+
+
+def test_a_policy_may_return_predicted_futures_stored_with_its_call(run):
+    """B01: predicted states and frames ride on the chunk; the policy call names the raw topics holding them."""
+    from rplat.schema import ActionChunk, PredictedFrame, PredictedStates
+    from rplat.slots import Policy
+
+    assert {"language", "predicted_futures", "history"} <= Policy.KNOWN_CAPABILITIES
+    names = ("follower/elbow_flex",)
+    chunk = ActionChunk(names=names, horizon=2, dt=DT, data=(0.0, 0.1),
+                        predicted_states=PredictedStates(names=names, horizon=2, dt=DT, data=(0.0, 0.1)),
+                        predicted_frames=[PredictedFrame(role="cam_top", offset=1, format="png", data=b"\x89PNG")])
+    assert ActionChunk.model_validate_json(chunk.model_dump_json()) == chunk
+    assert ActionChunk(names=names, horizon=1, dt=DT, data=(0.0,), predicted_frames=[]).predicted_states is None
+    with pytest.raises(ValueError, match="horizon x names"):
+        PredictedStates(names=names, horizon=2, dt=DT, data=(0.0,))
+    call = run.calls[0]
+    assert call.predicted_topics == ()  # the scripted policy predicts nothing
+    stored = call.model_copy(update={"predicted_topics": ("/policy/predicted_states", "/policy/predicted/cam_top/image")})
+    run.store.put(stored)
+    assert run.store.reopen().get(PolicyCall, call.id).predicted_topics == stored.predicted_topics
+
+
+def test_an_observation_part_states_its_history():
+    from rplat.schema import ObservationPart
+    from rplat.slots import PolicyInput, check_input
+
+    one = ObservationPart(key="follower/joint_states", kind="joint_state", role="follower", shape=(6,))
+    assert one.history == 1
+    two = ObservationPart(key="follower/joint_states", kind="joint_state", role="follower", shape=(6,), history=2)
+    check_input([two], PolicyInput({two.key: np.zeros((2, 6))}))
+    with pytest.raises(ValueError, match="shape"):
+        check_input([two], PolicyInput({two.key: np.zeros(6)}))
+    with pytest.raises(ValueError):
+        ObservationPart(key="x", kind="joint_state", history=0)

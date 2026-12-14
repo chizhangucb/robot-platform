@@ -6,11 +6,11 @@ F11 ran the thinnest full loop once before ten lanes build on the contracts: a s
 
 | Surface | Version | What the check fingerprints |
 | --- | --- | --- |
-| Schema records | `rplat.schema.SCHEMA_VERSION` | the exported JSON schema of every record and of the frame (field names, types, required fields, defaults, frozen fields), the id prefix table, the word lists in `rplat.schema.vocab` |
-| Slot interfaces and manifests | `rplat.slots.SLOTS_VERSION` | the 18 slots; per interface its methods and signatures, abstract and required methods, known and flag-only capabilities, capability methods and motor-write methods; the value types slots pass (`EquipmentProfile`, `Observation`, `PolicyInput` and the rest); the registry calls |
-| System 0's write API | `rplat.safety.SYSTEM0_API_VERSION` | `System0`'s public methods and signatures, `Step`, `SafetyLimits`, the safety errors, the stop latch, the station registry, the start token check, and the fixed bounds (`CLAMPS`, `MAX_POSE_AGE_S`, `MAX_WATCHDOG_S`, `MAX_TOKEN_LIFETIME_NS`) |
+| Schema records | `rplat.schema.SCHEMA_VERSION` (2, ADR 0011) | the exported JSON schema of every record, the frame and every other pydantic model in `rplat.schema` (`ActionChunk`, the policy's return type, and every value part: field names, types, required fields, defaults), frozen fields and what each default factory gives, the id prefix table, the word lists in `rplat.schema.vocab` |
+| Slot interfaces and manifests | `rplat.slots.SLOTS_VERSION` (2, ADR 0011) | the 18 slots; per interface its methods and signatures, properties with their return types, abstract and required methods, known and flag-only capabilities, capability methods and motor-write methods; the value types slots pass (`EquipmentProfile`, `Observation`, `PolicyInput` and the rest) with every field's default; the registry calls |
+| System 0's write API | `rplat.safety.SYSTEM0_API_VERSION` (1) | `System0`'s public methods and signatures, `Step`, `SafetyLimits`, the safety errors, the stop latch, the station registry, the start token check, and the fixed bounds (`CLAMPS`, `MAX_POSE_AGE_S`, `MAX_WATCHDOG_S`, `MAX_TOKEN_LIFETIME_NS`) |
 
-The fingerprint covers shapes, not source, so a refactor inside a surface stays free. Behaviour behind the shapes (validators, the order of System 0's limits, what each conformance section asserts) is held by `tests/schema`, `tests/safety`, `tests/conformance` and the skeleton test. Weakening one of those tests is a contract change too.
+The fingerprint covers shapes, not source, so a refactor inside a surface stays free. Wording is not contract: docstrings, and the `description` text pydantic copies from them into the JSON schema, are left out. Known-answer vectors pin `derived_id`, `stream_id`, `event_id` and `StationSnapshot.content_digest`, since a drift there would orphan every stored id and digest without changing any shape. Behaviour behind the shapes (validators, the order of System 0's limits, what each conformance section asserts) is held by `tests/schema`, `tests/safety`, `tests/conformance` and the skeleton test. Weakening one of those tests is a contract change too.
 
 ## How a change happens after the freeze
 
@@ -29,19 +29,35 @@ Adding counts: a new optional field, record type, word, slot or capability. That
 
 ## Settled by the skeleton
 
-- A sim station's monotonic clock may be sim time. The simulator adapter (`clock`) and System 0 (`clock_ns`) then read the same clock, `Observation.t` included, and the watchdog guards sim time. A station with any real device uses `time.monotonic`.
+- A sim station's monotonic clock may be sim time. The simulator adapter (`clock`) and System 0 (`clock_ns`) then read the same clock, `Observation.t` included, and the watchdog guards sim time. A station with any real device uses `time.monotonic`: System 0 refuses a custom `clock_ns` when any device is real.
 - Record times are the monotonic clock plus the epoch offset measured at session start (ADR 0007). `Step.t_ns` and `Observation.t` are monotonic; the station adds the offset.
 - An absolute `joint_position` chunk column `<role>/<joint>` drives the equipment profile's `joint_order` entry of the same name. A joint no column drives fails closed.
 
 ## Not frozen yet
 
 - The raw MCAP writer and reader, the Parquet index, and bulk storage of frames (A01). Frames are schema records, but no store holds them yet: the skeleton keeps them in memory and counts the ADR 0007 sequence numbers itself.
-- The meta store refusing a `put` that changes a frozen field. `update` and assignment refuse; a `put` of a rebuilt record with the same id still overwrites. Compare-and-set in the store goes with A09.
+- The meta store refusing a `put` that changes a frozen field. `update` and assignment refuse; a `put` of a rebuilt record with the same id still overwrites, so `put` can still repoint lineage. Compare-and-set in the store goes with A09; `test_put_cannot_repoint_lineage` is a strict expected failure until then.
+- Python internals that skip validation (`model_construct`, `object.__setattr__`, private attributes). The contracts hold for code that goes through the models, not for code that goes around them.
+- Where a checkpoint's latency result per target host lives (A10): `Checkpoint.metrics` is open and mutable, so A10 picks the keys without a schema change.
+- Permission levels R0 to R2 for agent keys (C06) and the agent-authored motion artifact (C08): both are additions (a field, a record type) that their PRs make with their own ADR.
 - Set-once fields, such as `Trial.episode_id`, empty until the trial runs (A08).
 - The layout of `StationSnapshot.safety_profile` and building `SafetyLimits` from it (A05). The skeleton writes the `SafetyLimits` fields as they are and reads them back equal.
 - The control loop and chunk executor: observation to policy input, conversion of delta, velocity and pose parts (A06). The skeleton handles absolute joint positions only.
 - `FAKE` means both "moves nothing real" and "tests only": the kinematic arm is a fake, so choosing a sim robot by config would need `allow_fakes`. The robot slot is not chosen by config yet (A04, A05).
 - API routes, CLI output, start token issuing and roles (F09, A13).
+
+## Phases A to C, read against the frozen surfaces
+
+Before the freeze each PR in phases A to C was read for a frozen field or interface it would have to change. Two would have: B01 (predicted futures, history) and C06 (a trial that runs a planner config). Both are added in ADR 0011, with B08's validity scope on a comparison. The rest fit as they are, or only add:
+
+- A01 to A03: sessions, streams, events, exceptions, revisions, derivations, held-out sets, norm stats; frames carry phase, control source, provenance and flags.
+- A04 to A07: snapshots with devices and calibration; chunk provenance, late and stale flags; frames tagged human; initial conditions and `Trial.in_coverage`.
+- A08, A09, A11: trial plans, comparisons with `exploratory`, rounds, promotions, cost entries; every record carries its workspace.
+- A10: checkpoints with execution settings and norm stats; a trained checkpoint must now state its norm stats (validator).
+- A13, A14: members (person or agent), roles with stations.
+- B04 to B07: takeovers and phases, failure labels, derived ids for anything rebuilt from the raw file.
+- B08 to B14: twins and fidelity levels, `Episode.source` and `derived_from`, rights, start tokens, training jobs.
+- C01 to C05, C07, C09: sites, templates, rollouts, the line I/O slot, allowed exports, experiments with fence violations, judge validation.
 
 ## Considered Options
 

@@ -1,8 +1,10 @@
 """Scripted policy: moves one arm through fixed joint waypoints at a set speed. The baseline every task starts from.
 
-It reads only the arm's joint state and returns absolute joint position chunks (ADR 0008). Its only state is which
-waypoint it is heading for; ``reset`` sends it back to the first. It never normalizes, so its checkpoint states
-no norm stats (``ExecutionSettings.norm_stats_id = None``).
+It reads only the arm's joint state and returns absolute joint position chunks (ADR 0008). Its only state is how far
+along the path it is: which leg it is on, counted only forward. Each call it moves on to the leg nearest the arm
+(searching from the current leg on), then past any waypoint the arm is within ``tol`` of or beyond along its leg.
+So a chunk run only in part (A06 runs a few rows per call), or an arm lagging behind a clamped command, never sends
+the arm back to a waypoint it already went past. ``reset`` starts the path again from the next observed pose. It never normalizes, so its checkpoint states no norm stats (``ExecutionSettings.norm_stats_id = None``).
 """
 from __future__ import annotations
 
@@ -39,6 +41,7 @@ class ScriptedPolicy(Policy):
         self.waypoints = tuple(wps)
         self.speed, self.tol, self.horizon, self.dt, self.units = float(speed), float(tol), horizon, float(dt), units
         self._next = 0
+        self._origin = None  # where the first leg starts: the first pose seen after reset
 
     @property
     def state_key(self) -> str:
@@ -61,6 +64,39 @@ class ScriptedPolicy(Policy):
 
     def reset(self) -> None:
         self._next = 0
+        self._origin = None
+
+    def _leg_start(self, k: int, wps):
+        return self._origin if k == 0 else wps[k - 1]
+
+    def _passed(self, k: int, q, wps) -> bool:
+        """Has the arm reached waypoint ``k`` or gone past it along the leg that ends there?"""
+        import numpy as np
+
+        if np.all(np.abs(q - wps[k]) <= self.tol):
+            return True
+        start = self._leg_start(k, wps)
+        leg = wps[k] - start
+        length2 = float(leg @ leg)
+        return length2 > 0 and float((q - start) @ leg) >= length2
+
+    def _distance_to_leg(self, k: int, q, wps) -> float:
+        import numpy as np
+
+        a, b = self._leg_start(k, wps), wps[k]
+        leg = b - a
+        length2 = float(leg @ leg)
+        t = 0.0 if length2 == 0 else min(1.0, max(0.0, float((q - a) @ leg) / length2))
+        return float(np.linalg.norm(q - (a + t * leg)))
+
+    def _advance(self, q, wps) -> None:
+        """Move ``_next`` forward to where the arm is. It never moves back."""
+        ahead = range(self._next, len(wps))
+        dist = [self._distance_to_leg(k, q, wps) for k in ahead]
+        nearest = min(dist)
+        self._next = next(k for k, d in zip(ahead, dist) if d <= nearest + self.tol)  # the earliest close leg
+        while self._next < len(wps) - 1 and self._passed(self._next, q, wps):
+            self._next += 1  # reached or went past it: head for the next one
 
     def infer(self, inp: PolicyInput):
         import numpy as np
@@ -69,9 +105,10 @@ class ScriptedPolicy(Policy):
 
         check_input(self.observation_spec(), inp)
         q = np.asarray(inp.observations[self.state_key], dtype=float)
-        wps = [np.asarray(w) for w in self.waypoints]
-        while self._next < len(wps) - 1 and np.all(np.abs(q - wps[self._next]) <= self.tol):
-            self._next += 1  # arrived: head for the next one
+        wps = [np.asarray(w, dtype=float) for w in self.waypoints]
+        if self._origin is None:
+            self._origin = q.copy()
+        self._advance(q, wps)
         rows, pos, k = [], q.copy(), self._next
         budget = self.speed * self.dt
         for _ in range(self.horizon):

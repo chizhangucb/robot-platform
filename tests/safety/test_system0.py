@@ -87,6 +87,35 @@ def test_a_real_device_needs_a_station_id(lim):
         System0(fake, lim(), line=BenchPLC(), workspace_id=WS)
 
 
+def test_a_real_device_runs_only_on_the_monotonic_clock(lim, monkeypatch):
+    """F11 review: a clock that runs fast would stretch the watchdog and loosen the speed limit on a real arm."""
+    from rplat.adapters.robot.kinematic import KinematicArm
+
+    class RealKinematic(KinematicArm):  # FAKE is not inherited: this counts as a real device
+        """Real."""
+    t = [0]
+
+    def fast():
+        t[0] += 10**9  # one second per read
+        return t[0]
+    for arm in (BenchArm(), RealKinematic()):
+        arm.connect()
+        with pytest.raises(SafetyPartMissing, match="monotonic clock"):
+            System0(arm, lim() if isinstance(arm, BenchArm) else SafetyLimits.from_equipment(
+                arm.equipment(), watchdog_s=0.5, max_speed=1.0), station_id=new_id("sta"), workspace_id=WS,
+                clock_ns=fast)
+    monkeypatch.setattr(time, "monotonic_ns", fast)  # a patched time module cannot stand in either
+    arm = BenchArm()
+    arm.connect()
+    with pytest.raises(SafetyPartMissing, match="monotonic clock"):
+        System0(arm, lim(), station_id=new_id("sta"), workspace_id=WS, clock_ns=time.monotonic_ns)
+    monkeypatch.undo()
+    assert System0(arm, lim(), station_id=new_id("sta"), workspace_id=WS).real  # the default clock is fine
+    fake = slots.create("robot", "fake")
+    fake.connect()
+    assert not System0(fake, lim(), clock_ns=fast).real  # fakes and sim time may use any clock
+
+
 def test_limits_cannot_be_wider_than_the_hardware(robot):
     eq = robot.equipment()
     with pytest.raises(ValueError, match="wider than the hardware"):

@@ -59,12 +59,13 @@ def test_wrong_shape_or_nan_is_refused(policy):
         if p.kind == "language" or not p.shape:
             continue
         bad = dict(inp.observations)
-        bad[p.key] = np.zeros(tuple(n + 1 for n in p.shape), dtype=np.asarray(inp.observations[p.key]).dtype)
+        lead = (p.history,) if p.history > 1 else ()
+        bad[p.key] = np.zeros(lead + tuple(n + 1 for n in p.shape), dtype=np.asarray(inp.observations[p.key]).dtype)
         with pytest.raises(ValueError):
             policy.infer(dataclasses.replace(inp, observations=bad))
         if np.asarray(inp.observations[p.key]).dtype.kind == "f":
             nan = dict(inp.observations)
-            nan[p.key] = np.full(p.shape, np.nan, dtype=np.float32)
+            nan[p.key] = np.full(lead + tuple(p.shape), np.nan, dtype=np.float32)
             with pytest.raises(ValueError):
                 policy.infer(dataclasses.replace(inp, observations=nan))
 
@@ -79,6 +80,47 @@ def test_language(policy):
     assert any(p.kind == "language" for p in policy.observation_spec())
     spec = policy.observation_spec()
     assert policy.infer(zeros_for(spec, "go forward")) != policy.infer(zeros_for(spec, "go back"))
+
+
+def test_predicted_futures(policy):
+    needs(policy, "predicted_futures")
+    chunk = policy.infer(zeros_for(policy.observation_spec()))
+    assert chunk.predicted_states is not None or chunk.predicted_frames
+    if chunk.predicted_states is not None:
+        assert chunk.predicted_states.dt > 0 and all(math.isfinite(x) for x in chunk.predicted_states.data)
+        assert all("/" in n for n in chunk.predicted_states.names)  # <role>/<name>, as in chunks
+    for f in chunk.predicted_frames:
+        assert f.offset < max(chunk.horizon, chunk.predicted_states.horizon if chunk.predicted_states else 1)
+
+
+def test_no_predicted_futures_means_none_returned(policy):
+    lacks(policy, "predicted_futures")
+    chunk = policy.infer(zeros_for(policy.observation_spec()))
+    assert chunk.predicted_states is None and chunk.predicted_frames == ()
+
+
+def test_history(policy):
+    needs(policy, "history")
+    spec = policy.observation_spec()
+    deep = [p for p in spec if p.history > 1]
+    assert deep, "capability history needs an observation part with history above 1"
+    inp = zeros_for(spec)
+    for p in deep:  # one sample where the spec asks for several is refused
+        short = dict(inp.observations)
+        short[p.key] = np.asarray(inp.observations[p.key])[-1]
+        with pytest.raises(ValueError):
+            policy.infer(dataclasses.replace(inp, observations=short))
+    older = dict(inp.observations)
+    for p in deep:  # the older samples are read, not ignored
+        a = np.array(inp.observations[p.key], copy=True)
+        a[0] = 1
+        older[p.key] = a
+    assert policy.infer(dataclasses.replace(inp, observations=older)) != policy.infer(inp)
+
+
+def test_no_history_means_one_sample(policy):
+    lacks(policy, "history")
+    assert all(p.history == 1 for p in policy.observation_spec())
 
 
 def test_save_and_load_round_trip(policy, tmp_path):

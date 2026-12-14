@@ -13,7 +13,15 @@ from __future__ import annotations
 from typing import Any
 
 from rplat.schema.access import Member, Role, Workspace
-from rplat.schema.actions import ActionChunk, ActionPart, ActionSpec, ExecutionSettings, ObservationPart
+from rplat.schema.actions import (
+    ActionChunk,
+    ActionPart,
+    ActionSpec,
+    ExecutionSettings,
+    ObservationPart,
+    PredictedFrame,
+    PredictedStates,
+)
 from rplat.schema.base import FrozenDict, Model, Record, Ref, Scoped, WriteOnce, now
 from rplat.schema.data import (
     DatasetRevision,
@@ -42,6 +50,7 @@ from rplat.schema.models import (
     Checkpoint,
     Experiment,
     NormStats,
+    PlannerConfig,
     Promotion,
     Recipe,
     Rollout,
@@ -60,13 +69,13 @@ from rplat.schema.vocab import (
 
 #: frozen by ADR 0010: a change to any record, id prefix or word list needs a new ADR and a bump here
 #: (``tests/rules/test_contract_freeze.py`` checks it)
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 ALL_RECORDS: list[type[Record]] = [
     Workspace, Member, Role,
     Site, Station, StationSnapshot, Template, Twin,
     Task, Session, Episode, Stream, Event, Takeover, PolicyCall, DatasetRevision, Derivation, HeldOutSet,
-    NormStats, Checkpoint, Recipe, TrainingJob, Round, Promotion, Rollout, Experiment,
+    NormStats, Checkpoint, PlannerConfig, Recipe, TrainingJob, Round, Promotion, Rollout, Experiment,
     Judge, TrialPlan, Trial, Comparison,
     StartToken, CheckException, CostEntry, FeatureStatus,
 ]
@@ -96,4 +105,5 @@ __all__ = [
     "Stream", "Takeover", "Task", "Template", "TrainingJob", "Trial", "TrialPlan", "TrialSpec", "Twin", "Workspace",
     "all_json_schemas", "assert_disjoint", "check_derivation", "derived_id", "lineage_of", "event_id", "is_id",
     "json_schema", "new_id", "now", "stream_id", "SCHEMA_VERSION",
+    "PlannerConfig", "PredictedFrame", "PredictedStates",
 ]

@@ -156,6 +156,7 @@ class Episode(Record):
     trial_plan_id: Annotated[Ref("tp") | None, Field(frozen=True)] = None
     trial_index: Annotated[int | None, Field(ge=0, frozen=True)] = None
     checkpoint_id: Annotated[Ref("ck") | None, Field(frozen=True)] = None
+    planner_config_id: Annotated[Ref("plc") | None, Field(frozen=True)] = None  # when a planner ran the episode
     source: EpisodeSource = "real"
     initial_condition: InitialCondition = Field(default_factory=InitialCondition)
     start_time_ns: TimeNs | None = None
@@ -396,6 +397,8 @@ class PolicyCall(Record):
     response_time_ns: TimeNs
     obs_capture_time_ns: TimeNs  # capture time of the newest observation consumed
     observations: tuple[ObservationRef, ...] = ()
+    # raw file topics holding what the policy predicted with this chunk (ADR 0007), empty when it predicts nothing
+    predicted_topics: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def _order(self) -> "PolicyCall":

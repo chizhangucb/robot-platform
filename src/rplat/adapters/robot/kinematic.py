@@ -61,6 +61,8 @@ class KinematicArm(Robot):
         self.q = np.clip(np.zeros(n), self._lo, self._hi)
         self.connected = False
         self._clock = clock
+        self.sent: list[Any] = []  # every target received, in order: tests count writes against System 0's steps
+        self.resets: list[Any] = []  # every initial condition the scene was reset to
 
     def equipment(self) -> EquipmentProfile:
         return self._eq
@@ -91,7 +93,9 @@ class KinematicArm(Robot):
 
         if not self.connected:
             raise RuntimeError("robot is not connected")
-        self.q = np.clip(self._pose(action, "target"), self._lo, self._hi)  # the joints stop at their limits
+        t = self._pose(action, "target")
+        self.sent.append(t.copy())
+        self.q = np.clip(t, self._lo, self._hi)  # the joints stop at their limits
 
     def devices(self) -> list[dict[str, Any]]:
         arm = self._eq.arms[0]
@@ -110,6 +114,7 @@ class KinematicArm(Robot):
         q = np.clip(np.zeros(self._eq.dof), self._lo, self._hi) if start is None else self._pose(start, "arm_start")
         if np.any(q < self._lo) or np.any(q > self._hi):
             raise ValueError("arm_start is outside the joint limits")
+        self.resets.append(initial_condition)
         self.q = q
 
     def task_success(self) -> bool | None:

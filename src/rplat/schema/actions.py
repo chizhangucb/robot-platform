@@ -80,8 +80,8 @@ class ActionSpec(Model):
         return hashlib.sha256(self.canonical_json().encode("utf-8")).hexdigest()
 
 
-class ActionChunk(Model):
-    """The next few actions from one policy call: ``horizon`` rows of ``len(names)`` values, row major."""
+class _Rows(Model):
+    """``horizon`` rows of ``len(names)`` values, row major."""
 
     names: Annotated[tuple[Name, ...], Field(min_length=1)]
     horizon: Annotated[int, Field(ge=1)]
@@ -89,9 +89,9 @@ class ActionChunk(Model):
     data: tuple[float, ...]
 
     @model_validator(mode="after")
-    def _shape(self) -> "ActionChunk":
+    def _shape(self) -> "_Rows":
         if len(set(self.names)) != len(self.names):
-            raise ValueError("duplicate action component name in chunk")
+            raise ValueError("duplicate component name in rows")
         if len(self.data) != self.horizon * len(self.names):
             raise ValueError(f"data has {len(self.data)} values, horizon x names is {self.horizon * len(self.names)}")
         return self
@@ -101,13 +101,40 @@ class ActionChunk(Model):
         return self.data[i * w:(i + 1) * w]
 
 
+class PredictedStates(_Rows):
+    """States a policy predicts alongside a chunk (ADR 0007 ``PredictedStates``). Names are ``<role>/<name>``."""
+
+
+class PredictedFrame(Model):
+    """One camera frame a policy predicts (ADR 0007 ``PredictedFrame``), for the chunk's start + offset x dt."""
+
+    model_config = {**Model.model_config, "ser_json_bytes": "base64", "val_json_bytes": "base64"}  # image bytes
+    role: DeviceRole  # the camera role from the snapshot
+    offset: Annotated[int, Field(ge=0)]
+    format: Name  # jpeg, png
+    data: Annotated[bytes, Field(min_length=1)]
+
+
+class ActionChunk(_Rows):
+    """The next few actions from one policy call. Columns are the action spec's names.
+
+    A policy with capability ``predicted_futures`` also returns what it expects to see; the station writes them to
+    the raw file under the policy call (ADR 0007), so they are stored with the episode.
+    """
+
+    predicted_states: PredictedStates | None = None
+    predicted_frames: tuple[PredictedFrame, ...] = ()
+
+
 class ObservationPart(Model):
     """One input a policy reads, such as a camera or an arm's joint state."""
 
     key: Name  # our name, such as cam_top or follower_left/joint_states
     kind: Name  # image, joint_state, language, ... (open: new sensor kinds need no change here)
     role: DeviceRole | None = None  # device role from the snapshot, when it comes from a device
-    shape: tuple[Annotated[int, Field(ge=0)], ...] = ()
+    shape: tuple[Annotated[int, Field(ge=0)], ...] = ()  # one sample
+    # samples per call, oldest first (capability ``history``). Above 1 the array is (history, *shape)
+    history: Annotated[int, Field(ge=1)] = 1
 
 
 class ExecutionSettings(Model):

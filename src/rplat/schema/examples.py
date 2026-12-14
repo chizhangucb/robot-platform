@@ -25,6 +25,7 @@ from rplat.schema import (
     Member,
     NormStats,
     ObservationPart,
+    PlannerConfig,
     PolicyCall,
     Promotion,
     Recipe,
@@ -114,10 +115,15 @@ def one_of_each() -> list[Record]:
         started_at_ns=T0, raw_log_key="raw/ses.mcap", raw_sha256="a" * 64, sealed=True,
     )
     ic = InitialCondition(objects={"ball": [0.2, 0.1, 0.02]}, seed=7)
+    plc = PlannerConfig(**w, task_id=task.id, adapter="rule", config={"max_steps": 4},
+                        skill_checkpoint_ids=[ck.id])
     plan = TrialPlan(**w, task_id=task.id, task_version=task.version, checkpoint_ids=[ck.id, ck2.id],
+                     planner_config_ids=[plc.id],
                      trials=[{"index": 0, "checkpoint_id": ck.id, "station_id": station.id, "pair": 0,
                               "initial_condition": ic},
                              {"index": 1, "checkpoint_id": ck2.id, "station_id": station.id, "pair": 0,
+                              "initial_condition": ic},
+                             {"index": 2, "planner_config_id": plc.id, "station_id": station.id, "pair": 0,
                               "initial_condition": ic}])
     ep = Episode(**w, session_id=session.id, station_id=station.id, index=0, task_id=task.id,
                  task_version=task.version, trial_plan_id=plan.id, trial_index=0, checkpoint_id=ck.id,
@@ -164,4 +170,4 @@ def one_of_each() -> list[Record]:
                      basis="measured throughput", training_job_id=job.id, recorded_by=agent.id)
     fs = FeatureStatus(**w, feature="F06 schema v1", sim_proven={"evidence": "CI on PR", "by": admin.id})
     return [ws, admin, role, site, station, snap, tpl, twin, task, session, ep, stream, event, tko, pc, ds, drv, ho,
-            ns, ck, recipe, job, rnd, pro, ro, exp, judge, plan, trial, cmp, tok, exc, cost, fs]
+            ns, ck, plc, recipe, job, rnd, pro, ro, exp, judge, plan, trial, cmp, tok, exc, cost, fs]

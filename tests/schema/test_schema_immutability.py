@@ -14,6 +14,7 @@ from rplat.schema import (
     Frame,
     HeldOutSet,
     NormStats,
+    PlannerConfig,
     Recipe,
     Station,
     StationSnapshot,
@@ -32,7 +33,7 @@ WRITE_ONCE = [c for c in BY_CLS if issubclass(c, WriteOnce)]
 
 def test_the_write_once_types():
     assert set(WRITE_ONCE) == {Task, Recipe, StationSnapshot, DatasetRevision, Derivation, HeldOutSet, NormStats,
-                               TrialPlan}
+                               TrialPlan, PlannerConfig}
 
 
 # ---- NaN and infinity ----

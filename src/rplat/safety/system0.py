@@ -64,6 +64,10 @@ class Step:
     t_ns: int  # when the write to the arm returned (monotonic ns); the next command's speed limit counts from here
 
 
+#: the only clock a station with a real device runs on; captured at import so a patched ``time`` cannot stand in
+_MONOTONIC_NS = time.monotonic_ns
+
+
 def _frozen(a: np.ndarray) -> np.ndarray:
     a.setflags(write=False)
     return a
@@ -73,7 +77,8 @@ class System0:
     """The only object that writes to a station's motors: robot, leader arm and line outputs.
 
     Parts, all required: limits with a watchdog, forward kinematics when a workspace limit is set, a force reading
-    when a force limit is set, and for a station with any real (non-fake) device its station id and workspace id.
+    when a force limit is set, and for a station with any real (non-fake) device its station id, workspace id and
+    the monotonic clock (a custom ``clock_ns`` is for fakes and sim time only).
     A station's stop latch and start token ledger come from ``station_parts(station_id)``, so every System 0 at
     one station shares them. Without a station id (fakes only) the latch is this object's own.
 
@@ -87,7 +92,7 @@ class System0:
                  teleop: Teleop | None = None, line: LineIO | None = None,
                  fk: Callable[[np.ndarray], Sequence[float]] | None = None,
                  force: Callable[[], float] | None = None,
-                 clock_ns: Callable[[], int] = time.monotonic_ns, wall_ns: Callable[[], int] = time.time_ns,
+                 clock_ns: Callable[[], int] = _MONOTONIC_NS, wall_ns: Callable[[], int] = time.time_ns,
                  on_event: Callable[[dict[str, Any]], None] | None = None):
         missing = []
         if not isinstance(robot, Robot):
@@ -107,6 +112,9 @@ class System0:
             missing.append("station id to check start tokens (a real device is attached)")
         if self.real and not workspace_id:
             missing.append("workspace id to check start tokens (a real device is attached)")
+        if self.real and clock_ns is not _MONOTONIC_NS:
+            # the watchdog, the speed limit and the stop latch count real time on a real station (ADR 0010)
+            missing.append("the monotonic clock (a real device is attached: a custom clock_ns is for fakes only)")
         if missing:
             raise SafetyPartMissing("System 0 will not run without: " + ", ".join(missing))
         limits.check_within(robot.equipment())

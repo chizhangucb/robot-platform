@@ -288,7 +288,7 @@ def test_stop_while_start_is_reading_cannot_be_ignored(env, sta):
 ])
 def test_token_scope_expiry_future_and_lifetime_fail_closed(env, sta, bad):
     _, build = env
-    s0 = build(robot=BenchArm(), station_id=sta, workspace_id=WORKSPACE)
+    s0 = build(robot=BenchArm(), station_id=sta, workspace_id=WORKSPACE, real_time=True)
     with pytest.raises(GateRefused):
         s0.start(token(sta, **bad))
     assert not s0.armed and s0.robot.sent == []
@@ -297,7 +297,7 @@ def test_token_scope_expiry_future_and_lifetime_fail_closed(env, sta, bad):
 def test_default_ledger_prevents_reuse_across_two_system0_instances(env, sta):
     _, build = env
     tok = token(sta)
-    a, b = [build(robot=BenchArm(), station_id=sta, workspace_id=WORKSPACE) for _ in range(2)]
+    a, b = [build(robot=BenchArm(), station_id=sta, workspace_id=WORKSPACE, real_time=True) for _ in range(2)]
     a.start(tok)
     a.stop()
     with pytest.raises(GateRefused, match="already used"):
@@ -307,7 +307,7 @@ def test_default_ledger_prevents_reuse_across_two_system0_instances(env, sta):
 def test_two_instances_racing_to_consume_token_only_start_once(env, sta):
     _, build = env
     tok = token(sta)
-    systems = [build(robot=BenchArm(), station_id=sta, workspace_id=WORKSPACE) for _ in range(2)]
+    systems = [build(robot=BenchArm(), station_id=sta, workspace_id=WORKSPACE, real_time=True) for _ in range(2)]
     barrier, outcomes = threading.Barrier(2), []
 
     def start(s0):
