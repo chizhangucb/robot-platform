@@ -197,6 +197,7 @@ class Access:
         with self._lock:
             seen = {"gen": self._gen}  # moved on by this read's own claims, and only by them
         keys, email_key = self._keys(ident)
+        self._settle_owed(keys)  # first: what it turns on is read as live below
         candidates = sorted({m.workspace_id for m in self.meta.find(Member)  # login_subject is not indexed
                              if m.kind == ident.kind and _live(m) and m.login_subject in keys})
         found: dict[str, tuple[Any, ...]] = {}
@@ -208,6 +209,35 @@ class Access:
             if self._gen == seen["gen"] and all(got[3] >= self._floor.get(ws, 0) for ws, got in found.items()):
                 self._cache[key] = (now + self.cache_s, found)
         return found
+
+    def _settle_owed(self, keys: set[str]) -> None:
+        """Settle every workspace whose committed, unapplied entry turns on a member for one of ``keys``.
+
+        Discovery reads only live members, and a new member stays inert until its entry is applied. Without this,
+        a change that commits and dies before applying leaves its new member unreachable by that member's own
+        requests until someone already in the workspace calls. Settling is ``head``, as for any caller; the members
+        are then read after it, so an inert record counts only if the settled state turned it on, and one left by
+        a lost entry (never pointed at) stays inert. Workspaces where the caller is live already are settled when
+        they are read, so only an entry naming these keys matters here."""
+        from rplat.schema import Event, Workspace
+
+        for ws in self.meta.find(Workspace):  # membership_entry is not indexed; set only between commit and apply
+            if ws.membership_entry is None:
+                continue
+            entry = self.meta.try_get(Event, ws.membership_entry)
+            if entry is not None and any(
+                    w.get("kind") == "member" and (w.get("set") or w.get("record") or {}).get("login_subject") in keys
+                    for w in entry.data.get("writes", ())):
+                self.log.head(ws.id)
+
+    def _settled_read(self, ws_id: str, read: Callable[[], Any]) -> Any:
+        """``read()`` taken at one settled version of ``ws_id``: never a change committed and half applied."""
+        for _ in range(_TRIES):
+            v = self.log.head(ws_id)
+            out = read()
+            if self.log.settled(ws_id, v):
+                return out
+        raise RuntimeError(f"workspace {ws_id}: membership kept changing while it was read; try again")
 
     def _read_person(self, ident: Any, ws_id: str, keys: set[str], email_key: str | None,
                      seen: dict[str, int]) -> tuple[Any, ...] | None:
@@ -308,6 +338,9 @@ class Access:
         ident = self.identify(token)
         if ident.kind != "person":
             return None
+        # Not read at a settled version, and need not be: this only creates the home records that do not exist
+        # yet (never changes one), decides no access, and nothing it reads is ever deleted. Access to the home
+        # goes through ``_memberships`` like any workspace, which settles it.
         ws_id = derived_id("ws", "home", ident.subject)
         mem_id = derived_id("mem", ws_id, ident.subject)
         if self.meta.try_get(Member, mem_id) is not None and len(self._home_roles(ws_id, mem_id)) == len(HOME_ROLES):
@@ -439,10 +472,13 @@ class Access:
                 "roles": sorted({r.name for r in roles}), "stations": {k: v for k, v in stations.items() if v}}
 
     def _describe_person(self, store: Any, member_id: str) -> dict[str, Any]:
+        """The answer to a change, read at a settled version (a later change may be committed meanwhile)."""
         from rplat.schema import Member
 
-        m = store.get(Member, member_id)
-        return self._describe(store, m, self._person_of(store, m) if _live(m) else [m])
+        def read() -> dict[str, Any]:
+            m = store.get(Member, member_id)
+            return self._describe(store, m, self._person_of(store, m) if _live(m) else [m])
+        return self._settled_read(store.workspace_id, read)
 
     def _write(fn: Callable) -> Callable:  # noqa: N805 (decorator inside the class)
         @functools.wraps(fn)
@@ -499,7 +535,8 @@ class Access:
 
         p = self.authorize(token, workspace_id, "member:read")
         store = self._store(p)
-        return [self._describe(store, m) for m in store.find(Member) if _live(m)]
+        return self._settled_read(workspace_id, lambda: [self._describe(store, m) for m in store.find(Member)
+                                                          if _live(m)])
 
     @_write
     def add_member(self, token: str, workspace_id: str, *, email: str, roles: Iterable[str],
