@@ -19,6 +19,7 @@ class TokenLedger:
         self._used: dict[str, int] = {}  # token id -> its expiry (wall ns)
         self._lock = threading.Lock()
         self._durable: Any = None  # optional shared record of spent tokens (see ``bind``)
+        self._stations: dict[str, Any] = {}  # station id -> key of the store that holds its records (``own_store``)
 
     def bind(self, durable: Any) -> None:
         """Also keep spent tokens in ``durable`` (``is_spent(id)``, ``spend(id, expires_ns, now_ns) -> bool``, as
@@ -35,6 +36,33 @@ class TokenLedger:
 
     def unbind(self) -> None:
         self._durable = None
+
+    def own_store(self, station_id: str, durable: Any) -> None:
+        """Name the store that holds ``station_id``'s records (the meta store of the ``Platform`` the station agent
+        runs on). A real arm starts only when this ledger is bound to that same store (``store_problems``). Naming
+        another store later replaces it: the check then refuses until the binding matches again."""
+        if not station_id:
+            raise ValueError("own_store needs a station id")
+        with self._lock:
+            self._stations[station_id] = _key(durable)
+
+    def store_problems(self, station_id: str | None) -> list[str]:
+        """Why spent tokens for ``station_id`` would not be kept where its other processes look, or [] when they
+        would: the ledger must be bound to a durable store, and that store must be the one the station named as its
+        own. A second ``Platform`` on another database in one process keeps the first binding (``rplat.store
+        .spent``), so its stations are refused here instead of spending tokens in the first platform's store."""
+        bound = self._durable
+        if bound is None:
+            return ["spent start tokens are kept in memory only: a real device needs them in the station's store "
+                    "(a Platform binds it)"]
+        own = self._stations.get(station_id or "")
+        if own is None:
+            return [f"station {station_id} has not named the store that holds its records, so where its spent start "
+                    "tokens are kept cannot be checked"]
+        if _key(bound) != own:
+            return [f"spent start tokens are kept in another store than station {station_id}'s own: this process "
+                    "is bound to a different database (one process runs the stations of one store)"]
+        return []
 
     def is_used(self, token_id: str) -> bool:
         return token_id in self._used or (self._durable is not None and bool(self._durable.is_spent(token_id)))
@@ -60,6 +88,12 @@ class TokenLedger:
         with self._lock:
             self._used.clear()
             self._durable = None
+            self._stations.clear()
+
+
+def _key(durable: Any) -> Any:
+    """Which database a durable store is (as ``bind`` compares them)."""
+    return getattr(durable, "key", id(durable))
 
 
 #: every start token spent in this process, kept until it expires. Only ``reset_stations`` (tests) clears it.

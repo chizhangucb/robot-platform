@@ -20,7 +20,7 @@ import yaml
 from rplat.config import ConfigError
 
 SIM_CAMERAS = ("overhead", "front", "wrist")
-WIRING_KEYS = frozenset({"station", "role", "cameras", "renderer", "size", "control_hz"})
+WIRING_KEYS = frozenset({"station", "role", "cameras", "renderer", "size", "control_hz", "safety"})
 
 
 @dataclass(frozen=True)
@@ -75,9 +75,11 @@ class SimWiring:
     renderer: str = "flat"
     size: tuple[int, int] = (120, 160)  # rows, columns
     control_hz: float = 30.0
+    safety: Mapping[str, Any] = field(default_factory=dict)  # safety settings (``rplat.station.limits``)
 
     def nominal(self) -> "SimWiring":
-        return SimWiring(self.station, self.role, {c: c for c in SIM_CAMERAS}, self.renderer, self.size, self.control_hz)
+        return SimWiring(self.station, self.role, {c: c for c in SIM_CAMERAS}, self.renderer, self.size, self.control_hz,
+                         dict(self.safety))
 
 
 def load_wiring(path: str | Path | None) -> SimWiring:
@@ -106,9 +108,18 @@ def load_wiring(path: str | Path | None) -> SimWiring:
     hz = d.get("control_hz", base.control_hz)
     if isinstance(hz, bool) or not isinstance(hz, (int, float)) or hz <= 0:
         raise ConfigError(f"{path}: control_hz must be a number > 0")
+    from rplat.station.limits import ProfileError, check_settings
+
+    safety = d.get("safety") or {}
+    if not isinstance(safety, dict):
+        raise ConfigError(f"{path}: safety must be a mapping of safety settings")
+    try:
+        safety = check_settings(safety, f"{path}: safety")
+    except ProfileError as e:
+        raise ConfigError(str(e)) from None
     return SimWiring(str(d.get("station", base.station)), str(d.get("role", base.role)),
                      {str(k): str(v) for k, v in cams.items()}, str(d.get("renderer", base.renderer)),
-                     (size[0], size[1]), float(hz))
+                     (size[0], size[1]), float(hz), safety)
 
 
 class SimStation:
@@ -140,6 +151,17 @@ class SimStation:
 
     def found(self) -> tuple[Found, ...]:
         return discover(self.robot, self.sensors)
+
+    def safety_profile(self) -> dict[str, Any]:
+        """The station's safety profile for its snapshot: sim6 rests and starts at HOME unless the config says
+        otherwise. A setting that does not fit the arm raises ``ConfigError``."""
+        from rplat.adapters.robot.sim6 import HOME
+        from rplat.station.limits import ProfileError, safety_profile
+
+        try:
+            return safety_profile(self.robot.equipment(), {"safe_pose": HOME, **self.wiring.safety})
+        except ProfileError as e:
+            raise ConfigError(str(e)) from None
 
 
 def discover(robot: Any, sensors: Any) -> tuple[Found, ...]:

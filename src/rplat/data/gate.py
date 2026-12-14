@@ -14,8 +14,9 @@ Six checks read the raw file and name what is wrong with it:
   ``max_frame_age_s`` at the 95th percentile, per stream and per episode, however short the episode. A stream fails
   only with at least two late samples in a group, so one late write never decides it (the floor: a group of one
   sample cannot fail).
-- ``missing_fields``: a sensor message with no data, no frame id, no or short joint values, a non-finite value, or a
-  control step with no commanded action.
+- ``missing_fields``: a sensor message with no data, no frame id, no or short joint values, a non-finite value, a
+  control step with no commanded action, or a ``record_failed`` event: the station could not write a part and wrote
+  nothing more for that episode (A06), so whatever follows is missing.
 - ``timestamp_order``: a stream's capture times strictly increase in write order, its in-message stamp equals its
   ``log_time``, and nothing is received before it was captured.
 - ``warm_up``: every sensor stream delivers its first sample within ``warm_up_s`` of the first episode start.
@@ -196,7 +197,8 @@ def gate_session(path: str | Path, config: GateConfig | None = None, *,
     t_start = time.perf_counter()
     reader = SessionReader(path)
     infos = {s.topic: s for s in reader.streams()}
-    spans = episode_spans(reader.events())
+    all_events = reader.events()
+    spans = episode_spans(all_events)
     episodes = sorted(((v["start"], v["end"], k) for k, v in spans.items()), key=lambda x: x[0])
     starts = [e[0] for e in episodes]
 
@@ -237,7 +239,8 @@ def gate_session(path: str | Path, config: GateConfig | None = None, *,
         _stream_rate(state, episodes, cfg),
         _repeated(state, reader, episode_at, cfg),
         _frame_age(state, episode_at, cfg),
-        _missing(state, commanded_times, control_times, episode_at, cfg),
+        _missing(state, commanded_times, control_times, episode_at, cfg,
+                 [e for e in all_events if e["type"] == "record_failed"]),
         _order(state, episode_at, cfg),
         _warm_up(state, episodes, cfg),
     ]
@@ -519,8 +522,12 @@ def _frame_age(state, episode_at, cfg: GateConfig) -> CheckResult:
 
 
 def _missing(state, commanded: Mapping[str, set[int]], control: Mapping[str, list[int]], episode_at,
-             cfg: GateConfig) -> CheckResult:
+             cfg: GateConfig, record_failed: Sequence[Mapping[str, Any]] = ()) -> CheckResult:
     findings: list[Finding] = []
+    for e in record_failed:  # never excepted by a sample count: the episode is incomplete
+        d = e["data"]
+        findings.append(Finding("", f"the recording failed ({d.get('part')}: {d.get('error')}): nothing after it "
+                                    "was written", None, e.get("episode_id") or episode_at(e["log_time_ns"])))
     for st in state.values():
         if st.bad_fields:
             findings += _ex(cfg, st.bad_fields, episode_at, "with missing fields", st.info.topic)
