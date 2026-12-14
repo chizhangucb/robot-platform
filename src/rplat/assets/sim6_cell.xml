@@ -1,0 +1,100 @@
+<mujoco model="sim6_ball_into_tray">
+  <!-- Written for rplat: a 6 joint SO-101-like arm, a table with a ball and a tray, three cameras.
+       Units: meters, radians, kilograms. World: z up, arm base at the origin, table top at z = 0.
+       Geoms in groups 1 and 2 are background (table, floor): the flat renderer draws them first, far group first.
+       The floor catches a ball that leaves the table, so a fall never runs away. The tray walls are low on purpose:
+       the scripted baseline sweeps the ball along the table and it rolls over them. -->
+  <compiler angle="radian" autolimits="true"/>
+  <option timestep="0.002" integrator="implicitfast" gravity="0 0 -9.81"/>
+  <visual>
+    <global offwidth="1280" offheight="960"/>
+    <headlight ambient="0.45 0.45 0.45" diffuse="0.6 0.6 0.6" specular="0.05 0.05 0.05"/>
+    <quality shadowsize="1024"/>
+  </visual>
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.78 0.84 0.92" rgb2="0.30 0.34 0.42" width="256" height="256"/>
+    <material name="table" rgba="0.80 0.78 0.72 1"/>
+    <material name="link" rgba="0.93 0.93 0.90 1"/>
+    <material name="joint" rgba="0.18 0.18 0.20 1"/>
+    <material name="jaw" rgba="0.95 0.55 0.10 1"/>
+    <material name="ball" rgba="0.90 0.12 0.10 1"/>
+    <material name="tray" rgba="0.15 0.40 0.85 1"/>
+  </asset>
+  <default>
+    <joint damping="0.4" armature="0.01" frictionloss="0.01"/>
+    <position kp="40" kv="1.5"/>
+    <geom friction="1.0 0.005 0.0001" condim="3" solref="0.004 1" solimp="0.95 0.99 0.001"/>
+  </default>
+
+  <worldbody>
+    <light pos="0.3 -0.3 1.2" dir="-0.2 0.3 -1" diffuse="0.5 0.5 0.5" castshadow="false"/>
+    <geom name="floor" type="box" size="2 2 0.05" pos="0 0 -0.65" rgba="0.55 0.57 0.60 1" group="2"/>
+    <geom name="table" type="box" size="0.45 0.45 0.01" pos="0.15 0.05 -0.01" material="table" group="1"/>
+    <body name="look_at" pos="0.14 0.04 0.02"/>
+
+    <camera name="overhead" mode="targetbody" target="look_at" pos="0.14 0.04 0.62" fovy="55"/>
+    <camera name="front" mode="targetbody" target="look_at" pos="0.62 0.04 0.30" fovy="55"/>
+
+    <!-- the arm -->
+    <body name="base" pos="0 0 0">
+      <geom name="base_geom" type="cylinder" size="0.045 0.015" pos="0 0 0.015" material="joint"/>
+      <body name="shoulder" pos="0 0 0.03">
+        <joint name="shoulder_pan" type="hinge" axis="0 0 1" range="-1.9 1.9"/>
+        <geom type="box" size="0.03 0.03 0.02" pos="0 0 0.02" material="link" mass="0.08"/>
+        <body name="upper_arm" pos="0 0 0.04">
+          <joint name="shoulder_lift" type="hinge" axis="0 1 0" range="-1.75 1.75"/>
+          <geom type="capsule" fromto="0 0 0 0 0 0.116" size="0.014" material="link" mass="0.10"/>
+          <geom type="cylinder" size="0.02 0.016" pos="0 0 0" euler="1.5708 0 0" material="joint" mass="0.02"/>
+          <body name="forearm" pos="0 0 0.116">
+            <joint name="elbow_flex" type="hinge" axis="0 1 0" range="-1.69 1.69"/>
+            <geom type="capsule" fromto="0 0 0 0 0 0.135" size="0.012" material="link" mass="0.08"/>
+            <geom type="cylinder" size="0.018 0.014" pos="0 0 0" euler="1.5708 0 0" material="joint" mass="0.02"/>
+            <body name="wrist" pos="0 0 0.135">
+              <joint name="wrist_flex" type="hinge" axis="0 1 0" range="-1.66 1.66"/>
+              <geom type="box" size="0.016 0.014 0.02" pos="0 0 0.02" material="joint" mass="0.04"/>
+              <body name="hand" pos="0 0 0.04">
+                <joint name="wrist_roll" type="hinge" axis="0 0 1" range="-2.74 2.74"/>
+                <geom type="box" size="0.022 0.014 0.015" pos="0 0 0.015" material="link" mass="0.04"/>
+                <site name="grasp" pos="0 0 0.055" size="0.004"/>
+                <camera name="wrist" pos="0 0.03 0.03" xyaxes="1 0 0 0 -1 0" fovy="75"/>
+                <!-- fixed jaw at -x, moving jaw hinged at +x: positive gripper opens -->
+                <geom name="jaw_fixed" type="box" size="0.005 0.012 0.03" pos="-0.017 0 0.06" material="jaw" mass="0.01"
+                      friction="1.5 0.01 0.001"/>
+                <body name="jaw_moving" pos="0.017 0 0.03">
+                  <joint name="gripper" type="hinge" axis="0 1 0" range="0 1.75"/>
+                  <geom name="jaw_moving_geom" type="box" size="0.005 0.012 0.03" pos="0 0 0.03" material="jaw" mass="0.01"
+                        friction="1.5 0.01 0.001"/>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+
+    <!-- the tray: a floor and four low walls (a ball pushed along the table rolls over them), inner footprint 0.132 x 0.132 m -->
+    <body name="tray" pos="0.141 0.162 0">
+      <geom name="tray_floor" type="box" size="0.07 0.07 0.002" pos="0 0 0.002" material="tray"/>
+      <geom name="tray_wall_px" type="box" size="0.004 0.07 0.006" pos="0.066 0 0.008" material="tray"/>
+      <geom name="tray_wall_nx" type="box" size="0.004 0.07 0.006" pos="-0.066 0 0.008" material="tray"/>
+      <geom name="tray_wall_py" type="box" size="0.07 0.004 0.006" pos="0 0.066 0.008" material="tray"/>
+      <geom name="tray_wall_ny" type="box" size="0.07 0.004 0.006" pos="0 -0.066 0.008" material="tray"/>
+    </body>
+
+    <!-- the ball -->
+    <body name="ball" pos="0.20 -0.08 0.02">
+      <freejoint name="ball_free"/>
+      <geom name="ball_geom" type="sphere" size="0.02" mass="0.02" material="ball" condim="6"
+            friction="1.2 0.005 0.01"/>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <position name="shoulder_pan" joint="shoulder_pan" ctrlrange="-1.9 1.9"/>
+    <position name="shoulder_lift" joint="shoulder_lift" ctrlrange="-1.75 1.75"/>
+    <position name="elbow_flex" joint="elbow_flex" ctrlrange="-1.69 1.69"/>
+    <position name="wrist_flex" joint="wrist_flex" ctrlrange="-1.66 1.66"/>
+    <position name="wrist_roll" joint="wrist_roll" ctrlrange="-2.74 2.74" kp="15" kv="0.6"/>
+    <position name="gripper" joint="gripper" ctrlrange="0 1.75" kp="6" kv="0.3" forcerange="-0.35 0.35"/>
+  </actuator>
+</mujoco>
