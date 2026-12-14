@@ -1,0 +1,401 @@
+"""The chunk executor: policy calls off the control loop, their rows onto it, every step with its provenance.
+
+Three parts, all checked when the policy is loaded, so a mismatch refuses to start instead of failing mid-episode:
+
+- ``ActionMap`` turns one chunk row into a command for every joint of the robot (ADR 0008). ``joint_position`` and
+  ``gripper`` parts drive the joints of the same name; ``absolute`` is used as is, ``delta`` is added to the joint
+  state the chunk consumed; ``joint_velocity`` is integrated from the last applied position over the control period.
+  ``ee_pose`` needs inverse kinematics, which no arm here has, and refuses. Every joint must be driven by exactly one
+  column: a joint no column drives fails closed (ADR 0010).
+- ``ObservationSource`` builds each ``PolicyInput`` from what the station records: an arm's joint states (kind
+  ``joint_state``, role = the arm) and camera images (kind ``image``, role = the camera), plus the task's instruction
+  for ``language`` parts. Nothing else: a policy that asks for anything the station does not record (an object
+  pose, sim ground truth) is refused, so no policy reads the answer from the simulator. Parts with ``history`` above
+  1 read samples ``history_dt`` apart (default one control period), oldest first; early in an episode the oldest
+  sample of this episode stands in for older ones, never a sample from the episode before.
+- ``ChunkExecutor`` runs policy calls on a worker thread (``threaded``) or in the caller with a simulated latency
+  (``inline``, for sim time), and picks the row for each control tick.
+
+Which row runs. Row ``i`` of a chunk is for ``t_row0 + i * dt``: ``t_row0`` is the capture time of the newest
+observation it consumed (ADR 0007), so a chunk that took a while to arrive starts at the row for now, not row 0. The
+first call of an episode is made with the arm held at the start pose and its rows count from the first tick of the
+episode. Each chunk runs ``steps_per_call`` ticks, then the newest chunk that has arrived takes over. Flags:
+
+- ``late``: the tick ran a row past ``steps_per_call`` of its chunk, because the next chunk had not arrived.
+- ``stale``: the newest chunk has no row for now (its offset is past its horizon). The row is not executed: the tick
+  holds the last applied pose, and the frame names that chunk and offset. A chunk that arrives with every row in the
+  past is stale on arrival: it is recorded (its ``chunk`` message and a ``chunk_stale`` event) and never runs.
+
+Policy state never crosses an episode: ``reset`` waits for a call in flight, calls ``Policy.reset``, drops every
+chunk, and bumps a generation number so a reply from the episode before is thrown away.
+"""
+from __future__ import annotations
+
+import math
+import queue
+import threading
+import time
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from rplat.schema import ActionChunk, new_id
+from rplat.slots import PolicyInput, check_input
+
+
+class PolicyError(RuntimeError):
+    """A policy call failed, returned a chunk that does not fit its action spec, or did not finish in time."""
+
+
+class LoadRefused(ValueError):
+    """The policy does not fit this station: its action spec, observation spec or execution settings."""
+
+
+# ---------------------------------------------------------------- actions
+
+
+@dataclass(frozen=True)
+class _Col:
+    col: int  # column in the chunk
+    joint: int  # index in the robot's joint_order
+    space: str
+    reference: str
+
+
+class ActionMap:
+    """Chunk rows to full joint targets for one robot (ADR 0008)."""
+
+    def __init__(self, spec: Any, eq: Any):
+        order = list(eq.joint_order)
+        arms = {a.role: a for a in eq.arms}
+        cols: list[_Col] = []
+        problems: list[str] = []
+        names = spec.names
+        for part in spec.parts:
+            if part.arm not in arms:
+                problems.append(f"action part drives arm {part.arm!r}, the station has {sorted(arms)}")
+                continue
+            if part.space == "ee_pose":
+                problems.append(f"{part.arm}: ee_pose needs inverse kinematics, which this arm does not have")
+                continue
+            if part.space == "joint_velocity" and "joint_position" not in arms[part.arm].command_spaces \
+                    and "joint_velocity" not in arms[part.arm].command_spaces:
+                problems.append(f"{part.arm}: takes neither joint position nor velocity commands")
+                continue
+            for c in part.components:
+                name = f"{part.arm}/{c}"
+                if name not in order:
+                    problems.append(f"action component {name} is not a joint of the station")
+                    continue
+                cols.append(_Col(names.index(name), order.index(name), part.space, part.reference))
+        driven = [c.joint for c in cols]
+        undriven = [order[i] for i in range(len(order)) if i not in driven]
+        if undriven:
+            problems.append(f"no action column drives {undriven}: a joint nothing drives fails closed")
+        if problems:
+            raise LoadRefused("; ".join(problems))
+        self.names = tuple(names)
+        self.dof = len(order)
+        self._cols = tuple(cols)
+
+    def target(self, row: Sequence[float], *, anchor: np.ndarray, prev: np.ndarray, period_s: float) -> np.ndarray:
+        """The command for every joint. ``anchor``: the joint state the chunk consumed; ``prev``: the last applied
+        command; both in joint_order."""
+        out = np.array(prev, dtype=float)
+        for c in self._cols:
+            v = float(row[c.col])
+            if c.space == "joint_velocity":
+                out[c.joint] = prev[c.joint] + v * period_s
+            elif c.reference == "delta":
+                out[c.joint] = anchor[c.joint] + v
+            else:
+                out[c.joint] = v
+        return out
+
+
+# ---------------------------------------------------------------- observations
+
+
+@dataclass(frozen=True)
+class Sample:
+    """One recorded sample the policy may read: its value and the message that holds it in the session file."""
+
+    value: Any
+    ref: tuple[str, int, int]  # topic, log_time, sequence
+
+
+class ObservationSource:
+    """Builds ``PolicyInput`` from recorded samples, by the policy's observation spec."""
+
+    def __init__(self, spec: Sequence[Any], eq: Any, cameras: Mapping[str, tuple[int, ...]], period_s: float,
+                 instruction: str = ""):
+        arms = {a.role: a for a in eq.arms}
+        self.spec = tuple(spec)
+        self.instruction = instruction
+        self._parts: list[tuple[Any, str, int, int]] = []  # part, source role, history, spacing in ticks
+        problems = []
+        for p in self.spec:
+            if p.kind == "language":
+                continue
+            if p.kind == "joint_state" and p.role in arms:
+                want = (len(arms[p.role].joints),)
+            elif p.kind == "image" and p.role in cameras:
+                want = tuple(cameras[p.role])
+            else:
+                problems.append(f"observation {p.key!r} (kind {p.kind}, role {p.role}) is not recorded at this "
+                                f"station: it gives joint states of {sorted(arms)} and images of {sorted(cameras)}")
+                continue
+            if tuple(p.shape) != want:
+                problems.append(f"observation {p.key!r} has shape {tuple(p.shape)}, the station gives {want}")
+                continue
+            spacing = 1 if p.history_dt is None else max(1, round(p.history_dt / period_s))
+            self._parts.append((p, p.role, p.history, spacing))
+        if problems:
+            raise LoadRefused("; ".join(problems))
+        self._buf: dict[str, deque[Sample]] = {}
+        self.reset()
+
+    def reset(self) -> None:
+        """Forget every sample: a new episode reads nothing from the one before."""
+        self._buf = {p.key: deque(maxlen=(h - 1) * s + 1) for p, _, h, s in self._parts}
+
+    def push(self, joints: Mapping[str, Sample], images: Mapping[str, Sample]) -> None:
+        """One tick's samples: arm role -> joint sample, camera role -> image sample."""
+        for p, role, _, _ in self._parts:
+            got = (joints if p.kind == "joint_state" else images).get(role)
+            if got is not None:
+                self._buf[p.key].append(got)
+
+    def build(self, time_ns: int) -> tuple[PolicyInput, tuple[tuple[str, int, int], ...]]:
+        """The input for one call and every message it consumed. Raises if a part has no sample yet."""
+        obs: dict[str, Any] = {}
+        used: dict[tuple[str, int, int], None] = {}
+        for p, _, h, s in self._parts:
+            buf = self._buf[p.key]
+            if not buf:
+                raise PolicyError(f"no sample of {p.key!r} recorded yet")
+            if h == 1:
+                picks = [buf[-1]]
+            else:
+                picks = [buf[max(0, len(buf) - 1 - s * (h - 1 - i))] for i in range(h)]
+            for x in picks:
+                used[x.ref] = None
+            obs[p.key] = np.asarray(picks[0].value) if h == 1 else np.stack([np.asarray(x.value) for x in picks])
+        inp = PolicyInput(observations=obs, instruction=self.instruction, time_ns=time_ns)
+        check_input(self.spec, inp)
+        return inp, tuple(used)
+
+
+# ---------------------------------------------------------------- calls
+
+
+@dataclass
+class Call:
+    """One policy call: what was asked and what came back."""
+
+    call_id: str
+    generation: int
+    index: int  # calls since the episode started
+    request_ns: int
+    obs_ns: int  # capture time of the newest observation consumed
+    t_row0_ns: int  # the time row 0 is for
+    anchor: np.ndarray  # joint state the chunk consumed, for delta parts
+    consumed: tuple[tuple[str, int, int], ...]
+    response_ns: int = 0
+    chunk: ActionChunk | None = None
+    error: str | None = None
+    stale_reported: bool = False
+    recorded: bool = False
+
+
+@dataclass(frozen=True)
+class Pick:
+    """What one tick runs. ``target`` None: hold the last applied pose (stale, or no chunk)."""
+
+    target: np.ndarray | None
+    call_id: str | None
+    offset: int | None
+    flags: tuple[str, ...] = ()
+    stale_call: Call | None = field(default=None, compare=False)  # a chunk found stale for the first time
+
+
+class ChunkExecutor:
+    """Runs policy calls and picks each tick's row. One episode at a time; ``reset`` between episodes."""
+
+    def __init__(self, policy: Any, actions: ActionMap, *, steps_per_call: int, period_s: float,
+                 clock_ns: Callable[[], int], threaded: bool = True,
+                 sim_latency_s: float | Callable[[int], float] = 0.0, reset_timeout_s: float = 10.0):
+        if isinstance(steps_per_call, bool) or not isinstance(steps_per_call, int) or steps_per_call < 1:
+            raise LoadRefused("steps_per_call must be a whole number >= 1")
+        self.policy, self.actions = policy, actions
+        self.steps_per_call = steps_per_call
+        self.period_s = float(period_s)
+        self._clock = clock_ns
+        self._threaded = threaded
+        self._sim_latency = sim_latency_s
+        self._reset_timeout = reset_timeout_s
+        self._lock = threading.Lock()
+        self._gen = 0
+        self._calls: list[Call] = []  # this episode's calls in request order
+        self._current: Call | None = None  # the chunk running now
+        self._ticks_on_current = 0
+        self._in_flight: Call | None = None
+        self._idle = threading.Event()
+        self._idle.set()
+        self._jobs: queue.Queue = queue.Queue(maxsize=1)
+        self._worker: threading.Thread | None = None
+        if threaded:
+            self._worker = threading.Thread(target=self._work, name="policy-calls", daemon=True)
+            self._worker.start()
+
+    # ------------------------------------------------------------ calls
+
+    def _run(self, call: Call, inp: PolicyInput) -> None:
+        try:
+            chunk = self.policy.infer(inp)
+            self._check(chunk)
+        except Exception as e:  # noqa: BLE001 (a failing policy is reported to the loop, which holds)
+            call.error = f"{type(e).__name__}: {e}"
+            chunk = None
+        lat = self._sim_latency(call.index) if callable(self._sim_latency) else self._sim_latency
+        call.response_ns = max(self._clock(), call.request_ns + round(float(lat) * 1e9))
+        call.chunk = chunk
+        with self._lock:
+            if call.generation == self._gen:
+                self._calls.append(call)
+            if self._in_flight is call:
+                self._in_flight = None
+
+    def _check(self, chunk: Any) -> None:
+        if not isinstance(chunk, ActionChunk):
+            raise PolicyError(f"policy returned {type(chunk).__name__}, not an ActionChunk")
+        if tuple(chunk.names) != self.actions.names:
+            raise PolicyError(f"chunk columns {list(chunk.names)} differ from the action spec {list(self.actions.names)}")
+        if not all(math.isfinite(x) for x in chunk.data):
+            raise PolicyError("chunk holds NaN or infinity")
+        if chunk.horizon < self.steps_per_call + 1:
+            raise PolicyError(f"chunk horizon {chunk.horizon} is too short to run {self.steps_per_call} steps per "
+                              f"call while the next call runs (needs at least {self.steps_per_call + 1})")
+
+    def _work(self) -> None:
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            try:
+                self._run(*job)
+            finally:
+                self._idle.set()
+
+    def request(self, inp: PolicyInput, *, obs_ns: int, anchor: np.ndarray,
+                consumed: tuple[tuple[str, int, int], ...], t_row0_ns: int | None = None) -> Call:
+        """Start one call. Only one runs at a time: a request while one is in flight raises."""
+        with self._lock:
+            if self._in_flight is not None:
+                raise PolicyError("a policy call is already running")
+            call = Call(new_id("pc"), self._gen, len(self._calls), self._clock(), obs_ns,
+                        obs_ns if t_row0_ns is None else t_row0_ns, np.array(anchor, dtype=float), consumed)
+            self._in_flight = call
+        if self._threaded:
+            self._idle.clear()
+            self._jobs.put((call, inp))
+        else:
+            self._run(call, inp)
+        return call
+
+    @property
+    def in_flight(self) -> bool:
+        return self._in_flight is not None
+
+    def arrived(self) -> list[Call]:
+        """Calls of this episode that came back since the last time this was asked (to record their chunks)."""
+        with self._lock:
+            out = [c for c in self._calls if not c.recorded]
+            for c in out:
+                c.recorded = True
+            return out
+
+    def wait(self, timeout_s: float) -> bool:
+        """Wait for the call in flight. False on timeout."""
+        return self._idle.wait(timeout_s) if self._threaded else True
+
+    def has_chunk(self, now_ns: int) -> bool:
+        """A chunk is back by ``now_ns``. Raises ``PolicyError`` if the newest call back failed."""
+        with self._lock:
+            ready = [c for c in self._calls if c.response_ns <= now_ns]
+        if ready and ready[-1].error is not None:
+            raise PolicyError(f"policy call {ready[-1].call_id} failed: {ready[-1].error}")
+        return any(c.chunk is not None for c in ready)
+
+    def offset(self, call: Call, t_ns: int) -> int:
+        return max(0, math.floor((t_ns - call.t_row0_ns) / (call.chunk.dt * 1e9) + 0.5))
+
+    # ------------------------------------------------------------ the tick
+
+    def pick(self, t_sched_ns: int, now_ns: int, *, prev: np.ndarray) -> Pick:
+        """The row for the tick scheduled at ``t_sched_ns`` (woken at ``now_ns``). Raises ``PolicyError`` if the
+        newest call failed."""
+        with self._lock:
+            ready = [c for c in self._calls if c.response_ns <= now_ns]
+        if not ready:
+            return Pick(None, None, None)
+        newest = ready[-1]
+        if newest.error is not None:
+            raise PolicyError(f"policy call {newest.call_id} failed: {newest.error}")
+        if newest is not self._current:
+            self._current, self._ticks_on_current = newest, 0
+        call = self._current
+        off = self.offset(call, t_sched_ns)
+        if off >= call.chunk.horizon:
+            first = not call.stale_reported
+            call.stale_reported = True
+            return Pick(None, call.call_id, off, ("stale",), call if first else None)
+        self._ticks_on_current += 1
+        flags = ("late",) if self._ticks_on_current > self.steps_per_call else ()
+        row = call.chunk.row(off)
+        return Pick(self.actions.target(row, anchor=call.anchor, prev=prev, period_s=self.period_s),
+                    call.call_id, off, flags)
+
+    def due(self) -> bool:
+        """Should the loop start the next call after this tick: none running, and the chunk running now has run its
+        steps (or is stale)."""
+        with self._lock:
+            if self._in_flight is not None:
+                return False
+            cur = self._current
+            newest = self._calls[-1] if self._calls else None
+        if cur is None or newest is not cur:
+            return newest is None  # a newer chunk is ready and takes over on the next tick
+        return self._ticks_on_current >= self.steps_per_call or cur.stale_reported
+
+    # ------------------------------------------------------------ episodes
+
+    def reset(self) -> None:
+        """Before every episode: wait for a call in flight, reset the policy, forget every chunk."""
+        if not self.wait(self._reset_timeout):
+            raise PolicyError(f"a policy call did not finish within {self._reset_timeout} s: the policy cannot be "
+                              "reset, so the next episode does not start")
+        with self._lock:
+            self._gen += 1
+            self._calls, self._current, self._ticks_on_current, self._in_flight = [], None, 0, None
+        self.policy.reset()
+
+    def warm_up(self, inp: PolicyInput) -> float:
+        """One call whose result is thrown away (lazy loads, compilation), then a reset. Returns its seconds."""
+        t0 = time.perf_counter()
+        try:
+            self.policy.infer(inp)
+        except Exception as e:  # noqa: BLE001
+            raise PolicyError(f"policy warm-up failed: {type(e).__name__}: {e}") from e
+        took = time.perf_counter() - t0
+        self.reset()
+        return took
+
+    def close(self) -> None:
+        if self._worker is not None and self._worker.is_alive():
+            self.wait(self._reset_timeout)
+            self._jobs.put(None)
+            self._worker.join(timeout=self._reset_timeout)

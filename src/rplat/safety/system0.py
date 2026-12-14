@@ -226,6 +226,10 @@ class System0:
                 out.append(f"cannot read force: {type(e).__name__}: {e}")
         if self.real and token is None:
             out.append("a real device needs a start token from a person at the station (ADR 0005)")
+        if self.real:
+            # a token spent here must be seen as spent by every process of this station: its own store, not
+            # memory and not another platform's database
+            out += self.ledger.store_problems(self.station_id)
         if token is not None:
             out += token_problems(token, station_id=self.station_id, now_ns=self._wall_ns(), ledger=self.ledger,
                                   workspace_id=self.workspace_id, session_id=self.session_id)
