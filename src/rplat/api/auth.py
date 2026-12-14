@@ -34,8 +34,10 @@ caller's token, never an identity or principal object, so nothing a caller build
 
 Membership and logins are read through caches (membership ``cache_s``, default 5 s) so a request costs no store
 read; every write made here clears them, and a read that started before a clear (or read a version older than one
-this process wrote) never fills them. Another process sees a change within the cache window. Every change of
-access and every start token reads both the login and the membership fresh.
+this process wrote) never fills them. Another process sees a change within the cache window: an entry lives
+``cache_s`` from when its read began (at most ``MAX_CACHE_S``; 0 turns the caches off) and a hit never extends it.
+Every change of access, every agent key and every start token, and any check of an ``ALWAYS_FRESH`` permission,
+reads both the login and the membership fresh.
 """
 from __future__ import annotations
 
@@ -64,6 +66,11 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
 PERMISSIONS: frozenset[str] = frozenset().union(*ROLE_PERMISSIONS.values())
 #: changing who may do what. Never an agent's, whatever its roles.
 ACCESS_WRITES = frozenset({"member:write", "station:assign", "agent:write"})
+#: checked fresh and settled on every call, never from a cache: what can move an arm (a start) or change who may do
+#: what (members, roles, stations, agent keys). ``authorize`` enforces it, so no route or caller can opt out.
+ALWAYS_FRESH = ACCESS_WRITES | {"session:start"}
+#: the most a cached answer may lag a change made in another process (ADR 0012, "Cache staleness")
+MAX_CACHE_S = 30.0
 STATION_ROLES = frozenset({OPERATOR, ADMIN})  # roles whose station_ids mean "may start sessions there"
 AGENT_ROLES = frozenset({OPERATOR, ENGINEER})  # an agent never holds Admin
 HOME_ROLES = (ADMIN, ENGINEER)
@@ -152,6 +159,8 @@ class Access:
                  wall_ns: Callable[[], int] = time.time_ns):
         from rplat.api.membership_log import WorkspaceLog
 
+        if not (isinstance(cache_s, (int, float)) and 0 <= cache_s <= MAX_CACHE_S):
+            raise ValueError(f"cache_s must be 0 (no cache) to {MAX_CACHE_S:g} s, got {cache_s!r}")
         self.meta, self.login = meta, login
         self.cache_s, self.clock, self.wall_ns = cache_s, clock, wall_ns
         self.log = WorkspaceLog(meta)
@@ -197,7 +206,7 @@ class Access:
             except KeyError:
                 live = False  # no workspace record: nobody is a member there
         with self._lock:
-            if self._gen == gen:  # nothing invalidated while this was read
+            if self._gen == gen and self.cache_s > 0:  # nothing invalidated while this was read
                 self._agents[subject] = (now + self.cache_s, live)
         return live
 
@@ -235,7 +244,7 @@ class Access:
             if got is not None:
                 found[ws_id] = got
         with self._lock:
-            if self._gen == seen["gen"] and all(got[3] >= self._floor.get(ws, 0) for ws, got in found.items()):
+            if self.cache_s > 0 and self._gen == seen["gen"] and all(got[3] >= self._floor.get(ws, 0) for ws, got in found.items()):
                 self._cache[key] = (now + self.cache_s, found)
         return found
 
@@ -335,9 +344,10 @@ class Access:
     def authorize(self, token: str, workspace_id: str, permission: str, *, fresh: bool = False) -> Principal:
         """The caller's ``Principal`` in ``workspace_id`` if it holds ``permission``. ``AuthError`` for a bad login,
         ``NotFound`` when not a member, ``Forbidden`` when its roles do not allow it. This is the per-request check;
-        ``fresh`` reads the login and the membership past every cache."""
+        ``fresh`` reads the login and the membership past every cache; it is always on for ``ALWAYS_FRESH``."""
         if permission not in PERMISSIONS:
             raise ValueError(f"unknown permission {permission!r}")
+        fresh = fresh or permission in ALWAYS_FRESH
         p = self._principal(self.identify(token, fresh=fresh), workspace_id, fresh)
         if not p.can(permission):
             if p.kind != "person" and permission in ACCESS_WRITES:
