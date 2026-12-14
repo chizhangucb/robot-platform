@@ -125,20 +125,33 @@ MOTOR_WRITE_EXEMPT = {
 }
 
 
+# calls that look a method up by a string: getattr(x, "act"), operator.methodcaller("act"), ...
+NAME_LOOKUPS = frozenset({"getattr", "methodcaller", "attrgetter", "getattr_static"})
+
+
 def motor_write_calls(source: str, names: frozenset[str]) -> list[tuple[int, str]]:
-    """(line, name) for every call of a marked method: ``x.act(...)`` or ``getattr(x, "act")``."""
+    """(line, name) for every reference to a marked method, called or not.
+
+    Catches ``x.act(t)`` and also a method passed on by reference (``asyncio.to_thread(x.act, t)``,
+    ``ex.submit``, ``Thread(target=x.write_output)``, ``map``, ``partial``, ``f = x.act``, a dict value, a
+    callback argument), a lookup by string (``getattr(x, "act")``, ``methodcaller``, ``attrgetter``) and a class
+    dict subscript (``vars(R)["act"]``). Defining a method (``def act``) is not a reference.
+    """
     found = []
     for node in ast.walk(ast.parse(source)):
-        if not isinstance(node, ast.Call):
-            continue
-        f = node.func
-        if isinstance(f, ast.Attribute) and f.attr in names:
-            found.append((node.lineno, f.attr))
-        elif isinstance(f, ast.Name) and f.id == "getattr" and len(node.args) >= 2:
-            a = node.args[1]
-            if isinstance(a, ast.Constant) and a.value in names:
-                found.append((node.lineno, a.value))
-    return found
+        if isinstance(node, ast.Attribute) and node.attr in names:
+            found.append((node.lineno, node.attr))
+        elif isinstance(node, ast.Call):
+            f = node.func
+            called = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+            if called in NAME_LOOKUPS:
+                found += [(node.lineno, a.value) for a in node.args
+                          if isinstance(a, ast.Constant) and a.value in names]
+        elif isinstance(node, ast.Subscript):
+            s = node.slice
+            if isinstance(s, ast.Constant) and s.value in names:
+                found.append((node.lineno, s.value))
+    return sorted(set(found))
 
 
 def motor_write_findings(root: Path, names: frozenset[str],
@@ -153,7 +166,7 @@ def motor_write_findings(root: Path, names: frozenset[str],
         if text is None:
             continue
         for line, name in motor_write_calls(text, names):
-            found.append(f"rule motor-write: {r}:{line} calls {name}(); only rplat.safety (System 0) may")
+            found.append(f"rule motor-write: {r}:{line} uses {name}; only rplat.safety (System 0) may")
     return found
 
 

@@ -18,7 +18,7 @@ import pkgutil
 from importlib import metadata
 from typing import Any, Callable
 
-from rplat.slots.base import MOTOR_WRITE, NAME_PATTERN, REQUIREMENT_KINDS, Adapter
+from rplat.slots.base import MOTOR_WRITE, NAME_PATTERN, REQUIREMENT_KINDS, Adapter, is_fake
 
 ENTRY_POINT_GROUP = "rplat.adapters"
 
@@ -68,7 +68,7 @@ def _check(slot: str, name: str, cls: type) -> None:
     if abstract:
         raise RegistryError(f"{slot}:{name}: does not implement {abstract}")
     writes = [m for m, f in vars(iface).items() if getattr(f, MOTOR_WRITE, False) and _defined_below(cls, iface, m)]
-    if writes and not cls.FAKE and not any(r.startswith("hardware:") for r in cls.REQUIRES):
+    if writes and not is_fake(cls) and not any(r.startswith("hardware:") for r in cls.REQUIRES):
         raise RegistryError(f"{slot}:{name} implements motor writes {sorted(writes)}: it must be a fake or name its "
                             "hardware in REQUIRES ('hardware:...'), so no test or tool moves a real arm unasked")
 

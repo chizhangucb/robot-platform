@@ -28,7 +28,7 @@ class LineIO(Adapter, abc.ABC):
     """PLC and MES signals: part present, cycle start, done, fault.
 
     Outputs drive conveyors, clamps and grippers, so ``write_output`` is a motor write: only System 0 calls it,
-    and a registered line I/O adapter is a fake or names its hardware in ``REQUIRES``.
+    and a registered line I/O adapter is a fake or names its hardware in ``REQUIRES``. Motor writes go only through the methods marked ``@motor_write``; no other method may move or power a motor.
     """
 
     KNOWN_CAPABILITIES = frozenset({"inject"})

@@ -10,6 +10,8 @@ from rplat.slots import Robot, Simulator, register
 class SimArm(FakeArm):
     """The fake arm, with first-order joint lag: each command closes ``gain`` of the gap."""
 
+    FAKE = True
+
     def __init__(self, gain: float = 1.0):
         super().__init__("follower")
         self.gain = gain

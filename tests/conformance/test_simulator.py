@@ -4,7 +4,7 @@ import pytest
 from harness import lacks, may_move, needs, slot_targets
 from robot_checks import check_robot_basics
 
-from rplat.slots import Robot, Unsupported
+from rplat.slots import Robot, Unsupported, is_fake
 
 pytestmark = slot_targets("simulator")
 
@@ -13,7 +13,7 @@ pytestmark = slot_targets("simulator")
 def built(adapter):
     robot = adapter.build(adapter.example_scene())
     assert isinstance(robot, Robot)
-    assert robot.FAKE, "a simulator builds virtual robots: FAKE = True (moving one moves nothing real)"
+    assert is_fake(type(robot)), "a simulator builds virtual robots: FAKE = True (moving one moves nothing real)"
     return robot
 
 

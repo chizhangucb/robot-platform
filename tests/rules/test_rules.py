@@ -228,8 +228,8 @@ def test_motor_write_outside_system_0_fails_and_names_file(repo):
     src(repo, "station/loop.py", "def run(robot, t):\n    robot.act(t)\n")
     src(repo, "adapters/simulator/x.py", "def roll(r):\n    getattr(r, 'sync_to')([0])\n")
     assert r.motor_write_findings(repo, NAMES, {}) == [
-        "rule motor-write: src/rplat/adapters/simulator/x.py:2 calls sync_to(); only rplat.safety (System 0) may",
-        "rule motor-write: src/rplat/station/loop.py:2 calls act(); only rplat.safety (System 0) may",
+        "rule motor-write: src/rplat/adapters/simulator/x.py:2 uses sync_to; only rplat.safety (System 0) may",
+        "rule motor-write: src/rplat/station/loop.py:2 uses act; only rplat.safety (System 0) may",
     ]
 
 
@@ -238,3 +238,38 @@ def test_motor_write_inside_system_0_or_exempt_passes(repo):
     add(repo, "tests/test_x.py", "def test(r):\n    r.torque_leader(True)\n")
     src(repo, "policy.py", "def f(p):\n    p.infer(1)\n    x = 'act'\n")
     assert r.motor_write_findings(repo, NAMES, {"tests/test_x.py": "why"}) == []
+
+
+@pytest.mark.parametrize("code", [
+    "robot.act(t)",
+    "getattr(robot, 'act')(t)",
+    "getattr(robot, 'act', None)(t)",
+    "builtins.getattr(robot, 'act')(t)",
+    "f = robot.act\nf(t)",
+    "functools.partial(robot.act, t)()",
+    "d = {'go': robot.act}",
+    "super().act(t)",
+    "Robot.act(robot, t)",
+    "list(map(robot.act, chunk))",
+    "async def f():\n    await asyncio.to_thread(robot.act, t)",
+    "ex.submit(robot.act, t)",
+    "loop.run_in_executor(None, robot.act, t)",
+    "threading.Thread(target=plc.write_output, args=('belt', True)).start()",
+    "Loop(on_action=robot.act)",
+    "operator.methodcaller('sync_to', q)(leader)",
+    "operator.attrgetter('torque_leader')(leader)(True)",
+    "type(robot).__dict__['act'](robot, t)",
+    "inspect.getattr_static(robot, 'act')(robot, t)",
+    "robot.act = other",
+])
+def test_motor_write_rule_catches_every_reference(code):
+    assert r.motor_write_calls(code, NAMES | {"write_output"}), code
+
+
+@pytest.mark.parametrize("code", [
+    "class R:\n    def act(self, t):\n        pass",
+    "policy.infer(obs)\nx = 'act'\nprint('sync_to')",
+    "f.write(data)\nmetrics.write('x', 1.0, {})",
+])
+def test_motor_write_rule_leaves_other_code_alone(code):
+    assert r.motor_write_calls(code, NAMES | {"write_output"}) == []

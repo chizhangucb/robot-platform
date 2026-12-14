@@ -8,7 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from rplat.config import Config, ConfigError
+from rplat.config import Config
 from rplat.schema import Event
 
 
@@ -21,10 +21,8 @@ class Platform:
             if given is not None:
                 built[slot] = given
                 continue
-            cls = c.check(slot)
+            cls = c.check(slot)  # refuses an unset meta or blob
             if cls is None:
-                if slot in ("meta", "blob"):
-                    raise ConfigError(f"{slot}: no adapter configured; the platform needs one")
                 built[slot] = None
                 continue
             choice = c.resolve(getattr(c, slot), slot)

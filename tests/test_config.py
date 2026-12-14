@@ -50,6 +50,21 @@ def test_allow_fakes_from_env_and_yaml(tmp_path, monkeypatch):
     assert Config.load(create_home=False).problems() == {}
 
 
+@pytest.mark.parametrize("value", ['"false"', '"true"', "1", "'no'"])
+def test_allow_fakes_must_be_a_real_bool(tmp_path, value):
+    (tmp_path / "rplat.yaml").write_text(f"allow_fakes: {value}\nmeta: {{adapter: fake}}\n")
+    with pytest.raises(ConfigError, match="allow_fakes must be true or false"):
+        Config.load(create_home=False)
+
+
+def test_an_unset_meta_shows_in_doctor(tmp_path):
+    from rplat.cli.doctor import build_report
+
+    (tmp_path / "rplat.yaml").write_text(f"home: {tmp_path / 'h'}\nmeta:\n")
+    refused = {m["name"]: m["reason"] for m in build_report(extras=[])["missing"] if m["kind"] == "config"}
+    assert "no adapter configured" in refused["config:meta"]
+
+
 def test_meta_and_blob_cannot_be_turned_off(tmp_path):
     cfg = Config(home=tmp_path, meta=None)
     with pytest.raises(ConfigError, match="meta: no adapter configured"):

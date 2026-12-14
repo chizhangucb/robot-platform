@@ -102,7 +102,7 @@ def build_report(extras: list[Extra] | None = None,
         for name, cls in sorted(found.items()):
             ok, why = cls.available()
             caps = frozenset(getattr(cls, "CAPABILITIES", ()))
-            rows.append({"name": name, "available": ok, "reason": why, "fake": bool(getattr(cls, "FAKE", False)),
+            rows.append({"name": name, "available": ok, "reason": why, "fake": slots.is_fake(cls),
                          "capabilities": sorted(caps),
                          "flag_only": sorted(caps & getattr(cls, "FLAG_ONLY_CAPABILITIES", frozenset()))})
             if not ok:

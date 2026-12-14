@@ -165,6 +165,7 @@ def _outside_package(root: Path, eps: dict[str, str], source: str, name: str = "
 OUTSIDE = '''
 from rplat.adapters.robot.fake import fake_equipment
 from rplat.adapters.line_io.fake import FakePLC
+from rplat.adapters.robot.fake import FakeArm
 from rplat.adapters.teleop.fake import FakeTeleop
 from rplat.slots import Metrics, Observation, Robot
 
@@ -216,6 +217,19 @@ class RealLeader(FakeTeleop):
     SLOT, ADAPTER_NAME = "teleop", "real_leader"
     FAKE = False
 
+class SO101(FakeArm):
+    """A real arm that reuses the fake's code; FAKE = True is inherited, not stated."""
+    SLOT, ADAPTER_NAME = "robot", "so101"
+    REQUIRES = ("pkg:json",)
+
+class SO101Leader(FakeTeleop):
+    """A real leader that reuses the fake's code; FAKE inherited."""
+    SLOT, ADAPTER_NAME = "teleop", "so101_leader"
+
+class InheritedPLC(FakePLC):
+    """A real PLC that reuses the fake's code; FAKE inherited."""
+    SLOT, ADAPTER_NAME = "line_io", "inherited_plc"
+
 class RealPLC(FakePLC):
     """A line PLC whose outputs drive a conveyor, not a fake, with no hardware: requirement."""
     SLOT, ADAPTER_NAME = "line_io", "real_plc"
@@ -240,6 +254,9 @@ OUTSIDE_EPS = {
     "robot.remote": "rplat_outside_demo:RemoteArm",
     "teleop.real_leader": "rplat_outside_demo:RealLeader",
     "line_io.real_plc": "rplat_outside_demo:RealPLC",
+    "robot.so101": "rplat_outside_demo:SO101",
+    "teleop.so101_leader": "rplat_outside_demo:SO101Leader",
+    "line_io.inherited_plc": "rplat_outside_demo:InheritedPLC",
     "line_io.bench_plc": "rplat_outside_demo:BenchPLC",
     "metrics.exits": "rplat_outside_demo.exits:X",
 }
@@ -313,6 +330,8 @@ def test_motor_writers_must_be_fakes_or_name_their_hardware(outside):
     assert "motor writes ['act']" in reasons["robot:remote"] and "hardware:" in reasons["robot:remote"]
     assert "motor writes ['sync_to', 'torque_leader']" in reasons["teleop:real_leader"]
     assert "motor writes ['write_output']" in reasons["line_io:real_plc"]
+    for name in ("robot:so101", "teleop:so101_leader", "line_io:inherited_plc"):  # FAKE is never inherited
+        assert "must be a fake or name its hardware" in reasons[name], name
     assert "remote" not in slots.adapters("robot") and "real_leader" not in slots.adapters("teleop")
     assert "real_plc" not in slots.adapters("line_io") and "bench_plc" in slots.adapters("line_io")
 
@@ -428,7 +447,10 @@ def test_harness_refuses_a_motor_write_to_a_non_fake():
 
     class Real:
         FAKE = False
-    assert may_move(slots.create("robot", "fake")) and not may_move(Real())
+    class Inherits(slots.get("robot", "fake")):
+        """Reuses the fake; does not state FAKE itself."""
+    assert may_move(slots.create("robot", "fake")) and not may_move(Real()) and not may_move(Inherits())
+    assert Inherits.FAKE is True and not slots.is_fake(Inherits) and Inherits.manifest().fake is False
     with pytest.raises(AssertionError, match="ADR 0005"):
         assert_may_move(Real())
 

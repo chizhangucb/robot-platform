@@ -110,6 +110,7 @@ class Robot(Adapter, abc.ABC):
 
     A registered robot is a fake or names its hardware in ``REQUIRES`` (``hardware:...``), so conformance never
     moves a real arm: real motion needs a person at the bench (ADR 0005). Leader arms are teleop devices.
+    Motor writes go only through the methods marked ``@motor_write``; no other method may move or power a motor.
     """
 
     KNOWN_CAPABILITIES = frozenset({"reset_scene", "success_signal", "ee_pose"})
@@ -222,7 +223,7 @@ class Teleop(Adapter, abc.ABC):
 
     The one home of leader arm writes (PLAN.md section 4). ``torque_leader`` and ``sync_to`` are motor writes:
     only System 0 calls them, and a registered device that declares ``leader_sync`` is a fake or names its
-    hardware in ``REQUIRES``.
+    hardware in ``REQUIRES``. Motor writes go only through the methods marked ``@motor_write``; no other method may move or power a motor.
     """
 
     KNOWN_CAPABILITIES = frozenset({"leader_sync"})

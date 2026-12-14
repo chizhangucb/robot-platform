@@ -81,3 +81,5 @@ class FakeArm(Robot):
 @register("robot", "fake")
 class FakeRobot(FakeArm):
     """In-memory six-joint arm. Tests only."""
+
+    FAKE = True  # stated on every fake class: FAKE is never inherited

@@ -36,6 +36,12 @@ def motor_write_methods(interface: type) -> tuple[str, ...]:
     return tuple(sorted(n for n, f in vars(interface).items() if getattr(f, MOTOR_WRITE, False)))
 
 
+def is_fake(cls: type) -> bool:
+    """True only when the class itself says ``FAKE = True``. Never inherited: a real adapter that reuses a fake's
+    code by subclassing it is not a fake, so it cannot skip the ``hardware:`` rule or be moved by tests."""
+    return isinstance(cls, type) and cls.__dict__.get("FAKE") is True
+
+
 class Unsupported(NotImplementedError):
     """The adapter did not declare the capability this call needs."""
 
@@ -105,7 +111,7 @@ class Adapter:
     #: what the adapter needs to run for real: "env:NAME", "pkg:module", "hardware:what", "service:what".
     #: Unmet, the adapter is listed as unavailable and its conformance test skips naming the need.
     REQUIRES: ClassVar[tuple[str, ...] | list[str]] = ()
-    #: an in-memory stand-in for tests, never for real work
+    #: an in-memory stand-in for tests, never for real work. Counts only where a class states it (``is_fake``)
     FAKE: ClassVar[bool] = False
     #: what is blocked while it is unavailable, in user terms ("cloud file storage and sync")
     BLOCKS: ClassVar[str] = ""
@@ -116,7 +122,7 @@ class Adapter:
         caps = frozenset(cls.CAPABILITIES)
         return Manifest(slot=cls.SLOT, name=cls.ADAPTER_NAME, capabilities=caps,
                         flag_only=caps & cls.FLAG_ONLY_CAPABILITIES,
-                        requires=tuple(cls.REQUIRES), fake=bool(cls.FAKE), blocks=cls.BLOCKS,
+                        requires=tuple(cls.REQUIRES), fake=is_fake(cls), blocks=cls.BLOCKS,
                         summary=doc[0] if doc else "", origin=cls.__module__)
 
     @classmethod

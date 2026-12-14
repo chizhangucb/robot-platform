@@ -17,6 +17,7 @@ from typing import Any
 import yaml
 
 CHOOSABLE = ("meta", "blob", "metrics", "trainer", "planner")  # slots the platform builds from config today
+REQUIRED = ("meta", "blob")
 YAML_KEYS = frozenset({"home", "allow_fakes", "sync", *CHOOSABLE})
 
 
@@ -60,15 +61,20 @@ class Config:
     def check(self, slot: str) -> type | None:
         """The adapter class configured for ``slot``, after refusing an unknown name or an unallowed fake."""
         from rplat import slots
+        from rplat.slots.base import is_fake
 
-        choice = getattr(self, slot) if slot in CHOOSABLE else None
+        if slot not in CHOOSABLE:
+            raise KeyError(f"{slot!r} is not chosen by config; choosable: {CHOOSABLE}")
+        choice = getattr(self, slot)
         if choice is None:
+            if slot in REQUIRED:
+                raise ConfigError(f"{slot}: no adapter configured; the platform needs one")
             return None
         found = slots.adapters(slot)
         if choice.adapter not in found:
             raise ConfigError(f"{slot}: no adapter {choice.adapter!r}; known: {sorted(found)}")
         cls = found[choice.adapter]
-        if cls.FAKE and not self.allow_fakes:
+        if is_fake(cls) and not self.allow_fakes:
             raise ConfigError(f"{slot}: {choice.adapter!r} is a fake (tests only); set allow_fakes to use it")
         return cls
 
@@ -94,7 +100,9 @@ class Config:
             if "home" in d:
                 c.home = Path(d["home"]).expanduser()
             if "allow_fakes" in d:
-                c.allow_fakes = bool(d["allow_fakes"])
+                if not isinstance(d["allow_fakes"], bool):
+                    raise ConfigError(f"{p}: allow_fakes must be true or false, got {d['allow_fakes']!r}")
+                c.allow_fakes = d["allow_fakes"]
             for slot in (*CHOOSABLE, "sync"):
                 if slot in d:
                     v = d[slot]

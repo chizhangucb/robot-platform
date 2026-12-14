@@ -105,8 +105,9 @@ MOTION_SKIP = "writes to motors run only on fakes here; real motion needs a pers
 
 
 def may_move(adapter: Any) -> bool:
-    """True only for fakes. Every conformance write to a motor goes through ``assert_may_move`` first."""
-    return bool(getattr(adapter, "FAKE", False))
+    """True only when the adapter's own class states ``FAKE = True`` (never inherited). Every conformance write to
+    a motor goes through ``assert_may_move`` first."""
+    return slots.is_fake(type(adapter))
 
 
 def assert_may_move(adapter: Any) -> None:
