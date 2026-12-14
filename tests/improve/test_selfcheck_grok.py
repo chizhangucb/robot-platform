@@ -115,10 +115,11 @@ def test_a_blob_conflict_names_the_failed_job(trained):
     assert trained.platform.meta.get(TrainingJob, e.value.job_id).status == "failed"
 
 
-# 5. status after a cancel reports the exit status the reaper wrote
+# 5. status while a cancel stops the job: never terminal before the group is gone; then it names the exit status
+#    (round 1: a terminal "cancelled" with no exit status was readable while the group was still being stopped)
 
 
-def test_status_read_while_a_cancel_reaps_reports_the_exit_status(tmp_path, monkeypatch):
+def test_status_read_while_a_cancel_reaps_is_not_terminal_until_the_group_is_gone(tmp_path, monkeypatch):
     import sys
     import threading
 
@@ -133,18 +134,20 @@ def test_status_read_while_a_cancel_reaps_reports_the_exit_status(tmp_path, monk
 
     def slow_stop(proc):
         stopping.set()
-        go.wait(10)  # status is read here: state already "cancelled", the job not yet reaped
+        go.wait(10)  # status is read here: the cancel has asked, the group is not stopped yet
         return real(proc)
 
     monkeypatch.setattr(local, "_stop_group", slow_stop)
-    t = threading.Thread(target=c.cancel, args=(jid,))
+    got = {}
+    t = threading.Thread(target=lambda: got.update(st=c.cancel(jid)))
     t.start()
     assert stopping.wait(10)
-    seen = {}
-    reader = threading.Thread(target=lambda: seen.update(st=c.status(jid)))
-    reader.start()
-    time.sleep(0.2)  # the reader is waiting for the reap
+    during = c.status(jid)
+    assert not during.done and during.state == "running" and "stopping its process group" in during.detail
+    assert jid in c.active()
     go.set()
     t.join(20)
-    reader.join(20)
-    assert seen["st"].state == "cancelled" and "exit status" in seen["st"].detail
+    after = c.status(jid)
+    assert got["st"] == after
+    assert after.state == "cancelled" and "process group stopped, exit status" in after.detail
+    assert c.exit_status(jid) is not None

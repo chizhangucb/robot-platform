@@ -6,7 +6,9 @@
 3. ``rplat checkpoint latency`` on this host; then ``rplat run --station sim6 --checkpoint`` for 10 episodes
    (seeds 1000 to 1009, real clock, one episode per session).
 4. The random baseline (``RandomJoints`` below, test only) and the scripted expert on the same 10 seeds through
-   the same control loop.
+   the same path: ``rplat run --station sim6 --policy scripted``, real clock, one episode per session. For the
+   random baseline the test swaps the policy ``run_sim_session`` builds (``scripted_policy``) for ``RandomJoints``
+   and records it under its own checkpoint (adapter ``random``); nothing else in the path changes.
 
 Pass: the trained policy's success rate is above the random policy's. Every timing is reported with the load average
 of this machine next to it."""
@@ -18,7 +20,7 @@ import time
 from pathlib import Path
 
 import pytest
-from a10_kit import RATE, WS, build_revision, loop_rig, run_one
+from a10_kit import RATE, WS, build_revision
 from typer.testing import CliRunner
 
 pytestmark = pytest.mark.skipif(os.environ.get("RPLAT_A10_LIVE") != "1", reason="live proof: set RPLAT_A10_LIVE=1")
@@ -91,7 +93,7 @@ def test_a10_live_proof(tmp_path, monkeypatch):
     from rplat.safety import reset_stations
     from rplat.schema import Checkpoint, new_id
     from rplat.station.discovery import SimWiring
-    from rplat.station.loop import checkpoint_for, ensure_task, run_sim_session
+    from rplat.station.loop import run_sim_session
 
     home = tmp_path / "home"
     monkeypatch.setenv("RPLAT_HOME", str(home))
@@ -162,27 +164,45 @@ def test_a10_live_proof(tmp_path, monkeypatch):
                                          "max": max(j["max"] for j in jitter)},
                     "load_before": l0, "load_after": load()}
 
-    # 4. the random baseline and the scripted expert, same seeds, same loop
-    from rplat.station.loop import scripted_policy
+    # 4. the random baseline and the scripted expert: same seeds, same real-clock `rplat run` path as the trained one
+    from rplat import slots
+    from rplat.station import loop as loop_mod
 
-    task = ensure_task(p.meta, WS)
-    rnd, scr = [], []
+    real_scripted, real_ensure = loop_mod.scripted_policy, loop_mod.ensure_checkpoint
+    eq = slots.create("robot", "sim6", role="follower", control_hz=RATE).equipment()
+    swap: dict = {}
+
+    def policy_for_run(role, rate_hz, horizon=10):  # test-only entry point: the random baseline in place of scripted
+        return _random_policy(eq, swap["seed"], horizon, 1.0 / rate_hz) if swap else real_scripted(role, rate_hz,
+                                                                                                   horizon)
+
+    def checkpoint_for_run(meta, task, policy, adapter, steps_per_call):
+        return real_ensure(meta, task, policy, "random" if swap else adapter, steps_per_call)
+
+    monkeypatch.setattr(loop_mod, "scripted_policy", policy_for_run)
+    monkeypatch.setattr(loop_mod, "ensure_checkpoint", checkpoint_for_run)
+    runs: dict = {"random": [], "scripted": []}
+    l0 = load()
     for s in EVAL_SEEDS:
-        for name, outs in (("random", rnd), ("scripted", scr)):
+        for name in ("random", "scripted"):
             reset_stations()
-            from rplat import slots
-
-            eq = slots.create("robot", "sim6", role="follower", control_hz=RATE).equipment()
-            pol = _random_policy(eq, RANDOM_SEED + s) if name == "random" else scripted_policy("follower", RATE)
-            ck = checkpoint_for(pol, name, 5, task_id=task.id, workspace_id=WS)
-            rig = loop_rig(tmp_path, pol, ck, episode_s=12.0)
-            rig.loop.setup()
-            outs.append(run_one(rig, seed=s).outcome)
-            rig.loop.close()
-            rig.writer.close()
-    report["random"] = {**rate(rnd), "seeds": list(EVAL_SEEDS), "policy_seed": f"{RANDOM_SEED} + episode seed",
-                        "clock": "sim"}
-    report["scripted"] = {**rate(scr), "seeds": list(EVAL_SEEDS), "clock": "sim"}
+            swap.clear()
+            if name == "random":
+                swap["seed"] = RANDOM_SEED + s
+            r = cli("run", "--station", "sim6", "--policy", "scripted", "--episodes", "1", "--seed", str(s))
+            e = r["episodes"][0]
+            assert p.meta.get(Checkpoint, r["checkpoint_id"]).policy_adapter == name  # what actually ran
+            runs[name].append((e["outcome"], e["ticks"], r["jitter"]["lateness_ms"]))
+    swap.clear()
+    for name in ("random", "scripted"):
+        outs = runs[name]
+        report[name] = {**rate([o for o, _, _ in outs]), "seeds": list(EVAL_SEEDS), "clock": "real",
+                        "path": "rplat run --policy scripted (random: policy swapped in by the test)",
+                        "ticks": sum(t for _, t, _ in outs),
+                        "tick_lateness_ms": {"worst_p99": max(j["p99"] for _, _, j in outs),
+                                             "max": max(j["max"] for _, _, j in outs)}}
+    report["random"]["policy_seed"] = f"{RANDOM_SEED} + episode seed"
+    report["baselines_load"] = {"before": l0, "after": load()}
     report["checkpoint"] = p.meta.get(Checkpoint, ck_id).model_dump(mode="json")["execution"]["extra"]
     report["host_load_at_end"] = load()
 

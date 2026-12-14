@@ -12,10 +12,15 @@ Training (``train_checkpoint``, ``rplat train``):
    subprocess with a time cap, ``rplat.adapters.compute.local``). Its exit status is recorded on the
    ``TrainingJob``. A job that fails, crashes or times out yields no checkpoint and no artifact: its staging
    directory is removed and nothing is put in the blob store.
-4. The artifact is checked against what was asked (revision digest, stats, arm, joints, horizon, rate), stored
-   content-addressed (``checkpoints/<workspace>/<sha256>.bcmlp``, written once: an existing key must hold the same
-   bytes), and the ``Checkpoint`` record is made with an id derived from the artifact digest and its execution
-   settings, so the same training gives the same checkpoint. A failure after the blob is written removes the blob.
+4. The artifact is staged under the job's own key (its staging directory, ``training/<job id>/``), checked against
+   what was asked (revision digest, stats, arm, joints, horizon, rate), then committed in one atomic step: one
+   ``put`` of the whole bytes to its content-addressed key (``checkpoints/<workspace>/<sha256>.bcmlp``, written
+   once: an existing key must hold the same bytes). The ``Checkpoint`` record is made with an id derived from the
+   artifact digest and its execution settings, so the same training gives the same checkpoint.
+5. Cleanup after a failure removes only the job's own staging directory. It never deletes a committed,
+   content-addressed blob: another job may hold the same bytes and commit its checkpoint at any moment. A failure
+   between the commit and the record can leave an unreferenced artifact blob; nothing names it, so nothing opens
+   it, and a training of the same bytes reuses it.
 
 The checkpoint's frozen execution settings (ADR 0008) hold the action and observation specs, horizon, steps per
 call, ``dt`` and the norm stats id; ``extra`` adds the control rate, the arm, its joints, the station's joint order,
@@ -415,16 +420,16 @@ def checkpoint_id_for(workspace_id: str, task_id: str, revision_id: str, executi
     return derived_id("ck", workspace_id, task_id, revision_id, POLICY, canonical(execution.model_dump(mode="json")))
 
 
-def _store_artifact(blob: Any, key: str, data: bytes, sha: str) -> bool:
-    """Write-once. Returns True if this call wrote the blob. An existing blob must hold exactly these bytes."""
+def _commit_artifact(blob: Any, key: str, data: bytes, sha: str) -> None:
+    """Commit the staged artifact to its content-addressed key in one atomic ``put`` of the whole bytes. Write-once:
+    an existing blob must hold exactly these bytes. Never deleted on a later failure (see the module doc)."""
     if blob.exists(key):
         if sha256_hex(blob.get(key)) != sha:
             raise TrainingFailed(f"blob {key} exists with other bytes than its name says: refusing to overwrite")
-        return False
+        return
     blob.put(key, data)
     if sha256_hex(blob.get(key)) != sha:
         raise TrainingFailed(f"blob {key} does not read back as written")
-    return True
 
 
 def _record_success(meta: Any, job_id: str, ck_id: str, log: str, attempts: int = 3) -> Any:
@@ -441,10 +446,37 @@ def _record_success(meta: Any, job_id: str, ck_id: str, log: str, attempts: int 
     raise AssertionError("unreachable")
 
 
+def argument_problems(*, revision_id: Any, recipe: Any, member_id: Any, raw_dir: Any = None,
+                      wait_slack_s: Any = 60.0) -> list[str]:
+    """What is wrong with ``train_checkpoint``'s arguments, each named. Checked before anything is read, exported or
+    started."""
+    from rplat.schema import is_id
+
+    out = []
+    if not is_id(revision_id, "ds"):
+        out.append(f"revision {revision_id!r} is not a dataset revision id (ds_...)")
+    if not is_id(member_id, "mem"):
+        out.append(f"member {member_id!r} is not a member id (mem_...)")
+    if not isinstance(recipe, TrainRecipe):
+        out.append(f"recipe {type(recipe).__name__} is not a TrainRecipe (load it with TrainRecipe.load)")
+    if raw_dir is not None and not Path(raw_dir).is_dir():
+        out.append(f"raw dir {raw_dir} is not a directory")
+    w = wait_slack_s
+    if isinstance(w, bool) or not isinstance(w, (int, float)) or not (math.isfinite(w) and w >= 0):
+        out.append(f"wait_slack_s must be a finite number >= 0, got {w!r}")
+    return out
+
+
 def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, member_id: str, compute: Any = None,
                      index: Any = None, raw_dir: Path | None = None, wait_slack_s: float = 60.0) -> TrainOutcome:
-    """Train ``recipe`` on revision ``revision_id`` as a local job and store the checkpoint. See the module doc."""
+    """Train ``recipe`` on revision ``revision_id`` as a local job and store the checkpoint. See the module doc.
+    Every argument is checked first (``argument_problems``): a bad one is ``TrainingRefused`` before any read."""
     import time
+
+    bad = argument_problems(revision_id=revision_id, recipe=recipe, member_id=member_id, raw_dir=raw_dir,
+                            wait_slack_s=wait_slack_s)
+    if bad:
+        raise TrainingRefused(bad)
 
     from rplat import slots
     from rplat.adapters.trainer.bc import JOB_CODE
@@ -478,7 +510,6 @@ def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, me
     stage = platform.workdir("training", job_id)
     data_dir, out_dir = stage / "data", stage / "out"
     job = None
-    stored_key: str | None = None
     committed = None  # the checkpoint, once its record is stored: from then on the job made it
     try:
         try:
@@ -533,8 +564,7 @@ def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, me
         ex = _execution(policy, recipe, exported, sha, rev, ns)
         ck_id = checkpoint_id_for(rev.workspace_id, rev.task_id, rev.id, ex)
         key = artifact_key(rev.workspace_id, sha)
-        if _store_artifact(blob, key, data, sha):
-            stored_key = key
+        _commit_artifact(blob, key, data, sha)
         existing = meta.try_get(Checkpoint, ck_id)
         reused = existing is not None
         if existing is None:
@@ -552,10 +582,9 @@ def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, me
             ck = existing
             if ck.execution != ex or ck.dataset_revision_id != rev.id or ck.artifact_key != key:
                 raise TrainingFailed(f"checkpoint {ck_id} exists with other settings or another artifact", job_id)
-        stored_key = None  # the checkpoint names it now: it stays
         committed = ck
         if not blob.exists(key) or sha256_hex(blob.get(key)) != sha:
-            # a twin job that failed removed the bytes between our check and our record: put them back
+            # nothing in training deletes a committed blob; if it is gone or changed anyway, put the bytes back
             blob.put(key, data)
             if sha256_hex(blob.get(key)) != sha:
                 raise TrainingFailed(f"blob {key} does not read back as written", job_id)
@@ -564,12 +593,8 @@ def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, me
                             seconds=time.perf_counter() - t_start, frames=exported.frames,
                             episodes=len(exported.episodes), reused=reused, log=logs)
     except BaseException as e:
-        if stored_key is not None:
-            try:  # only bytes no checkpoint names: a twin job's checkpoint may use the same artifact
-                if not meta.find(Checkpoint, artifact_key=stored_key):
-                    blob.delete(stored_key)
-            except Exception:  # noqa: BLE001 (the failure being raised is the one reported)
-                pass
+        # no blob is deleted here: the job's own staging directory is removed below, and a committed artifact may
+        # be held by a twin job's checkpoint (see the module doc)
         if isinstance(e, TrainingFailed) and e.job_id is None:
             e.job_id = job_id if job is not None else None
         if job is not None:

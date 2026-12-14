@@ -208,8 +208,10 @@ def test_an_interrupt_while_waiting_stops_the_job_and_records_it(trained, monkey
     nothing_stored(trained, n)
 
 
-def test_a_failure_after_the_blob_is_written_removes_it(trained, monkeypatch):
-    meta = trained.platform.meta
+def test_a_failure_after_the_commit_stores_no_checkpoint_and_keeps_the_content_addressed_blob(trained, monkeypatch):
+    """Round 1: cleanup never deletes a committed, content-addressed blob (a twin job may hold it). The failed job
+    leaves no checkpoint and no staging; its bytes stay unreferenced, and the same training later reuses them."""
+    meta, blob = trained.platform.meta, trained.platform.blob
     real_put = meta.put
 
     def put(rec):
@@ -218,11 +220,18 @@ def test_a_failure_after_the_blob_is_written_removes_it(trained, monkeypatch):
         return real_put(rec)
 
     monkeypatch.setattr(meta, "put", put)
-    n = len(meta.find(Checkpoint))
+    n, jobs = len(meta.find(Checkpoint)), {j.id for j in meta.find(TrainingJob)}
     with pytest.raises(OSError):
         train(trained, seed=11)
     monkeypatch.undo()
-    nothing_stored(trained, n)
+    assert len(meta.find(Checkpoint)) == n
+    assert list((trained.platform.home / "work" / "training").iterdir()) == []
+    failed = [j for j in meta.find(TrainingJob) if j.id not in jobs]
+    assert [(j.status, j.output_checkpoint_id) for j in failed] == [("failed", None)]
+    left = [k for k in blob.list("checkpoints/") if k != trained.outcome.checkpoint.artifact_key]
+    assert len(left) == 1 and meta.find(Checkpoint, artifact_key=left[0]) == []  # unreferenced: nothing opens it
+    out = train(trained, seed=11)
+    assert out.checkpoint.artifact_key == left[0] and out.job.status == "succeeded"
 
 
 # ---------------------------------------------------------------- the recipe and the command line

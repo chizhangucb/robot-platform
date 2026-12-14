@@ -46,13 +46,21 @@ def register(app: typer.Typer) -> None:
         import os
 
         from rplat.data.index import Index
-        from rplat.improve.checkpoint import TrainingFailed, TrainingRefused, TrainRecipe, train_checkpoint
+        from rplat.improve.checkpoint import (TrainingFailed, TrainingRefused, TrainRecipe, argument_problems,
+                                              train_checkpoint)
 
         try:
             rc = TrainRecipe.load(recipe)
         except ValueError as e:
             typer.echo(f"recipe {recipe}: {e}", err=True)
             raise typer.Exit(2) from None
+        # every argument before anything is read, exported or started
+        bad = argument_problems(revision_id=revision, recipe=rc, member_id=member, raw_dir=raw_dir)
+        if index is not None and not index.is_dir():
+            bad.append(f"index {index} is not a directory")
+        if bad:
+            typer.echo(f"refused: {'; '.join(bad)}", err=True)
+            raise typer.Exit(2)
         platform = _platform()
         load_before = os.getloadavg()
         try:
