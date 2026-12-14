@@ -42,6 +42,7 @@ SYSTEM_TOPICS = frozenset({EVENTS, COMMITS, WRITE_TIMES})
 RESERVED_EVENTS = frozenset({"episode_commit", "late_sample_dropped"})  # written only by the writer
 META = "rplat.session"
 META_END = "rplat.session.end"
+META_RECOVERY = "rplat.recovery"  # in a recovered file: which session and which original bytes it came from
 
 KIND_SCHEMA = {
     "joint_states": msgs.JOINT_STATE, "action_commanded": msgs.JOINT_STATE, "action_applied": msgs.JOINT_STATE,
@@ -699,13 +700,21 @@ def recover_unsealed(src: str | Path, dst: str | Path | None = None) -> Recovery
     count = 0
     if dst.exists():
         again = RawFile(dst)
-        if not again.sealed:
-            raise SessionError(f"{dst} exists and is not sealed")
+        rec = dict(again.metadata)
+        ours = (again.sealed and dict(again.metadata).get(META, {}).get("session_id") == meta.session_id
+                and rec.get(META_RECOVERY, {}).get("source_sha256") == digest)
+        if not ours:
+            raise SessionError(f"{dst} exists but is not the recovery of {src} (session {meta.session_id}, "
+                               f"sha256 {digest[:12]}): refusing to take it for one")
         count = sum(again.message_counts.values())
     else:
-        fw = FileWriter(dst, profile="rplat")
+        part = dst.with_name(dst.name + ".part")
+        part.unlink(missing_ok=True)  # a recovery that was killed left this: it is ours and never indexed
+        fw = FileWriter(part, profile="rplat")
         for name, data in raw.metadata:
             fw.metadata(name, data)
+        fw.metadata(META_RECOVERY, {"session_id": meta.session_id, "source_sha256": digest,
+                                    "operation": "recover_unsealed"})
         ids = {cid: fw.channel(c.topic, c.schema_name, c.schema_encoding, c.schema_data, c.message_encoding,
                                c.metadata) for cid, c in sorted(raw.channels.items())}
         by_channel = {c.topic: cid for cid, c in raw.channels.items()}
@@ -716,7 +725,8 @@ def recover_unsealed(src: str | Path, dst: str | Path | None = None) -> Recovery
                 fw.close_chunk()  # a chunk ends with its WriteTimes record, as the writer made it
         fw.close_chunk()
         fw.finish()
-        os.chmod(dst, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+        os.chmod(part, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+        os.replace(part, dst)  # sealed and whole, or not there at all
     deriv = Derivation(
         workspace_id=meta.workspace_id, id=derived_id("drv", "recover_unsealed", digest),
         created_at=datetime.fromtimestamp(meta.started_at_ns / 1e9, tz=timezone.utc), operation="recover_unsealed",

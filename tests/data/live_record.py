@@ -89,8 +89,8 @@ def record(path: Path, seconds: float = 30.0, episode_s: float = 10.0) -> dict:
     w.event("clock_sync", {"offset_ns": offset_ns})
     s0 = System0(robot, limits, station_id=meta.station_id, workspace_id=meta.workspace_id,
                  session_id=meta.session_id, clock_ns=clock)
-    step_index, per_episode = 0, round(episode_s * HZ)
-    episodes = round(seconds / episode_s)
+    episodes = max(1, round(seconds / episode_s))
+    step_index, per_episode = 0, round(seconds / episodes * HZ)
     t_wall = time.perf_counter()
     with s0.running():
         for e in range(episodes):
@@ -141,6 +141,8 @@ if __name__ == "__main__":
     ap.add_argument("out", type=Path)
     ap.add_argument("--seconds", type=float, default=30.0)
     a = ap.parse_args()
+    if a.seconds < 1 / HZ:
+        sys.exit(f"--seconds {a.seconds} records nothing: give at least {1 / HZ:.3f}")
     info = record(a.out, a.seconds)
     print(info)
     sys.exit(0)

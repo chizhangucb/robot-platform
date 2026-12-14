@@ -4,9 +4,9 @@ import os
 
 import pyarrow.parquet as pq
 import pytest
-from data_helpers import STEP, T0, jpeg, new_meta, new_writer, record_episode
+from data_helpers import STEP, T0, jpeg, new_writer, record_episode
 
-from rplat.data.index import RAW_TABLES, TABLES, Index, build_records, describe
+from rplat.data.index import RAW_TABLES, TABLES, Index, RebuildError, build_records, describe
 from rplat.data.session import SessionReader, recover_unsealed, sha256_file
 from rplat.schema import Event, Stream, event_id, new_id, stream_id
 
@@ -122,15 +122,15 @@ def test_what_people_decide_lives_in_labels_and_survives_a_rebuild(tmp_path):
         idx.add_label(ep1, "mood", "x")
 
 
-def test_a_late_sample_and_a_late_stream_give_the_validity_flag_but_a_session_end_does_not(tmp_path):
+def test_the_late_flag_is_strict_a_sample_must_really_arrive_after_the_commit(tmp_path):
     w, clock = new_writer(tmp_path / "s.mcap")
-    ep1, nxt = record_episode(w, clock, steps=5, finish=False)  # ends, then a lagging camera
     t_inside = T0 + 2 * STEP
+    ep1, nxt = record_episode(w, clock, steps=5, finish=False)
     w.end_episode(t_ns=clock.t)
     w.joint_states("follower", clock.tick(STEP), [0.0] * 3)
     clock.tick(600_000_000)
     w.poll()  # timeout: committed with the camera listed in late_streams
-    w.image("cam_top", t_inside, jpeg(1))  # and then a camera frame from inside it arrives
+    w.image("cam_top", t_inside, jpeg(1))  # and a camera frame from inside it then arrives: a late record
     ep2, nxt = record_episode(w, clock, steps=4, step0=nxt, finish=False)  # ends with the session
     w.close()
     idx = Index(tmp_path / "index")
@@ -139,16 +139,58 @@ def test_a_late_sample_and_a_late_stream_give_the_validity_flag_but_a_session_en
     assert a.validity_flags == ("late_sample_dropped",)
     assert b.validity_flags == () and b.end_reason == "aborted"  # session end listing every stream is no fault
     assert [e.type for e in idx.events(w.meta.session_id, type="late_sample_dropped")] == ["late_sample_dropped"]
-    # only the timeout, no late frame: still flagged (a commit with late_streams)
-    w2, clock = new_writer(tmp_path / "t.mcap", meta=new_meta())
-    record_episode(w2, clock, steps=3, finish=False)
-    w2.end_episode(t_ns=clock.t)
-    w2.joint_states("follower", clock.tick(STEP), [0.0] * 3)
+
+
+def test_a_dead_camera_is_listed_by_the_commit_but_flags_nothing(tmp_path):
+    """Nothing was dropped when a stream never delivers: that is A02's job (stream rate, missing fields)."""
+    w, clock = new_writer(tmp_path / "dead.mcap", cams=("cam_top", "cam_dead"))
+    ep, _ = record_episode(w, clock, cams=("cam_top",), steps=5)
+    clock.tick(600_000_000)
+    w.poll()
+    ep2, _ = record_episode(w, clock, cams=("cam_top",), steps=5, finish=False)
     clock.tick(700_000_000)
-    w2.poll()
-    w2.close()
-    idx.ingest(tmp_path / "t.mcap")
-    assert idx.episodes(w2.meta.session_id)[0].validity_flags == ("late_sample_dropped",)
+    w.poll()
+    w.close()
+    r = SessionReader(tmp_path / "dead.mcap")
+    commits = [e["data"] for e in r.events() if e["type"] == "episode_commit"]
+    assert all("/camera/cam_dead/image/compressed" in c["late_streams"] for c in commits)
+    assert not [e for e in r.events() if e["type"] == "late_sample_dropped"]
+    idx = Index(tmp_path / "index")
+    idx.ingest(tmp_path / "dead.mcap")
+    assert [e.validity_flags for e in idx.episodes(w.meta.session_id)] == [(), ()]
+
+
+def test_a_rebuild_with_one_bad_file_fails_whole_and_leaves_the_old_index_intact(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for n in range(2):
+        two_episode_session(raw / f"s{n}.mcap")
+    idx = Index(tmp_path / "index")
+    idx.rebuild(raw)
+    idx.set_outcome(idx.episodes()[0].id, "success")
+    before = snapshot_tables(idx, TABLES)
+    (raw / "bad.mcap").write_bytes(b"not an mcap file at all")
+    (raw / "empty.mcap").write_bytes(b"")
+    with pytest.raises(RebuildError) as e:
+        idx.rebuild(raw)
+    assert set(e.value.bad) == {"bad.mcap", "empty.mcap"} and "unchanged" in str(e.value)
+    assert snapshot_tables(idx, TABLES) == before
+    (raw / "bad.mcap").unlink()
+    (raw / "empty.mcap").unlink()
+    assert len(idx.rebuild(raw)) == 2
+
+
+def test_recovery_killed_halfway_leaves_nothing_the_index_trips_on(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    w, clock = new_writer(raw / "crash.mcap")
+    record_episode(w, clock, steps=4)
+    w.abandon()
+    (raw / "crash.recovered.mcap.part").write_bytes(b"\x89MCAP0\r\n half written")  # what a kill leaves
+    idx = Index(tmp_path / "index")
+    assert idx.rebuild(raw) == [w.meta.session_id]
+    assert not list(raw.glob("*.part")) and (raw / "crash.recovered.mcap").exists()
+    assert idx.episodes()[0].validity_flags == ("recovered",)
 
 
 def test_an_unsealed_file_is_indexed_through_its_recovery_and_flagged(tmp_path):

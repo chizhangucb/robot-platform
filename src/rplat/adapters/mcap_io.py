@@ -44,6 +44,22 @@ class RawMessage:
     data: bytes
 
 
+class _Limited(io.RawIOBase):
+    """The first ``limit`` bytes of a file, so a reader sees a clean end where the last whole record ends."""
+
+    def __init__(self, f, limit: int):
+        self._f, self._left = f, limit
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b) -> int:
+        data = self._f.read(min(len(b), self._left))
+        b[:len(data)] = data
+        self._left -= len(data)
+        return len(data)
+
+
 class FileWriter:
     """Writes one new MCAP file. The file is created exclusively: an existing file is never opened for writing."""
 
@@ -138,20 +154,27 @@ class RawFile:
             self._scan_stream()
 
     def _records(self) -> Iterator[object]:
-        """Every record of the whole top level records of an unsealed file. A torn last record is not read."""
+        """Every whole top level record of an unsealed file, read as a stream: one record in memory at a time
+        (a chunk is the biggest). A torn or corrupt tail is not read and sets ``torn``."""
         with open(self.path, "rb") as f:
-            data = f.read()
-        end = len(MAGIC)
-        while end + 9 <= len(data):
-            (n,) = struct.unpack_from("<Q", data, end + 1)
-            if end + 9 + n > len(data):
-                break
-            end += 9 + n
-        self.torn = end < len(data)
-        try:
-            yield from StreamReader(io.BytesIO(data[:end]), skip_magic=False, emit_chunks=False).records
-        except EndOfFile:
-            pass  # the stream stops at a record boundary: there is no footer to stop it
+            end = len(MAGIC)
+            size = os.fstat(f.fileno()).st_size
+            f.seek(end)
+            while end + 9 <= size:  # find where the last whole record ends, reading 9 bytes per record
+                head = f.read(9)
+                (n,) = struct.unpack_from("<Q", head, 1)
+                if end + 9 + n > size:
+                    break
+                end += 9 + n
+                f.seek(end)
+            self.torn = end < size
+            f.seek(0)
+            try:
+                yield from StreamReader(_Limited(f, end), skip_magic=False, emit_chunks=False).records
+            except EndOfFile:
+                pass  # the stream stops at a record boundary: there is no footer to stop it
+            except Exception:
+                self.torn = True  # a whole record that does not decode: nothing after it is trusted
 
     def _scan_stream(self) -> None:
         schemas: dict[int, Schema] = {}

@@ -13,3 +13,10 @@ def test_a_short_recording_has_every_stream_and_complete_episodes(tmp_path):
     assert counts["/policy/chunk"] == 24
     assert len(list(r.frames())) == 120
     assert [e["type"] for e in r.events()].count("episode_commit") == 2
+
+
+def test_a_short_run_still_records_one_episode(tmp_path):
+    info = record(tmp_path / "five.mcap", seconds=1.0)  # less than one 10 s episode
+    r = SessionReader(tmp_path / "five.mcap")
+    assert info["episodes"] == 1 and info["steps"] == 30
+    assert [e["type"] for e in r.events()].count("episode_commit") == 1

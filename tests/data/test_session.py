@@ -487,3 +487,80 @@ def test_sha_of_a_sealed_file_is_stable(tmp_path):
     h = hashlib.sha256((tmp_path / "s.mcap").read_bytes()).hexdigest()
     assert sha256_file(tmp_path / "s.mcap") == h
     time.sleep(0)
+
+
+# ---------------------------------------------------------------- recovery destination and memory
+
+
+def test_recovery_refuses_a_destination_that_is_another_sessions_file(tmp_path):
+    a, clock = new_writer(tmp_path / "a.mcap")
+    record_episode(a, clock, steps=3)
+    a.abandon()
+    b, clock = new_writer(tmp_path / "b.mcap")
+    record_episode(b, clock, steps=3)
+    b.close()
+    before = sha256_file(tmp_path / "b.mcap")
+    with pytest.raises(SessionError, match="not the recovery of"):
+        recover_unsealed(tmp_path / "a.mcap", tmp_path / "b.mcap")
+    assert sha256_file(tmp_path / "b.mcap") == before
+
+
+def test_recovery_refuses_a_destination_recovered_from_other_bytes_of_the_same_session(tmp_path):
+    w, clock = new_writer(tmp_path / "a.mcap")
+    record_episode(w, clock, steps=3)
+    w.abandon()
+    good = recover_unsealed(tmp_path / "a.mcap")
+    (tmp_path / "a2.mcap").write_bytes((tmp_path / "a.mcap").read_bytes() + b"\x00" * 12)  # other bytes
+    with pytest.raises(SessionError, match="not the recovery of"):
+        recover_unsealed(tmp_path / "a2.mcap", good.path)
+    again = recover_unsealed(tmp_path / "a.mcap")  # its own recovery is accepted
+    assert again.derivation.id == good.derivation.id and not list(tmp_path.glob("*.part"))
+
+
+def test_recovery_destination_is_renamed_into_place_whole(tmp_path):
+    w, clock = new_writer(tmp_path / "a.mcap")
+    record_episode(w, clock, steps=3)
+    w.abandon()
+    (tmp_path / "a.recovered.mcap.part").write_bytes(b"junk from a killed recovery")
+    rec = recover_unsealed(tmp_path / "a.mcap")
+    assert SessionReader(rec.path).sealed and not (tmp_path / "a.recovered.mcap.part").exists()
+    assert not os.access(rec.path, os.W_OK)
+
+
+def test_garbage_after_the_last_whole_chunk_is_a_torn_tail(tmp_path):
+    w, clock = new_writer(tmp_path / "base.mcap")
+    e1, n = record_episode(w, clock, steps=4)
+    clock.tick(2_000_000_000)
+    record_episode(w, clock, step0=n, steps=4, finish=False)
+    w.abandon()
+    base = (tmp_path / "base.mcap").read_bytes()
+    for name, data in (("zeros_tail", base + b"\x00" * 4096), ("half_chunk_zeros", base[:-50] + b"\x00" * 50)):
+        p = tmp_path / f"{name}.mcap"
+        p.write_bytes(data)
+        rec = recover_unsealed(p)
+        assert rec.torn and SessionReader(rec.path).sealed
+        assert [e["data"]["episode_id"] for e in SessionReader(rec.path).events()
+                if e["type"] == "episode_commit"] == [e1]
+
+
+def test_recovery_reads_a_big_file_as_a_stream_not_all_at_once(tmp_path):
+    """A 60 MB unsealed file is recovered with a small fraction of that in memory at any moment."""
+    import tracemalloc
+
+    w, clock = new_writer(tmp_path / "big.mcap")
+    w.begin_episode(new_id("ep"), t_ns=clock.t, source="sim")
+    for _ in range(60):  # random bytes, all different: incompressible, so the file is as big as the data
+        w.image("cam_top", clock.tick(STEP), b"\xff\xd8" + os.urandom(1_000_000) + b"\xff\xd9")
+        w.poll()
+    w.abandon()
+    size = (tmp_path / "big.mcap").stat().st_size
+    assert size > 55_000_000
+    tracemalloc.start()
+    try:
+        rec = recover_unsealed(tmp_path / "big.mcap")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    print(f"peak {peak / 1e6:.1f} MB for {size / 1e6:.0f} MB")
+    assert rec.messages > 60
+    assert peak < size / 4, f"peak {peak / 1e6:.0f} MB for a {size / 1e6:.0f} MB file: the file was read whole"

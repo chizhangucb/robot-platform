@@ -28,6 +28,7 @@ from rplat.data.session import (
     COMMITS,
     WRITE_TIMES,
     Recovery,
+    SessionError,
     SessionReader,
     control_topic,
     episode_spans,
@@ -76,6 +77,15 @@ _SCHEMAS: dict[str, pa.Schema] = {
 def _dt(ns: int) -> datetime:
     """A time derived from the file, never from the clock, so a rebuild gives the same record."""
     return datetime.fromtimestamp(ns / 1e9, tz=timezone.utc)
+
+
+class RebuildError(SessionError):
+    """A rebuild found raw files it could not read. The index was left as it was. ``bad`` maps file to reason."""
+
+    def __init__(self, bad: dict[str, str]):
+        self.bad = bad
+        super().__init__("rebuild refused, the index is unchanged; unreadable raw files: "
+                         + "; ".join(f"{k} ({v})" for k, v in bad.items()))
 
 
 @dataclass
@@ -129,7 +139,7 @@ def build_records(reader: SessionReader, *, raw_log_key: str | None = None, raw_
             flags.append("incomplete")
         if recovered:
             flags.append("recovered")
-        if sp["late"] or (commit and commit.get("late_streams") and not commit.get("session_end")):
+        if sp["late"]:  # strict (schema vocab): a sample from inside the episode really arrived after its commit
             flags.append("late_sample_dropped")
         arms = tuple(r for r in roles if frames.get((ep_id, r)))
         episodes.append(Episode(
@@ -197,12 +207,15 @@ class Index:
         p = self._path(table)
         return pq.read_table(p, schema=_SCHEMAS[table]).to_pylist() if p.exists() else []
 
-    def _write(self, table: str, rows: Sequence[dict[str, Any]]) -> None:
+    def _stage(self, table: str, rows: Sequence[dict[str, Any]]) -> Path:
         tmp = self._path(table).with_suffix(".parquet.tmp")
         pq.write_table(pa.Table.from_pylist(list(rows), schema=_SCHEMAS[table]), tmp, compression="zstd")
         with open(tmp, "rb") as f:
             os.fsync(f.fileno())
-        os.replace(tmp, self._path(table))
+        return tmp
+
+    def _write(self, table: str, rows: Sequence[dict[str, Any]]) -> None:
+        os.replace(self._stage(table, rows), self._path(table))
 
     def table(self, name: str) -> pa.Table:
         """One table as a pyarrow table, for queries."""
@@ -215,27 +228,28 @@ class Index:
         """Index one raw file. A file a crash left unsealed is recovered first (the original stays untouched),
         and the index lists the recovered copy, flagged. ``meta`` is an optional meta store that gets the
         recovery's derivation record."""
-        raw_path = Path(raw_path)
+        built = self._prepare(Path(raw_path), raw_log_key)
+        if built.recovery is not None and meta is not None:
+            meta.put(built.recovery.derivation)
+        self._replace([built])
+        return built
+
+    def _prepare(self, raw_path: Path, raw_log_key: str | None = None) -> Built:
+        """Read one raw file into records. Writes the recovered copy of an unsealed file, never the index."""
         key = raw_log_key or f"sessions/{raw_path.name}"
         digest = sha256_file(raw_path)
         reader = SessionReader(raw_path)
-        recovery = None
         if reader.sealed:
-            built = build_records(reader, raw_log_key=key, raw_sha256=digest)
-        else:
-            recovery = recover_unsealed(raw_path)
-            built = build_records(SessionReader(recovery.path), raw_log_key=key, raw_sha256=digest,
-                                  original=reader, recovery=recovery,
-                                  recovered_log_key=f"sessions/{recovered_path(raw_path).name}")
-            if meta is not None:
-                meta.put(recovery.derivation)
-        self._replace(built)
-        return built
+            return build_records(reader, raw_log_key=key, raw_sha256=digest)
+        recovery = recover_unsealed(raw_path)
+        return build_records(SessionReader(recovery.path), raw_log_key=key, raw_sha256=digest, original=reader,
+                             recovery=recovery, recovered_log_key=f"sessions/{recovered_path(raw_path).name}")
 
-    def _replace(self, built: Built) -> None:
+    @staticmethod
+    def _rows(built: Built) -> dict[str, list[dict[str, Any]]]:
         ses = built.session
         rec = lambda r: r.model_dump_json()  # noqa: E731
-        new = {
+        return {
             "session": [{"session_id": ses.id, "workspace_id": ses.workspace_id, "station_id": ses.station_id,
                          "mode": ses.mode, "started_at_ns": ses.started_at_ns, "ended_at_ns": ses.ended_at_ns,
                          "sealed": ses.sealed, "raw_log_key": ses.raw_log_key, "num_episodes": len(built.episodes),
@@ -255,19 +269,41 @@ class Index:
                        "episode_id": e.episode_id, "topic": e.topic, "sequence": e.sequence, "type": e.type,
                        "log_time_ns": e.log_time_ns, "record_json": rec(e)} for e in built.events],
         }
+
+    def _replace(self, builts: Sequence[Built], *, everything: bool = False) -> None:
+        """Put the rows of ``builts`` in the four tables, replacing those sessions (or, with ``everything``, all
+        rows). Every new table file is written and fsynced before any is renamed into place."""
+        ids = {b.session.id for b in builts}
+        new = [self._rows(b) for b in builts]
         with self._locked():
-            for table, rows in new.items():
-                keep = [r for r in self.rows(table) if r["session_id"] != ses.id]
-                self._write(table, [*keep, *rows])
+            staged = {}
+            for table in RAW_TABLES:
+                keep = [] if everything else [r for r in self.rows(table) if r["session_id"] not in ids]
+                staged[table] = self._stage(table, [*keep, *(r for n in new for r in n[table])])
+            for table, tmp in staged.items():
+                os.replace(tmp, self._path(table))
 
     def rebuild(self, raw_dir: str | Path, *, meta: Any = None) -> list[str]:
-        """Drop the four rebuilt tables and index every raw file in ``raw_dir`` again. Labels are kept. Returns the
-        session ids. A recovered copy (``*.recovered.mcap``) is never indexed on its own: its original is."""
+        """Replace the four rebuilt tables with what every raw file in ``raw_dir`` gives. Labels are kept. Returns
+        the session ids. A recovered copy (``*.recovered.mcap``) is never indexed on its own: its original is.
+
+        All or nothing: every file is read first, and one that cannot be read fails the whole rebuild with
+        ``RebuildError`` naming each bad file, leaving the old index exactly as it was."""
         files = sorted(p for p in Path(raw_dir).glob("*.mcap") if not p.name.endswith(".recovered.mcap"))
-        with self._locked():
-            for t in RAW_TABLES:
-                self._write(t, [])
-        return [self.ingest(p, meta=meta).session.id for p in files]
+        builts, bad = [], {}
+        for p in files:
+            try:
+                builts.append(self._prepare(p))
+            except Exception as e:  # noqa: BLE001 - report every bad file, whatever is wrong with it
+                bad[p.name] = f"{type(e).__name__}: {e}"
+        if bad:
+            raise RebuildError(bad)
+        if meta is not None:
+            for b in builts:
+                if b.recovery is not None:
+                    meta.put(b.recovery.derivation)
+        self._replace(builts, everything=True)
+        return [b.session.id for b in builts]
 
     # ---------------------------------------------------------------- read
 
