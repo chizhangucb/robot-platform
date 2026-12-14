@@ -1,0 +1,192 @@
+"""`rplat twin`: the simulated copy of a station, its fidelity level and what it may decide.
+
+  rplat twin build sim6                       write scene.yaml (every value with a source) and record an L1 twin
+  rplat twin status sim6                      level, gates passed, what the twin may and may not decide
+  rplat twin gate sim6 geometry -e ev.json    run an evidence gate (geometry, contact, image, in that order)
+  rplat twin decide sim6 contact_outcome      exit 1 when the twin's level is too low for that decision
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import typer
+
+from rplat.cli import JsonOption, emit, wants_json
+
+TARGETS = ("sim6",)
+
+
+class _Twin:
+    def __init__(self, target: str, workspace: str | None):
+        from rplat.config import Config, ConfigError
+        from rplat.platform import Platform
+        from rplat.station.snapshot import LOCAL_WORKSPACE_ID, ensure_station
+
+        if target not in TARGETS:
+            raise typer.BadParameter(f"unknown station {target!r}; known: {', '.join(TARGETS)}", param_hint="STATION")
+        try:
+            self.platform = Platform(Config.load())
+        except ConfigError as e:
+            typer.echo(str(e), err=True)
+            raise typer.Exit(2) from None
+        self.name = target
+        self.workspace = workspace or LOCAL_WORKSPACE_ID
+        self.dir = self.platform.workdir("twins", target)
+        self.scene_path = self.dir / "scene.yaml"
+        self.state_path = self.dir / "gates.json"
+        self.station = ensure_station(self.platform.meta, target, self.workspace)
+
+    def twin_record(self):
+        from rplat.schema import Twin
+
+        found = [t for t in self.platform.meta.find(Twin, station_id=self.station.id) if t.workspace_id == self.workspace]
+        return found[0] if found else None
+
+    def load(self):
+        from rplat.twin.gates import GateError, TwinState
+        from rplat.twin.scene import Scene, SceneError
+
+        if not self.scene_path.is_file():
+            typer.echo(f"no twin for {self.name}: run `rplat twin build {self.name}`", err=True)
+            raise typer.Exit(1)
+        try:
+            return Scene.load(self.scene_path), TwinState.load(self.state_path)
+        except (SceneError, GateError, json.JSONDecodeError) as e:
+            typer.echo(str(e), err=True)
+            raise typer.Exit(1) from None
+
+    def sync(self, scene, assessment):
+        """Keep the Twin record in step with the computed level and scene."""
+        from rplat.schema import Twin
+
+        level = assessment.level or "L1"  # the record always states a level; an incomplete scene is reported by status
+        rec = self.twin_record()
+        if rec is None:
+            return self.platform.meta.put(Twin(workspace_id=self.workspace, station_id=self.station.id, fidelity_level=level,
+                                               scene_digest=assessment.scene_digest))
+        if rec.fidelity_level != level or rec.scene_digest != assessment.scene_digest:
+            return self.platform.meta.update(Twin, rec.id, fidelity_level=level, scene_digest=assessment.scene_digest)
+        return rec
+
+
+def _status(t: _Twin) -> dict:
+    from rplat.twin import fidelity as fid
+
+    scene, state = t.load()
+    a = fid.assess(scene, state)
+    rec = t.sync(scene, a)
+    may = fid.may_decide(a.level)
+    return {"station": t.name, "twin_id": rec.id, "level": a.level, "scene_digest": a.scene_digest,
+            "gates_passed": list(a.gates_passed), "stale_gates": list(a.stale_gates),
+            "may_decide": sorted(d for d, ok in may.items() if ok),
+            "may_not_decide": {d: ("real trials" if d in fid.NEEDS_REAL_TRIALS else fid.DECISIONS[d])
+                               for d, ok in may.items() if not ok},
+            "to_reach_next": a.blockers}
+
+
+def _text(s: dict) -> str:
+    lines = [f"twin of {s['station']} ({s['twin_id']}): level {s['level'] or 'none'}",
+             f"scene {s['scene_digest'][:12]}",
+             "gates passed: " + (", ".join(s["gates_passed"]) or "none")]
+    if s["stale_gates"]:
+        lines.append("stale gates (scene changed since): " + ", ".join(s["stale_gates"]))
+    lines.append("may decide: " + (", ".join(s["may_decide"]) or "nothing"))
+    lines.append("may not decide: " + ", ".join(f"{d} (needs {n})" for d, n in sorted(s["may_not_decide"].items())))
+    for lv, lacks in s["to_reach_next"].items():
+        lines.append(f"{lv} needs: " + "; ".join(lacks))
+    return "\n".join(lines)
+
+
+def register(app: typer.Typer) -> None:
+    grp = typer.Typer(help="Twins: scene, fidelity level, evidence gates.", no_args_is_help=True)
+    Target = typer.Argument(..., help=f"Which station: {', '.join(TARGETS)}.")
+    Workspace = typer.Option(None, "--workspace", help="Workspace id (default: the local one).")
+
+    @grp.command("build")
+    def build(ctx: typer.Context, target: str = Target, workspace: str = Workspace,
+              force: bool = typer.Option(False, "--force", help="Replace an existing scene (its gates go stale)."),
+              as_json: bool = JsonOption) -> None:
+        """Write the station's scene with a source on every value and record the twin (L1 until gates say more)."""
+        from rplat.twin.scene import SceneError, scene_from_sim6
+
+        t = _Twin(target, workspace)
+        if t.scene_path.is_file() and not force:
+            typer.echo(f"{t.scene_path} exists; --force replaces it", err=True)
+            raise typer.Exit(1)
+        try:
+            scene = scene_from_sim6()
+        except SceneError as e:
+            typer.echo(str(e), err=True)
+            raise typer.Exit(1) from None
+        scene.save(t.scene_path)
+        s = _status(t)
+        emit({**s, "scene_path": str(t.scene_path), "values": len(scene.values)}, wants_json(ctx, as_json),
+             f"built {t.scene_path} ({len(scene.values)} values)\n" + _text(s))
+
+    @grp.command("status")
+    def status(ctx: typer.Context, target: str = Target, workspace: str = Workspace, as_json: bool = JsonOption) -> None:
+        """Print the twin's level, the gates it passed and what it may decide."""
+        s = _status(_Twin(target, workspace))
+        emit(s, wants_json(ctx, as_json), _text(s))
+
+    @grp.command("gate")
+    def gate(ctx: typer.Context, target: str = Target, name: str = typer.Argument(..., help="geometry, contact or image."),
+             evidence: Path = typer.Option(..., "--evidence", "-e", help="JSON file with the evidence for this gate."),
+             workspace: str = Workspace, as_json: bool = JsonOption) -> None:
+        """Run one gate. Gates run in order; a gate whose predecessors have not passed is refused (exit 1).
+
+        geometry evidence: {"reference": {"geometry.ball.radius_m": 0.02, ...}, "tolerance": 0.002}
+        contact evidence:  {"predicted": [...], "observed": [...], "tolerance": 0.01}
+        image evidence:    {"views": {"overhead": {"sim": "a.png", "real": "b.png"}}, "tolerance": 0.05, "required": [...]}
+        """
+        from rplat.twin import gates
+
+        t = _Twin(target, workspace)
+        scene, state = t.load()
+        try:
+            state.can_run(name, scene.digest())
+            ev = json.loads(evidence.read_text(encoding="utf-8"))
+            if name == "geometry":
+                res = gates.geometry_gate(scene, ev["reference"], ev["tolerance"])
+            elif name == "contact":
+                res = gates.contact_gate(ev["predicted"], ev["observed"], ev["tolerance"])
+            else:
+                import numpy as np
+                from PIL import Image
+
+                pairs = {v: (np.asarray(Image.open(p["sim"]).convert("RGB")), np.asarray(Image.open(p["real"]).convert("RGB")))
+                         for v, p in ev["views"].items()}
+                res = gates.image_gate(pairs, ev["tolerance"], ev.get("required"))
+            state.record(res, scene.digest())
+        except (gates.GateOrderError, gates.GateError, OSError, KeyError, json.JSONDecodeError) as e:
+            typer.echo(f"{type(e).__name__}: {e}" if not isinstance(e, gates.GateOrderError) else str(e), err=True)
+            raise typer.Exit(1) from None
+        state.save(t.state_path)
+        s = _status(t)
+        emit({"gate": res.gate, "passed": res.passed, "metric": res.metric, "value": res.value, "tolerance": res.tolerance,
+              "n": res.n, "status": s}, wants_json(ctx, as_json), res.text() + "\n" + _text(s))
+        if not res.passed:
+            raise typer.Exit(1)
+
+    @grp.command("decide")
+    def decide(ctx: typer.Context, target: str = Target, decision: str = typer.Argument(..., help="What the twin is asked."),
+               workspace: str = Workspace, as_json: bool = JsonOption) -> None:
+        """Say whether this twin may take a decision. Exit 1 when its level is too low (or no twin may take it)."""
+        from rplat.twin import fidelity as fid
+
+        t = _Twin(target, workspace)
+        scene, state = t.load()
+        a = fid.assess(scene, state)
+        try:
+            need = fid.required_level(decision)
+            ok = a.level is not None and fid.LEVELS.index(a.level) >= fid.LEVELS.index(need)
+            why = "" if ok else f"needs {need}; twin is at {a.level_name}. " + "; ".join(a.blockers.get(need, ["a lower level first"]))
+        except fid.VerdictRefused as e:
+            need, ok, why = None, False, str(e)
+        emit({"station": target, "decision": decision, "allowed": ok, "needs": need, "level": a.level, "why": why},
+             wants_json(ctx, as_json), f"{decision}: {'allowed' if ok else 'BLOCKED'} at {a.level_name}" + (f" ({why})" if why else ""))
+        if not ok:
+            raise typer.Exit(1)
+
+    app.add_typer(grp, name="twin")
