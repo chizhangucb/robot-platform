@@ -105,3 +105,49 @@ def test_is_id():
 
 def test_schema_module_exports_id_helpers():
     assert schema.ID_ALPHABET == "0123456789abcdefghjkmnpqrstvwxyz"
+
+
+def test_any_id_field_refuses_an_unknown_prefix():
+    from rplat.schema import Derivation
+    ws = new_id("ws")
+    with pytest.raises(ValidationError):
+        Derivation(workspace_id=ws, operation="trim", source_ids=["zz_" + "0" * 16], output_id=new_id("ds"))
+    with pytest.raises(ValidationError):
+        Derivation(workspace_id=ws, operation="trim", source_ids=[new_id("ds")], output_id="zz_" + "0" * 16)
+    assert not is_id("zz_" + "0" * 16)
+
+
+def test_ids_with_trailing_text_are_refused():
+    ws = new_id("ws")
+    for bad in (ws + "\n", ws + "x", " " + ws):
+        assert not is_id(bad)
+        with pytest.raises(ValidationError):
+            Station(workspace_id=bad, name="bench")
+
+
+def test_derived_id_parts_refuse_nul_and_bad_sequences():
+    with pytest.raises(ValueError, match="NUL"):
+        derived_id("ev", "a\x00b", "c")
+    s = new_id("ses")
+    with pytest.raises(ValueError):
+        event_id(s, "/t", -1)
+    with pytest.raises(ValueError):
+        event_id(s, "/t", True)
+    with pytest.raises(TypeError):
+        event_id(s, "/t", 1.5)
+
+
+def test_events_from_a_raw_file_carry_topic_and_sequence_and_the_derived_id():
+    from rplat.schema import Event
+    ws, s = new_id("ws"), new_id("ses")
+    e = Event(workspace_id=ws, type="episode_start", session_id=s, topic="/session/events", sequence=4)
+    assert e.id == event_id(s, "/session/events", 4)
+    assert Event.model_validate_json(e.model_dump_json()) == e
+    with pytest.raises(ValidationError, match="derived"):
+        Event(workspace_id=ws, id=new_id("ev"), type="x", session_id=s, topic="/session/events", sequence=4)
+    with pytest.raises(ValidationError, match="together"):
+        Event(workspace_id=ws, type="x", session_id=s, topic="/session/events")
+    with pytest.raises(ValidationError, match="session_id"):
+        Event(workspace_id=ws, type="x", topic="/session/events", sequence=1)
+    alert = Event(workspace_id=ws, type="health_failed")
+    assert is_id(alert.id, "ev") and alert.topic is None

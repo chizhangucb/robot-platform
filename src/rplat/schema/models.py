@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Annotated, Any
+from typing import Annotated
 
 from pydantic import Field, model_validator
 
 from rplat.schema.actions import ExecutionSettings
-from rplat.schema.base import Name, Record, Ref, Sha256, WriteOnce
+from rplat.schema.base import FrozenMap, Key, Name, Record, Ref, Sha256, Version, WriteOnce
 from rplat.schema.vocab import ExperimentStatus, JobStatus, PromotionAction, RolloutStatus, RoundDecision
 
 
@@ -16,8 +16,8 @@ class NormStats(WriteOnce):
 
     KIND = "norm_stats"
     dataset_revision_id: Ref("ds")
-    episode_ids: Annotated[list[Ref("ep")], Field(min_length=1)]
-    names: list[Name] = []
+    episode_ids: Annotated[tuple[Ref("ep"), ...], Field(min_length=1)]
+    names: tuple[Name, ...] = ()
     artifact_key: str | None = None
     digest: Sha256
 
@@ -34,18 +34,30 @@ class Checkpoint(Record):
     recipe_id: Ref("rcp") | None = None
     training_job_id: Ref("job") | None = None
     artifact_key: str | None = None
-    metrics: dict[str, float] = {}
+    metrics: FrozenMap(float) = {}  # finite only: a diverged run is a TrainingJob status, not a NaN
 
 
-class Recipe(Record):
-    """A named, configured method for turning data into a checkpoint, on one rung of the ladder."""
+class Recipe(WriteOnce):
+    """One version of a recipe: a named, configured method for turning data into a checkpoint, on one rung.
+
+    Every version is its own write-once record. ``key`` is stable across versions; ``previous_id`` points at the
+    version it replaced.
+    """
 
     KIND = "recipe"
+    key: Key
+    version: Version = 1
+    previous_id: Ref("rcp") | None = None
     name: Name
-    version: Annotated[int, Field(ge=1)] = 1
     rung: Name
     trainer: Name
-    config: dict[str, Any] = {}
+    config: FrozenMap() = {}
+
+    @model_validator(mode="after")
+    def _chain(self) -> "Recipe":
+        if (self.version > 1) != (self.previous_id is not None):
+            raise ValueError("a recipe version after 1 names its previous_id, version 1 has none")
+        return self
 
 
 class TrainingJob(Record):
@@ -54,7 +66,7 @@ class TrainingJob(Record):
     trainer: Name
     compute: str = ""
     recipe_id: Ref("rcp") | None = None
-    recipe: dict[str, Any] = {}
+    recipe: FrozenMap() = {}
     dataset_revision_id: Ref("ds")
     base_checkpoint_id: Ref("ck") | None = None
     status: JobStatus = "queued"  # mutable
@@ -96,18 +108,24 @@ class Rollout(Record):
 
     KIND = "rollout"
     checkpoint_id: Ref("ck")
-    station_ids: Annotated[list[Ref("sta")], Field(min_length=1)]
-    stages: Annotated[list[list[Ref("sta")]], Field(min_length=1)]
+    station_ids: Annotated[tuple[Ref("sta"), ...], Field(min_length=1)]
+    stages: Annotated[tuple[tuple[Ref("sta"), ...], ...], Field(min_length=1)]
     current_stage: Annotated[int, Field(ge=0)] = 0  # mutable
     status: RolloutStatus = "planned"  # mutable
-    guard: dict[str, float] = {}  # such as {"max_intervention_rate": 0.1}
+    guard: FrozenMap(float) = {}  # such as {"max_intervention_rate": 0.1}
 
     @model_validator(mode="after")
     def _stages(self) -> "Rollout":
+        if len(set(self.station_ids)) != len(self.station_ids):
+            raise ValueError("a station is listed twice in the rollout")
+        if any(not stage for stage in self.stages):
+            raise ValueError("a rollout stage is empty")
         if len(self.stages[0]) != 1:
             raise ValueError("the first stage is the canary: exactly one station")
         staged = [s for stage in self.stages for s in stage]
-        if sorted(staged) != sorted(self.station_ids):
+        if len(set(staged)) != len(staged):
+            raise ValueError("a station appears in two stages")
+        if set(staged) != set(self.station_ids):
             raise ValueError("stages must list every station of the rollout exactly once")
         if self.current_stage >= len(self.stages):
             raise ValueError("current_stage is past the last stage")
@@ -125,8 +143,8 @@ class Experiment(Record):
     task_id: Ref("task")
     proposed_by: Ref("mem")
     hypothesis: Name
-    recipe: dict[str, Any] = {}
+    recipe: FrozenMap() = {}
     budget_usd: Annotated[Decimal, Field(ge=0)]
     status: ExperimentStatus = "proposed"  # mutable
-    result: dict[str, Any] = {}  # mutable
-    fence_violations: list[str] = []
+    result: FrozenMap() = {}  # mutable
+    fence_violations: tuple[str, ...] = ()

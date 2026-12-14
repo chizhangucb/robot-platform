@@ -44,5 +44,5 @@ class Role(Record):
     KIND = "role"
     member_id: Ref("mem")
     name: RoleName
-    station_ids: list[Ref("sta")] = []  # stations this grant covers, for starting sessions
+    station_ids: tuple[Ref("sta"), ...] = ()  # stations this grant covers, for starting sessions
     granted_by: Ref("mem")

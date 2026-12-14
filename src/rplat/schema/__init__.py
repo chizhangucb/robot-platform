@@ -4,7 +4,9 @@
 - Every record carries its ``workspace_id`` and is refused without one.
 - Ids per ADR 0009 (``rplat.schema.ids``). Frames follow ADR 0007 and actions ADR 0008.
 - Fixed word lists are checked in Python (``rplat.schema.vocab``), never locked into storage or the JSON schema.
-- Records are immutable once written except fields marked mutable. ``WriteOnce`` records cannot change at all.
+- Nothing changes in place: lists are tuples, mappings are read-only, NaN and infinity are refused.
+- Fields marked mutable change only by validated assignment. ``WriteOnce`` records never change: a change is a
+  new record with a new id (task and recipe versions included).
 """
 from __future__ import annotations
 
@@ -26,9 +28,11 @@ from rplat.schema.data import (
     PolicyLoad,
     Rights,
     Session,
+    Split,
     Stream,
     Takeover,
     Task,
+    assert_disjoint,
     check_derivation,
 )
 from rplat.schema.ids import ID_ALPHABET, PREFIXES, derived_id, event_id, is_id, new_id
@@ -48,6 +52,7 @@ from rplat.schema.stations import Calibration, DeviceBinding, Site, Station, Sta
 from rplat.schema.vocab import (
     CONTROL_SOURCES,
     NON_TRAINING_PHASES,
+    SPLIT_ROLES,
     TAKEOVER_PHASES,
     VALIDITY_FLAGS,
 )
@@ -77,13 +82,13 @@ def all_json_schemas() -> dict[str, dict[str, Any]]:
 
 __all__ = [
     "ALL_RECORDS", "FRAME_MODELS", "ID_ALPHABET", "PREFIXES",
-    "CONTROL_SOURCES", "NON_TRAINING_PHASES", "TAKEOVER_PHASES", "VALIDITY_FLAGS",
+    "CONTROL_SOURCES", "NON_TRAINING_PHASES", "SPLIT_ROLES", "TAKEOVER_PHASES", "VALIDITY_FLAGS",
     "Model", "Record", "Ref", "Scoped", "WriteOnce",
     "ActionChunk", "ActionPart", "ActionSpec", "Calibration", "CheckException", "Checkpoint", "Comparison",
     "CostEntry", "DatasetRevision", "Derivation", "DeviceBinding", "Episode", "Event", "ExecutionSettings",
     "Experiment", "FeatureStatus", "Frame", "HeldOutSet", "InitialCondition", "Judge", "Member", "NormStats",
     "ObservationPart", "ObservationRef", "PolicyCall", "PolicyLoad", "Promotion", "Proof", "Recipe", "Rights",
-    "Role", "Rollout", "Round", "Session", "Site", "StartToken", "Station", "StationSnapshot", "Stream",
+    "Role", "Rollout", "Round", "Session", "Site", "Split", "StartToken", "Station", "StationSnapshot", "Stream",
     "Takeover", "Task", "Template", "TrainingJob", "Trial", "TrialPlan", "TrialSpec", "Twin", "Workspace",
-    "all_json_schemas", "check_derivation", "derived_id", "event_id", "is_id", "json_schema", "new_id", "now",
+    "all_json_schemas", "assert_disjoint", "check_derivation", "derived_id", "event_id", "is_id", "json_schema", "new_id", "now",
 ]

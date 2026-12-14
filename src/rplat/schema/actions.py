@@ -3,22 +3,22 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Annotated, Any
+from typing import Annotated
 
 from pydantic import Field, model_validator
 
-from rplat.schema.base import Model, Name, Ref, Sha256
+from rplat.schema.base import DeviceRole, FrozenMap, Model, Name, Ref, Sha256
 from rplat.schema.vocab import ROTATION_WIDTHS, ActionReference, ActionSpace, RotationForm
 
 
 class ActionPart(Model):
     """Consecutive components that drive one arm in one space."""
 
-    arm: Name  # device role from the station snapshot
+    arm: DeviceRole  # device role from the station snapshot
     space: ActionSpace
     reference: ActionReference  # delta: from the observed state the chunk was conditioned on
     units: Name
-    components: Annotated[list[Name], Field(min_length=1)]  # bare names, in column order
+    components: Annotated[tuple[Name, ...], Field(min_length=1)]  # bare names, in column order
     rotation_form: RotationForm | None = None  # ee_pose only
     frame: str | None = None  # ee_pose only, a named frame from the snapshot, such as follower_left/base
 
@@ -36,15 +36,15 @@ class ActionPart(Model):
                 )
         elif self.rotation_form is not None or self.frame is not None:
             raise ValueError("rotation_form and frame belong to ee_pose parts only")
-        if "/" in self.arm or any("/" in c for c in self.components):
-            raise ValueError("arm and component names are bare; the spec joins them as <role>/<name>")
+        if any("/" in c for c in self.components):
+            raise ValueError("component names are bare; the spec joins them as <role>/<name>")
         return self
 
 
 class ActionSpec(Model):
     """A policy's statement of what its actions mean: one named component per column."""
 
-    parts: Annotated[list[ActionPart], Field(min_length=1)]
+    parts: Annotated[tuple[ActionPart, ...], Field(min_length=1)]
 
     @model_validator(mode="after")
     def _unique(self) -> "ActionSpec":
@@ -68,8 +68,13 @@ class ActionSpec(Model):
         return list(dict.fromkeys(p.arm for p in self.parts))
 
     def canonical_json(self) -> str:
-        """Sorted keys, no spaces, UTF-8: the exact bytes the sha256 is taken over (ADR 0007)."""
-        return json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        """Sorted keys, no spaces, UTF-8: the exact bytes the sha256 is taken over (ADR 0007).
+
+        Fields left at their default or null are left out, so adding an optional field later does not change the
+        hash of any spec written before it.
+        """
+        body = self.model_dump(mode="json", exclude_none=True, exclude_defaults=True)
+        return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
     def sha256(self) -> str:
         return hashlib.sha256(self.canonical_json().encode("utf-8")).hexdigest()
@@ -78,18 +83,20 @@ class ActionSpec(Model):
 class ActionChunk(Model):
     """The next few actions from one policy call: ``horizon`` rows of ``len(names)`` values, row major."""
 
-    names: Annotated[list[Name], Field(min_length=1)]
+    names: Annotated[tuple[Name, ...], Field(min_length=1)]
     horizon: Annotated[int, Field(ge=1)]
     dt: Annotated[float, Field(gt=0)]  # seconds between rows
-    data: list[float]
+    data: tuple[float, ...]
 
     @model_validator(mode="after")
     def _shape(self) -> "ActionChunk":
+        if len(set(self.names)) != len(self.names):
+            raise ValueError("duplicate action component name in chunk")
         if len(self.data) != self.horizon * len(self.names):
             raise ValueError(f"data has {len(self.data)} values, horizon x names is {self.horizon * len(self.names)}")
         return self
 
-    def row(self, i: int) -> list[float]:
+    def row(self, i: int) -> tuple[float, ...]:
         w = len(self.names)
         return self.data[i * w:(i + 1) * w]
 
@@ -99,8 +106,8 @@ class ObservationPart(Model):
 
     key: Name  # our name, such as cam_top or follower_left/joint_states
     kind: Name  # image, joint_state, language, ... (open: new sensor kinds need no change here)
-    role: str | None = None  # device role from the snapshot, when it comes from a device
-    shape: list[int] = []
+    role: DeviceRole | None = None  # device role from the snapshot, when it comes from a device
+    shape: tuple[Annotated[int, Field(ge=0)], ...] = ()
 
 
 class ExecutionSettings(Model):
@@ -108,14 +115,14 @@ class ExecutionSettings(Model):
 
     action_spec: ActionSpec
     action_spec_sha256: Sha256
-    observation_spec: Annotated[list[ObservationPart], Field(min_length=1)]
+    observation_spec: Annotated[tuple[ObservationPart, ...], Field(min_length=1)]
     horizon: Annotated[int, Field(ge=1)]
     steps_per_call: Annotated[int, Field(ge=1)]
     dt: Annotated[float, Field(gt=0)]
     norm_stats_id: Ref("ns")
-    key_map: dict[str, str]  # our component or observation name -> the policy's own key
+    key_map: FrozenMap(str)  # our component or observation name -> the policy's own key
     server_version: str | None = None  # remote policies: the openpi commit or GR00T tag it was built for
-    extra: dict[str, Any] = {}  # ensembling, blending and other adapter settings
+    extra: FrozenMap() = {}  # ensembling, blending and other adapter settings
 
     @model_validator(mode="after")
     def _consistent(self) -> "ExecutionSettings":

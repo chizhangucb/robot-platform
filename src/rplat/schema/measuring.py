@@ -1,11 +1,11 @@
 """Measuring: judge, trial plan, trial, comparison."""
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated
 
 from pydantic import Field, model_validator
 
-from rplat.schema.base import Model, Name, Record, Ref, WriteOnce
+from rplat.schema.base import FrozenMap, Model, Name, Record, Ref, Version, WriteOnce
 from rplat.schema.data import InitialCondition
 from rplat.schema.vocab import ComparisonDecision, JudgeKind
 
@@ -19,7 +19,7 @@ class Judge(Record):
     name: Name
     kind: JudgeKind
     adapter: str = ""
-    config: dict[str, Any] = {}
+    config: FrozenMap() = {}
     validated: bool = False
     validation_evidence: str = ""  # comparison against human labels, when validated
 
@@ -37,9 +37,9 @@ class TrialPlan(WriteOnce):
 
     KIND = "trial_plan"
     task_id: Ref("task")
-    task_version: Annotated[int, Field(ge=1)]
-    checkpoint_ids: Annotated[list[Ref("ck")], Field(min_length=1)]
-    trials: Annotated[list[TrialSpec], Field(min_length=1)]
+    task_version: Version
+    checkpoint_ids: Annotated[tuple[Ref("ck"), ...], Field(min_length=1)]
+    trials: Annotated[tuple[TrialSpec, ...], Field(min_length=1)]
     judge_id: Ref("jdg") | None = None
     sequential: bool = True  # early stop allowed
     alpha: Probability = 0.05
@@ -72,7 +72,7 @@ class Trial(Record):
     judge_id: Ref("jdg") | None = None
     cycle_time_s: Annotated[float, Field(ge=0)] | None = None
     interventions: Annotated[int, Field(ge=0)] = 0
-    exception_ids: list[Ref("exc")] = []  # a skipped check excludes it from clean comparisons
+    exception_ids: tuple[Ref("exc"), ...] = ()  # a skipped check excludes it from clean comparisons
 
 
 class Comparison(Record):
@@ -92,7 +92,7 @@ class Comparison(Record):
     decision: ComparisonDecision
     exploratory: bool = False  # under-powered
     snapshot_digest_ok: bool = True
-    excluded_trial_ids: list[Ref("tr")] = []
+    excluded_trial_ids: tuple[Ref("tr"), ...] = ()
 
     @model_validator(mode="after")
     def _interval(self) -> "Comparison":

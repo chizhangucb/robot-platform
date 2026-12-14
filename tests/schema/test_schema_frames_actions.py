@@ -157,7 +157,7 @@ def test_duplicate_component_names_are_refused():
 def test_action_chunk_shape_is_checked():
     s = so101_spec()
     c = ActionChunk(names=s.names, horizon=2, dt=1 / 30, data=[0.0] * 12)
-    assert c.row(1) == [0.0] * 6
+    assert c.row(1) == (0.0,) * 6
     with pytest.raises(ValidationError, match="horizon"):
         ActionChunk(names=s.names, horizon=2, dt=1 / 30, data=[0.0] * 11)
     with pytest.raises(ValidationError):
@@ -191,3 +191,51 @@ def test_session_lists_policy_loads_with_norm_stats_and_inference_config():
             ses.policy_loads[0].model_dump() | {"action_spec_sha256": "0" * 64}]})
     with pytest.raises(ValidationError, match="session mode"):
         Session.model_validate(ses.model_dump() | {"mode": "play"})
+
+
+# ---- review round 1 ----
+
+
+def test_frame_times_are_ordered():
+    with pytest.raises(ValidationError, match="publish_time_ns"):
+        frame(log_time_ns=10, publish_time_ns=9)
+    with pytest.raises(ValidationError, match="write_time_ns"):
+        frame(log_time_ns=10, publish_time_ns=12, write_time_ns=11)
+    with pytest.raises(ValidationError, match="applied_time_ns"):
+        frame(log_time_ns=10, publish_time_ns=10, applied=[0.0, 0.1], applied_time_ns=9)
+    frame(log_time_ns=10, publish_time_ns=10, write_time_ns=10, applied=[0.0, 0.1], applied_time_ns=10)
+
+
+def test_roles_cannot_contain_a_slash():
+    with pytest.raises(ValidationError):
+        frame(arm="a/b")
+    with pytest.raises(ValidationError):
+        ActionPart(arm="a/b", space="joint_position", reference="absolute", units="rad", components=["j"])
+
+
+def test_action_chunk_refuses_duplicate_names():
+    with pytest.raises(ValidationError, match="duplicate"):
+        ActionChunk(names=["a/x", "a/x"], horizon=1, dt=0.01, data=[0.0, 0.0])
+
+
+PINNED_JSON = (
+    '{"parts":[{"arm":"follower_left","components":["shoulder_pan","shoulder_lift","elbow_flex","wrist_flex",'
+    '"wrist_roll"],"reference":"absolute","space":"joint_position","units":"rad"},{"arm":"follower_left",'
+    '"components":["gripper"],"reference":"absolute","space":"gripper","units":"normalized"}]}'
+)
+PINNED_SHA256 = "14e62f4257ba586895e0ba162ef7168bc037490beeba229d9adc2fd6c86e0df2"
+
+
+def test_action_spec_hash_is_pinned():
+    """Changing this hash breaks every session file and checkpoint written before. Do not update it lightly."""
+    s = so101_spec()
+    assert s.canonical_json() == PINNED_JSON
+    assert hashlib.sha256(PINNED_JSON.encode("utf-8")).hexdigest() == PINNED_SHA256
+    assert s.sha256() == PINNED_SHA256
+
+
+def test_canonical_json_leaves_out_unset_and_null_fields():
+    text = so101_spec().canonical_json()
+    assert "rotation_form" not in text and "frame" not in text and "null" not in text
+    explicit = ActionSpec(parts=[p.model_dump() | {"rotation_form": None, "frame": None} for p in so101_spec().parts])
+    assert explicit.sha256() == PINNED_SHA256

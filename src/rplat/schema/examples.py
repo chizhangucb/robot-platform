@@ -46,7 +46,6 @@ from rplat.schema import (
     TrialPlan,
     Twin,
     Workspace,
-    event_id,
     new_id,
 )
 
@@ -97,13 +96,12 @@ def one_of_each() -> list[Record]:
                         reference_image="refs/cam_top.jpg")
     tpl = Template(**w, name="so101 cell", devices=[arm, cam])
     station = Station(**w, name="bench 1", site_id=site.id, template_id=tpl.id)
-    snap0 = StationSnapshot(**w, station_id=station.id, version=1, devices=[arm, cam], digest="0" * 64)
-    snap = StationSnapshot(**w, station_id=station.id, version=1, devices=[arm, cam], digest=snap0.content_digest())
+    snap = StationSnapshot(**w, station_id=station.id, version=1, devices=[arm, cam])
     role = Role(**w, member_id=admin.id, name="operator", station_ids=[station.id], granted_by=admin.id)
     twin = Twin(**w, station_id=station.id, snapshot_id=snap.id, fidelity_level="L1")
     judge = Judge(**w, name="ball in tray", kind="rule", adapter="rule")
-    task = Task(**w, name="ball_into_tray", instruction="put the ball in the tray",
-                success_criteria="ball rests in the tray", judge_id=judge.id, station_ids=[station.id])
+    task = Task(**w, key="ball_into_tray", name="ball into tray", instruction="put the ball in the tray",
+                success_criteria="ball rests in the tray", judge_id=judge.id)
     es = example_execution_settings()
     ck = Checkpoint(**w, task_id=task.id, policy_adapter="act", execution=es)
     ck2 = Checkpoint(**w, task_id=task.id, policy_adapter="act", execution=es, parent_id=ck.id)
@@ -129,7 +127,7 @@ def one_of_each() -> list[Record]:
     stream = Stream(**w, session_id=session.id, topic="/arm/follower_left/joint_states",
                     schema_name="sensor_msgs/msg/JointState", kind="joint_states", role="follower_left",
                     names=SO101_JOINTS, nominal_hz=30.0, message_count=270)
-    event = Event(**w, id=event_id(session.id, "/session/events", 0), type="episode_start", session_id=session.id,
+    event = Event(**w, type="episode_start", session_id=session.id, topic="/session/events", sequence=0,
                   episode_id=ep.id, station_id=station.id, log_time_ns=T0, data={"task_id": task.id})
     tko = Takeover(**w, session_id=session.id, episode_id=ep.id, arm="follower_left", member_id=admin.id,
                    start_time_ns=T0 + 1_000, end_time_ns=T0 + 2_000_000_000)
@@ -139,11 +137,12 @@ def one_of_each() -> list[Record]:
                     observations=[{"topic": "/arm/follower_left/joint_states", "log_time_ns": T0, "sequence": 0}])
     ho = HeldOutSet(**w, name="eval placements", task_id=task.id, initial_conditions=[ic], locked_by=admin.id)
     ds = DatasetRevision(**w, name="r1", task_id=task.id, task_version=1, episode_ids=[ep.id],
-                         split={"train": [ep.id]}, held_out_set_id=ho.id)
+                         splits=[{"name": "train", "role": "train", "episode_ids": [ep.id]}], held_out_set_id=ho.id)
     ds2 = DatasetRevision(**w, name="r1 trimmed", task_id=task.id, episode_ids=[ep.id], parent_id=ds.id)
     drv = Derivation(**w, operation="trim_idle", params={"idle_s": 1.0}, source_ids=[ds.id], output_id=ds2.id)
     ns = NormStats(**w, dataset_revision_id=ds.id, episode_ids=[ep.id], names=SO101_JOINTS, digest="b" * 64)
-    recipe = Recipe(**w, name="act baseline", rung="act", trainer="lerobot", config={"steps": 20_000})
+    recipe = Recipe(**w, key="act_baseline", name="act baseline", rung="act", trainer="lerobot",
+                    config={"steps": 20_000})
     job = TrainingJob(**w, task_id=task.id, trainer="lerobot", compute="local", recipe_id=recipe.id,
                       dataset_revision_id=ds.id, requested_by=agent.id)
     trial = Trial(**w, plan_id=plan.id, index=0, checkpoint_id=ck.id, station_id=station.id, episode_id=ep.id,

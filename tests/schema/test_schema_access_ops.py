@@ -93,3 +93,17 @@ def test_trial_plan_is_frozen_and_trials_use_its_checkpoints():
     with pytest.raises(ValidationError, match="checkpoint"):
         TrialPlan(workspace_id=WS, task_id=new_id("task"), task_version=1, checkpoint_ids=ck,
                   trials=[{"index": 0, "checkpoint_id": new_id("ck"), "station_id": sta, "pair": 0}])
+
+
+def test_rollout_stage_rules():
+    from rplat.schema import Rollout
+    a, b, ck = new_id("sta"), new_id("sta"), new_id("ck")
+    ok = Rollout(workspace_id=WS, checkpoint_id=ck, station_ids=[a, b], stages=[[a], [b]])
+    assert ok.canary == a
+    for label, kw in [("twice", dict(station_ids=[a, a], stages=[[a], [a]])),
+                      ("two stages", dict(station_ids=[a, b], stages=[[a], [b, a]])),
+                      ("empty", dict(station_ids=[a, b], stages=[[a], [], [b]])),
+                      ("canary", dict(station_ids=[a, b], stages=[[a, b]])),
+                      ("every station", dict(station_ids=[a, b], stages=[[a]]))]:
+        with pytest.raises(ValidationError):
+            Rollout(workspace_id=WS, checkpoint_id=ck, **kw)

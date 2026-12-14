@@ -35,6 +35,7 @@ SESSION_MODES = frozenset({"teleop", "autonomous", "dagger", "watch", "trial", "
 EPISODE_SOURCES = frozenset({"real", "sim", "generated"})
 END_REASONS = frozenset({"finished", "aborted", "stop_latch"})
 OUTCOMES = frozenset({"success", "failure", "unknown"})
+SPLIT_ROLES = frozenset({"train", "eval"})  # eval: scoring only, never trains
 
 # actions (ADR 0008)
 ACTION_SPACES = frozenset({"joint_position", "joint_velocity", "ee_pose", "gripper"})
@@ -58,7 +59,7 @@ COMPARISON_DECISIONS = frozenset({"candidate_better", "no_difference", "candidat
 ROUND_DECISIONS = frozenset({"continue", "climb", "stop", "pause"})
 PROMOTION_ACTIONS = frozenset({"promote", "rollback"})
 ROLLOUT_STATUSES = frozenset({"planned", "in_progress", "done", "rolled_back", "halted"})
-JOB_STATUSES = frozenset({"queued", "running", "succeeded", "failed", "cancelled"})
+JOB_STATUSES = frozenset({"queued", "running", "succeeded", "failed", "diverged", "cancelled"})
 EXPERIMENT_STATUSES = frozenset({"proposed", "approved", "running", "done", "rejected", "blocked"})
 SEVERITIES = frozenset({"info", "warn", "error", "critical"})
 COST_KINDS = frozenset({"estimate", "actual"})
@@ -77,16 +78,16 @@ def one_of(what: str, words: frozenset[str]):
 
 
 def all_of(what: str, words: frozenset[str]):
-    """A ``list[str]`` whose items must each be one of ``words``. Order kept, duplicates removed."""
+    """A tuple of strings that must each be one of ``words``. Order kept, duplicates removed."""
     allowed = ", ".join(sorted(words))
 
-    def check(v: list[str]) -> list[str]:
+    def check(v: tuple[str, ...]) -> tuple[str, ...]:
         bad = [w for w in v if w not in words]
         if bad:
             raise ValueError(f"unknown {what} {bad[0]!r}, expected any of: {allowed}")
-        return list(dict.fromkeys(v))
+        return tuple(dict.fromkeys(v))
 
-    return Annotated[list[str], AfterValidator(check)]
+    return Annotated[tuple[str, ...], AfterValidator(check)]
 
 
 ControlSource = one_of("control source", CONTROL_SOURCES)
@@ -97,6 +98,7 @@ SessionMode = one_of("session mode", SESSION_MODES)
 EpisodeSource = one_of("episode source", EPISODE_SOURCES)
 EndReason = one_of("end reason", END_REASONS)
 Outcome = one_of("outcome", OUTCOMES)
+SplitRole = one_of("split role", SPLIT_ROLES)
 ActionSpace = one_of("action space", ACTION_SPACES)
 ActionReference = one_of("action reference", ACTION_REFERENCES)
 RotationForm = one_of("rotation form", ROTATION_FORMS)

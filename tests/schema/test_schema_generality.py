@@ -27,7 +27,7 @@ def arm(role, joints):
 @pytest.mark.parametrize("hz", [1.0, 7.5, 15, 29.97, 30, 50, 200, 1000])
 def test_any_rate(hz):
     snap = StationSnapshot(workspace_id=WS, station_id=new_id("sta"), version=1, devices=[arm("a", 6)],
-                           control_hz=hz, digest="0" * 64)
+                           control_hz=hz)
     st = Stream(workspace_id=WS, session_id=new_id("ses"), topic="/camera/cam_top/image/compressed",
                 schema_name="foxglove.CompressedImage", kind="camera", role="cam_top", nominal_hz=hz)
     assert snap.control_hz == hz and st.nominal_hz == hz
@@ -35,8 +35,7 @@ def test_any_rate(hz):
 
 @pytest.mark.parametrize("joints", [1, 2, 5, 6, 7, 14, 30])
 def test_any_joint_count(joints):
-    snap = StationSnapshot(workspace_id=WS, station_id=new_id("sta"), version=1, devices=[arm("a", joints)],
-                           digest="0" * 64)
+    snap = StationSnapshot(workspace_id=WS, station_id=new_id("sta"), version=1, devices=[arm("a", joints)])
     spec = ActionSpec(parts=[ActionPart(arm="a", space="joint_position", reference="absolute", units="rad",
                                         components=snap.devices[0].joint_names)])
     f = Frame(workspace_id=WS, session_id=new_id("ses"), arm="a", step=0, log_time_ns=1, publish_time_ns=1,
@@ -46,7 +45,7 @@ def test_any_joint_count(joints):
 
 
 def test_several_arms_per_station_with_one_under_takeover():
-    snap = StationSnapshot(workspace_id=WS, station_id=new_id("sta"), version=1, digest="0" * 64,
+    snap = StationSnapshot(workspace_id=WS, station_id=new_id("sta"), version=1,
                            devices=[arm("follower_left", 6), arm("follower_right", 7),
                                     DeviceBinding(role="cam_top", kind="camera", adapter="sim", serial="c1")])
     assert snap.arm_roles == ["follower_left", "follower_right"]
@@ -66,8 +65,7 @@ def test_several_arms_per_station_with_one_under_takeover():
 
 def test_duplicate_device_roles_are_refused():
     with pytest.raises(ValueError, match="role"):
-        StationSnapshot(workspace_id=WS, station_id=new_id("sta"), version=1, digest="0" * 64,
-                        devices=[arm("a", 6), arm("a", 6)])
+        StationSnapshot(workspace_id=WS, station_id=new_id("sta"), version=1, devices=[arm("a", 6), arm("a", 6)])
 
 
 def test_arm_without_joint_names_is_refused():
@@ -76,7 +74,7 @@ def test_arm_without_joint_names_is_refused():
 
 
 def test_several_stations_per_task():
-    task = Task(workspace_id=WS, name="ball_into_tray", version=1, instruction="put the ball in the tray",
+    task = Task(workspace_id=WS, key="ball_into_tray", name="ball into tray", instruction="put the ball in the tray",
                 success_criteria="ball in tray")
     stations = [new_id("sta"), new_id("sta"), new_id("sta")]
     sessions = [Session(workspace_id=WS, station_id=s, snapshot_id=new_id("snap"), snapshot_digest="0" * 64,
@@ -91,3 +89,27 @@ def test_several_stations_per_task():
     assert {t.station_id for t in plan.trials} == set(stations)
     tr = Trial(workspace_id=WS, plan_id=plan.id, index=0, checkpoint_id=ck[0], station_id=stations[0])
     assert tr.station_id in stations
+
+
+def test_snapshot_digest_must_match_its_content():
+    snap = StationSnapshot(workspace_id=WS, station_id=new_id("sta"), version=1, devices=[arm("a", 6)])
+    assert snap.digest == snap.content_digest()
+    assert StationSnapshot.model_validate_json(snap.model_dump_json()) == snap
+    with pytest.raises(ValueError, match="digest"):
+        StationSnapshot(workspace_id=WS, station_id=snap.station_id, version=1, devices=[arm("a", 6)],
+                        digest="0" * 64)
+    with pytest.raises(ValueError, match="digest"):
+        StationSnapshot.model_validate(snap.model_dump() | {"control_hz": 60.0})
+
+
+def test_device_roles_and_joint_names_cannot_contain_a_slash():
+    with pytest.raises(ValueError):
+        arm("follower/left", 6)
+    with pytest.raises(ValueError, match="bare"):
+        DeviceBinding(role="a", kind="arm", adapter="sim", serial="x", joint_names=["j/0"],
+                      command_space="joint_position")
+
+
+def test_only_arms_have_a_command_space():
+    with pytest.raises(ValueError, match="command_space"):
+        DeviceBinding(role="cam", kind="camera", adapter="uvc", serial="c", command_space="joint_position")

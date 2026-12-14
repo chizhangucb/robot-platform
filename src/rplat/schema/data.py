@@ -8,10 +8,26 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Annotated, Any, ClassVar
 
-from pydantic import Field, model_validator
+from pydantic import ConfigDict, Field, model_validator
 
 from rplat.schema.actions import ActionSpec
-from rplat.schema.base import AnyId, Model, Name, Record, Ref, Scoped, Sha256, TimeNs, WriteOnce, now
+from rplat.schema.base import (
+    AnyId,
+    DeviceRole,
+    FrozenMap,
+    Key,
+    Model,
+    Name,
+    Record,
+    Ref,
+    Scoped,
+    Sha256,
+    TimeNs,
+    Version,
+    WriteOnce,
+    now,
+)
+from rplat.schema.ids import event_id, new_id
 from rplat.schema.vocab import (
     NON_TRAINING_PHASES,
     ControlSource,
@@ -21,36 +37,48 @@ from rplat.schema.vocab import (
     Outcome,
     SessionMode,
     Severity,
+    SplitRole,
     TakeoverPhase,
     ValidityFlags,
 )
 
-Version = Annotated[int, Field(ge=1)]
+Pose = tuple[float, ...]
 
 
 class InitialCondition(Model):
     """The starting arrangement of the scene for one attempt. Poses are meters plus quat_wxyz."""
 
-    objects: dict[str, list[float]] = {}  # name -> [x, y, z] or [x, y, z, qw, qx, qy, qz]
+    objects: FrozenMap(Pose) = {}  # name -> [x, y, z] or [x, y, z, qw, qx, qy, qz]
     sku: str | None = None
     lighting: str | None = None
-    arm_start: dict[str, list[float]] = {}  # arm role -> joint positions
+    arm_start: FrozenMap(Pose) = {}  # arm role -> joint positions
     seed: int | None = None  # sim seed
-    tags: list[str] = []
+    tags: tuple[str, ...] = ()
 
 
-class Task(Record):
-    """A named job with its success rule. Versioned: a change is a new version, ``(id, version)`` names one."""
+class Task(WriteOnce):
+    """One version of a task: a named job with its success rule.
+
+    Every version is its own write-once record with its own id. ``key`` is stable across versions, so
+    ``(workspace_id, key, version)`` names one, and ``previous_id`` points at the version it replaced.
+    """
 
     KIND = "task"
-    name: Name
+    key: Key
     version: Version = 1
+    previous_id: Ref("task") | None = None
+    name: Name
     instruction: str = ""
     success_criteria: Name
     judge_id: Ref("jdg") | None = None
-    station_ids: list[Ref("sta")] = []  # any number of stations
-    variations: list[str] = []
+    variations: tuple[str, ...] = ()
     takt_s: Annotated[float, Field(gt=0)] | None = None
+
+    @model_validator(mode="after")
+    def _chain(self) -> "Task":
+        if (self.version > 1) != (self.previous_id is not None):
+            raise ValueError("a task version after 1 names its previous_id, version 1 has none")
+        return self
 
 
 # ---------------------------------------------------------------- sessions
@@ -61,7 +89,7 @@ class PolicyLoad(Model):
 
     checkpoint_id: Ref("ck")
     norm_stats_id: Ref("ns")
-    inference_config: dict[str, Any] = {}
+    inference_config: FrozenMap() = {}
     action_spec: ActionSpec
     action_spec_sha256: Sha256
     log_time_ns: TimeNs
@@ -89,7 +117,7 @@ class Session(Record):
     planner_version: str = ""
     tool_server_version: str = ""
     # from policy_load events
-    policy_loads: list[PolicyLoad] = []
+    policy_loads: tuple[PolicyLoad, ...] = ()
     # raw file, index only
     started_at_ns: TimeNs | None = None
     ended_at_ns: TimeNs | None = None  # mutable
@@ -108,7 +136,7 @@ class Rights(Model):
     owner: str | None = None
     license: str | None = None
     consent: str | None = None
-    restrictions: list[str] = []
+    restrictions: tuple[str, ...] = ()
 
 
 class Episode(Record):
@@ -119,7 +147,7 @@ class Episode(Record):
     station_id: Ref("sta")
     index: Annotated[int, Field(ge=0)]
     # from the episode_start and episode_end events
-    task_id: Ref("task") | None = None
+    task_id: Ref("task") | None = None  # the task version's own id
     task_version: Version | None = None
     trial_plan_id: Ref("tp") | None = None
     trial_index: Annotated[int, Field(ge=0)] | None = None
@@ -129,16 +157,16 @@ class Episode(Record):
     start_time_ns: TimeNs | None = None
     end_time_ns: TimeNs | None = None
     end_reason: EndReason | None = None
-    arms: list[Name] = []
+    arms: tuple[DeviceRole, ...] = ()
     num_frames: Annotated[int, Field(ge=0)] = 0
     # index only: decided or corrected after capture
     outcome: Outcome = "unknown"
     judge_id: Ref("jdg") | None = None
     failure_label: str | None = None
-    labels: list[str] = []
-    validity_flags: ValidityFlags = []
+    labels: tuple[str, ...] = ()
+    validity_flags: ValidityFlags = ()
     rights: Rights = Field(default_factory=Rights)
-    allowed_exports: list[Name] = []  # empty: no export allowed
+    allowed_exports: tuple[Name, ...] = ()  # empty: no export allowed
     derived_from: Ref("ep") | None = None
     data_key: str | None = None  # derived training cache
 
@@ -150,32 +178,47 @@ class Episode(Record):
             raise ValueError("trial_index needs a trial_plan_id")
         if None not in (self.start_time_ns, self.end_time_ns) and self.end_time_ns < self.start_time_ns:
             raise ValueError("end_time_ns is before start_time_ns")
+        if self.derived_from == self.id:
+            raise ValueError("an episode cannot be derived from itself")
         return self
 
     def derive(self, **changes: Any) -> "Episode":
-        """A new episode made from this one. It keeps every validity flag; a change can only add flags."""
+        """A new episode made from this one, in the same workspace, with a new id.
+
+        It keeps every validity flag; a change can only add flags.
+        """
+        for fixed in ("id", "derived_from", "created_at"):
+            if fixed in changes:
+                raise ValueError(f"a derivation sets {fixed} itself")
+        if changes.get("workspace_id", self.workspace_id) != self.workspace_id:
+            raise ValueError("a derivation stays in its source's workspace")
         flags = changes.pop("validity_flags", None)
         if flags is not None:
             _no_dropped_flags(self, flags)
-        merged = list(dict.fromkeys([*self.validity_flags, *(flags or [])]))
+        merged = tuple(dict.fromkeys([*self.validity_flags, *(flags or ())]))
         body = self.model_dump(exclude={"id", "created_at"})
-        body.update(changes, derived_from=self.id, validity_flags=merged, created_at=now())
+        body.update(changes, id=new_id("ep"), derived_from=self.id, validity_flags=merged, created_at=now())
         return Episode.model_validate(body)
 
 
 def _no_dropped_flags(src: Episode, flags: Iterable[str]) -> None:
-    missing = [f for f in src.validity_flags if f not in set(flags)]
+    kept = set(flags)
+    missing = [f for f in src.validity_flags if f not in kept]
     if missing:
         raise ValueError(f"a derivation cannot drop validity flags {missing} of episode {src.id}")
 
 
 def check_derivation(sources: Iterable[Episode], outputs: Iterable[Episode]) -> None:
-    """Refuse a derivation whose output episodes lost a validity flag of their source."""
+    """Refuse a derivation whose output episodes lost a validity flag, left the workspace or reused an id."""
     by_id = {e.id: e for e in sources}
     for out in outputs:
         src = by_id.get(out.derived_from or "")
         if src is None:
             raise ValueError(f"episode {out.id} does not name a source episode of this derivation")
+        if out.id in by_id:
+            raise ValueError(f"derived episode reuses source id {out.id}")
+        if out.workspace_id != src.workspace_id:
+            raise ValueError(f"episode {out.id} left the workspace of its source {src.id}")
         _no_dropped_flags(src, out.validity_flags)
 
 
@@ -184,31 +227,39 @@ class Frame(Scoped):
 
     Identified by session, arm and step (in the raw file: the control step topic plus ``sequence``), so frames
     carry no id of their own. Times are ns on the station clock: ``log_time_ns`` is capture (when the step was
-    issued), ``publish_time_ns`` receive, ``write_time_ns`` from the chunk's ``WriteTimes`` record.
+    issued), ``publish_time_ns`` receive, ``write_time_ns`` from the chunk's ``WriteTimes`` record, and
+    ``applied_time_ns`` when System 0 passed the applied action through the write boundary.
     """
 
+    model_config = ConfigDict(frozen=True)
     KIND: ClassVar[str] = "frame"
     session_id: Ref("ses")
     episode_id: Ref("ep") | None = None
-    arm: Name
+    arm: DeviceRole
     step: Annotated[int, Field(ge=0)]
     sequence: Annotated[int, Field(ge=0)] | None = None
     log_time_ns: TimeNs
     publish_time_ns: TimeNs
     write_time_ns: TimeNs | None = None
     applied_time_ns: TimeNs | None = None
-    commanded: Annotated[list[float], Field(min_length=1)]
-    applied: list[float] | None = None
+    commanded: Annotated[tuple[float, ...], Field(min_length=1)]
+    applied: tuple[float, ...] | None = None
     control_source: ControlSource
     takeover_phase: TakeoverPhase
     policy_call_id: Ref("pc") | None = None
     chunk_offset: Annotated[int, Field(ge=0)] | None = None
-    flags: FrameFlags = []
+    flags: FrameFlags = ()
 
     @model_validator(mode="after")
     def _consistent(self) -> "Frame":
+        if self.publish_time_ns < self.log_time_ns:
+            raise ValueError("publish_time_ns (receive) is before log_time_ns (capture)")
+        if self.write_time_ns is not None and self.write_time_ns < self.publish_time_ns:
+            raise ValueError("write_time_ns is before publish_time_ns (receive)")
         if (self.applied is None) != (self.applied_time_ns is None):
             raise ValueError("applied and applied_time_ns come together")
+        if self.applied_time_ns is not None and self.applied_time_ns < self.log_time_ns:
+            raise ValueError("applied_time_ns is before the step was commanded (log_time_ns)")
         if self.applied is not None and len(self.applied) != len(self.commanded):
             raise ValueError(f"applied has {len(self.applied)} values, commanded has {len(self.commanded)}")
         if self.control_source == "policy" and self.policy_call_id is None:
@@ -232,8 +283,8 @@ class Stream(Record):
     topic: Name
     schema_name: Name
     kind: Name  # joint_states, action_commanded, action_applied, control_step, camera, ... (open)
-    role: str | None = None
-    names: list[Name] = []  # joint or component names, in message order
+    role: DeviceRole | None = None
+    names: tuple[Name, ...] = ()  # joint or component names, in message order
     nominal_hz: Annotated[float, Field(gt=0)] | None = None
     message_count: Annotated[int, Field(ge=0)] = 0
     first_log_time_ns: TimeNs | None = None
@@ -241,16 +292,43 @@ class Stream(Record):
 
 
 class Event(Record):
-    """Something that happened: session events from the raw file (derived ids) or platform alerts."""
+    """Something that happened.
+
+    Session events read from a raw file carry ``topic`` and ``sequence``, and their id is derived from session id,
+    topic and sequence (ADR 0007), so a rebuild gives the same id. Platform alerts have neither and a random id.
+    """
 
     KIND = "event"
     type: Name
     station_id: Ref("sta") | None = None
     session_id: Ref("ses") | None = None
     episode_id: Ref("ep") | None = None
+    topic: Name | None = None
+    sequence: Annotated[int, Field(ge=0)] | None = None
     severity: Severity = "info"
     log_time_ns: TimeNs | None = None
-    data: dict[str, Any] = {}
+    data: FrozenMap() = {}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fill_id(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("id") is None:
+            ses, topic, seq = data.get("session_id"), data.get("topic"), data.get("sequence")
+            if ses and topic and isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0:
+                return {**data, "id": event_id(ses, topic, seq)}
+            return {**data, "id": new_id("ev")}
+        return data
+
+    @model_validator(mode="after")
+    def _derived(self) -> "Event":
+        if (self.topic is None) != (self.sequence is None):
+            raise ValueError("topic and sequence come together")
+        if self.topic is not None:
+            if self.session_id is None:
+                raise ValueError("an event read from a raw file needs its session_id")
+            if self.id != event_id(self.session_id, self.topic, self.sequence):
+                raise ValueError("an event from a raw file has the id derived from session, topic and sequence")
+        return self
 
 
 class Takeover(Record):
@@ -259,7 +337,7 @@ class Takeover(Record):
     KIND = "takeover"
     session_id: Ref("ses")
     episode_id: Ref("ep") | None = None
-    arm: Name
+    arm: DeviceRole
     member_id: Ref("mem") | None = None
     start_time_ns: TimeNs
     end_time_ns: TimeNs | None = None
@@ -293,7 +371,7 @@ class PolicyCall(Record):
     request_time_ns: TimeNs
     response_time_ns: TimeNs
     obs_capture_time_ns: TimeNs  # capture time of the newest observation consumed
-    observations: list[ObservationRef] = []
+    observations: tuple[ObservationRef, ...] = ()
 
     @model_validator(mode="after")
     def _order(self) -> "PolicyCall":
@@ -305,8 +383,16 @@ class PolicyCall(Record):
 # ---------------------------------------------------------------- datasets
 
 
+class Split(Model):
+    """A named part of a revision with a declared role. ``eval`` episodes are for scoring only."""
+
+    name: Name
+    role: SplitRole
+    episode_ids: tuple[Ref("ep"), ...] = ()
+
+
 class DatasetRevision(WriteOnce):
-    """A write-once, named set of episodes. A change makes a new revision."""
+    """A write-once, named set of episodes. A change makes a new revision. An episode sits in one split at most."""
 
     KIND = "dataset_revision"
     name: Name
@@ -314,19 +400,31 @@ class DatasetRevision(WriteOnce):
     task_version: Version | None = None
     parent_id: Ref("ds") | None = None
     derivation_id: Ref("drv") | None = None
-    episode_ids: list[Ref("ep")]
-    split: dict[str, list[Ref("ep")]] = {}
-    mix: dict[str, float] = {}  # source -> weight
+    episode_ids: tuple[Ref("ep"), ...]
+    splits: tuple[Split, ...] = ()
+    mix: FrozenMap(float) = {}  # source -> weight
     held_out_set_id: Ref("ho") | None = None
     digest: str = ""
 
     @model_validator(mode="after")
-    def _split(self) -> "DatasetRevision":
-        known = set(self.episode_ids)
-        for name, ids in self.split.items():
-            if not set(ids) <= known:
-                raise ValueError(f"split {name!r} names episodes not in the revision")
+    def _splits(self) -> "DatasetRevision":
+        if len(set(self.episode_ids)) != len(self.episode_ids):
+            raise ValueError("an episode is listed twice in the revision")
+        names = [s.name for s in self.splits]
+        if len(set(names)) != len(names):
+            raise ValueError("split names repeat")
+        known, seen = set(self.episode_ids), set()
+        for s in self.splits:
+            if not set(s.episode_ids) <= known:
+                raise ValueError(f"split {s.name!r} names episodes not in the revision")
+            both = seen & set(s.episode_ids)
+            if both or len(set(s.episode_ids)) != len(s.episode_ids):
+                raise ValueError(f"split {s.name!r}: an episode may appear in only one split, once")
+            seen |= set(s.episode_ids)
         return self
+
+    def episodes_in(self, role: str) -> tuple[str, ...]:
+        return tuple(e for s in self.splits if s.role == role for e in s.episode_ids)
 
 
 class Derivation(WriteOnce):
@@ -334,9 +432,9 @@ class Derivation(WriteOnce):
 
     KIND = "derivation"
     operation: Name  # trim_idle, split, mix, resample, recover_unsealed, ...
-    params: dict[str, Any] = {}
-    source_ids: Annotated[list[AnyId], Field(min_length=1)]
-    source_digests: dict[str, str] = {}  # source id -> hash of the bytes read
+    params: FrozenMap() = {}
+    source_ids: Annotated[tuple[AnyId, ...], Field(min_length=1)]
+    source_digests: FrozenMap(str) = {}  # source id -> hash of the bytes read
     output_id: AnyId
     rplat_version: str = ""
 
@@ -347,6 +445,22 @@ class HeldOutSet(WriteOnce):
     KIND = "held_out_set"
     name: Name
     task_id: Ref("task")
-    episode_ids: list[Ref("ep")] = []
-    initial_conditions: list[InitialCondition] = []
+    episode_ids: tuple[Ref("ep"), ...] = ()
+    initial_conditions: tuple[InitialCondition, ...] = ()
     locked_by: Ref("mem")
+
+
+def assert_disjoint(revision: DatasetRevision, held_out: HeldOutSet) -> None:
+    """Refuse a revision that could train on a held-out episode.
+
+    A held-out episode may sit in the revision only inside a split whose role is ``eval``. The dataset gate (A03)
+    calls this before any training job.
+    """
+    if revision.workspace_id != held_out.workspace_id:
+        raise ValueError("revision and held-out set are in different workspaces")
+    if revision.held_out_set_id is not None and revision.held_out_set_id != held_out.id:
+        raise ValueError(f"revision pins held-out set {revision.held_out_set_id}, not {held_out.id}")
+    scoring_only = set(revision.episodes_in("eval"))
+    leaked = sorted(e for e in set(held_out.episode_ids) & set(revision.episode_ids) if e not in scoring_only)
+    if leaked:
+        raise ValueError(f"held-out episodes could train in revision {revision.id}: {leaked}")

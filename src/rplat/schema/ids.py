@@ -7,6 +7,7 @@ access checks read a record's ``workspace_id`` field, never its id.
 from __future__ import annotations
 
 import hashlib
+import operator
 import re
 import secrets
 
@@ -14,8 +15,6 @@ ID_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"
 ID_BODY_LEN = 16
 ID_BITS = ID_BODY_LEN * 5
 _BODY = "[0-9a-hjkmnp-tv-z]{16}"
-ID_PATTERN = rf"^[a-z]{{2,4}}_{_BODY}$"
-_ID_RE = re.compile(ID_PATTERN)
 
 # One prefix per record type, never reused. Keys are record kinds (``Record.KIND``).
 PREFIXES: dict[str, str] = {
@@ -65,6 +64,10 @@ _KNOWN = frozenset(PREFIXES.values())
 assert len(_KNOWN) == len(PREFIXES), "an id prefix is used twice"
 assert all(re.fullmatch(r"[a-z]{2,4}", p) for p in _KNOWN), "id prefixes are 2 to 4 lowercase letters"
 
+# Any id of a known type. An unknown prefix is refused.
+ID_PATTERN = rf"^(?:{'|'.join(sorted(_KNOWN))})_{_BODY}$"
+_ID_RE = re.compile(ID_PATTERN)
+
 
 def id_pattern(prefix: str) -> str:
     """Regex for ids of one type, for pydantic ``pattern`` constraints."""
@@ -91,19 +94,25 @@ def new_id(prefix: str) -> str:
 
 
 def derived_id(prefix: str, *parts: str) -> str:
-    """A repeatable id: the first 80 bits of sha256 over ``parts`` joined by NUL bytes."""
+    """A repeatable id: the first 80 bits of sha256 over ``parts`` joined by NUL bytes. Parts hold no NUL."""
     _check_prefix(prefix)
+    if any("\x00" in p for p in parts):
+        raise ValueError("derived id parts cannot contain a NUL byte")
     digest = hashlib.sha256("\x00".join(parts).encode("utf-8")).digest()
     return f"{prefix}_{_encode(int.from_bytes(digest[:10], 'big'))}"
 
 
 def event_id(session_id: str, topic: str, sequence: int) -> str:
     """Event id rebuilt from a raw session file (ADR 0007): session id, topic and MCAP ``sequence``."""
-    return derived_id("ev", session_id, topic, str(int(sequence)))
+    if isinstance(sequence, bool):
+        raise ValueError("sequence is an integer, not a bool")
+    seq = operator.index(sequence)
+    if seq < 0:
+        raise ValueError("sequence is never negative")
+    return derived_id("ev", session_id, topic, str(seq))
 
 
 def is_id(value: object, prefix: str | None = None) -> bool:
-    if not isinstance(value, str) or not _ID_RE.match(value):
+    if not isinstance(value, str) or not _ID_RE.fullmatch(value):
         return False
-    head = value.split("_", 1)[0]
-    return head in _KNOWN and (prefix is None or head == prefix)
+    return prefix is None or value.split("_", 1)[0] == prefix
