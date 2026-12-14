@@ -22,6 +22,20 @@ One episode, all on one tick schedule (tick ``k`` is due at ``t0 + k * period``)
 6. ``System0.stop``, ``episode_end``, one more sensor sample so the writer can commit the episode, and a
    ``control_loop`` event with the measured jitter.
 
+Guards sit right before what they guard, with nothing slow between:
+
+- the first call's timeout, before the reply can open the episode;
+- the start-pose gate, on a fresh reading, before the episode opens and again before its first policy row goes out
+  (an opening tick that holds does not count);
+- a row's deadline, on a fresh clock reading, as the last step before ``System0.command``, strict, with a margin for
+  what System 0 itself takes (measured each tick, stored as ``system0_ms``). ``System0.command`` takes no deadline
+  (frozen API), so a check inside it that is slow once, unannounced, can still land a row late: the loop records
+  that as ``row_sent_late`` with both times.
+
+Every reply is recorded with its chunk and futures, even one that comes back after its episode (before the next
+reset, or on ``close``); a reply none of whose rows went out is marked ``chunk_unused``. The interpreter switch
+interval is lowered for an episode and restored whatever fails.
+
 Jitter. A tick's lateness is when it issued its command minus when it was due. The loop never drifts (the schedule
 is absolute); a tick that finishes more than a period late skips the ticks it missed, and the step index skips
 with it, so ``control_step.step - first_step`` is always the schedule index. ``jitter`` recomputes every tick's
@@ -48,7 +62,7 @@ from typing import Any
 
 import numpy as np
 
-from rplat.data.session import SessionReader, joint_topic
+from rplat.data.session import SealedError, SessionReader, joint_topic
 from rplat.safety import SafetyError, StopLatched
 from rplat.station.executor import ActionMap, ChunkExecutor, LoadRefused, ObservationSource, PolicyError, Sample
 from rplat.station.startpose import StartPose, StartPoseBlocked
@@ -225,6 +239,13 @@ class ControlLoop:
         self._episodes = 0
         self._applied = None  # last applied command, joint_order
         self._last_flags: tuple[str, ...] = ()
+        self._s0_cost: deque[int] = deque(maxlen=100)  # ns from System0.command to the end of its write
+        self._margin_ns = 0
+        np.percentile(np.zeros(2), 50)  # numpy loads its percentile code on first use (milliseconds): not mid-tick
+        self._gate_pending = True  # the start-pose gate runs again before the episode's first policy row
+        self._sent_calls: set[str] = set()  # calls whose rows went out this episode
+        self._episode_calls: list[str] = []  # calls recorded this episode
+        self._sent_late = 0
         self._set_up = False
 
     @staticmethod
@@ -321,10 +342,15 @@ class ControlLoop:
         Image.fromarray(np.asarray(img, dtype=np.uint8)).save(buf, format="JPEG", quality=self.settings.jpeg_quality)
         return buf.getvalue()
 
-    def _record_chunks(self) -> None:
+    def _record_chunks(self) -> list[Any]:
+        """Record every reply that came back since the last call: its chunk and predicted futures. Returns the
+        calls recorded."""
+        out = []
         for c in self.executor.arrived():
             if c.chunk is None:
                 continue
+            out.append(c)
+            self._episode_calls.append(c.call_id)
             ch = c.chunk
             self.w.chunk(c.response_ns, policy_call_id=c.call_id, checkpoint_id=self.checkpoint.id,
                          names=list(ch.names), horizon=ch.horizon, dt=ch.dt, data=list(ch.data),
@@ -339,29 +365,59 @@ class ControlLoop:
                 self.w.predicted_frame(f.role, c.response_ns, policy_call_id=c.call_id, offset=f.offset,
                                        dt=f.dt if f.dt is not None else ch.dt, image=f.data,
                                        obs_capture_ns=c.obs_ns, format=f.format)
+        return out
 
     # ------------------------------------------------------------ one tick
 
     def _tick(self, target: np.ndarray | None, *, source: str, call_id: str | None = None,
               offset: int | None = None, flags: tuple[str, ...] = (), deadline_ns: int | None = None) -> int:
-        """Command one step through System 0 and record it. ``target`` None holds the last applied pose, and so
-        does a row whose ``deadline_ns`` (station ns) passed before the command went out: that row is flagged
-        ``stale`` and never sent. Returns when the command was issued (station ns)."""
-        t_issue = self._now()
-        if target is not None and deadline_ns is not None and t_issue > deadline_ns:
-            target, flags = None, tuple(f for f in flags if f != "late") + ("stale",)
+        """Command one step through System 0 and record it. ``target`` None holds the last applied pose.
+
+        The checks that guard a policy row run last, right before ``System0.command``, with nothing slow after
+        them: first the start-pose gate on a fresh reading (until the episode's first policy row actually goes
+        out), then the row's deadline on a fresh clock reading. A row whose deadline is at or within
+        ``system0_margin_ns`` of now is not sent: the tick holds, flagged ``stale``. The margin is what System 0's
+        own work took recently (its checks, a force read, the write), so the row reaches the arm before its
+        deadline. Returns when the command was issued (station ns)."""
+        sending_row = target is not None and source == "policy"
+        if sending_row and self._gate_pending:
+            bad = self.start_pose.problems(np.asarray(self.robot.observe().joints, dtype=float))
+            if bad:
+                raise StartPoseBlocked(bad)
+        t_issue = self._now()  # from here to the command: arithmetic only
+        if sending_row and deadline_ns is not None and t_issue + self._margin_ns >= deadline_ns:
+            target, sending_row = None, False
+            flags = tuple(f for f in flags if f != "late") + ("stale",)
         cmd = self._applied if target is None else target
         try:
             step = self.s0.command(cmd)
         except StopLatched:
             self._record_step(t_issue, cmd, None, "safety_override", None, None, ("stop_latch",))
             raise
-        self._applied = step.applied
         t_applied = step.t_ns + self.clock.offset_ns
+        self._s0_cost.append(max(0, t_applied - t_issue))
+        self._margin_ns = self.system0_margin_ns()  # for the next tick, computed now, never between check and command
+        self._applied = step.applied
+        if sending_row:
+            self._gate_pending = False
+            self._sent_calls.add(call_id)
+            if deadline_ns is not None and t_applied > deadline_ns:  # System 0 took longer than its margin
+                self._event("row_sent_late", {"policy_call_id": call_id, "offset": offset, "deadline_ns": deadline_ns,
+                                              "issued_ns": t_issue, "written_ns": t_applied})
+                self._sent_late += 1
         flags = tuple(flags) + (("clamped",) if step.clamped else ())
         self._last_flags = flags
         self._record_step(t_issue, step.commanded, (step.applied, t_applied), source, call_id, offset, flags)
         return t_issue
+
+    def system0_margin_ns(self) -> int:
+        """How long ``System0.command`` takes from the call to the end of the write: the 95th percentile of the
+        last 100 ticks (the median while there are fewer than 20). A single slow call does not hold every row after
+        it; slow calls that keep coming do."""
+        if not self._s0_cost:
+            return 0
+        a = np.asarray(self._s0_cost)
+        return int(np.percentile(a, 95 if len(a) >= 20 else 50))
 
     def _record_step(self, t_issue: int, commanded: np.ndarray, applied: tuple[np.ndarray, int] | None,
                      source: str, call_id: str | None, offset: int | None, flags: tuple[str, ...]) -> None:
@@ -381,20 +437,30 @@ class ControlLoop:
         """Reset, home, gate, run one episode, commit it. See the module docstring for the order."""
         if not self._set_up:
             raise RuntimeError("setup() first")
+        switch = sys.getswitchinterval()
+        sys.setswitchinterval(min(switch, SWITCH_INTERVAL_S))
+        try:
+            return self._episode(initial_condition, source=source, task_id=task_id, task_version=task_version,
+                                 trial_plan_id=trial_plan_id, trial_index=trial_index)
+        finally:
+            sys.setswitchinterval(switch)  # whatever failed, from the warm-up to System 0's stop
+
+    def _episode(self, initial_condition: Any, *, source: str, task_id: str | None, task_version: int | None,
+                 trial_plan_id: str | None, trial_index: int | None) -> EpisodeResult:
         st, clock = self.settings, self.clock
         period = st.period_ns
         index = self._episodes
         self._episodes += 1
         result = EpisodeResult(None, index, "aborted")
+        self._flush_calls()  # replies of the episode before: recorded before the reset drops them
         if st.warm_up:
             self._warm_up(index)  # ends with the policy reset
         else:
             self.executor.reset()
         self.observer.reset()
+        self._gate_pending, self._sent_calls, self._sent_late = True, set(), 0
 
         self.s0.start(self._token_for(index))
-        switch = sys.getswitchinterval()
-        sys.setswitchinterval(min(switch, SWITCH_INTERVAL_S))
         lateness: list[int] = []
         first_step = self._step
         t0, k, last_k = clock.mono_ns(), 0, -1
@@ -416,6 +482,7 @@ class ControlLoop:
                                           "ticks": len(path)})
             hold_target = np.asarray(path[-1]) if path else None
             settle_left = round(SETTLE_S * st.rate_hz)
+            timeout_ns = round(st.first_call_timeout_s * 1e9)
             first = None
             n_policy = 0
             while True:
@@ -423,18 +490,25 @@ class ControlLoop:
                 clock.sleep_until(t_sched)
                 now = clock.mono_ns()
                 self._step = first_step + k
-                if first is not None and not episode_open and self.executor.has_chunk(now + clock.offset_ns):
-                    # the gate again, on a fresh reading: the arm may have been pushed while the first call ran
-                    bad = self.start_pose.problems(np.asarray(self.robot.observe().joints, dtype=float))
-                    if bad:
-                        raise StartPoseBlocked(bad)
-                    first.t_row0_ns = max(t_sched, now) + clock.offset_ns  # the arm held still: rows count from here
-                    self._event("first_chunk", {"policy_call_id": first.call_id, "t_row0_ns": first.t_row0_ns})
-                    self.w.begin_episode(result.episode_id or self._new_episode(result), source=source,
-                                         t_ns=now + clock.offset_ns, task_id=task_id, task_version=task_version,
-                                         trial_plan_id=trial_plan_id, trial_index=trial_index,
-                                         checkpoint_id=self.checkpoint.id, initial_condition=self._ic(initial_condition))
-                    episode_open = True
+                if first is not None and not episode_open:
+                    # the timeout first, so a reply that came back too late never opens the episode
+                    waited = (first.response_ns or now + clock.offset_ns) - first.request_ns
+                    if waited > timeout_ns:
+                        raise PolicyError(f"the first policy call took more than {st.first_call_timeout_s} s")
+                    if self.executor.has_chunk(now + clock.offset_ns):
+                        # the gate on a fresh reading: the arm may have been pushed while the first call ran.
+                        # It runs again right before the first policy row that actually goes out (``_tick``).
+                        bad = self.start_pose.problems(np.asarray(self.robot.observe().joints, dtype=float))
+                        if bad:
+                            raise StartPoseBlocked(bad)
+                        first.t_row0_ns = max(t_sched, now) + clock.offset_ns  # held still: rows count from here
+                        self._event("first_chunk", {"policy_call_id": first.call_id, "t_row0_ns": first.t_row0_ns})
+                        self.w.begin_episode(result.episode_id or self._new_episode(result), source=source,
+                                             t_ns=now + clock.offset_ns, task_id=task_id, task_version=task_version,
+                                             trial_plan_id=trial_plan_id, trial_index=trial_index,
+                                             checkpoint_id=self.checkpoint.id,
+                                             initial_condition=self._ic(initial_condition))
+                        episode_open = True
                 if episode_open:
                     pick = self.executor.pick(t_sched + clock.offset_ns, now + clock.offset_ns, prev=self._applied)
                     if pick.stale_call is not None:
@@ -468,12 +542,9 @@ class ControlLoop:
                                                    "tol": self.start_pose.tol})
                         inp, used = self.observer.build(self._q_t)
                         first = self.executor.request(inp, obs_ns=self._q_t, anchor=self._q, consumed=used)
-                        first_deadline = clock.mono_ns() + round(st.first_call_timeout_s * 1e9)
                 elif episode_open and self.executor.due():
                     inp, used = self.observer.build(self._q_t)
                     self.executor.request(inp, obs_ns=self._q_t, anchor=self._q, consumed=used)
-                if first is not None and not episode_open and clock.mono_ns() > first_deadline:
-                    raise PolicyError(f"the first policy call took more than {st.first_call_timeout_s} s")
                 k += 1
                 late = clock.mono_ns() - (t0 + k * period)
                 if late >= period:
@@ -489,12 +560,15 @@ class ControlLoop:
                 self.s0.hold(f"abnormal exit: {type(e).__name__}: {e}")
             raise
         finally:
-            self.s0.stop()
-            sys.setswitchinterval(switch)
-            result.ticks = len(lateness)
-            result.skipped = (last_k + 1) - len(lateness)
-            result.lateness_ms = _percentiles(lateness)
-            self._finish(result, episode_open, t0, first_step, lateness)
+            try:
+                self.s0.stop()
+            finally:
+                result.ticks = len(lateness)
+                result.skipped = (last_k + 1) - len(lateness)
+                result.lateness_ms = _percentiles(lateness)
+                if self._sent_late:
+                    result.flags["sent_late"] = self._sent_late
+                self._finish(result, episode_open, t0, first_step, lateness)
         return result
 
     def _new_episode(self, result: EpisodeResult) -> str:
@@ -511,8 +585,14 @@ class ControlLoop:
 
     def _finish(self, result: EpisodeResult, episode_open: bool, t0: int, first_step: int,
                 lateness: list[int]) -> None:
-        """End the episode, give the writer a sample after the end, wait for the commit, store the jitter."""
+        """End the episode, give the writer a sample after the end, wait for the commit, store the jitter. Every
+        reply recorded this episode whose rows never went out is marked ``chunk_unused``."""
         st = self.settings
+        self._record_chunks()  # replies already back; one still running is recorded before the next reset
+        for cid in self._episode_calls:
+            if cid not in self._sent_calls:
+                self._event("chunk_unused", {"policy_call_id": cid, "reason": "no row of it was executed"})
+        self._episode_calls = []
         if episode_open:
             self.w.end_episode(result.end_reason, t_ns=self._now())
             if self.robot.has("success_signal") and result.end_reason == "finished":
@@ -532,11 +612,28 @@ class ControlLoop:
         self._event("control_loop", {
             "rate_hz": st.rate_hz, "period_ns": st.period_ns, "t0_ns": t0 + self.clock.offset_ns,
             "first_step": first_step, "ticks": len(lateness), "skipped": result.skipped,
-            "lateness_ms": result.lateness_ms, "episode_id": result.episode_id}, episode_id=None)
+            "lateness_ms": result.lateness_ms, "episode_id": result.episode_id,
+            "system0_ms": _percentiles(list(self._s0_cost)), "sent_late": self._sent_late}, episode_id=None)
         self._step += 1
 
+    def _flush_calls(self, reason: str = "replied after its episode") -> None:
+        """Wait for a call still running, record every reply not yet recorded (chunk and futures), and mark each
+        as not executed (``chunk_unused``). Before a reset or a close drops them."""
+        try:
+            self.executor.wait(self.settings.first_call_timeout_s)
+            for c in self._record_chunks():
+                self._event("chunk_unused", {"policy_call_id": c.call_id, "reason": reason})
+        except SealedError:
+            pass  # the file is already closed: nothing more can be recorded
+        finally:
+            self._episode_calls = []
+
     def close(self) -> None:
-        self.executor.close()
+        """Record any reply still outstanding, then stop the policy worker."""
+        try:
+            self._flush_calls()
+        finally:
+            self.executor.close()
 
 
 # ---------------------------------------------------------------- jitter from the file
