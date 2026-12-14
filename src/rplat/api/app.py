@@ -4,9 +4,11 @@
 ``rplat/api/routes/`` that defines ``router``, and mounts it. Every route but a ``PUBLIC`` module's needs a
 login: a bearer token the login slot verifies. With no login adapter configured, nothing passes (401).
 
-Login comes from ``RPLAT_LOGIN`` (an adapter name). The fake login is refused unless
-``RPLAT_ALLOW_FAKE_LOGIN=1``; that flag covers the login slot only, never meta or blob. It is a stopgap
-until A13 lands a real login adapter.
+Login comes from ``RPLAT_LOGIN`` (an adapter name: ``supabase`` on the shared server). The fake login is
+refused unless ``RPLAT_ALLOW_FAKE_LOGIN=1``; that flag covers the login slot only, never meta or blob.
+
+Past login, every non-public route declares what it needs (``rplat.api.auth.requires`` or ``auth.signed_in``)
+and ``create_app`` refuses to start with one that does not, so no route skips the role and workspace check.
 """
 from __future__ import annotations
 
@@ -117,11 +119,16 @@ def create_app(platform: Any | None = None, login: Any | None = None) -> FastAPI
     app = FastAPI(title="rplat", docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     app.state.platform = platform or Platform()
     app.state.login = login if login is not None else build_login()
+    from rplat.api.auth import Access, check_routes
+
+    app.state.access = Access(app.state.platform.meta, app.state.login) if app.state.login is not None else None
     found = discover_routes()
     public = _public_paths(found)
 
     app.add_middleware(LoginGate, public=public)
 
     for _, router, is_public in found:
+        if not is_public:
+            check_routes(router.routes)
         app.include_router(router, dependencies=[] if is_public else [Depends(require_login)])
     return app

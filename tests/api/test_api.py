@@ -2,11 +2,12 @@
 import re
 
 import pytest
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.testclient import TestClient
 
 from rplat.api import create_app
 from rplat.api import app as appmod
+from rplat.api.auth import signed_in
 from rplat.platform import Platform
 from rplat.cli import build_app
 from typer.testing import CliRunner
@@ -36,7 +37,7 @@ def test_other_paths_without_login_are_401(client, path):
 
 def test_bad_token_is_401_and_good_token_reaches_the_route(parts, monkeypatch):
     p, login = parts
-    r = APIRouter()
+    r = APIRouter(dependencies=[Depends(signed_in)])
 
     @r.get("/whoami")
     def whoami(request: Request):
@@ -94,7 +95,7 @@ def test_serve_command_is_discovered():
 @pytest.fixture
 def protected(parts, monkeypatch):
     p, login = parts
-    r = APIRouter()
+    r = APIRouter(dependencies=[Depends(signed_in)])
 
     @r.get("/stations/{sid}")
     def station(sid: str):
@@ -136,7 +137,7 @@ def test_head_on_health_works(client):
 def ws_app(parts, monkeypatch):
     from fastapi import WebSocket
     p, login = parts
-    r = APIRouter()
+    r = APIRouter(dependencies=[Depends(signed_in)])
 
     @r.websocket("/live")
     async def live(ws: WebSocket):

@@ -16,8 +16,18 @@ One container serves the API. Railway builds the `Dockerfile` and checks `/healt
 - The image sets `RPLAT_LOGIN=fake` and `RPLAT_ALLOW_FAKE_LOGIN=1`. This is the fake login adapter, kept in memory.
 - It is there only so the login gate is wired. Nobody can sign in through it from outside (no route issues tokens), so every non-health path answers 401.
 - Scope is the login slot only. Meta and blob are real adapters, and `allow_fakes` stays off.
-- Remove both variables from the `Dockerfile` when A13 lands the real login adapter, and set `RPLAT_LOGIN` to it.
 - With `RPLAT_LOGIN` unset, no login is configured and everything but `/health` is 401.
+
+## Switching to Supabase login (after A13, needs Chi)
+
+A13 landed `rplat.adapters.login.supabase`. Switching the server to it is a step for Chi, since it puts project keys on Railway:
+
+1. Apply `supabase/migrations/20261215000000_login.sql` to the project (agent keys table, row level security on every rplat table).
+2. Railway variables: `RPLAT_LOGIN=supabase`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`.
+3. Remove `RPLAT_LOGIN=fake` and `RPLAT_ALLOW_FAKE_LOGIN=1` from the `Dockerfile`.
+4. Supabase Auth: email sign-ups on; the magic link mail template shows the code (`{{ .Token }}`), or people paste the whole link into `rplat login`.
+
+Then `GET /me` with a signed-in token answers 200 and makes the caller's own workspace on first use.
 
 ## Local check
 
