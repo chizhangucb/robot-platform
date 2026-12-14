@@ -27,6 +27,10 @@
     "1": {
       "sha256": "c616328100f7f843f6a9483f15ef980c1188b3868ec4d4b9ed61a283d11566b1",
       "adr": "docs/adr/0010-contract-freeze.md"
+    },
+    "2": {
+      "sha256": "9c7ee4ad825c514774a8939e293934b4aef475e5ef3e8694b1afdcb3c39d31a3",
+      "adr": "docs/adr/0014-system0-row-deadline.md"
     }
   }
 }

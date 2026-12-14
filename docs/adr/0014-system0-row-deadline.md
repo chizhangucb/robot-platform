@@ -1,0 +1,30 @@
+# System 0 refuses a row past its deadline
+
+System 0's write API goes to version 2. `System0.command` takes an optional keyword `deadline_ns`, and `Step` gains `stale` (default `False`). Both are additive: a caller that omits `deadline_ns` gets exactly the version 1 behaviour.
+
+## Why
+
+A chunk row is meant for one moment. The control loop (A06) refuses a row whose deadline has passed, and since review round 2 of PR 26 it checks the clock as its last step before `System0.command`, with a margin for what System 0 recently took. That still left a gap: a check inside `command` (forward kinematics, the force read, a bus that stalls) that is slow once, with no slow calls before it, runs after the loop's check, so the row could reach the arm past its deadline. The loop can only see that afterwards. Only System 0 runs last before the write, so only System 0 can close it.
+
+## What changes
+
+- `command(target, *, deadline_ns=None)`. `deadline_ns` is on System 0's clock, the same clock as `Step.t_ns` (the station subtracts its epoch offset).
+- With a deadline, System 0 reads its clock again as the very last step before the motor write, after every limit, the workspace check, the force check and the stop gate. At or past the deadline (`>=`) it refuses the target and writes the last applied pose instead: a hold, the same thing the loop does with a stale row. The write still happens, so the watchdog stays fed and the speed limit's clock moves on. `Step.applied` is that pose, `Step.clamped` is empty and `Step.stale` is `True`. `counts["stale"]` counts them.
+- A stale row is not a fault: no latch, no stop, the next row goes through the checks as usual.
+- Everything else is unchanged: the order of the limits, what latches, the stop gate before the write.
+
+## What it touches
+
+- The control loop passes each policy row's deadline (`rplat.station.loop`) and records a stale `Step` as a stale row. It keeps its own margin, so System 0 refuses rarely, and keeps `row_sent_late` as a backstop for a write that itself returns past the deadline (the deadline guards when the write starts).
+- Other callers (`rplat.safety.proof`, skills, teleop, tests) pass no deadline and behave as before.
+- No stored data changes. Frames already carry a `stale` flag (A06).
+
+## Considered Options
+
+- Keep the gap and record it (round 2): the row still reaches the arm late. Rejected in review for safety-tier code.
+- A callback System 0 calls before the write: more surface, and the caller's code would run inside System 0's lock.
+- Raise on a missed deadline: an exception for an ordinary late row would end episodes. A hold is what every other stale row gets.
+
+## Process
+
+ADR 0010 asks for a change to a frozen surface to land in its own PR. The coordinator approved this one inside PR 26 (A06), since the loop is its only caller with a deadline and the tests that need it live there.

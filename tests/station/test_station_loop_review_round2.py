@@ -98,36 +98,10 @@ def test_a_system0_that_is_slow_every_tick_gets_a_margin_and_rows_never_reach_th
     assert cost["p50"] >= 12.0  # the measured cost is stored with the loop timing
 
 
-def test_a_one_off_slow_system0_call_is_recorded_when_its_row_lands_late(tmp_path):
-    # the first force read after the episode opens takes 15 ms, once. Nothing before it predicted it, so the row
-    # goes out; the write that ended after its deadline is recorded as such, with both times
-    state = {"n": None}
-
-    def delays(i):
-        return 0.015 if i == state["n"] else 0.0
-
-    r, loop, reads = _force_rig(tmp_path, delays)
-    pick = loop.executor.pick
-
-    def arm(*a, **kw):
-        pk = pick(*a, **kw)
-        if pk.target is not None and state["n"] is None:
-            state["n"] = reads["reads"] + 1  # the force read inside this tick's command
-        return pk
-
-    loop.executor.pick = arm
-    res = loop.run_episode(ic())
-    loop.close()
-    r.writer.close()
-    late = [e["data"] for e in r.read().events() if e["type"] == "row_sent_late"]
-    assert len(late) == 1 and late[0]["written_ns"] > late[0]["deadline_ns"]
-    assert res.flags.get("sent_late") == 1
-
-
-@pytest.mark.xfail(strict=True, reason="System0.command takes no deadline (frozen API, ADR 0010): a check inside "
-                   "it that is slow once, with no slow calls before, cannot be stopped from the loop. Needs a "
-                   "deadline argument in a System 0 API version bump")
-def test_a_one_off_slow_system0_call_never_writes_a_row_past_its_deadline(tmp_path):
+def test_a_one_off_slow_check_inside_system0_cannot_land_a_row_late(tmp_path):
+    # the first force read after the episode opens takes 15 ms, once, with nothing slow before it: the loop's own
+    # check passes and its margin is near zero. System 0 checks the deadline again after the force read (API v2,
+    # ADR 0014), holds, and the loop records the row as stale. Nothing reaches the arm late.
     state = {"n": None}
 
     def delays(i):
@@ -143,12 +117,46 @@ def test_a_one_off_slow_system0_call_never_writes_a_row_past_its_deadline(tmp_pa
         return pk
 
     loop.executor.pick = arm
-    loop.run_episode(ic())
+    res = loop.run_episode(ic())
     loop.close()
     r.writer.close()
-    sent = [f for f in r.read().frames() if f.control_source == "policy" and "stale" not in f.flags
-            and f.policy_call_id == state["call"] and f.chunk_offset == state["offset"]]
-    assert all(f.applied_time_ns < state["deadline"] for f in sent)  # written (System 0's own time) in time
+    rd = r.read()
+    frames = [f for f in rd.frames() if f.control_source == "policy"]
+    armed = [f for f in frames if f.policy_call_id == state["call"] and f.chunk_offset == state["offset"]]
+    assert armed and "stale" in armed[0].flags  # refused inside System 0
+    assert loop.s0.counts["stale"] >= 1
+    assert not [e for e in rd.events() if e["type"] == "row_sent_late"] and "sent_late" not in res.flags
+    sent = [f for f in armed if "stale" not in f.flags]
+    assert all(f.applied_time_ns < state["deadline"] for f in sent)
+
+
+def test_a_write_that_returns_past_its_deadline_is_recorded(tmp_path):
+    # the backstop: System 0's deadline guards when the write starts; a bus write that itself takes 15 ms returns
+    # late, and the loop records that with both times
+    r = rig(tmp_path, Counting(), episode_s=0.2)
+    pick, read_clock = r.loop.executor.pick, r.s0._clock_ns
+    state = {"armed": False, "sent": None, "done": False}
+
+    def arm(*a, **kw):
+        pk = pick(*a, **kw)
+        if pk.target is not None and not state["armed"]:
+            state.update(armed=True, sent=len(r.robot.sent))
+        return pk
+
+    def slow_write_clock():
+        if state["armed"] and not state["done"] and len(r.robot.sent) > state["sent"]:
+            state["done"] = True
+            r.clock.tick(0.015)  # the first clock read after the write: the write took 15 ms
+        return read_clock()
+
+    r.loop.executor.pick = arm
+    r.s0._clock_ns = slow_write_clock
+    res = r.loop.run_episode(ic())
+    r.loop.close()
+    r.writer.close()
+    late = [e["data"] for e in r.read().events() if e["type"] == "row_sent_late"]
+    assert len(late) == 1 and late[0]["written_ns"] > late[0]["deadline_ns"] > late[0]["issued_ns"]
+    assert res.flags.get("sent_late") == 1
 
 
 # ---------------------------------------------------------------- 2. the pose gate on the first executed row

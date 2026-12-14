@@ -52,8 +52,9 @@ from rplat.safety.system0 import (
 from rplat.safety.tokens import MAX_TOKEN_LIFETIME_NS, SPENT, TokenLedger, token_problems
 
 #: frozen by ADR 0010: a change to System 0's write API, ``Step``, ``SafetyLimits``, the station registry or the
-#: fixed bounds needs a new ADR and a bump here (``tests/rules/test_contract_freeze.py`` checks it)
-SYSTEM0_API_VERSION = 1
+#: fixed bounds needs a new ADR and a bump here (``tests/rules/test_contract_freeze.py`` checks it).
+#: 2 (ADR 0014): ``command(..., deadline_ns=)`` and ``Step.stale``.
+SYSTEM0_API_VERSION = 2
 
 __all__ = [
     "CLAMPS", "GateRefused", "MAX_POSE_AGE_S", "MAX_TOKEN_LIFETIME_NS", "MAX_WATCHDOG_S", "NotAtSafePose",

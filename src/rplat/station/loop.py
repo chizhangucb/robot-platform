@@ -28,9 +28,9 @@ Guards sit right before what they guard, with nothing slow between:
 - the start-pose gate, on a fresh reading, before the episode opens and again before its first policy row goes out
   (an opening tick that holds does not count);
 - a row's deadline, on a fresh clock reading, as the last step before ``System0.command``, strict, with a margin for
-  what System 0 itself takes (measured each tick, stored as ``system0_ms``). ``System0.command`` takes no deadline
-  (frozen API), so a check inside it that is slow once, unannounced, can still land a row late: the loop records
-  that as ``row_sent_late`` with both times.
+  what System 0 itself takes (measured each tick, stored as ``system0_ms``); then System 0 checks the deadline
+  again as its own last step before the motor write (``deadline_ns``, ADR 0014), so a check inside it that is slow
+  once cannot land a row late. ``row_sent_late`` records a write that itself returns past the deadline.
 
 Every reply is recorded with its chunk and futures, even one that comes back after its episode (before the next
 reset, or on ``close``); a reply none of whose rows went out is marked ``chunk_unused``. The interpreter switch
@@ -377,8 +377,11 @@ class ControlLoop:
         them: first the start-pose gate on a fresh reading (until the episode's first policy row actually goes
         out), then the row's deadline on a fresh clock reading. A row whose deadline is at or within
         ``system0_margin_ns`` of now is not sent: the tick holds, flagged ``stale``. The margin is what System 0's
-        own work took recently (its checks, a force read, the write), so the row reaches the arm before its
-        deadline. Returns when the command was issued (station ns)."""
+        own work took recently (its checks, a force read, the write), so System 0 rarely has to refuse. The row
+        goes to System 0 with its deadline, and System 0 checks it once more as the last step before the write
+        (API version 2, ADR 0014): a row it refuses is held and recorded the same way. ``row_sent_late`` is the
+        backstop for a write that itself returns past the deadline. Returns when the command was issued (station
+        ns)."""
         sending_row = target is not None and source == "policy"
         if sending_row and self._gate_pending:
             bad = self.start_pose.problems(np.asarray(self.robot.observe().joints, dtype=float))
@@ -389,8 +392,9 @@ class ControlLoop:
             target, sending_row = None, False
             flags = tuple(f for f in flags if f != "late") + ("stale",)
         cmd = self._applied if target is None else target
+        s0_deadline = deadline_ns - self.clock.offset_ns if sending_row and deadline_ns is not None else None
         try:
-            step = self.s0.command(cmd)
+            step = self.s0.command(cmd, deadline_ns=s0_deadline)
         except StopLatched:
             self._record_step(t_issue, cmd, None, "safety_override", None, None, ("stop_latch",))
             raise
@@ -398,6 +402,10 @@ class ControlLoop:
         self._s0_cost.append(max(0, t_applied - t_issue))
         self._margin_ns = self.system0_margin_ns()  # for the next tick, computed now, never between check and command
         self._applied = step.applied
+        commanded = step.commanded
+        if step.stale:  # System 0 found the deadline gone after its own checks: it held, the row never went out
+            sending_row, commanded = False, step.applied
+            flags = tuple(f for f in flags if f != "late") + ("stale",)
         if sending_row:
             self._gate_pending = False
             self._sent_calls.add(call_id)
@@ -407,7 +415,7 @@ class ControlLoop:
                 self._sent_late += 1
         flags = tuple(flags) + (("clamped",) if step.clamped else ())
         self._last_flags = flags
-        self._record_step(t_issue, step.commanded, (step.applied, t_applied), source, call_id, offset, flags)
+        self._record_step(t_issue, commanded, (step.applied, t_applied), source, call_id, offset, flags)
         return t_issue
 
     def system0_margin_ns(self) -> int:

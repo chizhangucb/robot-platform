@@ -62,6 +62,7 @@ class Step:
     applied: np.ndarray
     clamped: tuple[str, ...]  # words from CLAMPS, empty when applied equals commanded
     t_ns: int  # when the write to the arm returned (monotonic ns); the next command's speed limit counts from here
+    stale: bool = False  # the deadline had passed at the write: the last applied pose was written, not the target
 
 
 #: the only clocks a station with a real device runs on; captured at import so a patched ``time`` cannot stand in
@@ -167,7 +168,7 @@ class System0:
         self._prev = _frozen(np.zeros(self._shape))
         self._prev_ns = 0
         self.holds: list[dict[str, Any]] = []
-        self.counts = {"commands": 0, **{c: 0 for c in CLAMPS}}
+        self.counts = {"commands": 0, "stale": 0, **{c: 0 for c in CLAMPS}}
 
     # ------------------------------------------------------------ state
 
@@ -387,8 +388,13 @@ class System0:
             raise ValueError(why)
         return arr.astype(float)  # always a copy: the caller's array is never ours
 
-    def command(self, target: Sequence[float]) -> Step:
+    def command(self, target: Sequence[float], *, deadline_ns: int | None = None) -> Step:
         """Check one target against every limit and write the result to the arm.
+
+        ``deadline_ns`` (System 0's clock, like ``Step.t_ns``): the last moment the target may go out. The clock is
+        read again as the very last step before the write, after every check; at or past the deadline the target is
+        refused and the last applied pose is written instead (a hold that keeps the watchdog fed), returned with
+        ``stale`` set. Without it, nothing changes (API version 1 behaviour).
 
         In order: joint limits clamp, the step limit and the speed limit clamp toward the last applied command, a
         target outside the workspace keeps the last applied pose, then a final clip to the joint limits. A wrong
@@ -444,6 +450,9 @@ class System0:
             _frozen(a)
             t_write = self._clock_ns()
             self._write_gate(t_write)  # again: a stop or a watchdog trip during fk or force wins
+            stale = deadline_ns is not None and t_write >= deadline_ns  # nothing after this read but the write
+            if stale:
+                a, clamped = _frozen(prev.copy()), []
             try:
                 self.robot.act(a.copy())  # the robot's own copy: converting it in place changes nothing here
             except BaseException as e:
@@ -460,9 +469,10 @@ class System0:
                 self._end_start(self.latch.last_reason)  # a stop landed during the write: no write after it
             c = self.counts
             c["commands"] += 1
+            c["stale"] += stale
             for k in clamped:
                 c[k] += 1
-            return Step(cmd, a.copy(), tuple(clamped), done)
+            return Step(cmd, a.copy(), tuple(clamped), done, stale)
 
     # ------------------------------------------------------------ scene reset, leader arm and line outputs
 
