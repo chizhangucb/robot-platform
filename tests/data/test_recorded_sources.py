@@ -59,7 +59,7 @@ def test_clean_autonomous_sessions_give_their_episodes(tmp_path, kind):
     e = eps[0]
     assert e.action_names == tuple(f"follower/{j}" for j in JOINTS) and len(e.frames) == 10
     assert {f.control_source for f in e.frames} == {"policy"} and e.source == "sim"
-    assert e.rights["license"] == "internal" and e.rights["origin"].startswith("session:") and e.rights["revision"]
+    assert e.rights["basis"] == "station_capture" and e.rights["origin"].startswith("session:") and e.rights["revision"]
 
 
 def test_the_limit_is_kept_across_sessions(tmp_path, kind):
@@ -81,7 +81,7 @@ def test_a_round_trip_through_the_sink_passes_the_gate(tmp_path, kind):
     raw, index = write_fixture(tmp_path, mode, sessions=1, episodes=2)
     _, eps = take(cls, raw, index)
     t = Target(new_id("ws"), new_id("sta"), new_id("snap"), "ab" * 32, tmp_path / "out", mode)
-    ws = write_sessions(eps, t, {"provenance": "session:copy", "license": "internal"}, nominal_hz=30.0)
+    ws = write_sessions(eps, t, {"provenance": "session:copy"}, nominal_hz=30.0)
     assert len(ws) == 2 and all(gate_session(w.path).passed for w in ws)
     assert SessionReader(ws[0].path).meta.mode == mode
 

@@ -176,17 +176,32 @@ def test_a_captured_session_keeps_the_default_rights(tmp_path):
 # ---------------------------------------------------------------- units
 
 
-def test_values_beyond_radians_are_refused_by_default(tmp_path):
-    root = write_dataset(tmp_path / "ds", episodes=1, frames=10)
+def test_units_are_not_assumed_from_the_values(tmp_path):
+    root = write_dataset(tmp_path / "ds", episodes=1, frames=10, unit=None)
+    with pytest.raises(ImportRefused, match="does not state its joint unit"):
+        LeRobotImport(root)
+    with pytest.raises(ImportRefused, match="does not state its joint unit"):
+        LeRobotImport(root, source="real").provenance()
+
+
+def test_a_plausibility_check_only_warns(tmp_path):
+    root = write_dataset(tmp_path / "ds", episodes=1, frames=10, unit=None)
     edit_rows(root, lambda c: c.__setitem__("action", [[100.0] * 6 for _ in c["action"]]))
-    with pytest.raises(ImportRefused, match="not radians"):
-        LeRobotImport(root).provenance()
-    with pytest.raises(ImportRefused, match="not radians"):
-        list(LeRobotImport(root).episodes(5))
+    src = LeRobotImport(root, units="radians")
+    assert list(src.episodes(5)) and "values reach 100.0" in src.provenance()["warnings"][0]
+    assert LeRobotImport(root, units="raw").provenance()["warnings"] == []
+
+
+def test_the_unit_comes_from_metadata_when_the_dataset_states_it(tmp_path):
+    root = write_dataset(tmp_path / "ds", episodes=1, frames=10, unit="degrees")
+    src = LeRobotImport(root)
+    assert src.provenance()["units"] == "radians" and "stated in the dataset's metadata" in src.provenance()["units_basis"]
+    with pytest.raises(ImportRefused, match="metadata says degrees but units='radians'"):
+        LeRobotImport(root, units="radians")
 
 
 def test_degrees_are_converted_and_raw_is_kept_and_both_are_recorded(tmp_path):
-    root = write_dataset(tmp_path / "ds", episodes=1, frames=10)
+    root = write_dataset(tmp_path / "ds", episodes=1, frames=10, unit=None)
     edit_rows(root, lambda c: c.__setitem__("action", [[90.0] * 6 for _ in c["action"]]))
     deg = list(LeRobotImport(root, units="degrees").episodes(1))[0]
     assert deg.frames[0].action[0] == pytest.approx(math.pi / 2)
@@ -194,7 +209,7 @@ def test_degrees_are_converted_and_raw_is_kept_and_both_are_recorded(tmp_path):
     raw = LeRobotImport(root, units="raw")
     assert list(raw.episodes(1))[0].frames[0].action[0] == pytest.approx(90.0)
     assert raw.provenance()["units"] == "unknown"
-    assert LeRobotImport(tmp_path / "ds", units="radians").provenance()["units_basis"] == "stated by the importer"
+    assert LeRobotImport(root, units="radians").provenance()["units_basis"] == "stated by the importer"
 
 
 def test_an_unknown_units_word_is_refused(root):

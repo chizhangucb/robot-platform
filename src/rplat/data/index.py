@@ -53,6 +53,7 @@ TABLES = ("session", "episode", "stream", "event", "label")
 RAW_TABLES = ("session", "episode", "stream", "event")  # rebuilt from the raw files
 SINGLE_LABELS = ("outcome", "failure_label", "judge_id")  # the latest one wins
 MULTI_LABELS = ("label", "validity_flag", "allowed_export")  # each one adds
+RIGHTS_LABELS = ("license",)  # a person's decision about the licence (ADR 0015): the latest wins, a member is required
 
 _S, _I = pa.string(), pa.int64()
 _SCHEMAS: dict[str, pa.Schema] = {
@@ -90,26 +91,82 @@ def clean_license(value: object) -> str | None:
     return None
 
 
-def session_rights(events: Sequence[dict[str, Any]]) -> Rights:
-    """The rights of a session's episodes, read from its raw ``source_import`` event. A session with no such event
-    was captured here: the default. An import event that is unreadable or names no clear licence gives unknown
-    rights, which block every export."""
+LICENSE_CONFLICT = "license_conflict"  # in ``Rights.restrictions``: the sources named different licences
+BASIS_CAPTURE = "station_capture"  # a carried claim whose origin was captured here: no licence is needed to carry it
+
+
+def _csv(v: object) -> tuple[str, ...]:
+    if isinstance(v, str):
+        return tuple(x for x in v.split(",") if x)
+    if isinstance(v, (list, tuple)):
+        return tuple(x for x in v if isinstance(x, str) and x)
+    return ()
+
+
+def rights_claim(r: Rights, origin: str = "", revision: str = "") -> dict[str, str]:
+    """``r`` as the claim a derived episode carries into the sessions that copy it (``SourceEpisode.rights``):
+    the same licence, owner and restrictions, never a new licence. Data captured here (no licence, no restriction)
+    is marked as such, so carrying it on does not read as an unknown licence."""
+    captured = r.license is None and not r.restrictions and r.provenance == Rights().provenance
+    out = {"license": r.license or (BASIS_CAPTURE if captured else "unknown"), "restrictions": ",".join(r.restrictions)}
+    if r.owner:
+        out["owner"] = r.owner
+    if captured:
+        out["basis"] = BASIS_CAPTURE  # the one case where "no licence" is not "unknown licence"
+    if origin:
+        out["origin"] = origin
+    if revision:
+        out["revision"] = revision
+    return out
+
+
+def claimed_rights(data: dict[str, Any], episode_id: str | None = None) -> Rights:
+    """The rights a ``source_import`` event claims for the episodes of its session. The event is the immutable record of what the
+    importer said (it stays in the raw file); this is what the index starts from, and a person's licence label
+    (``Index.add_label(..., "license", ...)``) is laid over it later.
+
+    The most restrictive claim wins, across the batch claim and every episode in the session (a session is the unit
+    of separation, so its episodes share one answer; ``episode_id`` is kept for callers and does not change it).
+    Every licence named must be clear, or the
+    licence is unknown; two different clear licences are a conflict, which is unknown too (both stay in the raw
+    record). A claim that names no licence at all is unknown. Only a claim carried from data captured here
+    (``basis`` station_capture) may have no licence."""
+    prov, owner = data.get("provenance"), data.get("owner")
+    entries = [e.get("rights") if isinstance(e.get("rights"), dict) else {} for e in data.get("episodes", [])
+               if isinstance(e, dict)]
+    claims = [clean_license(data["license"])] if "license" in data else []
+    captured = bool(entries)
+    restrictions = list(_csv(data.get("restrictions")))
+    for entry in entries:  # the session is the unit: every episode in it counts, the most restrictive claim wins
+        restrictions += _csv(entry.get("restrictions"))
+        if entry.get("basis") == BASIS_CAPTURE:
+            continue
+        captured = False
+        claims.append(clean_license(entry.get("license")) if "license" in entry else None)
+        owner = owner or (entry.get("owner") if isinstance(entry.get("owner"), str) else None)
+    clear = {c for c in claims if c is not None}
+    lic = next(iter(clear)) if claims and None not in claims and len(clear) == 1 else None
+    if len(clear) > 1 and None not in claims:
+        restrictions.append(LICENSE_CONFLICT)
+    if lic is None and not (captured and not claims):
+        restrictions.append(LICENSE_UNKNOWN)
+    return Rights(provenance=prov if isinstance(prov, str) and prov else "import_unrecorded",
+                  owner=owner if isinstance(owner, str) and owner else None, license=lic,
+                  restrictions=tuple(dict.fromkeys(restrictions)))
+
+
+def session_rights(events: Sequence[dict[str, Any]], episode_id: str | None = None) -> Rights:
+    """The rights an episode starts with, from its session's raw ``source_import`` event. A session with no such
+    event was captured here: the default. An import event that is unreadable or claims no clear licence gives unknown
+    rights, which block every export until a person decides otherwise."""
     ev = next((e for e in events if e["type"] == IMPORT_EVENT), None)
     if ev is None:
         return Rights()
-    d = ev["data"] if isinstance(ev.get("data"), dict) else {}
-    prov, owner = d.get("provenance"), d.get("owner")
-    lic = clean_license(d.get("license"))
-    kept = d.get("restrictions", ())
-    kept = tuple(x for x in kept if isinstance(x, str)) if isinstance(kept, (list, tuple)) else ()
-    ok = lic is not None and isinstance(prov, str) and bool(prov)
-    return Rights(provenance=prov if isinstance(prov, str) and prov else "import_unrecorded",
-                  owner=owner if isinstance(owner, str) and owner else None, license=lic,
-                  restrictions=tuple(dict.fromkeys(kept if ok else (*kept, LICENSE_UNKNOWN))))
+    return claimed_rights(ev["data"] if isinstance(ev.get("data"), dict) else {}, episode_id)
 
 
 def exports_blocked(ep: Episode) -> bool:
-    """True when the episode's licence is unknown: it can never be exported."""
+    """True when the episode's licence is unknown or in conflict: no export is allowed until a person decides."""
     return LICENSE_UNKNOWN in ep.rights.restrictions
 
 
@@ -168,7 +225,6 @@ def build_records(reader: SessionReader, *, raw_log_key: str | None = None, raw_
             if ep is not None:
                 frames[(ep, role)] = frames.get((ep, role), 0) + 1
 
-    rights = session_rights(events)
     recovered = recovery is not None
     episodes = []
     for index, (ep_id, sp) in enumerate(sorted(spans.items(), key=lambda kv: kv[1]["start"])):
@@ -190,7 +246,7 @@ def build_records(reader: SessionReader, *, raw_log_key: str | None = None, raw_
             initial_condition=InitialCondition.model_validate(sd.get("initial_condition") or {}),
             start_time_ns=sp["start"], end_time_ns=sp["end"], end_reason=sp["reason"], arms=arms,
             num_frames=max((frames.get((ep_id, r), 0) for r in roles), default=0), validity_flags=tuple(flags),
-            rights=rights, created_at=_dt(sp["start"])))
+            rights=session_rights(events, ep_id), created_at=_dt(sp["start"])))
 
     loads = []
     for e in events:
@@ -228,6 +284,7 @@ class Index:
     def __init__(self, root: str | Path):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
+        self.incomplete_imports: dict[str, str] = {}  # session id -> why the last rebuild left it out
 
     # ---------------------------------------------------------------- tables
 
@@ -273,6 +330,34 @@ class Index:
             meta.put(built.recovery.derivation)
         self._replace([built])
         return built
+
+    def ingest_many(self, raw_paths: Sequence[str | Path], *, invalid: Iterable[str] = (), meta: Any = None) -> list[Built]:
+        """Index several raw files in one step: every file is read first, then all rows (and the ``invalid``
+        validity labels for the named episodes) are put in place together, so a failure or an interrupt leaves the
+        index as it was. This is how an import is committed."""
+        builts = [self._prepare(Path(p)) for p in raw_paths]
+        bad = set(invalid) - {e.id for b in builts for e in b.episodes}
+        if bad:
+            raise KeyError(f"no such episodes among the files: {sorted(bad)}")
+        if meta is not None:
+            for b in builts:
+                if b.recovery is not None:
+                    meta.put(b.recovery.derivation)
+        ids = {b.session.id for b in builts}
+        new = [self._rows(b) for b in builts]
+        flags = [{"workspace_id": e.workspace_id, "session_id": e.session_id, "episode_id": e.id,
+                  "key": "validity_flag", "value": "invalid", "member_id": None, "time_ns": time.time_ns()}
+                 for b in builts for e in b.episodes if e.id in set(invalid)]
+        with self._locked():
+            staged = {}
+            for table in RAW_TABLES:
+                keep = [r for r in self.rows(table) if r["session_id"] not in ids]
+                staged[table] = self._stage(table, [*keep, *(r for n in new for r in n[table])])
+            if flags:
+                staged["label"] = self._stage("label", [*self.rows("label"), *flags])
+            for table, tmp in staged.items():
+                os.replace(tmp, self._path(table))
+        return builts
 
     def _prepare(self, raw_path: Path, raw_log_key: str | None = None) -> Built:
         """Read one raw file into records. Writes the recovered copy of an unsealed file, never the index."""
@@ -340,6 +425,7 @@ class Index:
                 bad[p.name] = f"{type(e).__name__}: {e}"
         seen: dict[str, tuple[str, Built]] = {}
         unique = []
+        paths: dict[str, Path] = {}
         for p, b in zip((f for f in files if f.name not in bad), builts):
             sid = b.session.id
             if sid in seen:
@@ -349,16 +435,39 @@ class Index:
                     bad.setdefault(other, f"session {sid} is also in {p.name} with different bytes")
                 continue  # the same file twice: one session, as ingest would leave it
             seen[sid] = (p.name, b)
+            paths[sid] = p
             unique.append(b)
         builts = unique
         if bad:
             raise RebuildError(bad)
+        builts, self.incomplete_imports = _complete_imports(builts)
+        flags = self._gate_imports(builts, paths)
         if meta is not None:
             for b in builts:
                 if b.recovery is not None:
                     meta.put(b.recovery.derivation)
         self._replace(builts, everything=True)
+        if flags:
+            with self._locked():
+                self._write("label", [*self.rows("label"), *flags])
         return [b.session.id for b in builts]
+
+    def _gate_imports(self, builts: Sequence[Built], paths: dict[str, Path]) -> list[dict[str, Any]]:
+        """Validity labels for the episodes of imported sessions that fail the integrity gate and are not yet
+        flagged. An import flags them when it commits; this makes a rebuild give the same answer even when the
+        import was killed before it could."""
+        from rplat.data.gate import gate_session
+
+        have = {(x["episode_id"], x["value"]) for x in self.rows("label") if x["key"] == "validity_flag"}
+        out = []
+        for b in builts:
+            if not any(e.type == IMPORT_EVENT for e in b.events):
+                continue
+            report = gate_session(paths[b.session.id])
+            out += [{"workspace_id": e.workspace_id, "session_id": e.session_id, "episode_id": e.id,
+                     "key": "validity_flag", "value": "invalid", "member_id": None, "time_ns": time.time_ns()}
+                    for e in b.episodes if report.failed_for(e.id) and (e.id, "invalid") not in have]
+        return out
 
     # ---------------------------------------------------------------- read
 
@@ -409,9 +518,19 @@ class Index:
     def add_label(self, episode_id: str, key: str, value: str, *, member_id: str | None = None,
                   time_ns: int | None = None) -> None:
         """Record a decision about an episode. Keys: outcome, failure_label, judge_id (the latest wins) and
-        label, validity_flag, allowed_export (each adds). The raw file is never touched."""
-        if key not in (*SINGLE_LABELS, *MULTI_LABELS):
-            raise ValueError(f"unknown label key {key!r}, expected one of {[*SINGLE_LABELS, *MULTI_LABELS]}")
+        label, validity_flag, allowed_export (each adds). ``license`` is a person's decision about the rights of an
+        episode with no clear licence (needs ``member_id``; the latest one wins and clears ``license_unknown``): the
+        raw file keeps what the import claimed, the index holds what was decided, who decided it and when
+        (ADR 0015). The raw file is never touched."""
+        if key not in (*SINGLE_LABELS, *MULTI_LABELS, *RIGHTS_LABELS):
+            raise ValueError(f"unknown label key {key!r}, expected one of "
+                             f"{[*SINGLE_LABELS, *MULTI_LABELS, *RIGHTS_LABELS]}")
+        if key == "license":
+            if clean_license(value) is None:
+                raise ValueError(f"{value!r} is not a clear licence: a rights decision names one (not 'other' or "
+                                 "'unknown')")
+            if not member_id:
+                raise ValueError("a rights decision records who made it: member_id is required")
         if key == "outcome" and value not in OUTCOMES:
             raise ValueError(f"unknown outcome {value!r}, expected one of {sorted(OUTCOMES)}")
         if key == "validity_flag" and value not in VALIDITY_FLAGS:
@@ -419,7 +538,8 @@ class Index:
         row = next((r for r in self.rows("episode") if r["episode_id"] == episode_id), None)
         if row is None:
             raise KeyError(f"no episode {episode_id} in the index")
-        if key == "allowed_export" and exports_blocked(Episode.model_validate_json(row["record_json"])):
+        if key == "allowed_export" and exports_blocked(_decided(Episode.model_validate_json(row["record_json"]),
+                                                                self.rows("label"))):
             raise ValueError(f"episode {episode_id} has no clear licence (rights unknown): no export is allowed")
         new = {"workspace_id": row["workspace_id"], "session_id": row["session_id"], "episode_id": episode_id,
                "key": key, "value": value, "member_id": member_id,
@@ -432,6 +552,25 @@ class Index:
         self.add_label(episode_id, "outcome", outcome, member_id=member_id)
         if judge_id:
             self.add_label(episode_id, "judge_id", judge_id, member_id=member_id)
+
+
+def _complete_imports(builts: Sequence[Built]) -> tuple[list[Built], dict[str, str]]:
+    """Drop the sessions of an import that did not finish. An import writes ``import_id`` and ``import_sessions``
+    (how many sessions the whole import has) into each session's ``source_import`` event; fewer files than that
+    means a crash or an interrupt left it half done, and none of its sessions is indexed. Returns the sessions
+    kept and, for each one dropped, why."""
+    marks: dict[str, tuple[int, list[Built]]] = {}
+    for b in builts:
+        ev = next((e for e in b.events if e.type == IMPORT_EVENT), None)
+        d = dict(ev.data) if ev is not None else {}
+        if isinstance(d.get("import_id"), str) and isinstance(d.get("import_sessions"), int):
+            marks.setdefault(d["import_id"], (d["import_sessions"], []))[1].append(b)
+    drop: dict[str, str] = {}
+    for iid, (want, have) in marks.items():
+        if len(have) != want:
+            for b in have:
+                drop[b.session.id] = f"import {iid} is incomplete: {len(have)} of {want} sessions found"
+    return [b for b in builts if b.session.id not in drop], drop
 
 
 # ---------------------------------------------------------------- what `rplat session show` prints
@@ -449,7 +588,13 @@ def _decided(ep: Episode, labels: Sequence[dict[str, Any]]) -> Episode:
         vals = [x["value"] for x in mine if x["key"] == key]
         if vals:
             update[field_] = tuple(dict.fromkeys([*getattr(ep, field_), *vals]))
-    if exports_blocked(ep):
+    decided = [x["value"] for x in mine if x["key"] == "license" and clean_license(x["value"]) is not None
+               and x.get("member_id")]
+    if decided:  # a person named the licence: it replaces the claimed one, and its unknown/conflict marks go
+        update["rights"] = ep.rights.model_copy(update={
+            "license": decided[-1].strip(),
+            "restrictions": tuple(r for r in ep.rights.restrictions if r not in (LICENSE_UNKNOWN, LICENSE_CONFLICT))})
+    if exports_blocked(ep.model_copy(update=update) if update else ep):
         update["allowed_exports"] = ()  # whatever a label row says: unknown rights export nowhere
     return ep.model_copy(update=update) if update else ep
 

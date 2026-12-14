@@ -7,13 +7,20 @@ and the dataset checks exactly as captured data does. There is no other path in 
 - The raw session is the unit of separation: by default every episode gets its own session, so a split can put any
   two episodes on opposite sides. ``group="dataset"`` puts them all in one session instead, which keeps them on one
   side of a split (use it when episodes of one recording are correlated).
-- Fail closed. A frame with a non-finite value, a wrong width, a joint order that differs between episodes, a time
-  that does not rise or an unknown word is refused before anything is written (``SinkRefused``). A failed write
-  leaves no session file behind.
+- Fail closed and all or nothing. Every episode is checked before anything is written: a frame with a non-finite
+  value, a wrong width, a joint order that differs between episodes, a time that does not rise or an unknown word
+  refuses the whole batch (``SinkRefused``). Sessions are then written into a hidden staging folder inside the raw
+  folder (``rebuild`` never looks there) and moved into place only when every one is complete. Any failure,
+  including Ctrl-C, removes what was staged and what was moved. Each session's ``source_import`` event also names
+  the import and how many sessions it has, so ``Index.rebuild`` leaves out the sessions of an import that is
+  missing some (a crash between two moves).
 - Rights and provenance travel with the session as a ``source_import`` event in the raw file (where the data came
-  from, the revision, the licence, the import time, the hash of every source file). The index reads it back into
-  ``Episode.rights``. A licence that is missing or unclear is recorded as unknown, and the index never allows an
-  export of such an episode.
+  from, the revision, the licence claimed, the import time, the hash of every source file). That event is the
+  immutable record of what the importer claimed (ADR 0015). The index starts ``Episode.rights`` from it, most
+  restrictive claim first, and a person's licence label decides from there. Unknown means no export.
+- Lineage. A policy step needs its ``policy_call_id`` and ``chunk_offset``; a source passes them in the frame's
+  observations under ``LINEAGE_CALL`` and ``LINEAGE_OFFSET`` (the slot's ``SourceFrame`` is frozen) and the sink
+  writes them into the control step, so a copied rollout reads back as frames with its lineage intact.
 - Times. Source times are relative (a dataset counts from zero), so each session is placed on the station clock so
   that its last sample falls at the import time. The writer's clock is replayed to each sample's own time, which
   makes write time equal capture time: the file carries no real delay to measure, so ``frame_age`` is not evidence
@@ -22,7 +29,10 @@ and the dataset checks exactly as captured data does. There is no other path in 
 from __future__ import annotations
 
 import math
+import os
+import shutil
 import time
+import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,6 +47,9 @@ from rplat.schema.vocab import CONTROL_SOURCES, EPISODE_SOURCES, SESSION_MODES
 from rplat.slots import SourceEpisode
 
 EPISODE_GAP_NS = 1_000_000_000  # between two episodes of one session
+LINEAGE_CALL = "lineage/policy_call_id"  # observation key: the policy call a step came from (a ``pc_`` id)
+LINEAGE_OFFSET = "lineage/chunk_offset"  # observation key: the step's place in that call's chunk (an int >= 0)
+STAGING = ".staging-"  # prefix of the hidden folder an import is written into; a rebuild only globs ``*.mcap``
 
 
 class SinkRefused(ValueError):
@@ -85,6 +98,8 @@ class _Shape:
     state: np.ndarray  # (frames, joints)
     action: np.ndarray
     sources: tuple[str, ...]  # control source of each frame
+    calls: tuple[str, ...]  # policy call id of each frame, "" for none
+    offsets: tuple[int | None, ...]  # chunk offset of each frame
 
 
 def _joint_key(ep: SourceEpisode) -> str:
@@ -116,6 +131,8 @@ def check_episode(ep: SourceEpisode) -> _Shape:
     times = np.empty(len(ep.frames), dtype=np.int64)
     state = np.empty((len(ep.frames), n), dtype=np.float64)
     action = np.empty((len(ep.frames), n), dtype=np.float64)
+    calls: list[str] = []
+    offsets: list[int | None] = []
     for i, f in enumerate(ep.frames):
         if f.control_source not in CONTROL_SOURCES:
             raise SinkRefused(f"frame {i}: unknown control source {f.control_source!r}")
@@ -136,20 +153,55 @@ def check_episode(ep: SourceEpisode) -> _Shape:
             raise SinkRefused(f"frame {i}: bad time {f.time_ns!r}")
         if i and f.time_ns <= times[i - 1]:
             raise SinkRefused(f"frame {i}: time {f.time_ns} does not rise after {int(times[i - 1])}")
+        call, off = f.observations.get(LINEAGE_CALL), f.observations.get(LINEAGE_OFFSET)
+        if (call is None) != (off is None):
+            raise SinkRefused(f"frame {i}: policy_call_id and chunk_offset come together")
+        if call is not None:
+            if not (isinstance(call, str) and call.startswith("pc_") and len(call) > 3):
+                raise SinkRefused(f"frame {i}: bad policy call id {call!r}")
+            if isinstance(off, bool) or not isinstance(off, (int, np.integer)) or off < 0:
+                raise SinkRefused(f"frame {i}: bad chunk offset {off!r}")
+        if f.control_source == "policy" and call is None:
+            raise SinkRefused(f"frame {i}: a policy step needs its policy call id and chunk offset "
+                              f"(observations {LINEAGE_CALL!r} and {LINEAGE_OFFSET!r})")
+        calls.append(call or "")
+        offsets.append(None if off is None else int(off))
         times[i], state[i], action[i] = f.time_ns, v, a
-    return _Shape(role, joints, times, state, action, tuple(f.control_source for f in ep.frames))
+    return _Shape(role, joints, times, state, action, tuple(f.control_source for f in ep.frames), tuple(calls),
+                  tuple(offsets))
 
 
 def _station_clock_ns() -> int:
     return time.time_ns()
 
 
+def validate_episodes(episodes: Iterable[SourceEpisode]) -> list[tuple[SourceEpisode, _Shape]]:
+    """Check every episode and that they share one arm and one joint order. Nothing is written. Raises
+    ``SinkRefused`` for the first problem, naming the episode."""
+    out: list[tuple[SourceEpisode, _Shape]] = []
+    first: _Shape | None = None
+    for k, ep in enumerate(episodes):
+        try:
+            shape = check_episode(ep)
+        except SinkRefused as e:
+            raise SinkRefused(f"episode {k}: {e}") from None
+        if first is None:
+            first = shape
+        elif (shape.role, shape.joints) != (first.role, first.joints):
+            raise SinkRefused(f"episode {k}: joint order differs: {first.role}/{list(first.joints)} then "
+                              f"{shape.role}/{list(shape.joints)}")
+        out.append((ep, shape))
+    return out
+
+
 def write_sessions(episodes: Iterable[SourceEpisode], target: Target, provenance: Mapping[str, Any], *,
                    nominal_hz: float, group: str = "episode", now_ns: Callable[[], int] = _station_clock_ns,
                    on_session: Callable[[Written], None] | None = None) -> list[Written]:
-    """Write ``episodes`` as raw sessions under ``target.raw_dir``. ``provenance`` is recorded in every session's
-    ``source_import`` event; it needs ``provenance`` (a name such as ``hf:org/name@rev``) and ``license`` (None or
-    a string), and may carry anything else that is JSON. Returns what was written, in order."""
+    """Write ``episodes`` as raw sessions under ``target.raw_dir``, all or nothing. ``provenance`` is recorded in
+    every session's ``source_import`` event; it needs ``provenance`` (a name such as ``hf:org/name@rev``) and may
+    carry a ``license`` claim for the whole batch, ``restrictions`` and anything else that is JSON; each episode's
+    own ``rights`` are recorded beside it. Nothing here decides a licence: the index does. Returns what was written,
+    in order. On any failure, an interrupt included, no session file is left in ``raw_dir``."""
     if group not in ("episode", "dataset"):
         raise ValueError("group is 'episode' or 'dataset'")
     if not (isinstance(nominal_hz, (int, float)) and math.isfinite(nominal_hz) and nominal_hz > 0):
@@ -158,32 +210,37 @@ def write_sessions(episodes: Iterable[SourceEpisode], target: Target, provenance
         raise SinkRefused("provenance needs a 'provenance' name: where the data came from")
     if target.mode is not None and target.mode not in SESSION_MODES:
         raise SinkRefused(f"unknown session mode {target.mode!r}")
+    checked = validate_episodes(episodes)  # all of it, before one byte is written
+    batches = [[c] for c in checked] if group == "episode" else ([checked] if checked else [])
+    import_id = uuid.uuid4().hex
     target.raw_dir.mkdir(parents=True, exist_ok=True)
-    out: list[Written] = []
-    batch: list[tuple[SourceEpisode, _Shape]] = []
-    first: _Shape | None = None
-    for ep in episodes:
-        shape = check_episode(ep)
-        if first is None:
-            first = shape
-        elif (shape.role, shape.joints) != (first.role, first.joints):
-            raise SinkRefused(f"episode joint order differs: {first.role}/{list(first.joints)} then "
-                              f"{shape.role}/{list(shape.joints)}")
-        batch.append((ep, shape))
-        if group == "episode":
-            out.append(_write(batch, target, provenance, nominal_hz, now_ns))
-            batch = []
-            if on_session:
-                on_session(out[-1])
-    if batch:
-        out.append(_write(batch, target, provenance, nominal_hz, now_ns))
+    stage = target.raw_dir / f"{STAGING}{import_id}"
+    stage.mkdir()
+    moved: list[Path] = []
+    ok = False
+    try:
+        staged = [_write(b, target, stage, {**provenance, "import_id": import_id, "import_sessions": len(batches)},
+                         nominal_hz, now_ns) for b in batches]
+        out = []
+        for w in staged:  # same folder tree, so each move is one atomic rename
+            final = target.raw_dir / w.path.name
+            os.replace(w.path, final)
+            moved.append(final)
+            out.append(Written(w.session_id, final, w.episode_ids, w.frames, w.data_seconds))
+        ok = True
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+        if not ok:
+            for p in moved:
+                p.unlink(missing_ok=True)
+    for w in out:
         if on_session:
-            on_session(out[-1])
+            on_session(w)
     return out
 
 
-def _write(batch: Sequence[tuple[SourceEpisode, _Shape]], target: Target, provenance: Mapping[str, Any],
-           nominal_hz: float, now_ns: Callable[[], int]) -> Written:
+def _write(batch: Sequence[tuple[SourceEpisode, _Shape]], target: Target, folder: Path,
+           provenance: Mapping[str, Any], nominal_hz: float, now_ns: Callable[[], int]) -> Written:
     imported_at = now_ns()
     shapes = [s for _, s in batch]
     offsets, cursor = [], 0  # where each episode's first sample sits, from the session start
@@ -194,7 +251,7 @@ def _write(batch: Sequence[tuple[SourceEpisode, _Shape]], target: Target, proven
     base = max(imported_at - total, 1)
     first = shapes[0]
     ses = new_id("ses")
-    path = target.raw_dir / f"{ses}.mcap"
+    path = folder / f"{ses}.mcap"
     mode = target.mode or ("sim" if batch[0][0].source == "sim" else "teleop")
     meta = SessionMeta(session_id=ses, workspace_id=target.workspace_id, station_id=target.station_id,
                        snapshot_id=target.snapshot_id, snapshot_digest=target.snapshot_digest, mode=mode,
@@ -220,7 +277,8 @@ def _write(batch: Sequence[tuple[SourceEpisode, _Shape]], target: Target, proven
                 clock.at(t)
                 w.joint_states(s.role, t, s.state[i])
                 w.action_commanded(s.role, t, s.action[i])
-                w.control_step(s.role, t, step, control_source=s.sources[i], takeover_phase="autonomous")
+                w.control_step(s.role, t, step, control_source=s.sources[i], takeover_phase="autonomous",
+                               policy_call_id=s.calls[i], chunk_offset=s.offsets[i])
                 step += 1
             w.end_episode("finished", t_ns=t0 + int(rel[-1]))
         w.close()
@@ -254,3 +312,24 @@ def index_and_gate(written: Written, index: Any, *, meta: Any = None) -> Indexed
             index.add_label(ep.id, "validity_flag", "invalid")
             flagged.append(ep.id)
     return IndexedSession(written, report.passed, tuple(c.name for c in report.failed), tuple(flagged), report)
+
+
+def index_and_gate_all(written: Sequence[Written], index: Any, *, meta: Any = None) -> list[IndexedSession]:
+    """Gate every session, then index them all in one step with the failing episodes flagged ``invalid``. All or
+    nothing: if anything fails or is interrupted, the index is unchanged and the raw files of this import are
+    removed. (A kill that leaves them behind is covered by ``Index.rebuild``, which gates import sessions itself.)"""
+    from rplat.data.gate import gate_session
+
+    ok = False
+    try:
+        reports = [gate_session(w.path) for w in written]
+        invalid = [e for w, r in zip(written, reports) for e in w.episode_ids if r.failed_for(e)]
+        index.ingest_many([w.path for w in written], invalid=invalid, meta=meta)
+        ok = True
+    finally:
+        if not ok:
+            for w in written:
+                w.path.unlink(missing_ok=True)
+    bad = set(invalid)
+    return [IndexedSession(w, r.passed, tuple(c.name for c in r.failed),
+                           tuple(e for e in w.episode_ids if e in bad), r) for w, r in zip(written, reports)]

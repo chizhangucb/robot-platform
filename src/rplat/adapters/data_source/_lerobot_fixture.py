@@ -12,7 +12,8 @@ JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_ro
 def write_dataset(root: Path, *, episodes: int = 3, frames: int = 10, fps: float = 30.0, layout: str = "v3",
                   license: str | None = "apache-2.0", joints: Sequence[str] = JOINTS, suffix: str = ".pos",
                   task: str = "pick the cube", robot_type: str = "so101_follower", readme: bool = True,
-                  state_names: Sequence[str] | None = None, video: bool = True) -> Path:
+                  state_names: Sequence[str] | None = None, video: bool = True, unit: str | None = "radians",
+                  source: str | None = "real", info_license: str | None = None) -> Path:
     """Write ``episodes`` episodes of ``frames`` frames. State swings smoothly within +-1.5 rad; action leads it a little. ``layout``
     is ``v3`` (one parquet for all episodes, tasks.parquet) or ``v2`` (one parquet per episode, tasks.jsonl)."""
     import numpy as np
@@ -33,11 +34,17 @@ def write_dataset(root: Path, *, episodes: int = 3, frames: int = 10, fps: float
         "index": {"dtype": "int64", "shape": [1], "names": None},
         "task_index": {"dtype": "int64", "shape": [1], "names": None},
     }
+    if unit:  # the dataset states its unit; a test of a dataset that does not passes unit=None
+        feats["action"]["unit"] = feats["observation.state"]["unit"] = unit
     if video:
         feats["observation.images.up"] = {"dtype": "video", "shape": [48, 64, 3], "names": ["height", "width", "channels"]}
     info = {"codebase_version": "v3.0" if layout == "v3" else "v2.1", "robot_type": robot_type,
             "total_episodes": episodes, "total_frames": episodes * frames, "total_tasks": 1, "fps": fps,
             "features": feats}
+    if source:
+        info["source"] = source
+    if info_license:
+        info["license"] = info_license
     (root / "meta" / "info.json").write_text(json.dumps(info, indent=2))
     rows = {"timestamp": [], "frame_index": [], "episode_index": [], "index": [], "task_index": [],
             "observation.state": [], "action": []}

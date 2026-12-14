@@ -7,6 +7,11 @@ the platform does not already check, and they let nothing through that a check w
 - the session must be sealed, be in the index, and its file must still hold the bytes the index hashed;
 - the integrity gate must pass on it (a recorded exception does not count here: it is read as a failure);
 - an episode must be in the index with no validity flag at all, and complete;
+- rights are carried, never made. Each episode keeps the rights the index holds for its origin (licence, owner,
+  restrictions, so an unknown licence stays unknown and a person's licence decision is kept); where a session
+  combines episodes the index applies the most restrictive claim. This source never names a licence itself;
+- lineage is carried: a policy step keeps its ``policy_call_id`` and ``chunk_offset`` (in the frame's observations,
+  see ``rplat.data.source_ingest``), so a copy written through the sink reads back with its lineage;
 - every frame must be an autonomous step by the policy, a planner or a script. A takeover, pause, sync, blend or
   rewind phase, a human step or a stop latch drops the whole episode, because ``SourceFrame`` cannot carry the
   phase and an intervention must never be hidden by a hand-over.
@@ -62,7 +67,9 @@ class RecordedSessions(DataSource):
         import numpy as np
 
         from rplat.data.gate import gate_session
+        from rplat.data.index import rights_claim
         from rplat.data.session import SessionError, SessionReader, commanded_topic, joint_topic, sha256_file
+        from rplat.data.source_ingest import LINEAGE_CALL, LINEAGE_OFFSET
 
         try:
             reader = SessionReader(path)
@@ -114,12 +121,15 @@ class RecordedSessions(DataSource):
                 yield SourceEpisode(
                     source=rec.source,
                     frames=tuple(SourceFrame(time_ns=f.log_time_ns,
-                                             observations={f"{role}/joint_states": np.asarray(joints[f.log_time_ns])},
+                                             observations={f"{role}/joint_states": np.asarray(joints[f.log_time_ns]),
+                                                           **({LINEAGE_CALL: f.policy_call_id,
+                                                               LINEAGE_OFFSET: f.chunk_offset}
+                                                              if f.policy_call_id is not None else {})},
                                              control_source=f.control_source,
                                              action=tuple(float(x) for x in commanded[f.log_time_ns]))
                                  for f in frames),
                     action_names=tuple(f"{role}/{j}" for j in names), task=rec.task_id or "",
-                    rights={"license": "internal", "origin": f"session:{meta.session_id}", "revision": row.raw_sha256 or ""})
+                    rights=rights_claim(rec.rights, origin=f"session:{meta.session_id}", revision=row.raw_sha256 or ""))
 
 
 def write_fixture(workdir: Path, mode: str, *, sessions: int = 2, episodes: int = 2) -> tuple[Path, Path]:

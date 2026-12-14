@@ -56,10 +56,11 @@ def register(app: typer.Typer) -> None:
                                   "'dataset': all episodes in one session, so a split keeps them on one side."),
         limit: int = typer.Option(1_000_000, "--limit", min=1, help="Import at most this many episodes."),
         role: str = typer.Option("follower", "--role", help="Device role the arm gets in the sessions."),
-        episode_source: str = typer.Option(None, "--source", help="real, sim or generated (default: from the "
-                                           "dataset's robot type)."),
-        units: str = typer.Option("auto", "--units", help="auto (values within +-7 are taken as radians, larger "
-                                  "refused), radians, degrees (converted) or raw (kept, unit unknown)."),
+        episode_source: str = typer.Option(None, "--source", help="real or sim. Required unless the dataset's "
+                                           "meta/info.json states it: a name is never taken as evidence."),
+        units: str = typer.Option(None, "--units", help="radians, degrees (converted to radians) or raw (kept, "
+                                  "unit unknown). Required unless the dataset's metadata states its unit: "
+                                  "nothing is assumed."),
         joints: str = typer.Option(None, "--joints", help="Comma separated joint names, when the dataset has none."),
         skip_bad: bool = typer.Option(False, "--skip-bad", help="Import the good episodes and record the refused "
                                       "ones, instead of refusing the whole dataset."),
@@ -81,7 +82,13 @@ def register(app: typer.Typer) -> None:
         )
         from rplat.config import Config
         from rplat.data.index import Index
-        from rplat.data.source_ingest import SinkRefused, Target, index_and_gate, write_sessions
+        from rplat.data.source_ingest import (
+            SinkRefused,
+            Target,
+            index_and_gate_all,
+            validate_episodes,
+            write_sessions,
+        )
         from rplat.platform import Platform
         from rplat.station.snapshot import LOCAL_WORKSPACE_ID
 
@@ -113,6 +120,10 @@ def register(app: typer.Typer) -> None:
             raise refuse("the dataset cannot be imported: " + "; ".join(e.reasons)) from None
         if not eps:
             raise refuse("no episodes to import")
+        try:
+            validate_episodes(eps)  # everything is checked before a station, a snapshot or a byte is written
+        except SinkRefused as e:
+            raise refuse(str(e)) from None
         platform = Platform(cfg)
         idx = Index(index or cfg.home / "index")
         before = _already(idx, src.origin, src.revision)
@@ -130,12 +141,17 @@ def register(app: typer.Typer) -> None:
         except (SinkRefused, ValueError) as e:
             raise refuse(str(e)) from None
         t_write = time.perf_counter() - t0
-        results = [index_and_gate(w, idx, meta=platform.meta) for w in written]
+        try:
+            results = index_and_gate_all(written, idx, meta=platform.meta)  # all or nothing, interrupts included
+        except Exception as e:  # noqa: BLE001 - the raw files are already removed; say why
+            raise refuse(f"nothing was imported: {type(e).__name__}: {e}") from None
         took = time.perf_counter() - t0
         data_s = sum(w.data_seconds for w in written)
         failed = [r for r in results if not r.gate_passed]
         out = {"origin": src.origin, "revision": src.revision, "license": src.license or "unknown",
                "license_source": src.license_source, "units": prov["units"], "units_basis": prov["units_basis"],
+               "source": prov["source"], "source_basis": prov["source_basis"], "warnings": prov["warnings"],
+               "license_conflict": prov["license_conflict"],
                "imported_at_ns": written and _imported_at(written[0].path),
                "episodes_imported": sum(len(w.episode_ids) for w in written),
                "episodes_refused": prov["refused_episodes"], "not_imported": prov["not_imported"]["video_or_image_features"],
@@ -168,7 +184,12 @@ def _render(d: dict, fetched: Any) -> str:
              f"  licence {d['license']} (from {d['license_source']})  imported {when}",
              "  rights: " + ("recorded; no export is allowed until a person labels one"
                              if d["license"] != "unknown" else "licence UNKNOWN, recorded as such: no export is ever allowed")]
+    lines.append(f"  source {d['source']} ({d['source_basis']})")
     lines.append(f"  units {d['units']} ({d['units_basis']})")
+    for w in d["warnings"]:
+        lines.append(f"  WARNING: {w}")
+    if d["license_conflict"]:
+        lines.append("  the README and info.json name different licences: treated as unknown")
     if d["units"] == "unknown":
         lines.append("  NOTE: the numbers are kept raw and the gate's motion tolerances are in radians, so its motion "
                      "checks do not fit this data")

@@ -76,14 +76,17 @@ def test_skip_bad_imports_the_rest_and_says_what_was_refused(tmp_path, home):
     assert code == 0 and "imported 2 episodes" in out and "REFUSED episode 0" in out
 
 
-def test_units_beyond_radians_are_refused_with_the_options(tmp_path, home):
-    root = write_dataset(tmp_path / "big", episodes=1, frames=20)
+def test_units_are_never_assumed_and_a_check_only_warns(tmp_path, home):
+    root = write_dataset(tmp_path / "big", episodes=1, frames=20, unit=None)
     edit_rows(root, lambda c: c.__setitem__("action", [[90.0] * 6 for _ in c["action"]]))
     code, out = run("import", "lerobot", str(root))
-    assert code == 2 and "not radians" in out and "--units" in out
+    assert code == 2 and "does not state its joint unit" in out and "--units" in out
+    assert not list((home / "sessions").glob("*.mcap")) if (home / "sessions").exists() else True
     code, out = run("import", "lerobot", str(root), "--units", "raw")
     assert "units unknown" in out and "do not fit this data" in out
     assert code in (0, 1)
+    code, out = run("import", "lerobot", str(root), "--units", "radians", "--reimport")
+    assert code in (0, 1) and "WARNING: units are radians but values reach" in out  # a warning, not a refusal
 
 
 def test_the_same_revision_is_not_imported_twice(ds, home):
