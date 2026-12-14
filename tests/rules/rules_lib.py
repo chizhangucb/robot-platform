@@ -5,7 +5,7 @@ import re
 import subprocess
 from pathlib import Path
 
-EM_DASH = "—"
+EM_DASH = chr(0x2014)
 
 VENDOR_SDKS = frozenset(
     {
