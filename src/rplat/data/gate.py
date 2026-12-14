@@ -2,14 +2,18 @@
 
 Six checks read the raw file and name what is wrong with it:
 
-- ``stream_rate``: a sensor stream delivers at least ``min_rate_ratio`` of its nominal rate inside each episode, from
-  its first sample on. A stream that never delivers (a dead camera, the thing a commit's ``late_streams`` only hints at,
-  ADR 0007) fails here too.
+- ``stream_rate``: a sensor stream delivers at least ``min_rate_ratio`` of its nominal rate inside each episode
+  (in the first episode, from its first sample on: a late start there is ``warm_up``'s), and is never silent for
+  longer than ``max_gap_s`` there, so a long dropout is not averaged away in a long episode. A stream that never
+  delivers (a dead camera, the thing a commit's ``late_streams`` only hints at, ADR 0007), or delivers nothing in an
+  episode, fails here too, with or without a nominal rate.
 - ``repeated_frames``: a camera hands over the same bytes, or a joint stream the same reading, ``max_repeat_run``
-  times in a row while an arm is commanded to move (a frozen driver). A still scene draws identical frames, so a
-  repeat during a hold or between episodes is not a fault.
+  times in a row while the arm moves (a frozen driver). A still scene draws identical frames, so a repeat during a
+  hold or between episodes is not a fault. See ``_Motion`` for what says the arm moves.
 - ``frame_age``: how long a sensor sample sat before it was written (write time minus capture time) is within
-  ``max_frame_age_s`` at the 95th percentile, per stream and per episode.
+  ``max_frame_age_s`` at the 95th percentile, per stream and per episode, however short the episode. A stream fails
+  only with at least two late samples in a group, so one late write never decides it (the floor: a group of one
+  sample cannot fail).
 - ``missing_fields``: a sensor message with no data, no frame id, no or short joint values, a non-finite value, or a
   control step with no commanded action.
 - ``timestamp_order``: a stream's capture times strictly increase in write order, its in-message stamp equals its
@@ -23,6 +27,7 @@ a recorded ``CheckException``. A covered check is ``excepted``, not passed: the 
 from __future__ import annotations
 
 import bisect
+import itertools
 import math
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -50,10 +55,14 @@ class GateBlocked(Exception):
 @dataclass(frozen=True)
 class GateConfig:
     min_rate_ratio: float = 0.8  # delivered samples over nominal, per episode
+    max_gap_s: float = 0.5  # longest silence of a sensor stream inside an episode (at least 3 nominal periods)
     max_repeat_run: int = 10  # identical samples in a row
     max_frame_age_s: float = 0.1  # 95th percentile of write time minus capture time
     warm_up_s: float = 1.0  # first sample of every sensor stream, after the first episode starts
-    min_age_samples: int = 10  # fewer samples than this in an episode (or between episodes) are not judged for age
+    # joint units (rad), about 3 degrees: the arm moved, or a command moved it, by more than noise and more than a
+    # coarse sim camera resolves (sim6's 64x48 flat view draws the last 0.02 rad of a stop as one frame)
+    motion_tol: float = 0.05
+    command_gap: float = 0.1  # joint units (rad): a position command this far from a frozen reading moves the arm
     examples: int = 3  # how many samples a finding names
 
 
@@ -109,8 +118,7 @@ class GateReport:
 
     def failed_for(self, episode_id: str) -> tuple[CheckResult, ...]:
         """Failed checks that name this episode or the whole session."""
-        return tuple(c for c in self.failed
-                     if any(f.excepted_by is None and f.episode_id in (None, episode_id) for f in c.findings))
+        return tuple(c for c in self.failed if open_findings(c, episode_id))
 
     def exceptions_for(self, episode_id: str) -> tuple[str, ...]:
         """Ids of the exceptions that cover a finding naming this episode or the whole session."""
@@ -122,8 +130,8 @@ class GateReport:
         """Block at use: raise ``GateBlocked`` naming each failed check unless the session passed."""
         if self.failed:
             raise GateBlocked(f"session {self.session_id} failed the integrity gate: "
-                              + "; ".join(f"{c.name}: {c.findings[0].stream or 'session'}: {c.findings[0].message}"
-                                         for c in self.failed))
+                              + "; ".join(f"{c.name}: {f.stream or 'session'}: {f.message}"
+                                         for c in self.failed for f in open_findings(c)[:1]))
         return self
 
     def to_dict(self) -> dict[str, Any]:
@@ -151,6 +159,12 @@ class GateReport:
         return "\n".join(lines)
 
 
+def open_findings(check: CheckResult, episode_id: str | None = None) -> tuple[Finding, ...]:
+    """The findings of a check that no exception covers; with ``episode_id``, those naming it or the whole session."""
+    return tuple(f for f in check.findings if f.excepted_by is None
+                 and (episode_id is None or f.episode_id in (None, episode_id)))
+
+
 # ---------------------------------------------------------------- the checks
 
 
@@ -164,9 +178,10 @@ class _Stream:
         self.ages: list[int] = []
         self.bad_fields: list[tuple[int, str]] = []
         self.bad_order: list[tuple[int, str]] = []
+        self.positions: list[tuple[int, tuple[float, ...]]] = []  # joint streams: (capture time, positions)
         self.run = 1  # current run of identical samples
         self.prev: Any = None
-        self.runs: list[tuple[int, int, int]] = []  # start time, end time, length of runs at the limit
+        self.runs: list[list[Any]] = []  # runs at the limit: first index, last index, the repeated value
 
 
 def _finite(v: Sequence[float]) -> bool:
@@ -190,11 +205,6 @@ def gate_session(path: str | Path, config: GateConfig | None = None, *,
         if i >= 0 and (episodes[i][1] is None or t <= episodes[i][1]):
             return episodes[i][2]
         return None
-
-    def episodes_in(lo: int, hi: int) -> list[str | None]:
-        """Every episode a time range overlaps (``[None]`` when it sits between episodes)."""
-        out = [ep for s, e, ep in episodes if s <= hi and (e is None or e >= lo)]
-        return out or [None]
 
     state = {t: _Stream(i) for t, i in infos.items() if i.kind in _SENSOR_KINDS + _STATION_KINDS}
     decoders = {t: msgs.schema(i.schema_name).decode for t, i in infos.items() if i.kind in _SENSOR_KINDS}
@@ -225,7 +235,7 @@ def gate_session(path: str | Path, config: GateConfig | None = None, *,
 
     results = [
         _stream_rate(state, episodes, cfg),
-        _repeated(state, reader, episodes_in, cfg),
+        _repeated(state, reader, episode_at, cfg),
         _frame_age(state, episode_at, cfg),
         _missing(state, commanded_times, control_times, episode_at, cfg),
         _order(state, episode_at, cfg),
@@ -249,8 +259,10 @@ def _camera(st: _Stream, d: Mapping[str, Any], t: int, info, cfg: GateConfig) ->
         st.bad_fields.append((t, "no " + ", ".join(missing)))
     if d["timestamp"] != t:
         st.bad_order.append((t, f"stamp {d['timestamp']} differs from log_time"))
-    if data:  # an empty frame is a missing field, not a repeated frame
-        _runs(st, data, t, cfg)
+    if data:
+        _runs(st, data, cfg)
+    else:  # an empty frame is a missing field, and it ends a run of repeated frames
+        st.run, st.prev = 1, None
 
 
 def _joint(st: _Stream, d: Mapping[str, Any], t: int, info, cfg: GateConfig) -> None:
@@ -269,18 +281,21 @@ def _joint(st: _Stream, d: Mapping[str, Any], t: int, info, cfg: GateConfig) -> 
         st.bad_fields.append((t, "; ".join(bad)))
     if msgs.stamp_ns(d["header"]["stamp"]) != t:
         st.bad_order.append((t, "stamp differs from log_time"))
+    if len(d["position"]) == n and _finite(d["position"]):
+        st.positions.append((t, tuple(d["position"])))
     if d["position"]:
-        _runs(st, (tuple(d["position"]), tuple(d["velocity"]), tuple(d["effort"])), t, cfg)
+        _runs(st, (tuple(d["position"]), tuple(d["velocity"]), tuple(d["effort"])), cfg)
 
 
-def _runs(st: _Stream, value: Any, t: int, cfg: GateConfig) -> None:
-    """Track runs of identical samples; a run that reaches the limit is kept once, with its last time."""
+def _runs(st: _Stream, value: Any, cfg: GateConfig) -> None:
+    """Track runs of identical samples; a run that reaches the limit is kept once, with its last index."""
     if st.prev is not None and value == st.prev:
         st.run += 1
+        last = len(st.times) - 1
         if st.run == cfg.max_repeat_run:
-            st.runs.append([st.times[-st.run], t, st.run])  # type: ignore[arg-type]
+            st.runs.append([last - st.run + 1, last, value])
         elif st.run > cfg.max_repeat_run:
-            st.runs[-1][1], st.runs[-1][2] = t, st.run  # type: ignore[index]
+            st.runs[-1][1] = last
     else:
         st.run = 1
     st.prev = value
@@ -305,20 +320,30 @@ def _named(check: str, findings: list[Finding]) -> CheckResult:
 
 
 def _stream_rate(state, episodes, cfg: GateConfig) -> CheckResult:
+    """Each sensor stream, in each episode. In the first episode the rate counts from the stream's first sample (a
+    late start there is ``warm_up``'s); in every later one from the episode start, so a stream that starts late in a
+    later episode, or delivers nothing in one, is named for it. A stream with no nominal rate is judged only for
+    delivering nothing."""
     findings: list[Finding] = []
     sensors = [s for s in state.values() if s.info.kind in _SENSOR_KINDS]
-    ends = [s.times[-1] for s in sensors if s.times]
+    ends = [max(s.times) for s in sensors if s.times]
     for st in sensors:
         hz = st.info.nominal_hz
-        if not hz:
-            continue
         name = st.info.topic
         if not st.times:
-            findings.append(Finding("", f"delivered no samples (nominal {hz:g} Hz)", name))
+            nominal = f"nominal {hz:g} Hz" if hz else "no nominal rate"
+            findings.append(Finding("", f"delivered no samples ({nominal})", name))
             continue
-        first = st.times[0]
+        if not hz:
+            continue
+        times = sorted(st.times)
+        first = times[0]
         if episodes:
-            windows = [(max(s, first), e if e is not None else max(ends), ep) for s, e, ep in episodes]
+            windows = []
+            for k, (s, e, ep) in enumerate(episodes):
+                hi = e if e is not None else max(ends)
+                lo = max(s, first) if k == 0 and first <= hi else s
+                windows.append((lo, hi, ep))
         else:
             windows = [(first, max(ends), None)]
         for lo, hi, ep in windows:
@@ -326,65 +351,158 @@ def _stream_rate(state, episodes, cfg: GateConfig) -> CheckResult:
             expected = span * hz
             if expected < 1:
                 continue
-            got = bisect.bisect_right(st.times, hi) - bisect.bisect_left(st.times, lo)
+            i, j = bisect.bisect_left(times, lo), bisect.bisect_right(times, hi)
+            got = j - i
             if got < cfg.min_rate_ratio * expected:
                 findings.append(Finding("", f"delivered {got / span:.1f} Hz of nominal {hz:g} Hz "
                                         f"({got} samples in {span:.2f} s)", name, ep))
+                continue
+            edges = [lo, *times[i:j], hi]
+            silent, at = max((b - a, a) for a, b in itertools.pairwise(edges))
+            if silent / _NS > max(cfg.max_gap_s, 3 / hz):
+                findings.append(Finding("", f"silent for {silent / _NS:.2f} s from t={at} (limit "
+                                        f"{max(cfg.max_gap_s, 3 / hz):.2f} s), though {got / span:.1f} Hz over the "
+                                        "episode", name, ep))
     return _named("stream_rate", findings)
 
 
-def _repeated(state, reader: SessionReader, episodes_in, cfg: GateConfig) -> CheckResult:
-    """Runs of identical samples count only while an arm is commanded to move: a still scene draws identical frames
-    and a resting arm repeats its reading, but a stream that repeats while the arm moves is frozen. A run is named
-    for every episode it overlaps."""
+class _Commands:
+    """One arm's commanded actions, each in its own form: a joint position, or a joint velocity held until the next
+    command."""
+
+    def __init__(self, reader: SessionReader, topic: str):
+        rows = sorted((m.log_time_ns, tuple(m.data["position"]), tuple(m.data["velocity"]))
+                      for m in reader.messages([topic]))
+        n = max((len(p) or len(v) for _, p, v in rows), default=0)
+        self.times = [t for t, _, _ in rows]
+        self.position = [p or None for _, p, _ in rows]  # None: a velocity command
+        self.velocity = [v if not p and len(v) == n else (0.0,) * n for _, p, v in rows]
+        self.zero = (0.0,) * n
+        self.driven_at = []  # how far the velocity commands drove each joint, at each command time
+        acc = self.zero
+        for k, t in enumerate(self.times):
+            if k:
+                acc = tuple(a + x * (t - self.times[k - 1]) / _NS for a, x in zip(acc, self.velocity[k - 1],
+                                                                                 strict=True))
+            self.driven_at.append(acc)
+
+    def _at(self, t: int) -> int:
+        return bisect.bisect_right(self.times, t) - 1
+
+    def position_at(self, t: int) -> tuple[float, ...] | None:
+        k = self._at(t)
+        return self.position[k] if k >= 0 else None
+
+    def driven(self, t: int) -> tuple[float, ...]:
+        """How far the velocity commands have driven each joint by ``t``."""
+        k = self._at(t)
+        if k < 0:
+            return self.zero
+        return tuple(a + x * (t - self.times[k]) / _NS for a, x in zip(self.driven_at[k], self.velocity[k],
+                                                                       strict=True))
+
+
+def _far(a: Sequence[float], b: Sequence[float], tol: float) -> bool:
+    return any(abs(x - y) > tol for x, y in zip(a, b, strict=False))
+
+
+class _Motion:
+    """What says an arm moved between two times ``a`` and ``b``:
+
+    - its measured joint positions differ by more than ``motion_tol`` (noise stays under it);
+    - its position commands differ by more than ``motion_tol``, or its velocity commands drove it more than that;
+    - for its own joint stream only, a position command more than ``command_gap`` from the repeated reading (the
+      arm is sent somewhere it does not report being). Not for cameras: an arm that sags or presses on something
+      holds off its target at rest.
+
+    A camera follows every arm; a joint stream follows its own arm's commands (its readings are what is judged)."""
+
+    def __init__(self, state, reader: SessionReader, cfg: GateConfig):
+        self.cfg = cfg
+        self.measured: dict[str, tuple[list[int], list[tuple[float, ...]]]] = {}
+        for st in state.values():
+            if st.info.kind == "joint_states" and st.positions:
+                rows = sorted(st.positions)
+                self.measured[st.info.role] = ([r[0] for r in rows], [r[1] for r in rows])
+        self.commands = {st.info.role: _Commands(reader, st.info.topic) for st in state.values()
+                         if st.info.kind == "action_commanded"}
+
+    def _pose(self, role: str, t: int) -> tuple[float, ...] | None:
+        times, values = self.measured[role]
+        k = bisect.bisect_right(times, t) - 1
+        return values[k] if k >= 0 else None
+
+    def _commanded(self, cmd: _Commands, a: int, b: int) -> bool:
+        tol = self.cfg.motion_tol
+        pa, pb = cmd.position_at(a), cmd.position_at(b)
+        return (pa is not None and pb is not None and _far(pa, pb, tol)) or _far(cmd.driven(a), cmd.driven(b), tol)
+
+    def camera(self, a: int, b: int) -> bool:
+        for role in self.measured:
+            qa, qb = self._pose(role, a), self._pose(role, b)
+            if qa is not None and qb is not None and _far(qa, qb, self.cfg.motion_tol):
+                return True
+        return any(self._commanded(c, a, b) for c in self.commands.values())
+
+    def joint(self, role: str, reading: tuple[float, ...], a: int, b: int) -> bool:
+        cmd = self.commands.get(role)
+        if cmd is None:
+            return False
+        target = cmd.position_at(b)
+        return self._commanded(cmd, a, b) or (target is not None and _far(target, reading, self.cfg.command_gap))
+
+
+def _repeated(state, reader: SessionReader, episode_at, cfg: GateConfig) -> CheckResult:
+    """A run of identical samples is a fault only while the arm moves: a still scene draws identical frames and a
+    resting arm repeats its reading. Motion is judged per episode, for the part of the run inside it: a sample counts
+    when the arm has moved since the first sample of that part. A run with at least ``max_repeat_run - 1`` such
+    repeats over all its parts is frozen, and named for each episode (or the gap between episodes) where it repeated
+    while the arm moved, so an idle episode the run reaches is not blamed for motion elsewhere."""
     findings: list[Finding] = []
     if not any(st.runs for st in state.values()):
         return _named("repeated_frames", findings)
-    commanded = {s.info.role: s.info.topic for s in state.values() if s.info.kind == "action_commanded"}
-    cmd = {role: _command_track(reader, topic) for role, topic in commanded.items()}
+    motion = _Motion(state, reader, cfg)
     for st in state.values():
-        # a joint stream follows its own arm; a camera follows any arm
-        tracks = [cmd[st.info.role]] if st.info.kind == "joint_states" and st.info.role in cmd else list(cmd.values())
-        for lo, hi, n in st.runs:
-            if not any(_moves(track, lo, hi) for track in tracks):
+        is_joint = st.info.kind == "joint_states"
+        for first, last, value in st.runs:
+            times = st.times[first:last + 1]
+            parts = []
+            for ep, group in itertools.groupby(times, key=episode_at):
+                ts = list(group)
+                moved = sum(1 for t in ts[1:] if (motion.joint(st.info.role, value[0], ts[0], t) if is_joint
+                                                   else motion.camera(ts[0], t)))
+                parts.append((ep, moved, ts))
+            if sum(p[1] for p in parts) < cfg.max_repeat_run - 1:
                 continue
-            for ep in episodes_in(lo, hi):
-                findings.append(Finding("", f"{n} identical samples in a row from t={lo} to t={hi}, while the arm "
-                                        "is commanded to move", st.info.topic, ep))
+            for ep, moved, ts in parts:
+                if moved:
+                    findings.append(Finding("", f"{len(times)} identical samples in a row from t={times[0]} to "
+                                            f"t={times[-1]}; {moved} of them repeated while the arm moved here "
+                                            f"(t={ts[0]} to t={ts[-1]})", st.info.topic, ep))
     return _named("repeated_frames", findings)
 
 
-def _command_track(reader: SessionReader, topic: str) -> tuple[list[int], list[tuple[float, ...]]]:
-    rows = [(m.log_time_ns, tuple(m.data["position"] or m.data["velocity"])) for m in reader.messages([topic])]
-    return [r[0] for r in rows], [r[1] for r in rows]
-
-
-def _moves(track, lo: int, hi: int) -> bool:
-    """Did the commanded action change between ``lo`` and ``hi``?"""
-    times, values = track
-    window = values[bisect.bisect_left(times, lo):bisect.bisect_right(times, hi)]
-    return bool(window) and any(max(col) - min(col) > 1e-6 for col in zip(*window))
-
-
 def _frame_age(state, episode_at, cfg: GateConfig) -> CheckResult:
-    """The 95th percentile of write time minus capture time, per stream and per episode, so one stale episode among
-    many is not averaged away. Samples between episodes are judged together when there are enough of them."""
+    """Per stream and per episode (samples between episodes are one more group), so one stale episode among many
+    is not averaged away and a short episode is judged too. A group fails when its 95th percentile age (nearest
+    rank, which under 20 samples is the oldest) is over the limit and at least two of its samples are: one late
+    write alone never fails a group, so a group of one sample cannot fail."""
     findings = []
+    limit = cfg.max_frame_age_s * _NS
     for st in state.values():
         if not st.ages:
             continue
         by_ep: dict[str | None, list[int]] = {}
-        for t, age in zip(st.times, st.ages):
+        for t, age in zip(st.times, st.ages, strict=True):
             by_ep.setdefault(episode_at(t), []).append(age)
         for ep, group in by_ep.items():
-            if len(group) < cfg.min_age_samples:
-                continue
             ages = sorted(group)
-            p95 = ages[min(len(ages) - 1, int(0.95 * len(ages)))] / _NS
-            if p95 > cfg.max_frame_age_s:
-                findings.append(Finding("", f"95th percentile age {p95 * 1000:.0f} ms, limit "
-                                        f"{cfg.max_frame_age_s * 1000:.0f} ms (max {ages[-1] / _NS * 1000:.0f} ms)",
-                                        st.info.topic, ep))
+            p95 = ages[min(len(ages) - 1, int(0.95 * len(ages)))]
+            late = len(ages) - bisect.bisect_right(ages, limit)
+            if p95 > limit and late >= 2:
+                findings.append(Finding("", f"95th percentile age {p95 / _NS * 1000:.0f} ms, limit "
+                                        f"{cfg.max_frame_age_s * 1000:.0f} ms ({late} of {len(ages)} samples late, "
+                                        f"max {ages[-1] / _NS * 1000:.0f} ms)", st.info.topic, ep))
     return _named("frame_age", findings)
 
 
@@ -444,8 +562,11 @@ def covers(exc: CheckException, check: str, finding: Finding, session_id: str, s
     - A session-scoped one (no episode) covers the whole session, and only when it names this session.
     - A station-scoped one covers nothing here: the record has no end, so it would excuse every later session on the
       station. Name the session.
-    - An exception for another check, or one scoped to a trial, covers nothing here."""
-    if exc.check not in (check, ALL_CHECKS):
+    - An exception for another check covers nothing here.
+    - One that names a trial covers nothing here either, whatever else it names: the gate cannot tell which samples
+      a trial used, and widening it to the trial's episode or session would excuse more than was asked.
+      ``trials_with_exceptions`` still puts it on its trial, so a clean comparison leaves that trial out."""
+    if exc.check not in (check, ALL_CHECKS) or exc.trial_id is not None:
         return False
     if exc.session_id is not None and exc.session_id != session_id:
         return False

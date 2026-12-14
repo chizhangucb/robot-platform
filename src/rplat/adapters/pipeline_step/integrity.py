@@ -21,7 +21,7 @@ class IntegrityGate(PipelineStep):
     VERSION = 1
 
     def run(self, episodes: Sequence[Any], params: Mapping[str, Any]) -> StepOutput:
-        from rplat.data.gate import GateConfig, gate_session
+        from rplat.data.gate import GateConfig, gate_session, open_findings
 
         files = params.get("sessions", {})
         excs = list(params.get("exceptions", ()))
@@ -42,7 +42,7 @@ class IntegrityGate(PipelineStep):
             bad = report.failed_for(ep.id)
             if bad:
                 dropped[ep.id] = "failed the integrity gate: " + "; ".join(
-                    f"{c.name} ({(c.findings[0].stream or 'session')}: {c.findings[0].message})" for c in bad)
+                    f"{c.name} ({f.stream or 'session'}: {f.message})" for c in bad for f in open_findings(c, ep.id)[:1])
                 continue
             kept.append(ep.id)
             ids = report.exceptions_for(ep.id)
