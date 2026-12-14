@@ -29,7 +29,7 @@ Straight talk before the plan, so "done" means the same thing to both of us.
 
 ## 3. Ground rules for builders
 
-- Nothing outside `rplat.adapters` imports a vendor SDK. Heavy deps (torch, lerobot, skypilot, opcua) are optional extras, lazy imported.
+- Heavy deps (torch, lerobot, skypilot, opcua) are optional extras, lazy imported.
 - Default stack runs on one machine, offline: SQLite, local blob dir, local training, MuJoCo on CPU.
 - System 0 is platform code. One audited write boundary to the robot. No model, adapter or agent reaches the bus any other way.
 - Every number has lineage: station snapshot, dataset revision, checkpoint, trial plan.
@@ -37,8 +37,8 @@ Straight talk before the plan, so "done" means the same thing to both of us.
 - Revisions are write-once. Nothing is mutated in place. Derivations record source hash and operation.
 - Agents use the same API as people and cannot touch the fence: eval set, judges, thresholds, safety limits, reset and verify code, their own budget.
 - Test first per module. Every slot has a conformance test every adapter must pass.
-- No em dashes anywhere. Commit only when asked.
-- Rules as checks (Chi, 2026-12-14): a rule a machine can check lands as a type, a lint or a test, never as prose in an instructions file. `AGENTS.md` keeps only what a check cannot catch.
+- Commit only when asked.
+- Rules as checks (Chi, 2026-12-14): a rule a machine can check lands as a type, a lint or a test, never as prose in an instructions file. `AGENTS.md` keeps only what a check cannot catch. Em dashes, vendor SDK imports and secrets are enforced by `tests/rules/`.
 - A builder reads its own section of `docs/build-plan.md`, not this whole file.
 
 ## 4. Gaps between the spec and the current scaffold

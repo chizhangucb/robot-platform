@@ -4,10 +4,9 @@ Internal robot deployment platform. Read `PLAN.md` first: it is the build plan a
 
 ## Rules
 
-- No em dashes anywhere, in code, docs or commit messages.
 - Commit only when asked.
-- Nothing outside `rplat.adapters` imports a vendor SDK.
 - The repo is private. Never make it public.
+- Rules a machine can check live in `tests/rules/` (no em dashes, vendor SDK imports only under `rplat.adapters`, no secrets), not here.
 
 ## Agent skills
 
