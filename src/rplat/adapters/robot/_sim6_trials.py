@@ -218,10 +218,17 @@ def simulate(values: Mapping[str, Any], trial: Mapping[str, float]) -> float:
     qadr = m.jnt_qposadr[m.joint("ball_free").id]
     d.qpos[qadr:qadr + 3] = (PUSH_X0, -0.2, 0.02)
     mujoco.mj_forward(m, d)
-    for k in range(round(END_S / dt)):
-        d.xfrc_applied[ball, 0] = force if k * dt < dur else 0.0
-        mujoco.mj_step(m, d)
-        if d.time < (k + 1) * dt * 0.5:  # MuJoCo resets itself when the state blows up: time jumps back
+    n = round(END_S / dt)
+    pushed = sum(1 for k in range(n) if k * dt < dur)  # the steps that start while the push is on
+    done = 0
+    for f, steps in ((force, pushed), (0.0, n - pushed)):  # two blocks: the same steps as one at a time, less Python
+        d.xfrc_applied[ball, 0] = f
+        if steps:
+            mujoco.mj_step(m, d, nstep=steps)
+        done += steps
+        # MuJoCo resets itself (time to 0, forces cleared) when the state blows up and steps on: the clock falls
+        # behind the steps run, by at least one step; the bad-acceleration warning counts it too
+        if d.time < (done - 0.5) * dt or d.warning[mujoco.mjtWarning.mjWARN_BADQACC].number:
             raise TrialUnstable("the simulation went unstable under these values")
     x = float(d.qpos[qadr] - PUSH_X0)
     if not np.isfinite(x) or not np.all(np.isfinite(d.qpos)):
