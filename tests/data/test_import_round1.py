@@ -371,10 +371,11 @@ def test_an_import_killed_before_its_switch_is_never_indexed_and_is_swept(tmp_pa
     from rplat.data import source_ingest
 
     raw = tmp_path / "raw"
+    idx = Index(tmp_path / "idx")
+    idx.rebuild(raw)  # the index exists before the import: it can vouch the import never switched (round 3)
     written = write_sessions([ep(), ep()], target(raw), PROV, nominal_hz=HZ)  # moved in, never committed
     lock = source_ingest._OPEN.pop(written[0].import_id)[0]
     lock.release()  # the process died: the OS drops its lock, nothing else runs
-    idx = Index(tmp_path / "idx")
     assert idx.rebuild(raw) == [] and idx.sessions() == []
     assert mcaps(raw) == [] and everything(raw) == []
     assert idx.swept == [f"swept uncommitted import {written[0].import_id}: 2 raw file(s) removed"]

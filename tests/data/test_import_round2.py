@@ -265,6 +265,7 @@ def test_files_a_killed_import_left_are_swept_by_the_next_import_with_a_named_li
     root = write_dataset(tmp_path / "ds", episodes=3, frames=40)
     src = LeRobotImport(root)
     raw = home / "sessions"
+    Index(home / "index").rebuild(raw)  # the index exists before the killed import, so it can vouch (round 3)
     dead = write_sessions(src.episodes(9), target(raw), src.provenance(), nominal_hz=src.fps)  # moved, never committed
     source_ingest._OPEN.pop(dead[0].import_id)[0].release()  # the process is killed: the OS drops its lock
     assert len(mcaps(raw)) == 3

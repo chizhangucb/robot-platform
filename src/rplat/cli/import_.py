@@ -164,6 +164,8 @@ def _import(ctx: Any, cfg: Any, root: Path, origin: str | None, rev: str | None,
     except (KeyboardInterrupt, Exception) as e:  # noqa: BLE001 - say why, and whether this import is in
         stopped = isinstance(e, KeyboardInterrupt)
         why = str(e) if isinstance(e, (SinkRefused, ValueError)) else f"{type(e).__name__}: {e}"
+        for line in swept:  # what the sweep did to other imports (a quarantine to review) is said whatever happens
+            typer.echo(f"  {line}", err=True)
         if outcome.get("committed") is True:
             typer.echo(f"{'interrupted' if stopped else 'failed'} after the import was committed: "
                        f"{len(outcome['sessions'])} sessions are in the index"

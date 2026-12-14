@@ -311,7 +311,7 @@ class Index:
         self.root.mkdir(parents=True, exist_ok=True)
         self.incomplete_imports: dict[str, str] = {}  # session id -> why the last rebuild left it out
         self.swept: list[str] = []  # what the last rebuild swept or rolled forward, one line per import
-        self._held = threading.local()  # how deep this thread holds the writer lock through this object
+        self._held = threading.local()  # (pid, depth): how deep this thread holds the writer lock through this object
 
     # ---------------------------------------------------------------- tables
 
@@ -330,6 +330,19 @@ class Index:
             raise IndexCorrupt(f"{self.root / MANIFEST} is not an index manifest")
         return dict(tables)
 
+    def born_ns(self) -> int | None:
+        """When this index's first generation was written (carried by every later one), None while it has none or
+        was written before it was recorded. An import whose journal went pending after this time was published, if
+        ever, by a switch in this index's own history (ADR 0016)."""
+        try:
+            doc = json.loads((self.root / MANIFEST).read_bytes())
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as e:
+            raise IndexCorrupt(f"{self.root / MANIFEST} cannot be read ({type(e).__name__})") from None
+        born = doc.get("born_ns") if isinstance(doc, dict) else None
+        return born if type(born) is int and born > 0 else None
+
     def table_path(self, table: str) -> Path | None:
         """The file that holds ``table`` in the current generation, None while it has no rows yet."""
         name = self._manifest().get(table)
@@ -339,24 +352,30 @@ class Index:
         """The current file of ``table`` (where it would go, while it has none)."""
         return self.table_path(table) or self.root / f"{table}.parquet"
 
+    def _depth(self) -> int:
+        """How deep this thread of this process holds the writer lock. A depth a forked child inherited belongs to
+        its parent's process, so it reads 0 there: the child takes the lock itself."""
+        owner = getattr(self._held, "owner", None)
+        return owner[1] if owner is not None and owner[0] == os.getpid() else 0
+
     @contextmanager
     def _locked(self) -> Iterator[None]:
         """The writer lock. Reentrant within this object, so a step that already holds it can call one that takes it."""
-        depth = getattr(self._held, "depth", 0)
+        depth = self._depth()
         if depth:
-            self._held.depth = depth + 1
+            self._held.owner = (os.getpid(), depth + 1)
             try:
                 yield
             finally:
-                self._held.depth = depth
+                self._held.owner = (os.getpid(), depth)
             return
         with open(self.root / ".lock", "a") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
-            self._held.depth = 1
+            self._held.owner = (os.getpid(), 1)
             try:
                 yield
             finally:
-                self._held.depth = 0
+                self._held.owner = None
                 fcntl.flock(f, fcntl.LOCK_UN)
 
     def snapshot(self, tables: Sequence[str] = TABLES) -> dict[str, list[dict[str, Any]]]:
@@ -389,9 +408,10 @@ class Index:
         """Publish a new generation: the tables in ``changes`` replaced, the rest as they are. Each new table goes in
         a file of its own name and is fsynced; then one rename of the manifest switches every table at once (the
         commit point). Files no generation names any more are removed after. The caller holds the lock."""
-        if not getattr(self._held, "depth", 0):
+        if not self._depth():
             raise RuntimeError("an index commit needs the writer lock")
         man = self._manifest()
+        born = self.born_ns() or time.time_ns()  # an index with no birth yet (new, or written before it) is born now
         gen = f"{time.time_ns():x}{secrets.token_hex(4)}"
         for table, rows in changes.items():
             name = f"{table}-{gen}.parquet"
@@ -402,7 +422,8 @@ class Index:
             man[table] = name
         tmp = self.root / f"{MANIFEST}.tmp"
         with open(tmp, "wb") as f:
-            f.write(json.dumps({"format": 1, "generation": gen, "tables": man}, sort_keys=True).encode())
+            f.write(json.dumps({"format": 1, "generation": gen, "tables": man, "born_ns": born},
+                               sort_keys=True).encode())
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.root / MANIFEST)  # the commit point: readers see the old generation or this one
@@ -552,6 +573,9 @@ class Index:
                 raise RebuildError(bad)
             published = {r["session_id"] for r in self.rows("session")}
             builts, self.incomplete_imports, leftovers = _committed_imports(unique, raw, published)
+            # before the switch, against the index as it is: a published import whose journal lags is rolled forward
+            # while this generation still lists it, and only what is proven never published is deleted
+            self.swept = sweep(raw, self, extra_files=leftovers).lines
             flags = self._gate_imports(builts, paths)
             if meta is not None:
                 for b in builts:
@@ -564,7 +588,6 @@ class Index:
             if flags:
                 changes["label"] = [*self.rows("label"), *flags]
             self._commit(changes)  # episodes and their invalid labels switch in together
-            self.swept = sweep(raw, self, extra_files=leftovers).lines
         return [b.session.id for b in builts]
 
     def _gate_imports(self, builts: Sequence[Built], paths: dict[str, Path]) -> list[dict[str, Any]]:
@@ -769,7 +792,9 @@ def _committed_imports(builts: Sequence[Built], raw: Path, published: set[str]
             if not want >= set(found):
                 problem = f"import {iid}: {', '.join(sorted(set(found) - want))} not named by its journal"
             elif want != set(found):
-                problem = f"import {iid} is incomplete: {len(found)} of {len(want)} sessions found"
+                gone = ", ".join(sorted(j.files[s] for s in want - set(found)))
+                problem = (f"import {iid} is incomplete: {len(found)} of {len(want)} sessions found, {gone} missing; "
+                           "its other files are kept")
             elif j.state == COMMITTED:
                 changed = sorted(s for s, b in found.items() if j.sha256.get(s) != b.session.raw_sha256)
                 if changed:

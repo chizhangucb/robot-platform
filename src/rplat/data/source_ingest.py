@@ -50,6 +50,7 @@ from rplat.data.import_journal import (
     Journal,
     _drop_journal,
     sweep,
+    now_ns as journal_now_ns,
     write_journal,
 )
 from rplat.data.index import IMPORT_EVENT
@@ -245,7 +246,8 @@ def write_sessions(episodes: Iterable[SourceEpisode], target: Target, provenance
         staged = [_write(b, target, stage, {**provenance, "import_id": import_id, "import_sessions": len(batches)},
                          nominal_hz, now_ns) for b in batches]
         files = {w.session_id: w.path.name for w in staged}
-        write_journal(raw, Journal(import_id, PENDING, files))  # names every file before the first one moves
+        write_journal(raw, Journal(import_id, PENDING, files, pending_ns=journal_now_ns()))  # names every file
+        # before the first one moves; an index born after this time cannot vouch that it never saw the import
         out = []
         for w in staged:  # same folder tree, so each move is one atomic rename
             final = raw / w.path.name

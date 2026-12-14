@@ -14,9 +14,13 @@ instruction, without timing and without signal handling:
   the one commit point (``Index`` writes all tables of a generation and switches with one rename). The committed
   journal only lags it; it lets a rebuild of a lost index tell committed imports from leftovers. An import whose
   sessions are published but whose journal still says pending is committed, and its journal is rolled forward.
-- **Swept.** An import that is not in flight and not committed is removed by the next import or rebuild: its raw
-  files, its staging folder, its journal and its lock, each with a named report line. A raw file that a published
-  index row references is never removed.
+- **Swept.** A sweep deletes only what it can prove was never published (round 3). An import is never published
+  while its staging folder exists (the folder goes before anything can publish), and an index that was born before
+  the journal went pending and lists none of its sessions never published it. Such an import is removed by the next
+  import or rebuild: its raw files, its staging folder, its journal and its lock, each with a named report line.
+  Anything else that is not committed (the index was lost or is newer than the journal, or there is no journal) may
+  have been published to an index that is gone, so it is moved whole to ``<raw>/.quarantine/<id>/`` with a line
+  telling the user to review it, never deleted. A raw file that a published index row references is never touched.
 """
 from __future__ import annotations
 
@@ -25,11 +29,13 @@ import json
 import os
 import re
 import shutil
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 JOURNALS = ".imports"  # hidden: a rebuild and every raw scan only glob ``*.mcap`` at the top
+QUARANTINE = ".quarantine"  # hidden: where a sweep moves an import it cannot prove was never published
 STAGING = ".staging-"  # prefix of the hidden folder an import is written into
 PENDING, COMMITTED = "pending", "committed"
 _ID = re.compile(r"^[0-9a-f]{32}$")
@@ -45,10 +51,14 @@ class Journal:
     state: str
     files: dict[str, str]  # session id -> file name in the raw folder
     sha256: dict[str, str] = field(default_factory=dict)  # session id -> sha256 of the file, once committed
+    pending_ns: int | None = None  # when the journal first said pending (station clock); None: written before round 3
 
     def to_json(self) -> bytes:
-        return json.dumps({"import_id": self.import_id, "state": self.state, "files": self.files,
-                           "sha256": self.sha256}, sort_keys=True).encode()
+        d: dict[str, Any] = {"import_id": self.import_id, "state": self.state, "files": self.files,
+                             "sha256": self.sha256}
+        if self.pending_ns is not None:
+            d["pending_ns"] = self.pending_ns
+        return json.dumps(d, sort_keys=True).encode()
 
 
 def journal_dir(raw_dir: Path) -> Path:
@@ -94,10 +104,15 @@ def read_journal(raw_dir: Path, import_id: str) -> Journal | None:
     ok = (isinstance(d, dict) and d.get("import_id") == import_id and d.get("state") in (PENDING, COMMITTED)
           and isinstance(d.get("files"), dict) and isinstance(d.get("sha256"), dict)
           and all(isinstance(k, str) and isinstance(v, str) for k, v in d["files"].items())
-          and all(isinstance(k, str) and isinstance(v, str) for k, v in d["sha256"].items()))
+          and all(isinstance(k, str) and isinstance(v, str) for k, v in d["sha256"].items())
+          and (d.get("pending_ns") is None or (type(d["pending_ns"]) is int and d["pending_ns"] > 0)))
     if not ok:
         raise JournalError(f"import {import_id}: journal {p.name} is not a journal")
-    return Journal(import_id, d["state"], dict(d["files"]), dict(d["sha256"]))
+    return Journal(import_id, d["state"], dict(d["files"]), dict(d["sha256"]), d.get("pending_ns"))
+
+
+def now_ns() -> int:
+    return time.time_ns()
 
 
 def write_journal(raw_dir: Path, journal: Journal) -> None:
@@ -184,6 +199,7 @@ class Swept:
     lines: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)  # raw file names removed
     rolled_forward: list[str] = field(default_factory=list)  # import ids whose journal now says committed
+    quarantined: list[str] = field(default_factory=list)  # import ids moved to the quarantine folder
 
 
 def sweep(raw_dir: Path, index: Any, *, skip: frozenset[str] = frozenset(), extra_files: dict[str, list[str]] | None
@@ -193,7 +209,8 @@ def sweep(raw_dir: Path, index: Any, *, skip: frozenset[str] = frozenset(), extr
 
     ``skip`` is import ids not to touch (the caller's own). ``extra_files`` maps an import id to raw file names that
     belong to it but that its journal may not name (a rebuild finds them by reading the files), so a file whose
-    journal is lost is swept too. A raw file a published row references is never removed."""
+    journal is lost is decided too. Only what is proven never published is deleted; the rest of what is not committed
+    is quarantined. A raw file a published row references is never touched."""
     raw = Path(raw_dir)
     out = Swept()
     extra = extra_files or {}
@@ -218,7 +235,7 @@ def _sweep_one(raw: Path, index: Any, iid: str, extra: list[str], out: Swept) ->
     except JournalError as e:
         out.lines.append(f"kept import {iid}: {e}")
         return
-    published = published_sessions(index)
+    published = published_sessions(index)  # an index that cannot be read raises: nothing is decided
     files = dict(j.files) if j else {}
     mine = {sid: name for sid, name in files.items() if sid in published}
     if j is not None and j.state == COMMITTED:
@@ -226,17 +243,22 @@ def _sweep_one(raw: Path, index: Any, iid: str, extra: list[str], out: Swept) ->
         return
     if mine:  # the switch landed and the journal lags: committed, so roll it forward
         sha = {sid: json.loads(published[sid]["record_json"]).get("raw_sha256") for sid in mine}
-        write_journal(raw, Journal(iid, COMMITTED, files, {k: v for k, v in sha.items() if isinstance(v, str)}))
+        write_journal(raw, Journal(iid, COMMITTED, files, {k: v for k, v in sha.items() if isinstance(v, str)},
+                                   j.pending_ns if j else None))
         _drop_staging(raw, iid)
         out.rolled_forward.append(iid)
         out.lines.append(f"import {iid} was published: its journal now says committed")
         return
     names = sorted({*files.values(), *extra})
     referenced = {Path(r.get("raw_log_key") or "").name for r in published.values()}
+    names = [n for n in names if n not in referenced and "/" not in n and not n.startswith(".")]  # never touched
+    if j is None and not (raw / f"{STAGING}{iid}").exists() and not any((raw / n).exists() for n in names):
+        return  # only a lock is left: nothing to decide
+    if not _never_published(raw, index, iid, j):
+        _quarantine(raw, iid, names, out)
+        return
     gone = []
     for name in names:
-        if name in referenced or "/" in name or name.startswith("."):
-            continue  # a published row references it: never removed
         p = raw / name
         if p.exists():
             p.unlink()
@@ -247,6 +269,44 @@ def _sweep_one(raw: Path, index: Any, iid: str, extra: list[str], out: Swept) ->
     if gone or staged or j is not None:
         out.lines.append(f"swept uncommitted import {iid}: {len(gone)} raw file(s) removed"
                          + (", staging folder removed" if staged else "") + ("" if j else ", no journal"))
+
+
+def _never_published(raw: Path, index: Any, iid: str, j: Journal | None) -> bool:
+    """True only when the import provably never reached any index switch. Its staging folder still exists (it is
+    removed before anything can publish), or the index was born before the journal went pending: every switch of
+    this import would then be in the index's history, and the current generation lists none of its sessions (the
+    caller checked). A lost index, an index newer than the journal, or no journal at all cannot vouch."""
+    if (raw / f"{STAGING}{iid}").is_dir():
+        return True
+    born = index.born_ns()
+    return j is not None and j.pending_ns is not None and born is not None and born < j.pending_ns
+
+
+def _quarantine(raw: Path, iid: str, names: list[str], out: Swept) -> None:
+    """Move an import that is not committed but may have been published (to an index that is gone) out of the raw
+    folder, whole: its raw files, staging folder and journal, under ``<raw>/.quarantine/<id>/``. Nothing is deleted.
+    The journal goes last, so a stop part way leaves the rest to the next sweep, which decides the same."""
+    dest = raw / QUARANTINE / iid
+    dest.mkdir(parents=True, exist_ok=True)
+    moved = []
+    for name in names:
+        p = raw / name
+        if p.exists():
+            os.replace(p, dest / name)
+            moved.append(name)
+    stage = raw / f"{STAGING}{iid}"
+    if stage.exists():
+        os.replace(stage, dest / "staging")
+    jp = _journal_path(raw, iid)
+    jp.with_name(jp.name + ".tmp").unlink(missing_ok=True)
+    if jp.exists():
+        os.replace(jp, dest / "journal.json")
+    fsync_dir(dest)
+    fsync_dir(raw)
+    out.quarantined.append(iid)
+    out.lines.append(f"quarantined import {iid}: {len(moved)} raw file(s) moved to {dest}; it is not committed but "
+                     "may have been published to an index that is gone, so nothing was deleted: review them (run the "
+                     "import again if you need it) and delete the folder yourself when you are done")
 
 
 def _drop_journal(raw: Path, iid: str) -> None:
