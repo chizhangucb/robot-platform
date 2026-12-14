@@ -93,8 +93,10 @@ def test_mutable_fields_are_validated_on_assignment():
 
 def test_model_copy_with_update_is_validated():
     st = Station(workspace_id=new_id("ws"), name="bench")
-    with pytest.raises(ValidationError):
+    with pytest.raises(TypeError, match="workspace_id cannot change"):
         st.model_copy(update={"workspace_id": ""})
+    with pytest.raises(ValidationError):
+        st.model_copy(update={"status": "bogus"})
     assert st.model_copy(update={"status": "paused"}).status == "paused"
 
 

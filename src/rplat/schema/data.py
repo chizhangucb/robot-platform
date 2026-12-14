@@ -5,7 +5,7 @@ labels, validity flags, rights and allowed exports live here, because people set
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Annotated, Any, ClassVar
 
 from pydantic import ConfigDict, Field, model_validator
@@ -78,6 +78,8 @@ class Task(WriteOnce):
     def _chain(self) -> "Task":
         if (self.version > 1) != (self.previous_id is not None):
             raise ValueError("a task version after 1 names its previous_id, version 1 has none")
+        if self.previous_id == self.id:
+            raise ValueError("a task version cannot replace itself: previous_id is its own id")
         return self
 
 
@@ -450,17 +452,46 @@ class HeldOutSet(WriteOnce):
     locked_by: Ref("mem")
 
 
-def assert_disjoint(revision: DatasetRevision, held_out: HeldOutSet) -> None:
-    """Refuse a revision that could train on a held-out episode.
+Lineage = Mapping[str, "str | None"] | Callable[[str], "str | None"]
 
-    A held-out episode may sit in the revision only inside a split whose role is ``eval``. The dataset gate (A03)
-    calls this before any training job.
+
+def lineage_of(episodes: Iterable[Episode]) -> dict[str, str | None]:
+    """Episode id -> the episode it was derived from (None for one captured as is), for ``assert_disjoint``."""
+    return {e.id: e.derived_from for e in episodes}
+
+
+def _source_of(lineage: Lineage, episode_id: str) -> str | None:
+    try:
+        return lineage[episode_id] if isinstance(lineage, Mapping) else lineage(episode_id)
+    except KeyError:
+        raise ValueError(f"no lineage for episode {episode_id}: cannot show it is not held out") from None
+
+
+def assert_disjoint(revision: DatasetRevision, held_out: HeldOutSet, lineage: Lineage) -> None:
+    """Refuse a revision that could train on a held-out episode or on anything derived from one.
+
+    A held-out episode, or an episode whose ``derived_from`` chain reaches one, may sit in the revision only
+    inside a split whose role is ``eval``. ``lineage`` maps every episode id of the revision (and its ancestors) to
+    its ``derived_from``; an episode it does not know is refused, never assumed clean. The dataset gate (A03) calls
+    this before any training job.
     """
     if revision.workspace_id != held_out.workspace_id:
         raise ValueError("revision and held-out set are in different workspaces")
     if revision.held_out_set_id is not None and revision.held_out_set_id != held_out.id:
         raise ValueError(f"revision pins held-out set {revision.held_out_set_id}, not {held_out.id}")
+    held = set(held_out.episode_ids)
     scoring_only = set(revision.episodes_in("eval"))
-    leaked = sorted(e for e in set(held_out.episode_ids) & set(revision.episode_ids) if e not in scoring_only)
+    leaked = []
+    for ep in revision.episode_ids:
+        if ep in scoring_only:
+            continue
+        seen: set[str] = set()
+        cur: str | None = ep
+        while cur is not None and cur not in seen:
+            if cur in held:
+                leaked.append(ep if cur == ep else f"{ep} (derived from held-out {cur})")
+                break
+            seen.add(cur)
+            cur = _source_of(lineage, cur)
     if leaked:
-        raise ValueError(f"held-out episodes could train in revision {revision.id}: {leaked}")
+        raise ValueError(f"held-out episodes could train in revision {revision.id}: {sorted(leaked)}")

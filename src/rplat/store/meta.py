@@ -12,7 +12,7 @@ from typing import Any
 from sqlalchemy import Column, DateTime, Index, String, Text, create_engine, select
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-from rplat.schema import Record
+from rplat.schema import Record, WriteOnce
 from rplat.slots import MetaStore, register
 
 Base = declarative_base()
@@ -53,8 +53,15 @@ class _SQLStore(MetaStore):
         return d
 
     def put(self, record: Record) -> Record:
+        row = self._row(record)
         with self._lock, self.Session.begin() as s:
-            s.merge(Row(**self._row(record)))
+            if isinstance(record, WriteOnce):
+                old = s.get(Row, (row["kind"], row["id"]))
+                if old is not None:
+                    if old.body == row["body"]:
+                        return record  # the same record again (a retried sync): nothing changes
+                    raise ValueError(f"{row['kind']} {row['id']} is write-once and already stored")
+            s.merge(Row(**row))
         return record
 
     def get(self, cls: type[Record], id: str) -> Record:

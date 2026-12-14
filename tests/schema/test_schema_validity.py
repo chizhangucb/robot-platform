@@ -109,7 +109,7 @@ def test_check_derivation_refuses_a_reused_id_or_another_workspace():
         Episode.model_validate(src.model_dump() | {"derived_from": src.id})
     moved = episode(derived_from=src.id)
     with pytest.raises(ValueError, match="workspace"):
-        check_derivation([src], [moved.model_copy(update={"workspace_id": new_id("ws")})])
+        check_derivation([src], [Episode.model_validate(moved.model_dump() | {"workspace_id": new_id("ws")})])
 
 
 # ---- splits and the held-out set ----
@@ -151,13 +151,13 @@ def test_held_out_episode_in_a_training_split_is_refused():
     rev = revision(episode_ids=[e, f], held_out_set_id=ho.id,
                    splits=[{"name": "train", "role": "train", "episode_ids": [e, f]}])
     with pytest.raises(ValueError, match=e):
-        assert_disjoint(rev, ho)
+        assert_disjoint(rev, ho, {e: None, f: None})
 
 
 def test_held_out_episode_outside_any_split_is_refused():
     e = new_id("ep")
     with pytest.raises(ValueError, match="could train"):
-        assert_disjoint(revision(episode_ids=[e]), held_out([e]))
+        assert_disjoint(revision(episode_ids=[e]), held_out([e]), {e: None})
 
 
 def test_held_out_episode_only_in_an_eval_split_passes():
@@ -166,13 +166,13 @@ def test_held_out_episode_only_in_an_eval_split_passes():
     rev = revision(episode_ids=[e, f], held_out_set_id=ho.id,
                    splits=[{"name": "train", "role": "train", "episode_ids": [f]},
                            {"name": "score", "role": "eval", "episode_ids": [e]}])
-    assert_disjoint(rev, ho)
+    assert_disjoint(rev, ho, {e: None, f: None})
     assert rev.episodes_in("train") == (f,)
 
 
 def test_assert_disjoint_checks_the_pinned_set_and_workspace():
     e = new_id("ep")
     with pytest.raises(ValueError, match="pins"):
-        assert_disjoint(revision(episode_ids=[], held_out_set_id=new_id("ho")), held_out([e]))
+        assert_disjoint(revision(episode_ids=[], held_out_set_id=new_id("ho")), held_out([e]), {})
     with pytest.raises(ValueError, match="workspace"):
-        assert_disjoint(revision(episode_ids=[]), held_out([e], workspace_id=new_id("ws")))
+        assert_disjoint(revision(episode_ids=[]), held_out([e], workspace_id=new_id("ws")), {})

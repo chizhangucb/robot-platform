@@ -57,6 +57,8 @@ class Recipe(WriteOnce):
     def _chain(self) -> "Recipe":
         if (self.version > 1) != (self.previous_id is not None):
             raise ValueError("a recipe version after 1 names its previous_id, version 1 has none")
+        if self.previous_id == self.id:
+            raise ValueError("a recipe version cannot replace itself: previous_id is its own id")
         return self
 
 
@@ -104,12 +106,15 @@ class Promotion(Record):
 
 
 class Rollout(Record):
-    """Moving a promoted checkpoint across stations in stages. The first stage is the canary, one station."""
+    """Moving a promoted checkpoint across stations in stages. The first stage is the canary, one station.
+
+    The checkpoint, stations and stages are fixed when the rollout is made; a new plan is a new rollout.
+    """
 
     KIND = "rollout"
-    checkpoint_id: Ref("ck")
-    station_ids: Annotated[tuple[Ref("sta"), ...], Field(min_length=1)]
-    stages: Annotated[tuple[tuple[Ref("sta"), ...], ...], Field(min_length=1)]
+    checkpoint_id: Annotated[Ref("ck"), Field(frozen=True)]
+    station_ids: Annotated[tuple[Ref("sta"), ...], Field(min_length=1, frozen=True)]
+    stages: Annotated[tuple[tuple[Ref("sta"), ...], ...], Field(min_length=1, frozen=True)]
     current_stage: Annotated[int, Field(ge=0)] = 0  # mutable
     status: RolloutStatus = "planned"  # mutable
     guard: FrozenMap(float) = {}  # such as {"max_intervention_rate": 0.1}

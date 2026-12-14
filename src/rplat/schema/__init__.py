@@ -14,7 +14,7 @@ from typing import Any
 
 from rplat.schema.access import Member, Role, Workspace
 from rplat.schema.actions import ActionChunk, ActionPart, ActionSpec, ExecutionSettings, ObservationPart
-from rplat.schema.base import Model, Record, Ref, Scoped, WriteOnce, now
+from rplat.schema.base import FrozenDict, Model, Record, Ref, Scoped, WriteOnce, now
 from rplat.schema.data import (
     DatasetRevision,
     Derivation,
@@ -34,6 +34,7 @@ from rplat.schema.data import (
     Task,
     assert_disjoint,
     check_derivation,
+    lineage_of,
 )
 from rplat.schema.ids import ID_ALPHABET, PREFIXES, derived_id, event_id, is_id, new_id
 from rplat.schema.measuring import Comparison, Judge, Trial, TrialPlan, TrialSpec
@@ -81,14 +82,14 @@ def all_json_schemas() -> dict[str, dict[str, Any]]:
 
 
 __all__ = [
-    "ALL_RECORDS", "FRAME_MODELS", "ID_ALPHABET", "PREFIXES",
-    "CONTROL_SOURCES", "NON_TRAINING_PHASES", "SPLIT_ROLES", "TAKEOVER_PHASES", "VALIDITY_FLAGS",
-    "Model", "Record", "Ref", "Scoped", "WriteOnce",
+    "ALL_RECORDS", "FRAME_MODELS", "ID_ALPHABET", "PREFIXES", "CONTROL_SOURCES", "NON_TRAINING_PHASES",
+    "SPLIT_ROLES", "TAKEOVER_PHASES", "VALIDITY_FLAGS", "Model", "Record", "Ref", "Scoped", "WriteOnce",
     "ActionChunk", "ActionPart", "ActionSpec", "Calibration", "CheckException", "Checkpoint", "Comparison",
     "CostEntry", "DatasetRevision", "Derivation", "DeviceBinding", "Episode", "Event", "ExecutionSettings",
-    "Experiment", "FeatureStatus", "Frame", "HeldOutSet", "InitialCondition", "Judge", "Member", "NormStats",
-    "ObservationPart", "ObservationRef", "PolicyCall", "PolicyLoad", "Promotion", "Proof", "Recipe", "Rights",
-    "Role", "Rollout", "Round", "Session", "Site", "Split", "StartToken", "Station", "StationSnapshot", "Stream",
-    "Takeover", "Task", "Template", "TrainingJob", "Trial", "TrialPlan", "TrialSpec", "Twin", "Workspace",
-    "all_json_schemas", "assert_disjoint", "check_derivation", "derived_id", "event_id", "is_id", "json_schema", "new_id", "now",
+    "Experiment", "FeatureStatus", "Frame", "FrozenDict", "HeldOutSet", "InitialCondition", "Judge", "Member",
+    "NormStats", "ObservationPart", "ObservationRef", "PolicyCall", "PolicyLoad", "Promotion", "Proof", "Recipe",
+    "Rights", "Role", "Rollout", "Round", "Session", "Site", "Split", "StartToken", "Station", "StationSnapshot",
+    "Stream", "Takeover", "Task", "Template", "TrainingJob", "Trial", "TrialPlan", "TrialSpec", "Twin", "Workspace",
+    "all_json_schemas", "assert_disjoint", "check_derivation", "derived_id", "lineage_of", "event_id", "is_id",
+    "json_schema", "new_id", "now",
 ]

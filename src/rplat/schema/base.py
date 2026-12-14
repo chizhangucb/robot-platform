@@ -1,15 +1,18 @@
 """Base classes: every record belongs to exactly one workspace and is refused without one.
 
 Nothing is changed in place. Lists are tuples and mappings are read-only, so a change goes through assignment
-(validated) or a new record. Write-once records and value parts refuse assignment too. NaN and infinity are
-refused everywhere: JSON has no way to write them, so they would come back as null.
+(validated, and undone if refused) or a new record. Write-once records and value parts refuse assignment, and
+``id`` and ``workspace_id`` never change on any record. NaN and infinity are refused everywhere: JSON has no way
+to write them, so they would come back as null. Every copy and every nested instance is validated again.
+
+Python cannot stop a deliberate bypass (``model_construct``, ``object.__setattr__``, writing ``__dict__``).
+Anything built that way is checked again by ``model_validate`` and by every record that holds it.
 """
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import datetime, timezone
-from types import MappingProxyType
 from typing import Annotated, Any, ClassVar
 
 from pydantic import (
@@ -36,14 +39,56 @@ def Ref(prefix: str):  # noqa: N802 (reads as a type)
     return Annotated[str, StringConstraints(pattern=id_pattern(prefix))]
 
 
+class FrozenDict(Mapping):
+    """A read-only mapping that pickles and copies (``MappingProxyType`` does neither)."""
+
+    __slots__ = ("_d",)
+
+    def __init__(self, data: Mapping[str, Any] = ()) -> None:
+        object.__setattr__(self, "_d", dict(data))
+
+    def __getitem__(self, key: str) -> Any:
+        return self._d[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._d)
+
+    def __len__(self) -> int:
+        return len(self._d)
+
+    def __repr__(self) -> str:
+        return f"FrozenDict({self._d!r})"
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("FrozenDict is read-only")
+
+    def __reduce__(self):
+        return (FrozenDict, (self._d,))
+
+    def __copy__(self) -> "FrozenDict":
+        return self
+
+    def __deepcopy__(self, memo: dict) -> "FrozenDict":
+        return self  # its values are frozen too
+
+
 def _freeze(v: Any) -> Any:
+    """Deep-freeze a JSON value. Anything JSON cannot hold exactly is refused, so saving never fails later."""
+    if type(v).__module__ == "numpy" and hasattr(v, "item"):  # numpy scalar: its plain Python value
+        v = v.item()
+    if v is None or isinstance(v, (bool, int, str)):
+        return v
+    if isinstance(v, float):
+        if not math.isfinite(v):
+            raise ValueError("NaN and infinity are not allowed: JSON cannot hold them")
+        return v
     if isinstance(v, Mapping):
-        return MappingProxyType({k: _freeze(x) for k, x in v.items()})
+        if not all(isinstance(k, str) for k in v):
+            raise ValueError("free-form map keys must be strings")
+        return FrozenDict({k: _freeze(x) for k, x in v.items()})
     if isinstance(v, (list, tuple)):
         return tuple(_freeze(x) for x in v)
-    if isinstance(v, float) and not math.isfinite(v):
-        raise ValueError("NaN and infinity are not allowed: JSON cannot hold them")
-    return v
+    raise ValueError(f"free-form values must be JSON (null, bool, number, string, list, map), got {type(v).__name__}")
 
 
 def _thaw(v: Any) -> Any:
@@ -55,7 +100,7 @@ def _thaw(v: Any) -> Any:
 
 
 def FrozenMap(value: Any = Any):  # noqa: N802 (reads as a type)
-    """A read-only ``dict[str, value]``, deep: nested lists become tuples and nested dicts read-only."""
+    """A read-only ``dict[str, value]``, deep: nested lists become tuples and nested maps read-only."""
     return Annotated[dict[str, value], AfterValidator(_freeze), PlainSerializer(_thaw)]
 
 
@@ -69,39 +114,66 @@ Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 TimeNs = Annotated[int, Field(ge=0)]  # nanoseconds since the Unix epoch on the station clock (ADR 0007)
 Version = Annotated[int, Field(ge=1)]
 
-_CONFIG = dict(extra="forbid", validate_assignment=True, validate_default=True, allow_inf_nan=False)
+_CONFIG = dict(
+    extra="forbid",
+    validate_assignment=True,
+    validate_default=True,
+    allow_inf_nan=False,
+    revalidate_instances="always",
+)
 
 
-class Model(BaseModel):
+class _Base(BaseModel):
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False):
+        """A copy; with ``update`` the result is validated and frozen like a new one."""
+        if not update:
+            return super().model_copy(deep=deep)
+        frozen = [k for k in update if (f := type(self).model_fields.get(k)) is not None and f.frozen]
+        if frozen:
+            raise TypeError(f"{type(self).__name__}: {', '.join(frozen)} cannot change")
+        return type(self).model_validate({**self.model_dump(), **update})
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # pydantic writes the field before the record-wide checks run and keeps it if they refuse; undo that.
+        before, fields_set = dict(self.__dict__), set(self.__pydantic_fields_set__)
+        try:
+            super().__setattr__(name, value)
+        except BaseException:
+            self.__dict__.clear()
+            self.__dict__.update(before)
+            object.__setattr__(self, "__pydantic_fields_set__", fields_set)
+            raise
+
+    def __delattr__(self, name: str) -> None:
+        if name in type(self).model_fields:
+            raise AttributeError(f"{type(self).__name__}.{name} cannot be deleted")
+        super().__delattr__(name)
+
+
+class Model(_Base):
     """A value inside a record. No id, no workspace of its own, never changes."""
 
     model_config = ConfigDict(**_CONFIG, frozen=True)
 
 
-class Scoped(BaseModel):
-    """Anything stored on its own. Carries its workspace, which every access check reads."""
+class Scoped(_Base):
+    """Anything stored on its own. Carries its workspace, which every access check reads and nothing changes."""
 
     model_config = ConfigDict(**_CONFIG)
     KIND: ClassVar[str] = ""
-    workspace_id: WorkspaceId
+    workspace_id: Annotated[WorkspaceId, Field(frozen=True)]
 
     @classmethod
     def record_kind(cls) -> str:
         return cls.KIND
-
-    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False):
-        """A copy; with ``update`` the result is validated like a new record."""
-        if not update:
-            return super().model_copy(deep=deep)
-        return type(self).model_validate({**self.model_dump(), **update})
 
 
 class Record(Scoped):
     """A stored record with its own id (ADR 0009). ``KIND`` names it; its prefix comes from ``PREFIXES``."""
 
     PREFIX: ClassVar[str] = ""
-    id: AnyId
-    created_at: datetime = Field(default_factory=now)
+    id: Annotated[AnyId, Field(frozen=True)]
+    created_at: Annotated[datetime, Field(default_factory=now, frozen=True)]
 
     def __init_subclass__(cls, **kw: Any) -> None:
         super().__init_subclass__(**kw)
