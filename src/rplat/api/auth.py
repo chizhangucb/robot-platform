@@ -130,6 +130,11 @@ def _check_roles(roles: Iterable[str], kind: str = "person") -> tuple[str, ...]:
     return out
 
 
+def _once(values: Any) -> Any:
+    """A caller's roles or stations, read once: a change may run several times, and an iterator runs out."""
+    return values if isinstance(values, str) else tuple(values)
+
+
 def _live(m: Any) -> bool:
     return m.login_subject is not None
 
@@ -452,7 +457,11 @@ class Access:
         and check and plans the writes; it returns what to answer once they are applied. It runs at a settled
         version ``v`` and its plan commits only as the change at ``v``; if another change took ``v`` first, it
         runs again from the start on what that change left. A refusal (any exception) counts only if it was read
-        at a settled version: otherwise it may have seen a change half applied, and it runs again."""
+        at a settled version: otherwise it may have seen a change half applied, and it runs again.
+
+        ``run`` may run several times and must do nothing outside the plan (its callers read their inputs once,
+        see ``_once``). Anything outside the log, such as issuing or revoking an agent key at the login service,
+        goes in the callback it returns, which runs only after its commit won."""
         from rplat.api.membership_log import Plan
         from rplat.store.scope import scoped
 
@@ -499,6 +508,8 @@ class Access:
         and the plan commits as one change."""
         from rplat.schema import Member
 
+        roles, station_ids = _once(roles), _once(station_ids)
+
         def run(plan: Any, store: Any) -> Callable[[int], Any]:
             p = self._admin(token, workspace_id, "member:write")
             if not isinstance(email, str) or "@" not in email or len(email) > 320 or any(
@@ -528,6 +539,7 @@ class Access:
                    station_ids: Iterable[str] = ()) -> dict[str, Any]:
         """Give the person ``member_id`` is one more role (roles add up); with stations, they add to that role's
         stations. An Admin may grant to themself; the grant records who gave it."""
+        station_ids = _once(station_ids)
 
         def run(plan: Any, store: Any) -> Callable[[int], Any]:
             p = self._admin(token, workspace_id, "member:write")
@@ -548,6 +560,8 @@ class Access:
         An Admin may assign to themself (an owner runs their own stations); the role then records that Admin as
         granter."""
         from rplat.schema import Role
+
+        station_ids = _once(station_ids)
 
         def run(plan: Any, store: Any) -> Callable[[int], Any]:
             p = self._admin(token, workspace_id, "station:assign")
@@ -585,16 +599,26 @@ class Access:
                 others = [m for m in store.find(Member) if _live(m) and m.id not in ids and m.kind == "person"]
                 if ADMIN not in {r.name for r in self._roles_of_all(store, others)}:
                     raise Forbidden("the last Admin of a workspace cannot be removed")
-            if member.kind == "agent":
-                revoke = getattr(self.login, "revoke_subject", None)
-                if revoke is None:
-                    raise ValueError(f"login:{self.login.ADAPTER_NAME} cannot revoke agent keys; nothing was removed")
-                revoke(member.login_subject)  # before the commit: a removal that goes ahead never leaves a key
+            revoke = getattr(self.login, "revoke_subject", None)
+            if member.kind == "agent" and revoke is None:
+                raise ValueError(f"login:{self.login.ADAPTER_NAME} cannot revoke agent keys; nothing was removed")
             for m in same:
                 cur, ver = store.get_versioned(Member, m.id)
                 plan.set(cur, ver, login_subject=None)
             plan.event("member_removed", by=p.member_id, member_id=member.id, also=sorted(ids - {member.id}))
-            return lambda v: {"member_id": member.id, "removed": True}
+
+            def done(v: int) -> dict[str, Any]:
+                # only once the removal has won: a removal that loses its commit revokes nothing
+                for m in same:
+                    if m.kind == "agent":
+                        try:
+                            revoke(m.login_subject)
+                        except Exception as e:
+                            log.error("agent %s removed, but its key was not revoked: %s", m.id, e)
+                            raise RuntimeError(f"agent {m.id} is removed (its key reaches nothing now), but the "
+                                               f"key row was not revoked: {e}; revoke it at the login service")
+                return {"member_id": member.id, "removed": True}
+            return done
 
         return self._change(workspace_id, "remove_member", run)
 
@@ -603,6 +627,8 @@ class Access:
         """A new agent member with ``roles`` (Operator or Engineer, never Admin) and a key for it. The key is issued
         once the member is committed, returned once and never stored here."""
         from rplat.schema import Member
+
+        roles = _once(roles)
 
         def run(plan: Any, store: Any) -> Callable[[int], Any]:
             p = self._admin(token, workspace_id, "agent:write")
