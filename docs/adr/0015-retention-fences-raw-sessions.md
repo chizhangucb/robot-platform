@@ -14,7 +14,9 @@ A raw session is the one thing that cannot be remade (ADR 0007), so retention de
 - Not dependents, never refused: the session itself, its streams, its captured episodes, events read from its file, and retention's own events, refusal logs and export rollbacks (`NOT_DEPENDENT_EVENTS`). Retention's `dependents` uses the same list.
 - `raw_session_delete_cancelled` and `raw_session_delete_aborted` lift the fence. `raw_session_deleted` keeps it for good.
 - Readers (`check_revision`, `use_problem`: the training view, stats, exports) refuse a revision that reads a session with a deleting or deleted event, so a revision stored before a fence is never served.
-- A `raw_session_deleting` event left by a run that died is resolved by the next `retention apply`: aborted (session kept) if anything depends on it now, else the delete is finished.
+- A `raw_session_deleting` event left by a run that is over is resolved by a later `retention apply`: aborted (session kept) if anything depends on it now, else the delete is finished. A reference that cannot be resolved then means keep everything and change nothing: the marker and its fence stay.
+- Whether a run is over is never guessed from a process id (round 3). Every apply holds a lease for its whole run and names it in each marker: an exclusive `flock` on `<home>/retention/leases/<run>.lease` (the OS drops it when the process ends, so on the marker's host the test is exact), and a `retention_lease` event per workspace with an expiry the run renews by compare-and-set every 30 s and before every blob delete. Another host may take a lease row over only once it is released or its expiry plus a 60 s grace has passed, by compare-and-set; the run whose row was taken stops before its next delete (`LeaseLost`). A marker of a live lease, the recovering process's own included, is never touched. The recovering run takes each marker over by compare-and-set before it acts, so the markers are under its own live lease while it works. A marker that names no lease was not written by an apply that holds one (it was written by hand, or by a build before leases) and counts as over.
+- An upgrade keeps the fences: opening a SQL store builds the fence rows of every fence event already stored, and the Postgres migration does the same in SQL, both idempotent. A session deleted, or mid-delete, before the upgrade stays fenced.
 
 ## Consequences
 
@@ -25,5 +27,6 @@ A raw session is the one thing that cannot be remade (ADR 0007), so retention de
 
 ## Considered Options
 
+- A process id and host in the marker (round 2): the current process, a reused pid and a run on another host are all guesses, and the current process counted as abandoned, so an overlapping recovery lifted a live run's fence.
 - Per-writer checks after the write (round 1): every writer must remember, and the record stays stored when it finds the event.
 - Scanning `links` for fence events on every write: needs the event bodies, so a JSON read per write; a small table is an indexed lookup.

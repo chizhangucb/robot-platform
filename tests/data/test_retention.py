@@ -328,7 +328,10 @@ def test_a_revision_written_while_a_session_is_marked_deleting_is_refused(world)
     from rplat.data.revision import RevisionRefused, record_revision
 
     ses, ids = session_of(world, "a")
-    retention._mark(world.ds, ses, (ses.raw_log_key,), RULE, {ses.id})  # retention's own marker: it fences
+    from rplat.data.retention_lease import Lease
+
+    with Lease(world.ds) as lease:
+        retention._mark(world.ds, ses, (ses.raw_log_key,), RULE, {ses.id}, lease)  # retention's own marker: it fences
     rid, did = new_id("ds"), new_id("drv")
     drv = Derivation(id=did, workspace_id=ses.workspace_id, operation="select", source_ids=(ids[0],), output_id=rid)
     rev = DatasetRevision(id=rid, workspace_id=ses.workspace_id, name="n", task_id=world.task, episode_ids=(ids[0],),

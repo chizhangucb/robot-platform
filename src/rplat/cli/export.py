@@ -23,6 +23,7 @@ def _datasets(index: Path | None, raw_dir: Path | None):
 def _export(ctx: typer.Context, fmt: str, revision: str, out: Path, fps: int | None, as_json: bool,
             index: Path | None, raw_dir: Path | None) -> None:
     from rplat.data.export import ExportRefused, export_revision
+    from rplat.data.export.base import RetractionFailed
     from rplat.schema import DatasetRevision
 
     ds = _datasets(index, raw_dir)
@@ -33,6 +34,9 @@ def _export(ctx: typer.Context, fmt: str, revision: str, out: Path, fps: int | N
         raise typer.Exit(2) from None
     try:
         done = export_revision(ds, rev, fmt, out, fps=fps)
+    except RetractionFailed as e:
+        typer.echo(f"retraction failed, the export is still readable at {e.path}: {e}", err=True)
+        raise typer.Exit(3) from None
     except ExportRefused as e:
         typer.echo(f"refused: {e}", err=True)
         raise typer.Exit(1) from None
@@ -47,7 +51,9 @@ def register(app: typer.Typer) -> None:
 
     def make(fmt: str, what: str) -> None:
         @grp.command(fmt, help=f"Export a revision's train view as {what}. Exit 1 when it is refused (an episode "
-                               "is not allowed to export, or the training view refuses), 2 on a bad input.")
+                               "is not allowed to export, or the training view refuses), 2 on a bad input, 3 when "
+                               "an export that had to be retracted is still readable (its path is printed; the "
+                               "next export or retention apply retries).")
         def cmd(ctx: typer.Context, revision: str = typer.Argument(..., help="A dataset revision id (ds_...)."),
                 out: Path = typer.Option(..., "--out", help="A new or empty directory."),
                 fps: int | None = typer.Option(None, "--fps", help="Export rate (default: the recorded rate)."),
@@ -74,8 +80,13 @@ def register(app: typer.Typer) -> None:
 
         ds = _datasets(index, raw_dir)
         rule = retention.Rule(older_than_days=older_than_days, workspace_id=workspace)
+        from rplat.data.retention_lease import LeaseLost
+
         try:
             result = retention.apply(ds, rule) if apply else retention.plan(ds, rule)
+        except LeaseLost as e:
+            typer.echo(f"stopped: {e}. The run that took the lease over resolves what this one left", err=True)
+            raise typer.Exit(1) from None
         except (LookupError, ValueError, OSError) as e:
             typer.echo(f"nothing deleted: {e}", err=True)
             raise typer.Exit(1) from None

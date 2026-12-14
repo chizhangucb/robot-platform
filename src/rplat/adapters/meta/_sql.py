@@ -41,6 +41,7 @@ from sqlalchemy import (
     delete,
     inspect,
     insert,
+    or_,
     select,
     text,
     update,
@@ -48,9 +49,10 @@ from sqlalchemy import (
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-from rplat.schema import Record, WriteOnce
+from rplat.schema import Event, Record, WriteOnce
 from rplat.schema.base import to_utc
 from rplat.store.integrity import (
+    FENCE_EVENTS,
     StaleVersion,
     chain_key,
     chain_problem,
@@ -170,6 +172,29 @@ class SQLRecords:
             self.key = f"{u.drivername.split('+')[0]}:{u.host}:{u.port or ''}/{u.database}|{(connect_args or {}).get('options', '')}"
         # one SQLite connection per process is shared by threads; a server database needs no such lock
         self._lock: Any = threading.RLock() if self._sqlite else contextlib.nullcontext()
+        self._backfill_fences()
+
+    def _backfill_fences(self) -> None:
+        """Fence rows for every fence event already stored (ADR 0015): a database from before the ``fences`` table
+        gets them on its first open, so a session deleted or mid-delete before the upgrade stays fenced. Safe to
+        run on every open and from two processes at once (a row that exists is skipped). The Postgres migration
+        ``20261216000000_fences.sql`` does the same in SQL."""
+        if self._sqlite:
+            from sqlalchemy.dialects.sqlite import insert as upsert
+        else:
+            from sqlalchemy.dialects.postgresql import insert as upsert
+        events = [x for x in (Event.model_validate_json(b) for b in self._fence_bodies()) if fence_ids(x)]
+        rows = [{"dst_id": d, "src_id": e.id, "owner": fence_owner(e)} for e in events for d in fence_ids(e) or ()]
+        if not rows:
+            return
+        with self._lock, self.Session.begin() as s:
+            for i in range(0, len(rows), 500):
+                s.execute(upsert(Fence).values(rows[i:i + 500]).on_conflict_do_nothing())
+
+    def _fence_bodies(self) -> list[str]:
+        like = [Row.body.like(f'%"type":"{t}"%') for t in sorted(FENCE_EVENTS)]
+        with self.Session() as s:
+            return list(s.scalars(select(Row.body).where(Row.kind == "event", or_(*like))))
 
     def _row(self, r: Record) -> dict[str, Any]:
         d = {"kind": r.record_kind(), "id": r.id, "created_at": r.created_at,

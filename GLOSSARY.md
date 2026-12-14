@@ -118,6 +118,10 @@ _Avoid_: Provenance (reserved for data rights), history
 Retention's mark on a raw session it is deleting or has deleted. While it stands, the meta store refuses any new record that depends on the session or its episodes (ADR 0015).
 _Avoid_: Lock, tombstone
 
+**Retention lease**:
+What a running retention apply holds for its whole run, so another run can tell it is live without guessing: a lock on a lease file on its host and a lease row it renews. A fence's marker is resolved by another run only once its lease is provably gone (ADR 0015).
+_Avoid_: PID check, heartbeat
+
 ### Models and improvement
 
 **Policy**:

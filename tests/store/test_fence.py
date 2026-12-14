@@ -113,3 +113,71 @@ def test_a_session_holding_a_fenced_key_is_refused_unless_it_is_the_one_being_de
     with pytest.raises(Fenced, match="key:sessions/a.mcap"):
         store.put(_session(other, "sessions/a.mcap"))
     store.put(_session(new_id("ses"), "sessions/b.mcap"))  # another key: allowed
+
+
+# ---------------------------------------------------------------- C05 round 3, finding 3: an upgrade keeps the fences
+
+
+def _pre_fence(path):
+    """A store as an rplat from before the fences table left it: records and links, no fences table."""
+    import sqlite3
+
+    old = SQLiteStore(path)
+    yield old
+    old.engine.dispose()
+    with sqlite3.connect(path) as c:
+        c.execute("DROP TABLE fences")
+
+
+def _upgraded(tmp_path, *events):
+    path = str(tmp_path / "old.sqlite")
+    gen = _pre_fence(path)
+    old = next(gen)
+    for e in events:
+        old.put(e)
+    next(gen, None)
+    return SQLiteStore(path)
+
+
+def test_upgrade_existing_deleted_event(tmp_path):
+    """Codex round 3: the fences table started empty on an upgrade, so a trial naming a deleted episode was
+    accepted. Opening the old store now builds the fence rows from the deletion events it holds."""
+    new = _upgraded(tmp_path, Event(workspace_id=WS, type="raw_session_deleted", session_id=SES,
+                                    data={"fenced": [SES, EP]}))
+    with pytest.raises(Fenced):
+        new.put(dependents()["trial"])
+
+
+def test_upgrade_legacy_deletion_event_fences_session(tmp_path):
+    """A deletion event that names only its session and keys (round 1 shape) fences the session and its keys."""
+    from rplat.schema import CheckException
+
+    new = _upgraded(tmp_path, Event(workspace_id=WS, type="raw_session_deleted", session_id=SES,
+                                    data={"keys": ["sessions/deleted.mcap"], "older_than_days": 30}))
+    with pytest.raises(Fenced):
+        new.put(CheckException(workspace_id=WS, check="check", skipped_by=new_id("mem"), reason="t", session_id=SES))
+    with pytest.raises(Fenced, match="key:sessions/deleted.mcap"):
+        new.put(_session(new_id("ses"), "sessions/deleted.mcap"))
+
+
+def test_upgrade_of_a_mid_delete_store_fences_and_is_idempotent(tmp_path):
+    """A ``raw_session_deleting`` event (a delete under way at the upgrade) fences too; opening again adds no row
+    and fails nothing; a cancelled delete is not a fence."""
+    from sqlalchemy import func, select
+
+    from rplat.adapters.meta._sql import Fence
+
+    other = new_id("ses")
+    new = _upgraded(tmp_path,
+                    Event(workspace_id=WS, type="raw_session_deleting", session_id=SES, data={"fenced": [SES, EP]}),
+                    Event(workspace_id=WS, type="raw_session_delete_cancelled", session_id=other,
+                          data={"fenced": [other]}))
+    count = select(func.count()).select_from(Fence)
+    with new.engine.connect() as c:
+        n = c.execute(count).scalar()
+    again = new.reopen()
+    with again.engine.connect() as c:
+        assert c.execute(count).scalar() == n
+    with pytest.raises(Fenced):
+        again.put(dependents()["revision"])
+    again.put(Event(workspace_id=WS, type="new_consumer", data={"session": other}))  # not fenced

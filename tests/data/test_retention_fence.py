@@ -14,6 +14,7 @@ from export_helpers import allow, pattern_specs
 
 from rplat.data import retention
 from rplat.data.export import ExportRefused, export_revision
+from rplat.data.retention_lease import Lease
 from rplat.data.revision import RevisionRefused, deleting_sessions, record_revision
 from rplat.schema import DatasetRevision, Derivation, Event, Trial, new_id
 from rplat.store.integrity import Fenced
@@ -145,7 +146,9 @@ def test_a_trial_written_while_the_fence_commits_is_refused_across_store_instanc
             go.wait(5)
 
     meta._db._set_links = slow_set_links
-    t = threading.Thread(target=lambda: retention._mark(world.ds, ses, (ses.raw_log_key,), RULE, {ses.id}))
+    lease = Lease(world.ds, renew=False).__enter__()
+    lease.for_marker(ses.workspace_id)  # its lease row first, so the paused write below is the marker's
+    t = threading.Thread(target=lambda: retention._mark(world.ds, ses, (ses.raw_log_key,), RULE, {ses.id}, lease))
     t.start()
     assert inside.wait(5)
     trial = Trial(workspace_id=ses.workspace_id, plan_id=new_id("tp"), index=0, checkpoint_id=new_id("ck"),
@@ -157,6 +160,7 @@ def test_a_trial_written_while_the_fence_commits_is_refused_across_store_instanc
     go.set()
     t.join(10)
     w.join(40)
+    lease.__exit__(None, None, None)
     assert out and isinstance(out[0], Fenced), out
     assert other.try_get(Trial, trial.id) is None
 
@@ -254,9 +258,8 @@ def test_recovery_aborts_an_interrupted_delete_when_dependents_now_exist(world):
 def test_recovery_finishes_an_interrupted_delete_with_no_dependents(world):
     """Branch 2: nothing depends on it: the delete is finished and recorded."""
     ses, ids = session_of(world, "d")
-    retention._mark(world.ds, ses, (ses.raw_log_key,), RULE, {ses.id})
-    ev = world.ds.meta.find(Event, type=retention.DELETING)[0]
-    world.ds.meta.update(Event, ev.id, data={**ev.data, "pid": 2**22 + 12345})  # a process that is gone
+    with Lease(world.ds) as lease:  # a run that is over: its lease is released
+        retention._mark(world.ds, ses, (ses.raw_log_key,), RULE, {ses.id}, lease)
     result = retention.apply(world.ds, RULE, now_ns=NOW)
     assert [(v.session_id, v.reason) for v in result.recovered] == [(ses.id, "deleted")]
     assert not world.ds.blob.exists(ses.raw_log_key)
@@ -276,15 +279,13 @@ def test_a_crash_in_the_blob_delete_is_finished_by_the_next_run(world, monkeypat
 
 
 def test_a_deleting_event_of_a_live_run_is_left_alone(world):
-    import os
-    import platform
-
+    """Round 3: liveness is the run's lease, not a process id (more in test_retention_lease.py)."""
     ses, ids = session_of(world, "f")
-    world.ds.meta.put(Event(workspace_id=ses.workspace_id, type=retention.DELETING, session_id=ses.id,
-                            data={"keys": [ses.raw_log_key], "pid": os.getppid(), "host": platform.node()}))
-    assert retention.recover(world.ds, now_ns=NOW) == []
-    result = retention.apply(world.ds, RULE, now_ns=NOW)  # nor does a second run start deleting it
-    assert verdict(result, ses.id).reason == "deleting" and verdict(result, ses.id).keep
+    with Lease(world.ds) as live:
+        retention._mark(world.ds, ses, (ses.raw_log_key,), RULE, {ses.id}, live)
+        assert retention.recover(world.ds, now_ns=NOW) == []
+        result = retention.apply(world.ds, RULE, now_ns=NOW)  # nor does a second run start deleting it
+        assert verdict(result, ses.id).reason == "deleting" and verdict(result, ses.id).keep
     assert world.ds.blob.exists(ses.raw_log_key)
     assert len(world.ds.meta.find(Event, type=retention.DELETING)) == 1
 
@@ -339,9 +340,8 @@ def test_recovery_refuses_a_session_taking_up_the_key_it_deletes(world, monkeypa
     from rplat.schema import Session
 
     ses, _ = session_of(world, "kr")
-    retention._mark(world.ds, ses, (ses.raw_log_key,), RULE, {ses.id})
-    ev = world.ds.meta.find(Event, type=retention.DELETING)[0]
-    world.ds.meta.update(Event, ev.id, data={**ev.data, "pid": 2**22 + 99})
+    with Lease(world.ds) as lease:  # a run that is over: its lease is released
+        retention._mark(world.ds, ses, (ses.raw_log_key,), RULE, {ses.id}, lease)
     new, refused = _holder_like(ses, NOW), []
     real = world.ds.blob.delete
 
