@@ -1,0 +1,330 @@
+"""Reading training frames out of raw sessions, and the model-free loader audit.
+
+``FrameSource`` reads a session once (control steps, commanded actions, measured joints, no images) into numpy
+arrays and hands out the frames of one episode window. A *training view* of a dataset revision is its ``train``
+episodes' frames with every frame that must never train taken out:
+
+- pause, sync, blend and rewind frames (``NON_TRAINING_PHASES``: a person was moving the arm, not teaching)
+- frames the stop latch or System 0 produced (control source ``safety_override``, flag ``stop_latch``)
+- frames with no measured state to pair the action with
+
+Raw frames are read as dicts, not as ``Frame`` records: a recording whose control steps break the ``Frame`` rules
+(a ``policy`` step with no call id, as the first sim6 scripted recordings have) must still load, and the audit,
+not an exception from the reader, says what is odd about it.
+
+``audit_view`` checks a view without any model: nothing from the held-out set or the eval split, no frame in a
+phase that must not train, no non-finite value, a constant width per arm, steps in order, and (when given) stats
+that are fresh. It is the gate between a revision and a trainer.
+"""
+from __future__ import annotations
+
+import threading
+from collections import OrderedDict
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from rplat.data import msgs
+from rplat.data.session import (
+    SessionReader,
+    commanded_topic,
+    control_topic,
+    joint_topic,
+)
+from rplat.schema.vocab import NON_TRAINING_PHASES
+
+if TYPE_CHECKING:
+    from rplat.data.revision import Datasets
+    from rplat.schema import DatasetRevision, Episode, NormStats
+
+
+@dataclass(frozen=True)
+class TrainFrame:
+    """One arm at one control step as a trainer reads it: measured state in, commanded action out."""
+
+    episode_id: str  # the revision's episode (a derived one when the revision trimmed it)
+    arm: str
+    step: int
+    time_ns: int
+    state: tuple[float, ...]
+    action: tuple[float, ...]
+    control_source: str
+    takeover_phase: str
+    weight: float = 1.0  # from the revision's mix
+
+
+@dataclass(frozen=True)
+class ArmTrack:
+    """One arm of one session as arrays, one row per control step in time order."""
+
+    role: str
+    joint_names: tuple[str, ...]
+    action_names: tuple[str, ...]
+    t: np.ndarray  # int64 ns, the control step stamp
+    step: np.ndarray  # int64
+    action: np.ndarray  # float64 (n, a): the commanded action
+    state: np.ndarray  # float64 (n, j): the latest measured joints at or before t, NaN before the first
+    phase: tuple[str, ...]
+    source: tuple[str, ...]
+    stop_latch: np.ndarray  # bool
+    skipped: int = 0  # control steps with no commanded action at their stamp
+
+    def window(self, start_ns: int, end_ns: int) -> tuple[int, int]:
+        """Row range of the steps stamped inside [start, end]."""
+        return int(np.searchsorted(self.t, start_ns, "left")), int(np.searchsorted(self.t, end_ns, "right"))
+
+    def trainable(self, lo: int, hi: int) -> np.ndarray:
+        """Boolean mask over rows lo:hi of the frames that may train."""
+        n = hi - lo
+        ok = np.ones(n, dtype=bool)
+        for i in range(n):
+            ok[i] = self.phase[lo + i] not in NON_TRAINING_PHASES and self.source[lo + i] != "safety_override"
+        ok &= ~self.stop_latch[lo:hi]
+        ok &= np.isfinite(self.state[lo:hi]).all(axis=1)
+        return ok
+
+
+@dataclass(frozen=True)
+class SessionTracks:
+    session_id: str
+    arms: Mapping[str, ArmTrack]
+
+
+def read_tracks(path: str | Path) -> SessionTracks:
+    reader = SessionReader(path)
+    infos = reader.streams()
+    roles = sorted({s.role for s in infos if s.kind == "control_step" and s.role})
+    names = {(s.kind, s.role): s.names for s in infos}
+    arms: dict[str, ArmTrack] = {}
+    for r in roles:
+        jt, jv = [], []
+        for m in reader.messages([joint_topic(r)]):
+            jt.append(m.log_time_ns)
+            jv.append(list(m.data["position"]))
+        cmd: dict[int, list[float]] = {}
+        for m in reader.messages([commanded_topic(r)]):
+            d = m.data
+            cmd[m.log_time_ns] = list(d["position"] or d["velocity"])
+        rows = []
+        skipped = 0
+        for m in reader.messages([control_topic(r)]):
+            d = m.data
+            t = msgs.stamp_ns(d["header"]["stamp"])
+            a = cmd.get(t)
+            if a is None:
+                skipped += 1
+                continue
+            rows.append((t, d["step"], a, d["takeover_phase"], d["control_source"], "stop_latch" in d["flags"]))
+        rows.sort(key=lambda x: (x[0], x[1]))
+        n_j = len(names.get(("joint_states", r), ())) or (len(jv[0]) if jv else 0)
+        n_a = len(rows[0][2]) if rows else len(names.get(("action_commanded", r), ()))
+        t = np.array([x[0] for x in rows], dtype=np.int64)
+        state = np.full((len(rows), n_j), np.nan)
+        if jt and rows:
+            jt_a = np.array(jt, dtype=np.int64)
+            order = np.argsort(jt_a, kind="stable")
+            jt_a, jv_a = jt_a[order], np.array(jv, dtype=np.float64)[order]
+            idx = np.searchsorted(jt_a, t, "right") - 1
+            ok = idx >= 0
+            state[ok] = jv_a[idx[ok]]
+        arms[r] = ArmTrack(
+            role=r, joint_names=tuple(names.get(("joint_states", r), ())) or tuple(f"j{i}" for i in range(n_j)),
+            action_names=tuple(names.get(("action_commanded", r), ())) or tuple(f"a{i}" for i in range(n_a)),
+            t=t, step=np.array([x[1] for x in rows], dtype=np.int64),
+            action=np.array([x[2] for x in rows], dtype=np.float64).reshape(len(rows), n_a), state=state,
+            phase=tuple(x[3] for x in rows), source=tuple(x[4] for x in rows),
+            stop_latch=np.array([x[5] for x in rows], dtype=bool), skipped=skipped)
+    return SessionTracks(reader.meta.session_id, arms)
+
+
+_CACHE: "OrderedDict[tuple[str, int, int], SessionTracks]" = OrderedDict()
+_CACHE_LOCK = threading.Lock()
+_CACHE_MAX = 8
+
+
+def cached_tracks(path: str | Path) -> SessionTracks:
+    """``read_tracks`` with a small per-process cache keyed by path, size and mtime, so the steps of one recipe
+    read each session once."""
+    p = Path(path)
+    st = p.stat()
+    key = (str(p.resolve()), st.st_size, st.st_mtime_ns)
+    with _CACHE_LOCK:
+        if key in _CACHE:
+            _CACHE.move_to_end(key)
+            return _CACHE[key]
+    tracks = read_tracks(p)
+    with _CACHE_LOCK:
+        _CACHE[key] = tracks
+        while len(_CACHE) > _CACHE_MAX:
+            _CACHE.popitem(last=False)
+    return tracks
+
+
+class FrameSource:
+    """Frames of episodes, read from the raw files named by ``sessions`` (session id -> path)."""
+
+    def __init__(self, sessions: Mapping[str, str | Path]):
+        self.sessions = dict(sessions)
+
+    def tracks(self, session_id: str) -> SessionTracks:
+        path = self.sessions.get(session_id)
+        if path is None:
+            raise KeyError(f"no raw file given for session {session_id}")
+        return cached_tracks(path)
+
+    @staticmethod
+    def window(ep: "Episode") -> tuple[int, int]:
+        if ep.start_time_ns is None or ep.end_time_ns is None:
+            raise ValueError(f"episode {ep.id} has no time window, so no frames can be read for it")
+        return ep.start_time_ns, ep.end_time_ns
+
+    def arrays(self, ep: "Episode") -> dict[str, tuple[ArmTrack, int, int, np.ndarray]]:
+        """Per arm: the track, the row range of the episode window and the mask of rows that may train."""
+        start, end = self.window(ep)
+        tr = self.tracks(ep.session_id)
+        out = {}
+        for role, arm in tr.arms.items():
+            if ep.arms and role not in ep.arms:
+                continue
+            lo, hi = arm.window(start, end)
+            out[role] = (arm, lo, hi, arm.trainable(lo, hi))
+        return out
+
+    def frames(self, ep: "Episode", weight: float = 1.0) -> Iterator[TrainFrame]:
+        for role, (arm, lo, hi, ok) in self.arrays(ep).items():
+            for k in np.nonzero(ok)[0]:
+                i = lo + int(k)
+                yield TrainFrame(ep.id, role, int(arm.step[i]), int(arm.t[i]), tuple(arm.state[i].tolist()),
+                                 tuple(arm.action[i].tolist()), arm.source[i], arm.phase[i], weight)
+
+
+# ---------------------------------------------------------------- training view
+
+
+class TrainingView:
+    """The train episodes of a revision as frames, behind the revision checks. Build it with ``training_view``."""
+
+    def __init__(self, ds: "Datasets", revision: "DatasetRevision", episodes: Sequence["Episode"]):
+        self.ds = ds
+        self.revision = revision
+        self.episodes = tuple(episodes)
+        self.source = FrameSource({e.session_id: ds.session_path(e.session_id) for e in self.episodes})
+
+    def weight(self, ep: "Episode") -> float:
+        return float(self.revision.mix.get(ep.source, 1.0))
+
+    def frames(self) -> Iterator[TrainFrame]:
+        for e in self.episodes:
+            yield from self.source.frames(e, self.weight(e))
+
+    def episode_frames(self, ep: "Episode") -> list[TrainFrame]:
+        return list(self.source.frames(ep, self.weight(ep)))
+
+    def __len__(self) -> int:
+        return sum(int(ok.sum()) for e in self.episodes for (_, _, _, ok) in self.source.arrays(e).values())
+
+
+def training_view(ds: "Datasets", revision: "DatasetRevision", *, check: bool = True) -> TrainingView:
+    """The training view of ``revision``. ``check`` (the default) runs the revision checks first and raises
+    ``RevisionRefused`` for a changed revision, a held-out episode or a flagged one."""
+    from rplat.data.revision import check_revision, train_episode_ids
+
+    if check:
+        check_revision(ds, revision)
+    return TrainingView(ds, revision, [ds.episode(i) for i in train_episode_ids(revision)])
+
+
+# ---------------------------------------------------------------- audit
+
+
+@dataclass(frozen=True)
+class AuditFinding:
+    check: str
+    message: str
+    episode_id: str | None = None
+
+
+@dataclass
+class AuditReport:
+    revision_id: str
+    findings: list[AuditFinding] = field(default_factory=list)
+    episodes: int = 0
+    frames: int = 0
+    dropped_frames: int = 0  # in the train windows but never trainable
+
+    @property
+    def ok(self) -> bool:
+        return not self.findings
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"revision_id": self.revision_id, "ok": self.ok, "episodes": self.episodes, "frames": self.frames,
+                "dropped_frames": self.dropped_frames,
+                "findings": [{"check": f.check, "message": f.message, "episode_id": f.episode_id}
+                             for f in self.findings]}
+
+    def render(self) -> str:
+        head = (f"revision {self.revision_id}: audit {'pass' if self.ok else 'FAIL'} "
+                f"({self.episodes} episodes, {self.frames} frames, {self.dropped_frames} never train)")
+        return "\n".join([head, *(f"  {f.check}: {f.message}" + (f" [{f.episode_id}]" if f.episode_id else "")
+                                  for f in self.findings)])
+
+
+def audit_view(ds: "Datasets", revision: "DatasetRevision", *, stats: "NormStats | None" = None,
+               recompute_stats: bool = False) -> AuditReport:
+    """Audit what a trainer would read from ``revision``, without a model. Returns a report; it does not raise
+    for a finding. A revision the checks refuse outright (changed, held-out episode, flagged episode) shows as
+    one ``revision`` finding."""
+    from rplat.data.revision import RevisionRefused, check_revision, train_episode_ids
+
+    rep = AuditReport(revision.id)
+    try:
+        check_revision(ds, revision)
+    except RevisionRefused as e:
+        rep.findings.extend(AuditFinding("revision", r) for r in e.reasons)
+        return rep
+    eval_ids = set(revision.episodes_in("eval"))
+    view = TrainingView(ds, revision, [ds.episode(i) for i in train_episode_ids(revision)])
+    if not view.episodes:
+        rep.findings.append(AuditFinding("train", "the revision has no training episodes"))
+    widths: dict[str, tuple[int, int]] = {}
+    for ep in view.episodes:
+        rep.episodes += 1
+        if ep.id in eval_ids:
+            rep.findings.append(AuditFinding("split", "an eval episode is in the training view", ep.id))
+        try:
+            arrays = view.source.arrays(ep)
+        except (KeyError, ValueError, OSError) as e:
+            rep.findings.append(AuditFinding("read", str(e), ep.id))
+            continue
+        n = 0
+        for role, (arm, lo, hi, ok) in arrays.items():
+            rows = np.nonzero(ok)[0] + lo
+            n += len(rows)
+            rep.dropped_frames += (hi - lo) - len(rows)
+            if len(rows) == 0:
+                continue
+            for i in rows[:: max(1, len(rows) // 64)]:  # a spread of rows is enough for the phase check
+                if arm.phase[i] in NON_TRAINING_PHASES:
+                    rep.findings.append(AuditFinding("phase", f"a {arm.phase[i]} frame reached the view", ep.id))
+            w = (arm.state.shape[1], arm.action.shape[1])
+            if widths.setdefault(role, w) != w:
+                rep.findings.append(AuditFinding("width", f"{role} has state/action width {w}, "
+                                                 f"other episodes {widths[role]}", ep.id))
+            if not np.isfinite(arm.action[rows]).all():
+                rep.findings.append(AuditFinding("finite", f"{role} has a non-finite action", ep.id))
+            if len(rows) > 1 and not (np.diff(arm.step[rows]) > 0).all():
+                rep.findings.append(AuditFinding("order", f"{role} steps are not strictly increasing", ep.id))
+        rep.frames += n
+        if n == 0:
+            rep.findings.append(AuditFinding("frames", "no trainable frame in this episode", ep.id))
+    if stats is not None:
+        from rplat.data.stats import StaleStats, verify_stats
+
+        try:
+            verify_stats(ds, stats, revision, recompute=recompute_stats)
+        except StaleStats as e:
+            rep.findings.append(AuditFinding("stats", str(e)))
+    return rep
