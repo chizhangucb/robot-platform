@@ -187,8 +187,6 @@ def test_a_derived_copy_of_a_held_out_episode_cannot_train():
                          splits=[{"name": "train", "role": "train", "episode_ids": [copy2.id, clean.id]}])
     with pytest.raises(ValueError, match=f"shares origin {held.id} with held-out {held.id}"):
         assert_disjoint(rev, ho, lineage_of(eps))
-    with pytest.raises(ValueError, match="shares origin"):
-        assert_disjoint(rev, ho, lambda i: lineage_of(eps)[i])
 
 
 def test_a_derived_copy_in_an_eval_split_passes():
@@ -242,8 +240,27 @@ def test_held_out_episodes_need_lineage_too():
     a, d1, d2, dd, other, lin = _family()
     with pytest.raises(ValueError, match="no lineage"):
         assert_disjoint(_train(other), _hold(d1), {other.id: None})
-    with pytest.raises(ValueError, match="no lineage"):
-        assert_disjoint(_train(other), _hold(d1), lambda i: [][0])
+    with pytest.raises(TypeError, match="mapping"):
+        assert_disjoint(_train(other), _hold(d1), lin.get)
+
+
+@pytest.mark.parametrize("missing", ["train", "held", "ancestor"])
+def test_a_lineage_mapping_missing_one_episode_is_refused(missing):
+    from collections import defaultdict
+    a, d1, d2, dd, other, lin = _family()
+    gone = {"train": other.id, "held": dd.id, "ancestor": a.id}[missing]
+    partial = {k: v for k, v in lin.items() if k != gone}
+    with pytest.raises(ValueError, match=f"no lineage for episode {gone}"):
+        assert_disjoint(_train(other), _hold(dd), partial)
+    with pytest.raises(ValueError, match=f"no lineage for episode {gone}"):
+        assert_disjoint(_train(other), _hold(dd), defaultdict(lambda: None, partial))
+    assert_disjoint(_train(other), _hold(dd), lin)
+
+
+def test_a_lineage_value_must_be_an_id_or_none():
+    a, d1, d2, dd, other, lin = _family()
+    with pytest.raises(ValueError, match="episode id or None"):
+        assert_disjoint(_train(other), _hold(d1), lin | {other.id: 0})
 
 
 def test_a_long_shared_chain_is_walked_once():

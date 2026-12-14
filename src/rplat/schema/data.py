@@ -5,7 +5,7 @@ labels, validity flags, rights and allowed exports live here, because people set
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from typing import Annotated, Any, ClassVar
 
 from pydantic import ConfigDict, Field, model_validator
@@ -452,7 +452,7 @@ class HeldOutSet(WriteOnce):
     locked_by: Ref("mem")
 
 
-Lineage = Mapping[str, "str | None"] | Callable[[str], "str | None"]
+Lineage = Mapping[str, "str | None"]
 
 
 def lineage_of(episodes: Iterable[Episode]) -> dict[str, str | None]:
@@ -461,10 +461,13 @@ def lineage_of(episodes: Iterable[Episode]) -> dict[str, str | None]:
 
 
 def _source_of(lineage: Lineage, episode_id: str) -> str | None:
-    try:
-        return lineage[episode_id] if isinstance(lineage, Mapping) else lineage(episode_id)
-    except LookupError:
-        raise ValueError(f"no lineage for episode {episode_id}: cannot show it is not held out") from None
+    # ``in``, not ``[]`` or ``.get``: a missing key is missing evidence, and a defaultdict must not invent one.
+    if episode_id not in lineage:
+        raise ValueError(f"no lineage for episode {episode_id}: cannot show it is not held out")
+    src = lineage[episode_id]
+    if src is not None and not isinstance(src, str):
+        raise ValueError(f"lineage of episode {episode_id} must be an episode id or None, got {src!r}")
+    return src
 
 
 class _Roots:
@@ -500,10 +503,13 @@ def assert_disjoint(revision: DatasetRevision, held_out: HeldOutSet, lineage: Li
     Every episode traces back through ``derived_from`` to a root: the episode as captured. An episode outside the
     revision's ``eval`` splits is refused when its root is the root of any held-out episode, which covers the
     held-out episode itself, its ancestors, its descendants and its siblings (two trims of one capture).
-    ``lineage`` maps every episode id of the revision and of the held-out set (and their ancestors) to its
-    ``derived_from``; an episode it does not know is refused, never assumed clean, and so is a cycle. The dataset
-    gate (A03) calls this before any training job.
+    ``lineage`` is a mapping with every episode of the revision and of the held-out set (and their ancestors) as a
+    key and its ``derived_from`` as the value, None for an episode as captured; ``lineage_of(episodes)`` builds it.
+    A missing key is missing evidence and refused, never assumed clean, and so is a cycle. The dataset gate (A03)
+    calls this before any training job.
     """
+    if not isinstance(lineage, Mapping):
+        raise TypeError("lineage must be a mapping of episode id to derived_from (see lineage_of)")
     if revision.workspace_id != held_out.workspace_id:
         raise ValueError("revision and held-out set are in different workspaces")
     if revision.held_out_set_id is not None and revision.held_out_set_id != held_out.id:
