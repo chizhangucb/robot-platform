@@ -73,7 +73,10 @@ def test_migrations_apply_twice_and_the_adapter_works_on_them(schema):
             store.put(Task(workspace_id=ws, key="k", name="k", success_criteria="y"))
         assert store.referrers(v1.id) == []
         led = store.spent_tokens()
-        assert led.spend("tok_live", 10**15, 10**12) and not led.spend("tok_live", 10**15, 10**12)
+        import time
+
+        n = time.time_ns()
+        assert led.spend("tok_live", n + 60 * 10**9, n) and not led.spend("tok_live", n + 60 * 10**9, n)
         assert led.is_spent("tok_live")
         assert _columns(admin, name) == made, "the adapter changed a table the migration made"
     finally:

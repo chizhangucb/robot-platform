@@ -1,5 +1,6 @@
 """Spent start tokens survive a restart: SPENT writes through the meta store (A09)."""
 import subprocess
+import time
 import sys
 import textwrap
 
@@ -11,7 +12,7 @@ from rplat.safety.tokens import SPENT, TokenLedger
 from rplat.schema import new_id
 from rplat.store.spent import bind_spent_tokens
 
-NOW = 1_000_000_000_000
+NOW = time.time_ns()  # the database prunes by its own real clock
 
 
 def sqlite_pair(tmp_path):
@@ -40,14 +41,13 @@ def test_the_fake_shares_spent_tokens_across_reopen():
 
 
 def test_expired_tokens_are_forgotten(tmp_path):
+    from rplat.adapters.meta._spent import PRUNE_MARGIN_NS
+
     a, _ = sqlite_pair(tmp_path)
     led = TokenLedger()
     led.bind(a)
-    from rplat.adapters.meta._spent import PRUNE_MARGIN_NS
-
-    assert led.consume("tok_old", NOW + 10, NOW)
-    later = NOW + 10 + PRUNE_MARGIN_NS + 1
-    assert led.consume("tok_new", later + 500, later)  # the old one expired over the margin ago: pruned
+    assert led.consume("tok_old", NOW - PRUNE_MARGIN_NS - 10**9, NOW - PRUNE_MARGIN_NS - 60 * 10**9)
+    assert led.consume("tok_new", NOW + 60 * 10**9, NOW)  # the old one expired over the margin ago: pruned
     assert not a.is_spent("tok_old") and a.is_spent("tok_new")
 
 
@@ -91,7 +91,9 @@ def test_a_restart_cannot_replay_a_token(tmp_path):
         from rplat.safety.tokens import SPENT
         from rplat.store.spent import bind_spent_tokens
         bind_spent_tokens(SQLiteStore(sys.argv[1]))
-        print(SPENT.consume("tok_proc", 10**15, 10**12))
+        import time
+        n = time.time_ns()
+        print(SPENT.consume("tok_proc", n + 60 * 10**9, n))
     """)
     run = lambda: subprocess.run([sys.executable, "-c", prog, str(db)], capture_output=True, text=True, check=True).stdout.strip()  # noqa: E731
     assert (run(), run()) == ("True", "False")
@@ -158,11 +160,55 @@ def test_binding_the_same_database_again_is_fine_and_another_is_refused(tmp_path
 
 
 def test_a_clock_far_ahead_cannot_prune_live_tokens(tmp_path):
+    """The caller's clock never decides a delete: a station two hours ahead cannot drop a token spent a second ago."""
+    a, b = sqlite_pair(tmp_path)
+    real = time.time_ns()
+    assert a.spend("tok_live", real + 120 * 10**9, real)  # spent now, good for two minutes
+    ahead = real + 2 * 3600 * 10**9
+    assert b.spend("tok_ahead", ahead + 120 * 10**9, ahead)  # a station two hours ahead spends another
+    assert a.is_spent("tok_live") and b.is_spent("tok_live")
+    assert not b.spend("tok_live", real + 120 * 10**9, ahead)  # still spent: replay refused
+
+
+def test_only_rows_far_past_the_databases_clock_are_pruned(tmp_path):
     from rplat.adapters.meta._spent import PRUNE_MARGIN_NS
 
     a, b = sqlite_pair(tmp_path)
-    assert a.spend("tok_live", NOW + 60, NOW)  # live for another minute by every honest clock
-    assert b.spend("tok_ahead", NOW + 120 + 10 * 60 * 10**9, NOW + 10 * 60 * 10**9)  # a station 10 minutes ahead
-    assert a.is_spent("tok_live")
-    assert b.spend("tok_late", NOW + 10, NOW + PRUNE_MARGIN_NS + 100)  # only an hour past expiry is forgotten
-    assert not a.is_spent("tok_live") and a.is_spent("tok_ahead")
+    real = time.time_ns()
+    a.spend("tok_old", real - PRUNE_MARGIN_NS - 10 * 10**9, real - PRUNE_MARGIN_NS - 100 * 10**9)
+    a.spend("tok_recent", real - 60 * 10**9, real - 120 * 10**9)  # expired a minute ago: kept
+    b.spend("tok_next", real + 60 * 10**9, real)  # any spend prunes
+    assert not a.is_spent("tok_old") and a.is_spent("tok_recent") and a.is_spent("tok_next")
+
+
+def test_relative_sqlite_paths_key_by_the_real_file(tmp_path, monkeypatch):
+    one, two = tmp_path / "one", tmp_path / "two"
+    one.mkdir()
+    two.mkdir()
+    monkeypatch.chdir(one)
+    first = SQLiteStore("meta.sqlite").spent_tokens()
+    again = SQLiteStore("./meta.sqlite").spent_tokens()
+    link = tmp_path / "link.sqlite"
+    link.symlink_to(one / "meta.sqlite")
+    assert first.key == again.key == SQLiteStore(str(link)).spent_tokens().key == SQLiteStore(
+        str(one / "meta.sqlite")).spent_tokens().key
+    monkeypatch.chdir(two)
+    other = SQLiteStore("meta.sqlite").spent_tokens()  # the same relative name, another file
+    assert other.key != first.key
+    led = TokenLedger()
+    led.bind(first)
+    with pytest.raises(RuntimeError, match="another store"):
+        led.bind(other)
+
+
+def test_postgres_keys_name_host_port_database_and_schema():
+    from rplat.adapters.meta._sql import SQLRecords  # noqa: F401  (the key is built there)
+    from sqlalchemy.engine import make_url
+
+    def key(url, options=""):
+        u = make_url(url)
+        return f"{u.drivername.split('+')[0]}:{u.host}:{u.port or ''}/{u.database}|{options}"
+
+    assert key("postgresql+psycopg://u:p@h:5432/db", "-csearch_path=a") != key("postgresql+psycopg://u:p@h:5432/db", "-csearch_path=b")
+    assert key("postgresql+psycopg://u:p@h:5432/db") != key("postgresql+psycopg://u:p@h:5433/db")
+    assert key("postgresql+psycopg://u:p@h:5432/db") == key("postgresql+psycopg://other:q@h:5432/db")

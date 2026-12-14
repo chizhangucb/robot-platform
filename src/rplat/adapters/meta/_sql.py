@@ -19,6 +19,7 @@ promoted to indexed columns. ``find`` filters on any field.
 from __future__ import annotations
 
 import contextlib
+import os
 import threading
 from datetime import datetime, timezone
 from typing import Any
@@ -137,9 +138,14 @@ class SQLRecords:
             raise RuntimeError("this database has a records table from an older rplat (no version column): "
                                "use a fresh SQLite file or a fresh Postgres schema (supabase/migrations)")
         self.Session = sessionmaker(self.engine, future=True)
-        # names the database (and Postgres schema) this store writes to; an in-memory SQLite has its own
-        mem = f"|{id(self.engine)}" if url in ("sqlite://", "sqlite:///:memory:") else ""
-        self.key = f"{self.engine.url.render_as_string(hide_password=True)}|{(connect_args or {}).get('options', '')}{mem}"
+        # names the database this store writes to: a SQLite file by its real absolute path (the same file from
+        # two working directories is one key), Postgres by host, port, database and schema, memory by itself
+        u = self.engine.url
+        if self._sqlite:
+            self.key = "sqlite:" + (os.path.realpath(u.database) if u.database and u.database != ":memory:"
+                                    else f"memory:{id(self.engine)}")
+        else:
+            self.key = f"{u.drivername.split('+')[0]}:{u.host}:{u.port or ''}/{u.database}|{(connect_args or {}).get('options', '')}"
         # one SQLite connection per process is shared by threads; a server database needs no such lock
         self._lock: Any = threading.RLock() if self._sqlite else contextlib.nullcontext()
 
