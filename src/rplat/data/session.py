@@ -14,6 +14,7 @@ import bisect
 import hashlib
 import json
 import os
+import secrets
 import stat
 import threading
 import time
@@ -681,6 +682,37 @@ def recovered_path(src: Path) -> Path:
     return src.with_name(src.name.removesuffix(".mcap") + ".recovered.mcap")
 
 
+def _is_recovery_of(path: Path, session_id: str, digest: str) -> bool:
+    """A sealed file that is the recovery of these original bytes of this session, by every record that says so."""
+    try:
+        raw = RawFile(path)
+    except Exception:  # noqa: BLE001 - not a readable MCAP file is not a recovery
+        return False
+    md = dict(raw.metadata)
+    return (raw.sealed and md.get(META, {}).get("session_id") == session_id
+            and md.get(META_RECOVERY, {}).get("session_id") == session_id
+            and md.get(META_RECOVERY, {}).get("source_sha256") == digest)
+
+
+def _accept_recovery(dst: Path, src: Path, session_id: str, digest: str) -> int:
+    if not _is_recovery_of(dst, session_id, digest):
+        raise SessionError(f"{dst} exists but is not the recovery of {src} (session {session_id}, "
+                           f"sha256 {digest[:12]}): refusing to take it for one")
+    return sum(RawFile(dst).message_counts.values())
+
+
+def _clean_dead_parts(dst: Path) -> None:
+    """Remove temp files of recoveries whose process is gone. A live process's file is left alone."""
+    for p in dst.parent.glob(f"{dst.name}.*.part"):
+        try:
+            pid = int(p.name[len(dst.name) + 1:].split(".", 1)[0])
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            p.unlink(missing_ok=True)
+        except (ValueError, PermissionError):
+            pass
+
+
 def recover_unsealed(src: str | Path, dst: str | Path | None = None) -> Recovery:
     """Stream-read every whole chunk of an unsealed file into a new sealed file. The original is not touched.
 
@@ -699,34 +731,35 @@ def recover_unsealed(src: str | Path, dst: str | Path | None = None) -> Recovery
     digest = sha256_file(src)
     count = 0
     if dst.exists():
-        again = RawFile(dst)
-        rec = dict(again.metadata)
-        ours = (again.sealed and dict(again.metadata).get(META, {}).get("session_id") == meta.session_id
-                and rec.get(META_RECOVERY, {}).get("source_sha256") == digest)
-        if not ours:
-            raise SessionError(f"{dst} exists but is not the recovery of {src} (session {meta.session_id}, "
-                               f"sha256 {digest[:12]}): refusing to take it for one")
-        count = sum(again.message_counts.values())
+        count = _accept_recovery(dst, src, meta.session_id, digest)
     else:
-        part = dst.with_name(dst.name + ".part")
-        part.unlink(missing_ok=True)  # a recovery that was killed left this: it is ours and never indexed
-        fw = FileWriter(part, profile="rplat")
-        for name, data in raw.metadata:
-            fw.metadata(name, data)
-        fw.metadata(META_RECOVERY, {"session_id": meta.session_id, "source_sha256": digest,
-                                    "operation": "recover_unsealed"})
-        ids = {cid: fw.channel(c.topic, c.schema_name, c.schema_encoding, c.schema_data, c.message_encoding,
-                               c.metadata) for cid, c in sorted(raw.channels.items())}
-        by_channel = {c.topic: cid for cid, c in raw.channels.items()}
-        for m in raw.iter_messages():
-            fw.add(ids[by_channel[m.channel.topic]], m.log_time, m.publish_time, m.sequence, m.data)
-            count += 1
-            if m.channel.topic == WRITE_TIMES:
-                fw.close_chunk()  # a chunk ends with its WriteTimes record, as the writer made it
-        fw.close_chunk()
-        fw.finish()
-        os.chmod(part, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
-        os.replace(part, dst)  # sealed and whole, or not there at all
+        _clean_dead_parts(dst)
+        part = dst.with_name(f"{dst.name}.{os.getpid()}.{secrets.token_hex(4)}.part")  # one per recovery
+        try:
+            fw = FileWriter(part, profile="rplat")
+            for name, data in raw.metadata:
+                fw.metadata(name, data)
+            fw.metadata(META_RECOVERY, {"session_id": meta.session_id, "source_sha256": digest,
+                                        "operation": "recover_unsealed"})
+            ids = {cid: fw.channel(c.topic, c.schema_name, c.schema_encoding, c.schema_data, c.message_encoding,
+                                   c.metadata) for cid, c in sorted(raw.channels.items())}
+            by_channel = {c.topic: cid for cid, c in raw.channels.items()}
+            for m in raw.iter_messages():
+                fw.add(ids[by_channel[m.channel.topic]], m.log_time, m.publish_time, m.sequence, m.data)
+                count += 1
+                if m.channel.topic == WRITE_TIMES:
+                    fw.close_chunk()  # a chunk ends with its WriteTimes record, as the writer made it
+            fw.close_chunk()
+            fw.finish()
+            os.chmod(part, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+            if not _is_recovery_of(part, meta.session_id, digest) or sum(RawFile(part).message_counts.values()) != count:
+                raise SessionError(f"the recovery of {src} did not come out sealed and whole: not publishing it")
+            try:
+                os.link(part, dst)  # no overwrite: the first whole recovery to get here wins
+            except FileExistsError:
+                count = _accept_recovery(dst, src, meta.session_id, digest)  # the loser takes the winner's, checked
+        finally:
+            part.unlink(missing_ok=True)
     deriv = Derivation(
         workspace_id=meta.workspace_id, id=derived_id("drv", "recover_unsealed", digest),
         created_at=datetime.fromtimestamp(meta.started_at_ns / 1e9, tz=timezone.utc), operation="recover_unsealed",

@@ -296,6 +296,19 @@ class Index:
                 builts.append(self._prepare(p))
             except Exception as e:  # noqa: BLE001 - report every bad file, whatever is wrong with it
                 bad[p.name] = f"{type(e).__name__}: {e}"
+        seen: dict[str, tuple[str, Built]] = {}
+        unique = []
+        for p, b in zip((f for f in files if f.name not in bad), builts):
+            sid = b.session.id
+            if sid in seen:
+                other, first = seen[sid]
+                if first.session.raw_sha256 != b.session.raw_sha256:
+                    bad[p.name] = f"session {sid} is also in {other} with different bytes"
+                    bad.setdefault(other, f"session {sid} is also in {p.name} with different bytes")
+                continue  # the same file twice: one session, as ingest would leave it
+            seen[sid] = (p.name, b)
+            unique.append(b)
+        builts = unique
         if bad:
             raise RebuildError(bad)
         if meta is not None:

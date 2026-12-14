@@ -521,9 +521,11 @@ def test_recovery_destination_is_renamed_into_place_whole(tmp_path):
     w, clock = new_writer(tmp_path / "a.mcap")
     record_episode(w, clock, steps=3)
     w.abandon()
-    (tmp_path / "a.recovered.mcap.part").write_bytes(b"junk from a killed recovery")
+    stale = tmp_path / "a.recovered.mcap.99999999.part"
+    stale.write_bytes(b"junk from a killed recovery")
     rec = recover_unsealed(tmp_path / "a.mcap")
-    assert SessionReader(rec.path).sealed and not (tmp_path / "a.recovered.mcap.part").exists()
+    assert SessionReader(rec.path).sealed and not stale.exists()
+    assert not list(tmp_path.glob("*.part"))
     assert not os.access(rec.path, os.W_OK)
 
 
@@ -564,3 +566,111 @@ def test_recovery_reads_a_big_file_as_a_stream_not_all_at_once(tmp_path):
     print(f"peak {peak / 1e6:.1f} MB for {size / 1e6:.0f} MB")
     assert rec.messages > 60
     assert peak < size / 4, f"peak {peak / 1e6:.0f} MB for a {size / 1e6:.0f} MB file: the file was read whole"
+
+
+def test_two_concurrent_recoveries_never_publish_an_unfinished_file(tmp_path, monkeypatch):
+    """The probe: a second recovery opens its temp file while the first is finishing, then dies."""
+    import threading
+
+    import rplat.data.session as sess
+
+    src = tmp_path / "a.mcap"
+    w, clock = new_writer(src)
+    record_episode(w, clock, steps=4)
+    w.abandon()
+    Real = sess.FileWriter
+    opened, release, errors = threading.Event(), threading.Event(), []
+
+    class Interleave(Real):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            if threading.current_thread().name == "second":
+                opened.set()
+                release.wait(5)
+                self.abandon()
+                raise RuntimeError("simulated killed second recovery")
+
+        def finish(self):
+            t.start()
+            assert opened.wait(5)
+            super().finish()
+
+    def second():
+        try:
+            sess.recover_unsealed(src)
+        except RuntimeError as e:
+            errors.append(str(e))
+
+    t = threading.Thread(target=second, name="second")
+    monkeypatch.setattr(sess, "FileWriter", Interleave)
+    try:
+        r = sess.recover_unsealed(src)
+        assert SessionReader(r.path).sealed
+    finally:
+        release.set()
+        t.join()
+    assert errors == ["simulated killed second recovery"] and SessionReader(r.path).sealed
+
+
+def test_a_loser_of_the_race_takes_the_winners_file_only_if_it_checks_out(tmp_path, monkeypatch):
+    src = tmp_path / "a.mcap"
+    w, clock = new_writer(src)
+    record_episode(w, clock, steps=4)
+    w.abandon()
+    import rplat.data.session as sess
+
+    first = sess.recover_unsealed(src, tmp_path / "other.mcap")
+    real_link = os.link
+
+    def lose(a, b, **kw):  # the winner got there first
+        real_link(first.path, b)
+        raise FileExistsError(b)
+
+    monkeypatch.setattr(os, "link", lose)
+    rec = sess.recover_unsealed(src)
+    assert rec.derivation.id == first.derivation.id and not list(tmp_path.glob("*.part"))
+    monkeypatch.undo()
+    other, c2 = new_writer(tmp_path / "x.mcap")
+    record_episode(other, c2, steps=2)
+    other.close()
+    src2 = tmp_path / "b.mcap"
+    w2, c3 = new_writer(src2)
+    record_episode(w2, c3, steps=2)
+    w2.abandon()
+
+    def lose_to_a_stranger(a, b, **kw):
+        real_link(tmp_path / "x.mcap", b)
+        raise FileExistsError(b)
+
+    monkeypatch.setattr(os, "link", lose_to_a_stranger)
+    with pytest.raises(SessionError, match="not the recovery of"):
+        sess.recover_unsealed(src2)
+
+
+@pytest.mark.parametrize("field", ["session_id", "source_sha256"])
+def test_existing_recovery_metadata_is_checked_field_by_field(tmp_path, field):
+    from rplat.adapters.mcap_io import FileWriter, RawFile
+    from rplat.data.session import META_RECOVERY
+
+    src = tmp_path / "a.mcap"
+    w, clock = new_writer(src)
+    record_episode(w, clock, steps=3)
+    w.abandon()
+    good = recover_unsealed(src)
+    raw = RawFile(good.path)
+    dst = tmp_path / "bad.mcap"
+    fw = FileWriter(dst)
+    for name, data in raw.metadata:
+        data = dict(data)
+        if name == META_RECOVERY:
+            data[field] = "wrong"
+        fw.metadata(name, data)
+    ids = {cid: fw.channel(c.topic, c.schema_name, c.schema_encoding, c.schema_data, c.message_encoding, c.metadata)
+           for cid, c in raw.channels.items()}
+    for m in raw.iter_messages():
+        fw.add(ids[m.channel.id], m.log_time, m.publish_time, m.sequence, m.data)
+    fw.finish()
+    before = sha256_file(dst)
+    with pytest.raises(SessionError, match="not the recovery of"):
+        recover_unsealed(src, dst)
+    assert sha256_file(dst) == before

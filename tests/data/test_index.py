@@ -1,6 +1,7 @@
 """The Parquet index: built from raw alone, rebuilt to the same rows, labels kept apart (ADR 0007)."""
 import json
 import os
+import shutil
 
 import pyarrow.parquet as pq
 import pytest
@@ -186,7 +187,7 @@ def test_recovery_killed_halfway_leaves_nothing_the_index_trips_on(tmp_path):
     w, clock = new_writer(raw / "crash.mcap")
     record_episode(w, clock, steps=4)
     w.abandon()
-    (raw / "crash.recovered.mcap.part").write_bytes(b"\x89MCAP0\r\n half written")  # what a kill leaves
+    (raw / "crash.recovered.mcap.99999999.part").write_bytes(b"\x89MCAP0\r\n half written")  # what a kill leaves
     idx = Index(tmp_path / "index")
     assert idx.rebuild(raw) == [w.meta.session_id]
     assert not list(raw.glob("*.part")) and (raw / "crash.recovered.mcap").exists()
@@ -248,3 +249,32 @@ def test_build_records_needs_no_index_and_reads_the_same_file_the_same_way(tmp_p
     b = build_records(SessionReader(tmp_path / "s.mcap"))
     assert a.session == b.session and a.episodes == b.episodes and a.streams == b.streams and a.events == b.events
     assert all(isinstance(s, Stream) for s in a.streams) and all(isinstance(e, Event) for e in a.events)
+
+
+def test_rebuild_counts_one_session_once_when_two_valid_copies_exist(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    w, *_ = two_episode_session(raw / "a.mcap")
+    shutil.copyfile(raw / "a.mcap", raw / "b.mcap")
+    idx = Index(tmp_path / "index")
+    for p in sorted(raw.glob("*.mcap")):
+        idx.ingest(p)
+    assert (len(idx.sessions()), len(idx.episodes())) == (1, 2)
+    assert idx.rebuild(raw) == [w.meta.session_id]
+    assert (len(idx.sessions()), len(idx.episodes())) == (1, 2)
+
+
+def test_rebuild_fails_naming_both_files_when_copies_of_a_session_differ(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    two_episode_session(raw / "a.mcap")
+    idx = Index(tmp_path / "index")
+    idx.rebuild(raw)
+    before = snapshot_tables(idx, TABLES)
+    # an unsealed prefix of the same file is the same session with other bytes
+    raw_bytes = (raw / "a.mcap").read_bytes()
+    (raw / "b.mcap").write_bytes(raw_bytes[: len(raw_bytes) // 2])
+    with pytest.raises(RebuildError) as e:
+        idx.rebuild(raw)
+    assert set(e.value.bad) == {"a.mcap", "b.mcap"}
+    assert snapshot_tables(idx, TABLES) == before
