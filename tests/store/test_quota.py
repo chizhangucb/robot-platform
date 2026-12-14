@@ -12,6 +12,7 @@ import time
 import boto3
 import pytest
 from moto import mock_aws
+from offline_env import offline_env
 
 from rplat.adapters.blob.fake import FakeBlobStore
 from rplat.adapters.blob.local import LocalBlobStore
@@ -34,7 +35,7 @@ from rplat.store.quota import (
 
 @pytest.fixture
 def s3():
-    with mock_aws():
+    with offline_env(), mock_aws():
         client = boto3.client("s3", region_name="us-east-1", aws_access_key_id="t", aws_secret_access_key="t")
         client.create_bucket(Bucket="rplat-test-bucket")
         yield S3BlobStore(bucket="rplat-test-bucket", client=client)

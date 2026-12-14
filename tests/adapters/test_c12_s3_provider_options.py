@@ -4,6 +4,7 @@ import pytest
 pytest.importorskip("moto")
 
 from moto import mock_aws  # noqa: E402
+from offline_env import offline_env  # noqa: E402
 
 from rplat.adapters.blob.s3 import S3BlobStore, b2_region  # noqa: E402
 
@@ -12,11 +13,8 @@ B2 = "https://s3.us-west-004.backblazeb2.com"
 
 @pytest.fixture(autouse=True)
 def _creds(monkeypatch):
-    for k in ("RPLAT_S3_PROVIDER", "RPLAT_S3_ENDPOINT", "RPLAT_S3_REGION", "RPLAT_S3_ADDRESSING_STYLE",
-              "RPLAT_S3_SIGNATURE_VERSION", "RPLAT_S3_CHECKSUM"):
-        monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("RPLAT_S3_ACCESS_KEY_ID", "test")
-    monkeypatch.setenv("RPLAT_S3_SECRET_ACCESS_KEY", "test")
+    with offline_env(RPLAT_S3_ACCESS_KEY_ID="test", RPLAT_S3_SECRET_ACCESS_KEY="test"):
+        yield
 
 
 def test_b2_region_from_endpoint():
