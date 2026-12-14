@@ -18,6 +18,7 @@ from typing import Any, Callable, ContextManager
 
 import pytest
 
+from offline_env import offline_env
 from rplat import slots
 
 
@@ -44,7 +45,7 @@ def _s3_under_moto(workdir: Path):
 
     from rplat.adapters.blob.s3 import S3BlobStore
 
-    with mock_aws():
+    with offline_env(), mock_aws():
         client = boto3.client("s3", region_name="us-east-1", aws_access_key_id="test", aws_secret_access_key="test")
         client.create_bucket(Bucket="rplat-conformance")
         store = S3BlobStore(bucket="rplat-conformance", client=client, prefix=f"conformance-test/{secrets.token_hex(4)}")
@@ -53,6 +54,26 @@ def _s3_under_moto(workdir: Path):
         finally:
             store.delete_all_under_prefix()
             assert client.list_objects_v2(Bucket="rplat-conformance").get("KeyCount", 0) == 0
+
+
+@contextlib.contextmanager
+def _s3_b2_style_under_moto(workdir: Path):
+    """The real constructor path (no injected client) with B2 settings: provider b2, path style, s3v4, checksums only
+    when required. No B2 endpoint: moto only intercepts AWS hosts, a custom host would reach the real network."""
+    from moto import mock_aws
+
+    from rplat.adapters.blob.s3 import S3BlobStore
+
+    env = {"RPLAT_S3_BUCKET": "rplat-b2-conformance", "RPLAT_S3_PROVIDER": "b2",
+           "RPLAT_S3_REGION": "us-east-1",
+           "RPLAT_S3_ACCESS_KEY_ID": "test", "RPLAT_S3_SECRET_ACCESS_KEY": "test"}
+    with offline_env(**env), mock_aws():
+        store = S3BlobStore(prefix=f"conformance-test/{secrets.token_hex(4)}")
+        store.s3.create_bucket(Bucket=store.bucket)
+        try:
+            yield store
+        finally:
+            store.delete_all_under_prefix()
 
 
 def _behind_quota(cls: type, inner_factory: Callable[[Path], ContextManager[Any]]):
@@ -79,7 +100,8 @@ def extra_targets(slot: str) -> list[Target]:
             why = unmet("pkg:moto")
             return not why, why
 
-        out = [Target("s3_moto", S3BlobStore, _s3_under_moto, network=False, available=moto_ready)]
+        out = [Target("s3_moto", S3BlobStore, _s3_under_moto, network=False, available=moto_ready),
+               Target("s3_moto_b2", S3BlobStore, _s3_b2_style_under_moto, network=False, available=moto_ready)]
         for name, cls in sorted(slots.adapters("blob").items()):
             if not _network(cls):  # the real-service run of s3 is checked live, not here
                 out.append(Target(f"{name}+quota", cls, _behind_quota(cls, cls.for_conformance), network=False))

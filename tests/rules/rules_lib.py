@@ -22,6 +22,7 @@ VENDOR_SDKS = frozenset(
         "mcap",
         "zmq",
         "supabase",
+        "clickhouse_connect",
     }
 )
 
