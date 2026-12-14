@@ -299,3 +299,98 @@ def test_a_sealed_file_whose_chmod_fails_is_sealed_with_a_warning(tmp_path, monk
     with pytest.warns(UserWarning, match="sealed but could not be made read-only"):
         w.close()
     assert SessionReader(tmp_path / "s.mcap").sealed and w.read_only is False
+
+
+# ---------------------------------------------------------------- the builder's Grok pass
+
+
+def _two_arm_session(path: Path, *, same_time: bool) -> None:
+    clock = Clock()
+    w = SessionWriter(path, new_meta(started_at_ns=clock.t, mode="teleop"), clock_ns=clock)
+    for role in ("follower", "leader"):
+        w.add_arm(role, JOINTS, 30.0)
+    w.begin_episode(new_id("ep"), t_ns=clock.t, source="sim")
+    t = clock.tick(STEP)
+    for role, cmd in (("follower", [1.0, 2.0, 3.0]), ("leader", [7.0, 8.0, 9.0])):
+        stamp = t if same_time else clock.tick(STEP)
+        w.joint_states(role, stamp, cmd)
+        w.action_commanded(role, stamp, cmd)
+        w.action_applied(role, stamp + 1000, cmd)
+        w.control_step(role, stamp, 0, control_source="human", takeover_phase="autonomous",
+                       applied_time_ns=stamp + 1000)
+    w.end_episode(t_ns=clock.t)
+    for role in ("follower", "leader"):
+        w.joint_states(role, clock.tick(STEP), [0.0] * len(JOINTS))
+    w.close()
+
+
+@pytest.mark.parametrize("same_time", [True, False])
+def test_the_teleop_import_refuses_an_episode_with_two_arms_never_mixing_their_names(tmp_path, same_time):
+    _two_arm_session(tmp_path / "two.mcap", same_time=same_time)
+    with pytest.raises(ValueError, match="one arm per episode"):
+        list(TeleopDataSource(sessions=[tmp_path / "two.mcap"]).episodes(5))
+
+
+@pytest.mark.parametrize("bad", ["state", "command"])
+def test_the_teleop_import_refuses_a_value_that_is_not_finite(tmp_path, bad):
+    clock = Clock()
+    path = tmp_path / "nan.mcap"
+    w, clock = new_writer(path, clock, cams=())
+    w.begin_episode(new_id("ep"), t_ns=clock.t, source="sim")
+    t = clock.tick(STEP)
+    w.joint_states("follower", t, [float("nan") if bad == "state" else 0.0, 0.0, 0.0])
+    w.action_commanded("follower", t, [float("inf") if bad == "command" else 0.0, 0.0, 0.0])
+    w.action_applied("follower", t + 1000, [0.0, 0.0, 0.0])
+    w.control_step("follower", t, 0, control_source="human", takeover_phase="autonomous", applied_time_ns=t + 1000)
+    w.end_episode(t_ns=clock.t)
+    w.joint_states("follower", clock.tick(STEP), [0.0, 0.0, 0.0])
+    w.close()
+    with pytest.raises(ValueError, match="finite"):
+        list(TeleopDataSource(sessions=[path]).episodes(1))
+
+
+def test_a_rebuild_that_fails_to_publish_its_label_archive_loses_no_label(tmp_path, monkeypatch):
+    path, ep, _, _ = one_session(tmp_path / "kept")
+    idx = Index(tmp_path / "index")
+    idx.ingest(path)
+    attach_label(idx, ep, "label", "keep-me")
+    (tmp_path / "raw").mkdir()
+    real = os.replace
+
+    def replace(src, dst):
+        if str(dst).endswith("label_dropped.parquet"):
+            raise OSError(28, "No space left on device", str(dst))
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(OSError):
+        idx.rebuild(tmp_path / "raw")  # the label's episode is not in raw: it would be archived
+    monkeypatch.setattr(os, "replace", real)
+    assert [r["value"] for r in idx.rows("label")] == ["keep-me"]  # nothing lost
+    assert list((tmp_path / "index").glob("*.tmp")) == []  # no staged file left behind
+    idx.rebuild(tmp_path / "raw")
+    assert idx.rows("label") == [] and [r["value"] for r in idx.rows("label_dropped")] == ["keep-me"]
+    idx.rebuild(tmp_path / "raw")
+    assert [r["value"] for r in idx.rows("label_dropped")] == ["keep-me"]  # archived once
+
+
+def test_a_label_both_archived_and_live_is_archived_once(tmp_path, monkeypatch):
+    path, ep, _, _ = one_session(tmp_path / "kept")
+    idx = Index(tmp_path / "index")
+    idx.ingest(path)
+    attach_label(idx, ep, "label", "keep-me")
+    (tmp_path / "raw").mkdir()
+    real = os.replace
+
+    def replace(src, dst):
+        if str(dst).endswith("label.parquet"):
+            raise OSError(28, "No space left on device", str(dst))
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(OSError):
+        idx.rebuild(tmp_path / "raw")
+    monkeypatch.setattr(os, "replace", real)
+    assert [r["value"] for r in idx.rows("label")] == ["keep-me"]
+    idx.rebuild(tmp_path / "raw")
+    assert idx.rows("label") == [] and [r["value"] for r in idx.rows("label_dropped")] == ["keep-me"]

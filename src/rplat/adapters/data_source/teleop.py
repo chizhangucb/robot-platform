@@ -67,6 +67,7 @@ class TeleopDataSource(DataSource):
         Joints are matched by name: the observation is in the joint state message's own name order, and each
         action is the commanded action put into that same order by the commanded stream's names."""
         import bisect
+        import math
 
         import numpy as np
 
@@ -93,7 +94,11 @@ class TeleopDataSource(DataSource):
                     continue  # an episode without a commit is not complete
                 if not frames:
                     raise ValueError(f"{path}: episode {ep_id} has a commit but no control steps")
-                arm = frames[0].arm
+                arms = sorted({f.arm for f in frames})
+                if len(arms) != 1:
+                    raise ValueError(f"{path}: episode {ep_id} has control steps for arms {arms}; the teleop import "
+                                     "reads one arm per episode")
+                arm = arms[0]
                 jnames, states = None, []
                 for m in rd.messages([joint_topic(arm)]):
                     if late(m.topic, m.log_time_ns, m.sequence):
@@ -104,7 +109,11 @@ class TeleopDataSource(DataSource):
                     elif names != jnames:
                         raise ValueError(f"{path}: {arm} joint states change their joint names: {list(jnames)} "
                                          f"then {list(names)}")
-                    states.append((m.log_time_ns, tuple(m.data["position"])))
+                    pos = tuple(float(x) for x in m.data["position"])
+                    if len(pos) != len(names) or not all(math.isfinite(x) for x in pos):
+                        raise ValueError(f"{path}: {arm} joint state at {m.log_time_ns} is not {len(names)} finite "
+                                         f"values: {list(pos)}")
+                    states.append((m.log_time_ns, pos))
                 cnames = next((tuple(i.names) for i in infos if i.topic == commanded_topic(arm)), ())
                 if (jnames is None or len(set(jnames)) != len(jnames) or set(cnames) != set(jnames)
                         or len(cnames) != len(jnames)):
@@ -117,9 +126,9 @@ class TeleopDataSource(DataSource):
                     i = bisect.bisect_right(times, fr.log_time_ns) - 1
                     if i < 0:
                         raise ValueError(f"{path}: episode {ep_id} step {fr.step} has no joint state before it")
-                    if len(fr.commanded) != len(cnames):
-                        raise ValueError(f"{path}: episode {ep_id} step {fr.step} commands {len(fr.commanded)} "
-                                         f"values for {len(cnames)} joints")
+                    if len(fr.commanded) != len(cnames) or not all(math.isfinite(x) for x in fr.commanded):
+                        raise ValueError(f"{path}: episode {ep_id} step {fr.step} commands {list(fr.commanded)}: "
+                                         f"not {len(cnames)} finite values")
                     out.append(SourceFrame(time_ns=fr.log_time_ns,
                                            observations={f"{arm}/joint_states": np.asarray(states[i][1],
                                                                                                 dtype="float32")},

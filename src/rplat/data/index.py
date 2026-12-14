@@ -189,6 +189,11 @@ def build_records(reader: SessionReader, *, raw_log_key: str | None = None, raw_
     return Built(session, episodes, streams, ev_records, recovery)
 
 
+def _label_key(r: Mapping[str, Any]) -> tuple:
+    """A label row's identity, so one archived twice is kept once."""
+    return tuple(r.get(k) for k in ("workspace_id", "session_id", "episode_id", "key", "value", "member_id", "time_ns"))
+
+
 def _none(v: Any) -> Any:
     return None if v == "" else v
 
@@ -291,18 +296,29 @@ class Index:
             self._replace_locked(builts, everything=everything)
 
     def _replace_locked(self, builts: Sequence[Built], *, everything: bool = False,
-                        extra: Mapping[str, Sequence[dict[str, Any]]] | None = None) -> None:
-        """``_replace`` for a caller that holds the lock. ``extra`` tables are staged and renamed with the rest."""
+                        before: Mapping[str, Sequence[dict[str, Any]]] | None = None,
+                        after: Mapping[str, Sequence[dict[str, Any]]] | None = None) -> None:
+        """``_replace`` for a caller that holds the lock. Every table is staged first; then ``before`` tables are
+        renamed into place, then the four raw tables, then ``after`` tables. A rename that fails stops there, so a
+        rebuild puts its archive of dropped labels in place before the raw tables and shrinks ``label`` last: a
+        failure at any step loses no label row (at worst one is both archived and still live, and the next
+        rebuild archives it again without a second copy)."""
         ids = {b.session.id for b in builts}
         new = [self._rows(b) for b in builts]
-        staged = {}
+        staged: dict[str, Path] = {}
+        for table, rows in (before or {}).items():
+            staged[table] = self._stage(table, rows)
         for table in RAW_TABLES:
             keep = [] if everything else [r for r in self.rows(table) if r["session_id"] not in ids]
             staged[table] = self._stage(table, [*keep, *(r for n in new for r in n[table])])
-        for table, rows in (extra or {}).items():
+        for table, rows in (after or {}).items():
             staged[table] = self._stage(table, rows)
-        for table, tmp in staged.items():
-            os.replace(tmp, self._path(table))
+        try:
+            for table, tmp in staged.items():
+                os.replace(tmp, self._path(table))
+        finally:
+            for tmp in staged.values():
+                tmp.unlink(missing_ok=True)  # a staged file a failed rename left behind
 
     def rebuild(self, raw_dir: str | Path, *, meta: Any = None) -> list[str]:
         """Replace the four rebuilt tables with what every raw file in ``raw_dir`` gives. Labels are kept. Returns
@@ -345,13 +361,17 @@ class Index:
             kept_eps = {e.id for b in builts for e in b.episodes}
             labels = self.rows("label")
             gone = [r for r in labels if r["episode_id"] not in kept_eps]
-            extra: dict[str, list[dict[str, Any]]] = {}
+            before: dict[str, list[dict[str, Any]]] = {}
+            after: dict[str, list[dict[str, Any]]] = {}
             if gone:
                 now = time.time_ns()
-                extra["label"] = [r for r in labels if r["episode_id"] in kept_eps]
-                extra["label_dropped"] = [*self.rows("label_dropped"), *(
-                    {**r, "dropped_ns": now, "reason": "rebuild: the episode is not in any raw file"} for r in gone)]
-            self._replace_locked(builts, everything=True, extra=extra)
+                archived = self.rows("label_dropped")
+                have = {_label_key(r) for r in archived}
+                before["label_dropped"] = [*archived, *(
+                    {**r, "dropped_ns": now, "reason": "rebuild: the episode is not in any raw file"}
+                    for r in gone if _label_key(r) not in have)]
+                after["label"] = [r for r in labels if r["episode_id"] in kept_eps]
+            self._replace_locked(builts, everything=True, before=before, after=after)
             self.dropped_labels = gone
         return [b.session.id for b in builts]
 
