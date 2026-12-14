@@ -9,7 +9,7 @@ from typing import Any
 
 from rplat import slots
 from rplat.config import Config
-from rplat.schema import Event, new_id
+from rplat.schema import Event
 
 
 class Platform:
@@ -45,7 +45,8 @@ class Platform:
         p.mkdir(parents=True, exist_ok=True)
         return p
 
-    def event(self, type: str, severity: str = "info", station_id: str | None = None, **data: Any) -> Event:
-        e = Event(id=new_id("ev"), station_id=station_id, type=type, severity=severity, data=data)
+    def event(self, type: str, *, workspace_id: str, severity: str = "info", station_id: str | None = None,
+              **data: Any) -> Event:
+        e = Event(workspace_id=workspace_id, station_id=station_id, type=type, severity=severity, data=data)
         self.meta.put(e)
         return e
