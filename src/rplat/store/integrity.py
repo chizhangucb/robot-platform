@@ -107,3 +107,63 @@ def foreign_message(record: Record, dst: str) -> str:
 
 class StaleVersion(ValueError):
     """A put that expected the stored record at one version found it at another: someone changed it since."""
+
+
+# ---------------------------------------------------------------- fences (retention's deletion protocol)
+#
+# Retention writes a ``raw_session_deleting`` event before it deletes a raw session's bytes, naming the session and
+# every episode that reads it. While that event, or the ``raw_session_deleted`` it turns into, is stored, it
+# *fences* every id it names: every meta adapter refuses, in the same transaction as the write, any record that
+# names a fenced id and depends on it. So a trial, a revision, a derivation, a held-out set, stats, an export
+# event or any later kind of record can never land after retention's last look: one check, here, for every writer.
+
+#: Event types that fence the ids they name.
+FENCE_EVENTS = frozenset({"raw_session_deleting", "raw_session_deleted"})
+#: Event types that name a fenced session without depending on it: retention's own (the fence and what it turns
+#: into), refusal log lines and export rollbacks. They are never refused and never count as dependents.
+NOT_DEPENDENT_EVENTS = frozenset({*FENCE_EVENTS, "raw_session_delete_cancelled", "raw_session_delete_aborted",
+                                  "raw_session_deleted_while_referenced", "dataset_refused",
+                                  "dataset_export_cancelled"})
+#: Every event type a fence event can become; a write of one of these rewrites the fence rows of its id.
+FENCE_LIFECYCLE = frozenset({*FENCE_EVENTS, "raw_session_delete_cancelled", "raw_session_delete_aborted"})
+
+
+class Fenced(ValueError):
+    """A record names an id that retention is deleting (or has deleted): refused, nothing written."""
+
+    def __init__(self, record: Record, hits: list[str]):
+        self.record_kind, self.record_id, self.ids = record.record_kind(), record.id, sorted(hits)
+        super().__init__(f"{record.record_kind()} {record.id} names {', '.join(self.ids[:5])}"
+                         + (f" (+{len(self.ids) - 5})" if len(self.ids) > 5 else "")
+                         + ", which retention is deleting or has deleted (raw_session_deleting): refused")
+
+
+def fence_ids(record: Record) -> list[str] | None:
+    """The ids ``record`` fences if it is a fence event, else None."""
+    if record.record_kind() == "event" and getattr(record, "type", None) in FENCE_EVENTS:
+        return sorted(refs_of(record))
+    return None
+
+
+def touches_fences(record: Record) -> bool:
+    """Whether writing ``record`` may add or remove fence rows: an event of a fence lifecycle type."""
+    return record.record_kind() == "event" and getattr(record, "type", None) in FENCE_LIFECYCLE
+
+
+def dependent_refs(record: Record) -> list[str]:
+    """The ids ``record`` depends on, which a fence refuses. A session's own records depend on nothing here: the
+    session itself, its streams, its captured episodes (``derived_from`` None), the events read from its file
+    (``topic`` set) as far as they name their own session, and the events in ``NOT_DEPENDENT_EVENTS``."""
+    kind = record.record_kind()
+    if kind in ("session", "stream"):
+        return []
+    if kind == "episode" and getattr(record, "derived_from", None) is None:
+        return []
+    refs = list(refs_of(record))
+    if kind == "event":
+        if getattr(record, "type", None) in NOT_DEPENDENT_EVENTS:
+            return []
+        if getattr(record, "topic", None) is not None:  # read from a session's file: its own session and episode
+            own = {getattr(record, "session_id", None), getattr(record, "episode_id", None)}
+            refs = [r for r in refs if r not in own]
+    return refs

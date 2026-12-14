@@ -19,6 +19,11 @@
   a ``dataset_refused`` event, so it shows in the log and not only in the exit code.
 - ``lock_held_out`` makes a held-out set that always contains every earlier one for its task: a session once held
   out never trains, in this revision or any later one.
+- Retention fences a raw session before it deletes it (``rplat.store.integrity``): the meta store refuses any
+  record that would depend on it, so a revision, derivation, derived episode, held-out set or stats record
+  naming it is refused (``store_dependent``: logged, ``RevisionRefused``). A revision stored before the fence that
+  reads a session retention is deleting or has deleted is refused by ``check_revision`` and ``use_problem``, so
+  by every reader (training view, stats, export).
 - ``lineage`` walks a revision back through its derivations to the raw sessions and the hash of each file.
 """
 from __future__ import annotations
@@ -31,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from rplat.data.loader import FileKey, file_key
+from rplat.store.integrity import FENCE_EVENTS, Fenced
 from rplat.schema import (
     DatasetRevision,
     Derivation,
@@ -448,8 +454,7 @@ def lock_held_out(ds: Datasets, *, workspace_id: str, task_id: str, member_id: s
     hs = HeldOutSet(workspace_id=workspace_id, name=f"{task_id}-held-out-{len(prior) + 1}", task_id=task_id,
                     episode_ids=tuple(sorted(ids)), initial_conditions=tuple(e.initial_condition for e in eps),
                     locked_by=member_id)
-    ds.meta.put(hs)
-    refuse_if_deleting(ds, workspace_id, _sessions_of(ds, hs.episode_ids), f"held-out set {hs.id}")
+    store_dependent(ds, hs, f"held-out set {hs.id}")
     return hs
 
 
@@ -496,6 +501,10 @@ def check_revision(ds: Datasets, rev: DatasetRevision, derivation: Derivation | 
             gate_seen[root.id] = None if raw_seen.get(root.session_id) else ds.gate_problem(root)
         if gate_seen[root.id]:
             reasons.append(f"episode {eid} (captured {root.id}) fails the integrity gate: {gate_seen[root.id]}")
+    gone = set(deleting_sessions(ds, sessions.values()))
+    for eid, sid in sessions.items():
+        if sid in gone:
+            reasons.append(f"episode {eid}: {_deleting_reason(sid)}")
     reasons.extend(_held_out_leaks(ds, rev, sessions))
     reasons.extend(_separation(ds, rev, sessions))
     if rev.mix:
@@ -544,6 +553,8 @@ def use_problem(ds: Datasets, rev: DatasetRevision, episode_id: str) -> str | No
         if bad:
             where = "" if e.id == episode_id else f" (its source {e.id})"
             return f"episode {episode_id}{where} is flagged {', '.join(bad)} now: it never trains"
+    for sid in deleting_sessions(ds, {e.session_id for e in chain}):
+        return f"episode {episode_id}: {_deleting_reason(sid)}"
     held = {e for h in held_out_sets(ds, rev.workspace_id) for e in h.episode_ids}
     if not held:
         return None
@@ -628,9 +639,8 @@ def log_refusal(ds: Datasets, workspace_id: str, reason: str, **data: Any) -> Ev
 
 
 #: Retention writes the first before it deletes a raw session's bytes and turns it into the second when done
-#: (``rplat.data.retention``). Whatever starts to depend on a session writes its record first and then looks for
-#: these, so of a delete and a new dependent at least one sees the other and the dependent is refused.
-DELETING_EVENTS = ("raw_session_deleting", "raw_session_deleted")
+#: (``rplat.data.retention``). Both fence the session in the meta store (``rplat.store.integrity``).
+DELETING_EVENTS = tuple(sorted(FENCE_EVENTS))
 
 
 def deleting_sessions(ds: Datasets, session_ids: Iterable[str]) -> list[str]:
@@ -642,32 +652,30 @@ def deleting_sessions(ds: Datasets, session_ids: Iterable[str]) -> list[str]:
     return out
 
 
-def refuse_if_deleting(ds: Datasets, workspace_id: str, session_ids: Iterable[str], what: str) -> None:
-    """Call right after ``what`` was stored: a raw session retention is deleting cannot be depended on."""
-    gone = deleting_sessions(ds, session_ids)
-    if gone:
-        why = f"{what}: raw session {', '.join(gone)} is being deleted by retention, or is deleted"
-        log_refusal(ds, workspace_id, why, operation="session_deleting", sessions=gone)
-        raise RevisionRefused([why])
+def _deleting_reason(session_id: str) -> str:
+    return (f"raw session {session_id} is being deleted by retention, or is deleted: nothing may read it or "
+            "depend on it")
 
 
-def _sessions_of(ds: Datasets, episode_ids: Iterable[str]) -> set[str]:
-    out: set[str] = set()
-    for e in episode_ids:
-        try:
-            out.update(x.session_id for x in chain_of(ds, e))
-        except KeyError:
-            pass
-    return out
+def store_dependent(ds: Datasets, record: Any, what: str) -> Any:
+    """Store a record that depends on raw sessions. The meta store refuses it (``Fenced``) when it names a session
+    retention is deleting or has deleted, in the same transaction as the write: logged and raised as
+    ``RevisionRefused``, nothing stored."""
+    try:
+        return ds.meta.put(record)
+    except Fenced as e:
+        why = f"{what}: {e}"
+        log_refusal(ds, record.workspace_id, why, operation="session_deleting", fenced=list(e.ids))
+        raise RevisionRefused([why]) from None
 
 
 def record_revision(ds: Datasets, rev: DatasetRevision, derivation: Derivation) -> DatasetRevision:
-    """Store the derivation, then the revision (so a stored revision always has its derivation)."""
+    """Store the derivation, then the revision (so a stored revision always has its derivation). Either is refused
+    by the meta store when it names a raw session retention is deleting (``store_dependent``)."""
     if derivation.output_id != rev.id or rev.derivation_id != derivation.id:
         raise ValueError("the derivation and the revision do not name each other")
-    ds.meta.put(derivation)
-    ds.meta.put(rev)
-    refuse_if_deleting(ds, rev.workspace_id, _sessions_of(ds, rev.episode_ids), f"revision {rev.id}")
+    store_dependent(ds, derivation, f"derivation {derivation.id} of revision {rev.id}")
+    store_dependent(ds, rev, f"revision {rev.id}")
     return rev
 
 

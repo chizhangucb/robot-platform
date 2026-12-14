@@ -13,6 +13,11 @@ promoted to indexed columns. ``find`` filters on any field.
 - A record cannot name a record of another workspace (checked on every put and update).
 - ``links`` holds every id a record names, written in the same transaction as the record, for the lineage and
   impact queries (``rplat.store.lineage``).
+- ``fences`` holds every id a fence event names (``rplat.store.integrity``: retention's ``raw_session_deleting``
+  and ``raw_session_deleted``). A record that depends on a fenced id is refused inside its own write transaction,
+  after the write took the database's write lock (SQLite) or a SHARE lock on ``fences`` (Postgres; a fence write
+  takes ROW EXCLUSIVE, so the two never pass each other). A record that lands before the fence is seen by
+  retention's recheck, which runs after the fence is committed.
 - ``chain`` is a task or recipe's ``key#version``. A unique index on it makes one v1 per key and one record per
   version a database rule, not a check that two writers can both pass.
 """
@@ -37,6 +42,7 @@ from sqlalchemy import (
     inspect,
     insert,
     select,
+    text,
     update,
 )
 from sqlalchemy.exc import IntegrityError
@@ -48,12 +54,16 @@ from rplat.store.integrity import (
     StaleVersion,
     chain_key,
     chain_problem,
+    Fenced,
+    dependent_refs,
     duplicate_message,
+    fence_ids,
     foreign_message,
     frozen_changes,
     frozen_message,
     refs_by_kind,
     refs_of,
+    touches_fences,
 )
 
 Base = declarative_base()
@@ -119,6 +129,15 @@ Index("ix_links_dst", Link.dst_id, Link.workspace_id, Link.src_kind, Link.src_id
 Index("ix_links_workspace_id", Link.workspace_id)
 
 
+class Fence(Base):
+    """``src_id``, a fence event (``rplat.store.integrity.FENCE_EVENTS``), fences ``dst_id``: no record that depends
+    on ``dst_id`` may be written while the row is here."""
+
+    __tablename__ = "fences"
+    dst_id = Column(String(40), primary_key=True)
+    src_id = Column(String(40), primary_key=True)
+
+
 _ATTEMPTS = 60  # a compare-and-set that loses retries from a fresh read; this many losses in a row is a bug
 
 
@@ -164,6 +183,26 @@ class SQLRecords:
                  for dst, path in refs_of(record).items()]
         if links:
             s.execute(insert(Link), links)
+        if touches_fences(record):
+            s.execute(delete(Fence).where(Fence.src_id == record.id))
+            fenced = [{"dst_id": d, "src_id": record.id} for d in fence_ids(record) or ()]
+            if fenced:
+                s.execute(insert(Fence), fenced)
+
+    def _check_fence(self, s: Any, record: Record) -> None:
+        """Refuse ``record`` if it depends on a fenced id. Runs inside the write transaction, after the record's
+        own write: SQLite holds its write lock by then, so no fence can commit between this read and the commit;
+        Postgres takes a SHARE lock on ``fences`` first, which a fence write (ROW EXCLUSIVE) waits for."""
+        refs = dependent_refs(record)
+        if not refs:
+            return
+        if not self._sqlite:
+            s.execute(text("LOCK TABLE fences IN SHARE MODE"))
+        hits: set[str] = set()
+        for i in range(0, len(refs), 500):
+            hits.update(s.scalars(select(Fence.dst_id).where(Fence.dst_id.in_(refs[i:i + 500]))))
+        if hits:
+            raise Fenced(record, sorted(hits))
 
     def _check_refs(self, record: Record) -> None:
         """Refuse a record that names a record stored in another workspace."""
@@ -211,6 +250,7 @@ class SQLRecords:
                             raise KeyError(f"{row['kind']} {row['id']} not found")
                         s.add(Row(**row, version=1))
                         s.flush()
+                        self._check_fence(s, record)
                         self._set_links(s, record)
                         return record
                     stored = cls.model_validate_json(cur.body)
@@ -222,6 +262,7 @@ class SQLRecords:
                         raise StaleVersion(f"{row['kind']} {row['id']} changed since it was read "
                                            f"(version {cur.version}, expected {expect})")
                     if self._cas(s, row["kind"], row["id"], cur.version, changes):
+                        self._check_fence(s, record)
                         self._set_links(s, record)
                         return record
                     if expect is not None:
@@ -243,6 +284,7 @@ class SQLRecords:
             with self._lock, self.Session.begin() as s:
                 s.add(Row(**row, version=1, chain=chain_key(record)))
                 s.flush()
+                self._check_fence(s, record)
                 self._set_links(s, record)
         except IntegrityError:
             with self.Session() as s:
@@ -304,6 +346,7 @@ class SQLRecords:
                 changes = {k: v for k, v in self._row(new).items()
                            if k not in ("kind", "id", "workspace_id", "created_at")}
                 if self._cas(s, cls.record_kind(), id, cur.version, changes):
+                    self._check_fence(s, new)
                     self._set_links(s, new)
                     return new
         raise RuntimeError(f"{cls.record_kind()} {id}: could not update after {_ATTEMPTS} tries")

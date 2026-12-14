@@ -317,23 +317,25 @@ def test_a_revision_that_lands_after_the_last_check_is_refused_not_stranded(worl
 
     monkeypatch.setattr(retention, "dependents", dependents)
     p = retention.apply(world.ds, RULE, now_ns=NOW)
-    assert len(refused) == 1 and "being deleted" in refused[0]  # the writer was told no
-    assert verdict(p, ses.id).reason == "deleted" and "revision" in verdict(p, ses.id).late_dependents
-    late = world.platform.meta.find(Event, type="raw_session_deleted_while_referenced")
-    assert len(late) == 1 and late[0].severity == "error"
+    assert len(refused) == 1 and "retention is deleting" in refused[0]  # the writer was told no
+    # the meta store refused it in its own write (the fence), so nothing was stored and nothing is stranded
+    assert world.platform.meta.find(DatasetRevision) == [] and world.platform.meta.find(Derivation) == []
+    assert verdict(p, ses.id).reason == "deleted" and verdict(p, ses.id).late_dependents == {}
+    assert world.platform.meta.find(Event, type="raw_session_deleted_while_referenced") == []
 
 
 def test_a_revision_written_while_a_session_is_marked_deleting_is_refused(world):
     from rplat.data.revision import RevisionRefused, record_revision
 
     ses, ids = session_of(world, "a")
-    world.platform.meta.put(Event(workspace_id=ses.workspace_id, type="raw_session_deleting", session_id=ses.id))
+    retention._mark(world.ds, ses, (ses.raw_log_key,), RULE, {ses.id})  # retention's own marker: it fences
     rid, did = new_id("ds"), new_id("drv")
     drv = Derivation(id=did, workspace_id=ses.workspace_id, operation="select", source_ids=(ids[0],), output_id=rid)
     rev = DatasetRevision(id=rid, workspace_id=ses.workspace_id, name="n", task_id=world.task, episode_ids=(ids[0],),
                           derivation_id=did)
-    with pytest.raises(RevisionRefused, match="being deleted"):
+    with pytest.raises(RevisionRefused, match="retention is deleting"):
         record_revision(world.ds, rev, drv)
+    assert world.platform.meta.try_get(DatasetRevision, rid) is None
 
 
 def test_a_cancelled_delete_leaves_the_session_writable_again(world, monkeypatch):

@@ -10,14 +10,15 @@ from rplat.data import loader
 from rplat.data.export import export_revision
 
 MIN_REALTIME = 20.0
-STEP_S = 0.033  # the helpers record 33 ms steps
+STEP_NS = 33_333_333  # exactly 30 Hz: 200-frame episodes at the helpers' default 33 ms would drift past a period
+STEP_S = STEP_NS / 1e9
 
 
 def test_the_export_runs_at_least_20_times_real_time(tmp_path):
     w = World(tmp_path / "w")
     ids = []
     for k in range(10):
-        ids += w.add([EpSpec(lead=20, move=160, trail=20) for _ in range(20)], name=f"s{k}")
+        ids += w.add([EpSpec(lead=20, move=160, trail=20) for _ in range(20)], name=f"s{k}", step_ns=STEP_NS)
     allow(w, ids, ("lerobot",))
     rev = w.revise([{"step": "curate"}]).revision
     loader._CACHE.clear()  # every raw file is read from disk
