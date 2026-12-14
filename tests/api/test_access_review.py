@@ -127,16 +127,17 @@ def test_adding_the_same_address_twice_before_and_after_sign_in_is_one_member(pe
     assert sum(m.id == a for m in live) == 1 and len(live) == 2  # Alice and Dan
 
 
-def test_a_second_waiting_member_for_a_claimed_login_is_merged_and_removal_takes_both(people, access, plat):
-    """A race left an email member beside the member a login already is: the next fresh read folds it in."""
+def test_a_second_waiting_member_for_a_claimed_login_is_claimed_and_removal_takes_both(people, access, plat):
+    """A race left an email member beside the member a login already is: the next fresh read claims it too, and
+    the login holds both members' roles."""
     alice, bob, ws, s1 = people["alice"], people["bob"], people["ws"], people["s1"]
     bob_id = access.add_member(alice, ws, email="bob@example.com", roles=[OPERATOR])["member_id"]
     access.authorize(bob, ws, "workspace:read")
     stray = plat.meta.put(Member(workspace_id=ws, kind="person", display_name="b", login_subject="email:bob@example.com"))
     plat.meta.put(Role(workspace_id=ws, member_id=stray.id, name=OPERATOR, station_ids=(s1,), granted_by=bob_id))
     p = access.authorize(bob, ws, "workspace:read", fresh=True)
-    assert p.member_id == bob_id and p.start_stations == {s1}
-    assert plat.meta.get(Member, stray.id).login_subject is None
+    assert p.member_id == bob_id and p.start_stations == {s1} and p.member_ids == (bob_id, stray.id)
+    assert plat.meta.get(Member, stray.id).login_subject == p.subject
     access.remove_member(alice, ws, bob_id)
     with pytest.raises(NotFound):
         access.authorize(bob, ws, "workspace:read", fresh=True)
