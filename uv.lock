@@ -1979,6 +1979,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "jsonschema" },
     { name = "moto" },
     { name = "pytest" },
 ]
@@ -2011,6 +2012,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "jsonschema", specifier = ">=4.0" },
     { name = "moto", specifier = ">=5.2.7" },
     { name = "pytest", specifier = ">=9.2.0" },
 ]
