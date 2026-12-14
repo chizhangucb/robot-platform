@@ -109,7 +109,7 @@ def test_policy_state_does_not_leak_across_episodes(tmp_path):
     first_calls = p.calls
     r.loop.run_episode(ic())
     r.writer.close()
-    assert first_calls > 2 and p.resets >= 3  # warm-up reset, then one before each episode
+    assert first_calls > 2 and p.resets == 2  # each episode: a warm-up call, then a reset
     frames = list(r.read().frames())
     eps = sorted({f.episode_id for f in frames if f.episode_id})
     assert len(eps) == 2

@@ -19,15 +19,25 @@ Three parts, all checked when the policy is loaded, so a mismatch refuses to sta
 Which row runs. Row ``i`` of a chunk is for ``t_row0 + i * dt``: ``t_row0`` is the capture time of the newest
 observation it consumed (ADR 0007), so a chunk that took a while to arrive starts at the row for now, not row 0. The
 first call of an episode is made with the arm held at the start pose and its rows count from the first tick of the
-episode. Each chunk runs ``steps_per_call`` ticks, then the newest chunk that has arrived takes over. Flags:
+episode (a ``first_chunk`` event records that time). "Now" is when the command goes out, not when the tick was
+scheduled: a tick that wakes late runs the row for the time it woke, and a row is for now only until half a row
+after its time (``Pick.deadline_ns``); the loop holds instead of sending a row past that. Every chunk's ``dt`` and
+horizon must be the checkpoint's execution settings, so a wrong ``dt`` cannot stretch a chunk over more time. Each
+chunk runs ``steps_per_call`` ticks, then the newest chunk that has arrived takes over. Flags:
 
 - ``late``: the tick ran a row past ``steps_per_call`` of its chunk, because the next chunk had not arrived.
-- ``stale``: the newest chunk has no row for now (its offset is past its horizon). The row is not executed: the tick
-  holds the last applied pose, and the frame names that chunk and offset. A chunk that arrives with every row in the
-  past is stale on arrival: it is recorded (its ``chunk`` message and a ``chunk_stale`` event) and never runs.
+- ``stale``: the newest chunk has no row for now (its offset is past its horizon), or its row's time passed before
+  the command went out. The row is not executed: the tick holds the last applied pose, and the frame names that
+  chunk and offset. A chunk that arrives with every row in the past is stale on arrival: it is recorded (its
+  ``chunk`` message and a ``chunk_stale`` event) and never runs.
 
-Policy state never crosses an episode: ``reset`` waits for a call in flight, calls ``Policy.reset``, drops every
-chunk, and bumps a generation number so a reply from the episode before is thrown away.
+Predicted futures (ADR 0011): a policy that declares ``predicted_futures`` may return predicted states and frames
+with a chunk; the loop records them under the call's id. One that does not declare it and returns them is refused,
+as is a frame for a camera the station does not have.
+
+Policy state never crosses an episode: ``reset`` waits until no call is outstanding (tracked per call, so a finished
+call cannot mark a newer one done), calls ``Policy.reset``, drops every chunk, and bumps a generation number so a
+reply from the episode before is thrown away.
 """
 from __future__ import annotations
 
@@ -184,7 +194,9 @@ class ObservationSource:
             for x in picks:
                 used[x.ref] = None
             obs[p.key] = np.asarray(picks[0].value) if h == 1 else np.stack([np.asarray(x.value) for x in picks])
-        inp = PolicyInput(observations=obs, instruction=self.instruction, time_ns=time_ns)
+        # the instruction only for a policy that declares it reads language (ADR 0011)
+        said = self.instruction if any(p.kind == "language" for p in self.spec) else ""
+        inp = PolicyInput(observations=obs, instruction=said, time_ns=time_ns)
         check_input(self.spec, inp)
         return inp, tuple(used)
 
@@ -213,38 +225,44 @@ class Call:
 
 @dataclass(frozen=True)
 class Pick:
-    """What one tick runs. ``target`` None: hold the last applied pose (stale, or no chunk)."""
+    """What one tick runs. ``target`` None: hold the last applied pose (stale, or no chunk). ``deadline_ns``: the
+    row is for now only until then (half a row after its time); a command issued later must not run it."""
 
     target: np.ndarray | None
     call_id: str | None
     offset: int | None
     flags: tuple[str, ...] = ()
     stale_call: Call | None = field(default=None, compare=False)  # a chunk found stale for the first time
+    deadline_ns: int | None = None
 
 
 class ChunkExecutor:
     """Runs policy calls and picks each tick's row. One episode at a time; ``reset`` between episodes."""
 
     def __init__(self, policy: Any, actions: ActionMap, *, steps_per_call: int, period_s: float,
-                 clock_ns: Callable[[], int], threaded: bool = True,
-                 sim_latency_s: float | Callable[[int], float] = 0.0, reset_timeout_s: float = 10.0):
+                 clock_ns: Callable[[], int], dt: float | None = None, horizon: int | None = None,
+                 threaded: bool = True, sim_latency_s: float | Callable[[int], float] = 0.0,
+                 reset_timeout_s: float = 10.0, futures: bool = False, frame_roles: Sequence[str] = ()):
         if isinstance(steps_per_call, bool) or not isinstance(steps_per_call, int) or steps_per_call < 1:
             raise LoadRefused("steps_per_call must be a whole number >= 1")
         self.policy, self.actions = policy, actions
         self.steps_per_call = steps_per_call
+        self.dt = dt  # the checkpoint's execution dt: every chunk must say the same
+        self.horizon = horizon
+        self.futures = futures  # the policy declares predicted_futures
+        self.frame_roles = frozenset(frame_roles)  # camera roles a predicted frame may name
         self.period_s = float(period_s)
         self._clock = clock_ns
         self._threaded = threaded
         self._sim_latency = sim_latency_s
         self._reset_timeout = reset_timeout_s
         self._lock = threading.Lock()
+        self._done = threading.Condition(self._lock)  # notified whenever a call finishes
         self._gen = 0
         self._calls: list[Call] = []  # this episode's calls in request order
         self._current: Call | None = None  # the chunk running now
         self._ticks_on_current = 0
-        self._in_flight: Call | None = None
-        self._idle = threading.Event()
-        self._idle.set()
+        self._in_flight: Call | None = None  # the one call outstanding: idle means this is None, nothing else
         self._jobs: queue.Queue = queue.Queue(maxsize=1)
         self._worker: threading.Thread | None = None
         if threaded:
@@ -263,11 +281,12 @@ class ChunkExecutor:
         lat = self._sim_latency(call.index) if callable(self._sim_latency) else self._sim_latency
         call.response_ns = max(self._clock(), call.request_ns + round(float(lat) * 1e9))
         call.chunk = chunk
-        with self._lock:
+        with self._done:
             if call.generation == self._gen:
                 self._calls.append(call)
             if self._in_flight is call:
                 self._in_flight = None
+            self._done.notify_all()
 
     def _check(self, chunk: Any) -> None:
         if not isinstance(chunk, ActionChunk):
@@ -276,6 +295,16 @@ class ChunkExecutor:
             raise PolicyError(f"chunk columns {list(chunk.names)} differ from the action spec {list(self.actions.names)}")
         if not all(math.isfinite(x) for x in chunk.data):
             raise PolicyError("chunk holds NaN or infinity")
+        if self.dt is not None and not math.isclose(chunk.dt, self.dt, rel_tol=1e-9, abs_tol=1e-12):
+            raise PolicyError(f"chunk dt {chunk.dt} differs from the checkpoint's execution dt {self.dt}")
+        if self.horizon is not None and chunk.horizon != self.horizon:
+            raise PolicyError(f"chunk horizon {chunk.horizon} differs from the checkpoint's {self.horizon}")
+        has_futures = chunk.predicted_states is not None or bool(chunk.predicted_frames)
+        if has_futures and not self.futures:
+            raise PolicyError("chunk carries predicted futures but the policy does not declare predicted_futures")
+        bad = sorted({f.role for f in chunk.predicted_frames} - self.frame_roles)
+        if bad:
+            raise PolicyError(f"predicted frames for cameras {bad} the station does not have")
         if chunk.horizon < self.steps_per_call + 1:
             raise PolicyError(f"chunk horizon {chunk.horizon} is too short to run {self.steps_per_call} steps per "
                               f"call while the next call runs (needs at least {self.steps_per_call + 1})")
@@ -285,10 +314,7 @@ class ChunkExecutor:
             job = self._jobs.get()
             if job is None:
                 return
-            try:
-                self._run(*job)
-            finally:
-                self._idle.set()
+            self._run(*job)
 
     def request(self, inp: PolicyInput, *, obs_ns: int, anchor: np.ndarray,
                 consumed: tuple[tuple[str, int, int], ...], t_row0_ns: int | None = None) -> Call:
@@ -300,7 +326,6 @@ class ChunkExecutor:
                         obs_ns if t_row0_ns is None else t_row0_ns, np.array(anchor, dtype=float), consumed)
             self._in_flight = call
         if self._threaded:
-            self._idle.clear()
             self._jobs.put((call, inp))
         else:
             self._run(call, inp)
@@ -319,8 +344,9 @@ class ChunkExecutor:
             return out
 
     def wait(self, timeout_s: float) -> bool:
-        """Wait for the call in flight. False on timeout."""
-        return self._idle.wait(timeout_s) if self._threaded else True
+        """Wait until no call is outstanding. False on timeout."""
+        with self._done:
+            return self._done.wait_for(lambda: self._in_flight is None, timeout_s)
 
     def has_chunk(self, now_ns: int) -> bool:
         """A chunk is back by ``now_ns``. Raises ``PolicyError`` if the newest call back failed."""
@@ -331,13 +357,22 @@ class ChunkExecutor:
         return any(c.chunk is not None for c in ready)
 
     def offset(self, call: Call, t_ns: int) -> int:
+        """The row for time ``t_ns``: the nearest row time, so row i is for now from half a row before its time
+        until half a row after."""
         return max(0, math.floor((t_ns - call.t_row0_ns) / (call.chunk.dt * 1e9) + 0.5))
+
+    def deadline(self, call: Call, off: int) -> int:
+        """The last instant row ``off`` is for now."""
+        return call.t_row0_ns + math.floor((off + 0.5) * call.chunk.dt * 1e9)
 
     # ------------------------------------------------------------ the tick
 
     def pick(self, t_sched_ns: int, now_ns: int, *, prev: np.ndarray) -> Pick:
-        """The row for the tick scheduled at ``t_sched_ns`` (woken at ``now_ns``). Raises ``PolicyError`` if the
-        newest call failed."""
+        """The row for the tick scheduled at ``t_sched_ns`` and woken at ``now_ns``. The row is the one for the
+        later of the two (when the command goes out), never the schedule's: a tick that woke late does not run a
+        row whose time has passed, nor one past the chunk's end. Raises ``PolicyError`` if the newest call
+        failed."""
+        t = max(t_sched_ns, now_ns)
         with self._lock:
             ready = [c for c in self._calls if c.response_ns <= now_ns]
         if not ready:
@@ -348,7 +383,7 @@ class ChunkExecutor:
         if newest is not self._current:
             self._current, self._ticks_on_current = newest, 0
         call = self._current
-        off = self.offset(call, t_sched_ns)
+        off = self.offset(call, t)
         if off >= call.chunk.horizon:
             first = not call.stale_reported
             call.stale_reported = True
@@ -357,7 +392,7 @@ class ChunkExecutor:
         flags = ("late",) if self._ticks_on_current > self.steps_per_call else ()
         row = call.chunk.row(off)
         return Pick(self.actions.target(row, anchor=call.anchor, prev=prev, period_s=self.period_s),
-                    call.call_id, off, flags)
+                    call.call_id, off, flags, deadline_ns=self.deadline(call, off))
 
     def due(self) -> bool:
         """Should the loop start the next call after this tick: none running, and the chunk running now has run its
@@ -375,16 +410,18 @@ class ChunkExecutor:
 
     def reset(self) -> None:
         """Before every episode: wait for a call in flight, reset the policy, forget every chunk."""
-        if not self.wait(self._reset_timeout):
-            raise PolicyError(f"a policy call did not finish within {self._reset_timeout} s: the policy cannot be "
-                              "reset, so the next episode does not start")
-        with self._lock:
+        with self._done:
+            if not self._done.wait_for(lambda: self._in_flight is None, self._reset_timeout):
+                raise PolicyError(f"a policy call did not finish within {self._reset_timeout} s: the policy cannot "
+                                  "be reset, so the next episode does not start")
             self._gen += 1
-            self._calls, self._current, self._ticks_on_current, self._in_flight = [], None, 0, None
-        self.policy.reset()
+            self._calls, self._current, self._ticks_on_current = [], None, 0
+        self.policy.reset()  # only the loop thread starts calls, and it is here: none runs during the reset
 
     def warm_up(self, inp: PolicyInput) -> float:
         """One call whose result is thrown away (lazy loads, compilation), then a reset. Returns its seconds."""
+        if not self.wait(self._reset_timeout):
+            raise PolicyError(f"a policy call did not finish within {self._reset_timeout} s: no warm-up")
         t0 = time.perf_counter()
         try:
             self.policy.infer(inp)

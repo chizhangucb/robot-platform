@@ -76,3 +76,28 @@ def test_a_simulated_arm_needs_no_store(tmp_path):
                  workspace_id=new_id("ws"))
     s0.start()
     s0.stop()
+
+
+@pytest.mark.parametrize("alias,allowed", [("dotdot", True), ("symlink_same", True), ("second", False),
+                                           ("symlink_other", False)])
+def test_the_store_is_the_database_not_the_path_that_names_it(tmp_path, alias, allowed):
+    Platform.ephemeral(tmp_path / "a")  # binds SPENT
+    (tmp_path / "b").mkdir()
+    (tmp_path / "alias").symlink_to(tmp_path / "a", target_is_directory=True)
+    (tmp_path / "wrong").symlink_to(tmp_path / "b", target_is_directory=True)
+    home = {"dotdot": tmp_path / "a" / ".." / "a", "symlink_same": tmp_path / "alias", "second": tmp_path / "b",
+            "symlink_other": tmp_path / "wrong"}[alias]
+    p = Platform.ephemeral(home)
+    sta, ws = new_id("sta"), new_id("ws")
+    own_store(p.meta, sta)
+    tok = token(sta, ws)
+    s0 = real_s0(sta, ws)
+    try:
+        s0.start(tok)
+        started = True
+    except GateRefused:
+        started = False
+    finally:
+        s0.stop()
+    assert started is allowed
+    assert SPENT.is_used(tok.id) is allowed

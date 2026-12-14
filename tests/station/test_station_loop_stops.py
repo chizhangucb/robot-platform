@@ -65,8 +65,11 @@ def test_a_failing_policy_holds_system0_and_aborts_the_episode(tmp_path):
 
 def test_a_first_call_that_fails_says_why(tmp_path):
     class Never(Counting):
+        total = 0
+
         def infer(self, inp):
-            if self.resets > 1:  # not the warm-up
+            self.total += 1
+            if self.total > 1:  # the warm-up call passes, the episode's first call fails
                 raise RuntimeError("bad weights")
             return super().infer(inp)
 

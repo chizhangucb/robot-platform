@@ -29,8 +29,8 @@ def test_loop_jitter_at_50_hz_on_sim6(tmp_path):
     lat = j["lateness_ms"]
     print(f"\nperf loop jitter, sim6 50 Hz, 3 cameras: {j['ticks']} ticks, lateness p50 {lat['p50']:.3f} ms "
           f"p99 {lat['p99']:.3f} ms max {lat['max']:.3f} ms, skipped {sum(s['skipped'] for s in j['segments'])}")
-    assert j["rate_hz"] == 50.0 and j["ticks"] >= 2 * 150
+    assert j["rate_hz"] == 50.0 and j["ticks"] >= 2 * 150, j
     # the stored numbers are the ones recomputed from the file
     stored = [e["data"]["lateness_ms"] for e in SessionReader(r.path).events() if e["type"] == "control_loop"]
-    assert stored == [s["lateness_ms"] for s in j["segments"]]
-    assert lat["p99"] < LIMIT_MS * slack
+    assert stored == [s["lateness_ms"] for s in j["segments"]], (stored, j["segments"])
+    assert lat["p99"] < LIMIT_MS * slack, j

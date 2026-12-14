@@ -6,12 +6,15 @@ new robot built at a pose), and ``command`` once per tick. It never calls a moto
 
 One episode, all on one tick schedule (tick ``k`` is due at ``t0 + k * period``):
 
-1. Reset the policy and its observation history (``ChunkExecutor.reset``): nothing carries over.
+1. Warm the policy up (one call on a real observation, thrown away), then reset it and its observation history
+   (``ChunkExecutor.reset``): nothing carries over. Motion is stopped while this runs.
 2. ``System0.start`` (a real arm needs a start token), then ``scene_reset`` to the initial condition on a sim.
 3. Auto-home: ticks that move the arm to the start pose from the snapshot's safety profile (control source
    ``scripted_skill``), then hold there until the start-pose gate passes. Off the start pose with auto-home off, or
    still off after it, the episode does not start (``StartPoseBlocked``).
-4. The first policy call, with the arm held still at the start pose; hold ticks continue until it is back.
+4. The first policy call, with the arm held still at the start pose; hold ticks continue until it is back. The
+   start pose is checked again on a fresh reading right before the first policy command: an arm pushed off it while
+   the call ran blocks the episode.
 5. ``episode_start``, then policy ticks: the executor picks each tick's row (``late`` and ``stale`` flags, see
    ``rplat.station.executor``), System 0 checks and writes it, and the loop records the commanded action, the
    applied action and the control step with its control source and chunk provenance. After the command it reads
@@ -36,6 +39,7 @@ from __future__ import annotations
 
 import io
 import math
+import sys
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -51,6 +55,11 @@ from rplat.station.startpose import StartPose, StartPoseBlocked
 
 FIRST_CALL_TIMEOUT_S = 10.0
 SETTLE_S = 1.0  # after auto-home, how long the arm may take to come within the start pose tolerance
+#: while an episode runs, a thread holding the interpreter lock gives it up after this long (Python's default is 5 ms).
+#: Measured with a 46 ms pure-Python policy on its worker thread at 50 Hz: loop lateness p99 10.6 ms at 5 ms,
+#: 1.9 ms at 1 ms, 0.76 ms at 0.5 ms, with the policy call 1 ms slower. A policy that holds the lock inside C code
+#: ignores it: run such a policy in its own process.
+SWITCH_INTERVAL_S = 0.0005
 SPIN_NS = 1_000_000  # spin at least the last millisecond before a tick
 MAX_SPIN_NS = 15_000_000  # and at most this long, however late the OS wakes us
 
@@ -190,6 +199,11 @@ class ControlLoop:
         self.order = list(eq.joint_order)
         if list(profile["joint_order"]) != self.order:
             raise LoadRefused(f"the safety profile is for joints {profile['joint_order']}, the robot has {self.order}")
+        from rplat.station.limits import limits_from_profile
+
+        if limits_from_profile(profile, eq) != system0.limits:
+            raise LoadRefused("System 0 runs with other limits than the safety profile given to the loop: both come "
+                              "from the same station snapshot")
         self.start_pose = StartPose.from_profile(profile)
         self.arms = {a.role: [self.order.index(f"{a.role}/{j.name}") for j in a.joints] for a in eq.arms}
         self.cameras: dict[str, tuple[str, tuple[int, ...]]] = {}  # camera role -> (sensor key, shape)
@@ -203,11 +217,14 @@ class ControlLoop:
         self.actions = ActionMap(policy.action_spec(), eq)
         self.observer = ObservationSource(policy.observation_spec(), eq, {r: s for r, (_, s) in self.cameras.items()},
                                           self.period_s, instruction)
+        self.futures = "predicted_futures" in getattr(policy, "CAPABILITIES", ())
         self.executor = ChunkExecutor(policy, self.actions, steps_per_call=ex.steps_per_call, period_s=self.period_s,
-                                      clock_ns=self._now, threaded=threaded, sim_latency_s=sim_latency_s)
+                                      clock_ns=self._now, dt=ex.dt, horizon=ex.horizon, threaded=threaded,
+                                      sim_latency_s=sim_latency_s, futures=self.futures, frame_roles=self.cameras)
         self._step = 0
         self._episodes = 0
         self._applied = None  # last applied command, joint_order
+        self._last_flags: tuple[str, ...] = ()
         self._set_up = False
 
     @staticmethod
@@ -245,14 +262,13 @@ class ControlLoop:
             pass
 
     def setup(self) -> None:
-        """Streams, the clock offset, the policy load, and the warm-up (one call on a real observation, thrown
-        away, then a reset)."""
+        """Streams, the clock offset and the policy load. Warm-up runs before every episode (``run_episode``)."""
         eq = self.robot.equipment()
         for a in eq.arms:
             self.w.add_arm(a.role, [j.name for j in a.joints], self.settings.rate_hz)
         for role in self.cameras:
             self.w.add_camera(role, self.settings.rate_hz)
-        self.w.add_policy()
+        self.w.add_policy(predicted_states=self.futures, predicted_cameras=list(self.cameras) if self.futures else ())
         self._event("clock_sync", {"offset_ns": self.clock.offset_ns})
         ex = self.checkpoint.execution
         spec = self.policy.action_spec()
@@ -261,13 +277,17 @@ class ControlLoop:
             "action_spec_sha256": spec.sha256(), "policy_adapter": self.checkpoint.policy_adapter,
             "inference_config": {"steps_per_call": ex.steps_per_call, "horizon": ex.horizon, "dt": ex.dt,
                                  "rate_hz": self.settings.rate_hz}})
-        if self.settings.warm_up:
-            joints, images = self._read(record=False)
-            self.observer.push(joints, images)
-            inp, _ = self.observer.build(self._now())
-            took = self.executor.warm_up(inp)
-            self._event("policy_warmup", {"checkpoint_id": self.checkpoint.id, "seconds": round(took, 6)})
         self._set_up = True
+
+    def _warm_up(self, index: int) -> None:
+        """One call on a real (unrecorded) observation, thrown away, then the policy reset. Before every episode,
+        with motion stopped, so a slow first call (lazy loads, compilation) never stalls a tick."""
+        joints, images = self._read(record=False)
+        self.observer.push(joints, images)
+        inp, _ = self.observer.build(self._now())
+        took = self.executor.warm_up(inp)
+        self._event("policy_warmup", {"checkpoint_id": self.checkpoint.id, "episode_index": index,
+                                      "seconds": round(took, 6)})
 
     def _read(self, record: bool = True) -> tuple[dict[str, Sample], dict[str, Sample]]:
         """Read the arm and the cameras now; record them unless ``record`` is False. Returns samples by role."""
@@ -310,15 +330,27 @@ class ControlLoop:
                          names=list(ch.names), horizon=ch.horizon, dt=ch.dt, data=list(ch.data),
                          request_ns=c.request_ns, obs_capture_ns=c.obs_ns,
                          observations=[r for r in c.consumed if r[2] >= 0])
+            # predicted futures under the same call (ADR 0011); the executor refused any it cannot record
+            ps = ch.predicted_states
+            if ps is not None:
+                self.w.predicted_states(c.response_ns, policy_call_id=c.call_id, names=list(ps.names),
+                                        horizon=ps.horizon, dt=ps.dt, data=list(ps.data), obs_capture_ns=c.obs_ns)
+            for f in ch.predicted_frames:
+                self.w.predicted_frame(f.role, c.response_ns, policy_call_id=c.call_id, offset=f.offset,
+                                       dt=f.dt if f.dt is not None else ch.dt, image=f.data,
+                                       obs_capture_ns=c.obs_ns, format=f.format)
 
     # ------------------------------------------------------------ one tick
 
     def _tick(self, target: np.ndarray | None, *, source: str, call_id: str | None = None,
-              offset: int | None = None, flags: tuple[str, ...] = ()) -> int:
-        """Command one step through System 0 and record it. ``target`` None holds the last applied pose. Returns
-        when the command was issued (station ns)."""
-        cmd = self._applied if target is None else target
+              offset: int | None = None, flags: tuple[str, ...] = (), deadline_ns: int | None = None) -> int:
+        """Command one step through System 0 and record it. ``target`` None holds the last applied pose, and so
+        does a row whose ``deadline_ns`` (station ns) passed before the command went out: that row is flagged
+        ``stale`` and never sent. Returns when the command was issued (station ns)."""
         t_issue = self._now()
+        if target is not None and deadline_ns is not None and t_issue > deadline_ns:
+            target, flags = None, tuple(f for f in flags if f != "late") + ("stale",)
+        cmd = self._applied if target is None else target
         try:
             step = self.s0.command(cmd)
         except StopLatched:
@@ -327,6 +359,7 @@ class ControlLoop:
         self._applied = step.applied
         t_applied = step.t_ns + self.clock.offset_ns
         flags = tuple(flags) + (("clamped",) if step.clamped else ())
+        self._last_flags = flags
         self._record_step(t_issue, step.commanded, (step.applied, t_applied), source, call_id, offset, flags)
         return t_issue
 
@@ -353,10 +386,15 @@ class ControlLoop:
         index = self._episodes
         self._episodes += 1
         result = EpisodeResult(None, index, "aborted")
-        self.executor.reset()
+        if st.warm_up:
+            self._warm_up(index)  # ends with the policy reset
+        else:
+            self.executor.reset()
         self.observer.reset()
 
         self.s0.start(self._token_for(index))
+        switch = sys.getswitchinterval()
+        sys.setswitchinterval(min(switch, SWITCH_INTERVAL_S))
         lateness: list[int] = []
         first_step = self._step
         t0, k, last_k = clock.mono_ns(), 0, -1
@@ -386,7 +424,12 @@ class ControlLoop:
                 now = clock.mono_ns()
                 self._step = first_step + k
                 if first is not None and not episode_open and self.executor.has_chunk(now + clock.offset_ns):
-                    first.t_row0_ns = t_sched + clock.offset_ns  # the arm held still: rows count from here
+                    # the gate again, on a fresh reading: the arm may have been pushed while the first call ran
+                    bad = self.start_pose.problems(np.asarray(self.robot.observe().joints, dtype=float))
+                    if bad:
+                        raise StartPoseBlocked(bad)
+                    first.t_row0_ns = max(t_sched, now) + clock.offset_ns  # the arm held still: rows count from here
+                    self._event("first_chunk", {"policy_call_id": first.call_id, "t_row0_ns": first.t_row0_ns})
                     self.w.begin_episode(result.episode_id or self._new_episode(result), source=source,
                                          t_ns=now + clock.offset_ns, task_id=task_id, task_version=task_version,
                                          trial_plan_id=trial_plan_id, trial_index=trial_index,
@@ -399,8 +442,8 @@ class ControlLoop:
                         self._event("chunk_stale", {"policy_call_id": c.call_id, "offset": pick.offset,
                                                     "horizon": c.chunk.horizon}, episode_id=result.episode_id)
                     t_issue = self._tick(pick.target, source="policy", call_id=pick.call_id, offset=pick.offset,
-                                         flags=pick.flags)
-                    for f in pick.flags:
+                                         flags=pick.flags, deadline_ns=pick.deadline_ns)
+                    for f in self._last_flags:
                         result.flags[f] = result.flags.get(f, 0) + 1
                     n_policy += 1
                 else:
@@ -447,6 +490,7 @@ class ControlLoop:
             raise
         finally:
             self.s0.stop()
+            sys.setswitchinterval(switch)
             result.ticks = len(lateness)
             result.skipped = (last_k + 1) - len(lateness)
             result.lateness_ms = _percentiles(lateness)
