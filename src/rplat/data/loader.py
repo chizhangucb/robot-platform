@@ -6,21 +6,22 @@ episodes' frames with every frame that must never train taken out:
 
 - pause, sync, blend and rewind frames (``NON_TRAINING_PHASES``: a person was moving the arm, not teaching)
 - frames the stop latch or System 0 produced (control source ``safety_override``, flag ``stop_latch``)
-- frames with no measured state to pair the action with
+- frames with no measured state to pair the action with, or a commanded action that is not a finite number
+- samples that came after their episode's commit (ADR 0007 drops them from the episode): never a frame's state
 
 Raw frames are read as dicts, not as ``Frame`` records: a recording whose control steps break the ``Frame`` rules
 (a ``policy`` step with no call id, as the first sim6 scripted recordings have) must still load, and the audit,
 not an exception from the reader, says what is odd about it.
 
 ``audit_view`` checks a view without any model: nothing from the held-out set or the eval split, no frame in a
-phase that must not train, no non-finite value, a constant width per arm, steps in order, and (when given) stats
-that are fresh. It is the gate between a revision and a trainer.
+phase that must not train, no non-finite value, the same width and joint names per arm, steps in order, and (when
+given) stats that are fresh. It is the gate between a revision and a trainer.
 """
 from __future__ import annotations
 
 import threading
 from collections import OrderedDict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -84,6 +85,7 @@ class ArmTrack:
             ok[i] = self.phase[lo + i] not in NON_TRAINING_PHASES and self.source[lo + i] != "safety_override"
         ok &= ~self.stop_latch[lo:hi]
         ok &= np.isfinite(self.state[lo:hi]).all(axis=1)
+        ok &= np.isfinite(self.action[lo:hi]).all(axis=1)
         return ok
 
 
@@ -93,24 +95,50 @@ class SessionTracks:
     arms: Mapping[str, ArmTrack]
 
 
+def _after_commit(reader: SessionReader) -> Callable[[str, int, int], bool]:
+    """Whether a message is from inside a committed episode's time range but came after its commit (a ``sequence``
+    above the commit's last one for its topic). ADR 0007 drops such a sample from the episode; it never trains,
+    even when an exception lets the gate's timestamp check through."""
+    import bisect
+
+    from rplat.data.session import episode_spans
+
+    spans = sorted((s["start"], s["end"], dict(s["commit"]["last_sequence"]))
+                   for s in episode_spans(reader.events()).values() if s["commit"] is not None and s["end"] is not None)
+    starts = [x[0] for x in spans]
+
+    def late(topic: str, t: int, seq: int) -> bool:
+        i = bisect.bisect_right(starts, t) - 1
+        return i >= 0 and t <= spans[i][1] and seq > spans[i][2].get(topic, -1)
+
+    return late
+
+
 def read_tracks(path: str | Path) -> SessionTracks:
     reader = SessionReader(path)
     infos = reader.streams()
     roles = sorted({s.role for s in infos if s.kind == "control_step" and s.role})
     names = {(s.kind, s.role): s.names for s in infos}
+    late = _after_commit(reader)
     arms: dict[str, ArmTrack] = {}
     for r in roles:
         jt, jv = [], []
         for m in reader.messages([joint_topic(r)]):
+            if late(m.topic, m.log_time_ns, m.sequence):
+                continue
             jt.append(m.log_time_ns)
             jv.append(list(m.data["position"]))
         cmd: dict[int, list[float]] = {}
         for m in reader.messages([commanded_topic(r)]):
+            if late(m.topic, m.log_time_ns, m.sequence):
+                continue
             d = m.data
             cmd[m.log_time_ns] = list(d["position"] or d["velocity"])
         rows = []
         skipped = 0
         for m in reader.messages([control_topic(r)]):
+            if late(m.topic, m.log_time_ns, m.sequence):
+                continue
             d = m.data
             t = msgs.stamp_ns(d["header"]["stamp"])
             a = cmd.get(t)
@@ -140,40 +168,63 @@ def read_tracks(path: str | Path) -> SessionTracks:
     return SessionTracks(reader.meta.session_id, arms)
 
 
-_CACHE: "OrderedDict[tuple[str, int, int], SessionTracks]" = OrderedDict()
+FileKey = tuple[int, int, int, int, int]
+
+
+def file_key(path: str | Path) -> FileKey:
+    """What says a file's bytes have not changed since it was last hashed: size, mtime, ctime, inode and device.
+    A user can set mtime but not ctime, and any write, chmod or utime moves ctime; a replaced file has another
+    inode. A file whose key moved is hashed again before it is trusted."""
+    st = Path(path).stat()
+    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_dev)
+
+
+class RawFileChanged(ValueError):
+    """The raw file is not the one that was checked: its bytes may differ from the hash the checks read."""
+
+
+_CACHE: "OrderedDict[tuple[str, FileKey], SessionTracks]" = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 _CACHE_MAX = 8
 
 
-def cached_tracks(path: str | Path) -> SessionTracks:
-    """``read_tracks`` with a small per-process cache keyed by path, size and mtime, so the steps of one recipe
-    read each session once."""
+def cached_tracks(path: str | Path, expect: FileKey | None = None) -> SessionTracks:
+    """``read_tracks`` with a small per-process cache keyed by path and ``file_key``, so the steps of one recipe
+    read each session once. With ``expect`` (the key of the bytes that were hashed and checked) a file whose key
+    is another one now raises ``RawFileChanged``; a file that changes while it is read raises too, and is not
+    cached."""
     p = Path(path)
-    st = p.stat()
-    key = (str(p.resolve()), st.st_size, st.st_mtime_ns)
+    key = file_key(p)
+    if expect is not None and tuple(expect) != key:
+        raise RawFileChanged(f"raw file {p} changed after it was checked: not reading it")
+    ck = (str(p.resolve()), key)
     with _CACHE_LOCK:
-        if key in _CACHE:
-            _CACHE.move_to_end(key)
-            return _CACHE[key]
+        if ck in _CACHE:
+            _CACHE.move_to_end(ck)
+            return _CACHE[ck]
     tracks = read_tracks(p)
+    if file_key(p) != key:
+        raise RawFileChanged(f"raw file {p} changed while it was read")
     with _CACHE_LOCK:
-        _CACHE[key] = tracks
+        _CACHE[ck] = tracks
         while len(_CACHE) > _CACHE_MAX:
             _CACHE.popitem(last=False)
     return tracks
 
 
 class FrameSource:
-    """Frames of episodes, read from the raw files named by ``sessions`` (session id -> path)."""
+    """Frames of episodes, read from the raw files named by ``sessions`` (session id -> path). ``expect`` pins a
+    session to the ``file_key`` of the bytes that were checked: a file that moved since is refused, not read."""
 
-    def __init__(self, sessions: Mapping[str, str | Path]):
+    def __init__(self, sessions: Mapping[str, str | Path], expect: Mapping[str, FileKey] | None = None):
         self.sessions = dict(sessions)
+        self.expect = dict(expect or {})
 
     def tracks(self, session_id: str) -> SessionTracks:
         path = self.sessions.get(session_id)
         if path is None:
             raise KeyError(f"no raw file given for session {session_id}")
-        return cached_tracks(path)
+        return cached_tracks(path, self.expect.get(session_id))
 
     @staticmethod
     def window(ep: "Episode") -> tuple[int, int]:
@@ -205,13 +256,17 @@ class FrameSource:
 
 
 class TrainingView:
-    """The train episodes of a revision as frames, behind the revision checks. Build it with ``training_view``."""
+    """The train episodes of a revision as frames, behind the revision checks. Build it with ``training_view``.
+
+    Each raw file is pinned to the bytes that were hashed (``Datasets.raw_bytes``): a file that changes after that
+    is refused when it is read, so a view never hands out frames from bytes no check saw."""
 
     def __init__(self, ds: "Datasets", revision: "DatasetRevision", episodes: Sequence["Episode"]):
         self.ds = ds
         self.revision = revision
         self.episodes = tuple(episodes)
-        self.source = FrameSource({e.session_id: ds.session_path(e.session_id) for e in self.episodes})
+        sids = sorted({e.session_id for e in self.episodes})
+        self.source = FrameSource({s: ds.session_path(s) for s in sids}, expect={s: ds.raw_bytes(s)[1] for s in sids})
 
     def weight(self, ep: "Episode") -> float:
         """The mix weight of the episode's source. A revision with no mix weighs everything 1; one with a mix has
@@ -300,6 +355,7 @@ def audit_view(ds: "Datasets", revision: "DatasetRevision", *, stats: "NormStats
     if not view.episodes:
         rep.findings.append(AuditFinding("train", "the revision has no training episodes"))
     widths: dict[str, tuple[int, int]] = {}
+    columns: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
     for ep in view.episodes:
         rep.episodes += 1
         if ep.id in eval_ids or ep.session_id in eval_sessions or root_of(ds, ep.id) in eval_roots:
@@ -324,6 +380,10 @@ def audit_view(ds: "Datasets", revision: "DatasetRevision", *, stats: "NormStats
             if widths.setdefault(role, w) != w:
                 rep.findings.append(AuditFinding("width", f"{role} has state/action width {w}, "
                                                  f"other episodes {widths[role]}", ep.id))
+            cols = (arm.joint_names, arm.action_names)
+            if columns.setdefault(role, cols) != cols:
+                rep.findings.append(AuditFinding("columns", f"{role} has joints {list(cols[0])}, other episodes "
+                                                 f"{list(columns[role][0])}: one column would mix joints", ep.id))
             if not np.isfinite(arm.action[rows]).all():
                 rep.findings.append(AuditFinding("finite", f"{role} has a non-finite action", ep.id))
             if len(rows) > 1 and not (np.diff(arm.step[rows]) > 0).all():

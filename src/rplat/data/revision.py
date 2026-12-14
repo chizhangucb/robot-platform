@@ -1,13 +1,17 @@
 """Dataset revisions: write-once, hashed, checked before they train, walkable back to raw sessions.
 
-- A ``DatasetRevision`` never changes. Its ``digest`` covers its content: each episode's session and window, the raw
-  file hashes behind them, the splits and mix, the parent's digest, a content hash of its derivation (operation,
-  parameters, source digests) and the held-out episodes. Random record ids are left out, so the same recipe on the
-  same data gives the same digest, and an episode whose window was edited gives a different one.
+- A ``DatasetRevision`` never changes. Its ``digest`` is built by one function, ``digest_input``, from the stored,
+  normalized records: every field a training view reads (``VIEW_FIELDS``: each episode's session, window, arms and
+  source, the splits and mix weights, the raw file hashes) plus lineage (parent digest, a content hash of the
+  derivation with its parameters, the held-out episodes). Random record ids are left out, so the same recipe on the
+  same data gives the same digest, and an edit to anything the view reads gives a different one.
+- The bytes a view reads are the bytes the digest names: each raw file is hashed (again whenever its size, mtime,
+  ctime, inode or device moved) and must equal the hash the index recorded, at every check and every read.
 - The unit of separation is the raw session. Train and eval never share a session, and a held-out episode holds
   out its whole session.
 - ``check_revision`` is the gate before any training job (it reads flags and files fresh, every time): the digest
-  holds, no episode is held out under any task of the workspace (the episode, its session, ancestors, descendants,
+  holds, each raw file is the one the index hashed, a derived episode reads only inside its source's window, no
+  episode is held out under any task of the workspace (the episode, its session, ancestors, descendants,
   siblings), train and eval share no session or origin, no episode anywhere in its derivation chain is flagged
   invalid, test only or forced handoff, every captured origin passes the A02 integrity gate (or an exception covers
   it), every episode is the revision's task and workspace, and every train source has a mix weight.
@@ -26,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from rplat.data.loader import FileKey, file_key
 from rplat.schema import (
     DatasetRevision,
     Derivation,
@@ -84,6 +89,7 @@ class Datasets:
     paths: dict[str, Path] = field(default_factory=dict)
     _captured: dict[str, Episode] | None = field(default=None, repr=False)
     _gates: dict[tuple, Any] = field(default_factory=dict, repr=False)
+    _hashed: dict[str, tuple[FileKey, str]] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_platform(cls, platform: Any, *, index: Any = None, raw_dir: Path | None = None) -> "Datasets":
@@ -129,18 +135,70 @@ class Datasets:
                 return base
         raise FileNotFoundError(f"raw file for session {session_id} ({key or 'no key'}) not found: give its path")
 
+    def raw_bytes(self, session_id: str) -> tuple[Path, FileKey, str]:
+        """The session's raw file as it is now: path, ``file_key`` and the sha256 of its bytes. Hashed again only
+        when the key moved since the last hash (in this process, or as ``remember_raw`` was told)."""
+        from rplat.data import session as session_mod
+
+        path = self.session_path(session_id)
+        for _ in range(3):
+            key = file_key(path)
+            hit = self._hashed.get(str(path))
+            if hit is not None and hit[0] == key:
+                return path, key, hit[1]
+            sha = session_mod.sha256_file(path)
+            if file_key(path) == key:  # unchanged while hashed: the hash is of the bytes with this key
+                self._hashed[str(path)] = (key, sha)
+                return path, key, sha
+        raise OSError(f"raw file {path} keeps changing: cannot hash it")
+
+    def remember_raw(self, session_id: str, key: Sequence[int], sha: str) -> None:
+        """Spare a hash: trust that the session's file still holds the bytes the index recorded while its
+        ``file_key`` is ``key``, as a record whose own bytes were checked (a stats artifact) says it was when they
+        were hashed. Only a claim of the index's own hash is taken, never over a hash this process made for the
+        same key, and never when the file's key is another one now."""
+        try:
+            if sha != self.session(session_id).raw_sha256:
+                return
+            path = self.session_path(session_id)
+            now = file_key(path)
+            hit = self._hashed.get(str(path))
+            if now == tuple(key) and (hit is None or hit[0] != now):
+                self._hashed[str(path)] = (now, sha)
+        except (KeyError, OSError):
+            pass
+
+    def raw_problem(self, session_id: str) -> str | None:
+        """Why the raw file a view would read for this session is not the bytes the index recorded, or None. A
+        recovered session reads its recovered copy, which must name the recorded hash as its source."""
+        from rplat.data.session import _is_recovery_of
+
+        try:
+            ses = self.session(session_id)
+            path, key, sha = self.raw_bytes(session_id)
+        except (KeyError, OSError, ValueError) as e:
+            return f"no raw file to read: {e}"
+        want = ses.raw_sha256
+        if not want:
+            return f"the index recorded no hash for the raw file of session {session_id}"
+        if sha == want:
+            return None
+        if ses.recovered_log_key and _is_recovery_of(path, session_id, want) and file_key(path) == key:
+            return None
+        return (f"the raw file of session {session_id} on disk ({path.name}, sha256 {sha[:12]}) is not the one the "
+                f"index recorded (sha256 {want[:12]})")
+
     def gate(self, session_id: str) -> Any:
         """The A02 gate report of a session's current raw file, with the recorded exceptions applied. One report
-        per file state (size, mtime) and set of exceptions, so a replaced file is gated again."""
+        per file state (``file_key``) and set of exceptions, so a replaced or edited file is gated again."""
         from rplat.data.gate import gate_session
         from rplat.schema import CheckException
 
         path = self.session_path(session_id)
-        st = path.stat()
         ses = self.session(session_id)
         excs = [e for k, v in (("session_id", session_id), ("station_id", ses.station_id))
                 for e in self.meta.find(CheckException, **{k: v}) if e.workspace_id == ses.workspace_id]
-        key = (session_id, str(path), st.st_size, st.st_mtime_ns, tuple(sorted(e.id for e in excs)))
+        key = (session_id, str(path), file_key(path), tuple(sorted(e.id for e in excs)))
         if key not in self._gates:
             self._gates[key] = gate_session(path, exceptions=excs)
         return self._gates[key]
@@ -148,12 +206,11 @@ class Datasets:
     def gate_problem(self, root: Episode) -> str | None:
         """Why a captured episode may not be used, from the gate: the failed checks that no exception covers."""
         from rplat.data.gate import open_findings
-        from rplat.data.session import SessionError
 
         try:
             report = self.gate(root.session_id)
-        except (KeyError, OSError, ValueError, SessionError) as e:
-            return f"no raw file to check: {e}"
+        except Exception as e:  # noqa: BLE001 - a missing or corrupt file (any reader error) is a refusal, not a crash
+            return f"no readable raw file to check: {type(e).__name__}: {e}"
         bad = report.failed_for(root.id)
         if not bad:
             return None
@@ -212,72 +269,96 @@ def lineage_map(ds: Datasets, episode_ids: Iterable[str]) -> dict[str, str | Non
 # ---------------------------------------------------------------- digest, build, verify
 
 
+DIGEST_VERSION = 2
+
+#: Every field a training view reads, per record. The view (``TrainingView``, ``FrameSource``, ``compute``) reads
+#: nothing else: ``tests/data/test_dataset_digest_fields.py`` spies on what it reads and mutates every field of every
+#: record, so a field added to the view without being added here fails that test.
+VIEW_FIELDS: Mapping[str, tuple[str, ...]] = {
+    # which episodes train and how much each counts
+    "DatasetRevision": ("episode_ids", "splits", "mix"),
+    # the id each frame carries, which session, which arms, which time window, and the mix weight's key
+    "Episode": ("id", "session_id", "arms", "start_time_ns", "end_time_ns", "source"),
+    # the bytes: whichever file is read must hash to this (``Datasets.raw_problem``)
+    "Session": ("raw_sha256",),
+}
+#: Where a session's file is found. Read by the view but not hashed: a file found anywhere is refused unless its
+#: bytes hash to the digest's ``raw_sha256``, so moving a file never changes frames and needs no new revision.
+RAW_LOCATION_FIELDS = ("raw_log_key", "recovered_log_key")
+#: Fields the digest also covers though the view does not read them: what the revision is (name, task,
+#: workspace), and lineage an edit must not repoint (an episode's origin and place in its session).
+LINEAGE_FIELDS: Mapping[str, tuple[str, ...]] = {
+    "DatasetRevision": ("name", "workspace_id", "task_id", "task_version"),
+    "Episode": ("workspace_id", "station_id", "index", "task_id", "task_version", "derived_from", "num_frames"),
+}
+
+
 def derivation_digest(d: Derivation) -> str:
-    """A hash of what a derivation did, without its random id: operation, parameters, the digests it read."""
+    """A hash of what a derivation did, without its random id: operation, parameters (every filter and setting a
+    step ran with), the digests of what it read. From the normalized record, so a stored and a fresh one agree."""
     dump = d.model_dump(mode="json")
-    return hashlib.sha256(canonical({"operation": d.operation, "params": dump["params"],
+    return hashlib.sha256(canonical({"operation": dump["operation"], "params": dump["params"],
                                      "sources": sorted(dump["source_digests"].values())}).encode()).hexdigest()
 
 
-def _content(ds: Datasets, episode_ids: Sequence[str]) -> dict[str, Any]:
-    eps, sessions = [], {}
-    for i in episode_ids:
+def _pick(record: Any, kind: str) -> dict[str, Any]:
+    dump = record.model_dump(mode="json")
+    return {k: dump[k] for k in (*VIEW_FIELDS.get(kind, ()), *LINEAGE_FIELDS.get(kind, ()))}
+
+
+def digest_input(ds: Datasets, rev: DatasetRevision, derivation: Derivation | None = None) -> dict[str, Any]:
+    """What a revision's digest is a hash of: the one place it is built. Everything comes from validated records
+    (``rev`` itself, the stored episodes, sessions, parent, derivation and held-out set), dumped as JSON, so a value
+    the schema normalizes (an integer mix weight becomes a float) hashes the same before and after it is stored.
+    ``derivation`` is the one not stored yet, when a revision is checked before it is recorded."""
+    d = derivation or (ds.meta.get(Derivation, rev.derivation_id) if rev.derivation_id else None)
+    episodes, raw = [], {}
+    for i in rev.episode_ids:
         e = ds.episode(i)
-        eps.append([e.id, e.session_id, e.start_time_ns, e.end_time_ns, e.num_frames, e.derived_from, e.source])
-        if e.session_id not in sessions:
+        episodes.append(_pick(e, "Episode"))
+        if e.session_id not in raw:
             try:
-                sessions[e.session_id] = ds.session(e.session_id).raw_sha256 or ""
+                raw[e.session_id] = _pick(ds.session(e.session_id), "Session")
             except KeyError:
-                sessions[e.session_id] = ""
-    return {"episodes": eps, "raw": dict(sorted(sessions.items()))}
+                raw[e.session_id] = None
+    return {
+        "v": DIGEST_VERSION,
+        "revision": _pick(rev, "DatasetRevision"),
+        "episodes": episodes,
+        "sessions": dict(sorted(raw.items())),
+        "parent": ds.meta.get(DatasetRevision, rev.parent_id).digest if rev.parent_id else None,
+        "derivation": derivation_digest(d) if d is not None else None,
+        "held_out": sorted(ds.meta.get(HeldOutSet, rev.held_out_set_id).episode_ids) if rev.held_out_set_id else None,
+    }
 
 
-def _parts(ds: Datasets, *, parent_id: str | None, derivation: Derivation | None, held_out_set_id: str | None,
-           episode_ids: Sequence[str]) -> dict[str, Any]:
-    parent = ds.meta.get(DatasetRevision, parent_id).digest if parent_id else None
-    held = sorted(ds.meta.get(HeldOutSet, held_out_set_id).episode_ids) if held_out_set_id else None
-    return {"parent": parent, "derivation": derivation_digest(derivation) if derivation else None,
-            "held_out": held, **_content(ds, episode_ids)}
-
-
-def revision_digest(ds: Datasets, *, name: str, task_id: str, task_version: int | None, parent_id: str | None,
-                    derivation: Derivation | None, episode_ids: Sequence[str], splits: Sequence[Split],
-                    mix: Mapping[str, float], held_out_set_id: str | None, workspace_id: str) -> str:
-    body = {"name": name, "workspace": workspace_id, "task": task_id, "task_version": task_version,
-            "splits": [[s.name, s.role, list(s.episode_ids)] for s in splits], "mix": dict(sorted(mix.items())),
-            **_parts(ds, parent_id=parent_id, derivation=derivation, held_out_set_id=held_out_set_id,
-                     episode_ids=episode_ids)}
-    return hashlib.sha256(canonical(body).encode()).hexdigest()
+def revision_digest(ds: Datasets, rev: DatasetRevision, derivation: Derivation | None = None) -> str:
+    return hashlib.sha256(canonical(digest_input(ds, rev, derivation)).encode()).hexdigest()
 
 
 def verify_revision(ds: Datasets, rev: DatasetRevision, derivation: Derivation | None = None) -> None:
     """Raise ``RevisionRefused`` unless the digest still matches what the revision holds and reads now.
     ``derivation`` is the one not stored yet, when a revision is checked before it is recorded."""
     try:
-        d = derivation or (ds.meta.get(Derivation, rev.derivation_id) if rev.derivation_id else None)
-        want = revision_digest(ds, name=rev.name, task_id=rev.task_id, task_version=rev.task_version,
-                               parent_id=rev.parent_id, derivation=d, episode_ids=rev.episode_ids,
-                               splits=rev.splits, mix=rev.mix, held_out_set_id=rev.held_out_set_id,
-                               workspace_id=rev.workspace_id)
+        want = revision_digest(ds, rev, derivation)
     except KeyError as e:
         raise RevisionRefused([f"revision {rev.id}: cannot rebuild its digest, {e.args[0]}"]) from None
     if rev.digest != want:
-        raise RevisionRefused([f"revision {rev.id} does not match its digest: it, its episodes' windows, its "
-                               "derivation or its raw files changed after it was made"])
+        raise RevisionRefused([f"revision {rev.id} does not match its digest: it, an episode's window, arms or "
+                               "source, its derivation or a raw file hash changed after it was made"])
 
 
 def new_revision(ds: Datasets, *, revision_id: str, workspace_id: str, name: str, task_id: str,
                  task_version: int | None, episode_ids: Sequence[str], splits: Sequence[Split] = (),
                  mix: Mapping[str, float] | None = None, parent_id: str | None = None,
                  derivation: Derivation | None = None, held_out_set_id: str | None = None) -> DatasetRevision:
-    mix = dict(mix or {})
-    digest = revision_digest(ds, name=name, task_id=task_id, task_version=task_version, parent_id=parent_id,
-                             derivation=derivation, episode_ids=episode_ids, splits=splits, mix=mix,
-                             held_out_set_id=held_out_set_id, workspace_id=workspace_id)
-    return DatasetRevision(id=revision_id, workspace_id=workspace_id, name=name, task_id=task_id,
-                           task_version=task_version, parent_id=parent_id,
-                           derivation_id=derivation.id if derivation else None, episode_ids=tuple(episode_ids),
-                           splits=tuple(splits), mix=mix, held_out_set_id=held_out_set_id, digest=digest)
+    """A revision with its digest. The record is validated first and the digest taken from it, never from the
+    arguments, so what is hashed is what is stored."""
+    draft = DatasetRevision(id=revision_id, workspace_id=workspace_id, name=name, task_id=task_id,
+                            task_version=task_version, parent_id=parent_id,
+                            derivation_id=derivation.id if derivation else None, episode_ids=tuple(episode_ids),
+                            splits=tuple(splits), mix=dict(mix or {}), held_out_set_id=held_out_set_id)
+    return DatasetRevision.model_validate({**draft.model_dump(), "digest": revision_digest(ds, draft, derivation)})
 
 
 def train_episode_ids(rev: DatasetRevision) -> tuple[str, ...]:
@@ -358,6 +439,7 @@ def check_revision(ds: Datasets, rev: DatasetRevision, derivation: Derivation | 
         reasons.extend(e.reasons)
     scoring = set(rev.episodes_in("eval"))
     gate_seen: dict[str, str | None] = {}
+    raw_seen: dict[str, str | None] = {}
     sessions: dict[str, str] = {}
     for eid in rev.episode_ids:
         try:
@@ -367,6 +449,11 @@ def check_revision(ds: Datasets, rev: DatasetRevision, derivation: Derivation | 
             continue
         head, root = chain[0], chain[-1]
         sessions[eid] = head.session_id
+        if head.session_id not in raw_seen:
+            raw_seen[head.session_id] = ds.raw_problem(head.session_id)
+            if raw_seen[head.session_id]:
+                reasons.append(f"episode {eid}: {raw_seen[head.session_id]}")
+        reasons.extend(_outside_source(eid, chain))
         if head.workspace_id != rev.workspace_id:
             reasons.append(f"episode {eid} is in another workspace")
         if head.task_id is not None and head.task_id != rev.task_id:
@@ -378,8 +465,8 @@ def check_revision(ds: Datasets, rev: DatasetRevision, derivation: Derivation | 
                 reasons.append(f"episode {eid}{where} is flagged {', '.join(bad)}"
                                + (": it never trains or scores" if eid not in scoring else ""))
                 break
-        if root.id not in gate_seen:
-            gate_seen[root.id] = ds.gate_problem(root)
+        if root.id not in gate_seen:  # bytes already refused above are not worth gating
+            gate_seen[root.id] = None if raw_seen.get(root.session_id) else ds.gate_problem(root)
         if gate_seen[root.id]:
             reasons.append(f"episode {eid} (captured {root.id}) fails the integrity gate: {gate_seen[root.id]}")
     reasons.extend(_held_out_leaks(ds, rev, sessions))
@@ -391,6 +478,24 @@ def check_revision(ds: Datasets, rev: DatasetRevision, derivation: Derivation | 
                 break
     if reasons:
         raise RevisionRefused(list(dict.fromkeys(reasons)))
+
+
+def _outside_source(eid: str, chain: Sequence[Episode]) -> list[str]:
+    """A derived episode reads only what its source holds: the same session, a window inside the source's
+    window, arms among the source's. Otherwise a step (any adapter) could widen a trim over the reset between
+    episodes or over a flagged or held-out sibling, and the view would hand those frames out under a clean id."""
+    out = []
+    for child, src in zip(chain, chain[1:]):
+        if child.session_id != src.session_id:
+            out.append(f"episode {eid}: {child.id} is in session {child.session_id}, its source {src.id} in "
+                       f"{src.session_id}")
+        if src.start_time_ns is not None and src.end_time_ns is not None and not (
+                child.start_time_ns is not None and child.end_time_ns is not None
+                and src.start_time_ns <= child.start_time_ns <= child.end_time_ns <= src.end_time_ns):
+            out.append(f"episode {eid}: the window of {child.id} is not inside the window of its source {src.id}")
+        if src.arms and not (child.arms and set(child.arms) <= set(src.arms)):
+            out.append(f"episode {eid}: {child.id} reads arms its source {src.id} does not hold")
+    return out
 
 
 def _separation(ds: Datasets, rev: DatasetRevision, sessions: Mapping[str, str]) -> list[str]:
@@ -460,8 +565,10 @@ def add_episodes(ds: Datasets, rev: DatasetRevision, episode_ids: Sequence[str],
                  role: str = "train") -> DatasetRevision:
     """A new revision that is ``rev`` plus ``episode_ids``. Refused (and logged) when the result would train on a
     held-out session, hold a flagged episode, mix tasks, fail the gate, or put an eval episode, a trim of one, or
-    anything from an eval session into train. An episode never moves between splits: a revision that already has
-    it in another split refuses. ``rev`` itself is never touched."""
+    anything from an eval session into train. A held-out episode may join an eval split: that is what it is for.
+    An episode never moves between splits: a revision that already has it in another split refuses. Adding a split
+    to a revision that had none first gives its episodes the ``train`` split they trained in implicitly, so the
+    parent's training episodes still train. ``rev`` itself is never touched."""
     try:
         check_revision(ds, rev)
         wanted = list(dict.fromkeys(episode_ids))
@@ -469,7 +576,7 @@ def add_episodes(ds: Datasets, rev: DatasetRevision, episode_ids: Sequence[str],
             ds.episode(e)  # a missing episode is a KeyError, not a revision
         held_sess = held_out_sessions(ds, rev.workspace_id)
         for e in wanted:
-            if ds.episode(e).session_id in held_sess:
+            if role != "eval" and ds.episode(e).session_id in held_sess:
                 raise RevisionRefused([f"episode {e} is in a held-out session: it is scored only and never "
                                        "trains, itself or any trim of it"])
         where = {e: s.name for s in rev.splits for e in s.episode_ids}
@@ -488,7 +595,9 @@ def add_episodes(ds: Datasets, rev: DatasetRevision, episode_ids: Sequence[str],
         have = set(rev.episode_ids)
         extra = [e for e in wanted if e not in have]
         splits = [Split(name=s.name, role=s.role, episode_ids=s.episode_ids) for s in rev.splits]
-        if rev.splits or split != "train" or role != "train":
+        if not rev.splits and (split != "train" or role != "train") and rev.episode_ids:
+            splits = [Split(name="train", role="train", episode_ids=rev.episode_ids)]  # what trained implicitly
+        if splits or split != "train" or role != "train":
             for i, s in enumerate(splits):
                 if s.name == split:
                     if s.role != role:

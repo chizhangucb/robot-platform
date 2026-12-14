@@ -5,9 +5,14 @@ frame that may train) and stored two ways: the numbers as a JSON artifact in the
 record naming the revision, the episodes, the column names and the sha256 of the artifact bytes. A checkpoint
 points at the record's id, so a new revision or a recomputation is a new id and the old one stays what it was.
 
+The artifact records, per raw session, the sha256 of the bytes the numbers were computed from (``sources``) and the
+``file_key`` of the file then (``files``). Stats are refused when those bytes are not the ones the index recorded:
+a file replaced before the stats were computed gives no stats at all.
+
 ``verify_stats`` is what a trainer or a policy loader calls before it normalizes anything. It refuses stats that
 are stale: made for another revision, over other episodes than the revision trains on now, over an episode that
-is held out, whose artifact bytes no longer match the digest, or computed from a raw file that has changed since.
+is held out, whose artifact bytes no longer match the digest, or computed from bytes other than the raw file the
+index recorded and that is on disk now (hashed again whenever its size, mtime, ctime, inode or device moved).
 With ``recompute`` it runs the computation again from the pinned episodes and compares the digest.
 """
 from __future__ import annotations
@@ -58,8 +63,10 @@ def compute(source: FrameSource, episodes: Sequence[Episode]) -> dict[str, Any]:
                 continue
             for kind, arr, nm in (("state", arm.state, arm.joint_names), ("action", arm.action, arm.action_names)):
                 key = f"{kind}/{role}"
+                if names.setdefault(key, tuple(nm)) != tuple(nm):
+                    raise ValueError(f"{key} of episode {ep.id} has columns {list(nm)}, other episodes "
+                                     f"{list(names[key])}: one stats column would mix joints")
                 cols.setdefault(key, []).append(arr[rows])
-                names[key] = tuple(nm)
     out_names: list[str] = []
     count: list[int] = []
     mean: list[float] = []
@@ -80,39 +87,57 @@ def compute(source: FrameSource, episodes: Sequence[Episode]) -> dict[str, Any]:
             "min": lo_, "max": hi_}
 
 
-def _sources(ds: Datasets, episodes: Sequence[Episode]) -> dict[str, str]:
-    out = {}
-    for sid in sorted({e.session_id for e in episodes}):
-        out[sid] = ds.session(sid).raw_sha256 or ""
-    return out
+RawState = tuple[tuple[int, ...], str]  # file_key, sha256 of the bytes with that key
 
 
-def _files(ds: Datasets, episodes: Sequence[Episode]) -> dict[str, list[int]]:
-    """Size and mtime of each raw file when the stats were computed: a file that still has both is not read again."""
-    out = {}
-    for sid in sorted({e.session_id for e in episodes}):
-        st = ds.session_path(sid).stat()
-        out[sid] = [st.st_size, st.st_mtime_ns]
+def _raw_state(ds: Datasets, sids: Sequence[str]) -> dict[str, RawState]:
+    """Each session's raw file now: key and the hash of its bytes, refused unless that is the hash the index
+    recorded."""
+    out, bad = {}, []
+    for sid in sids:
+        problem = ds.raw_problem(sid)
+        if problem:
+            bad.append(problem)
+            continue
+        _, key, sha = ds.raw_bytes(sid)
+        out[sid] = (tuple(key), sha)
+    if bad:
+        raise StaleStats([f"no stats from bytes the index did not record: {b}" for b in bad])
     return out
 
 
 def store_stats(ds: Datasets, revision: DatasetRevision, stats: Mapping[str, Any] | None = None,
-                *, source: FrameSource | None = None) -> NormStats:
+                *, read_at: Mapping[str, Sequence[Any]] | None = None) -> NormStats:
     """Compute (unless ``stats`` is given) and store the stats of ``revision``'s training episodes. Returns the
-    ``NormStats`` record. Run on a revision that passes ``check_revision``."""
+    ``NormStats`` record. Refused unless the revision passes ``check_revision`` and every raw file read is the one
+    the index hashed. Given ``stats`` come with ``read_at``: each session's (file_key, sha256) from just before
+    they were computed, and the file must still be exactly that."""
     if ds.blob is None:
         raise ValueError("storing stats needs a blob store")
+    if stats is not None and read_at is None:
+        raise ValueError("stats computed elsewhere need read_at: the raw file state they were computed from")
     check_revision(ds, revision)
     ids = sorted(train_episode_ids(revision))
     if not ids:
         raise ValueError(f"revision {revision.id} has no training episodes to compute stats from")
     eps = [ds.episode(i) for i in ids]
-    src = source or FrameSource({e.session_id: ds.session_path(e.session_id) for e in eps})
-    body = dict(stats) if stats is not None else compute(src, eps)
+    sids = sorted({e.session_id for e in eps})
+    before = _raw_state(ds, sids)
+    if stats is not None:
+        given = {sid: (tuple(v[0]), v[1]) for sid, v in (read_at or {}).items()}
+        if any(given.get(sid) != before[sid] for sid in sids):
+            raise StaleStats([f"the raw files of revision {revision.id} changed between computing its stats and "
+                              "storing them"])
+        body = dict(stats)
+    else:
+        src = FrameSource({sid: ds.session_path(sid) for sid in sids}, expect={sid: before[sid][0] for sid in sids})
+        body = compute(src, eps)
+    if _raw_state(ds, sids) != before:
+        raise StaleStats([f"the raw files of revision {revision.id} changed while its stats were computed"])
     if not body.get("names"):
         raise ValueError(f"no trainable frame in the training episodes of revision {revision.id}: no stats")
     art = {**body, "revision_id": revision.id, "revision_digest": revision.digest, "episode_ids": ids,
-           "sources": _sources(ds, eps), "files": _files(ds, eps)}
+           "sources": {sid: before[sid][1] for sid in sids}, "files": {sid: list(before[sid][0]) for sid in sids}}
     data = canonical(art).encode()
     digest = hashlib.sha256(data).hexdigest()
     ns_id = new_id("ns")
@@ -144,23 +169,6 @@ def load_artifact(ds: Datasets, ns: NormStats) -> dict[str, Any]:
     return json.loads(data)
 
 
-def _file_problem(ds: Datasets, ns: NormStats, sid: str, want: str, seen: Sequence[int] | None) -> list[str]:
-    """The raw file as it is now against the hash the stats were computed from. Hashed only when its size or
-    mtime moved since then."""
-    from rplat.data.session import sha256_file
-
-    try:
-        path = ds.session_path(sid)
-        st = path.stat()
-    except (KeyError, OSError) as e:
-        return [f"stats {ns.id}: the raw file of session {sid} cannot be read now: {e}"]
-    if seen is not None and list(seen) == [st.st_size, st.st_mtime_ns]:
-        return []
-    if sha256_file(path) != want:
-        return [f"stats {ns.id}: the raw file of session {sid} on disk is not the one they were computed from"]
-    return []
-
-
 def verify_stats(ds: Datasets, ns: NormStats, revision: DatasetRevision, *, recompute: bool = False) -> dict[str, Any]:
     """Return the stats numbers if they are fresh for ``revision``, else raise ``StaleStats``."""
     reasons: list[str] = []
@@ -168,8 +176,13 @@ def verify_stats(ds: Datasets, ns: NormStats, revision: DatasetRevision, *, reco
         raise StaleStats([f"stats {ns.id} are in another workspace"])
     if ns.dataset_revision_id != revision.id:
         raise StaleStats([f"stats {ns.id} were made for revision {ns.dataset_revision_id}, not {revision.id}"])
+    art = load_artifact(ds, ns)
+    sources, files = dict(art.get("sources") or {}), dict(art.get("files") or {})
+    for sid, sha in sources.items():  # the artifact's bytes are checked: its file keys spare a hash
+        if sid in files:
+            ds.remember_raw(sid, files[sid], sha)
     try:
-        check_revision(ds, revision)
+        check_revision(ds, revision)  # every raw file is the one the index recorded, hashed if its key moved
     except RevisionRefused as e:
         raise StaleStats([f"revision {revision.id} is refused: {e}"]) from None
     train = set(train_episode_ids(revision))
@@ -185,26 +198,32 @@ def verify_stats(ds: Datasets, ns: NormStats, revision: DatasetRevision, *, reco
         reasons.append(f"stats {ns.id} include held-out episodes {leaked[:3]}")
     if reasons:
         raise StaleStats(reasons)
-    art = load_artifact(ds, ns)
     if art.get("revision_digest") != revision.digest:
         reasons.append(f"stats {ns.id} were computed for another state of revision {revision.id}")
     if tuple(art.get("names", ())) != tuple(ns.names) or sorted(art.get("episode_ids", ())) != sorted(pinned):
         reasons.append(f"stats {ns.id}: the artifact does not match its record")
-    for sid, want in (art.get("sources") or {}).items():
+    sids = sorted({ds.episode(i).session_id for i in pinned})
+    if sorted(sources) != sids:
+        reasons.append(f"stats {ns.id} do not record the raw bytes of every session they were computed from")
+    for sid in sids:
         try:
             have = ds.session(sid).raw_sha256 or ""
-        except KeyError:
-            reasons.append(f"stats {ns.id}: session {sid} is gone")
+            _, _, now = ds.raw_bytes(sid)
+        except (KeyError, OSError) as e:
+            reasons.append(f"stats {ns.id}: the raw file of session {sid} cannot be read now: {e}")
             continue
-        if have != want:
-            reasons.append(f"stats {ns.id}: the raw file of session {sid} changed since they were computed")
-            continue
-        reasons.extend(_file_problem(ds, ns, sid, want, (art.get("files") or {}).get(sid)))
+        if sources.get(sid) != have:
+            reasons.append(f"stats {ns.id}: computed from bytes of session {sid} other than the raw file the index "
+                           "recorded")
+        elif now != have:
+            reasons.append(f"stats {ns.id}: the raw file of session {sid} on disk is not the one they were "
+                           "computed from")
     if reasons:
         raise StaleStats(reasons)
     if recompute:
         eps = [ds.episode(i) for i in sorted(pinned)]
-        src = FrameSource({e.session_id: ds.session_path(e.session_id) for e in eps})
+        state = _raw_state(ds, sids)
+        src = FrameSource({sid: ds.session_path(sid) for sid in sids}, expect={sid: state[sid][0] for sid in sids})
         again = {**compute(src, eps), "revision_id": revision.id, "revision_digest": revision.digest,
                  "episode_ids": sorted(pinned), "sources": art.get("sources"), "files": art.get("files")}
         if hashlib.sha256(canonical(again).encode()).hexdigest() != ns.digest:

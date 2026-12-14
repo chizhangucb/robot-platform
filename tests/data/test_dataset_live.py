@@ -128,4 +128,6 @@ def test_live_real_sim6_recording_revises_audits_and_traces_to_its_raw_hash(tmp_
     assert info["sessions"][0]["raw_sha256"] == hashlib.sha256(src.read_bytes()).hexdigest()
     assert [n["derivation"]["operation"] for n in info["chain"]] == ["split", "curate", "trim_idle", "integrity",
                                                                       "select"]
+    print("lineage:", " <- ".join(n["derivation"]["operation"] for n in info["chain"]), "<-",
+          info["sessions"][0]["session_id"], "raw sha256", info["sessions"][0]["raw_sha256"][:16], "matches the file")
     assert Platform().meta.get(DatasetRevision, made["revision_id"]).digest == made["digest"]

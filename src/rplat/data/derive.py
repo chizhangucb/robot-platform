@@ -281,7 +281,7 @@ def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None
             ctx["exceptions"] = _exceptions(ds, ws, sessions, stations)
         if step.name == "split":
             ctx["held_out"] = sorted(held_ids)
-            ctx["held_sessions"] = sorted(held_sess)
+            ctx["held_sessions"] = sorted({e.session_id for e in held})  # this recipe's, which go to eval
         out = impl.run(cur, {**step.params, **ctx})
         by_id = {e.id: e for e in cur}
         unknown = [k for k in out.kept if k not in by_id]
@@ -340,10 +340,11 @@ def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None
 
         train = set(train_episode_ids(cur_rev))
         eps = [ds.episode(e) for e in cur_rev.episode_ids if e in train]
+        read_at = {sid: ds.raw_bytes(sid)[1:] for sid in sorted({e.session_id for e in eps})}  # checked by store()
         out = impl.run(eps, {**stats_step.params, "sessions": sess_paths, "train": sorted(train)})
         if out.dropped:
             raise RevisionRefused([f"stats could not read episode {k}: {v}" for k, v in out.dropped.items()])
-        stats = store_stats(ds, cur_rev, out.artifacts["stats"])
+        stats = store_stats(ds, cur_rev, out.artifacts["stats"], read_at=read_at)
     return Revised(cur_rev, revisions, stats, dropped, held_pinned, sessions)
 
 

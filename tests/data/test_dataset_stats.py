@@ -115,7 +115,7 @@ def test_a_replaced_recording_is_refused_by_the_default_check_without_recompute(
     sid = world.ds.episode(rev.episodes_in("train")[0]).session_id
     verify_stats(world.ds, ns, rev)
     replace_raw(world, sid)
-    with pytest.raises(StaleStats, match="on disk is not the one"):
+    with pytest.raises(StaleStats, match="on disk .*is not the one"):
         verify_stats(world.ds, ns, rev)  # the default, no recompute
 
 
