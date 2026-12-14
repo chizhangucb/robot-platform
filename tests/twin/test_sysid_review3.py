@@ -394,3 +394,37 @@ def test_the_range_rule_and_an_infinite_error_bar_are_still_unidentifiable_and_s
     assert wide.status(0) == "unidentifiable" and any("MAX_REL_STD_ERR" in b for b in wide.blockers)
     blind = _with_se(r, 0, None)  # None in the file is inf
     assert blind.status(0) == "unidentifiable" and any("do not move it" in b for b in blind.blockers)
+
+
+# ---------------------------------------------------------------------------------- Grok self-check (round 3)
+
+
+def test_a_mass_written_by_the_runner_reaches_the_contact_solver(monkeypatch):
+    """Grok: writing body_mass without mj_setConst left the solver's inverse weight at the asset's 0.02 kg, so the
+    trial ran the old mass's contact while sim_config reported the new one (0.0207 m vs 0.0128 m at 0.034 kg)."""
+    import mujoco
+
+    from rplat import assets
+    from rplat.adapters.robot.sim6 import ASSET
+
+    xml = assets.asset_path(ASSET).read_text()
+    xml = xml.replace('timestep="0.002"', 'timestep="0.0005"').replace(
+        'size="0.02" mass="0.02" material="ball" condim="6"\n            friction="1.2 0.005 0.01"',
+        'size="0.02" mass="0.034" material="ball" condim="6"\n            friction="1.2 0.005 0.02"')
+    assert 'mass="0.034"' in xml and 'timestep="0.0005"' in xml
+    compiled = mujoco.MjModel.from_xml_string(xml)  # the same ball, its mass compiled in
+    t = {"force_n": 0.3, "duration_s": 0.07}
+    written = live.simulate(live.real_values(), t)
+    live._pristine()
+    monkeypatch.setitem(live._CACHE, "model", compiled)
+    assert written == pytest.approx(live.simulate({}, t), abs=1e-9)
+
+
+@pytest.mark.parametrize("trial", [{"force_n": 0.3, "duration_s": float("nan")}, {"force_n": 0.3, "duration_s": 0.0},
+                                   {"force_n": 0.3, "duration_s": -1.0}, {"force_n": float("inf"), "duration_s": 0.07},
+                                   {"force_n": True, "duration_s": 0.07}, {"force_n": 0.3},
+                                   {"force_n": 0.3, "duration_s": 0.07, "spin": 1.0}, {"force_n": 0.3, "duration_s": 0.6}])
+def test_a_push_the_protocol_cannot_run_is_refused_not_read_as_zero(trial):
+    """Grok: a NaN, 0 or negative duration applied no force and returned a clean 0.0 m."""
+    with pytest.raises(live.TrialRefused):
+        live.simulate(live.real_values(), trial)

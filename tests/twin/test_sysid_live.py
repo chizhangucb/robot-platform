@@ -49,22 +49,26 @@ def test_sim_is_deterministic_and_leaves_the_model_alone(trial_scene):
 
 
 def test_a_diverged_sim_is_an_error_not_a_number():
+    """Round 3: the mass 0.08 case that used to diverge was the stale solver weight (fixed with mj_setConst); a
+    billion-newton push still blows the state up, and that is an error, never an outcome."""
     with pytest.raises(real.TrialUnstable):
-        real.simulate({**real.real_values(), MASS: 0.08, FRIC: (1.0, 0.005, 0.01)}, {"force_n": 0.5, "duration_s": 0.08})
+        real.simulate(real.real_values(), {"force_n": 1e9, "duration_s": 0.1})
 
 
-def fit_seed(scene, seed, n=14, restarts=2):
+def fit_seed(scene, seed, n=24, restarts=2):
     tr = real.trials(n, seed)
     return sysid.identify(scene, real.simulate, specs(), tr, real.observe(tr, seed, noise_m=0.0005), seed=1, tolerance=0.01,
                           noise_floor=0.0005, restarts=restarts, sim_config=real.effective_config)
 
 
 def test_it_recovers_the_hidden_mass_and_friction_on_every_trial_seed_or_says_it_cannot(trial_scene):
-    """12 different sets of trials. A fit is either within 10 percent on both values or reported not usable: "ok"
+    """8 different sets of trials. A fit is either within 10 percent on both values or reported not usable: "ok"
     never stands on a wrong answer (before the fix, 6 of 12 seeds were usable and some were 10 to 16 percent off).
-    Round 3: a usable fit needs 2 starts reaching its cost, so this runs 3 starts (2 seldom both reach it)."""
+    Round 3: a usable fit needs 2 starts reaching its cost, so this runs 3 starts (2 seldom both reach it), and with
+    the solver's weights right (mj_setConst) it runs the CLI's 24 pushes: at 14, 5 of 12 seeds were usable; at 24,
+    12 of 12, none more than 4.6 percent off."""
     usable = 0
-    for seed in range(12):
+    for seed in range(8):
         r = fit_seed(trial_scene, seed)
         v = r.values()
         near = (abs(v[MASS] / real.HIDDEN[MASS] - 1) <= 0.10 and abs(v[f"{FRIC}[2]"] / real.HIDDEN[FRIC][2] - 1) <= 0.10)

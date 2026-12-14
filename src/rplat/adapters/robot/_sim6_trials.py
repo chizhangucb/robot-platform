@@ -17,6 +17,10 @@ The runner honours the scene or refuses it, never quietly runs something else:
 * ``cameras`` and ``visual`` values do not touch a push outcome (nothing is rendered) and are not read.
 * A physics key the values do not hold keeps the pinned asset's value, and ``effective_config`` says so: it is what
   the trials really ran with, read back from the model after every write, and system ID records it with the fit.
+* After the writes the solver's derived constants (inverse weights, subtree masses) are recomputed (``mj_setConst``):
+  they were compiled from the asset's mass, and contact would otherwise run the asset's ball.
+* A push is exactly ``force_n`` (finite) and ``duration_s`` (above 0, at most ``END_S``); anything else is
+  ``TrialRefused``, never an outcome (a NaN duration applies no force and would read 0.0 m).
 
 ``REAL`` is the stand-in real station: the cell's physics with the time step it is run at and the ball's ``HIDDEN``
 mass and rolling friction. The twin never sees ``HIDDEN``, only the outcomes (``observe``), with a seeded measurement
@@ -55,6 +59,11 @@ class TrialUnstable(RuntimeError):
 
 class SceneNotHonoured(ValueError):
     """A scene value the push trials cannot run as given. Refused by name, never ignored or replaced."""
+
+
+class TrialRefused(ValueError):
+    """A push the protocol cannot run (a duration that is not above 0, a force that is not finite, a missing or
+    unknown field). Refused, never read as an outcome: a NaN duration applies no force and would read 0.0 m."""
 
 
 _CACHE: dict[str, Any] = {}
@@ -175,6 +184,11 @@ def _build(values: Mapping[str, Any]):
                                        f"({want!r:.60}); they cannot honour another")
         elif section not in _IGNORED:
             raise SceneNotHonoured(f"scene key {key!r:.60}: not a key the push trials know")
+    import mujoco
+
+    # the solver's derived constants (inverse weights, subtree masses) were compiled from the asset's mass and
+    # armature: recompute them from what was written, or contact runs the asset's ball while sim_config says ours
+    mujoco.mj_setConst(m, mujoco.MjData(m))
     cfg = {"asset": _CACHE["asset"], "integrator": int(m.opt.integrator), "end_s": END_S, "push_x0_m": PUSH_X0,
            "physics": _read(m)}
     dt = cfg["physics"]["physics.timestep_s"]
@@ -195,6 +209,7 @@ def simulate(values: Mapping[str, Any], trial: Mapping[str, float]) -> float:
     ``trial["duration_s"]`` seconds, on a model built from ``values`` (see the module doc for what is honoured)."""
     import mujoco
 
+    force, dur = _push(trial)
     m, cfg = _build(values)
     dt = cfg["physics"]["physics.timestep_s"]
     d = mujoco.MjData(m)
@@ -203,7 +218,6 @@ def simulate(values: Mapping[str, Any], trial: Mapping[str, float]) -> float:
     qadr = m.jnt_qposadr[m.joint("ball_free").id]
     d.qpos[qadr:qadr + 3] = (PUSH_X0, -0.2, 0.02)
     mujoco.mj_forward(m, d)
-    force, dur = float(trial["force_n"]), float(trial["duration_s"])
     for k in range(round(END_S / dt)):
         d.xfrc_applied[ball, 0] = force if k * dt < dur else 0.0
         mujoco.mj_step(m, d)
@@ -215,10 +229,32 @@ def simulate(values: Mapping[str, Any], trial: Mapping[str, float]) -> float:
     return x
 
 
+def _push(trial: Any) -> tuple[float, float]:
+    """The push's force (N, finite) and duration (s, above 0 and up to ``END_S``), or ``TrialRefused``."""
+    if not isinstance(trial, Mapping) or set(trial) != {"force_n", "duration_s"}:
+        raise TrialRefused(f"a push is exactly force_n and duration_s, got {trial!r:.80}")
+    out = []
+    for k in ("force_n", "duration_s"):
+        x = trial[k]
+        if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, float, np.integer, np.floating)) \
+                or not math.isfinite(float(x)):
+            raise TrialRefused(f"{k} must be a finite number, got {x!r:.30}")
+        out.append(float(x))
+    if not 0 < out[1] <= END_S:
+        raise TrialRefused(f"duration_s must be above 0 and at most the {END_S:g} s reading time, got {out[1]!r}")
+    return out[0], out[1]
+
+
+PUSH_FORCE_N = (0.3, 0.6)  # the push protocol's range of forces...
+PUSH_DURATION_S = (0.05, 0.12)  # ...and durations. With the solver's weights right (mj_setConst) the ball stops sooner
+# than before: a 0.2 N push for 0.04 s moves it 0.6 mm, about the reading noise, and tells nothing. From 0.3 N for
+# 0.05 s it moves 6.5 mm, and the strongest push (0.27 m at the hidden values) stays on the table.
+
+
 def trials(n: int, seed: int) -> list[dict[str, float]]:
-    """``n`` distinct pushes, seeded: 0.2 to 0.5 N for 0.04 to 0.1 s."""
+    """``n`` distinct pushes, seeded: ``PUSH_FORCE_N`` newtons for ``PUSH_DURATION_S`` seconds."""
     rng = np.random.default_rng([seed, 1])
-    f, t = rng.uniform(0.2, 0.5, n), rng.uniform(0.04, 0.1, n)
+    f, t = rng.uniform(*PUSH_FORCE_N, n), rng.uniform(*PUSH_DURATION_S, n)
     return [{"force_n": round(float(a), 4), "duration_s": round(float(b), 4)} for a, b in zip(f, t)]
 
 
