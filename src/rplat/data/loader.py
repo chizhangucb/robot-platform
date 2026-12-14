@@ -214,7 +214,14 @@ class TrainingView:
         self.source = FrameSource({e.session_id: ds.session_path(e.session_id) for e in self.episodes})
 
     def weight(self, ep: "Episode") -> float:
-        return float(self.revision.mix.get(ep.source, 1.0))
+        """The mix weight of the episode's source. A revision with no mix weighs everything 1; one with a mix has
+        a weight for every source it trains on, and a source missing from it is an error, not a 1."""
+        mix = self.revision.mix
+        if not mix:
+            return 1.0
+        if ep.source not in mix:
+            raise ValueError(f"episode {ep.id} has source {ep.source}, which the revision's mix has no weight for")
+        return float(mix[ep.source])
 
     def frames(self) -> Iterator[TrainFrame]:
         for e in self.episodes:
@@ -232,6 +239,7 @@ def training_view(ds: "Datasets", revision: "DatasetRevision", *, check: bool = 
     ``RevisionRefused`` for a changed revision, a held-out episode or a flagged one."""
     from rplat.data.revision import check_revision, train_episode_ids
 
+    ds.refresh()  # flags and windows are read fresh, never from an earlier look
     if check:
         check_revision(ds, revision)
     return TrainingView(ds, revision, [ds.episode(i) for i in train_episode_ids(revision)])
@@ -277,7 +285,7 @@ def audit_view(ds: "Datasets", revision: "DatasetRevision", *, stats: "NormStats
     """Audit what a trainer would read from ``revision``, without a model. Returns a report; it does not raise
     for a finding. A revision the checks refuse outright (changed, held-out episode, flagged episode) shows as
     one ``revision`` finding."""
-    from rplat.data.revision import RevisionRefused, check_revision, train_episode_ids
+    from rplat.data.revision import RevisionRefused, check_revision, root_of, train_episode_ids
 
     rep = AuditReport(revision.id)
     try:
@@ -286,14 +294,17 @@ def audit_view(ds: "Datasets", revision: "DatasetRevision", *, stats: "NormStats
         rep.findings.extend(AuditFinding("revision", r) for r in e.reasons)
         return rep
     eval_ids = set(revision.episodes_in("eval"))
+    eval_sessions = {ds.episode(i).session_id for i in eval_ids}
+    eval_roots = {root_of(ds, i) for i in eval_ids}
     view = TrainingView(ds, revision, [ds.episode(i) for i in train_episode_ids(revision)])
     if not view.episodes:
         rep.findings.append(AuditFinding("train", "the revision has no training episodes"))
     widths: dict[str, tuple[int, int]] = {}
     for ep in view.episodes:
         rep.episodes += 1
-        if ep.id in eval_ids:
-            rep.findings.append(AuditFinding("split", "an eval episode is in the training view", ep.id))
+        if ep.id in eval_ids or ep.session_id in eval_sessions or root_of(ds, ep.id) in eval_roots:
+            rep.findings.append(AuditFinding("split", "an eval episode, its origin or its session is in the "
+                                             "training view", ep.id))
         try:
             arrays = view.source.arrays(ep)
         except (KeyError, ValueError, OSError) as e:

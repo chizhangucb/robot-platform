@@ -29,11 +29,13 @@ def home(tmp_path, monkeypatch):
 
 @pytest.fixture
 def made(tmp_path, home):
-    path, ids = record_session(tmp_path / "a.mcap", [EpSpec() for _ in range(8)])
-    recipe = {"name": "cli-rev", "task": new_id("task"), "sessions": [str(path)],
-              "held_out": {"episodes": ids[:2]},
+    ws = new_id("ws")
+    made_ = [record_session(tmp_path / f"a{k}.mcap", [EpSpec() for _ in range(2)], ws=ws) for k in range(4)]
+    ids = made_[0][1]  # the first session is the held-out one; the rest split by session
+    recipe = {"name": "cli-rev", "task": new_id("task"), "sessions": [str(p) for p, _ in made_],
+              "held_out": {"episodes": ids[:1]},
               "steps": [{"step": "integrity"}, {"step": "trim_idle"}, {"step": "curate"},
-                        {"step": "split", "params": {"eval_fraction": 0.25}}, {"step": "stats"}]}
+                        {"step": "split", "params": {"eval_fraction": 0.34}}, {"step": "stats"}]}
     f = tmp_path / "recipe.yaml"
     f.write_text(yaml.safe_dump(recipe))
     return f, ids, recipe

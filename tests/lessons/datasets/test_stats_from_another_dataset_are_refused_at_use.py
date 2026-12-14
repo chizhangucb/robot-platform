@@ -7,7 +7,8 @@ from rplat.data.stats import StaleStats, stats_for, verify_stats
 
 
 def test_stats_follow_their_revision_and_stale_ones_are_refused(world, spec):
-    world.add([spec() for _ in range(6)])
+    for _ in range(4):
+        world.add([spec() for _ in range(2)])
     done = world.revise([{"step": "curate"}, {"step": "split"}, {"step": "stats"}])
     rev, ns = done.revision, done.stats
     verify_stats(world.ds, ns, rev, recompute=True)

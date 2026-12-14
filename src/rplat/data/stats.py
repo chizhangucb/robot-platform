@@ -25,7 +25,7 @@ from rplat.data.revision import (
     RevisionRefused,
     canonical,
     check_revision,
-    held_out_roots,
+    held_out_ids,
     root_of,
     train_episode_ids,
 )
@@ -87,6 +87,15 @@ def _sources(ds: Datasets, episodes: Sequence[Episode]) -> dict[str, str]:
     return out
 
 
+def _files(ds: Datasets, episodes: Sequence[Episode]) -> dict[str, list[int]]:
+    """Size and mtime of each raw file when the stats were computed: a file that still has both is not read again."""
+    out = {}
+    for sid in sorted({e.session_id for e in episodes}):
+        st = ds.session_path(sid).stat()
+        out[sid] = [st.st_size, st.st_mtime_ns]
+    return out
+
+
 def store_stats(ds: Datasets, revision: DatasetRevision, stats: Mapping[str, Any] | None = None,
                 *, source: FrameSource | None = None) -> NormStats:
     """Compute (unless ``stats`` is given) and store the stats of ``revision``'s training episodes. Returns the
@@ -103,7 +112,7 @@ def store_stats(ds: Datasets, revision: DatasetRevision, stats: Mapping[str, Any
     if not body.get("names"):
         raise ValueError(f"no trainable frame in the training episodes of revision {revision.id}: no stats")
     art = {**body, "revision_id": revision.id, "revision_digest": revision.digest, "episode_ids": ids,
-           "sources": _sources(ds, eps)}
+           "sources": _sources(ds, eps), "files": _files(ds, eps)}
     data = canonical(art).encode()
     digest = hashlib.sha256(data).hexdigest()
     ns_id = new_id("ns")
@@ -135,6 +144,23 @@ def load_artifact(ds: Datasets, ns: NormStats) -> dict[str, Any]:
     return json.loads(data)
 
 
+def _file_problem(ds: Datasets, ns: NormStats, sid: str, want: str, seen: Sequence[int] | None) -> list[str]:
+    """The raw file as it is now against the hash the stats were computed from. Hashed only when its size or
+    mtime moved since then."""
+    from rplat.data.session import sha256_file
+
+    try:
+        path = ds.session_path(sid)
+        st = path.stat()
+    except (KeyError, OSError) as e:
+        return [f"stats {ns.id}: the raw file of session {sid} cannot be read now: {e}"]
+    if seen is not None and list(seen) == [st.st_size, st.st_mtime_ns]:
+        return []
+    if sha256_file(path) != want:
+        return [f"stats {ns.id}: the raw file of session {sid} on disk is not the one they were computed from"]
+    return []
+
+
 def verify_stats(ds: Datasets, ns: NormStats, revision: DatasetRevision, *, recompute: bool = False) -> dict[str, Any]:
     """Return the stats numbers if they are fresh for ``revision``, else raise ``StaleStats``."""
     reasons: list[str] = []
@@ -153,7 +179,7 @@ def verify_stats(ds: Datasets, ns: NormStats, revision: DatasetRevision, *, reco
         reasons.append(f"stats {ns.id} pin other episodes than revision {revision.id} trains on"
                        + (f" (not trained on now: {gone[:3]})" if gone else "")
                        + (f" (not in the stats: {new[:3]})" if new else ""))
-    held = held_out_roots(ds, revision.workspace_id, revision.task_id)
+    held = {root_of(ds, e) for e in held_out_ids(ds, revision.workspace_id)}
     leaked = sorted(e for e in pinned if root_of(ds, e) in held and e not in set(revision.episodes_in("eval")))
     if leaked:
         reasons.append(f"stats {ns.id} include held-out episodes {leaked[:3]}")
@@ -172,13 +198,15 @@ def verify_stats(ds: Datasets, ns: NormStats, revision: DatasetRevision, *, reco
             continue
         if have != want:
             reasons.append(f"stats {ns.id}: the raw file of session {sid} changed since they were computed")
+            continue
+        reasons.extend(_file_problem(ds, ns, sid, want, (art.get("files") or {}).get(sid)))
     if reasons:
         raise StaleStats(reasons)
     if recompute:
         eps = [ds.episode(i) for i in sorted(pinned)]
         src = FrameSource({e.session_id: ds.session_path(e.session_id) for e in eps})
         again = {**compute(src, eps), "revision_id": revision.id, "revision_digest": revision.digest,
-                 "episode_ids": sorted(pinned), "sources": art.get("sources")}
+                 "episode_ids": sorted(pinned), "sources": art.get("sources"), "files": art.get("files")}
         if hashlib.sha256(canonical(again).encode()).hexdigest() != ns.digest:
             raise StaleStats([f"stats {ns.id}: recomputing from the pinned episodes gives different numbers"])
     return art

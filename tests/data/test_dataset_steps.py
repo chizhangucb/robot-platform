@@ -83,17 +83,43 @@ def test_mix_stores_the_weights_of_the_sources_present_and_drops_the_rest():
     assert "no weight" in out.dropped[eps[2].id]
 
 
-def test_split_keeps_every_trim_of_one_capture_on_the_same_side():
-    roots = [episode(index=i) for i in range(30)]
-    trims = [episode(index=100 + i, derived_from=r.id) for i, r in enumerate(roots)]
-    out = step("split").run(roots + trims, {"eval_fraction": 0.4, "seed": 3})
+def sessions_of(n, per=3, trims=True):
+    """n sessions of ``per`` captured episodes each, and a trim of each."""
+    ids = [new_id("ses") for _ in range(n)]
+    roots = [episode(index=i, session_id=ids[i // per]) for i in range(n * per)]
+    out = list(roots)
+    if trims:
+        out += [episode(index=1000 + i, session_id=r.session_id, derived_from=r.id) for i, r in enumerate(roots)]
+    return roots, out
+
+
+def sides(out):
     side = {}
     for s in out.artifacts["splits"]:
         for e in s["episode_ids"]:
             side[e] = s["name"]
-    assert all(side[r.id] == side[t.id] for r, t in zip(roots, trims))
+    return side
+
+
+def test_split_puts_a_whole_session_on_one_side_trims_included():
+    roots, eps = sessions_of(10)
+    out = step("split").run(eps, {"eval_fraction": 0.3, "seed": 3})
+    side = sides(out)
+    by_session = {}
+    for e in eps:
+        by_session.setdefault(e.session_id, set()).add(side[e.id])
+    assert all(len(v) == 1 for v in by_session.values())
     assert {"train", "eval"} == set(side.values())
-    assert out.artifacts["splits"] == step("split").run(roots + trims, {"eval_fraction": 0.4, "seed": 3}).artifacts["splits"]
+    assert sum(1 for v in by_session.values() if v == {"eval"}) == 3
+    assert out.artifacts["splits"] == step("split").run(eps, {"eval_fraction": 0.3, "seed": 3}).artifacts["splits"]
+
+
+def test_split_refuses_train_and_eval_from_a_single_session_with_a_clear_message():
+    _, eps = sessions_of(1)
+    with pytest.raises(ValueError, match="unit of separation is the raw session"):
+        step("split").run(eps, {"eval_fraction": 0.5})
+    assert step("split").run(eps, {"eval_fraction": 0.0}).artifacts["eval"] == 0  # all train is fine
+    assert step("split").run(eps, {"eval_fraction": 1.0}).artifacts["train"] == 0  # all eval is fine
 
 
 @pytest.mark.parametrize("flag", ["invalid", "test_only", "forced_handoff"])
@@ -108,3 +134,9 @@ def test_split_sets_held_out_episodes_aside_for_the_runner():
     ok, held = episode(index=0), episode(index=1)
     out = step("split").run([ok, held], {"eval_fraction": 0.0, "held_out": [held.id]})
     assert out.kept == (ok.id,) and "held out" in out.dropped[held.id]
+
+
+def test_split_sets_a_held_out_session_aside_whole():
+    ok, sib = episode(index=0), episode(index=1)  # sib is not itself held out, but its session is
+    out = step("split").run([ok, sib], {"eval_fraction": 0.0, "held_sessions": [sib.session_id]})
+    assert out.kept == (ok.id,) and "held out" in out.dropped[sib.id]

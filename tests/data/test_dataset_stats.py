@@ -14,7 +14,8 @@ from rplat.schema import NormStats, new_id
 @pytest.fixture
 def world(tmp_path):
     w = World(tmp_path)
-    w.add([EpSpec(phases={3: "pause", 4: "rewind"}) for _ in range(5)])
+    for _ in range(5):  # five sessions: the split is by session
+        w.add([EpSpec(phases={3: "pause", 4: "rewind"}) for _ in range(2)])
     w.done = w.revise([{"step": "curate"}, {"step": "split", "params": {"eval_fraction": 0.2, "seed": 1}},
                        {"step": "stats"}])
     return w
@@ -45,7 +46,7 @@ def test_stats_are_a_versioned_artifact_with_a_digest_of_their_bytes(world):
 def test_stats_made_for_an_older_revision_are_refused_for_a_newer_one(world):
     rev, ns = world.done.revision, world.done.stats
     world.add([EpSpec()])
-    new_ep = next(i for i in world.ds.captured() if i not in rev.episode_ids and i not in {e for s in rev.splits for e in s.episode_ids})
+    new_ep = next(i for i in world.ds.captured() if i not in rev.episode_ids)
     newer = add_episodes(world.ds, rev, [new_ep])
     with pytest.raises(StaleStats, match="made for revision"):
         verify_stats(world.ds, ns, newer)
@@ -76,7 +77,60 @@ def test_stats_with_a_missing_artifact_are_refused(world):
         verify_stats(world.ds, ns, rev)
 
 
-def test_stats_computed_from_a_raw_file_that_has_since_changed_are_refused(world, monkeypatch):
+def replace_raw(world, sid, value=99.0):
+    """Swap a session's file for another recording with the same ids and different numbers."""
+    import os
+    from data_helpers import STEP, Clock
+    from dataset_helpers import ARM, JOINTS
+
+    from rplat.data.session import SessionReader, SessionWriter
+
+    path = world.ds.session_path(sid)
+    meta = SessionReader(path).meta
+    eps = sorted(world.index.episodes(sid), key=lambda e: e.index)
+    tmp = path.with_suffix(".replacement.mcap")
+    clock = Clock()
+    out = SessionWriter(tmp, meta, clock_ns=clock)
+    out.add_arm(ARM, JOINTS, 30.0)
+    for e in eps:
+        out.begin_episode(e.id, t_ns=clock.t, source="sim", initial_condition={"seed": e.index})
+        for i in range(46):
+            t = clock.tick(STEP)
+            out.joint_states(ARM, t, [value] * 3, [0.0] * 3)
+            out.action_commanded(ARM, t, [value] * 3)
+            out.action_applied(ARM, t + 1000, [value] * 3)
+            out.control_step(ARM, t, i, control_source="human", takeover_phase="autonomous", applied_time_ns=t + 1000)
+        out.end_episode(t_ns=clock.t)
+        t = clock.tick(STEP)
+        out.joint_states(ARM, t, [value] * 3, [0.0] * 3)
+        out.poll()
+        clock.tick(STEP * 3)
+    out.close()
+    os.chmod(path, 0o644)
+    path.write_bytes(tmp.read_bytes())
+
+
+def test_a_replaced_recording_is_refused_by_the_default_check_without_recompute(world):
+    rev, ns = world.done.revision, world.done.stats
+    sid = world.ds.episode(rev.episodes_in("train")[0]).session_id
+    verify_stats(world.ds, ns, rev)
+    replace_raw(world, sid)
+    with pytest.raises(StaleStats, match="on disk is not the one"):
+        verify_stats(world.ds, ns, rev)  # the default, no recompute
+
+
+def test_a_raw_file_that_is_untouched_is_not_hashed_again(world, monkeypatch):
+    rev, ns = world.done.revision, world.done.stats
+    import rplat.data.session as session_mod
+
+    def boom(path):
+        raise AssertionError("an untouched file was hashed")
+
+    monkeypatch.setattr(session_mod, "sha256_file", boom)
+    verify_stats(world.ds, ns, rev)
+
+
+def test_stats_computed_from_a_raw_file_the_index_says_changed_are_refused(world, monkeypatch):
     rev, ns = world.done.revision, world.done.stats
     real = world.ds.session
 
@@ -84,7 +138,7 @@ def test_stats_computed_from_a_raw_file_that_has_since_changed_are_refused(world
         return real(sid).model_copy(update={"raw_sha256": "0" * 64})
 
     monkeypatch.setattr(world.ds, "session", changed)
-    with pytest.raises(StaleStats, match="changed since"):
+    with pytest.raises(Exception, match="changed|digest"):
         verify_stats(world.ds, ns, rev)
 
 

@@ -36,7 +36,9 @@ from rplat.data.revision import (
     RevisionRefused,
     canonical,
     check_revision,
+    held_out_ids,
     held_out_sets,
+    held_out_sessions,
     lock_held_out,
     log_refusal,
     make_derivation,
@@ -46,7 +48,7 @@ from rplat.data.revision import (
 from rplat.schema import DatasetRevision, Episode, HeldOutSet, NormStats, Split, new_id
 
 #: parameters the runner supplies to steps; a recipe cannot set them
-INJECTED = frozenset({"sessions", "exceptions", "roots", "held_out", "train"})
+INJECTED = frozenset({"sessions", "exceptions", "roots", "held_out", "held_sessions", "train"})
 RECIPE_KEYS = frozenset({"name", "task", "task_version", "sessions", "held_out", "steps"})
 
 
@@ -216,26 +218,28 @@ def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None
         lock_held_out(ds, workspace_id=ws, task_id=recipe.task, member_id=member_id,
                       episode_ids=ho.get("episodes", ()), fraction=float(ho.get("fraction", 0.0)),
                       seed=int(ho.get("seed", 0)), candidates=eligible)
-    sets = sorted(held_out_sets(ds, ws, recipe.task), key=lambda h: h.created_at)
-    pinned = sets[-1] if sets else None
-    held_ids = {e for h in sets for e in h.episode_ids}
+    mine = held_out_sets(ds, ws, recipe.task)
+    pinned = mine[-1] if mine else None
+    held_ids = held_out_ids(ds, ws)  # under any task of the workspace
+    held_sess = held_out_sessions(ds, ws)  # the whole session of a held-out episode is held out
 
     pool, held = [], []
     for e in episodes:
         bad = [f for f in REFUSED_FLAGS if f in e.validity_flags]
-        if e.id in held_ids:
-            if bad:
-                dropped[e.id] = f"held out, and flagged {bad[0]}"
-            else:
-                held.append(e)
-        elif bad:
+        why = ds.gate_problem(e)
+        if bad:
             dropped[e.id] = f"flagged {bad[0]}: never trains or scores"
+        elif why:
+            dropped[e.id] = f"failed the integrity gate: {why}"
+        elif e.session_id in held_sess:
+            held.append(e)  # scored only: goes to the eval split
         elif e.task_id is not None and e.task_id != recipe.task:
             dropped[e.id] = f"for task {e.task_id}, the recipe is for {recipe.task}"
         else:
             pool.append(e)
     if not pool:
-        raise RevisionRefused(["no episode left to build a revision from"])
+        raise RevisionRefused(["no episode left to build a revision from"
+                               + ("; " + "; ".join(f"{k}: {v}" for k, v in list(dropped.items())[:3]) if dropped else "")])
     ds.mirror([*pool, *held])
 
     steps = [s for s in recipe.steps if s.name != "stats"]
@@ -243,27 +247,26 @@ def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None
     sess_paths = {sid: str(ds.session_path(sid)) for sid in sessions}
     base_name = recipe.name if not steps else f"{recipe.name}~0:select"
 
-    def store(rev: DatasetRevision, drv_op: str, params: Mapping[str, Any], sources: Sequence[str],
-              digests: Mapping[str, str], drv_id: str) -> DatasetRevision:
+    def store(rev: DatasetRevision, drv: Any) -> DatasetRevision:
         try:
-            check_revision(ds, rev)
+            check_revision(ds, rev, drv)
         except RevisionRefused as e:
-            log_refusal(ds, ws, str(e), revision=rev.name, operation=drv_op, recipe=recipe.name)
+            log_refusal(ds, ws, str(e), revision=rev.name, operation=drv.operation, recipe=recipe.name)
             raise
-        drv = make_derivation(workspace_id=ws, operation=drv_op, params=params, source_ids=sources,
-                              source_digests=digests, output_id=rev.id, derivation_id=drv_id)
         return record_revision(ds, rev, drv)
 
     # the first revision: the captured episodes, straight from the raw sessions
     rid, did = new_id("ds"), new_id("drv")
     held_pinned = pinned.id if pinned else None
-    base = new_revision(revision_id=rid, workspace_id=ws, name=base_name, task_id=recipe.task,
-                        task_version=recipe.task_version, episode_ids=[e.id for e in pool],
-                        derivation_id=did, held_out_set_id=held_pinned)
     digests = {sid: ds.session(sid).raw_sha256 or "" for sid in sessions}
-    cur_rev = store(base, "select", {"recipe": recipe.name, "sessions": sessions, "dropped": dict(dropped),
-                                     "held_out_set_id": held_pinned, "held_out_episodes": len(held)},
-                    sessions, digests, did)
+    drv = make_derivation(workspace_id=ws, operation="select", params={
+        "recipe": recipe.name, "sessions": sessions, "dropped": dict(dropped),
+        "held_out_episodes": sorted(e.id for e in held)}, source_ids=sessions, source_digests=digests,
+        output_id=rid, derivation_id=did)
+    base = new_revision(ds, revision_id=rid, workspace_id=ws, name=base_name, task_id=recipe.task,
+                        task_version=recipe.task_version, episode_ids=[e.id for e in pool], derivation=drv,
+                        held_out_set_id=held_pinned)
+    cur_rev = store(base, drv)
     revisions = [cur_rev]
     cur = list(pool)
     splits: list[tuple[str, str, list[str]]] = []
@@ -278,6 +281,7 @@ def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None
             ctx["exceptions"] = _exceptions(ds, ws, sessions, stations)
         if step.name == "split":
             ctx["held_out"] = sorted(held_ids)
+            ctx["held_sessions"] = sorted(held_sess)
         out = impl.run(cur, {**step.params, **ctx})
         by_id = {e.id: e for e in cur}
         unknown = [k for k in out.kept if k not in by_id]
@@ -317,14 +321,16 @@ def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None
                               for s in split_objs]
             ep_ids = [*ep_ids, *(e.id for e in held)]
         rid, did = new_id("ds"), new_id("drv")
-        cand = new_revision(revision_id=rid, workspace_id=ws, name=recipe.name if final else f"{recipe.name}~{i}:{step.name}",
+        drv = make_derivation(workspace_id=ws, operation=step.name, params={
+            "params": dict(step.params), "version": impl.VERSION, "dropped": step_dropped, "derived": len(made),
+            "artifacts": _small(out.artifacts)}, source_ids=[cur_rev.id],
+            source_digests={cur_rev.id: cur_rev.digest}, output_id=rid, derivation_id=did)
+        cand = new_revision(ds, revision_id=rid, workspace_id=ws,
+                            name=recipe.name if final else f"{recipe.name}~{i}:{step.name}",
                             task_id=recipe.task, task_version=recipe.task_version, episode_ids=ep_ids,
-                            splits=split_objs, mix=mix, parent_id=cur_rev.id, derivation_id=did,
+                            splits=split_objs, mix=mix, parent_id=cur_rev.id, derivation=drv,
                             held_out_set_id=held_pinned)
-        cur_rev = store(cand, step.name, {"params": dict(step.params), "version": impl.VERSION,
-                                          "dropped": step_dropped, "derived": len(made),
-                                          "artifacts": _small(out.artifacts)},
-                        [cur_rev.id], {cur_rev.id: cur_rev.digest}, did)
+        cur_rev = store(cand, drv)
         revisions.append(cur_rev)
 
     stats = None

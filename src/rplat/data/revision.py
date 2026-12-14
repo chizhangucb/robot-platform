@@ -1,16 +1,20 @@
 """Dataset revisions: write-once, hashed, checked before they train, walkable back to raw sessions.
 
-- A ``DatasetRevision`` never changes. Its ``digest`` covers everything that defines it (episodes, splits, mix,
-  parent, derivation, held-out set), so a record that was edited anywhere fails ``verify_revision``. The store
-  refuses a second, different record under the same id; the digest catches one that never went through a store.
-- ``check_revision`` is the gate before any training job: the digest holds, no episode is held out (the episode,
-  its ancestors, descendants and siblings, against every held-out set of the task, not just the pinned one), no
-  episode anywhere in its derivation chain is flagged invalid, test only or forced handoff, every episode is the
-  revision's task and workspace. Anything wrong is a ``RevisionRefused`` naming each reason.
+- A ``DatasetRevision`` never changes. Its ``digest`` covers its content: each episode's session and window, the raw
+  file hashes behind them, the splits and mix, the parent's digest, a content hash of its derivation (operation,
+  parameters, source digests) and the held-out episodes. Random record ids are left out, so the same recipe on the
+  same data gives the same digest, and an episode whose window was edited gives a different one.
+- The unit of separation is the raw session. Train and eval never share a session, and a held-out episode holds
+  out its whole session.
+- ``check_revision`` is the gate before any training job (it reads flags and files fresh, every time): the digest
+  holds, no episode is held out under any task of the workspace (the episode, its session, ancestors, descendants,
+  siblings), train and eval share no session or origin, no episode anywhere in its derivation chain is flagged
+  invalid, test only or forced handoff, every captured origin passes the A02 integrity gate (or an exception covers
+  it), every episode is the revision's task and workspace, and every train source has a mix weight.
 - A refusal at the point of change (adding an episode, building a revision) is also written to the meta store as
   a ``dataset_refused`` event, so it shows in the log and not only in the exit code.
-- ``lock_held_out`` makes a held-out set that always contains every earlier one for its task: an episode once
-  held out never trains, in this revision or any later one.
+- ``lock_held_out`` makes a held-out set that always contains every earlier one for its task: a session once held
+  out never trains, in this revision or any later one.
 - ``lineage`` walks a revision back through its derivations to the raw sessions and the hash of each file.
 """
 from __future__ import annotations
@@ -79,6 +83,7 @@ class Datasets:
     home: Path | None = None
     paths: dict[str, Path] = field(default_factory=dict)
     _captured: dict[str, Episode] | None = field(default=None, repr=False)
+    _gates: dict[tuple, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_platform(cls, platform: Any, *, index: Any = None, raw_dir: Path | None = None) -> "Datasets":
@@ -123,6 +128,37 @@ class Datasets:
             if base.is_file():
                 return base
         raise FileNotFoundError(f"raw file for session {session_id} ({key or 'no key'}) not found: give its path")
+
+    def gate(self, session_id: str) -> Any:
+        """The A02 gate report of a session's current raw file, with the recorded exceptions applied. One report
+        per file state (size, mtime) and set of exceptions, so a replaced file is gated again."""
+        from rplat.data.gate import gate_session
+        from rplat.schema import CheckException
+
+        path = self.session_path(session_id)
+        st = path.stat()
+        ses = self.session(session_id)
+        excs = [e for k, v in (("session_id", session_id), ("station_id", ses.station_id))
+                for e in self.meta.find(CheckException, **{k: v}) if e.workspace_id == ses.workspace_id]
+        key = (session_id, str(path), st.st_size, st.st_mtime_ns, tuple(sorted(e.id for e in excs)))
+        if key not in self._gates:
+            self._gates[key] = gate_session(path, exceptions=excs)
+        return self._gates[key]
+
+    def gate_problem(self, root: Episode) -> str | None:
+        """Why a captured episode may not be used, from the gate: the failed checks that no exception covers."""
+        from rplat.data.gate import open_findings
+        from rplat.data.session import SessionError
+
+        try:
+            report = self.gate(root.session_id)
+        except (KeyError, OSError, ValueError, SessionError) as e:
+            return f"no raw file to check: {e}"
+        bad = report.failed_for(root.id)
+        if not bad:
+            return None
+        return "; ".join(f"{c.name} ({f.stream or 'session'}: {f.message})" for c in bad
+                         for f in open_findings(c, root.id)[:1])
 
     def mirror(self, episodes: Iterable[Episode]) -> None:
         """Copy captured episodes and their sessions into the meta store, so lineage reads from one place."""
@@ -176,38 +212,72 @@ def lineage_map(ds: Datasets, episode_ids: Iterable[str]) -> dict[str, str | Non
 # ---------------------------------------------------------------- digest, build, verify
 
 
-def revision_digest(*, name: str, task_id: str, task_version: int | None, parent_id: str | None,
-                    derivation_id: str | None, episode_ids: Sequence[str], splits: Sequence[Split],
+def derivation_digest(d: Derivation) -> str:
+    """A hash of what a derivation did, without its random id: operation, parameters, the digests it read."""
+    dump = d.model_dump(mode="json")
+    return hashlib.sha256(canonical({"operation": d.operation, "params": dump["params"],
+                                     "sources": sorted(dump["source_digests"].values())}).encode()).hexdigest()
+
+
+def _content(ds: Datasets, episode_ids: Sequence[str]) -> dict[str, Any]:
+    eps, sessions = [], {}
+    for i in episode_ids:
+        e = ds.episode(i)
+        eps.append([e.id, e.session_id, e.start_time_ns, e.end_time_ns, e.num_frames, e.derived_from, e.source])
+        if e.session_id not in sessions:
+            try:
+                sessions[e.session_id] = ds.session(e.session_id).raw_sha256 or ""
+            except KeyError:
+                sessions[e.session_id] = ""
+    return {"episodes": eps, "raw": dict(sorted(sessions.items()))}
+
+
+def _parts(ds: Datasets, *, parent_id: str | None, derivation: Derivation | None, held_out_set_id: str | None,
+           episode_ids: Sequence[str]) -> dict[str, Any]:
+    parent = ds.meta.get(DatasetRevision, parent_id).digest if parent_id else None
+    held = sorted(ds.meta.get(HeldOutSet, held_out_set_id).episode_ids) if held_out_set_id else None
+    return {"parent": parent, "derivation": derivation_digest(derivation) if derivation else None,
+            "held_out": held, **_content(ds, episode_ids)}
+
+
+def revision_digest(ds: Datasets, *, name: str, task_id: str, task_version: int | None, parent_id: str | None,
+                    derivation: Derivation | None, episode_ids: Sequence[str], splits: Sequence[Split],
                     mix: Mapping[str, float], held_out_set_id: str | None, workspace_id: str) -> str:
     body = {"name": name, "workspace": workspace_id, "task": task_id, "task_version": task_version,
-            "parent": parent_id, "derivation": derivation_id, "episodes": list(episode_ids),
             "splits": [[s.name, s.role, list(s.episode_ids)] for s in splits], "mix": dict(sorted(mix.items())),
-            "held_out": held_out_set_id}
+            **_parts(ds, parent_id=parent_id, derivation=derivation, held_out_set_id=held_out_set_id,
+                     episode_ids=episode_ids)}
     return hashlib.sha256(canonical(body).encode()).hexdigest()
 
 
-def verify_revision(rev: DatasetRevision) -> None:
-    """Raise ``RevisionRefused`` unless the digest still matches what the revision holds."""
-    want = revision_digest(name=rev.name, task_id=rev.task_id, task_version=rev.task_version,
-                           parent_id=rev.parent_id, derivation_id=rev.derivation_id, episode_ids=rev.episode_ids,
-                           splits=rev.splits, mix=rev.mix, held_out_set_id=rev.held_out_set_id,
-                           workspace_id=rev.workspace_id)
+def verify_revision(ds: Datasets, rev: DatasetRevision, derivation: Derivation | None = None) -> None:
+    """Raise ``RevisionRefused`` unless the digest still matches what the revision holds and reads now.
+    ``derivation`` is the one not stored yet, when a revision is checked before it is recorded."""
+    try:
+        d = derivation or (ds.meta.get(Derivation, rev.derivation_id) if rev.derivation_id else None)
+        want = revision_digest(ds, name=rev.name, task_id=rev.task_id, task_version=rev.task_version,
+                               parent_id=rev.parent_id, derivation=d, episode_ids=rev.episode_ids,
+                               splits=rev.splits, mix=rev.mix, held_out_set_id=rev.held_out_set_id,
+                               workspace_id=rev.workspace_id)
+    except KeyError as e:
+        raise RevisionRefused([f"revision {rev.id}: cannot rebuild its digest, {e.args[0]}"]) from None
     if rev.digest != want:
-        raise RevisionRefused([f"revision {rev.id} does not match its digest: it was changed after it was made"])
+        raise RevisionRefused([f"revision {rev.id} does not match its digest: it, its episodes' windows, its "
+                               "derivation or its raw files changed after it was made"])
 
 
-def new_revision(*, revision_id: str, workspace_id: str, name: str, task_id: str, task_version: int | None,
-                 episode_ids: Sequence[str], splits: Sequence[Split] = (), mix: Mapping[str, float] | None = None,
-                 parent_id: str | None = None, derivation_id: str | None = None,
-                 held_out_set_id: str | None = None) -> DatasetRevision:
+def new_revision(ds: Datasets, *, revision_id: str, workspace_id: str, name: str, task_id: str,
+                 task_version: int | None, episode_ids: Sequence[str], splits: Sequence[Split] = (),
+                 mix: Mapping[str, float] | None = None, parent_id: str | None = None,
+                 derivation: Derivation | None = None, held_out_set_id: str | None = None) -> DatasetRevision:
     mix = dict(mix or {})
-    digest = revision_digest(name=name, task_id=task_id, task_version=task_version, parent_id=parent_id,
-                             derivation_id=derivation_id, episode_ids=episode_ids, splits=splits, mix=mix,
+    digest = revision_digest(ds, name=name, task_id=task_id, task_version=task_version, parent_id=parent_id,
+                             derivation=derivation, episode_ids=episode_ids, splits=splits, mix=mix,
                              held_out_set_id=held_out_set_id, workspace_id=workspace_id)
     return DatasetRevision(id=revision_id, workspace_id=workspace_id, name=name, task_id=task_id,
-                           task_version=task_version, parent_id=parent_id, derivation_id=derivation_id,
-                           episode_ids=tuple(episode_ids), splits=tuple(splits), mix=mix,
-                           held_out_set_id=held_out_set_id, digest=digest)
+                           task_version=task_version, parent_id=parent_id,
+                           derivation_id=derivation.id if derivation else None, episode_ids=tuple(episode_ids),
+                           splits=tuple(splits), mix=mix, held_out_set_id=held_out_set_id, digest=digest)
 
 
 def train_episode_ids(rev: DatasetRevision) -> tuple[str, ...]:
@@ -220,47 +290,56 @@ def train_episode_ids(rev: DatasetRevision) -> tuple[str, ...]:
 # ---------------------------------------------------------------- held-out sets
 
 
-def held_out_sets(ds: Datasets, workspace_id: str, task_id: str) -> list[HeldOutSet]:
-    return [h for h in ds.meta.find(HeldOutSet, task_id=task_id) if h.workspace_id == workspace_id]
+def held_out_sets(ds: Datasets, workspace_id: str, task_id: str | None = None) -> list[HeldOutSet]:
+    """Held-out sets of the workspace, oldest first. Without ``task_id``, every task's: an episode held out under
+    any task never trains under another."""
+    found = [h for h in ds.meta.find(HeldOutSet) if h.workspace_id == workspace_id]
+    if task_id is not None:
+        found = [h for h in found if h.task_id == task_id]
+    return sorted(found, key=lambda h: h.created_at)
 
 
-def held_out_roots(ds: Datasets, workspace_id: str, task_id: str) -> set[str]:
-    out: set[str] = set()
-    for h in held_out_sets(ds, workspace_id, task_id):
-        out.update(root_of(ds, e) for e in h.episode_ids)
-    return out
+def held_out_ids(ds: Datasets, workspace_id: str) -> set[str]:
+    return {e for h in held_out_sets(ds, workspace_id) for e in h.episode_ids}
 
 
-def _unit(seed: int, root: str) -> float:
-    return int(hashlib.sha256(f"{seed}:{root}".encode()).hexdigest()[:8], 16) / 2**32
+def held_out_sessions(ds: Datasets, workspace_id: str) -> set[str]:
+    """The sessions of every held-out episode: the whole session is held out."""
+    return {ds.episode(e).session_id for e in held_out_ids(ds, workspace_id)}
+
+
+def _unit(seed: int, key: str) -> float:
+    return int(hashlib.sha256(f"{seed}:{key}".encode()).hexdigest()[:8], 16) / 2**32
 
 
 def lock_held_out(ds: Datasets, *, workspace_id: str, task_id: str, member_id: str,
                   episode_ids: Iterable[str] = (), fraction: float = 0.0, seed: int = 0,
                   candidates: Iterable[str] = ()) -> HeldOutSet | None:
-    """Lock episodes away from training for ``task_id``. The new set holds every episode of the earlier ones plus
-    the named ``episode_ids`` plus the ``candidates`` a seeded hash of their origin puts under ``fraction``
-    (every episode of one capture falls the same way). With nothing new it returns the latest set unchanged, or
-    None when nothing was ever locked."""
+    """Lock sessions away from training for ``task_id``. The unit is the raw session: the new set holds every
+    captured episode of the sessions of the named ``episode_ids`` and of the ``candidates`` sessions a seeded hash
+    puts under ``fraction``, plus every episode of the earlier sets of this task. With nothing new it returns the
+    latest set unchanged, or None when nothing was ever locked."""
     if not 0.0 <= fraction <= 1.0:
         raise ValueError("fraction is between 0 and 1")
-    prior = sorted(held_out_sets(ds, workspace_id, task_id), key=lambda h: h.created_at)
-    have = {root_of(ds, e) for h in prior for e in h.episode_ids}
-    new: dict[str, str] = {}
+    prior = held_out_sets(ds, workspace_id, task_id)
+    have = {ds.episode(e).session_id for h in prior for e in h.episode_ids} | held_out_sessions(ds, workspace_id)
+    new: set[str] = set()
     for e in episode_ids:
-        new[root_of(ds, e)] = e
+        new.add(ds.episode(root_of(ds, e)).session_id)
     for e in candidates:
-        r = root_of(ds, e)
-        if r not in have and r not in new and _unit(seed, r) < fraction:
-            new[r] = r
-    new = {r: e for r, e in new.items() if r not in have}
+        sid = ds.episode(root_of(ds, e)).session_id
+        if sid not in have and _unit(seed, sid) < fraction:
+            new.add(sid)
+    new -= have
     if not new:
         return prior[-1] if prior else None
-    ids = sorted({*(e for h in prior for e in h.episode_ids), *(root_of(ds, e) for e in new.values())})
-    eps = [ds.episode(i) for i in ids]
+    ids = {e for h in prior for e in h.episode_ids}
+    ids |= {i for i, e in ds.captured().items() if e.session_id in new}
+    ids |= {root_of(ds, e) for e in episode_ids}  # an episode not in the index (mirrored only)
+    eps = [ds.episode(i) for i in sorted(ids)]
     ds.mirror(e for e in eps if e.derived_from is None)
     hs = HeldOutSet(workspace_id=workspace_id, name=f"{task_id}-held-out-{len(prior) + 1}", task_id=task_id,
-                    episode_ids=tuple(ids), initial_conditions=tuple(e.initial_condition for e in eps),
+                    episode_ids=tuple(sorted(ids)), initial_conditions=tuple(e.initial_condition for e in eps),
                     locked_by=member_id)
     ds.meta.put(hs)
     return hs
@@ -269,22 +348,25 @@ def lock_held_out(ds: Datasets, *, workspace_id: str, task_id: str, member_id: s
 # ---------------------------------------------------------------- the checks
 
 
-def check_revision(ds: Datasets, rev: DatasetRevision) -> None:
-    """Refuse a revision that must not train: changed, holding a held-out episode, or holding a flagged one."""
+def check_revision(ds: Datasets, rev: DatasetRevision, derivation: Derivation | None = None) -> None:
+    """Refuse a revision that must not train. Everything is read fresh: flags in the index, raw files, windows."""
+    ds.refresh()
     reasons: list[str] = []
     try:
-        verify_revision(rev)
+        verify_revision(ds, rev, derivation)
     except RevisionRefused as e:
         reasons.extend(e.reasons)
     scoring = set(rev.episodes_in("eval"))
-    unknown = []
+    gate_seen: dict[str, str | None] = {}
+    sessions: dict[str, str] = {}
     for eid in rev.episode_ids:
         try:
             chain = chain_of(ds, eid)
         except KeyError as e:
-            unknown.append(str(e.args[0]))
+            reasons.append(str(e.args[0]))
             continue
-        head = chain[0]
+        head, root = chain[0], chain[-1]
+        sessions[eid] = head.session_id
         if head.workspace_id != rev.workspace_id:
             reasons.append(f"episode {eid} is in another workspace")
         if head.task_id is not None and head.task_id != rev.task_id:
@@ -296,18 +378,36 @@ def check_revision(ds: Datasets, rev: DatasetRevision) -> None:
                 reasons.append(f"episode {eid}{where} is flagged {', '.join(bad)}"
                                + (": it never trains or scores" if eid not in scoring else ""))
                 break
-    reasons.extend(unknown)
-    reasons.extend(_held_out_leaks(ds, rev))
+        if root.id not in gate_seen:
+            gate_seen[root.id] = ds.gate_problem(root)
+        if gate_seen[root.id]:
+            reasons.append(f"episode {eid} (captured {root.id}) fails the integrity gate: {gate_seen[root.id]}")
+    reasons.extend(_held_out_leaks(ds, rev, sessions))
+    reasons.extend(_separation(ds, rev, sessions))
+    if rev.mix:
+        for eid in train_episode_ids(rev):
+            if eid in sessions and ds.episode(eid).source not in rev.mix:
+                reasons.append(f"episode {eid} has source {ds.episode(eid).source}, which the mix has no weight for")
+                break
     if reasons:
-        raise RevisionRefused(reasons)
+        raise RevisionRefused(list(dict.fromkeys(reasons)))
 
 
-def _held_out_leaks(ds: Datasets, rev: DatasetRevision) -> list[str]:
-    sets = held_out_sets(ds, rev.workspace_id, rev.task_id)
+def _separation(ds: Datasets, rev: DatasetRevision, sessions: Mapping[str, str]) -> list[str]:
+    """Train and eval never share a raw session, so never an origin either."""
+    if not rev.splits:
+        return []
+    train, ev = rev.episodes_in("train"), rev.episodes_in("eval")
+    ts = {sessions[e]: e for e in train if e in sessions}
+    es = {sessions[e]: e for e in ev if e in sessions}
+    return [f"train and eval share session {s}: episode {ts[s]} trains, episode {es[s]} scores" for s in sorted(ts.keys() & es.keys())]
+
+
+def _held_out_leaks(ds: Datasets, rev: DatasetRevision, sessions: Mapping[str, str]) -> list[str]:
+    sets = held_out_sets(ds, rev.workspace_id)
     if rev.held_out_set_id is not None and rev.held_out_set_id not in {h.id for h in sets}:
         try:
-            pinned = ds.meta.get(HeldOutSet, rev.held_out_set_id)
-            sets.append(pinned)
+            sets.append(ds.meta.get(HeldOutSet, rev.held_out_set_id))
         except KeyError:
             return [f"held-out set {rev.held_out_set_id} named by the revision is not stored"]
     if not sets:
@@ -319,13 +419,15 @@ def _held_out_leaks(ds: Datasets, rev: DatasetRevision) -> list[str]:
     out = []
     unpinned = DatasetRevision.model_validate({**rev.model_dump(), "held_out_set_id": None})
     for h in sets:
-        if h.task_id != rev.task_id:
-            out.append(f"held-out set {h.id} is for task {h.task_id}, the revision is for {rev.task_id}")
-            continue
         try:
             assert_disjoint(unpinned, h, lin)
         except ValueError as e:
             out.append(str(e))
+    held_sessions = {ds.episode(e).session_id: e for h in sets for e in h.episode_ids}
+    scoring = set(rev.episodes_in("eval"))
+    for eid, sid in sessions.items():
+        if sid in held_sessions and eid not in scoring:
+            out.append(f"held-out session {sid} (episode {held_sessions[sid]}): episode {eid} of it cannot train")
     return out
 
 
@@ -357,42 +459,56 @@ def make_derivation(*, workspace_id: str, operation: str, params: Mapping[str, A
 def add_episodes(ds: Datasets, rev: DatasetRevision, episode_ids: Sequence[str], *, split: str = "train",
                  role: str = "train") -> DatasetRevision:
     """A new revision that is ``rev`` plus ``episode_ids``. Refused (and logged) when the result would train on a
-    held-out episode, hold a flagged one, or mix tasks. ``rev`` itself is never touched."""
+    held-out session, hold a flagged episode, mix tasks, fail the gate, or put an eval episode, a trim of one, or
+    anything from an eval session into train. An episode never moves between splits: a revision that already has
+    it in another split refuses. ``rev`` itself is never touched."""
     try:
         check_revision(ds, rev)
         wanted = list(dict.fromkeys(episode_ids))
         for e in wanted:
             ds.episode(e)  # a missing episode is a KeyError, not a revision
+        held_sess = held_out_sessions(ds, rev.workspace_id)
+        for e in wanted:
+            if ds.episode(e).session_id in held_sess:
+                raise RevisionRefused([f"episode {e} is in a held-out session: it is scored only and never "
+                                       "trains, itself or any trim of it"])
+        where = {e: s.name for s in rev.splits for e in s.episode_ids}
+        for e in wanted:
+            if e in where and where[e] != split:
+                raise RevisionRefused([f"episode {e} is already in split {where[e]!r}: an episode does not move "
+                                       f"between splits (asked for {split!r})"])
+        if role == "train" and rev.splits:
+            eval_sessions = {ds.episode(e).session_id for e in rev.episodes_in("eval")}
+            eval_roots = {root_of(ds, e) for e in rev.episodes_in("eval")}
+            for e in wanted:
+                if root_of(ds, e) in eval_roots or ds.episode(e).session_id in eval_sessions:
+                    raise RevisionRefused([f"episode {e} shares an origin or a session with the eval split: "
+                                           "eval episodes and their sessions never train"])
         drv_id, rid = new_id("drv"), new_id("ds")
         have = set(rev.episode_ids)
         extra = [e for e in wanted if e not in have]
         splits = [Split(name=s.name, role=s.role, episode_ids=s.episode_ids) for s in rev.splits]
         if rev.splits or split != "train" or role != "train":
-            # an episode already in another split moves to this one (so an eval episode cannot slip into train)
-            splits = [Split(name=s.name, role=s.role, episode_ids=tuple(
-                e for e in s.episode_ids if s.name == split or e not in wanted)) for s in splits]
             for i, s in enumerate(splits):
                 if s.name == split:
                     if s.role != role:
                         raise RevisionRefused([f"split {split!r} has role {s.role}, not {role}"])
-                    splits[i] = Split(name=s.name, role=s.role, episode_ids=(
-                        *s.episode_ids, *(e for e in wanted if e not in s.episode_ids)))
+                    splits[i] = Split(name=s.name, role=s.role, episode_ids=(*s.episode_ids, *extra))
                     break
             else:
-                splits.append(Split(name=split, role=role, episode_ids=tuple(wanted)))
-        new = new_revision(revision_id=rid, workspace_id=rev.workspace_id, name=rev.name, task_id=rev.task_id,
+                splits.append(Split(name=split, role=role, episode_ids=tuple(extra)))
+        drv = make_derivation(workspace_id=rev.workspace_id, operation="add_episodes",
+                              params={"episode_ids": list(extra), "split": split, "role": role},
+                              source_ids=[rev.id], source_digests={rev.id: rev.digest}, output_id=rid,
+                              derivation_id=drv_id)
+        new = new_revision(ds, revision_id=rid, workspace_id=rev.workspace_id, name=rev.name, task_id=rev.task_id,
                            task_version=rev.task_version, episode_ids=[*rev.episode_ids, *extra], splits=splits,
-                           mix=rev.mix, parent_id=rev.id, derivation_id=drv_id,
-                           held_out_set_id=rev.held_out_set_id)
-        check_revision(ds, new)
+                           mix=rev.mix, parent_id=rev.id, derivation=drv, held_out_set_id=rev.held_out_set_id)
+        check_revision(ds, new, drv)
     except RevisionRefused as e:
         log_refusal(ds, rev.workspace_id, str(e), revision_id=rev.id, episode_ids=list(episode_ids),
                     operation="add_episodes")
         raise
-    drv = make_derivation(workspace_id=rev.workspace_id, operation="add_episodes",
-                          params={"episode_ids": list(extra), "split": split, "role": role},
-                          source_ids=[rev.id], source_digests={rev.id: rev.digest}, output_id=rid,
-                          derivation_id=drv_id)
     ds.mirror(e for e in (ds.episode(i) for i in extra) if e.derived_from is None)
     return record_revision(ds, new, drv)
 
@@ -420,7 +536,7 @@ def lineage(ds: Datasets, revision_id: str) -> dict[str, Any]:
                                 "digest_ok": True, "episodes": len(rev.episode_ids),
                                 "held_out_set_id": rev.held_out_set_id, "derivation": None}
         try:
-            verify_revision(rev)
+            verify_revision(ds, rev)
         except RevisionRefused:
             node["digest_ok"] = False
         if rev.derivation_id is not None:

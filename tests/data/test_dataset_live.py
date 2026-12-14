@@ -38,17 +38,24 @@ def home(tmp_path, monkeypatch):
     return tmp_path / "home"
 
 
-def test_live_20_sim_episodes_then_a_held_out_one_is_refused_and_logged(tmp_path, monkeypatch):
+def test_live_20_sim_episodes_in_five_sessions_then_a_held_out_one_is_refused_and_logged(tmp_path, monkeypatch):
     import test_gate_sim6 as sim
+    from rplat.data.index import Index
 
     monkeypatch.setattr(sim, "TICKS", 150)  # 3 s of motion per episode keeps the recording short
     monkeypatch.setattr(sim, "HOLD", 20)
     monkeypatch.setattr(sim, "GAP", 10)
-    path = sim.record(tmp_path / "sim20.mcap", episodes=20)
-    recipe = {"name": "sim20", "task": new_id("task"), "sessions": [str(path)],
-              "held_out": {"fraction": 0.25, "seed": 4},
+    ws, real_id = new_id("ws"), sim.new_id
+    monkeypatch.setattr(sim, "new_id", lambda prefix, *a, **k: ws if prefix == "ws" else real_id(prefix, *a, **k))
+    paths = [sim.record(tmp_path / f"sim{k}.mcap", episodes=4) for k in range(5)]  # train and eval never share one
+    peek = Index(tmp_path / "peek")
+    for p in paths:
+        peek.ingest(p)
+    first = sorted(peek.episodes(), key=lambda e: e.start_time_ns)[0].id  # held out: its whole session goes with it
+    recipe = {"name": "sim20", "task": new_id("task"), "sessions": [str(p) for p in paths],
+              "held_out": {"episodes": [first]},
               "steps": [{"step": "integrity"}, {"step": "trim_idle"}, {"step": "curate"},
-                        {"step": "split", "params": {"eval_fraction": 0.2, "seed": 1}}, {"step": "stats"}]}
+                        {"step": "split", "params": {"eval_fraction": 0.25, "seed": 1}}, {"step": "stats"}]}
     f = tmp_path / "recipe.yaml"
     f.write_text(yaml.safe_dump(recipe))
 
@@ -58,7 +65,12 @@ def test_live_20_sim_episodes_then_a_held_out_one_is_refused_and_logged(tmp_path
     print("\nrevise:", {k: made[k] for k in ("revision_id", "episodes", "train", "eval", "held_out_set_id", "stats_id")})
     meta = Platform().meta
     held = meta.get(HeldOutSet, made["held_out_set_id"]).episode_ids
-    assert held and len(held) < 20 and made["train"] > 0
+    assert len(held) == 4 and made["train"] > 0  # one episode held out, so its session of four is
+    from rplat.schema import Episode
+
+    sessions = lambda ids: {meta.get(Episode, i).session_id for i in ids}  # noqa: E731
+    rev = meta.get(DatasetRevision, made["revision_id"])
+    assert not sessions(rev.episodes_in("train")) & sessions(rev.episodes_in("eval"))  # never one session on both
 
     code, out = run("data", "add", made["revision_id"], held[0])
     print("add held-out episode:", out.strip().splitlines()[0][:160])
@@ -72,13 +84,28 @@ def test_live_20_sim_episodes_then_a_held_out_one_is_refused_and_logged(tmp_path
     print(out.strip())
 
 
+def test_live_a_single_session_cannot_give_both_train_and_eval(tmp_path, monkeypatch):
+    import test_gate_sim6 as sim
+
+    monkeypatch.setattr(sim, "TICKS", 60)
+    monkeypatch.setattr(sim, "HOLD", 10)
+    monkeypatch.setattr(sim, "GAP", 5)
+    path = sim.record(tmp_path / "one.mcap", episodes=3)
+    f = tmp_path / "recipe.yaml"
+    f.write_text(yaml.safe_dump({"name": "one", "task": new_id("task"), "sessions": [str(path)],
+                                 "steps": [{"step": "split", "params": {"eval_fraction": 0.34}}]}))
+    code, out = run("data", "revise", "--recipe", str(f))
+    print("\none session, train and eval:", out.strip().splitlines()[0][:160])
+    assert code != 0 and "unit of separation is the raw session" in out
+
+
 @pytest.mark.skipif(not (REAL / "s1.mcap").is_file(), reason="the real sim6 recordings are not in .tmp/")
 def test_live_real_sim6_recording_revises_audits_and_traces_to_its_raw_hash(tmp_path):
     src = REAL / "s1.mcap"
     meta_head = SessionReader(src).meta
     recipe = {"name": "real-s1", "task": new_id("task"), "sessions": [str(src)],
               "steps": [{"step": "integrity"}, {"step": "trim_idle"}, {"step": "curate"},
-                        {"step": "split", "params": {"eval_fraction": 0.34, "seed": 2}}, {"step": "stats"}]}
+                        {"step": "split", "params": {"eval_fraction": 0.0}}, {"step": "stats"}]}  # one session: all train
     f = tmp_path / "recipe.yaml"
     f.write_text(yaml.safe_dump(recipe))
     loader._CACHE.clear()
@@ -89,7 +116,7 @@ def test_live_real_sim6_recording_revises_audits_and_traces_to_its_raw_hash(tmp_
     made = json.loads(out)
     print(f"\nrevise real s1 ({SessionReader(src).path.stat().st_size // 10**6} MB, 3 episodes): {took:.1f} s,",
           {k: made[k] for k in ("episodes", "train", "eval", "dropped")})
-    assert made["episodes"] == 3 and made["stats_id"] and not made["dropped"]
+    assert made["episodes"] == 3 and made["eval"] == 0 and made["stats_id"] and not made["dropped"]
     code, out = run("data", "audit", made["revision_id"], "--raw-dir", str(REAL))
     assert code == 0, out
     print(out.strip())

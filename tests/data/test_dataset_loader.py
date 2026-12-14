@@ -43,7 +43,8 @@ def test_frames_the_stop_latch_made_never_train(world):
 
 
 def test_the_view_holds_only_the_train_split_and_each_frame_carries_its_mix_weight(world):
-    world.add([EpSpec(source="sim") for _ in range(8)])
+    for _ in range(8):  # eight sessions: the split is by session
+        world.add([EpSpec(source="sim")])
     rev = world.revise([{"step": "mix", "params": {"weights": {"sim": 0.5}}},
                         {"step": "split", "params": {"eval_fraction": 0.4, "seed": 5}}]).revision
     view = training_view(world.ds, rev)
@@ -66,7 +67,8 @@ def test_the_view_refuses_a_revision_with_a_held_out_episode(world):
 
 
 def test_a_clean_revision_passes_the_audit(world):
-    world.add([EpSpec() for _ in range(5)])
+    for _ in range(5):
+        world.add([EpSpec() for _ in range(2)])
     done = world.revise([{"step": "trim_idle"}, {"step": "curate"}, {"step": "split"}, {"step": "stats"}])
     from rplat.data.stats import stats_for
 
@@ -100,3 +102,28 @@ def test_the_loader_reads_a_recording_the_frame_record_would_refuse(world, tmp_p
     frames = list(view.frames())
     assert [f.control_source for f in frames] == ["policy"] * 6
     assert np.isfinite([f.action for f in frames]).all()
+
+
+def test_a_zero_weight_is_kept_and_a_source_missing_from_the_mix_is_an_error_not_one(world):
+    from rplat.schema import DatasetRevision
+
+    world.add([EpSpec(source="sim")])
+    world.add([EpSpec(source="real")])
+    rev = world.revise([{"step": "mix", "params": {"weights": {"sim": 1.0, "real": 0.0}}}]).revision
+    assert rev.mix == {"sim": 1.0, "real": 0.0}  # the zero is stored; it is not "no weight"
+    assert {world.ds.episode(e).source for e in rev.episode_ids} == {"sim"}  # a zero weight trains nothing
+    bad = DatasetRevision.model_validate({**rev.model_dump(), "mix": {"real": 1.0}})
+    view = training_view(world.ds, rev, check=False)
+    view.revision = bad  # a mix with no weight for the sim source
+    with pytest.raises(ValueError, match="no weight"):
+        list(view.frames())
+
+
+def test_the_view_reads_a_validity_flag_set_after_it_was_asked_for_without_a_refresh(world):
+    for _ in range(3):
+        world.add([EpSpec()])
+    rev = world.revise([{"step": "curate"}]).revision
+    training_view(world.ds, rev)
+    world.index.add_label(rev.episode_ids[0], "validity_flag", "invalid")  # no ds.refresh()
+    with pytest.raises(RevisionRefused, match="invalid"):
+        training_view(world.ds, rev)
