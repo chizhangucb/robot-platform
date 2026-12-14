@@ -43,18 +43,22 @@ CAMERAS = ("overhead", "front", "wrist")
 #: where the arm rests, and where torque may go off: upper arm vertical, forearm forward, gripper closed
 HOME = (0.0, 0.0, 1.4, 0.3, 0.0, 0.0)
 NOMINAL_BALL = (0.20, -0.08)
-BALL_JITTER = 0.02  # meters either way on x and y for a seeded ball
+BALL_JITTER = 0.03  # meters either way on x and y for a seeded ball
 BALL_RADIUS = 0.02
-TRAY_INNER_HALF = 0.066  # meters from the tray centre to the inside of a wall
+TRAY_INNER_FACE = 0.062  # meters from the tray centre to the inner face of a wall (cell: wall centre 0.066, half 0.004)
+TRAY_INNER_HALF = TRAY_INNER_FACE - BALL_RADIUS / 2  # the ball's centre must be this far inside the face
 TRAY_WALL_TOP = 0.014
 TRAY_FLOOR_TOP = 0.004
+REST_Z_TOL = 0.005  # the centre of a ball resting on the tray floor, plus or minus (a ball on a wall top is 1 cm higher)
+REST_SPEED = 0.01  # m/s: slower than this the ball is at rest
+SETTLE_S = 0.2  # sim seconds the ball must stay in the tray at rest before it counts
 MAX_JOINT_RATE = 3.0  # rad/s the servos are stated to manage (the profile's max_velocity)
 MAX_SPEED_SANITY = 200.0  # rad/s or m/s: faster than this anywhere is a diverged simulation
 
 #: The scripted baseline for ball into tray: lower a closed gripper behind the ball, sweep it round the base so the
 #: ball rolls ahead of it over the tray's low wall (the jaw tip passes above the wall), lift, go home. Found by inverse
-#: kinematics on the nominal ball spot; it succeeds for balls near that spot and misses the rest (about 8 in 10
-#: seeded balls), which is what makes it a baseline. Joint poses in ``SO101_JOINTS`` order, radians. Use with
+#: kinematics on the nominal ball spot; it succeeds for balls near that spot and misses the rest (about 5 in 10
+#: seeded balls, 108 of 200), which is what makes it a baseline. Joint poses in ``SO101_JOINTS`` order, radians. Use with
 #: ``SCRIPTED_SPEED``.
 SCRIPTED_WAYPOINTS = (
     (-0.5805, 0.5563, 0.7620, 1.5817, 0.0, 0.0),
@@ -74,12 +78,13 @@ class Sim6Fault(RuntimeError):
 
 
 def ball_in_tray(ball_pos: Sequence[float], tray_pos: Sequence[float], radius: float = BALL_RADIUS) -> bool:
-    """Ground truth: the ball's centre is inside the tray's inner footprint and the ball is below the wall top, so
-    it rests in the tray, not on a wall, in the air or on the table beside it."""
+    """Geometry only: the ball's centre is inside the tray's inner face (less half a radius) and at the height of a
+    ball resting on the tray floor. A ball on a wall top, in the air, on the table beside it, or below the table is
+    not. Whether it is also at rest is ``SETTLE_S`` and ``REST_SPEED`` (``Sim6Arm.task_success``)."""
     bx, by, bz = (float(v) for v in ball_pos[:3])
     tx, ty = float(tray_pos[0]), float(tray_pos[1])
-    inside = abs(bx - tx) <= TRAY_INNER_HALF and abs(by - ty) <= TRAY_INNER_HALF
-    return inside and bz <= TRAY_FLOOR_TOP + radius + 0.01
+    inside = abs(bx - tx) <= TRAY_INNER_FACE - radius / 2 and abs(by - ty) <= TRAY_INNER_FACE - radius / 2
+    return inside and abs(bz - (TRAY_FLOOR_TOP + radius)) <= REST_Z_TOL
 
 
 def _positive(v: float, what: str) -> float:
@@ -136,6 +141,8 @@ class Sim6Arm(Robot):
         self.fault: str | None = None
         self.sent: deque[Any] = deque(maxlen=100_000)  # recent targets received: tests count writes against System 0
         self.resets: list[Any] = []
+        self._ball_dof = int(m.jnt_dofadr[m.joint("ball_free").id])
+        self._settled_s = 0.0  # sim seconds the ball has been inside the tray and at rest, without a break
         self._reset(initial_condition)  # the scene it starts in: HOME, the nominal ball unless a condition says else
         self.resets.clear()
 
@@ -175,7 +182,8 @@ class Sim6Arm(Robot):
         d = self.data
         ball = d.xpos[self._ball_body].copy()
         return Observation(t=self._clock(), joints=d.qpos[self._qadr].copy(),
-                           extra={"ball": ball, "sim_time": float(d.time), "in_tray": self.task_success()})
+                           extra={"ball": ball, "ball_speed": self.ball_speed(), "sim_time": float(d.time),
+                                  "in_tray": self.task_success()})
 
     def act(self, action: Any) -> None:
         self._need_ready()
@@ -186,6 +194,9 @@ class Sim6Arm(Robot):
         for _ in range(self._substeps):
             self._mj.mj_step(self.model, d)
         why = self._health()
+        if not why:
+            inside = ball_in_tray(d.xpos[self._ball_body], d.xpos[self._tray_body]) and self.ball_speed() < REST_SPEED
+            self._settled_s = self._settled_s + 1.0 / self.control_hz if inside else 0.0
         if why:
             self.fault = why
             raise Sim6Fault(f"simulation faulted: {why}")
@@ -223,8 +234,14 @@ class Sim6Arm(Robot):
         self._apply_scene(tuple(q), ball, tray)
         self.resets.append(ic)
 
+    def ball_speed(self) -> float:
+        """The ball's linear speed, m/s."""
+        return float(self._np.linalg.norm(self.data.qvel[self._ball_dof:self._ball_dof + 3]))
+
     def task_success(self) -> bool:
-        return ball_in_tray(self.data.xpos[self._ball_body], self.data.xpos[self._tray_body])
+        """The ball is in the tray (geometry) and has stayed there at rest for ``SETTLE_S``. A ball rolling over a
+        wall, on a wall top or still moving is not a success yet. ``observe().extra["in_tray"]`` is this."""
+        return self._settled_s >= SETTLE_S - 1e-9
 
     # ------------------------------------------------------------ scene, truth, watchdog
 
@@ -248,6 +265,7 @@ class Sim6Arm(Robot):
         if tray is not None:
             m.body_pos[self._tray_body][:2] = tray[:2]
         self._mj.mj_forward(m, d)
+        self._settled_s = 0.0
         self.fault = None
 
     def _health(self) -> str | None:
@@ -266,8 +284,8 @@ class Sim6Arm(Robot):
         d = self.data
         ball = [float(v) for v in d.xpos[self._ball_body]]
         tray = [float(v) for v in d.xpos[self._tray_body]]
-        return {"in_tray": ball_in_tray(ball, tray), "ball_pos": ball, "tray_pos": tray,
-                "ball_radius": BALL_RADIUS, "sim_time": float(d.time)}
+        return {"in_tray": self.task_success(), "ball_pos": ball, "tray_pos": tray, "ball_radius": BALL_RADIUS,
+                "ball_speed": self.ball_speed(), "settled_s": self._settled_s, "sim_time": float(d.time)}
 
     # ------------------------------------------------------------ what a renderer needs (no vendor type leaves here)
 

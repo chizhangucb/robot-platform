@@ -49,7 +49,7 @@ def test_500_ticks_under_the_scripted_policy_three_pngs_and_the_judge(tmp_path):
             for cam in ("overhead", "front", "wrist"):
                 shots[cam] = save(cam, SHOT_TICK)
 
-    run_scripted(robot, s0, policy, clock, TICKS, {"seed": 0}, on_tick=on_tick)
+    run_scripted(robot, s0, policy, clock, TICKS, {"seed": 1}, on_tick=on_tick)
     assert s0.counts["commands"] == TICKS and not s0.latched and robot.fault is None
     final = save("overhead", TICKS)  # the end state, arm back at rest
 

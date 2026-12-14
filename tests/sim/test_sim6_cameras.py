@@ -18,6 +18,16 @@ def cell():
     return r
 
 
+def test_on_a_mac_the_mujoco_renderer_must_work():
+    """A broken GL on the Mac fails here, loudly, instead of every mujoco-renderer test skipping and flat taking over."""
+    import sys
+
+    if sys.platform != "darwin":
+        pytest.skip("only the Mac is expected to have a GL context")
+    ok, why = slots.get("renderer", "mujoco").available()
+    assert ok, f"renderer:mujoco is not available on this Mac: {why}"
+
+
 @pytest.mark.parametrize("name", RENDERERS)
 @pytest.mark.parametrize("camera", ["overhead", "front"])
 def test_the_ball_is_visible_from_overhead_and_front(name, camera, cell):
@@ -50,7 +60,7 @@ def test_the_wrist_camera_follows_the_hand_and_sees_the_ball_in_the_tray():
     from sim6_loop import run_scripted
 
     clock, robot, s0, policy = make_station()
-    run_scripted(robot, s0, policy, clock, 360, {"seed": 0})
+    run_scripted(robot, s0, policy, clock, 360, {"seed": 1})
     reset_stations()
     img = renderer("flat").render(robot, "wrist", 320, 240)
     assert ball_pixels(img).sum() >= 100

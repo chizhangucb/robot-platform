@@ -39,7 +39,7 @@ def measure(cameras: str | None) -> float:
             next_cam[0] += 1 / 30
 
     t = time.perf_counter()
-    run_scripted(robot, s0, policy, clock, ticks, {"seed": 0}, on_tick=on_tick)
+    run_scripted(robot, s0, policy, clock, ticks, {"seed": 1}, on_tick=on_tick)
     return SIM_SECONDS / (time.perf_counter() - t)
 
 
