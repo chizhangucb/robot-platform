@@ -39,8 +39,9 @@ The meta slot writes one record at a time, and a change of access writes several
 - **The version.** The workspace's version is the `Workspace` record's row version. The schema has nothing to change on that record after it is made, so only the log moves it on. No schema change was needed.
 - **Committing.** Every change of membership commits at that version: a claim, add, grant, set stations, remove (including revoking an agent's key), add agent, and a start token.
   - The change settles the workspace (below), then does all its reads and checks at version `v`, and plans its writes without writing.
-  - It commits by creating the log entry for `v`, an `Event` whose id comes from the workspace and `v`. Every meta adapter refuses a put that would change a stored record's `created_at`, so only the first commit for `v` is stored.
+  - It commits by creating the log entry for `v`, an `Event` whose id comes from the workspace and `v`. Every meta adapter refuses a put that would change a stored record's `created_at`, so the first commit for `v` is stored and a later one is refused. This is not a true compare-and-set: see "Open: the commit point" below.
   - A change that loses starts again from its reads. A refusal (not found, forbidden, bad input) counts only if it was read at a settled version; otherwise it starts again too.
+  - A change may run several times, so it reads its inputs once (an iterator of stations or roles is turned into a tuple first). Planning has no effect outside the plan. Anything outside the log (issuing or revoking an agent key at the login service) happens only after the commit wins, so a change that loses leaves nothing behind.
 - **Settling.** Whoever finds a log entry at the current version applies it, then moves the version on with `put_expecting`. That can be any reader or writer, in any process.
   - Applying is idempotent. An update lands only on the row version it was planned against. A create lands only where nothing is stored, with the applier's own `created_at`, so a late applier cannot overwrite it.
   - A change interrupted half way is finished by the next caller.
@@ -52,7 +53,26 @@ The meta slot writes one record at a time, and a change of access writes several
 - **Start tokens.** A start token commits through the log like a change. Afterwards it reads the version and the person again, fresh. If either moved while it was issued, it is refused, and the caller asks again.
 - **Proof.** `tests/api/test_access_interleavings.py` runs every ordered pair of nine membership operations with the second landing before each store call of the first (about 2,650 schedules). Each must end as one of the two serial orders.
 - **Stalls are safe.** A process that stalls half way through applying an entry cannot undo a later change. An update it lands late is refused by its row version, and a late create is refused by `created_at`.
-- **Known limit.** The exclusive create rests on `created_at`. Two commits for the same version stamped in the same microsecond would overwrite one another instead of one being refused. Each committer reads its entry back and checks its own nonce, which narrows this but does not close it. A real insert-only primitive in the meta slot would close it; that is a slot change, not made here.
+
+
+## Open: the commit point (needs a schema addition)
+
+The commit is a create whose exclusivity rests on `created_at`. Review round 4 showed the gap is reachable on the fake store and on SQLite:
+- Two commits for the same version stamped with the same `created_at` both land; the second overwrites the first.
+- Both committers read their own nonce back before the overwrite, so both go ahead.
+- The overwritten change, a removal in the probe, is never applied.
+
+`tests/api/test_access_review_r4.py::test_same_timestamp_commits_are_exclusive` records this as a strict expected failure.
+
+The fix is a true compare-and-set on the `Workspace` record. `put_expecting` on that record is strict: exactly one caller wins and the rest get `StaleVersion`. But the winner must also record which entry won, and `Workspace` has no field for that. So this needs a schema addition, proposed here and not made:
+
+- **The addition:** `Workspace.membership_entry: Ref("ev") | None = None`. It is optional, defaults to None, and is not a promoted column. It is the id of the log entry committed at the current version and not yet applied. `SCHEMA_VERSION` goes from 3 to 4, with its own ADR (ADR 0010), and `tests/rules/test_contract_freeze.py` is updated. There is no adapter change and no data migration, because existing rows read as None.
+- **Commit:** write the plan as an `Event` under a fresh random id, which nothing can collide with. Then call `put_expecting` on the `Workspace` record with `membership_entry` set to that id, against the version that was read with it None. `StaleVersion` means another change won. The loser's plan event is never pointed at, so it is never applied.
+- **Settle:** while `membership_entry` is set, apply that entry (idempotent, as now), then `put_expecting` the record back to None. Each change then moves the version twice, once to commit and once to clear.
+- **What stays the same:** reads at a settled version, row-version-guarded updates, the cache rules, and the interleaving tests all keep working.
+- **Why not without a schema change:**
+  - A new head record per workspace still has to be created once, and that create rests on `created_at` again.
+  - Writing the plan only after winning leaves a window where the version has moved but nobody can see the plan. That deadlocks a caller nested in that window and strands the workspace if the winner crashes.
 
 ## Fresh reads
 
