@@ -130,6 +130,9 @@ def benchmark(policy: Any, *, artifact_sha256: str, calls: int = 1000, warmup: i
         policy.infer(inp)
         times[i] = (clock() - a) / 1e6
     policy.reset()
+    if not (np.all(np.isfinite(times)) and times.min() > 0):
+        raise LatencyRefused("the clock did not move forward across a timed call (stuck or stepped back): nothing "
+                             "measured")
     return LatencyResult(host=host or host_id(), artifact_sha256=artifact_sha256, calls=calls,
                          p50_ms=float(np.percentile(times, 50)), p99_ms=float(np.percentile(times, 99)),
                          max_ms=float(times.max()), load1=load1(), measured_at=time.time())
@@ -144,6 +147,8 @@ def record(meta: Any, checkpoint_id: str, result: LatencyResult, *, attempts: in
     add = result.metrics()
     if not all(math.isfinite(v) for v in add.values()):
         raise ValueError("a latency result with a non-finite number is not stored")
+    if why := _implausible(result.p50_ms, result.p99_ms, result.max_ms, result.calls):
+        raise ValueError(f"a latency result that is not a measurement is not stored: {why}")
     for _ in range(attempts):
         ck, version = meta.get_versioned(Checkpoint, checkpoint_id)
         sha = ck.execution.extra.get("artifact_sha256")
@@ -156,6 +161,17 @@ def record(meta: Any, checkpoint_id: str, result: LatencyResult, *, attempts: in
         except StaleVersion:
             continue
     raise RuntimeError(f"checkpoint {checkpoint_id} kept changing: the latency result was not stored")
+
+
+def _implausible(p50: Any, p99: Any, mx: Any, calls: Any) -> str | None:
+    """Why these numbers cannot come from timing real calls, or None: each finite and > 0, p50 <= p99 <= max."""
+    vals = {"p50_ms": p50, "p99_ms": p99, "max_ms": mx, "calls": calls}
+    for k, v in vals.items():
+        if v is None or isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:
+            return f"{k} is {v!r}, not a finite number > 0"
+    if not (p50 <= p99 <= mx):
+        return f"p50 {p50}, p99 {p99} and max {mx} are not in order"
+    return None
 
 
 def latency_problem(ck: Any, *, rate_hz: float, host: str | None = None) -> str | None:
@@ -179,6 +195,9 @@ def latency_problem(ck: Any, *, rate_hz: float, host: str | None = None) -> str 
         return why + ": run `rplat checkpoint latency` on this host first"
     if calls < MIN_CALLS:
         return f"checkpoint {ck.id}: the latency result on {host} has {int(calls)} calls, fewer than {MIN_CALLS}"
+    why = _implausible(m.get(key(host, sha, "p50_ms")), p99, m.get(key(host, sha, "max_ms")), calls)
+    if why:
+        return f"checkpoint {ck.id}: the latency result on {host} is not a measurement: {why}"
     budget = BUDGET_FRACTION * 1000.0 / float(rate_hz)
     if not (math.isfinite(p99) and p99 <= budget):
         return (f"checkpoint {ck.id}: inference p99 {p99:.3f} ms on {host} is above half the control period "

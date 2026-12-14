@@ -427,6 +427,20 @@ def _store_artifact(blob: Any, key: str, data: bytes, sha: str) -> bool:
     return True
 
 
+def _record_success(meta: Any, job_id: str, ck_id: str, log: str, attempts: int = 3) -> Any:
+    """Mark the job succeeded with its checkpoint, trying again on a store error (the checkpoint is already
+    stored, so the job record should say so)."""
+    from rplat.schema import TrainingJob
+
+    for i in range(attempts):
+        try:
+            return meta.update(TrainingJob, job_id, status="succeeded", output_checkpoint_id=ck_id, log=log)
+        except Exception:
+            if i == attempts - 1:
+                raise
+    raise AssertionError("unreachable")
+
+
 def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, member_id: str, compute: Any = None,
                      index: Any = None, raw_dir: Path | None = None, wait_slack_s: float = 60.0) -> TrainOutcome:
     """Train ``recipe`` on revision ``revision_id`` as a local job and store the checkpoint. See the module doc."""
@@ -465,6 +479,7 @@ def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, me
     data_dir, out_dir = stage / "data", stage / "out"
     job = None
     stored_key: str | None = None
+    committed = None  # the checkpoint, once its record is stored: from then on the job made it
     try:
         try:
             exported = export_view(ds, rev, ns, stats_art, data_dir)
@@ -538,13 +553,13 @@ def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, me
             if ck.execution != ex or ck.dataset_revision_id != rev.id or ck.artifact_key != key:
                 raise TrainingFailed(f"checkpoint {ck_id} exists with other settings or another artifact", job_id)
         stored_key = None  # the checkpoint names it now: it stays
+        committed = ck
         if not blob.exists(key) or sha256_hex(blob.get(key)) != sha:
             # a twin job that failed removed the bytes between our check and our record: put them back
             blob.put(key, data)
             if sha256_hex(blob.get(key)) != sha:
                 raise TrainingFailed(f"blob {key} does not read back as written", job_id)
-        job = meta.update(TrainingJob, job_id, status="succeeded", output_checkpoint_id=ck.id,
-                          log=f"{st.detail}; {result.get('log', '')}"[:4000])
+        job = _record_success(meta, job_id, ck.id, f"{st.detail}; {result.get('log', '')}"[:4000])
         return TrainOutcome(checkpoint=ck, job=job, artifact_sha256=sha, metrics=metrics,
                             seconds=time.perf_counter() - t_start, frames=exported.frames,
                             episodes=len(exported.episodes), reused=reused, log=logs)
@@ -555,9 +570,16 @@ def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, me
                     blob.delete(stored_key)
             except Exception:  # noqa: BLE001 (the failure being raised is the one reported)
                 pass
+        if isinstance(e, TrainingFailed) and e.job_id is None:
+            e.job_id = job_id if job is not None else None
         if job is not None:
             try:
-                meta.update(TrainingJob, job_id, status="failed", log=f"{type(e).__name__}: {e}"[:4000])
+                if committed is not None:  # the checkpoint exists and opens: say so, never "no output"
+                    meta.update(TrainingJob, job_id, status="failed", output_checkpoint_id=committed.id,
+                                log=f"checkpoint {committed.id} was stored, then recording the job's success "
+                                    f"failed: {type(e).__name__}: {e}"[:4000])
+                else:
+                    meta.update(TrainingJob, job_id, status="failed", log=f"{type(e).__name__}: {e}"[:4000])
             except Exception:  # noqa: BLE001
                 pass
         raise

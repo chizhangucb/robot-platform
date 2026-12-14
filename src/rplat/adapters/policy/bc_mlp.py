@@ -19,6 +19,7 @@ runs, never a checkpoint a station starts (a checkpoint always names its artifac
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -281,9 +282,24 @@ class BcMlpPolicy(Policy):
         return pack({k: v for k, v in self.header.items() if k != "arrays"} | {"arrays": []}, self.arrays)
 
     def save(self, path: str) -> None:
+        """Write the artifact whole or not at all: a temporary file next to ``path``, then an atomic rename. A
+        failed write leaves whatever was at ``path`` before."""
+        import os
+        import tempfile
+
         data = self.to_bytes()
-        with open(path, "wb") as f:
-            f.write(data)
+        d = os.path.dirname(os.path.abspath(path))
+        fd, tmp = tempfile.mkstemp(prefix=".bcmlp-", dir=d)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
 
     def reset(self) -> None:
         """Nothing carries over between calls: the network has no state."""

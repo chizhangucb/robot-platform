@@ -23,7 +23,6 @@ def test_each_episode_is_preceded_by_a_warm_up_and_a_reset(trained, tmp_path):
     rig = loop_rig(tmp_path, op.policy, trained.platform.meta.get(Checkpoint, op.checkpoint.id), episode_s=0.5)
     rig.loop.setup()
     for s in (1, 2):
-        rig.robot.reset_scene(None)
         run_one(rig, seed=s)
     rig.loop.close()
     rig.writer.close()

@@ -140,10 +140,11 @@ class LocalCompute(Compute):
     def status(self, job_id: str) -> JobStatus:
         j = self._job(job_id)
         with self._lock:
-            state, detail = j.state, j.detail
+            state = j.state
         if state != "running" and not j.done.is_set():
             j.done.wait(15.0)  # a cancel is reaping it: report it once it is gone
-        return JobStatus(job_id, state, 0.0, detail)
+        with self._lock:  # read again: the reaper writes the exit status into the detail
+            return JobStatus(job_id, j.state, 0.0, j.detail)
 
     def wait(self, job_id: str, timeout: float = 60.0, poll: float = 0.05) -> JobStatus:
         j = self._job(job_id)

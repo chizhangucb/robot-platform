@@ -144,7 +144,7 @@ def test_a10_live_proof(tmp_path, monkeypatch):
     report["latency"] = {**lat_out, "load_before": l0, "load_after": load()}
     assert lat_out["p99_ms"] <= 500.0 / RATE
 
-    bc, ticks, flags = [], 0, {}
+    bc, ticks, flags, jitter, skipped = [], 0, {}, [], 0
     l0 = load()
     for s in EVAL_SEEDS:
         reset_stations()
@@ -152,9 +152,14 @@ def test_a10_live_proof(tmp_path, monkeypatch):
         e = r["episodes"][0]
         bc.append(e["outcome"])
         ticks += e["ticks"]
+        skipped += e["skipped"]
+        jitter.append(r["jitter"]["lateness_ms"])  # tick lateness from the recorded file, per session
         for k, v in e["flags"].items():
             flags[k] = flags.get(k, 0) + v
-    report["bc"] = {**rate(bc), "seeds": list(EVAL_SEEDS), "clock": "real", "ticks": ticks, "flags": flags,
+    report["bc"] = {**rate(bc), "seeds": list(EVAL_SEEDS), "clock": "real", "ticks": ticks, "skipped_ticks": skipped, "flags": flags,
+                    "tick_lateness_ms": {"worst_p50": max(j["p50"] for j in jitter),
+                                         "worst_p99": max(j["p99"] for j in jitter),
+                                         "max": max(j["max"] for j in jitter)},
                     "load_before": l0, "load_after": load()}
 
     # 4. the random baseline and the scripted expert, same seeds, same loop
