@@ -148,12 +148,14 @@ def test_an_episode_exception_covers_only_the_part_of_a_run_in_its_episode(tmp_p
 
 # own review: a stream missing from whole episodes, a camera with no nominal rate
 
-def test_a_camera_that_starts_in_the_second_episode_fails_the_first(tmp_path):
-    path, (first, second) = record(tmp_path / "late.mcap", episodes=2, cam_from=lambda e: 90 if e == 0 else 0)
+def test_a_camera_that_starts_in_the_third_episode_fails_the_two_before(tmp_path):
+    # warm_up names only the first episode; the second has no frame from this camera at all
+    path, (one, two, three) = record(tmp_path / "late.mcap", episodes=3,
+                                     frame=lambda e, i: None if e < 2 else jpeg(1000 * e + i))
     r = gate_session(path)
     rate = [c for c in r.checks if c.name == "stream_rate"][0]
-    assert rate.status == "fail" and {f.episode_id for f in rate.findings} == {first}, r.render()
-    assert r.failed_for(first) and not [c for c in r.failed_for(second) if c.name == "stream_rate"]
+    assert rate.status == "fail" and {f.episode_id for f in rate.findings} == {one, two}, r.render()
+    assert r.failed_for(one) and r.failed_for(two) and not r.failed_for(three)
 
 
 def test_a_camera_missing_from_a_middle_episode_fails_that_episode(tmp_path):
