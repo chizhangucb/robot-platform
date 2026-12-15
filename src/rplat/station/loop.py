@@ -359,6 +359,13 @@ class ControlLoop:
                     self.cameras[m.role] = (m.key, tuple(m.shape))
         ex = checkpoint.execution
         self._verify(policy, ex)
+        from rplat.improve.checkpoint import start_problems
+
+        # a trained checkpoint (A10): its artifact, the station's execution settings, a latency result on this host
+        bad = start_problems(checkpoint, policy, equipment=eq, rate_hz=settings.rate_hz,
+                             steps_per_call=settings.steps_per_call)
+        if bad:
+            raise LoadRefused("; ".join(bad))
         self.period_s = 1.0 / settings.rate_hz
         self.actions = ActionMap(policy.action_spec(), eq)
         self.observer = ObservationSource(policy.observation_spec(), eq, {r: s for r, (_, s) in self.cameras.items()},
@@ -1198,14 +1205,21 @@ def own_store(meta: Any, station_id: str) -> None:
         SPENT.own_store(station_id, make())
 
 
-def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: str, policy_name: str = "scripted",
-                    seed: int = 0, episode_s: float = 12.0, steps_per_call: int = 5, horizon: int = 10,
-                    auto_home: bool = True, sim_time: bool = False, threaded: bool = True,
+def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: str, policy_name: str | None = None,
+                    seed: int = 0, episode_s: float = 12.0, steps_per_call: int | None = None,
+                    horizon: int | None = None, auto_home: bool = True, sim_time: bool = False, threaded: bool = True,
                     sim_latency_s: float | Callable[[int], float] = 0.0, allow_fakes: bool = False,
-                    on_episode: Callable[[EpisodeResult], None] | None = None) -> SessionResult:
+                    on_episode: Callable[[EpisodeResult], None] | None = None,
+                    checkpoint_id: str | None = None) -> SessionResult:
     """Check the station, then run ``episodes`` episodes of a policy on a simulated station into one session file,
     index it and store its records. A station never enrolled is enrolled first (nominal wiring), which only a
-    simulated station allows."""
+    simulated station allows.
+
+    Without ``checkpoint_id`` the policy is the scripted baseline. With it, the trained checkpoint is opened and
+    verified for this station and host (``rplat.improve.checkpoint.open_for_station``: artifact, norm stats,
+    execution settings, latency), and runs with its own steps per call and horizon: a ``steps_per_call`` or
+    ``horizon`` given that differs is refused, never overridden. ``policy_name``, if given, must be its adapter.
+    The scripted baseline runs 5 steps per call of 10-row chunks unless told otherwise."""
     from rplat.data.index import Index
     from rplat.data.session import SessionMeta, SessionWriter
     from rplat.safety import System0
@@ -1218,9 +1232,9 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
 
     if isinstance(episodes, bool) or not isinstance(episodes, int) or episodes < 1:
         raise ValueError("episodes must be a whole number >= 1")
-    if policy_name != "scripted":
+    if checkpoint_id is None and policy_name not in (None, "scripted"):
         raise LoadRefused(f"policy {policy_name!r}: only the scripted baseline runs without a trained checkpoint "
-                          "today (trained checkpoints are A10)")
+                          "(trained checkpoints, A10, run by checkpoint id)")
     require_allowed("robot", "sim6", allow_fakes)
     meta, blob = platform.meta, platform.blob
     station = snap.ensure_station(meta, wiring.station, workspace_id, Index(platform.home / "index").locked())
@@ -1236,6 +1250,7 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
         enrolled = True
     expected = snap.current_snapshot(meta, station)
     with SimStation(wiring, allow_fakes) as live:
+        eq = live.robot.equipment()
         report = health.run_check(
             station=wiring.station, expected=expected, found=live.found(), sensors=live.sensors, blob=blob, files=files,
             device=device, live_snapshot=lambda: snap.live_snapshot(
@@ -1243,6 +1258,29 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
                 safety_profile=live.safety_profile()))
     if not report.passed:
         raise StationBlocked(report)
+    opened = None
+    if checkpoint_id is not None:
+        from rplat.improve.checkpoint import open_for_station
+
+        opened = open_for_station(meta, blob, checkpoint_id, equipment=eq, snapshot=expected,
+                                  workspace_id=workspace_id)
+        if policy_name not in (None, opened.checkpoint.policy_adapter):
+            raise LoadRefused(f"checkpoint {checkpoint_id} is a {opened.checkpoint.policy_adapter} policy, not "
+                              f"{policy_name}")
+        ex = opened.checkpoint.execution
+        asked = [f"{n}: the checkpoint's is {have}, {want} was asked" for n, want, have in
+                 (("steps per call", steps_per_call, ex.steps_per_call), ("horizon", horizon, ex.horizon))
+                 if want is not None and want != have]
+        if asked:
+            raise LoadRefused(f"checkpoint {checkpoint_id} runs with its own execution settings: {'; '.join(asked)}")
+        steps_per_call = ex.steps_per_call
+        from rplat.schema import Task
+
+        try:
+            ck_task = meta.get(Task, opened.checkpoint.task_id)
+        except KeyError:
+            raise LoadRefused(f"checkpoint {checkpoint_id} is for task {opened.checkpoint.task_id}, which is not in "
+                              "the store") from None
 
     skipped: list[str] = []
     caught_up = index_pending(platform, skipped)  # sealed sessions an interrupted run left unindexed
@@ -1253,10 +1291,15 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
         sim = SimStation(wiring, allow_fakes, clock=clock.seconds).open()
         robot, sensors = sim.robot, sim.sensors
         limits = limits_from_profile(expected.safety_profile, robot.equipment())
-        task = ensure_task(meta, workspace_id, Index(platform.home / "index").locked())
         role = robot.equipment().arms[0].role
-        policy = scripted_policy(role, rate, horizon)
-        ck = ensure_checkpoint(meta, task, policy, policy_name, steps_per_call, Index(platform.home / "index").locked())
+        if opened is not None:
+            ck, policy, task = opened.checkpoint, opened.policy, ck_task
+        else:
+            steps_per_call = 5 if steps_per_call is None else steps_per_call
+            task = ensure_task(meta, workspace_id, Index(platform.home / "index").locked())
+            policy = scripted_policy(role, rate, 10 if horizon is None else horizon)
+            ck = ensure_checkpoint(meta, task, policy, "scripted", steps_per_call,
+                                   Index(platform.home / "index").locked())
         session_id = new_id("ses")
         path = platform.home / "sessions" / f"{session_id}.mcap"
         path.parent.mkdir(parents=True, exist_ok=True)

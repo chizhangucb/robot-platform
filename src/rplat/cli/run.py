@@ -1,10 +1,12 @@
 """`rplat run`: run a policy on a station for some episodes, into one recorded session.
 
   rplat run --station sim6 --policy scripted --episodes 3
+  rplat run --station sim6 --checkpoint ck_... --episodes 10
 
-Only simulated stations and the scripted baseline exist today (trained checkpoints are A10, real arms come later). A
-station never enrolled is enrolled on first use; a station that fails its check does not move (exit 1). The loop
-rate is the station's ``control_hz`` (set it in the station config).
+Only simulated stations exist today (real arms come later). The policy is the scripted baseline or a trained
+checkpoint (A10), which starts only after its artifact, norm stats, execution settings and a latency result on
+this host are verified (exit 2 naming why). A station never enrolled is enrolled on first use; a station that fails
+its check does not move (exit 1). The loop rate is the station's ``control_hz`` (set it in the station config).
 """
 from __future__ import annotations
 
@@ -39,14 +41,18 @@ def register(app: typer.Typer) -> None:
     @app.command("run")
     def run(ctx: typer.Context,
             station: str = typer.Option(..., "--station", help=f"Which station: {', '.join(STATIONS)}."),
-            policy: str = typer.Option(..., "--policy", help=f"Which policy: {', '.join(POLICIES)}."),
+            policy: str = typer.Option(None, "--policy", help=f"Which policy: {', '.join(POLICIES)} (or give --checkpoint)."),
+            checkpoint: str = typer.Option(None, "--checkpoint", help="A trained checkpoint id (ck_...) to run."),
             episodes: int = typer.Option(1, "--episodes", "-n", min=1, help="How many episodes."),
             config: Path = typer.Option(None, "--config", "-c", help="Station config (YAML), as for `rplat station`."),
             workspace: str = typer.Option(None, "--workspace", help="Workspace id (default: the local one)."),
             seed: int = typer.Option(0, "--seed", help="Initial condition seed of the first episode; +1 each."),
             episode_s: float = typer.Option(12.0, "--episode-s", min=0.1, help="Seconds of policy control per episode."),
-            steps_per_call: int = typer.Option(5, "--steps-per-call", min=1, help="Chunk rows run per policy call."),
-            horizon: int = typer.Option(10, "--horizon", min=2, help="Rows per chunk."),
+            steps_per_call: int = typer.Option(None, "--steps-per-call", min=1,
+                                               help="Chunk rows run per policy call (scripted default 5; a checkpoint "
+                                                    "runs its own)."),
+            horizon: int = typer.Option(None, "--horizon", min=2,
+                                        help="Rows per chunk (scripted default 10; a checkpoint has its own)."),
             as_json: bool = JsonOption) -> None:
         """Run POLICY on STATION for some episodes, recorded as one session (indexed, with the station snapshot)."""
         from rplat.config import Config, ConfigError
@@ -59,9 +65,11 @@ def register(app: typer.Typer) -> None:
         if station not in STATIONS:
             raise typer.BadParameter(f"unknown station {station!r}; known: {', '.join(STATIONS)}",
                                      param_hint="--station")
-        if policy not in POLICIES:
-            raise typer.BadParameter(f"unknown policy {policy!r}; known: {', '.join(POLICIES)} (trained checkpoints "
-                                     "are A10)", param_hint="--policy")
+        if checkpoint is None and policy is None:
+            raise typer.BadParameter("give --policy scripted or --checkpoint <id>", param_hint="--policy")
+        if checkpoint is None and policy not in POLICIES:
+            raise typer.BadParameter(f"unknown policy {policy!r}; known: {', '.join(POLICIES)} (a trained policy, A10, "
+                                     "runs from --checkpoint)", param_hint="--policy")
         try:
             cfg = Config.load(create_home=False)
             require_allowed("robot", "sim6", cfg.allow_fakes)  # before anything is created or written
@@ -73,7 +81,7 @@ def register(app: typer.Typer) -> None:
         try:
             r = run_sim_session(platform, wiring, episodes=episodes, workspace_id=workspace or LOCAL_WORKSPACE_ID,
                                 policy_name=policy, seed=seed, episode_s=episode_s, steps_per_call=steps_per_call,
-                                horizon=horizon, allow_fakes=cfg.allow_fakes)
+                                horizon=horizon, allow_fakes=cfg.allow_fakes, checkpoint_id=checkpoint)
         except SessionInterrupted as e:  # Ctrl-C: the session is sealed and indexed first; say where it is
             emit(e.result.to_dict(), wants_json(ctx, as_json), _text(e.result))
             typer.echo(f"interrupted: session {e.result.path} is {e.result.file_state}", err=True)
