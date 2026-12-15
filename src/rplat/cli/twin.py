@@ -229,7 +229,7 @@ def register(app: typer.Typer) -> None:
               force: bool = typer.Option(False, "--force", help="Replace an existing scene (its gates go stale)."),
               as_json: bool = JsonOption) -> None:
         """Write the station's scene with a source on every value and record the twin (L1 until gates say more)."""
-        from rplat.twin.scene import SceneError, scene_from_sim6
+        from rplat.twin.scene import ABSENT, ANY, SceneError, replace_scene, scene_from_sim6
 
         t = _Twin(target, workspace)
         if t.scene_path.is_file() and not force:
@@ -237,10 +237,11 @@ def register(app: typer.Typer) -> None:
             raise typer.Exit(1)
         try:
             scene = scene_from_sim6()
+            replace_scene(t.scene_path, ANY if force else ABSENT, scene)
         except SceneError as e:
-            typer.echo(str(e), err=True)
+            msg = f"{e}; --force replaces it" if not force and t.scene_path.exists() else str(e)
+            typer.echo(msg, err=True)
             raise typer.Exit(1) from None
-        scene.save(t.scene_path)
         s = _status(t)
         emit({**s, "scene_path": str(t.scene_path), "values": len(scene.values)}, wants_json(ctx, as_json),
              f"built {t.scene_path} ({len(scene.values)} values)\n" + _text(s))
@@ -336,13 +337,23 @@ def register(app: typer.Typer) -> None:
             except (sysid.SysIdRefused, SceneError) as e:
                 typer.echo(str(e), err=True)
                 raise typer.Exit(1) from None
-            # the scene last: until it is written, the evidence names a scene that does not exist and is refused
-            _write_atomic(t.dir / BASE_SCENE, scene.to_yaml())
-            _write_atomic(t.dir / "sysid.json", res.to_json())
-            _write_atomic(t.dir / "contact_evidence.json", json.dumps(
-                {"predicted": list(res.heldout_predicted), "observed": list(res.heldout_observed),
-                 "tolerance": res.tolerance, "scene_digest": fitted.digest(), "run_id": res.run_id}, indent=2, allow_nan=False))
-            _write_atomic(t.scene_path, fitted.to_yaml())
+            # the scene last: until it is written, the evidence names a scene that does not exist and is refused.
+            # All under the scene lock, and only while the scene is still the one the fit started from.
+            from rplat.twin.scene import check_scene, scene_lock
+
+            with scene_lock(t.scene_path):
+                try:
+                    check_scene(t.scene_path, scene.digest())
+                except SceneError as e:
+                    typer.echo(str(e), err=True)
+                    raise typer.Exit(1) from None
+                _write_atomic(t.dir / BASE_SCENE, scene.to_yaml())
+                _write_atomic(t.dir / "sysid.json", res.to_json())
+                _write_atomic(t.dir / "contact_evidence.json", json.dumps(
+                    {"predicted": list(res.heldout_predicted), "observed": list(res.heldout_observed),
+                     "tolerance": res.tolerance, "scene_digest": fitted.digest(), "run_id": res.run_id}, indent=2,
+                    allow_nan=False))
+                _write_atomic(t.scene_path, fitted.to_yaml())
             report.update(written=True, contact=gate.text())
         text = (res.text() + f"\ntrials ran with: time step {ran['physics.timestep_s']} s, gravity "
                 f"{ran['physics.gravity_mps2']} m/s^2 (every physics value they used is under sim_config in the result)"
@@ -369,7 +380,7 @@ def register(app: typer.Typer) -> None:
         digest changes, so gates recorded before are stale."""
         from rplat.twin.gates import GateError
         from rplat.twin.measure import MeasureError, measure
-        from rplat.twin.scene import SceneError
+        from rplat.twin.scene import SceneError, replace_scene
 
         t = _Twin(target, workspace)
         scene, _state = t.load()
@@ -381,7 +392,11 @@ def register(app: typer.Typer) -> None:
         except (MeasureError, SceneError, GateError, OSError, json.JSONDecodeError, UnicodeDecodeError, KeyError) as e:
             typer.echo(f"{type(e).__name__}: {e}", err=True)
             raise typer.Exit(1) from None
-        new.save(t.scene_path)
+        try:
+            replace_scene(t.scene_path, scene.digest(), new)
+        except (SceneError, OSError) as e:
+            typer.echo(f"{type(e).__name__}: {e}", err=True)
+            raise typer.Exit(1) from None
         s = _status(t)
         emit({**s, "measured": len(ev["values"])}, wants_json(ctx, as_json), f"measured {len(ev['values'])} values ({tag}, {ev['ref']})\n" + _text(s))
 

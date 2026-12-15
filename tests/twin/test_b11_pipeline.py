@@ -235,3 +235,91 @@ def test_cli_splat_refuses_a_missing_capture_with_exit_2(tmp_path, monkeypatch):
     r = cli.invoke(build_app(), ["twin", "splat", "sim6", "--capture", str(tmp_path / "nope"), "--on", "gpu",
                                  "--member", "mem_0000000000000000"])
     assert r.exit_code == 2 and "refused" in r.output
+
+
+# ---------------------------------------------------------------- self-check findings
+
+
+@pytest.mark.parametrize("kw", [{"align_tolerance_m": 0.1}, {"align_tolerance_deg": 30.0},
+                                {"align_tolerance_m": float("nan")}])
+def test_an_impossible_alignment_tolerance_is_refused_before_any_job(setup, sim_capture, kw):
+    """Grok finding 5: it was checked only after the (paid) job ran."""
+    p, scene, d, path, fc = setup
+    with pytest.raises(sp.SplatRefused, match="tolerance"):
+        run(p, scene, d, path, sim_capture, fc, **kw)
+    staged = p.workdir("splat_inputs", "ws_000000000000000a")
+    assert not staged.exists() or not any(staged.iterdir())
+
+
+def test_a_scene_writer_cannot_land_between_promotions_check_and_write(tmp_path, monkeypatch):
+    """Grok finding 6: another writer (twin measure) saving after promote's digest check was overwritten. Now every
+    writer takes the scene lock: hold promote inside its lock, start the other writer, and it waits; when it runs it
+    sees the promoted scene and refuses its stale write."""
+    from rplat.twin import scene as sc
+    from rplat.twin.scene import SceneError, replace_scene, scene_from_sim6
+
+    base = scene_from_sim6()
+    d = tmp_path / "twin"
+    d.mkdir()
+    path = d / "scene.yaml"
+    base.save(path)
+    inside, release = threading.Event(), threading.Event()
+    real_check = sc.check_scene
+
+    def slow_check(*a, **k):
+        real_check(*a, **k)
+        if threading.current_thread().name == "promote":
+            inside.set()
+            release.wait(5)
+
+    monkeypatch.setattr(sc, "check_scene", slow_check)
+    new = sp.scene_with_splat(base, "a" * 64, "c" * 64, 0.001, "job_a")
+    t = threading.Thread(target=sp.promote, args=(d, path, base.digest(), new, "job_a", {"splat.ply": b"x"}),
+                         name="promote")
+    t.start()
+    assert inside.wait(5)
+    measured = Scene.build(base.twin_of, {**{k: v.model_dump(mode="json") for k, v in base.values.items()},
+                                          "visual.note": {"value": "m", "source": {"tag": "default", "ref": "x"}}})
+    other = {}
+
+    def writer():
+        try:
+            replace_scene(path, base.digest(), measured)
+            other["r"] = "wrote"
+        except SceneError as e:
+            other["r"] = str(e)
+
+    w = threading.Thread(target=writer)
+    w.start()
+    w.join(0.3)
+    assert w.is_alive(), "the other writer waits for the lock"
+    release.set()
+    t.join(5)
+    w.join(5)
+    assert "changed since it was read" in other["r"]
+    now = Scene.load(path)
+    assert now.values["visual.splat.sha256"].value == "a" * 64 and "visual.note" not in now.values
+
+
+def test_cli_measure_refuses_when_the_scene_changed_under_it(tmp_path, monkeypatch):
+    """The CLI writers check too: measure built from a scene that was replaced meanwhile writes nothing."""
+    from rplat.twin.scene import scene_from_sim6
+
+    monkeypatch.setenv("RPLAT_HOME", str(tmp_path / "home"))
+    cli = CliRunner()
+    assert cli.invoke(build_app(), ["twin", "build", "sim6"]).exit_code == 0
+    import rplat.twin.measure as m
+
+    real = m.measure
+    path = tmp_path / "home" / "work" / "twins" / "ws_000000000000000a" / "sim6" / "scene.yaml"
+
+    def meanwhile(*a, **k):
+        out = real(*a, **k)
+        sp.scene_with_splat(scene_from_sim6(), "b" * 64, "c" * 64, 0.001, "job_b").save(path)
+        return out
+
+    monkeypatch.setattr(m, "measure", meanwhile)
+    (tmp_path / "m.json").write_text(json.dumps({"ref": "tape", "values": {"geometry.ball.radius_m": 0.021}}))
+    r = cli.invoke(build_app(), ["twin", "measure", "sim6", str(tmp_path / "m.json")])
+    assert r.exit_code == 1 and "changed since it was read" in r.output
+    assert Scene.load(path).values["visual.splat.sha256"].value == "b" * 64

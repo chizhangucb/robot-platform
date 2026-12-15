@@ -133,7 +133,11 @@ def _qvec_to_rotation(q: np.ndarray) -> np.ndarray:
 def _lines(path: Path) -> list[list[str]]:
     if not path.is_file():
         raise PoseError(f"COLMAP model: {path.name} is missing")
-    return [ln.split() for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise PoseError(f"COLMAP model: cannot read {path.name}: {e}") from None
+    return [ln.split() for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
 
 
 def _floats(parts: list[str], what: str) -> np.ndarray:

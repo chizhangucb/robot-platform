@@ -28,7 +28,7 @@ Stages, in order; each refuses by name, and nothing reaches the twin unless ever
 4. align the solver frame to the calibrated anchor cameras (``rplat.twin.align``);
 5. image-equivalence gate per anchor view: the splat drawn at each calibrated camera against that camera's captured
    frame (``rplat.twin.gates.image_gate``), computed on the scene the splat will be recorded in;
-6. promote: under the twin's lock, refuse if the scene changed since stage 1, then put the splat directory in place
+6. promote: under the twin's scene lock (``scene.scene_lock``), refuse if the scene changed since stage 1, then put the splat directory in place
    and write the scene, which names it.
 
 Trainers (inside the job): ``fake`` puts a Gaussian at every sparse point, sizes it from its neighbours' spacing (the
@@ -37,7 +37,6 @@ for brush or gsplat so the pipeline runs on any machine.
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import io
 import json
@@ -234,7 +233,10 @@ def parse_ply(data: bytes, what: str = "splat") -> Splat:
 
 def read_ply(path: Path, sha256: str | None = None) -> Splat:
     """Read a splat file once; with ``sha256``, the bytes parsed must be the bytes named."""
-    data = Path(path).read_bytes()
+    try:
+        data = Path(path).read_bytes()
+    except OSError as e:
+        raise SplatError(f"cannot read the splat {path}: {e}") from None
     if sha256 is not None and hashlib.sha256(data).hexdigest() != sha256:
         raise SplatError(f"{path}: does not match sha256 {sha256[:12]}")
     return parse_ply(data, str(path))
@@ -353,10 +355,16 @@ def job_main(argv: list[str]) -> int:
         _check_input(arrs)
         splat, metrics = train_fake(arrs["images"], arrs["centers"], arrs["rotations"], arrs["fovy"], arrs["points"])
         ply = ply_bytes(splat)
-        _write_whole(Path(out) / "splat.ply", ply)
-        _write_whole(Path(out) / "train.json", json.dumps(
-            {"trainer": args.trainer, "input_sha256": got, "splat_sha256": hashlib.sha256(ply).hexdigest(),
-             **metrics}, sort_keys=True).encode())
+        try:
+            _write_whole(Path(out) / "splat.ply", ply)
+            _write_whole(Path(out) / "train.json", json.dumps(
+                {"trainer": args.trainer, "input_sha256": got, "splat_sha256": hashlib.sha256(ply).hexdigest(),
+                 **metrics}, sort_keys=True).encode())
+        except BaseException:
+            # both files or neither: a splat with no train.json is an output nobody can vouch for
+            for name in ("splat.ply", "train.json"):
+                (Path(out) / name).unlink(missing_ok=True)
+            raise
     except (SplatError, OSError, KeyError, ValueError) as e:
         print(f"refused: {e}", file=sys.stderr)
         return 2
@@ -462,6 +470,12 @@ def run_pipeline(platform: Any, *, scene: Any, twin_dir: Path, scene_path: Path,
             math.isfinite(tol) and 0 < tol <= gates.MAX_TOLERANCE["image"]):
         raise SplatRefused("arguments", f"image tolerance must be above 0 and at most "
                                         f"{gates.MAX_TOLERANCE['image']}, got {tol!r}")
+    try:  # every tolerance is checked before anything runs, not after the paid job
+        kw = {k: al.check_tolerance(v, top, what) for k, v, top, what in (
+            ("tolerance_m", align_tolerance_m, al.MAX_TOL_M, "position tolerance (m)"),
+            ("tolerance_deg", align_tolerance_deg, al.MAX_TOL_DEG, "rotation tolerance (deg)")) if v is not None}
+    except al.AlignError as e:
+        raise SplatRefused("arguments", str(e)) from None
     base_digest = scene.digest()
     try:
         cap = load_capture(capture_dir)
@@ -506,8 +520,6 @@ def run_pipeline(platform: Any, *, scene: Any, twin_dir: Path, scene_path: Path,
         return SplatRun("failed", f"the training job's output cannot be used: {e}", stages)
     stages["train"] = {k: info[k] for k in sorted(info) if k != "input_sha256"}
     try:
-        kw = {k: v for k, v in (("tolerance_m", align_tolerance_m), ("tolerance_deg", align_tolerance_deg))
-              if v is not None}
         alignment = al.align_to_cameras({c: sol.poses[cap.anchor_frame(c).name] for c in cap.anchors},
                                         {c: (p[0], p[1]) for c, p in cap.anchors.items()}, **kw)
     except al.AlignError as e:
@@ -569,12 +581,12 @@ def run_pipeline(platform: Any, *, scene: Any, twin_dir: Path, scene_path: Path,
 def promote(twin_dir: Path, scene_path: Path, expected_digest: str, new_scene: Any, run_id: str,
             files: Mapping[str, bytes]) -> Path:
     """Put ``files`` at ``<twin dir>/splats/<run id>/`` and then write ``new_scene``, which names the splat's sha256,
-    under the twin's splat lock and only while the scene on disk is still the one the pipeline started from.
+    under the twin's scene lock and only while the scene on disk is still the one the pipeline started from.
 
     The scene is the record: a splat directory it does not name is never read (the renderer checks the sha256 the
     scene holds), so a crash between the two steps leaves an unused directory, never a splat in use without its
     record. On a refusal or failure the new directory is removed and the scene is as it was."""
-    from rplat.twin.scene import Scene, SceneError
+    from rplat.twin.scene import SceneError, check_scene, scene_lock
 
     tok = secrets.token_hex(4)
     root = twin_dir / "splats"
@@ -585,15 +597,11 @@ def promote(twin_dir: Path, scene_path: Path, expected_digest: str, new_scene: A
             p = staged / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(data)
-        with open(twin_dir / ".splat.lock", "a+") as lk:
-            fcntl.flock(lk, fcntl.LOCK_EX)
+        with scene_lock(scene_path):
             try:
-                now = Scene.load(scene_path).digest()
+                check_scene(scene_path, expected_digest)
             except SceneError as e:
-                raise SplatError(f"the twin's scene cannot be read: {e}") from None
-            if now != expected_digest:
-                raise SplatError("the twin's scene changed while the splat ran (it was "
-                                 f"{expected_digest[:12]}, it is {now[:12]}); run it again")
+                raise SplatError(f"the twin's scene changed while the splat ran, or cannot be read: {e}") from None
             if final.exists():
                 raise SplatError(f"{final} exists: run {run_id} was promoted already")
             os.rename(staged, final)

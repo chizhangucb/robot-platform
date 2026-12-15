@@ -28,7 +28,7 @@ from typing import Any
 import numpy as np
 
 __all__ = ["AlignError", "Alignment", "MIN_ANCHORS", "Similarity", "align_to_cameras", "umeyama", "rotation_angle_deg",
-           "DEFAULT_TOL_M", "DEFAULT_TOL_DEG", "MAX_TOL_M", "MAX_TOL_DEG"]
+           "check_tolerance", "DEFAULT_TOL_M", "DEFAULT_TOL_DEG", "MAX_TOL_M", "MAX_TOL_DEG"]
 
 MIN_ANCHORS = 3
 #: the smallest spread of anchor centres off their best line, as a share of their overall spread
@@ -151,7 +151,7 @@ def umeyama(src: Any, dst: Any) -> Similarity:
     return Similarity(scale, rot, mu_b - scale * rot @ mu_a)
 
 
-def _tol(x: Any, top: float, what: str) -> float:
+def check_tolerance(x: Any, top: float, what: str) -> float:
     if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, float, np.integer, np.floating)):
         raise AlignError(f"{what} must be a number, got {x!r}")
     f = float(x)
@@ -174,8 +174,8 @@ class Alignment:
     def __post_init__(self) -> None:
         if not isinstance(self.transform, Similarity):
             raise AlignError("transform must be a Similarity")
-        tm = _tol(self.tolerance_m, MAX_TOL_M, "position tolerance (m)")
-        td = _tol(self.tolerance_deg, MAX_TOL_DEG, "rotation tolerance (deg)")
+        tm = check_tolerance(self.tolerance_m, MAX_TOL_M, "position tolerance (m)")
+        td = check_tolerance(self.tolerance_deg, MAX_TOL_DEG, "rotation tolerance (deg)")
         object.__setattr__(self, "tolerance_m", tm)
         object.__setattr__(self, "tolerance_deg", td)
         pe, re_ = self.position_errors_m, self.rotation_errors_deg
@@ -239,8 +239,8 @@ def align_to_cameras(solver_poses: Mapping[str, tuple[Any, Any]], station_poses:
     ``solver_poses`` and ``station_poses`` map an anchor camera name to ``(centre (3,), rotation (3, 3))`` with the
     camera's axes as columns. Every station anchor must have a solver pose (a missing one is refused by name: the
     pose solver failed to register a calibrated camera, and an alignment that skips it is not checked against it)."""
-    tm = _tol(tolerance_m, MAX_TOL_M, "position tolerance (m)")
-    td = _tol(tolerance_deg, MAX_TOL_DEG, "rotation tolerance (deg)")
+    tm = check_tolerance(tolerance_m, MAX_TOL_M, "position tolerance (m)")
+    td = check_tolerance(tolerance_deg, MAX_TOL_DEG, "rotation tolerance (deg)")
     if not isinstance(station_poses, Mapping) or not station_poses:
         raise AlignError("no calibrated anchor cameras to align to")
     missing = sorted(set(station_poses) - set(solver_poses))

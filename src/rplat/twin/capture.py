@@ -360,14 +360,25 @@ def _read_once(root: Path, rel: str, what: str) -> bytes:
     if not isinstance(rel, str) or not rel or rel.startswith("/") or ".." in Path(rel).parts:
         raise CaptureError(f"{what}: file {rel!r} must be a plain path inside the capture")
     p = root / rel
-    if p.is_symlink() or not p.is_file():
+    # every part of the path, not just the last: a linked directory would read files from outside the bundle
+    cur = root
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise CaptureError(f"{what}: {rel} goes through a link ({cur.name}); a capture holds plain files only")
+    if not p.is_file():
         raise CaptureError(f"{what}: {rel} is missing (or not a plain file)")
-    return p.read_bytes()
+    try:
+        return p.read_bytes()
+    except OSError as e:
+        raise CaptureError(f"{what}: cannot read {rel}: {e}") from None
 
 
 def load_capture(path: str | Path) -> Capture:
     """Read and check a capture bundle (see the module doc). Every problem is refused by name."""
     root = Path(path)
+    if root.is_symlink() or not root.is_dir():
+        raise CaptureError(f"capture: {root} is not a directory (a link to one is refused too)")
     raw = _read_once(root, "capture.json", "capture")
     try:
         m = json.loads(raw.decode("utf-8"), parse_constant=lambda c: (_ for _ in ()).throw(
@@ -546,6 +557,8 @@ def sample_surfaces(prims: Sequence[Mapping[str, Any]], spacing: float = SAMPLE_
         size = np.asarray(p["size"], dtype=float)
         s = max(spacing, math.sqrt(_area(p["kind"], size) / cap))
         out.append(np.asarray(p["pos"]) + _surface_local(p["kind"], size, s) @ np.asarray(p["mat"]).T)
+    if not out:
+        raise CaptureError("the station has no visible parts to sample")
     return np.concatenate(out)
 
 

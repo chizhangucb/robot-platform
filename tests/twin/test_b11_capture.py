@@ -251,3 +251,52 @@ def test_a_distorted_or_mismatched_colmap_camera_is_refused(sim_capture, tmp_pat
         read_colmap_text(_colmap(cap, tmp_path / "a", model="SIMPLE_RADIAL"), cap)
     with pytest.raises(PoseError, match="does not match the frame"):
         read_colmap_text(_colmap(cap, tmp_path / "b", focal_scale=1.05), cap)
+
+
+# ---------------------------------------------------------------- self-check findings
+
+
+def test_a_linked_frames_directory_is_refused(sim_capture, tmp_path):
+    """Grok finding 1: a link anywhere on the path, not only the file itself, would read from outside the bundle."""
+    d = _copy(sim_capture, tmp_path)
+    outside = tmp_path / "outside"
+    shutil.move(str(d / "frames"), outside)
+    (d / "frames").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(CaptureError, match="link"):
+        load_capture(d)
+
+
+def test_a_linked_capture_directory_is_refused(sim_capture, tmp_path):
+    link = tmp_path / "cap_link"
+    link.symlink_to(sim_capture, target_is_directory=True)
+    with pytest.raises(CaptureError, match="link"):
+        load_capture(link)
+
+
+def test_an_unreadable_capture_is_a_refusal_not_a_crash(sim_capture, tmp_path):
+    """Grok finding 2: a read error is a CaptureError, so the pipeline refuses by name."""
+    import os
+
+    d = _copy(sim_capture, tmp_path)
+    os.chmod(d / "capture.json", 0)
+    try:
+        if os.access(d / "capture.json", os.R_OK):
+            pytest.skip("running as a user who reads everything")
+        with pytest.raises(CaptureError, match="cannot read"):
+            load_capture(d)
+    finally:
+        os.chmod(d / "capture.json", 0o644)
+
+
+def test_an_unreadable_colmap_file_is_a_pose_error(sim_capture, tmp_path):
+    """Same defect as Grok finding 2, in the COLMAP reader."""
+    cap = load_capture(sim_capture)
+    d = _colmap(cap, tmp_path / "m")
+    (d / "images.txt").write_bytes(b"\xff\xfe not utf-8")
+    with pytest.raises(PoseError, match="cannot read images.txt"):
+        read_colmap_text(d, cap)
+
+
+def test_sampling_no_parts_is_refused():
+    with pytest.raises(CaptureError, match="no visible parts"):
+        cp.sample_surfaces([])

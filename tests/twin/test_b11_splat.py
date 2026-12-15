@@ -184,3 +184,43 @@ def test_the_fake_trainer_refuses_points_no_view_sees():
     behind = np.array([[0, 0, 5.0]] * 10) + np.random.default_rng(0).normal(0, 0.01, (10, 3))
     with pytest.raises(sp.SplatError, match="seen"):
         sp.train_fake(imgs, np.zeros((2, 3)), rot, np.array([50.0, 50.0]), behind)
+
+
+# ---------------------------------------------------------------- self-check findings
+
+
+def test_gaussians_in_front_but_all_off_image_draw_the_background():
+    """Grok finding 3: none of them reaches the image, which crashed the compositor."""
+    from rplat.adapters.renderer.splat import rasterize
+
+    s = sp.Splat(np.array([[0.0, 0.0, 0.0]]), np.full((1, 3), 0.001), np.array([[1.0, 0, 0, 0]]), np.array([0.9]),
+                 np.array([[1.0, 0.0, 0.0]]))
+    # half width tan = tan(10 deg) * 16 / 12 = 0.235, the cull guard 1.3x that = 0.306: at 0.30 the Gaussian is in
+    # front of the lens and kept by the cull, but its few pixels fall right of the image
+    c = np.array([-0.30, 0.0, 1.0])
+    img = rasterize(s, c, np.eye(3), 20.0, 16, 12, (0.0, 0.0, 1.0))
+    assert np.allclose(img, [0.0, 0.0, 1.0])
+
+
+def test_a_job_that_cannot_write_train_json_leaves_no_splat(sim_capture, tmp_path, monkeypatch):
+    """Grok finding 4: both output files or neither."""
+    p, sha = _input(sim_capture, tmp_path)
+    out = tmp_path / "ckpt"
+    out.mkdir()
+    real = sp._write_whole
+
+    def full_on_second(path, data):
+        if path.name == "train.json":
+            raise OSError(28, "No space left on device")
+        real(path, data)
+
+    monkeypatch.setattr(sp, "_write_whole", full_on_second)
+    monkeypatch.setenv(CHECKPOINT_ENV, str(out))
+    assert sp.job_main(["train", "--input", str(p), "--sha256", sha, "--trainer", "fake"]) == 2
+    assert list(out.iterdir()) == []
+
+
+def test_an_unreadable_splat_file_is_a_splat_error(tmp_path):
+    """Same defect as Grok finding 2, in the splat reader: a read error is refused by name, not raised raw."""
+    with pytest.raises(sp.SplatError, match="cannot read"):
+        sp.read_ply(tmp_path)  # a directory: read_bytes raises IsADirectoryError

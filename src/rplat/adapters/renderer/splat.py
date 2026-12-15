@@ -78,6 +78,8 @@ def rasterize(splat: Any, center: Any, rotation: Any, fovy_deg: float, width: in
     rad = np.minimum(np.ceil(3.0 * np.sqrt(lam)), MAX_RADIUS).astype(int)
     good &= (u + rad >= 0) & (u - rad < width) & (v + rad >= 0) & (v - rad < height)
     sel = np.flatnonzero(good)
+    if sel.size == 0:  # everything in front of the lens misses the image
+        return img
     ia, ib, ic = cc[sel] / det[sel], -b[sel] / det[sel], a[sel] / det[sel]  # the conic (inverse covariance)
     pix_l, dep_l, alp_l, gid_l = [], [], [], []
     for rr in np.unique(rad[sel]):
