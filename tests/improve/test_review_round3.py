@@ -56,6 +56,23 @@ def first_episode(trained: Any) -> str:
     return training_view(datasets(trained.platform), trained.revised.revision).episodes[0].id
 
 
+def admin_of(meta: Any, workspace_id: str) -> str:
+    """A live person member holding the admin role in ``workspace_id`` (a licence decision names one, ADR 0016).
+    Same records as ``admin_of`` in tests/data/export_helpers.py, which this directory cannot import."""
+    from rplat.schema import Member, Role, Workspace
+    from rplat.schema.ids import derived_id
+
+    mem = derived_id("mem", workspace_id, "test-admin")
+    if meta.try_get(Member, mem) is None:
+        if meta.try_get(Workspace, workspace_id) is None:
+            meta.put(Workspace(id=workspace_id, workspace_id=workspace_id, name="test workspace"))
+        meta.put(Member(id=mem, workspace_id=workspace_id, kind="person", display_name="admin@example.com",
+                        login_subject="test-admin"))
+        meta.put(Role(id=derived_id("role", mem, "admin"), workspace_id=workspace_id, member_id=mem, name="admin",
+                      granted_by=mem))
+    return mem
+
+
 def write_rights(trained: Any, eid: str, source: str, value: str) -> None:
     """One rights write from another connection or index handle, as another process would make it. ``value`` is a
     restriction word for the meta copy (``""``: none) and a license for the index copy (its only rights label)."""
@@ -63,18 +80,10 @@ def write_rights(trained: Any, eid: str, source: str, value: str) -> None:
         other = trained.platform.meta.reopen()
         ep = other.get(Episode, eid)
         other.update(Episode, eid, rights=ep.rights.model_copy(update={"restrictions": (value,) if value else ()}))
-    else:  # the index copy is a person's decision (B12): here the local owner of this plain local home decides it
-        import os
-
-        was = os.environ.get("RPLAT_HOME")
-        os.environ["RPLAT_HOME"] = str(trained.platform.home)
-        try:
-            Index(trained.platform.home / "index").add_label(eid, "license", value)
-        finally:
-            if was is None:
-                os.environ.pop("RPLAT_HOME", None)
-            else:
-                os.environ["RPLAT_HOME"] = was
+    else:
+        index = Index(trained.platform.home / "index")
+        meta = trained.platform.meta.reopen()
+        index.add_label(eid, "license", value, member_id=admin_of(meta, index.episode(eid).workspace_id), meta=meta)
 
 
 def train(trained: Any, compute: Compute, **over: Any) -> Any:
