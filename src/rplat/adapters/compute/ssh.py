@@ -9,14 +9,22 @@ writes ``exit.json`` once, atomically, after the group is gone.
 There is no moment where anything of the job runs and nothing on the box names it, and no clock decides it:
 
 - the job directory is filled under a hidden name holding ``launch.pid`` (the launching shell) and only then renamed
-  into place; the process that becomes the supervisor writes its own pid to ``sup.pid`` before it execs
-  ``python3``, and the supervisor makes itself the leader of its own process group (``sup.pid`` names it too);
+  into place; the launching shell starts the process that becomes the supervisor and names it in ``sup.pid``
+  before the shell exits. That process runs nothing until ``sup.pid`` exists: if the launching shell is gone first,
+  it exits without running anything. The supervisor makes itself the leader of its own process group (``sup.pid``
+  names it);
 - the command's process is forked into that group and stays there until it has written ``child.pid`` (its own pid)
   and made its own session (process group ``child.pid``); it execs nothing if a ``cancel`` file is already there.
 
 So the job could still run, start or write while ``launch.pid`` (before ``sup.pid`` exists) or ``sup.pid`` runs, or
 process group ``sup.pid`` or ``child.pid`` has a member; once none does, nothing of it runs. ``exit.json``, written by
 the supervisor after the command's group is gone, is the job's own final record.
+
+``submit`` does not wait for the supervisor (no time window decides anything). The job id is chosen here before the
+launch, so a submit whose ssh call fails or times out raises ``SubmitUnknown`` naming it: the job may have started,
+and ``status`` tells. A job whose directory never appeared is settled by a marker: ``status`` creates the hidden
+launch directory itself (``mkdir`` is atomic), so a launch still on its way fails instead of starting, and the job
+is failed as never started.
 
 - ``status`` reads ``exit.json``. With no ``exit.json`` and nothing of the job running (the box rebooted, someone
   killed the supervisor and the command is gone too), the job is failed and ``dropped``: the box lost it, the
@@ -42,10 +50,11 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
-from rplat.adapters.compute._paid import Resource, checkpoint_names
+from rplat.adapters.compute._paid import Resource, SubmitUnknown, checkpoint_names
 from rplat.slots import Compute, CostEstimate, JobSpec, JobStatus, OverBudget, register
 
 GRACE_S = 2.0
@@ -252,19 +261,29 @@ class SSHCompute(Compute):
                 for name in checkpoint_names(Path(resume_from)):
                     add(f"checkpoints/{name}", (Path(resume_from) / name).read_bytes())
         rest = " ".join(shlex.quote(a) for a in (repr(float(ms)), "--", *job.command))
-        hidden = f"{self._base()}/.{jid}"
-        # The launching shell names itself (launch.pid) before the directory is visible; the process that becomes the
-        # supervisor names itself (sup.pid) before it execs python3.
-        sup = "echo $$ > .sup.pid && mv -f .sup.pid sup.pid && exec python3 sup.py \"$@\""
-        script = (f"umask 077\nmkdir -p {hidden}/checkpoints\ncd {hidden}\necho $$ > launch.pid\ntar -xf -\n"
-                  f"mv {hidden} {d}\ncd {d}\n"
-                  f"nohup sh -c {shlex.quote(sup)} rplat-sup \"$PWD\" {rest} >/dev/null 2>&1 </dev/null &\n"
-                  "i=0\nwhile [ ! -f sup.pid ] && [ ! -f exit.json ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); "
-                  "done\n[ -f sup.pid ] || [ -f exit.json ]\n")
-        self._call(script, buf.getvalue(), "submit")
-        with self._lock:
+        hidden = self._hidden(jid)
+        # The launching shell names itself (launch.pid) before the directory is visible, starts the process that
+        # becomes the supervisor and names it (sup.pid, the same pid after exec) before it exits. That process runs
+        # nothing until sup.pid exists; with the launching shell gone first it exits. mkdir (not -p) of the hidden
+        # directory fails when status already marked the job never started.
+        sup = ('L=$1; shift; while [ ! -f sup.pid ]; do kill -0 "$L" 2>/dev/null || [ -f sup.pid ] || exit 0; '
+               'sleep 0.01; done; exec python3 sup.py "$@"')
+        script = (f"umask 077\nmkdir -p {self._base()}\nmkdir {hidden}\ncd {hidden}\necho $$ > launch.pid\n"
+                  f"mkdir checkpoints\ntar -xf -\nmv {hidden} {d}\ncd {d}\n"
+                  f"nohup sh -c {shlex.quote(sup)} rplat-sup $$ \"$PWD\" {rest} >/dev/null 2>&1 </dev/null &\n"
+                  "echo $! > .launched\nmv -f .launched sup.pid\n")
+        with self._lock:  # known before the call: a submit whose answer is lost is still followed by its id
             self._jobs[jid] = job
+        try:
+            self._call(script, buf.getvalue(), "submit")
+        except Exception as e:  # noqa: BLE001 - the launch may have happened: status tells
+            raise SubmitUnknown(f"ssh {self.host} submit of {jid}: the outcome is unknown ({type(e).__name__}: "
+                                f"{e}); status tells whether it started", job_id=jid) from e
         return jid
+
+    def _hidden(self, job_id: str) -> str:
+        self._dir(job_id)
+        return f"{self._base()}/.{job_id}"
 
     def _known(self, job_id: str) -> None:
         with self._lock:
@@ -276,8 +295,18 @@ class SSHCompute(Compute):
         checked first and exit.json after: the supervisor writes exit.json before it exits, so a supervisor found
         gone has either written it (read next) or lost the job. A command still running without its supervisor is
         running (it still uses the box), never dropped: a resume beside it would run two copies."""
-        d = self._dir(job_id)
-        out = self._call(f"cd {d}\n{_ALIVE}if [ -f exit.json ]; then echo EXIT; cat exit.json; "
+        d, h = self._dir(job_id), self._hidden(job_id)
+        # No job directory: the launch is under way (the hidden directory and its launching shell exist), or it never
+        # got that far. Then the hidden directory is created here with a ``void`` marker, so a launch still on its
+        # way fails at its own mkdir: never started, for good. A directory renamed into place meanwhile is read.
+        never = (f"if [ ! -d {d} ]; then\n"
+                 f"  if mkdir -p {self._base()} && mkdir {h} 2>/dev/null; then : > {h}/void; fi\n"
+                 f"  if [ ! -d {d} ]; then\n"
+                 f"    if [ -f {h}/void ]; then echo NEVER; exit 0; fi\n"
+                 f"    if [ -f {h}/launch.pid ] && ! kill -0 \"$(cat {h}/launch.pid)\" 2>/dev/null; then echo NEVER; "
+                 "exit 0; fi\n"
+                 "    echo LAUNCHING; exit 0\n  fi\nfi\n")
+        out = self._call(f"{never}cd {d}\n{_ALIVE}if [ -f exit.json ]; then echo EXIT; cat exit.json; "
                          "elif [ $alive = 1 ]; then echo RUNNING; elif [ $alive = 2 ]; then echo ORPHAN; "
                          "else echo GONE; fi\n", what="status").decode(errors="replace")
         head, _, rest = out.partition("\n")
@@ -297,6 +326,11 @@ class SSHCompute(Compute):
                 return {"state": "succeeded", "detail": "exit status 0", "dropped": False}
             return {"state": "failed", "detail": (f"killed by signal {-rc}" if rc < 0 else f"exit status {rc}"),
                     "dropped": False}
+        if head == "NEVER":
+            return {"state": "failed", "detail": f"never started on {self.host}: its launch did not get as far as "
+                                                  "its job directory", "dropped": False}
+        if head == "LAUNCHING":
+            return {"state": "running", "detail": f"being launched on {self.host}", "dropped": False}
         if head == "RUNNING":
             return {"state": "running", "detail": f"running on {self.host}", "dropped": False}
         if head == "ORPHAN":
@@ -356,6 +390,23 @@ class SSHCompute(Compute):
     def terminate(self, resource_id: str) -> None:
         d = self._dir(resource_id)
         self._call(f"[ -d {d} ] || exit 0\ncd {d}\n{_STOP}", what="terminate")
+
+    def halt(self, job_id: str, timeout_s: float) -> bool:
+        """Stop the job's command and keep its files on the box. True once the box shows nothing of it runs (its
+        supervisor's exit.json, or no process of it left); False if not within ``timeout_s``. Any process can halt
+        any job directory on the box (a sweep stops a dead runner's job)."""
+        d = self._dir(job_id)
+        end = time.monotonic() + max(0.0, float(timeout_s))
+        asked = None
+        while True:
+            if asked is None or time.monotonic() - asked >= 1.0:  # asked again while it runs: a stop can be missed
+                self._call(f"[ -d {d} ] || exit 0\ncd {d}\n{_STOP}", what="halt")
+                asked = time.monotonic()
+            if self._probe(job_id)["state"] != "running":
+                return True
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.1)
 
     def dropped(self, job_id: str) -> bool:
         self._known(job_id)

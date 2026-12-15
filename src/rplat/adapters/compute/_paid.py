@@ -20,6 +20,11 @@ refused by the runner, never run untracked.
   ``dest`` (a local directory) and return their names. Called while the job runs (the mirror) and once after. A
   pull that cannot copy every finished file the job wrote raises (``CheckpointsUnmirrored`` when it can say which
   files, or that the machine holding them is gone); it never returns less as if that were all.
+- ``halt(job_id, timeout_s) -> bool`` (optional): stop the job's command and keep its checkpoints on the machine for
+  one last pull (the machine may still bill: ``terminate`` stops that). True only once the adapter has proof nothing
+  of the job runs any more (so nothing writes after the pull); False when it has none within ``timeout_s``. Works
+  from any process, not only the one that submitted the job (a sweep stops a dead runner's job this way). Without
+  it a sweep must terminate first and pull after, and what that pull cannot get is recorded lost.
 
 An adapter that cannot mirror at all (``mirrors`` is False, say a cloud job service with no storage to mirror to) is run with its
 mirror off: nothing is promised, so nothing is resumed.
@@ -87,6 +92,18 @@ class CheckpointsUnmirrored(RuntimeError):
         super().__init__(message)
         self.names = None if names is None else sorted(names)
         self.gone = bool(gone)
+
+
+class SubmitUnknown(RuntimeError):
+    """``submit`` (or ``submit_resumable``) cannot say whether the job started (its answer was lost, it timed out).
+
+    ``job_id``: the id the job has if it started, when the adapter chose it before asking (None: it cannot name it).
+    The runner then follows that id like any submitted job until the adapter confirms how it ended (or that it never
+    started); a job it cannot name keeps its attempt open (no end, its estimate outstanding)."""
+
+    def __init__(self, message: str, job_id: str | None = None):
+        super().__init__(message)
+        self.job_id = job_id
 
 
 def tracking_problems(adapter: object) -> list[str]:

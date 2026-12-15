@@ -43,8 +43,9 @@ Data shape
   any target names it, when its attempt ended, when its runner is gone, or when its attempt is past its cap plus
   ``STALE_S`` with no end (it bills past what was admitted). While an attempt (of any target) is claimed and not yet
   named (its runner is inside ``submit``), a resource no attempt names that started after the claim is in flight,
-  not a leftover. Before a sweep stops the machine of an attempt that has no end, it mirrors that machine's
-  checkpoints; what it cannot mirror is journaled and alerted as lost. Each leftover raises one ``compute_leftover``
+  not a leftover. Before a sweep terminates the machine of an attempt that has no end, it stops the job first
+  (the adapter's ``halt``, so nothing is written after the last pull) and then mirrors that machine's checkpoints,
+  pulling again while the attempt's cap has room; what it cannot mirror then is journaled and alerted as lost. Each leftover raises one ``compute_leftover``
   alert (severity error, a derived id per resource, so it is raised once). Once the provider says an attempt's
   resources stopped, its actual is recorded at what the provider charged. Recording an actual is idempotent:
   whoever records it first (the runner or a sweep) wins, and the other keeps that one.
@@ -54,6 +55,10 @@ Data shape
   With that proof a sweep closes a claim the runner never submitted, settles an attempt once the provider says its
   resources stopped, and gives a run whose attempts all ended and settled its end: the last attempt's state
   (succeeded or cancelled when its checkpoints were all mirrored, else failed).
+- **A submit whose outcome is unknown** (it failed other than by refusing) is never called failed. When the adapter
+  names the job anyway (``SubmitUnknown.job_id``) the attempt follows that job like any other, until the adapter says
+  how it ended or that it never started. When it cannot name it, the attempt is journaled with ``submit_unknown`` and
+  gets no end: its estimate stays outstanding, the run gets no end and cannot be resumed, and an alert is raised.
 
 Money: an attempt is admitted at its adapter's estimate for the whole cap, rounded up to the cent, and the adapter
 is given that amount as the job's ``max_cost_usd``, so the job cannot charge more than the ledger admitted. An
@@ -64,7 +69,8 @@ counts against the cap) until a sweep records the actual. Retries happen only fo
 Checkpoints are never lost silently. After the job ends its checkpoints are pulled once more before its machine is
 stopped. If that pull fails, the machine is kept (alerted) and the pull tried again, but only while the attempt is
 inside its cap: its time cap counted from submit and what the provider says it charged, each less the time a
-teardown takes. At the cap, or when the adapter says the machine is already gone, the cap wins: the machine is
+teardown takes. Every pull gets a deadline from what the cap leaves: a pull still going at it is abandoned and the
+machine stopped. At the cap, or when the adapter says the machine is already gone, the cap wins: the machine is
 stopped, the files lost are journaled (``attempt_end.lost``) and alerted by name (or said to be unknown when the
 adapter cannot name them), the run ends ``failed`` (never ``succeeded``) and ``rplat jobs run`` exits 1. A teardown
 asks the provider again, while it still lists a resource billing, until ``teardown_s`` passes.
@@ -102,6 +108,7 @@ CLOCK_SLACK_S = 5.0
 STALE_S = 120.0  # an attempt this long past its cap with no end: the process that ran it is gone
 TEARDOWN_S = 30.0  # how long teardown waits for the provider to say a resource stopped
 ASK_AGAIN_S = 0.5  # while the provider still lists a terminated resource billing, ask it again this often
+MIRROR_RETRY_S = 1.0  # a sweep pulls a stopped job's checkpoints again this often while its cap has room
 STATUS_FAILURES = 20  # status reads that may fail in a row before the attempt is stopped
 MEASURED_RUNS = 5
 CENT = Decimal("0.01")
@@ -508,13 +515,59 @@ def _mirror_key(workspace_id: str, run_id: str, sha: str) -> str:
     return f"jobs/{workspace_id}/{run_id}/mirror/{sha}"
 
 
+class PullTimedOut(RuntimeError):
+    """A pull did not finish in the time its cap left. Which files it would have copied cannot be told."""
+
+
+def _pull_within(adapter: Any, job_id: str, dest: str, timeout_s: float | None) -> list[str]:
+    """``adapter.pull_checkpoints(job_id, dest)``, given at most ``timeout_s`` (None: no limit). A pull still going
+    at its deadline is left to finish on its own into a directory of its own, which it removes; nothing it copies
+    late is used, and ``PullTimedOut`` is raised."""
+    import threading
+
+    if timeout_s is None:
+        return list(adapter.pull_checkpoints(job_id, dest))
+    if timeout_s <= 0:
+        raise PullTimedOut("no time left before the cap for a pull")
+    own = tempfile.mkdtemp(prefix="rplat-pull-")
+    lock, box = threading.Lock(), {"done": False, "late": False}
+
+    def pull() -> None:
+        try:
+            box["names"] = list(adapter.pull_checkpoints(job_id, own))
+        except BaseException as e:  # noqa: BLE001 - handed to the caller
+            box["error"] = e
+        finally:
+            with lock:
+                box["done"] = True
+                late = box["late"]
+            if late:
+                shutil.rmtree(own, ignore_errors=True)
+
+    t = threading.Thread(target=pull, name=f"rplat-pull-{job_id}", daemon=True)
+    t.start()
+    t.join(timeout_s)
+    with lock:
+        if not box["done"]:
+            box["late"] = True
+            raise PullTimedOut(f"the pull did not finish in the {timeout_s:.1f} s its cap left")
+    try:
+        if "error" in box:
+            raise box["error"]
+        for name in box["names"]:
+            shutil.move(str(Path(own) / name), str(Path(dest) / name))
+        return box["names"]
+    finally:
+        shutil.rmtree(own, ignore_errors=True)
+
+
 def _mirror_pull(platform: Any, adapter: Any, job_id: str, workspace_id: str, run_id: str, attempt: int,
-                 known: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Pull the job's finished checkpoint files and put the new or changed ones in the blob store. Returns the
-    files that changed (also merged into ``known``); the caller journals them."""
+                 known: dict[str, dict[str, Any]], timeout_s: float | None = None) -> dict[str, dict[str, Any]]:
+    """Pull the job's finished checkpoint files (within ``timeout_s``) and put the new or changed ones in the blob
+    store. Returns the files that changed (also merged into ``known``); the caller journals them."""
     changed: dict[str, dict[str, Any]] = {}
     with tempfile.TemporaryDirectory(prefix="rplat-mirror-") as tmp:
-        for name in adapter.pull_checkpoints(job_id, tmp):
+        for name in _pull_within(adapter, job_id, tmp, timeout_s):
             data = (Path(tmp) / name).read_bytes()
             sha = hashlib.sha256(data).hexdigest()
             if known.get(name, {}).get("sha256") == sha:
@@ -590,7 +643,7 @@ def _lost_text(a: Attempt) -> str:
 @dataclass
 class RunResult:
     run_id: str
-    state: str  # succeeded, failed, cancelled, waiting_approval, refused
+    state: str  # succeeded, failed, cancelled, waiting_approval, refused, unknown (a submit that may have run)
     reason: str
     attempts: list[Attempt]
     mirrored: list[str]
@@ -789,6 +842,10 @@ def run_job(platform: Any, *, target: str, name: str, command: Sequence[str], ma
                          before_attempt=before_attempt, poll_s=poll_s, mirror_every_s=mirror_every_s,
                          teardown_s=teardown_s, round_seq=round_seq)
         attempts.append(a)
+        if a.state == "unknown":  # it may run: no end until it is known (a sweep, or a person, settles it)
+            sweep(platform, target, adapter=adapter, workspace_id=workspace_id)
+            return RunResult(run_id, "unknown", f"attempt {n}: {a.detail}; the run has no end and cannot be resumed "
+                             "until that is known", attempts, sorted(known), None, expected)
         left = f"; its resources {a.leftovers} still bill (a leftover alert is raised)" if a.leftovers else ""
         if a.teardown_unconfirmed:
             left += (f"; its teardown is unconfirmed ({a.teardown_unconfirmed}): its estimate stays outstanding and "
@@ -833,7 +890,14 @@ def _one_attempt(platform: Any, adapter: Any, spec: Any, est: Estimate, row: Any
                  mirror_on: bool, before_attempt: Callable[[Any, int], None] | None, poll_s: float,
                  mirror_every_s: float, teardown_s: float, round_seq: int = -1) -> Attempt:
     """Submit, follow (mirroring), end, tear down, record the actual. Never raises for the job's own failure; an
-    interrupt still tears the job down and records it, then propagates."""
+    interrupt still tears the job down and records it, then propagates.
+
+    A submit that fails other than by refusing (the slot's ``OverBudget`` or ``ValueError``) may have started the
+    job. When the adapter names the job anyway (``SubmitUnknown.job_id``) it is followed like any other until the
+    adapter says how it ended or that it never started. When it cannot, the attempt is journaled with
+    ``submit_unknown`` and no end: its estimate stays outstanding, the run gets no end and cannot be resumed, and a
+    leftover alert is raised (the provider's list shows any machine it started as a leftover no attempt names)."""
+    from rplat.adapters.compute._paid import SubmitUnknown
     from rplat.slots import OverBudget
 
     meta = platform.meta
@@ -850,36 +914,51 @@ def _one_attempt(platform: Any, adapter: Any, spec: Any, est: Estimate, row: Any
         if before_attempt is not None:
             before_attempt(adapter, n)
         submitted_at = time.time()  # the cap runs from here: provisioning bills too
+        cap = _Cap(submitted_at + float(spec.max_seconds), est.amount)
+        unknown: dict[str, Any] = {}
         try:
             a.job_id = adapter.submit_resumable(spec_n, seed if known else None) if mirror_on \
                 else adapter.submit(spec_n)
         except (OverBudget, ValueError) as e:  # refused before anything started (the slot's contract)
             return _refused(a, f"{type(e).__name__}: {e}", meta=meta, ledger=ledger, workspace_id=workspace_id,
                             run_id=run_id, member_id=member_id)
-        except BaseException as e:  # unknown: something may have started; the estimate stays outstanding
-            a.state, a.detail = "failed", f"submit failed: {type(e).__name__}: {e}"
-            append(meta, workspace_id, run_id, "attempt", attempt=n, job_id=None, estimate_id=row.id,
-                   max_cost_usd=str(est.amount), max_seconds=float(spec.max_seconds), submitted_at=submitted_at,
-                   started_at=time.time(), resumed_from={})
-            _end_attempt(meta, workspace_id, run_id, n, state="failed", detail=a.detail[:1000], dropped=False,
-                         cost_usd=0.0, seconds=0.0)
+        except BaseException as e:  # unknown: it may have started; never called failed until that is known
+            named = e.job_id if isinstance(e, SubmitUnknown) and isinstance(e.job_id, str) and e.job_id else None
+            unknown = {"submit_unknown": f"{type(e).__name__}: {e}"[:1000]}
+            if named is None:
+                a.state, a.detail = "unknown", (f"submit outcome unknown: {type(e).__name__}: {e}; the job may have "
+                                                "started and cannot be named")
+                append(meta, workspace_id, run_id, "attempt", attempt=n, job_id=None, estimate_id=row.id,
+                       max_cost_usd=str(est.amount), max_seconds=float(spec.max_seconds), submitted_at=submitted_at,
+                       started_at=time.time(), resumed_from={}, **unknown)
+                _alert_problem(meta, workspace_id, run_id, n, a.detail + "; its estimate stays outstanding, and a "
+                               "machine it started shows as a leftover no attempt names", lead="submit outcome unknown")
+                if not isinstance(e, Exception):
+                    raise
+                return a
+            a.job_id = named  # followed like any submitted job: the adapter says how it ended, or that it never ran
             if not isinstance(e, Exception):
+                append(meta, workspace_id, run_id, "attempt", attempt=n, job_id=a.job_id, estimate_id=row.id,
+                       max_cost_usd=str(est.amount), max_seconds=float(spec.max_seconds), submitted_at=submitted_at,
+                       started_at=time.time(), resumed_from={k: known[k]["sha256"] for k in sorted(known)},
+                       **unknown)
                 raise
-            return a
         t0 = time.time()
         append(meta, workspace_id, run_id, "attempt", attempt=n, job_id=a.job_id, estimate_id=row.id,
                max_cost_usd=str(est.amount), max_seconds=float(spec.max_seconds), submitted_at=submitted_at,
-               started_at=t0, resumed_from={k: known[k]["sha256"] for k in sorted(known)})
+               started_at=t0, resumed_from={k: known[k]["sha256"] for k in sorted(known)}, **unknown)
         st = _follow(platform, adapter, a, spec, workspace_id=workspace_id, run_id=run_id, known=known,
-                     mirror_on=mirror_on, poll_s=poll_s, mirror_every_s=mirror_every_s)
+                     mirror_on=mirror_on, poll_s=poll_s, mirror_every_s=mirror_every_s, cap=cap,
+                     margin_s=teardown_s + mirror_every_s)
         _finish(platform, adapter, a, st, t0, workspace_id=workspace_id, run_id=run_id, member_id=member_id,
-                ledger=ledger, known=known, mirror_on=mirror_on, teardown_s=teardown_s,
-                cap=_Cap(submitted_at + float(spec.max_seconds), est.amount), mirror_every_s=mirror_every_s)
+                ledger=ledger, known=known, mirror_on=mirror_on, teardown_s=teardown_s, cap=cap,
+                mirror_every_s=mirror_every_s)
         return a
     except BaseException as e:
         if a.job_id is not None and a.state == "running":
             _interrupted(platform, adapter, a, e, workspace_id=workspace_id, run_id=run_id, member_id=member_id,
-                         ledger=ledger, known=known, mirror_on=mirror_on, teardown_s=teardown_s, round_seq=round_seq)
+                         ledger=ledger, known=known, mirror_on=mirror_on, teardown_s=teardown_s, round_seq=round_seq,
+                         cap=cap, margin_s=teardown_s + mirror_every_s)
         raise
     finally:
         shutil.rmtree(seed, ignore_errors=True)
@@ -899,10 +978,17 @@ def _refused(a: Attempt, why: str, *, meta: Any, ledger: Ledger, workspace_id: s
 
 
 def _follow(platform: Any, adapter: Any, a: Attempt, spec: Any, *, workspace_id: str, run_id: str,
-            known: dict[str, dict[str, Any]], mirror_on: bool, poll_s: float, mirror_every_s: float) -> Any:
+            known: dict[str, dict[str, Any]], mirror_on: bool, poll_s: float, mirror_every_s: float, cap: _Cap,
+            margin_s: float) -> Any:
     """Poll the job to its end, mirroring checkpoints as it goes. Past its cap plus slack, or after
     ``STATUS_FAILURES`` unreadable statuses in a row, the job is cancelled. The last pull, after the job ended, is
-    kept on ``a`` (``unmirrored``, ``lost``, ``machine_gone``)."""
+    kept on ``a`` (``unmirrored``, ``lost``, ``machine_gone``). Every pull gets a deadline: while the job runs, what
+    its time cap leaves (at least ``margin_s``); after it stopped, what its cap leaves (``_last_pull_s``)."""
+
+    def last() -> tuple[str, list[str] | None, bool]:
+        return _mirror_now(platform, adapter, a, workspace_id, run_id, known,
+                           _last_pull_s(adapter, a.job_id, cap, margin_s))
+
     from rplat.slots import JobStatus
 
     deadline = time.monotonic() + float(spec.max_seconds) + STALE_S
@@ -920,14 +1006,14 @@ def _follow(platform: Any, adapter: Any, a: Attempt, spec: Any, *, workspace_id:
                                f"status could not be read {failures} times: {e}; cancelled"
                                + ("" if said else " (the cancel failed too)"))
                 if mirror_on:
-                    a.unmirrored, a.lost, a.machine_gone = _mirror_now(platform, adapter, a, workspace_id, run_id,
-                                                                       known)
+                    a.unmirrored, a.lost, a.machine_gone = last()
                 return st
-        if mirror_on and (st is None or st.done or time.monotonic() - last_mirror >= mirror_every_s):
+        if mirror_on and st is not None and st.done:
+            a.unmirrored, a.lost, a.machine_gone = last()  # the last pull, after the job ended
+        elif mirror_on and (st is None or time.monotonic() - last_mirror >= mirror_every_s):
             last_mirror = time.monotonic()
-            pulled = _mirror_now(platform, adapter, a, workspace_id, run_id, known)
-            if st is not None and st.done:
-                a.unmirrored, a.lost, a.machine_gone = pulled  # the last pull, after the job ended
+            _mirror_now(platform, adapter, a, workspace_id, run_id, known,
+                        max(cap.until - time.time() - margin_s, margin_s))
         if st is not None and st.done:
             return st
         if time.monotonic() > deadline:
@@ -936,7 +1022,7 @@ def _follow(platform: Any, adapter: Any, a: Attempt, spec: Any, *, workspace_id:
                            f"still running past its cap plus {STALE_S:g} s: cancelled"
                            + (f" ({said.detail})" if said else " (the cancel failed)"))
             if mirror_on:
-                a.unmirrored, a.lost, a.machine_gone = _mirror_now(platform, adapter, a, workspace_id, run_id, known)
+                a.unmirrored, a.lost, a.machine_gone = last()
             return st
         time.sleep(poll_s)
 
@@ -949,12 +1035,12 @@ def _try_cancel(adapter: Any, job_id: str) -> Any:
 
 
 def _mirror_now(platform: Any, adapter: Any, a: Attempt, workspace_id: str, run_id: str,
-                known: dict[str, dict[str, Any]]) -> tuple[str, list[str] | None, bool]:
-    """Pull and journal the job's checkpoints. Returns (why the pull failed, or ``""``; the files it says are lost,
-    None when it cannot tell; whether it says the machine holding them is gone). A failure is journaled as
-    ``mirror_failed``."""
+                known: dict[str, dict[str, Any]], timeout_s: float | None = None) -> tuple[str, list[str] | None, bool]:
+    """Pull (within ``timeout_s``) and journal the job's checkpoints. Returns (why the pull failed, or ``""``; the
+    files it says are lost, None when it cannot tell; whether it says the machine holding them is gone). A failure
+    is journaled as ``mirror_failed``."""
     try:
-        changed = _mirror_pull(platform, adapter, a.job_id, workspace_id, run_id, a.number, known)
+        changed = _mirror_pull(platform, adapter, a.job_id, workspace_id, run_id, a.number, known, timeout_s)
     except Exception as e:  # noqa: BLE001 - a pull from a lost machine fails; what was mirrored before stays
         why = f"{type(e).__name__}: {e}"[:500]
         names = getattr(e, "names", None)
@@ -976,25 +1062,40 @@ class _Cap:
     usd: Decimal
 
 
-def _cap_near(adapter: Any, a: Attempt, cap: _Cap, margin_s: float) -> str:
-    """Why keeping the attempt's machine one more round could pass its cap (``""``: it cannot). Checked against the
-    clock and against what the provider says the job's resources charged so far, each with ``margin_s`` (a teardown
-    and one round) to spare. What cannot be told is near (the cap comes first)."""
+def _room(adapter: Any, job_id: str, cap: _Cap, margin_s: float) -> tuple[float, str, bool]:
+    """How many seconds the job's machine can still be kept (a pull, a wait) and leave ``margin_s`` (a teardown and
+    one round) inside its cap: its time cap counted from submit, and at what the provider says its resources bill,
+    the money admitted. Returns (seconds, why there are none, whether anything of it still bills). What cannot be
+    told has none and counts as billing (the cap comes first)."""
     now = time.time()
-    if now + margin_s >= cap.until:
-        return f"its time cap ends in {max(0.0, cap.until - now):.1f} s, within the {margin_s:g} s a teardown needs"
     try:
-        mine = [r for r in adapter.resources() if r.job_id == a.job_id]
+        mine = [r for r in adapter.resources() if r.job_id == job_id]
     except Exception as e:  # noqa: BLE001
-        return f"what it charges cannot be checked (the provider's resources could not be read: {type(e).__name__})"
+        return 0.0, (f"what it charges cannot be checked (the provider's resources could not be read: "
+                     f"{type(e).__name__})"), True
     unknown = [r.id for r in mine if not r.cost_known]
     if unknown:
-        return f"what {unknown} charges cannot be told"
+        return 0.0, f"what {unknown} charges cannot be told", True
+    billing = any(r.billing for r in mine)
+    left = cap.until - now - margin_s
+    if left <= 0:
+        return 0.0, (f"its time cap ends in {max(0.0, cap.until - now):.1f} s, within the {margin_s:g} s a teardown "
+                     "needs"), billing
     spent = sum(r.cost_usd for r in mine)
     rate = sum(r.usd_per_hour for r in mine if r.billing)
-    if spent + rate * margin_s / 3600.0 >= float(cap.usd):
-        return f"it has charged {spent:.4f} USD of the {cap.usd} admitted, too close to keep it {margin_s:g} s more"
-    return ""
+    if spent > float(cap.usd) or (rate > 0 and spent + rate * margin_s / 3600.0 >= float(cap.usd)):
+        return 0.0, (f"it has charged {spent:.4f} USD of the {cap.usd} admitted, too close to keep it {margin_s:g} s "
+                     "more"), billing
+    if rate > 0:
+        left = min(left, (float(cap.usd) - spent) / rate * 3600.0 - margin_s)
+    return max(0.0, left), ("" if left > 0 else f"the {cap.usd} admitted runs out within {margin_s:g} s"), billing
+
+
+def _last_pull_s(adapter: Any, job_id: str, cap: _Cap, margin_s: float) -> float:
+    """The time one pull after the job stopped may take: what its cap leaves while anything of it bills; while
+    nothing does, the pull costs nothing, so at least ``margin_s`` even at the cap."""
+    room, _, billing = _room(adapter, job_id, cap, margin_s)
+    return room if billing else max(room, margin_s)
 
 
 def _keep_for_mirror(platform: Any, adapter: Any, a: Attempt, *, workspace_id: str, run_id: str,
@@ -1005,8 +1106,8 @@ def _keep_for_mirror(platform: Any, adapter: Any, a: Attempt, *, workspace_id: s
     alerted = False
     margin = teardown_s + mirror_every_s
     while a.unmirrored and not a.machine_gone:
-        near = _cap_near(adapter, a, cap, margin)
-        if near:
+        room, near, _ = _room(adapter, a.job_id, cap, margin)
+        if room <= 0:
             a.unmirrored += f"; kept no longer: {near}"
             return
         if not alerted:
@@ -1014,8 +1115,12 @@ def _keep_for_mirror(platform: Any, adapter: Any, a: Attempt, *, workspace_id: s
                            f"the last pull after the job ended failed ({a.unmirrored}); its machine is kept and the "
                            f"pull tried again until its cap", lead="its checkpoints are not mirrored yet")
             alerted = True
-        time.sleep(mirror_every_s)
-        a.unmirrored, a.lost, a.machine_gone = _mirror_now(platform, adapter, a, workspace_id, run_id, known)
+        time.sleep(min(mirror_every_s, room))
+        room, near, _ = _room(adapter, a.job_id, cap, margin)  # the pull gets only what is left: it may be slow
+        if room <= 0:
+            a.unmirrored += f"; kept no longer: {near}"
+            return
+        a.unmirrored, a.lost, a.machine_gone = _mirror_now(platform, adapter, a, workspace_id, run_id, known, room)
 
 
 def _teardown(adapter: Any, job_id: str, teardown_s: float) -> tuple[list[Any], list[Any], str]:
@@ -1127,7 +1232,7 @@ def _settle(platform: Any, adapter: Any, a: Attempt, reported_usd: float, *, wor
 
 def _interrupted(platform: Any, adapter: Any, a: Attempt, e: BaseException, *, workspace_id: str, run_id: str,
                  member_id: str, ledger: Ledger, known: dict[str, dict[str, Any]], mirror_on: bool,
-                 teardown_s: float, round_seq: int = -1) -> None:
+                 teardown_s: float, cap: _Cap, margin_s: float, round_seq: int = -1) -> None:
     """The runner was interrupted mid-attempt: stop the job, mirror what is there (once: nobody will follow a kept
     machine, so what that pull misses is recorded as lost), end and settle it."""
     try:
@@ -1137,7 +1242,8 @@ def _interrupted(platform: Any, adapter: Any, a: Attempt, e: BaseException, *, w
         cost = 0.0
     try:
         if mirror_on:
-            a.unmirrored, a.lost, a.machine_gone = _mirror_now(platform, adapter, a, workspace_id, run_id, known)
+            a.unmirrored, a.lost, a.machine_gone = _mirror_now(platform, adapter, a, workspace_id, run_id, known,
+                                                               _last_pull_s(adapter, a.job_id, cap, margin_s))
         a.state, a.detail = "cancelled", f"the runner was interrupted: {type(e).__name__}: {e}"[:500]
         fields: dict[str, Any] = dict(state="cancelled", detail=a.detail, dropped=False, cost_usd=cost, seconds=0.0)
         if a.unmirrored:
@@ -1333,7 +1439,7 @@ def sweep(platform: Any, target: str, *, adapter: Any = None, workspace_id: str 
                               "workspace_id": ws})
         if terminate:
             if unended is not None and (unended[0].head or {}).get("mirror"):
-                _mirror_before_stop(platform, adapter, unended[0], unended[1], rep)
+                _stop_then_pull(platform, adapter, unended[0], unended[1], r.id, rep, teardown_s)
             try:
                 adapter.terminate(r.id)
                 asked.append(r.id)
@@ -1364,32 +1470,96 @@ def sweep(platform: Any, target: str, *, adapter: Any = None, workspace_id: str 
     return rep
 
 
-def _mirror_before_stop(platform: Any, adapter: Any, j: Journal, a: Mapping[str, Any], rep: SweepReport) -> None:
-    """Before a sweep stops the machine of an attempt that has no end (its runner is gone, or it bills past its cap),
-    mirror its checkpoints into the run's mirror. What cannot be mirrored is lost with the machine: journaled and
-    alerted, never silent."""
-    meta, n = platform.meta, a["attempt"]
+def _attempt_cap(a: Mapping[str, Any]) -> _Cap:
+    """An attempt's cap from its journal entry: its time cap counted from submit, and the amount admitted (what
+    cannot be read admits nothing)."""
+    try:
+        usd = Decimal(str(a.get("max_cost_usd")))
+        if not usd.is_finite():
+            raise ValueError
+    except (ValueError, ArithmeticError):
+        usd = Decimal("0")
+    start = float(a.get("submitted_at") or a.get("started_at") or 0.0)
+    return _Cap(start + float(a.get("max_seconds") or 0.0), usd)
+
+
+def _stop_then_pull(platform: Any, adapter: Any, j: Journal, a: Mapping[str, Any], resource_id: str,
+                    rep: SweepReport, teardown_s: float) -> None:
+    """Before a sweep terminates the machine of an attempt that has no end (its runner is gone, or it bills past its
+    cap): stop the job first, so nothing it writes (a save on SIGTERM included) comes after the last pull, then pull
+    its checkpoints into the run's mirror, again every ``MIRROR_RETRY_S`` while its cap leaves room. With an adapter
+    that cannot ``halt`` a job and keep its disk, the machine is terminated first. What the last pull cannot get,
+    and anything a job not confirmed stopped may still write, is lost with the machine: journaled and alerted, never
+    silent."""
+    meta, n, job_id = platform.meta, a["attempt"], a["job_id"]
     if any(e.get("attempt") == n and e.get("by") == "sweep" for e in j.of("mirror_failed")):
         return  # an earlier sweep tried, and journaled and alerted the loss
+    cap, margin = _attempt_cap(a), teardown_s + MIRROR_RETRY_S
     known = j.mirror()
+    unstopped = ""
+    halt = getattr(adapter, "halt", None)
     try:
-        changed = _mirror_pull(platform, adapter, a["job_id"], j.workspace_id, j.run_id, n, known)
-    except Exception as e:  # noqa: BLE001 - the cap comes first: the machine is stopped, the loss recorded
-        names = getattr(e, "names", None)
-        lost = sorted(str(x) for x in names) if isinstance(names, (list, tuple)) else None
-        why = f"{type(e).__name__}: {e}"[:500]
-        which = f"lost {lost}" if lost is not None else "which files were lost cannot be told"
-        msg = (f"a sweep stopped its machine (its attempt has no end) and could not mirror its checkpoints first: "
-               f"{which} ({why}); mirrored before: {sorted(known)}")
+        if callable(halt):
+            if not halt(job_id, _room(adapter, job_id, cap, margin)[0]):
+                unstopped = "the job could not be confirmed stopped before its last pull"
+        else:
+            adapter.terminate(resource_id)
+            unstopped = "" if _teardown_one(adapter, resource_id, teardown_s) else \
+                "the provider did not confirm the machine stopped before its last pull"
+    except Exception as e:  # noqa: BLE001 - nothing proves it stopped: the pull below is not the last word
+        unstopped = f"the job could not be stopped before its last pull ({type(e).__name__}: {e})"
+    while True:
         try:
-            append(meta, j.workspace_id, j.run_id, "mirror_failed", attempt=n, detail=msg, lost=lost, by="sweep")
-        except RuntimeError as e2:
-            rep.problems.append(f"run {j.run_id} attempt {n}: the loss could not be journaled: {e2}")
-        _alert_problem(meta, j.workspace_id, j.run_id, n, msg, lead="checkpoints lost")
-        rep.problems.append(f"run {j.run_id} attempt {n}: {msg}")
+            changed = _mirror_pull(platform, adapter, job_id, j.workspace_id, j.run_id, n, known,
+                                   _last_pull_s(adapter, job_id, cap, margin))
+        except Exception as e:  # noqa: BLE001 - tried again while the cap has room; at the cap the loss is recorded
+            names = getattr(e, "names", None)
+            lost = sorted(str(x) for x in names) if isinstance(names, (list, tuple)) else None
+            why = f"{type(e).__name__}: {e}"[:500]
+            room, near, _ = _room(adapter, job_id, cap, margin)
+            if room > 0 and getattr(e, "gone", False) is not True:
+                time.sleep(min(MIRROR_RETRY_S, room))
+                continue
+            which = f"lost {lost}" if lost is not None else "which files were lost cannot be told"
+            _sweep_loss(meta, j, n, rep, lost, f"a sweep stopped its machine (its attempt has no end) and could not "
+                        f"mirror its checkpoints first: {which} ({why}; pulled no longer: "
+                        f"{near or 'the machine is gone'}); mirrored before: {sorted(known)}")
+            return
+        if changed:
+            append(meta, j.workspace_id, j.run_id, "mirror", attempt=n, files=changed, by="sweep")
+        if unstopped:
+            _sweep_loss(meta, j, n, rep, None, f"{unstopped}: anything it wrote after that pull is lost with the "
+                        f"machine (which files cannot be told); mirrored: {sorted(known)}")
         return
-    if changed:
-        append(meta, j.workspace_id, j.run_id, "mirror", attempt=n, files=changed, by="sweep")
+
+
+def _sweep_loss(meta: Any, j: Journal, n: int, rep: SweepReport, lost: list[str] | None, msg: str) -> None:
+    try:
+        append(meta, j.workspace_id, j.run_id, "mirror_failed", attempt=n, detail=msg, lost=lost, by="sweep")
+    except RuntimeError as e2:
+        rep.problems.append(f"run {j.run_id} attempt {n}: the loss could not be journaled: {e2}")
+    _alert_problem(meta, j.workspace_id, j.run_id, n, msg, lead="checkpoints lost")
+    rep.problems.append(f"run {j.run_id} attempt {n}: {msg}")
+
+
+def _teardown_one(adapter: Any, resource_id: str, teardown_s: float) -> bool:
+    """Wait (up to ``teardown_s``) for the provider to list ``resource_id`` stopped, asking again while it bills."""
+    end, asked = time.monotonic() + teardown_s, time.monotonic()
+    while True:
+        try:
+            if not any(r.id == resource_id and r.billing for r in adapter.resources()):
+                return True
+        except Exception:  # noqa: BLE001 - unreadable: not confirmed
+            return False
+        if time.monotonic() >= end:
+            return False
+        if time.monotonic() - asked >= ASK_AGAIN_S:
+            try:
+                adapter.terminate(resource_id)
+            except Exception:  # noqa: BLE001 - the provider's list says what happened
+                pass
+            asked = time.monotonic()
+        time.sleep(0.1)
 
 
 def _settle_open(platform: Any, adapter: Any, target: str, rep: SweepReport, now: float) -> None:
@@ -1430,6 +1600,11 @@ def _settle_open(platform: Any, adapter: Any, target: str, rep: SweepReport, now
                 continue
             ended = j.attempt_end(n)
             said = ""
+            if ended is None and not isinstance(a.get("job_id"), str):  # a submit whose outcome is unknown
+                rep.problems.append(f"run {j.run_id} attempt {n}: its submit's outcome is unknown and names no job, "
+                                    "so whether it runs cannot be told: it is not ended here (a machine it started "
+                                    "shows as a leftover no attempt names)")
+                continue
             if ended is None:  # only its runner ends it, unless that runner is proven gone
                 runner, said = _runner_state(_claim_of(j, n))
                 if runner != "gone":
@@ -1556,7 +1731,8 @@ def list_runs(platform: Any, workspace_id: str) -> list[dict[str, Any]]:
                 spent += Decimal(act["amount"])
             elif est is not None:
                 bound += est.amount
-            att.append({"attempt": n, "job_id": a.get("job_id"), "state": (ae or {}).get("state", "running"),
+            open_state = "unknown" if a.get("submit_unknown") and not a.get("job_id") else "running"
+            att.append({"attempt": n, "job_id": a.get("job_id"), "state": (ae or {}).get("state", open_state),
                         "dropped": (ae or {}).get("dropped", False), "actual": act["amount"] if act else None,
                         "unmirrored": (ae or {}).get("unmirrored", ""), "lost": (ae or {}).get("lost"),
                         "estimate": str(est.amount) if est is not None else None,

@@ -75,7 +75,7 @@ def test_a_machine_left_by_a_dead_runner_is_found_stopped_and_settled(tmp_path):
     jobs.append(p.meta, WS, run_id, "claim", attempt=1, runner=dead_runner())
     jobs.append(p.meta, WS, run_id, "attempt", attempt=1, job_id=jid, estimate_id=est.id, max_cost_usd=str(est.amount),
                 max_seconds=5.0, started_at=time.time(), resumed_from={})
-    rep = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, terminate=True, teardown_s=5)
+    rep = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, terminate=True, teardown_s=1)  # a 5 s cap: room to stop, pull and tear down inside it
     assert [x["resource"]["job_id"] for x in rep.leftovers] == [jid] and rep.terminated and not rep.problems
     assert not [x for x in fc.resources() if x.billing]
     assert len(rep.actuals) == 1

@@ -358,3 +358,108 @@ def test_checkpoints_are_pulled_by_a_process_that_did_not_start_the_job(tmp_path
             box(tmp_path).pull_checkpoints("ssh-000000000000", tmp_path / "out2")
     finally:
         c.cancel(jid)
+
+
+# ---------------------------------------------------------------- round 3 fixes (PR 77)
+
+
+def test_a_submit_whose_answer_is_lost_names_its_job_and_status_follows_it(tmp_path):
+    """Round 3 ssh_slow_supervisor: submit gave up after a fixed 10 s wait and raised with no job id, the attempt
+    was called failed, and the supervisor started later beside a resume. Now no window decides: the launch is not
+    waited for, and a submit whose ssh answer is lost raises SubmitUnknown naming the job, which status follows."""
+    from rplat.adapters.compute._paid import SubmitUnknown
+
+    def answer_lost(script, stdin=b""):
+        loop(script, stdin)  # the box ran the launch
+        return 255, b"", b"Connection reset by peer"
+
+    c = SSHCompute(host="box", base=str(tmp_path / "box"), run=answer_lost)
+    with pytest.raises(SubmitUnknown) as e:
+        c.submit(job(["sh", "-c", 'echo w > "$RPLAT_CHECKPOINT_DIR/c.pt"']))
+    jid = e.value.job_id
+    reader = SSHCompute(host="box", base=str(tmp_path / "box"), run=loop)
+    reader._jobs[jid] = job(["true"])
+    assert reader.wait(jid, timeout=20).state == "succeeded"
+    assert reader.pull_checkpoints(jid, tmp_path / "out") == ["c.pt"]
+
+
+def test_a_launch_that_never_reached_the_box_is_never_started_and_a_late_one_cannot_start(tmp_path):
+    """A submit whose ssh call failed before the box ran it: status settles it as never started (a marker), and the
+    launch arriving late finds the marker and runs nothing."""
+    from rplat.adapters.compute._paid import SubmitUnknown
+
+    held = []
+
+    def held_back(script, stdin=b""):
+        held.append((script, stdin))
+        return 255, b"", b"Connection timed out"
+
+    c = SSHCompute(host="box", base=str(tmp_path / "box"), run=held_back)
+    with pytest.raises(SubmitUnknown) as e:
+        c.submit(job(["sh", "-c", "echo ran > ran.txt; sleep 30"]))
+    jid = e.value.job_id
+    reader = SSHCompute(host="box", base=str(tmp_path / "box"), run=loop)
+    reader._jobs[jid] = job(["true"])
+    st = reader.status(jid)
+    assert st.state == "failed" and "never started" in st.detail and not reader.dropped(jid)
+    rc, _, _ = loop(*held[0])  # the launch arrives after all
+    time.sleep(0.5)
+    assert rc != 0 and not (tmp_path / "box" / jid).exists() and reader.status(jid).state == "failed"
+    assert [r for r in reader.resources() if r.id == jid] == []
+
+
+def test_a_sweep_stops_an_orphaned_ssh_job_before_its_last_pull(tmp_path):
+    """Round 3 ssh_sweep_race: a dead runner's job writes on SIGTERM; the sweep pulled, then stopped it, so that save
+    was never mirrored and no loss was recorded. Now the job is stopped first, then pulled: every file it wrote is
+    mirrored."""
+    from b14_kit import MEM, WS, dead_runner, home
+
+    from rplat.improve import jobs
+
+    writer = ("import os, signal, sys, time\nd = os.environ['RPLAT_CHECKPOINT_DIR']\n"
+              "def save(n):\n    open(os.path.join(d, '.t'), 'w').write(n)\n"
+              "    os.replace(os.path.join(d, '.t'), os.path.join(d, n))\n"
+              "signal.signal(signal.SIGTERM, lambda *a: (save('on-term.json'), sys.exit(0)))\n"
+              "i = 0\nwhile True:\n    i += 1\n    save('step-%06d.json' % i)\n    time.sleep(0.05)\n")
+    c = box(tmp_path)
+    jid = c.submit(job([sys.executable, "-c", writer], seconds=60.0))
+    ck = tmp_path / "box" / jid / "checkpoints"
+    end = time.monotonic() + 20
+    while len(list(ck.glob("step-*"))) < 5 and time.monotonic() < end:
+        time.sleep(0.05)
+    p, run_id = home(tmp_path), "job_0000000000000077"
+    jobs.append(p.meta, WS, run_id, "run", target="box", adapter="ssh", name="x", command=["w"], command_digest="d",
+                gpu=None, max_seconds=60.0, max_attempts=1, mirror=True, paid=False, member_id=MEM, env_keys=[])
+    jobs.append(p.meta, WS, run_id, "claim", attempt=1, runner=dead_runner())
+    jobs.append(p.meta, WS, run_id, "attempt", attempt=1, job_id=jid, estimate_id="cost_0000000000000001",
+                max_cost_usd="0.00", max_seconds=60.0, submitted_at=time.time(), started_at=time.time(),
+                resumed_from={})
+    try:
+        rep = jobs.sweep(p, "box", adapter=box(tmp_path), workspace_id=WS, terminate=True, teardown_s=2)
+        j = jobs.journal(p.meta, WS, run_id)
+        on_box = {x.name for x in ck.iterdir() if not x.name.startswith(".")}
+        assert rep.terminated == [jid] and "on-term.json" in on_box, rep.problems
+        assert on_box <= set(j.mirror()) and not j.of("mirror_failed"), sorted(on_box - set(j.mirror()))
+    finally:
+        c.terminate(jid)
+
+
+def test_a_run_whose_submit_answer_is_lost_follows_the_job_and_never_runs_a_second_copy(tmp_path):
+    """The runner side of ssh_slow_supervisor: the launch happened but its answer was lost. The attempt was called
+    failed with no job (a resume then started a second copy beside it). Now the run follows the job it launched."""
+    from b14_kit import MEM, WS, home, policy
+
+    from rplat.improve import jobs
+
+    def answer_lost(script, stdin=b""):
+        rc, out, err = loop(script, stdin)
+        return (255, b"", b"Connection reset by peer") if "nohup" in script else (rc, out, err)
+
+    p = home(tmp_path)
+    c = SSHCompute(host="box", base=str(tmp_path / "box"), run=answer_lost)
+    r = jobs.run_job(p, target="box", name="fit", command=["sh", "-c", 'echo w > "$RPLAT_CHECKPOINT_DIR/c.pt"'],
+                     max_seconds=30, workspace_id=WS, member_id=MEM, policy=policy(), adapter=c, poll_s=0.05,
+                     mirror_every_s=0.05, teardown_s=2.0)
+    launched = sorted(x.name for x in (tmp_path / "box").glob("ssh-*"))
+    assert r.state == "succeeded" and [a.job_id for a in r.attempts] == launched, (r.reason, launched)
+    assert "c.pt" in jobs.journal(p.meta, WS, r.run_id).mirror()

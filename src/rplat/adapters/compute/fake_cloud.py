@@ -202,6 +202,8 @@ class FakeCloud(Compute):
             with self._books() as books:
                 self._stop(books, iid, reason="failed to start", wipe=True)
             raise
+        with self._books() as books:  # the job's process group, so another process can halt it (a sweep)
+            books["instances"][iid]["pgid"] = self._inner._job(inner).proc.pid
         j = _Job(job, iid, inner, cap_s)
         if drop is not None:
             j.drop_after_s, j.drop_after_checkpoints, j.drop_reason = drop
@@ -356,6 +358,49 @@ class FakeCloud(Compute):
                 inst["ignored_terminates"] -= 1
                 return
             self._stop(books, resource_id, reason="terminated", wipe=True)
+
+    def halt(self, job_id: str, timeout_s: float) -> bool:
+        """Stop the job's processes and keep the instance's disk for a last pull. True once its process group is
+        confirmed empty; False if not within ``timeout_s``. A job another process started is found through the
+        books (its process group); its processes die with that process anyway, after the same grace."""
+        import signal
+
+        end = time.monotonic() + max(0.0, float(timeout_s))
+        with self._lock:
+            j = self._jobs.get(job_id)
+        if j is not None:
+            if j.inner is None:
+                return True
+            with self._lock:
+                if j.state == "running":
+                    j.cancelled = True
+            self._inner._job(j.inner).stop.set()
+            return j.done.wait(max(0.0, end - time.monotonic()))
+        with self._books() as books:
+            hits = [i for i in sorted(books["instances"].values(), key=lambda i: i["started_at"])
+                    if i["job_id"] == job_id]
+        if not hits:
+            raise KeyError(f"no job {job_id!r}")
+        pgid = hits[-1].get("pgid")
+        if not isinstance(pgid, int) or pgid <= 1:
+            return False  # cannot tell what runs
+        started, killed = time.monotonic(), False
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, signal.SIGTERM)
+        while True:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:  # a process with that group id exists
+                pass
+            if time.monotonic() >= end:
+                return False
+            if not killed and time.monotonic() - started >= 2.0:  # the same grace LocalCompute gives
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(pgid, signal.SIGKILL)
+                killed = True
+            time.sleep(0.05)
 
     def dropped(self, job_id: str) -> bool:
         j = self._job(job_id)

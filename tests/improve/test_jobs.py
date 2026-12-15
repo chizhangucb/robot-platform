@@ -3,6 +3,8 @@ per attempt above the threshold, the journal's one writer per entry, and honest 
 from __future__ import annotations
 
 import math
+import sys
+import time
 from decimal import Decimal
 
 import pytest
@@ -229,8 +231,11 @@ def test_a_submit_that_fails_unknowably_keeps_its_estimate_outstanding(tmp_path)
 
     p = home(tmp_path)
     r = run(p, Flaky(root=tmp_path / "flaky", usd_per_hour=36.0), cmd=["true"])
-    assert r.state == "failed" and "submit failed" in r.reason
+    assert r.state == "unknown" and "submit outcome unknown" in r.reason
     assert [x["kind"] for x in ledger_rows(p)] == ["estimate"], "it may have started: the estimate stays counted"
+    j = jobs.journal(p.meta, WS, r.run_id)
+    assert j.end is None and j.attempt_end(1) is None and j.attempts()[0].get("submit_unknown")
+    assert any("submit outcome unknown" in a.data["why"] for a in jobs.leftover_alerts(p.meta, WS))
 
 
 def test_an_adapter_that_refuses_the_job_costs_nothing(tmp_path):
@@ -813,3 +818,126 @@ def test_a_sweep_in_another_process_mirrors_a_dead_runners_checkpoints(tmp_path)
     j = jobs.journal(p.meta, WS, run_id)
     assert rep.terminated and "b.ckpt" in j.mirror() and not j.of("mirror_failed"), rep.problems
     fc.shutdown()
+
+
+# ---------------------------------------------------------------- round 3 fixes (PR 77)
+
+
+def test_a_sweep_pulls_again_while_the_cap_has_room_before_it_calls_checkpoints_lost(tmp_path, monkeypatch):
+    """Round 3 probe_sweep_transient_mirror: one failed pull 30 s before the cap and the sweep destroyed the machine
+    and called a.ckpt lost. The pull is tried again while the cap has room."""
+    p, fc = home(tmp_path), cloud(tmp_path)
+    run_id = _orphan(p, fc, WRITES)
+    from rplat.adapters.compute._paid import CheckpointsUnmirrored
+
+    real, pulls = fc.pull_checkpoints, []
+
+    def flaky(job_id, dest):
+        pulls.append(job_id)
+        if len(pulls) == 1:
+            raise CheckpointsUnmirrored("a transient copy failure", names=["a.ckpt"])
+        return real(job_id, dest)
+
+    monkeypatch.setattr(fc, "pull_checkpoints", flaky)
+    rep = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, terminate=True, teardown_s=1)
+    j = jobs.journal(p.meta, WS, run_id)
+    assert len(pulls) == 2 and rep.terminated and "a.ckpt" in j.mirror(), rep.problems
+    assert not j.of("mirror_failed") and not j.attempt_end(1).get("unmirrored")
+    fc.shutdown()
+
+
+def test_a_sweep_stops_the_job_before_its_last_pull_so_a_save_on_sigterm_is_mirrored(tmp_path):
+    """Round 3 ssh_sweep_race (here on the fake cloud): the sweep pulled, then terminated, so what the job wrote after
+    the pull (a save in its SIGTERM handler) was never mirrored and no loss was recorded. Now it stops the job first,
+    then pulls."""
+    p, fc = home(tmp_path), cloud(tmp_path)
+    writer = ("import os, signal, sys, time\nd = os.environ['RPLAT_CHECKPOINT_DIR']\n"
+              "def save(n):\n    open(os.path.join(d, '.t'), 'w').write(n)\n"
+              "    os.replace(os.path.join(d, '.t'), os.path.join(d, n))\n"
+              "signal.signal(signal.SIGTERM, lambda *a: (save('on-term.ckpt'), sys.exit(0)))\n"
+              "save('a.ckpt')\ntime.sleep(30)\n")
+    run_id = _orphan(p, fc, [sys.executable, "-c", writer])
+    rep = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, terminate=True, teardown_s=1)
+    j = jobs.journal(p.meta, WS, run_id)
+    assert rep.terminated and {"a.ckpt", "on-term.ckpt"} <= set(j.mirror()), (sorted(j.mirror()), rep.problems)
+    assert not j.of("mirror_failed")
+    fc.shutdown()
+
+
+def test_a_kept_machines_slow_pull_is_cut_off_inside_what_was_admitted(tmp_path, monkeypatch):
+    """Round 3 r1_slow_kept: the job ended, its last pull failed, the machine was kept (it bills: a leak) and a pull
+    with no time limit ran past the cap: 0.62 charged against 0.60 admitted. Every pull on a kept machine now gets
+    the time the money left allows; when it runs out the machine is stopped and the loss recorded."""
+    import threading
+
+    p, fc = home(tmp_path), cloud(tmp_path)
+    release, calls = threading.Event(), []
+    real = fc.pull_checkpoints
+
+    def slow_after_the_end(job_id, dest):
+        if fc.status(job_id).done:
+            calls.append(job_id)
+            if len(calls) > 1:
+                release.wait(30)  # a copy that hangs
+            raise RuntimeError("checkpoint pull failed (injected, after the job ended)")
+        return real(job_id, dest)
+
+    monkeypatch.setattr(fc, "pull_checkpoints", slow_after_the_end)
+    t0 = time.monotonic()
+    try:
+        r = run(p, fc, cmd=train_cmd(steps=10, every=5, sleep_s=0.01), max_seconds=4,
+                before_attempt=lambda ad, n: ad.leak_next())
+    finally:
+        release.set()
+    took = time.monotonic() - t0
+    (a,) = r.attempts
+    (inst,) = [x for x in fc.resources() if x.job_id == a.job_id]
+    admitted = Decimal(ledger_rows(p)[0]["amount"])
+    assert r.state == "failed" and a.unmirrored and not inst.billing, r.reason
+    assert Decimal(str(inst.cost_usd)) <= admitted and took < 4 + 2, (inst.cost_usd, admitted, took)
+    fc.shutdown()
+
+
+def test_a_submit_whose_answer_is_lost_follows_the_job_it_names(tmp_path):
+    """Round 3 ssh_slow_supervisor, the runner side: a submit that raised was called failed with no job while the
+    job could still start, and a resume then ran a second copy. A submit that names its job is followed to its end."""
+    from rplat.adapters.compute._paid import SubmitUnknown
+
+    class LostAnswer(FakeCloud):
+        def submit_resumable(self, job, resume_from):
+            jid = super().submit_resumable(job, resume_from)
+            raise SubmitUnknown("the provider's answer was lost", job_id=jid)
+
+    p = home(tmp_path)
+    fc = LostAnswer(root=tmp_path / "lost", usd_per_hour=36.0, poll_s=0.01)
+    r = run(p, fc, cmd=train_cmd(steps=20, every=5, sleep_s=0.01))
+    (a,) = r.attempts
+    j = jobs.journal(p.meta, WS, r.run_id)
+    assert r.state == "succeeded" and a.job_id and j.attempts()[0]["job_id"] == a.job_id, r.reason
+    assert j.attempts()[0].get("submit_unknown") and "final.json" in j.mirror()
+    assert not [x for x in fc.resources() if x.billing]
+    fc.shutdown()
+
+
+def test_a_submit_whose_job_cannot_be_named_is_never_ended_by_a_sweep_or_resumed(tmp_path):
+    """The rule behind ssh_slow_supervisor for an adapter that cannot name the job: no end, no resume, and a sweep
+    after its runner died does not end it either (a free target, where no charge needs settling, included)."""
+    class Flaky(FakeCloud):
+        def submit_resumable(self, job, resume_from):
+            raise ConnectionError("timed out talking to the provider")
+
+    p, fc = home(tmp_path), Flaky(root=tmp_path / "flaky", usd_per_hour=36.0)
+    r = run(p, fc, cmd=["true"])
+    assert jobs.list_runs(p, WS)[0]["attempts"][0]["state"] == "unknown"
+    with pytest.raises(jobs.JobsRefused, match="has not ended"):
+        run(p, cloud(tmp_path), cmd=["true"], resume_run=r.run_id)
+    rid = "job_0000000000000055"  # the same, on a free target, its runner proven gone
+    jobs.append(p.meta, WS, rid, "run", target="gpu", adapter="ssh", name="x", command=["true"], command_digest="d",
+                gpu=None, max_seconds=60.0, max_attempts=1, mirror=True, paid=False, member_id=MEM, env_keys=[])
+    jobs.append(p.meta, WS, rid, "claim", attempt=1, runner=dead_runner())
+    jobs.append(p.meta, WS, rid, "attempt", attempt=1, job_id=None, estimate_id="cost_0000000000000001",
+                max_cost_usd="0.00", max_seconds=60.0, submitted_at=0.0, started_at=0.0, resumed_from={},
+                submit_unknown="ConnectionError: lost")
+    rep = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS)
+    j = jobs.journal(p.meta, WS, rid)
+    assert j.attempt_end(1) is None and j.end is None and any("outcome is unknown" in x for x in rep.problems)
