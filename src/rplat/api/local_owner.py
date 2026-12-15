@@ -345,7 +345,9 @@ def upgrade_older_licence_rows(index: Any, meta: Any = None) -> str | None:
         return None
     left = sum(skipped.values())
     line = (f"local owner upgrade: {len(covered)} licence row(s) written before decision records were kept, on data "
-            f"captured here in {LOCAL_WORKSPACE_ID}, now recorded as decided by the local owner {owner}; {left} "
-            "skipped" + (": " + ", ".join(f"{n} {SKIP_REASONS[k]}" for k, n in skipped.items()) if left else ""))
+            f"captured here in {LOCAL_WORKSPACE_ID}, "
+            + (f"now recorded as decided by the local owner {owner}" if covered else "none recorded as decided")
+            + f"; {left} skipped"
+            + (": " + ", ".join(f"{n} {SKIP_REASONS[k]}" for k, n in skipped.items()) if left else ""))
     print(line, file=sys.stderr)
     return line
