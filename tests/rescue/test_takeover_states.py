@@ -77,6 +77,21 @@ def test_a_handback_before_the_person_has_the_arm_cancels_the_takeover(tmp_path,
     assert not {"takeover_start", "correcting", "handback"} & {x["phase"] for x in ticks(r.read())}
     why = [e["why"] for e in r.machine.log if e["to"] == "wait_policy"][0]
     assert "cancelled" in why
+    assert r.device.torque is (state != "blend_in")  # held where it is (a real leader let go with no hand falls)
+
+
+def test_a_leader_held_by_an_episode_that_ended_mid_sync_stays_held_and_the_next_takeover_drives_it(tmp_path):
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=4.0, settings={"match_tol": 1e-9})
+    r.machine.operator = None  # one takeover, asked once, in the first episode only
+    r.machine.request_takeover()
+    r.run()
+    assert r.machine.state == "sync" and r.device.torque is True  # the episode ended while the drive held it
+    r.machine.operator = ScriptedOperator(0.5, 0.5)
+    r.machine.settings = type(r.machine.settings)(leader_drive=True)
+    r.run()
+    assert r.device.torque is False  # released at the next takeover's release, as always
+    assert states(r.machine)[-1] == "autonomous" and states(r.machine).count("cued") == 1
+
 
 
 def test_a_person_letting_go_hands_back_and_a_release_during_blend_in_cancels(tmp_path):
