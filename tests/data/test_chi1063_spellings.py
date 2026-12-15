@@ -37,7 +37,9 @@ CLEAR = ["MIT", "Apache-2.0", "cc-by-4.0", "GPL-3.0-or-later", "Unlicense", "non
 #: Restrictions that forbid every format.
 EVERY_FORMAT = ["no_export:*", "no_export:all", "no-export", "NO EXPORT", "noexport", "No.Export", "nо_export",
                 "no_export:lerobot;rlds", "no_export:lerobot,", "no_export:lerobot,*", "no_export:lerobot,rlds,mp4",
-                "no_exportlerobot", "export:no", "do_not_export", "not-for-export", "EXPORT_FORBIDDEN"]
+                "no_exportlerobot", "export:no", "do_not_export", "not-for-export", "EXPORT_FORBIDDEN",
+                "no_expo\u0433t",  # a Cyrillic letter the look-alike table does not map: mixed alphabets
+                "research_\u043enly"]
 #: Restrictions that name formats: (restriction, the formats it forbids).
 SOME_FORMATS = [("no_export:lerobot,rlds", ("lerobot", "rlds")), ("NO-EXPORT: LeRobot , GR00T", ("gr00t", "lerobot")),
                 ("no export:rlds", ("rlds",)), ("no_export:le robot", ("lerobot",))]
@@ -95,6 +97,10 @@ def test_a_stored_row_naming_a_look_alike_is_no_decision():
                          ids=repr)
 def test_a_provenance_owner_or_consent_naming_nothing_refuses(who, v):
     assert R.export_rights_problem(_ep(**{who: v}), "lerobot") == f"rights are unknown ({who} is {v!r})"
+
+
+def test_an_owner_whose_name_mixes_alphabets_is_not_refused_for_it():
+    assert R.export_rights_problem(_ep(owner="Lab \u041c\u043e\u0441\u043a\u0432\u0430"), "lerobot") is None
 
 
 def test_the_capture_default_and_generated_rights_still_export():

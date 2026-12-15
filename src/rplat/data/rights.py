@@ -151,9 +151,13 @@ def _forbids_export(res: str, fmt: str) -> bool:
     (every format) and ``no_export:<format>,<format>...`` (those formats), each in any spelling of ``no_export``
     and of the formats (``rights_key``). Any other restriction that speaks of exports (``no_export:*``,
     ``no_export:all``, ``no_export:``, a list naming something that is no format, ``export:no``,
-    ``do_not_export``) forbids every format: an export restriction rplat cannot read is never read as allowing."""
+    ``do_not_export``) forbids every format: an export restriction rplat cannot read is never read as allowing. So
+    does a restriction that mixes Latin letters with look-alike ones (``_mixed_alphabets``): made to pass for
+    another word, it cannot be read."""
     from rplat.data.export import FORMATS
 
+    if _mixed_alphabets(res):
+        return True
     if "export" not in rights_key(res):
         return False
     head, colon, tail = _plain(res).partition(":")
@@ -188,14 +192,16 @@ def export_rights_problem(e: Episode, fmt: str) -> str | None:
 def _rights_problem(e: Episode, fmt: str) -> str | None:
     """The copy's own rights, marks aside: a licence that names no licence (``clean_license``: missing, blank, or
     any spelling of ``UNCLEAR_LICENSES``), a provenance, owner or consent that names nothing (``unclear_word``), or
-    a restriction that forbids ``fmt`` (``_forbids_export``)."""
+    a restriction that forbids ``fmt`` (``_forbids_export``). A provenance, owner or consent names nothing when it is
+    a word of ``UNCLEAR_LICENSES`` in any spelling (``rights_key``); letters of two alphabets are not refused there,
+    as an owner's name may mix them."""
     r = e.rights
     lic = r.license
     if clean_license(lic) is None:
         return f"rights are unknown (license is {lic!r})"
     for name in ("provenance", "owner", "consent"):
         v = getattr(r, name)
-        if isinstance(v, str) and unclear_word(v):
+        if isinstance(v, str) and rights_key(v) in _UNCLEAR_KEYS:
             return f"rights are unknown ({name} is {v!r})"
     for res in r.restrictions:
         if _forbids_export(res, fmt):
