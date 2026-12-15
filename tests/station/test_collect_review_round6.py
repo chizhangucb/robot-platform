@@ -267,7 +267,7 @@ def test_a_stop_during_a_full_garbage_collection_latches_within_10_ms(tmp_path, 
 
 def test_each_episode_freezes_the_heap_whatever_an_earlier_one_left(tmp_path):
     """No count to leak: an episode whose exit never ran (an interrupt) leaves the heap frozen, and the next one still
-    thaws, collects and freezes it, and thaws it when it ends."""
+    thaws and freezes it, and thaws it when it ends."""
     gc.freeze()  # as an earlier episode cut short would leave it
     rig = teleop_rig(tmp_path, SimLeader(waypoints=[(0.2,) * 6]), episode_s=0.2)
     original = rig.writer._fw.add
@@ -287,6 +287,27 @@ def test_each_episode_freezes_the_heap_whatever_an_earlier_one_left(tmp_path):
         gc.unfreeze()
     assert seen and seen[0] > 1000  # armed with the heap frozen
     assert frozen_after == 0
+
+
+@pytest.mark.timing
+def test_an_episode_starts_without_walking_the_heap():
+    """CI: a stop on one of an episode's first lines latched 190 ms late, because the episode began with a full
+    collection of the test process's heap, one C call that holds the interpreter lock. Freezing needs no walk: with
+    3 million objects alive, the start takes well under a millisecond, and everything is frozen."""
+    from rplat.station.loop import _FrozenHeap
+
+    ballast = [[i] for i in range(3_000_000)]  # noqa: F841 (alive through the measurement)
+    gc.unfreeze()
+    try:
+        t0 = time.perf_counter()
+        _FrozenHeap().__enter__()
+        took_ms = (time.perf_counter() - t0) * 1e3
+        frozen = gc.get_freeze_count()
+    finally:
+        gc.unfreeze()
+    print(f"\nepisode heap freeze with 3 million objects, load average {os.getloadavg()[0]:.2f}: {took_ms:.3f} ms")
+    assert frozen > 3_000_000
+    assert took_ms < 5.0, took_ms
 
 
 def test_an_episodes_warm_up_starts_a_new_take_not_the_last_episodes(tmp_path):

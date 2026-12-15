@@ -99,14 +99,16 @@ class _FrozenHeap:
     heap (12.8 ms inside an armed episode of a 20 episode `rplat collect`, 43 to 146 ms in the test suite's process)
     and a stop that came then waited for it. Frozen, a collection walks only what this episode made.
 
-    Entering thaws what an earlier episode froze, collects, and freezes, all before the stop handler is in place
-    and before anything is armed. No count to get wrong: an interrupt anywhere in here, or an exit that never ran,
-    leaves at worst a heap frozen until the next episode thaws it. One episode at a time per process (a second loop
-    running at once in the same process would have its heap thawed and collected by this one)."""
+    Entering thaws what an earlier episode froze and freezes everything again, before the stop handler is in place
+    and before anything is armed. No collection here: both steps only move lists (no walk of the heap), while a
+    collection of a large heap holds the interpreter lock for its whole walk (190 ms on CI) and a stop that came then
+    waited for it. Garbage frozen with the rest waits for the first collection after the episode. No count to get
+    wrong: an interrupt anywhere in here, or an exit that never ran, leaves at worst a heap frozen until the next
+    episode thaws it. One episode at a time per process (a second loop running at once in the same process would
+    have its heap thawed by this one)."""
 
     def __enter__(self) -> None:
         gc.unfreeze()
-        gc.collect()
         gc.freeze()
 
     def __exit__(self, *exc: Any) -> bool:

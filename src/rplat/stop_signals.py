@@ -72,32 +72,14 @@ def on_stop_signal(fn: Hook) -> None:
     _hooks.append(weakref.WeakMethod(fn) if hasattr(fn, "__self__") else (lambda f=fn: f))
 
 
-#: (thread id, token) of every latch running now. The stop thread and the main thread's handler may latch at the
-#: same time, and neither waits for the other to set the latch (a lock here once made the main thread's latch wait
-#: for a stop thread the OS had paused). Only then does the main thread wait for the other's follow-ups to be listed,
-#: so the follow-up that tells the listeners is never left behind.
-_latchers: list[tuple[int, object]] = []
-_latched = threading.Condition(threading.RLock())  # re-entrant: a second signal's handler may run inside the first's
-#: how long the main thread's handler waits for the stop thread's follow-ups (it takes microseconds)
-FOLLOW_UPS_S = 1.0
+#: the stop thread and the main thread's handler latch one at a time, so whichever comes second finds the first's
+#: follow-ups already listed (re-entrant: a second signal's handler may run inside the first's)
+_latching = threading.RLock()
 
 
 def _latch_all(name: str) -> None:
-    me = (threading.get_ident(), object())
-    _latchers.append(me)  # one list call each: no lock before the latch
-    later: list[Callable[[], None]] = []
-    try:
-        later = _stop_now(name)
-    finally:
-        _st.later.extend(later)  # listed before this latch counts as done
-        _latchers.remove(me)
-        with _latched:
-            _latched.notify_all()
-    main = threading.main_thread().ident
-    if me[0] == main and any(t != main for t, _ in _latchers):
-        with _latched:
-            if not _latched.wait_for(lambda: all(t == main for t, _ in _latchers), timeout=FOLLOW_UPS_S):
-                errors.append(f"the stop thread's follow-ups were not listed within {FOLLOW_UPS_S} s")
+    with _latching:
+        _st.later.extend(_stop_now(name))
 
 
 def _stop_now(name: str) -> list[Callable[[], None]]:
