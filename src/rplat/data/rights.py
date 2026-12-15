@@ -15,27 +15,85 @@ episode and of each source it derives from, so the rule lives here once.
   the claim the index read from raw also does). With no index, the latest record must name it. No index and no
   record, or two records tied at the latest time that disagree: refused by name.
 
+Whether a licence is clear (``clean_license``, ``UNCLEAR_LICENSES``) and how a restriction label is read
+(``restriction_key``, ``normal_restriction``) are defined here once too, for every reader (CHI-1030, ADR 0016).
+
 A copy with no licence at all passes here (data captured here trains with none, as before B12); export refuses a
 missing licence separately, with ``export_rights_problem``, which ``rplat data allow-export`` runs too before it
 records a grant, so the grant and the export can never disagree on rights (CHI-1017).
 """
 from __future__ import annotations
 
+import re
+import unicodedata
 from collections.abc import Mapping
 from typing import Any
 
 from rplat.schema import Episode
 
 
-#: Rights values that mean nobody decided: not exportable.
+#: Rights values that mean nobody decided (provenance, owner, consent, licence): not exportable.
 UNKNOWN = frozenset({"unknown", "unspecified", "undecided"})
+
+#: Licence values that name no licence: the one definition (CHI-1030). Every reader that asks whether a licence is
+#: clear (the export and the grant, ``rplat data license``, ``add_label``, the index reading an import claim, the
+#: LeRobot import, the local owner upgrade) asks ``clean_license``, which compares ``licence_key``.
+UNCLEAR_LICENSES = UNKNOWN | frozenset({"", "other", "none", "unlicensed", "n/a", "na", "null"})
+
+
+def _plain(value: str) -> str:
+    """``value`` with Unicode width folded (NFKC: a full width letter is the letter) and invisible format
+    characters (zero width space, byte order mark) dropped, so text that looks the same compares the same."""
+    return "".join(ch for ch in unicodedata.normalize("NFKC", value) if unicodedata.category(ch) != "Cf")
+
+
+def _fold(value: str) -> str:
+    return "".join(_plain(value).split()).casefold()
+
+
+def licence_key(value: str) -> str:
+    """What a licence value is compared by when asking whether it is clear: case, width, invisible characters and
+    every space do not count (``" N / A "`` is ``n/a``)."""
+    return _fold(value)
+
+
+def clean_license(value: object) -> str | None:
+    """The licence as stated (surrounding spaces dropped), or None when it is missing or names no licence: any
+    spelling of a word in ``UNCLEAR_LICENSES`` (``other``, ``N/A``, `` None ``)."""
+    if isinstance(value, str) and licence_key(value) not in UNCLEAR_LICENSES:
+        return value.strip()
+    return None
+
+
+def restriction_key(value: str) -> str:
+    """What a restriction label is matched by: case, width, invisible characters and every space do not count, so
+    ``NO_EXPORT``, `` no_export`` and ``no_export : LeRobot`` are ``no_export`` and ``no_export:lerobot``."""
+    return _fold(value)
+
+
+def normal_restriction(value: str) -> str:
+    """The form rplat writes a restriction in: lower case, width folded, invisible characters dropped, spaces
+    around it and around ``:`` dropped, inner runs of spaces made one. ``restriction_key`` reads it the same."""
+    return re.sub(r" ?: ?", ":", " ".join(_plain(value).split())).casefold()
+
+
+def has_restriction(e: Episode, name: str) -> bool:
+    """Whether the copy ``e`` carries restriction ``name`` in any spelling (``restriction_key``)."""
+    return any(restriction_key(r) == name for r in e.rights.restrictions)
+
+
+def _forbids_export(res: str, fmt: str) -> bool:
+    """``no_export``, or ``no_export:<fmt>``. A ``no_export:`` naming no format is read as every format: unclear
+    means refused."""
+    key = restriction_key(res)
+    return key in ("no_export", "no_export:", f"no_export:{restriction_key(fmt)}")
 
 
 def marks_problem(e: Episode) -> str | None:
     """B12's marks (ADR 0016): a licence nobody has decided. They refuse whatever licence value sits beside them."""
     from rplat.data.index import LICENSE_CONFLICT, LICENSE_UNKNOWN
 
-    marks = [m for m in (LICENSE_UNKNOWN, LICENSE_CONFLICT) if m in e.rights.restrictions]
+    marks = [m for m in (LICENSE_UNKNOWN, LICENSE_CONFLICT) if has_restriction(e, m)]
     if marks:
         return (f"rights are unknown ({', '.join(marks)}: no workspace admin has decided the licence, "
                 f"license is {e.rights.license!r})")
@@ -44,22 +102,23 @@ def marks_problem(e: Episode) -> str | None:
 
 def export_rights_problem(e: Episode, fmt: str) -> str | None:
     """Why the rights of this copy ``e`` forbid exporting it as ``fmt``, or None: a mark (``marks_problem``), a
-    licence that is missing, blank or unknown, an unknown provenance, owner or consent, or a ``no_export`` or
-    ``no_export:<fmt>`` restriction. The one rule the export checks on every copy and ``Index.decide_export`` checks
-    before a grant (CHI-1017)."""
+    licence that names no licence (``clean_license``: missing, blank, or any spelling of ``UNCLEAR_LICENSES``), an
+    unknown provenance, owner or consent, or a ``no_export`` or ``no_export:<fmt>`` restriction in any case or
+    spacing (``restriction_key``). The one rule the export checks on every copy and ``Index.decide_export`` checks
+    before a grant (CHI-1017, CHI-1030)."""
     marked = marks_problem(e)
     if marked:
         return marked
     r = e.rights
     lic = r.license
-    if lic is None or not lic.strip() or lic.strip().lower() in UNKNOWN:
+    if clean_license(lic) is None:
         return f"rights are unknown (license is {lic!r})"
     for name in ("provenance", "owner", "consent"):
         v = getattr(r, name)
-        if isinstance(v, str) and v.strip().lower() in UNKNOWN:
+        if isinstance(v, str) and licence_key(v) in UNKNOWN:
             return f"rights are unknown ({name} is {v!r})"
     for res in r.restrictions:
-        if res in ("no_export", f"no_export:{fmt}"):
+        if _forbids_export(res, fmt):
             return f"rights restrict exports ({res})"
     return None
 

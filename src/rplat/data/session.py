@@ -432,8 +432,10 @@ class SessionWriter:
             for key, val in (("provenance", provenance), ("license", license), ("owner", owner), ("consent", consent)):
                 if val is not None:
                     data[key] = val
-            if restrictions is not None:
-                data["restrictions"] = list(restrictions)
+            if restrictions is not None:  # in the form rplat writes them (CHI-1030); anything odd left for the index
+                from rplat.data.rights import normal_restriction
+
+                data["restrictions"] = [(normal_restriction(x) or x) if isinstance(x, str) else x for x in restrictions]
             seq = self._event(EVENTS, "episode_start", data, episode_id, t)
             self._episode = (episode_id, t)
             self._after_write()

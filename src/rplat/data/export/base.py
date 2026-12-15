@@ -14,7 +14,8 @@ Rules, all fail closed:
 - The whole job is refused if any episode may not be exported in this format. There is no partial export: no
   episode is silently dropped, and a refusal names each episode and the reason. An episode may be exported only if
   every version of it and of each source it was derived from lists the format in ``allowed_exports`` (empty means
-  none), its rights are not unknown, and no restriction forbids exports (``no_export`` or ``no_export:<format>``).
+  none), its rights are not unknown, and no restriction forbids exports (``no_export`` or ``no_export:<format>``, in
+  any case or spacing; ``rplat.data.rights.export_rights_problem``).
   B12's ``license_unknown`` and ``license_conflict`` marks (ADR 0016) mean unknown, named, whatever licence sits
   beside them. A withdrawal (``rplat data allow-export --withdraw``) refuses too, read from the index's label rows
   and from the meta store's ``export_decided`` records, so it holds whatever index the export reads (CHI-1017).
