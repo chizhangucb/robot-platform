@@ -542,6 +542,7 @@ Exit: the v1 stage test (B15).
 - Tier: ordinary.
 - [ ] Depends: A11.
 - [ ] Files: `src/rplat/adapters/compute/` (fake_cloud, skypilot, hf_jobs, ssh), `src/rplat/improve/jobs.py`, `tests/improve/`, `tests/lessons/training_jobs/`.
+- Split (PR 77): B14 ships fake_cloud and ssh. The SkyPilot and HF Jobs adapters wait on branch `b14-cloud-adapters` and come back with the first real GPU run (CHI-1032).
 - [ ] Change: training on this machine, a rented GPU or an on-prem box by config. Checkpoints mirrored during the job, resume by default, every paid resource tracked to termination, leftovers alert, estimates from measured throughput.
 - [ ] Result: `rplat jobs list` shows state, cost so far and anything still running.
 - [ ] Unit: compute conformance on `fake_cloud` with failures on demand; a dropped job resumes from the mirror; a leftover resource raises an alert; real adapters skip.
