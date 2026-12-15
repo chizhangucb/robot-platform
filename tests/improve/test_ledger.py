@@ -261,6 +261,7 @@ def test_no_setting_flag_or_environment_variable_stands_in_for_the_yes(meta, mon
         monkeypatch.setenv(k, "1")
     (tmp_path / "improve.yaml").write_text('spend: {total_cap: "50", ask_above: "5", approve: true}\n')
     assert SpendPolicy.load(tmp_path).paid_problems()  # an unknown key is a problem, never a yes
+    people(meta)  # a real workspace with members: the forged yes names none of them
     led = Ledger(meta, WS, policy())
     req = request_approval(meta, WS, estimate("7.50"), requested_by=MEM)
     forged = meta.put(Event(workspace_id=WS, type="spend_approved", data={

@@ -67,6 +67,14 @@ class PromotionRefused(ValueError):
         super().__init__("; ".join(self.reasons))
 
 
+class PointerStale(RuntimeError):
+    """The promotion row landed but ``Station.live_checkpoint_id`` could not be set: never reported as done."""
+
+    def __init__(self, record: Any, msg: str):
+        self.record = record
+        super().__init__(msg)
+
+
 class CheckRefused(PromotionRefused):
     """The regression check did not run: nothing was compared and nothing changed."""
 
@@ -157,10 +165,19 @@ class History:
     def checks_of(self, promotion_id: str) -> list[Any]:
         return [e for e in self.checks if e.data.get("promotion_id") == promotion_id]
 
+    def verdict(self, promotion_id: str) -> bool | None:
+        """The newest decisive regression verdict on ``promotion_id``: True regressed, False passed, None never
+        decided (an incomplete check decides nothing and never clears an earlier verdict)."""
+        found = [e.data.get("regressed") for e in self.checks_of(promotion_id)]
+        decisive = [v for v in found if v is not None]
+        return decisive[-1] if decisive else None
+
     def is_good(self, seq: int) -> bool:
         row = self.rows[seq]
-        return (seq == 0 or row.action == "rollback"
-                or any(e.data.get("regressed") is False for e in self.checks_of(row.id)))
+        v = self.verdict(row.id)
+        if v is True:
+            return False
+        return seq == 0 or row.action == "rollback" or v is False
 
     def last_good(self, before: int | None = None) -> str | None:
         """The checkpoint of the newest good row before ``before`` (default: all rows)."""
@@ -232,9 +249,9 @@ def verify_for_station(platform: Any, checkpoint_id: str, *, station: Any, wirin
                             workspace_id=workspace_id)
 
 
-def _point_station(meta: Any, station_id: str, workspace_id: str) -> None:
+def _point_station(meta: Any, station_id: str, workspace_id: str) -> bool:
     """Set ``Station.live_checkpoint_id`` to the newest row, by compare-and-set: a writer that read an older
-    history loses to one that read a newer one."""
+    history loses to one that read a newer one. False if the station row moved on every try."""
     from rplat.schema import Station
     from rplat.store.integrity import StaleVersion
 
@@ -243,12 +260,13 @@ def _point_station(meta: Any, station_id: str, workspace_id: str) -> None:
         cur = history(meta, workspace_id, station_id).current
         want = cur.checkpoint_id if cur is not None else None
         if st.live_checkpoint_id == want:
-            return
+            return True
         try:
             meta.put_expecting(st.model_copy(update={"live_checkpoint_id": want}), v)
-            return
+            return True
         except StaleVersion:
             continue
+    return False
 
 
 def _commit(platform: Any, *, station: Any, workspace_id: str, checkpoint_id: str, action: str, member_id: str,
@@ -277,7 +295,10 @@ def _commit(platform: Any, *, station: Any, workspace_id: str, checkpoint_id: st
             meta.put_if_unmoved(rec, h.versions)
         except StaleVersion:
             continue
-        _point_station(meta, station.id, workspace_id)
+        if not _point_station(meta, station.id, workspace_id):
+            raise PointerStale(rec, f"{rec.action} {rec.id} of {checkpoint_id} on station {station.name} is recorded "
+                                    "(the history is what station_default reads), but the station row moved on "
+                                    f"every one of {_TRIES} tries and its live_checkpoint_id was not updated")
         return rec
     raise PromotionRefused(f"station {station.name}: the promotion history moved on every one of {_TRIES} tries")
 
@@ -323,8 +344,7 @@ def station_default(meta: Any, workspace_id: str, station_id: str) -> str:
     cur = h.current
     if cur is None:
         raise PromotionRefused(f"station {station_id} has no promoted checkpoint")
-    verdicts = [e.data.get("regressed") for e in h.checks_of(cur.id)]
-    if verdicts and verdicts[-1] is True:
+    if h.verdict(cur.id) is True:
         raise PromotionRefused(f"station {station_id}: its promoted checkpoint {cur.checkpoint_id} regressed and the "
                                "last good one could not be restored; promote a verified checkpoint")
     return cur.checkpoint_id
@@ -456,7 +476,7 @@ def check_regression(platform: Any, *, station: str = "sim6", member_id: str, wo
                      allow_fakes=allow_fakes)
         return res
 
-    for side, ck in (("baseline", baseline), ("candidate", cur.checkpoint_id)):
+    for side, ck in (("candidate", cur.checkpoint_id), ("baseline", baseline)):  # an unstartable promotion first
         try:
             verify_for_station(platform, ck, station=st, wiring=wiring, workspace_id=workspace_id,
                                allow_fakes=allow_fakes)
@@ -482,7 +502,7 @@ def check_regression(platform: Any, *, station: str = "sim6", member_id: str, wo
         return verdict(None, [f"{r.pairs.n} of {r.pairs_planned} pairs judged ({r.pairs_pending} pending, "
                               f"{r.pairs_excluded} excluded): no verdict, nothing restored"],
                        comparison=c, plan_id=plan.id)
-    drop = c.p_baseline - c.p_candidate
+    drop = round(c.p_baseline - c.p_candidate, 9)  # rates of whole trials: 0.8 - 0.7 is 0.1, not 0.1000000001
     regressed = drop > rule.max_drop
     why = (f"{rule.metric}: baseline {c.p_baseline:.3f}, candidate {c.p_candidate:.3f}, drop {drop:+.3f} "
            f"{'above' if regressed else 'within'} max_drop {rule.max_drop:g} over {r.pairs.n} pairs")

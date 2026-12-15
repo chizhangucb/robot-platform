@@ -110,6 +110,9 @@ def submit(platform: Any, recipe: Any, *, revision_id: str, member_id: str, work
     job = {"recipe_key": recipe.key, "rung": recipe.rung.number, "recipe_digest": recipe.train.digest(),
            "revision_id": revision_id}
     if est.paid and policy.ask_above is not None and est.amount > policy.ask_above:
+        cannot = ledger.fits(est)
+        if cannot:  # nobody is asked to approve a job that could not run whatever they say
+            raise JobRefused("ledger", cannot)
         if req is None:
             req = request_approval(meta, workspace_id, est, requested_by=member_id, context=job)
             raise ApprovalNeeded([f"estimated {est.amount} {est.currency}, above the ask threshold "

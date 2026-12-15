@@ -334,12 +334,20 @@ def approvals_of(meta: Any, request: Any) -> list[Any]:
             if e.workspace_id == request.workspace_id and e.data.get("request_id") == request.id]
 
 
-def _approval_problems(meta: Any, approval: Any, request: Any, estimate: Estimate) -> list[str]:
+def _approval_problems(meta: Any, approval: Any, request: Any, estimate: Estimate,
+                       pins: dict[tuple[str, str], int | None] | None = None) -> list[str]:
     """Why ``approval`` is not a usable yes for ``estimate`` now: another request or amount, or its member is no
-    longer a live person holding a role with ``train:run`` in the workspace."""
-    from rplat.api.auth import ROLE_PERMISSIONS
-    from rplat.schema import Member, Role
+    longer a live person holding a role with ``train:run`` in the workspace.
 
+    Membership is read at a settled version of the workspace's membership log (A13), so a change committed and not
+    yet applied counts. With ``pins`` the rows read (the workspace at that version, the member, its roles) are added
+    to it, for the caller's conditional write: a change to any of them between this read and the write makes the
+    write fail and the caller read again."""
+    from rplat.api.auth import ROLE_PERMISSIONS
+    from rplat.api.membership_log import WorkspaceLog
+    from rplat.schema import Member, Role, Workspace
+
+    pins = {} if pins is None else pins
     out = []
     d, r = approval.data, request.data
     if approval.type != APPROVAL_EVENT or approval.workspace_id != request.workspace_id:
@@ -353,15 +361,31 @@ def _approval_problems(meta: Any, approval: Any, request: Any, estimate: Estimat
     for k in ("provider", "resource"):
         if r.get(k) != want[k]:
             out.append(f"request {request.id}: {k} {r.get(k)!r} is not the job's {want[k]!r}")
-    m = meta.try_get(Member, d.get("member_id")) if isinstance(d.get("member_id"), str) else None
-    if m is None or m.workspace_id != request.workspace_id:
+    ws = request.workspace_id
+    try:
+        pins[(Workspace.record_kind(), ws)] = WorkspaceLog(meta).head(ws)
+    except (KeyError, LookupError, RuntimeError) as e:
+        out.append(f"approval {approval.id}: the membership of workspace {ws} cannot be read settled ({e})")
+        return out
+    mid = d.get("member_id")
+    m, mv = None, None
+    if isinstance(mid, str) and meta.try_get(Member, mid) is not None:
+        m, mv = meta.get_versioned(Member, mid)
+        pins[(Member.record_kind(), mid)] = mv
+    if m is None or m.workspace_id != ws:
         out.append(f"approval {approval.id}: its member is not in the workspace")
         return out
     if m.kind != "person":
         out.append(f"approval {approval.id}: member {m.id} is an agent; an agent never approves spend")
     if m.login_subject is None or m.login_subject != d.get("subject"):
         out.append(f"approval {approval.id}: member {m.id} is no longer signed in as the person who approved")
-    roles = [x for x in meta.find(Role, member_id=m.id) if x.workspace_id == m.workspace_id]
+    roles = []
+    for x in meta.find(Role, member_id=m.id):
+        if x.workspace_id == m.workspace_id:
+            x, rv = meta.get_versioned(Role, x.id)
+            pins[(Role.record_kind(), x.id)] = rv
+            if x.member_id == m.id:
+                roles.append(x)
     if not any(APPROVE_PERMISSION in ROLE_PERMISSIONS.get(x.name, frozenset()) for x in roles):
         out.append(f"approval {approval.id}: member {m.id} no longer holds a role with {APPROVE_PERMISSION}")
     return out
@@ -485,18 +509,20 @@ class Ledger:
             raise SpendRefused(problems)
         return LedgerState(rows, versions)
 
-    def _append(self, make: Callable[[LedgerState, int], Any]) -> Any:
+    def _append(self, make: Callable[[LedgerState, int, dict], Any]) -> Any:
         """Read the ledger, let ``make`` decide (it raises to refuse) and build row ``n``, then insert it only if
-        nothing moved: one step under the store's write lock. A writer that lost reads again and decides again."""
+        nothing moved: the ledger rows and every row ``make`` pinned (an approver's membership). One step under the
+        store's write lock. A writer that lost reads again and decides again."""
         from rplat.store.integrity import StaleVersion
 
         for _ in range(_TRIES):
             st = self.state()
-            entry = make(st, len(st.rows))
+            pins: dict[tuple[str, str], int | None] = {}
+            entry = make(st, len(st.rows), pins)
             if self._before_commit is not None:
                 self._before_commit()
             try:
-                self.meta.put_if_unmoved(entry, st.versions)
+                self.meta.put_if_unmoved(entry, {**pins, **st.versions})
                 return entry
             except StaleVersion:
                 continue
@@ -509,21 +535,12 @@ class Ledger:
         step that writes the row."""
         from rplat.schema import CostEntry
 
-        def make(st: LedgerState, seq: int) -> Any:
-            problems = []
-            if estimate.currency != self.policy.currency:
-                problems.append(f"the estimate is in {estimate.currency}, the ledger in {self.policy.currency}")
+        def make(st: LedgerState, seq: int, pins: dict) -> Any:
+            problems = self._fit_problems(st, estimate)
             note: dict[str, Any] = {"seq": seq}
             if estimate.paid:
-                problems += [f"paid job refused: {p}" for p in self.policy.paid_problems()]
-                if not problems:
-                    after = st.committed + estimate.amount
-                    if after > self.policy.total_cap:
-                        problems.append(
-                            f"would pass the cap: {_s(st.committed)} committed + {_s(estimate.amount)} estimated = "
-                            f"{_s(after)}, above the total cap {_s(self.policy.total_cap)} {self.policy.currency}")
                 if not problems and estimate.amount > self.policy.ask_above:
-                    problems += self._yes_problems(st, estimate, request, approval)
+                    problems += self._yes_problems(st, estimate, request, approval, pins)
                     if not problems:
                         note.update(request_id=request.id, approval_id=approval.id)
             if problems:
@@ -535,7 +552,27 @@ class Ledger:
 
         return self._append(make)
 
-    def _yes_problems(self, st: LedgerState, estimate: Estimate, request: Any, approval: Any) -> list[str]:
+    def _fit_problems(self, st: LedgerState, estimate: Estimate) -> list[str]:
+        problems = []
+        if estimate.currency != self.policy.currency:
+            problems.append(f"the estimate is in {estimate.currency}, the ledger in {self.policy.currency}")
+        if estimate.paid:
+            problems += [f"paid job refused: {p}" for p in self.policy.paid_problems()]
+            if not problems:
+                after = st.committed + estimate.amount
+                if after > self.policy.total_cap:
+                    problems.append(
+                        f"would pass the cap: {_s(st.committed)} committed + {_s(estimate.amount)} estimated = "
+                        f"{_s(after)}, above the total cap {_s(self.policy.total_cap)} {self.policy.currency}")
+        return problems
+
+    def fits(self, estimate: Estimate) -> list[str]:
+        """Why ``estimate`` could not be admitted whatever anyone approves (currency, settings, cap), as of now.
+        Advisory, for asking nobody to approve a job that cannot run: ``admit`` checks again under the lock."""
+        return self._fit_problems(self.state(), estimate)
+
+    def _yes_problems(self, st: LedgerState, estimate: Estimate, request: Any, approval: Any,
+                      pins: dict) -> list[str]:
         above = (f"estimated {_s(estimate.amount)} {estimate.currency}, above the ask threshold "
                  f"{_s(self.policy.ask_above)}")
         if request is None or approval is None:
@@ -544,7 +581,7 @@ class Ledger:
             return [f"{above}: {request.id} is not a spend approval request of this workspace"]
         if any(r.approval_id == approval.id for r in st.rows):
             return [f"{above}: approval {approval.id} was already used by another job"]
-        return [f"{above}: {p}" for p in _approval_problems(self.meta, approval, request, estimate)]
+        return [f"{above}: {p}" for p in _approval_problems(self.meta, approval, request, estimate, pins)]
 
     def record_actual(self, estimate_id: str, amount: Any, *, recorded_by: str | None,
                       training_job_id: str | None = None, note: str = "") -> Any:
@@ -553,7 +590,7 @@ class Ledger:
 
         amt = money(amount, "actual")
 
-        def make(st: LedgerState, seq: int) -> Any:
+        def make(st: LedgerState, seq: int, pins: dict) -> Any:
             est = next((r for r in st.rows if r.entry.id == estimate_id), None)
             if est is None or est.entry.kind != "estimate":
                 raise SpendRefused(f"no estimate {estimate_id} in this ledger")
