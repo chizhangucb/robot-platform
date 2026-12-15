@@ -281,12 +281,26 @@ def _handler(signum: int, frame: Any) -> None:
 
 def _entering(frame: Any) -> bool:
     """Whether the signal came while a scope was being entered (the frame it interrupted, or one that frame runs
-    for, such as a tracer's)."""
+    for, such as a tracer's), or inside a trace function (a debugger's, a sweep's). An exception a trace function
+    raises lands where no ``with`` can clean up: on a ``with`` statement's last line it skips that ``__exit__``, and
+    the handler would stay in place for good. There the effect waits for the next drain, as it does here."""
+    tracer = _code(sys.gettrace())
     while frame is not None:
         if frame.f_code in _WAIT_IN:
             return True
-        frame = frame.f_back
+        up = frame.f_back
+        if frame.f_code is tracer or (up is not None and frame.f_code is _code(up.f_trace)):
+            return True
+        frame = up
     return False
+
+
+def _code(fn: Any) -> Any:
+    """The code a trace function runs (a function, a bound method or an object with ``__call__``), else None."""
+    if fn is None:
+        return None
+    fn = getattr(fn, "__func__", fn)
+    return getattr(fn, "__code__", None) or getattr(getattr(type(fn), "__call__", None), "__code__", None)
 
 
 _handler._rplat_hold = True  # type: ignore[attr-defined]

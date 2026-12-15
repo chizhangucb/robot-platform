@@ -21,7 +21,7 @@ import threading
 import time
 
 import pytest
-from collect_kit import teleop_rig
+from collect_kit import LATCH_MS, teleop_rig
 from mcap.exceptions import EndOfFile
 from mcap.stream_reader import StreamReader
 
@@ -60,7 +60,6 @@ from rplat.station.loop import (
 )
 
 WS = snap.LOCAL_WORKSPACE_ID
-LATCH_MS = 10.0
 
 
 @pytest.fixture(autouse=True)

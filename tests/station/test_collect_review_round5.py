@@ -25,7 +25,7 @@ import time
 import traceback
 
 import pytest
-from collect_kit import teleop_rig
+from collect_kit import LATCH_MS, teleop_rig
 from mcap.stream_reader import StreamReader
 
 from rplat import stop_signals
@@ -50,7 +50,6 @@ from rplat.station.loop import (
 )
 
 WS = snap.LOCAL_WORKSPACE_ID
-LATCH_MS = 10.0
 STALL_S = 0.05
 
 
@@ -394,6 +393,8 @@ def _swept_run(home, monkeypatch, at=None, sig=signal.SIGINT):
 
     def logged(fn, name):
         def wrapper():
+            if name == "uninstall":
+                installs.append("uninstall called")
             out = fn()
             where = " < ".join(f"{f.filename.rsplit('/', 1)[-1]}:{f.lineno}:{f.name}"
                                for f in reversed(traceback.extract_stack(limit=6)[:-1]))
@@ -423,10 +424,17 @@ def _swept_run(home, monkeypatch, at=None, sig=signal.SIGINT):
     if st is not None and (st.installed or st.blocks or st.came or st.busy
                            or signal.getsignal(signal.SIGINT) is not signal.default_int_handler):
         run.left = (f"stop handler state left behind: {vars(st)}, SIGINT handler {signal.getsignal(signal.SIGINT)}; "
-                    f"last owning installs and uninstalls: {[x for x in installs if '->False' not in x][-4:]}, last: {installs[-2:]}")
+                    f"trail: {[x for x in installs if '->False' not in x][-8:]}, last: {installs[-2:]}")
+        print(f"\n{run.left}")  # whole, where an assertion message would be cut short
         for s, h in list(st.old.items()) or [(signal.SIGINT, signal.default_int_handler)]:
             signal.signal(s, h)  # put it right, so the next point starts clean
         signal.signal(signal.SIGINT, signal.default_int_handler)
+        if st.mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, st.mask)
+        if st.wake is not None:
+            signal.set_wakeup_fd(st.wake)
+        if st.switch is not None:
+            sys.setswitchinterval(st.switch[0])
         st.__init__()
     index_pending(p, [])  # a catch-up must not index what the run refused either
     bad = []

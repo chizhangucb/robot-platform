@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 
 import pytest
-from collect_kit import teleop_rig
+from collect_kit import LATCH_MS, teleop_rig
 
 from rplat import stop_signals
 from rplat.adapters.robot.sim6 import HOME
@@ -42,7 +42,6 @@ from rplat.safety.latch import StopLatch
 from rplat.schema import InitialCondition
 from rplat.station.loop import Stopped
 
-LATCH_MS = 10.0
 STALL_MS = 150.0
 STOPS = [signal.SIGINT, signal.SIGTERM]
 STOP_IDS = ["SIGINT", "SIGTERM"]
@@ -308,6 +307,49 @@ def test_an_episode_starts_without_walking_the_heap():
     print(f"\nepisode heap freeze with 3 million objects, load average {os.getloadavg()[0]:.2f}: {took_ms:.3f} ms")
     assert frozen > 3_000_000
     assert took_ms < 5.0, took_ms
+
+
+def test_a_stop_signal_inside_a_trace_function_never_leaves_the_handler_in_place():
+    """Found by the round 5 sweep (its tracer is a trace function): a signal whose handler ran inside the tracer, on
+    the line event of a ``with stop_signals.watching()`` statement's exit, raised there, and Python then skipped
+    that ``__exit__``: the handler stayed in place and the stop signals stayed blocked. Inside a trace function the
+    effect now waits for the next drain, the scope's own exit, which raises it once the handler is put back."""
+
+    def body():
+        with stop_signals.watching():
+            x = 1
+        return x
+
+    with_line, seen = body.__code__.co_firstlineno + 1, []
+
+    def local(frame, event, arg):
+        if event == "line" and frame.f_lineno == with_line:
+            seen.append(1)
+            if len(seen) == 2:  # the with's exit: the signal, and the handler runs in this loop
+                os.kill(os.getpid(), signal.SIGINT)
+                t0 = time.monotonic()
+                while time.monotonic() - t0 < 1.0 and not stop_signals._st.came:
+                    pass
+        return local
+
+    sys.settrace(lambda frame, event, arg: local if frame.f_code is body.__code__ else None)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            body()
+    finally:
+        sys.settrace(None)
+        left = stop_signals._st.installed
+        if left:  # put it right for the tests after this one
+            for s, h in stop_signals._st.old.items():
+                signal.signal(s, h)
+            if stop_signals._st.mask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, stop_signals._st.mask)
+            if stop_signals._st.wake is not None:
+                signal.set_wakeup_fd(stop_signals._st.wake)
+            stop_signals._st.__init__()
+    assert len(seen) == 2
+    assert not left
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
 
 
 def test_an_episodes_warm_up_starts_a_new_take_not_the_last_episodes(tmp_path):

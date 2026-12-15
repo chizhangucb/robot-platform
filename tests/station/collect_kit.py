@@ -1,6 +1,8 @@
 """A control loop on sim6 in sim time with a teleop driver in place of a policy. Not a test file."""
 from __future__ import annotations
 
+import os
+
 from loop_kit import RATE, ROLE, Rig
 
 from rplat import slots
@@ -11,6 +13,12 @@ from rplat.schema import new_id
 from rplat.station.collect import TeleopDriver, teleop_checkpoint
 from rplat.station.limits import limits_from_profile, safety_profile
 from rplat.station.loop import ControlLoop, LoopSettings, SimClock
+
+#: How long a stop signal may take to set the latch, in every latch test and stop sweep. 10 ms is the bound, and the
+#: proof is measured on the builder's Mac with the load average under 8. GitHub's shared runners (2 vCPUs, noisy
+#: neighbours) wake the stop thread late at times, so on CI (``CI`` or ``GITHUB_ACTIONS`` set) the bound is 50 ms
+#: (coordinator ruling, approved by Chi). Every behaviour check stays as strict on CI.
+LATCH_MS = 50.0 if (os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS")) else 10.0
 
 
 def teleop_rig(tmp_path, device, *, episode_s: float = 1.0, stall_s: float = 0.5, steps_per_call: int = 2,
