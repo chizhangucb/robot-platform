@@ -60,18 +60,136 @@ def test_the_gate_rejects_a_misaligned_splat_and_the_twin_is_unchanged(setup, si
     assert sorted(x.name for x in (d / "splats").iterdir()) == [first.stages["job"]["run_id"]]
 
 
-def test_a_drifted_station_camera_rejects_before_any_render(setup, sim_capture, tmp_path):
+def _tampered(sim_capture, tmp_path, name, edit):
     import shutil
 
-    p, scene, d, path, fc = setup
-    cap = tmp_path / "drift"
+    cap = tmp_path / name
     shutil.copytree(sim_capture, cap)
     m = json.loads((cap / "capture.json").read_text())
-    m["anchors"]["overhead"]["center"][0] += 0.02  # the calibration says one place, the frame was taken at another
+    edit(m["anchors"])
     (cap / "capture.json").write_text(json.dumps(m))
+    return cap
+
+
+def _nothing_started(p, d, path, before):
+    staged = p.workdir("splat_inputs", "ws_000000000000000a")
+    assert not staged.exists() or not any(staged.iterdir()), "nothing staged, so no job was started"
+    assert path.read_bytes() == before and not (d / "splats").exists()
+
+
+def test_a_drifted_station_camera_is_refused_before_any_job(setup, sim_capture, tmp_path):
+    p, scene, d, path, fc = setup
+
+    def drift(a):
+        a["overhead"]["center"][0] += 0.02  # the calibration says one place, the twin's camera is at another
+
+    cap = _tampered(sim_capture, tmp_path, "drift", drift)
     before = path.read_bytes()
+    with pytest.raises(sp.SplatRefused, match=r"not the twin's cameras.*overhead: 20\.00 mm"):
+        run(p, scene, d, path, cap, fc)
+    _nothing_started(p, d, path, before)
+
+
+def _turn(a):
+    for x in a.values():
+        x["center"] = (rz(10.0) @ np.array(x["center"])).tolist()
+        x["rotation"] = (rz(10.0) @ np.array(x["rotation"])).tolist()
+
+
+def _swap(a):
+    a["front"], a["overhead"] = a["overhead"], a["front"]
+
+
+def _every(f):
+    def edit(a):
+        for x in a.values():
+            x["center"] = f(np.array(x["center"])).tolist()
+    return edit
+
+
+@pytest.mark.parametrize("name,edit", [
+    ("shift 5 cm", _every(lambda c: c + [0.05, 0.0, 0.0])),
+    ("scale 1.10x", _every(lambda c: c * 1.10)),
+    ("scale 2x", _every(lambda c: c * 2.0)),
+    ("turn 10 deg", _turn),
+    ("front and overhead swapped", _swap),
+])
+def test_a_capture_calibration_that_is_not_the_twins_cameras_is_refused_before_any_job(setup, sim_capture, tmp_path,
+                                                                                       name, edit):
+    """Review R1: a consistent shift, scale or turn of every anchor in capture.json was promoted with an alignment
+    error of 1e-16 while the splat was 50 to 1094 mm off, because alignment and the gate trusted the bundle's own
+    calibration. The twin's scene is the only station frame: every anchor is checked against it first."""
+    p, scene, d, path, fc = setup
+    cap = _tampered(sim_capture, tmp_path, name.replace(" ", "_"), edit)
+    before = path.read_bytes()
+    with pytest.raises(sp.SplatRefused, match="not the twin's cameras") as e:
+        run(p, scene, d, path, cap, fc)
+    assert e.value.stage == "capture"
+    _nothing_started(p, d, path, before)
+
+
+def test_alignment_and_the_gate_use_the_twins_cameras_not_the_capture_calibration(setup, sim_capture, tmp_path,
+                                                                                    monkeypatch):
+    """Review R1: an anchor calibration inside the tolerance (every anchor 3 mm off, one way) is accepted, but the
+    station frame still comes from the scene: the alignment target, the recorded errors and the gate's render poses
+    are the twin's cameras, so the splat lands where the truth is."""
+    from rplat.twin.align import rotation_angle_deg
+    from rplat.twin.scene import camera_poses
+
+    p, scene, d, path, fc = setup
+    cap = _tampered(sim_capture, tmp_path, "shift3mm", _every(lambda c: c + [0.003, 0.0, 0.0]))
+    twin_cams = camera_poses(scene)
+    seen = {}
+    real_cams = sp._Cameras
+
+    class Spy(real_cams):
+        def camera_poses(self):
+            seen.update(super().camera_poses())
+            return super().camera_poses()
+
+    monkeypatch.setattr(sp, "_Cameras", Spy)
     r = run(p, scene, d, path, cap, fc)
-    assert r.state == "rejected" and "alignment: FAIL" in r.reason and "gate" not in r.stages
+    assert r.state == "promoted", r.reason
+    assert r.stages["capture"]["anchors_vs_twin"]["front"]["position_m"] == pytest.approx(0.003)
+    assert r.stages["alignment_vs_truth"]["max_point_error_m"] < 1e-6, "the 3 mm in capture.json did not move it"
+    a = r.stages["alignment"]
+    t = Similarity.from_dict(a["transform"])
+    for cam, (c, rot, fovy) in twin_cams.items():
+        assert np.allclose(seen[cam][0], c) and np.allclose(seen[cam][1], rot) and seen[cam][2] == fovy
+    # the recorded per-anchor error is against the twin's cameras: recompute it from the truth poses
+    from rplat.twin.capture import load_capture
+    from rplat.twin.poses import solve
+
+    sol = solve(load_capture(cap), "fake", None)
+    for cam, (c, rot, _) in twin_cams.items():
+        sc, sr = sol.poses[f"anchor_{cam}"]
+        assert a["position_errors_m"][cam] == pytest.approx(float(np.linalg.norm(t.points(sc) - c)), abs=1e-9)
+        assert a["rotation_errors_deg"][cam] == pytest.approx(rotation_angle_deg(t.rotate(sr), rot), abs=1e-6)
+    assert Scene.load(path).values["visual.splat.alignment_error_m"].value == pytest.approx(a["max_position_error_m"])
+
+
+def test_a_twin_camera_that_moved_rejects_at_alignment_against_the_scene(setup, sim_capture, tmp_path):
+    """The scene says the overhead camera is 2 cm off where the frames were taken, and the capture's calibration
+    agrees with the scene: the check before the job passes, and alignment against the scene's cameras fails."""
+    from rplat.twin.scene import camera_poses
+
+    p, _, d, path, fc = setup
+    base = Scene.load(path)
+    pos = list(base.get("cameras.overhead.pos_m"))
+    pos[0] += 0.02
+    moved = base.with_value("cameras.overhead.pos_m", pos, "measured", "test")
+    moved.save(path)
+    cams = camera_poses(moved)
+
+    def agree(a):
+        for cam, x in a.items():
+            x["center"], x["rotation"] = cams[cam][0].tolist(), cams[cam][1].tolist()
+
+    cap = _tampered(sim_capture, tmp_path, "moved", agree)
+    before = path.read_bytes()
+    r = run(p, moved, d, path, cap, fc)
+    assert r.state == "rejected" and "alignment: FAIL" in r.reason and "gate" not in r.stages, r.reason
+    assert r.stages["alignment"]["max_position_error_m"] > 0.005
     assert path.read_bytes() == before and not (d / "splats").exists()
 
 
@@ -181,6 +299,110 @@ def test_a_scene_write_that_fails_removes_the_splat_directory(tmp_path, monkeypa
     with pytest.raises(OSError):
         sp.promote(d, path, scene.digest(), new, "job_x", {"splat.ply": b"x", "evidence/a.png": b"y"})
     assert path.read_bytes() == before and list((d / "splats").iterdir()) == []
+
+
+def _promote_with(tmp_path, monkeypatch, fake_replace):
+    """promote one splat with ``os.replace`` in splat.py swapped for ``fake_replace(real, src, dst, scene_path)``."""
+    import hashlib
+    import os
+
+    from rplat.twin.scene import scene_from_sim6
+
+    scene = scene_from_sim6()
+    d = tmp_path / "twin"
+    d.mkdir()
+    path = d / "scene.yaml"
+    scene.save(path)
+    ply = b"a complete splat"
+    new = sp.scene_with_splat(scene, hashlib.sha256(ply).hexdigest(), "c" * 64, 0.001, "job_x")
+    real = os.replace
+    monkeypatch.setattr(sp.os, "replace", lambda src, dst: fake_replace(real, src, dst, path))
+    with pytest.raises((KeyboardInterrupt, OSError)):
+        sp.promote(d, path, scene.digest(), new, "job_x", {"splat.ply": ply})
+    monkeypatch.setattr(sp.os, "replace", real)
+    return scene, new, d, path
+
+
+def test_an_interrupt_after_the_scene_is_replaced_keeps_the_splat_the_scene_names(tmp_path, monkeypatch):
+    """Review R2: SIGINT landing after the scene's rename but before the write returned ran the rollback, so the new
+    scene named a splat directory that had just been removed. Cleanup now reads the scene on disk."""
+    def replace_then_sigint(real, src, dst, scene_path):
+        real(src, dst)
+        if dst == scene_path:
+            raise KeyboardInterrupt
+
+    _, new, d, path = _promote_with(tmp_path, monkeypatch, replace_then_sigint)
+    assert Scene.load(path).digest() == new.digest(), "the scene was replaced"
+    assert (d / "splats" / "job_x" / "splat.ply").read_bytes() == b"a complete splat", "and its splat is kept"
+    assert sorted(x.name for x in (d / "splats").iterdir()) == ["job_x"], "no staging left"
+
+
+def test_an_interrupt_before_the_scene_is_replaced_removes_the_new_splat(tmp_path, monkeypatch):
+    def sigint(real, src, dst, scene_path):
+        raise KeyboardInterrupt
+
+    old, _, d, path = _promote_with(tmp_path, monkeypatch, sigint)
+    assert Scene.load(path).digest() == old.digest() and list((d / "splats").iterdir()) == []
+
+
+def test_a_scene_that_cannot_be_read_after_a_failed_write_keeps_the_splat(tmp_path, monkeypatch):
+    """A reference that cannot be resolved means keep: an unused directory is harmless, a scene naming a removed
+    splat is not."""
+    def garbled(real, src, dst, scene_path):
+        scene_path.write_bytes(b"\x00 not yaml: [")
+        raise OSError(5, "Input/output error")
+
+    _, _, d, path = _promote_with(tmp_path, monkeypatch, garbled)
+    assert (d / "splats" / "job_x" / "splat.ply").exists()
+
+
+# ---------------------------------------------------------------- the twin's cameras, from the scene
+
+
+def test_the_scenes_cameras_are_where_sim6_puts_them_at_home(sim6_scene):
+    from rplat import slots
+    from rplat.twin.scene import camera_poses
+
+    arm = slots.create("robot", "sim6")
+    arm.connect()
+    want = arm.camera_poses()
+    got = camera_poses(sim6_scene)
+    assert set(got) == set(want) == {"front", "overhead", "wrist"}
+    for cam in want:
+        assert np.allclose(got[cam][0], want[cam][0], atol=1e-12) and np.allclose(got[cam][1], want[cam][1], atol=1e-12)
+        assert got[cam][2] == want[cam][2]
+
+
+def test_the_scenes_camera_values_move_its_cameras(sim6_scene):
+    from rplat.twin.scene import camera_poses
+
+    base = camera_poses(sim6_scene)
+    hand = list(sim6_scene.get("geometry.link.hand.offset_m"))
+    hand[2] += 0.01
+    moved = camera_poses(sim6_scene.with_value("geometry.link.hand.offset_m", hand, "measured", "t")
+                         .with_value("cameras.front.pos_m", [0.62, 0.04, 0.35], "measured", "t")
+                         .with_value("cameras.front.fovy_deg", 50.0, "measured", "t"))
+    assert np.linalg.norm(moved["wrist"][0] - base["wrist"][0]) == pytest.approx(0.01, abs=1e-9)
+    assert np.allclose(moved["front"][0], [0.62, 0.04, 0.35]) and moved["front"][2] == 50.0
+    assert not np.allclose(moved["front"][1], base["front"][1]), "the front camera still looks at its target"
+    assert np.allclose(moved["overhead"][0], base["overhead"][0])
+
+
+def test_a_scene_that_cannot_place_its_cameras_is_refused(sim6_scene, setup, sim_capture):
+    from rplat.twin.scene import SceneError, camera_poses
+
+    vals = {k: v.model_dump(mode="json") for k, v in sim6_scene.values.items()}
+    with pytest.raises(SceneError, match="no camera model for station 'sim7'"):
+        camera_poses(Scene.build("sim7", vals))
+    extra = sim6_scene.with_value("cameras.side.pos_m", [1.0, 0.0, 0.3], "measured", "t")
+    with pytest.raises(SceneError, match="cameras.*side.*sim6 does not have"):
+        camera_poses(extra)
+    gone = Scene.build("sim6", {k: v for k, v in vals.items() if k != "cameras.wrist.pos_m"})
+    with pytest.raises(SceneError, match="no cameras.wrist.pos_m"):
+        camera_poses(gone)
+    p, _, d, path, fc = setup
+    with pytest.raises(sp.SplatRefused, match="scene: .*no cameras.wrist.pos_m"):
+        run(p, gone, d, path, sim_capture, fc)
 
 
 # ---------------------------------------------------------------- live, through the CLI

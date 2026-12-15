@@ -22,14 +22,18 @@ Data shape
 
 Stages, in order; each refuses by name, and nothing reaches the twin unless every one passes:
 
-1. load the capture (every file hashed as read);
+1. load the capture (every file hashed as read), then check every anchor the capture brings against the twin's own
+   calibrated camera (``scene.camera_poses``: centre, rotation and field of view, from the scene alone). The
+   capture's calibration is only checked, never used: a mismatch past the alignment tolerance is refused by name;
 2. pose solve (``rplat.twin.poses``);
 3. train: one compute job (``rplat.improve.jobs.run_job``: the ledger, the cap, the mirror, teardown);
-4. align the solver frame to the calibrated anchor cameras (``rplat.twin.align``);
-5. image-equivalence gate per anchor view: the splat drawn at each calibrated camera against that camera's captured
-   frame (``rplat.twin.gates.image_gate``), computed on the scene the splat will be recorded in;
-6. promote: under the twin's scene lock (``scene.scene_lock``), refuse if the scene changed since stage 1, then put the splat directory in place
-   and write the scene, which names it.
+4. align the solver frame to the twin's calibrated cameras (``rplat.twin.align``), so the recorded alignment error
+   is measured against the scene's cameras;
+5. image-equivalence gate per anchor view: the splat drawn at each of the twin's calibrated cameras against that
+   camera's captured frame (``rplat.twin.gates.image_gate``), computed on the scene the splat will be recorded in;
+6. promote: under the twin's scene lock (``scene.scene_lock``), refuse if the scene changed since stage 1, then put
+   the splat directory in place and write the scene, which names it. Once the scene is replaced, the splat it names
+   is never removed: cleanup reads the scene on disk and removes only a splat it does not name.
 
 Trainers (inside the job): ``fake`` puts a Gaussian at every sparse point, sizes it from its neighbours' spacing (the
 3DGS start) and colours it with the median of what the training views that see it show; no optimisation. It stands in
@@ -388,13 +392,48 @@ class SplatRun:
 
 
 class _Cameras:
-    """The capture's calibrated anchor cameras, as a renderer reads a robot's."""
+    """The twin's calibrated cameras (``scene.camera_poses``), as a renderer reads a robot's."""
 
-    def __init__(self, capture: Any):
-        self._poses = {cam: (c, r, capture.anchor_frame(cam).fovy_deg) for cam, (c, r, _) in capture.anchors.items()}
+    def __init__(self, poses: Mapping[str, tuple[Any, Any, float]]):
+        self._poses = dict(poses)
 
     def camera_poses(self) -> dict[str, tuple[Any, Any, float]]:
         return dict(self._poses)
+
+
+#: how far an anchor frame's field of view may be from the twin's camera
+FOVY_TOL_DEG = 0.01
+
+
+def check_anchors(capture: Any, station: Mapping[str, tuple[Any, Any, float]], tolerance_m: float,
+                  tolerance_deg: float) -> dict[str, dict[str, float]]:
+    """Every anchor the capture brings (its calibrated centre and rotation, and its frame's field of view) against
+    the twin's own camera of that name. The capture's calibration is never used for anything else: it is only
+    checked, so a stale, foreign, rescaled or swapped calibration in ``capture.json`` cannot set the station frame.
+    Returns the per-camera differences, or raises ``SplatRefused`` naming every camera past the tolerance."""
+    from rplat.twin.align import rotation_angle_deg
+
+    out, bad = {}, []
+    for cam in sorted(capture.anchors):
+        if cam not in station:
+            bad.append(f"{cam}: the twin has no camera of that name")
+            continue
+        c, r, _ = capture.anchors[cam]
+        sc, sr, sf = station[cam]
+        diff = {"position_m": float(np.linalg.norm(np.asarray(c, dtype=float) - np.asarray(sc, dtype=float))),
+                "rotation_deg": rotation_angle_deg(np.asarray(r, dtype=float), np.asarray(sr, dtype=float)),
+                "fovy_deg": abs(float(capture.anchor_frame(cam).fovy_deg) - float(sf))}
+        if not all(math.isfinite(v) for v in diff.values()):
+            bad.append(f"{cam}: the difference is not a number")
+        elif diff["position_m"] > tolerance_m or diff["rotation_deg"] > tolerance_deg or diff["fovy_deg"] > FOVY_TOL_DEG:
+            bad.append(f"{cam}: {diff['position_m'] * 1000:.2f} mm, {diff['rotation_deg']:.3f} deg, fovy "
+                       f"{diff['fovy_deg']:.3f} deg off")
+        out[cam] = diff
+    if bad:
+        raise SplatRefused("capture", "the capture's anchor calibration is not the twin's cameras (tolerance "
+                                      f"{tolerance_m * 1000:.2f} mm, {tolerance_deg:.3f} deg, fovy {FOVY_TOL_DEG} deg): "
+                           + "; ".join(bad))
+    return out
 
 
 def truth_error(alignment: Any, solution: Any, capture: Any, within_m: float = 1.0) -> dict[str, float] | None:
@@ -461,7 +500,7 @@ def run_pipeline(platform: Any, *, scene: Any, twin_dir: Path, scene_path: Path,
     from rplat.twin import gates
     from rplat.twin.capture import CaptureError, _png_bytes, load_capture
     from rplat.twin.poses import PoseError, solve
-    from rplat.twin.scene import SceneError
+    from rplat.twin.scene import SceneError, camera_poses
 
     if trainer not in TRAINERS:
         raise SplatRefused("arguments", f"unknown trainer {trainer!r}; known: {', '.join(TRAINERS)}")
@@ -487,8 +526,16 @@ def run_pipeline(platform: Any, *, scene: Any, twin_dir: Path, scene_path: Path,
     missing = [c for c in cams if c not in cap.anchors]
     if missing:
         raise SplatRefused("capture", f"the twin's cameras {missing} have no anchor frame; the image gate needs each")
+    try:  # the station frame is the twin's calibrated cameras, read from the scene the splat will be recorded in
+        station = camera_poses(scene)
+    except SceneError as e:
+        raise SplatRefused("scene", str(e)) from None
+    anchor_check = check_anchors(cap, station, kw.get("tolerance_m", al.DEFAULT_TOL_M),
+                                 kw.get("tolerance_deg", al.DEFAULT_TOL_DEG))
+    anchors = {c: station[c] for c in sorted(cap.anchors)}
     stages: dict[str, Any] = {"capture": {"digest": cap.digest, "path": str(cap.path), "frames": len(cap.frames),
-                                          "guide_frames": len(cap.of_role("guide")), "anchors": sorted(cap.anchors)}}
+                                          "guide_frames": len(cap.of_role("guide")), "anchors": sorted(cap.anchors),
+                                          "anchors_vs_twin": anchor_check}}
     try:
         sol = solve(cap, solver, solver_options)
     except PoseError as e:
@@ -520,8 +567,8 @@ def run_pipeline(platform: Any, *, scene: Any, twin_dir: Path, scene_path: Path,
         return SplatRun("failed", f"the training job's output cannot be used: {e}", stages)
     stages["train"] = {k: info[k] for k in sorted(info) if k != "input_sha256"}
     try:
-        alignment = al.align_to_cameras({c: sol.poses[cap.anchor_frame(c).name] for c in cap.anchors},
-                                        {c: (p[0], p[1]) for c, p in cap.anchors.items()}, **kw)
+        alignment = al.align_to_cameras({c: sol.poses[cap.anchor_frame(c).name] for c in anchors},
+                                        {c: (p[0], p[1]) for c, p in anchors.items()}, **kw)
     except al.AlignError as e:
         stages["alignment"] = {"error": str(e)}
         return SplatRun("rejected", f"alignment: {e}", stages)
@@ -544,9 +591,9 @@ def run_pipeline(platform: Any, *, scene: Any, twin_dir: Path, scene_path: Path,
     from rplat import slots
 
     renderer = slots.create("renderer", "splat", splat=world)
-    cams_obj = _Cameras(cap)
+    cams_obj = _Cameras(anchors)
     renders, pairs = {}, {}
-    for cam in sorted(cap.anchors):
+    for cam in sorted(anchors):
         real = cap.anchor_frame(cam).image
         sim = renderer.render(cams_obj, cam, real.shape[1], real.shape[0])
         renders[cam] = sim
@@ -585,9 +632,15 @@ def promote(twin_dir: Path, scene_path: Path, expected_digest: str, new_scene: A
 
     The scene is the record: a splat directory it does not name is never read (the renderer checks the sha256 the
     scene holds), so a crash between the two steps leaves an unused directory, never a splat in use without its
-    record. On a refusal or failure the new directory is removed and the scene is as it was."""
+    record. On a refusal or failure before the scene is replaced, the new directory is removed and the scene is as it
+    was. Whether the scene was replaced is read from the scene on disk, never from where an exception came from: a
+    splat the scene on disk names (or a scene that cannot be read) is kept."""
     from rplat.twin.scene import SceneError, check_scene, scene_lock
 
+    try:
+        splat_sha = new_scene.get("visual.splat.sha256")
+    except SceneError as e:
+        raise SplatError(f"the new scene does not name a splat: {e}") from None
     tok = secrets.token_hex(4)
     root = twin_dir / "splats"
     root.mkdir(parents=True, exist_ok=True)
@@ -608,11 +661,25 @@ def promote(twin_dir: Path, scene_path: Path, expected_digest: str, new_scene: A
             try:
                 _write_whole(scene_path, new_scene.to_yaml().encode("utf-8"))
             except BaseException:
-                shutil.rmtree(final, ignore_errors=True)
+                if not _scene_names(scene_path, splat_sha):
+                    shutil.rmtree(final, ignore_errors=True)
                 raise
     finally:
         shutil.rmtree(staged, ignore_errors=True)
     return final
+
+
+def _scene_names(scene_path: Path, splat_sha: str) -> bool:
+    """Whether the scene on disk names the splat ``splat_sha``. A scene that cannot be read counts as naming it: a
+    reference that cannot be resolved means keep (an unused directory is harmless, a scene naming a missing splat is
+    not)."""
+    from rplat.twin.scene import Scene
+
+    try:
+        v = Scene.load(scene_path).values.get("visual.splat.sha256")
+    except Exception:  # noqa: BLE001 - any failure to read the scene means keep
+        return True
+    return v is not None and v.value == splat_sha
 
 
 if __name__ == "__main__":

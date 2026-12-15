@@ -391,6 +391,21 @@ def scene_from_sim6() -> Scene:
     return Scene.build("sim6", raw_scene_values())
 
 
+def camera_poses(scene: Scene) -> dict[str, tuple[Any, Any, float]]:
+    """The twin's calibrated cameras in the station frame, read from ``scene`` alone: ``name -> (centre (3,),
+    rotation (3, 3) with the camera's axes as columns, fovy degrees)``, posed by the station's pinned model with the
+    arm at its home pose. A station with no camera model, or a scene that cannot place a camera, is refused
+    (``SceneError``)."""
+    if scene.twin_of != "sim6":
+        raise SceneError(f"no camera model for station {scene.twin_of!r}: its cameras cannot be placed from the scene")
+    from rplat.adapters.robot._sim6_scene import camera_poses as sim6_camera_poses
+
+    try:
+        return sim6_camera_poses({k: v.value for k, v in scene.values.items()})
+    except (ValueError, KeyError) as e:
+        raise SceneError(f"the scene's cameras cannot be placed: {e}") from None
+
+
 def _shape(value: Any) -> int:
     """0 for a scalar, else the list length."""
     return len(value) if isinstance(value, (tuple, list)) else 0
