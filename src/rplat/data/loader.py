@@ -110,7 +110,7 @@ class SessionTracks:
     arms: Mapping[str, ArmTrack]
 
 
-def _after_commit(reader: SessionReader) -> Callable[[str, int, int], bool]:
+def after_commit(reader: SessionReader) -> Callable[[str, int, int], bool]:
     """Whether a message is from inside a committed episode's time range but came after its commit (a ``sequence``
     above the commit's last one for its topic). ADR 0007 drops such a sample from the episode; it never trains,
     even when an exception lets the gate's timestamp check through."""
@@ -135,7 +135,7 @@ def read_tracks(path: str | Path) -> SessionTracks:
     roles = sorted({s.role for s in infos if s.kind == "control_step" and s.role})
     names = {(s.kind, s.role): s.names for s in infos}
     hz = {s.role: s.nominal_hz for s in infos if s.kind == "control_step"}
-    late = _after_commit(reader)
+    late = after_commit(reader)
     arms: dict[str, ArmTrack] = {}
     for r in roles:
         jt, jv = [], []

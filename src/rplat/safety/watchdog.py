@@ -66,6 +66,9 @@ class Watchdog:
         self._stop.set()
 
     def _run(self, stop: threading.Event) -> None:
+        from rplat import stop_signals
+
+        stop_signals.off_this_thread()  # a stop signal goes to the stop thread
         cap = self.timeout_ns / 10 / 1e9
         try:
             while not stop.is_set():

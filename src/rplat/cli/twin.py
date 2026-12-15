@@ -76,6 +76,7 @@ class _Twin:
     def __init__(self, target: str, workspace: str | None):
         from rplat.config import Config, ConfigError
         from rplat.platform import Platform
+        from rplat.data.index import Index
         from rplat.station.snapshot import LOCAL_WORKSPACE_ID, ensure_station
 
         if target not in TARGETS:
@@ -90,7 +91,8 @@ class _Twin:
         self.dir = self.platform.workdir("twins", self.workspace, target)  # a workspace never sees another's twin
         self.scene_path = self.dir / "scene.yaml"
         self.state_path = self.dir / "gates.json"
-        self.station = ensure_station(self.platform.meta, target, self.workspace)
+        self.station = ensure_station(self.platform.meta, target, self.workspace,
+                                      Index(self.platform.home / "index").locked())
 
     def twin_record(self):
         from rplat.schema import Twin

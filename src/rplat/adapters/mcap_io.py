@@ -18,6 +18,8 @@ from mcap.records import Channel, Message, Metadata, Schema
 from mcap.stream_reader import StreamReader
 from mcap.writer import CompressionType, Writer
 
+from rplat import stop_signals
+
 MAGIC = b"\x89MCAP0\r\n"
 # The library closes a chunk when it passes this size. Ours is never reached: the session writer closes chunks
 # itself (ADR 0007), so the library never closes one between a message and its WriteTimes record.
@@ -66,10 +68,21 @@ class FileWriter:
     def __init__(self, path: Path, profile: str = ""):
         self.path = Path(path)
         self._f = open(self.path, "xb")
-        self._w = Writer(self._f, chunk_size=NEVER, compression=CompressionType.ZSTD)
-        self._w.start(profile=profile, library="rplat")
-        self._schemas: dict[tuple[str, str, bytes], int] = {}
-        self._f.flush()
+        try:  # a file this constructor created and could not start is removed: nothing half made is left behind
+            self._w = Writer(self._f, chunk_size=NEVER, compression=CompressionType.ZSTD)
+            self._w.start(profile=profile, library="rplat")
+            self._schemas: dict[tuple[str, str, bytes], int] = {}
+            self._f.flush()
+        except BaseException:
+            try:
+                self._f.close()
+            finally:
+                self.path.unlink(missing_ok=True)  # even when the close itself fails
+            raise
+        self._footer = False
+        #: the library's footer write failed part way: it is never written again, the file stays unsealed
+        self.footer_failed = False
+        self._finished = False
 
     def metadata(self, name: str, data: dict[str, str]) -> None:
         self._w.add_metadata(name, data)
@@ -93,10 +106,40 @@ class FileWriter:
         os.fsync(self._f.fileno())
 
     def finish(self) -> None:
-        """Write the footer and summary (the file is now sealed), fsync and close."""
-        self._w.finish()
-        self.sync()
-        self._f.close()
+        """Write the footer and summary (the file is now sealed), fsync and close. Safe to call again: once it has
+        finished it does nothing, and a stop signal (Ctrl-C) that comes while it runs latches at once but is raised
+        only once it is done (``rplat.stop_signals``), so the library never writes half a footer that a second call
+        would write after."""
+        if self._finished:
+            return
+        with stop_signals.held():
+            if not self._footer:  # written once: a retry after a failed fsync only syncs and closes
+                if self.footer_failed:
+                    raise RuntimeError(f"{self.path}: writing the footer failed earlier; the library's state is "
+                                       "unknown, so it is never written again: leave the file unsealed")
+                try:
+                    self._w.finish()
+                except BaseException:
+                    self.footer_failed = True
+                    raise
+                self._footer = True
+            self.sync()
+            self._f.close()
+            self._finished = True
+
+    def leave_unsealed(self) -> None:
+        """Close the file without a footer, with every byte already handed to the file flushed and synced first
+        (best effort): what a crash would leave, for ``recover_unsealed``. Nothing more goes through the library."""
+        try:
+            self._f.flush()
+            os.fsync(self._f.fileno())
+        except OSError:
+            pass  # the disk refused: what reached it is what recovery gets
+        finally:
+            try:
+                self._f.close()
+            except OSError:
+                pass
 
     def abandon(self) -> None:
         """Close the file without a footer, as a crash would leave it. Used by tests only."""

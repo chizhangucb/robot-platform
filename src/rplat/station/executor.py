@@ -355,6 +355,9 @@ class ChunkExecutor:
                               f"call while the next call runs (needs at least {self.steps_per_call + 1})")
 
     def _work(self) -> None:
+        from rplat import stop_signals
+
+        stop_signals.off_this_thread()  # a stop signal goes to the stop thread, never to a policy call
         while True:
             job = self._jobs.get()
             if job is None:

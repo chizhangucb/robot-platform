@@ -10,7 +10,9 @@ Each table row keeps a few columns to query by and ``record_json``, the whole sc
 lossless. The tables are published as generations: ``manifest.json`` names the file of each table, a change writes
 new files under new names and switches the manifest with one rename, so a reader sees one generation or the next,
 never a mix, and a crash at any point leaves the last one whole (rows and their labels go in together). A lock file
-keeps two writers apart.
+keeps two writers apart: a label's checks and its write are one locked step, and a rebuild reads and switches under
+the lock. A label whose episode a rebuild no longer finds is moved to a sixth table, ``label_dropped``, in the same
+generation, never deleted or left orphaned.
 """
 from __future__ import annotations
 
@@ -64,11 +66,13 @@ TABLES = ("session", "episode", "stream", "event", "label")
 RAW_TABLES = ("session", "episode", "stream", "event")  # rebuilt from the raw files
 SINGLE_LABELS = ("outcome", "failure_label", "judge_id", "license")  # the latest one wins; license is Rights.license
 MULTI_LABELS = ("label", "validity_flag", "allowed_export")  # each one adds
+LABEL_DROPPED = "label_dropped"  # labels a rebuild took out because their episode is gone: kept, never deleted
+_ALL_TABLES = (*TABLES, LABEL_DROPPED)
 #: A recorded withdrawal of export permission for one format (its value): never a delete, the grant row stays. Per
 #: format the latest of ``allowed_export`` and this wins; at the same time the withdrawal wins (CHI-1017).
 EXPORT_WITHDRAWN = "allowed_export_withdrawn"
 MANIFEST = "manifest.json"  # names the file of each table in the current generation
-_TABLE_FILE = re.compile(r"^(session|episode|stream|event|label)(-[0-9a-f]+)?\.parquet$")
+_TABLE_FILE = re.compile(r"^(session|episode|stream|event|label|label_dropped)(-[0-9a-f]+)?\.parquet$")
 _READ_TRIES = 50  # a read that keeps meeting a switch starts again, this many times at most
 RIGHTS_LABELS = ("license",)  # a person's decision about the licence (ADR 0016): the latest wins, a member is required
 # The folder ``rplat twin generate`` writes its drafts in (next to the publish folder, never inside it). An index row
@@ -94,6 +98,9 @@ _SCHEMAS: dict[str, pa.Schema] = {
                         ("topic", _S), ("sequence", _I), ("type", _S), ("log_time_ns", _I), ("record_json", _S)]),
     "label": pa.schema([("workspace_id", _S), ("session_id", _S), ("episode_id", _S), ("key", _S), ("value", _S),
                         ("member_id", _S), ("time_ns", _I)]),
+    LABEL_DROPPED: pa.schema([("workspace_id", _S), ("session_id", _S), ("episode_id", _S), ("key", _S),
+                              ("value", _S), ("member_id", _S), ("time_ns", _I), ("dropped_ns", _I),
+                              ("reason", _S)]),
 }
 
 
@@ -204,6 +211,10 @@ def exports_blocked(ep: Episode) -> bool:
 def _dt(ns: int) -> datetime:
     """A time derived from the file, never from the clock, so a rebuild gives the same record."""
     return datetime.fromtimestamp(ns / 1e9, tz=timezone.utc)
+
+
+class LabelRefused(ValueError):
+    """A label that cannot be attached: the recording is unsealed, failed, or the episode is not committed."""
 
 
 class IndexCorrupt(SessionError):
@@ -386,6 +397,11 @@ def build_records(reader: SessionReader, *, raw_log_key: str | None = None, raw_
     return Built(session, episodes, streams, ev_records, recovery)
 
 
+def _label_key(r: dict[str, Any]) -> tuple:
+    """A label row's identity, so one archived twice is kept once."""
+    return tuple(r.get(k) for k in ("workspace_id", "session_id", "episode_id", "key", "value", "member_id", "time_ns"))
+
+
 def _none(v: Any) -> Any:
     return None if v == "" else v
 
@@ -398,6 +414,7 @@ class Index:
         self.root.mkdir(parents=True, exist_ok=True)
         self.incomplete_imports: dict[str, str] = {}  # session id -> why the last rebuild left it out
         self.swept: list[str] = []  # what the last rebuild swept or rolled forward, one line per import
+        self.dropped_labels: list[dict[str, Any]] = []  # labels the last rebuild moved to ``label_dropped``
         self._held = threading.local()  # (pid, depth): how deep this thread holds the writer lock through this object
         self.finished: list[str] = []  # what opening this index finished of generate runs that stopped
         self.finish_generates()
@@ -420,11 +437,11 @@ class Index:
         try:
             doc = json.loads((self.root / MANIFEST).read_bytes())
         except FileNotFoundError:
-            return {t: f"{t}.parquet" for t in TABLES if (self.root / f"{t}.parquet").exists()}
+            return {t: f"{t}.parquet" for t in _ALL_TABLES if (self.root / f"{t}.parquet").exists()}
         except (OSError, ValueError) as e:
             raise IndexCorrupt(f"{self.root / MANIFEST} cannot be read ({type(e).__name__})") from None
         tables = doc.get("tables") if isinstance(doc, dict) else None
-        if not (isinstance(tables, dict) and set(tables) <= set(TABLES)
+        if not (isinstance(tables, dict) and set(tables) <= set(_ALL_TABLES)
                 and all(isinstance(v, str) and _TABLE_FILE.match(v) for v in tables.values())):
             raise IndexCorrupt(f"{self.root / MANIFEST} is not an index manifest")
         return dict(tables)
@@ -477,6 +494,11 @@ class Index:
             finally:
                 self._held.owner = None
                 fcntl.flock(f, fcntl.LOCK_UN)
+
+    def locked(self) -> Any:
+        """The index lock, for a check and a write outside the index that must not interleave with another run's
+        (a station or task made on first use)."""
+        return self._locked()
 
     def snapshot(self, tables: Sequence[str] = TABLES) -> dict[str, list[dict[str, Any]]]:
         """The rows of ``tables``, all from one generation: never one table from before a switch and one after."""
@@ -664,6 +686,11 @@ class Index:
         All or nothing: every file is read first, and one that cannot be read fails the whole rebuild with
         ``RebuildError`` naming each bad file, leaving the old index exactly as it was.
 
+        The whole rebuild, the reads included, holds the index lock: an ingest or a label that comes while it runs
+        waits and lands after it. A label whose episode is not in the rebuilt tables is moved to ``label_dropped``
+        (with the reason) in the same generation, never left pointing at nothing; ``dropped_labels`` lists the ones
+        this rebuild moved.
+
         Imports (ADR 0016). Only a committed import is indexed: its index switch landed (its sessions are in the
         current index) or its raw journal says committed, and every session it names is there with the bytes it
         committed. Its failing episodes get their ``invalid`` labels in the same generation as the episodes. An
@@ -709,12 +736,24 @@ class Index:
             for b in builts:
                 for t, rows in self._rows(b).items():
                     changes[t] += rows
-            if flags:
-                changes["label"] = [*self.rows("label"), *flags]
+            labels = [*self.rows("label"), *flags]
+            kept_eps = {e.id for b in builts for e in b.episodes}
+            gone = [r for r in labels if r["episode_id"] not in kept_eps]
+            if gone:  # never left pointing at nothing, never deleted: archived in the same generation
+                now = time.time_ns()
+                archived = self.rows(LABEL_DROPPED)
+                have = {_label_key(r) for r in archived}
+                changes[LABEL_DROPPED] = [*archived, *(
+                    {**r, "dropped_ns": now, "reason": "rebuild: the episode is not in any raw file"}
+                    for r in gone if _label_key(r) not in have)]
+                labels = [r for r in labels if r["episode_id"] in kept_eps]
+            if flags or gone:
+                changes["label"] = labels
             # a generation that unlists published sessions (another folder, a lost file) ends what this index can
             # vouch for: an import whose journal went pending before now may have been one of them
             unlisted = published - {b.session.id for b in builts}
             self._commit(changes, reborn=bool(unlisted))  # episodes and their invalid labels switch in together
+            self.dropped_labels = gone
         return [b.session.id for b in builts]
 
     def _read_raw(self, raw: Path) -> tuple[list[tuple[Path, Built]], dict[str, str]]:
@@ -828,7 +867,7 @@ class Index:
     # ---------------------------------------------------------------- what people decide
 
     def add_label(self, episode_id: str, key: str, value: str, *, member_id: str | None = None,
-                  time_ns: int | None = None, meta: Any = None) -> None:
+                  time_ns: int | None = None, meta: Any = None, committed_only: bool = False) -> None:
         """Record a decision about an episode. Keys: outcome, failure_label, judge_id (the latest wins) and
         label, validity_flag, allowed_export (each adds). ``license`` is a person's decision about the rights of an
         episode with no clear licence: the latest one wins and clears ``license_unknown``. It needs ``member_id``, a
@@ -837,7 +876,9 @@ class Index:
         of a plain local home, for an episode in its local workspace only, with no login state at all
         (``rplat.api.local_owner``); anything else is refused by name. A ``member_id`` naming a local owner is
         refused: only the system picks it (``rights_decider``). The raw file keeps what the import claimed,
-        the index holds what was decided, who decided it and when (ADR 0016). The raw file is never touched."""
+        the index holds what was decided, who decided it and when (ADR 0016). The raw file is never touched.
+        ``committed_only`` refuses (``LabelRefused``) an episode that is not committed in a sealed, unfailed
+        recording, checked under the same lock as the write."""
         if key not in (*SINGLE_LABELS, *MULTI_LABELS, *RIGHTS_LABELS):  # a withdrawal goes through decide_export
             raise ValueError(f"unknown label key {key!r}, expected one of "
                              f"{[*SINGLE_LABELS, *MULTI_LABELS, *RIGHTS_LABELS]}")
@@ -853,6 +894,8 @@ class Index:
             row = next((r for r in snap["episode"] if r["episode_id"] == episode_id), None)
             if row is None:
                 raise KeyError(f"no episode {episode_id} in the index")
+            if committed_only:
+                self._check_committed(row)
             t = time.time_ns() if time_ns is None else time_ns
             if key == "license":
                 member_id, meta = rights_decider(self.root, row["workspace_id"], member_id, meta)
@@ -865,6 +908,27 @@ class Index:
             new = {"workspace_id": row["workspace_id"], "session_id": row["session_id"], "episode_id": episode_id,
                    "key": key, "value": value, "member_id": member_id, "time_ns": t}
             self._commit({"label": [*snap["label"], new]})
+
+    def _check_committed(self, row: dict[str, Any]) -> None:
+        """Under the lock: the episode's recording is sealed and did not fail, and the episode has its commit."""
+        if not self._depth():
+            raise RuntimeError("the commit check needs the writer lock")
+        ep, sid = row["episode_id"], row["session_id"]
+        snap = self.snapshot(("session", "event"))
+        ses = next((r for r in snap["session"] if r["session_id"] == sid), None)
+        if ses is None or ses["sealed"] is not True:
+            raise LabelRefused(f"episode {ep}: its recording is not sealed, so it is not labelled")
+        events = [r for r in snap["event"] if r["session_id"] == sid]
+        if any(r["type"] == "record_failed" for r in events):
+            raise LabelRefused(f"episode {ep}: its recording failed, so it is not labelled")
+        if "incomplete" in (row["validity_flags"] or ()) or not any(
+                r["type"] == "episode_commit" and r["episode_id"] == ep for r in events):
+            raise LabelRefused(f"episode {ep}: it has no commit, so it is not labelled")
+
+    def label_committed(self, episode_id: str, key: str, value: str, *, member_id: str | None = None) -> None:
+        """``add_label`` for an episode that must be committed in a sealed, unfailed recording, checked and written
+        in one locked step (``LabelRefused`` otherwise; ``KeyError`` for an unknown episode)."""
+        self.add_label(episode_id, key, value, member_id=member_id, committed_only=True)
 
     def license_row(self, episode_id: str) -> dict[str, Any] | None:
         """The ``license`` label row that decides an episode's licence (``latest_license_row``), None when none."""
