@@ -11,14 +11,17 @@ state                     frames (phase)         control source     what happens
                                                                     (``sync_leader``), or, with leader drive off,
                                                                     a person brings it there by hand. Matched when
                                                                     every joint is within ``match_tol`` (a tolerance,
-                                                                    never an exact match). Bound: ``sync_s``
+                                                                    never an exact match). Bound: ``sync_s`` from
+                                                                    the takeover start
 ``cued``                  ``pause``              ``scripted_skill`` the match is cued to the person (a
                                                                     ``takeover_transition`` event and ``on_cue``);
                                                                     the follower and the leader hold. After
                                                                     ``release_s`` (1 s) the leader is released
                                                                     (torque off). A leader that drifts out of
                                                                     tolerance goes back to ``sync``, on the same
-                                                                    ``sync_s`` clock
+                                                                    clock. Bound: ``sync_s`` plus ``release_s``
+                                                                    from the takeover start (sync and its cue are
+                                                                    one bound)
 ``blend_in``              ``blend``              ``human``          the follower blends from where it held to the
                                                                     leader over ``blend_s`` (0.5 s,
                                                                     ``rplat.station.blend``). Bound: ``blend_s`` plus
@@ -39,17 +42,29 @@ state                     frames (phase)         control source     what happens
 Pause, sync and blend frames never train (``NON_TRAINING_PHASES``); takeover_start, correcting and handback frames
 do (they are the person's correction), and the data loader reads them like any other.
 
-A transition that does not happen in its bound raises ``TakeoverTimeout``, naming the state, the bound and what was
-missing (which joint stayed how far off, which policy call never came back); the control loop then holds System 0
-and ends the episode aborted, as for any fault. A handback asked for before the person had the arm (in ``sync``,
+Every bound runs from entering the state (sync and its cue from the takeover start) and is checked first on every
+tick, before any request, reading, match or policy row: a match, a cue or a drift back to sync never extends it, and
+nothing that comes past it is taken. Past it: ``TakeoverTimeout``, naming the state, the bound and what was missing as
+of the last tick (which joint stayed how far off, which policy call never came back). ``takeover_start`` and
+``handback`` leave on the tick they run.
+
+Faults. Whatever a tick raises while a takeover is on (a timeout, a refused reading, System 0 refusing the leader, a
+policy error while it comes back, an interrupt) holds System 0 first, then records a ``takeover_transition`` to
+``timed_out``, ``stopped`` or ``faulted`` with the cause, then ``takeover_end``; the error is raised as itself and the
+loop ends the episode aborted. An episode that ends with a take still on records ``ended`` and ``takeover_end`` (held
+first when it ended on a fault the loop did not hold). Every ``takeover_start`` gets its ``takeover_end``: a take whose
+end the file does not hold keeps the file from being marked whole (``TakeoverLoop.mark_whole``). A handback asked for before the person had the arm (in ``sync``,
 ``cued`` or ``blend_in``) cancels the takeover and goes straight to ``wait_policy``. A takeover asked for while the
 policy is coming back (``wait_policy``, ``blend_out``) starts a new one from where the follower is.
 
 No jump. Every target the machine gives the follower moves at most ``step_cap`` per joint from the last applied
 command (``rplat.station.blend.toward``): below System 0's step and speed limits, so nothing is clamped at a
 handover. The speed part counts from the real gap since the last tick (``tick_cap``), as System 0's does: a tick that
-comes early after a late one moves less. The leader is read at most once per tick. System 0 still checks every command; nothing here writes to a motor except through it (``command`` by the
-loop, ``sync_leader`` and ``leader_torque`` here), and nothing here waits: a stop is never delayed by a takeover.
+comes early after a late one moves less. The leader is read at most once per tick. System 0 still checks every
+command; nothing here writes to a motor except through it (``command`` by the loop, ``sync_leader`` and
+``leader_torque`` here). Nothing here waits, and nothing here holds a lock a stop or a hold takes while it does
+anything that can block: System 0 runs every leader read and write outside the lock ``hold`` takes, and this
+machine's own request lock only guards two assignments. A stop is never delayed by a takeover.
 
 Fail closed. A leader reading whose time does not move forward, of the wrong shape, not finite, or whose ``engaged``
 is not a bool is refused (``TeleopRefused``, from ``rplat.station.collect``), and so is one that moves further than
@@ -57,8 +72,8 @@ System 0's step limit from the reading before it once the leader is released (``
 ``engaged`` once the person has the arm is a handback. Leader drive on needs System 0 to hold the same leader device
 with ``leader_sync``; a station with more than one arm is refused (takeover is per arm; one arm per station here).
 
-Leader torque goes off only at release. At a timeout or a cancel it stays on, holding the leader where it is: a real
-leader released with no hand on it falls.
+Leader torque goes off only at release. At a timeout, a fault or a cancel it stays on, holding the leader where it
+is: a real leader released with no hand on it falls.
 
 Wiring. ``TakeoverLoop`` is a ``ControlLoop`` that takes a ``Takeover``: it wraps the session writer so each control
 step carries the phase and control source of the tick that wrote it, and the chunk executor so each tick's row comes
@@ -75,6 +90,7 @@ from typing import Any
 
 import numpy as np
 
+from rplat.safety import StopLatched
 from rplat.station.blend import Blend, step_cap, tick_cap, toward
 from rplat.station.collect import TeleopRefused, reading_time_ns, teleop_joints
 from rplat.station.executor import LoadRefused, Pick, PolicyError
@@ -202,6 +218,11 @@ class Takeover:
         self._episode_t0: int | None = None
         self._prev_t: int | None = None  # the last tick's command time: this tick's cap counts from it
         self._last_time_ns: int | None = None  # the last leader reading's time: every reading must come after it
+        self._takes = 0  # takeovers started on this machine
+        self._take: int | None = None  # the take on now (a takeover_start with no takeover_end yet), or None
+        #: every take whose takeover_end is not in the file (its write failed or never came): the loop never marks
+        #: the file whole while one is listed (``TakeoverLoop.mark_whole``)
+        self.unended: set[int] = set()
         self._clear_take()
 
     # ------------------------------------------------------------ wiring
@@ -234,7 +255,7 @@ class Takeover:
         self._max_speed = np.asarray(lim.max_speed, dtype=float)
         self.arm = arm.role
         self._s0 = s0
-        self._emit_raw = lambda type_, data, t: loop.w.event(type_, data, t_ns=t)
+        self._emit_raw = lambda type_, data, t: loop.w.call("event", type_, data, t_ns=t)[0]
         self._bound = True
 
     # ------------------------------------------------------------ requests
@@ -258,6 +279,8 @@ class Takeover:
         self._held: np.ndarray | None = None
         self._t_state = 0
         self._sync_t0 = 0
+        self._limit: tuple[int, float] | None = None  # the state's bound: (from when, seconds), set on entering it
+        self._miss = ""  # what the state is still waiting for, as of its last tick: a timeout names it
         self._blend: Blend | None = None
         self._last: _Reading | None = None
         self._last_tick_ns = 0
@@ -282,10 +305,22 @@ class Takeover:
         return self.state == AUTONOMOUS or (self.state in (WAIT_POLICY, BLEND_OUT) and self._reset_done)
 
     def pick(self, ex: Any, t_sched_ns: int, now_ns: int, prev: np.ndarray) -> Pick:
-        """This tick's row. ``ex`` is the loop's own chunk executor, ``prev`` the last applied command."""
+        """This tick's row. ``ex`` is the loop's own chunk executor, ``prev`` the last applied command.
+
+        Whatever this tick raises while a takeover is on (a timeout, a refused reading, System 0 refusing a leader
+        write, a policy error while it comes back, an interrupt) holds System 0 first, then records why
+        (``_fault``), then is raised as itself."""
         if not self._bound:
             raise LoadRefused("takeover is not bound to a control loop")
         t = max(int(t_sched_ns), int(now_ns))  # when the command goes out
+        try:
+            return self._pick(ex, t_sched_ns, now_ns, prev, t)
+        except BaseException as e:
+            if self.state != AUTONOMOUS or self._take is not None:
+                self._fault(e, t)
+            raise
+
+    def _pick(self, ex: Any, t_sched_ns: int, now_ns: int, prev: np.ndarray, t: int) -> Pick:
         if self._episode_t0 is None:
             self._episode_t0 = t
         gap_s = self.period_s if self._prev_t is None else max(0, t - self._prev_t) / 1e9
@@ -298,6 +333,9 @@ class Takeover:
         policy_pick: Pick | None = None
         for _ in range(len(STATES)):  # each pass either returns or moves to a later state
             st = self.state
+            # the bound first, before any request, reading, match or row: nothing past it is taken
+            if self._limit is not None and t - self._limit[0] > self._limit[1] * 1e9:
+                self._timeout(st, self._limit[1], t, self._miss)
             if want == "takeover" and st in (AUTONOMOUS, WAIT_POLICY, BLEND_OUT):
                 want = None
                 self._start(t, prev)
@@ -332,15 +370,12 @@ class Takeover:
                     target = self._blend.next(t, desired, prev, cap)
                     if self._blend.done:
                         self._go(TAKEOVER_START, t, "blended into the person's control")
-                    elif self._blend.overdue(t, self.settings.settle_s):
-                        self._timeout(BLEND_IN, self.settings.blend_s + self.settings.settle_s, t,
-                                      self._gap("the follower stayed", target, desired, "behind the leader"))
+                    else:
+                        self._miss = self._gap("the follower stayed", target, desired, "behind the leader")
                     return Pick(target, None, None)
                 target, _ = toward(prev, desired, cap, self._lo, self._hi)
                 if st == TAKEOVER_START:
                     self._go(CORRECTING, t, "the person drives")
-                elif (t - self._t_state) / 1e9 > self.settings.correct_s:
-                    self._timeout(CORRECTING, self.settings.correct_s, t, "the person did not hand back")
                 return Pick(target, None, None)
             if st == HANDBACK:
                 self._go(WAIT_POLICY, t, "waiting for the policy")
@@ -356,26 +391,28 @@ class Takeover:
             if st == BLEND_OUT:
                 p = policy_pick if policy_pick is not None else ex.pick(t_sched_ns, now_ns, prev=prev)
                 if p.target is None:  # no row for now (stale): hold, on the blend's clock
-                    if self._blend.overdue(t, self.settings.settle_s):
-                        self._timeout(BLEND_OUT, self.settings.blend_s + self.settings.settle_s, t,
-                                      "the policy gave no row to blend into")
+                    self._miss = "the policy gave no row to blend into"
                     return p
                 target = self._blend.next(t, p.target, prev, cap)
                 if self._blend.done:
                     self._go(AUTONOMOUS, t, "blended back into the policy")
-                    self._emit("takeover_end", {"arm": self.arm}, t)
-                elif self._blend.overdue(t, self.settings.settle_s):
-                    self._timeout(BLEND_OUT, self.settings.blend_s + self.settings.settle_s, t,
-                                  self._gap("the follower stayed", target, p.target, "from the policy's row"))
+                    self._end_take(t)
+                else:
+                    self._miss = self._gap("the follower stayed", target, p.target, "from the policy's row")
                 return Pick(target, p.call_id, p.offset, p.flags, p.stale_call, p.deadline_ns)
         raise RuntimeError(f"takeover state machine did not settle in one tick (state {self.state})")
 
     # ------------------------------------------------------------ states
 
     def _start(self, t: int, prev: np.ndarray) -> None:
+        if self._take is not None:  # asked again while the policy comes back: that take ends here
+            self._end_take(t)
         self._clear_take_keep_torque()
         self._held = prev.copy()
         self._sync_t0 = t
+        self._takes += 1
+        self._take = self._takes
+        self.unended.add(self._take)  # before its start is written: a failed write still leaves it listed
         self._emit("takeover_start", {"arm": self.arm}, t)
         self._go(SYNC, t, "takeover asked", leader_drive=self.settings.leader_drive)
         if self.settings.leader_drive and not self._torque:
@@ -398,13 +435,14 @@ class Takeover:
                      waited_s=round((t - self._sync_t0) / 1e9, 6))
             if self.on_cue is not None:
                 self.on_cue()
-        elif (t - self._sync_t0) / 1e9 > self.settings.sync_s:
+        else:
             j = int(np.argmax(err))
-            who = "the leader drive" if self.settings.leader_drive else "the person"
-            self._timeout(SYNC, self.settings.sync_s, t,
-                          f"{who} did not bring the leader within {self.settings.match_tol} of the follower: "
-                          f"{self._name(j)} is {float(err[j]):.4f} off")
+            self._miss = self._sync_miss(f"{self._name(j)} is {float(err[j]):.4f} off")
         return Pick(None, None, None)
+
+    def _sync_miss(self, detail: str) -> str:
+        who = "the leader drive" if self.settings.leader_drive else "the person"
+        return f"{who} did not bring the leader within {self.settings.match_tol} of the follower: {detail}"
 
     def _cued(self, t: int, prev: np.ndarray) -> Pick | None:
         """Hold through the cue; None once released (the same tick goes on to blend in)."""
@@ -414,7 +452,10 @@ class Takeover:
         r = self._read(t, check_jump=False)
         err = np.abs(r.values - held)
         if float(err.max()) > self.settings.match_tol:
+            # back to sync on the same clock: the bound runs from the takeover start (``_bound_of``)
             self._go(SYNC, t, "the leader left the tolerance before release", error=round(float(err.max()), 6))
+            j = int(np.argmax(err))
+            self._miss = self._sync_miss(f"{self._name(j)} is {float(err[j]):.4f} off")
             return Pick(None, None, None)
         if (t - self._t_state) / 1e9 < self.settings.release_s:
             return Pick(None, None, None)
@@ -436,10 +477,8 @@ class Takeover:
                 # the loop asks the policy after this tick (``due``)
         else:
             p = ex.pick(t_sched_ns, now_ns, prev=prev)
-        if (p is None or p.target is None) and (t - self._t_state) / 1e9 > self.settings.policy_s:
-            why = ("a policy call from before the takeover was still running" if not self._reset_done else
-                   "the policy's first call after its reset gave no row for now")
-            self._timeout(WAIT_POLICY, self.settings.policy_s, t, why)
+        self._miss = ("a policy call from before the takeover was still running" if not self._reset_done else
+                      "the policy's first call after its reset gave no row for now")
         return p
 
     # ------------------------------------------------------------ helpers
@@ -484,9 +523,44 @@ class Takeover:
         j = int(np.argmax(d))
         return f"{lead} {float(d[j]):.4f} {tail} on {self._order[j]} (cap {float(self.cap[j]):.4f} per tick)"
 
+    def _bound_of(self, state: str, t: int) -> tuple[int, float] | None:
+        """The bound of ``state`` entered at ``t``: (from when, seconds). Sync and its cue are one bound, from the
+        takeover start: a match, a cue or a drift back to sync never extends it. Every other waiting state counts
+        from entering it. ``takeover_start`` and ``handback`` leave on the tick they run; ``autonomous`` has none."""
+        st = self.settings
+        if state == SYNC:
+            return self._sync_t0, st.sync_s
+        if state == CUED:
+            return self._sync_t0, st.sync_s + st.release_s
+        if state in (BLEND_IN, BLEND_OUT):
+            return t, st.blend_s + st.settle_s
+        if state == CORRECTING:
+            return t, st.correct_s
+        if state == WAIT_POLICY:
+            return t, st.policy_s
+        return None
+
+    def _first_miss(self, state: str) -> str:
+        """What ``state`` waits for, before its first tick says more."""
+        if state == SYNC:
+            return self._sync_miss("no leader reading yet")
+        if state == CUED:
+            return (f"the leader was not released within {self.settings.sync_s + self.settings.release_s} s of the "
+                    f"takeover start (sync_s plus release_s: sync and its cue share one bound)")
+        if state == BLEND_IN:
+            return "the follower did not reach the leader"
+        if state == CORRECTING:
+            return "the person did not hand back"
+        if state == WAIT_POLICY:
+            return "a policy call from before the takeover was still running"
+        if state == BLEND_OUT:
+            return "the policy gave no row to blend into"
+        return ""
+
     def _go(self, to: str, t: int, why: str, **extra: Any) -> None:
         frm = self.state
         self.state, self._t_state = to, t
+        self._limit, self._miss = self._bound_of(to, t), self._first_miss(to)
         if to == WAIT_POLICY:
             self._reset_done = False
         self._log(to, t, frm=frm, why=why, **extra)
@@ -496,14 +570,58 @@ class Takeover:
         self.log.append({"to": what, "t_ns": t, **kw})
 
     def _timeout(self, state: str, limit_s: float, t: int, detail: str) -> None:
-        e = TakeoverTimeout(state, limit_s, detail)
-        self._log("timed_out", t, frm=state, why=str(e))
-        self._emit("takeover_transition", {"arm": self.arm, "from": state, "to": "timed_out", "limit_s": limit_s,
-                                           "why": detail}, t)
-        raise e
+        """Raise the timeout; ``pick`` holds System 0, then records it (``_fault``)."""
+        raise TakeoverTimeout(state, limit_s, detail)
 
-    def _emit(self, type_: str, data: Mapping[str, Any], t: int) -> None:
-        self._emit_raw(type_, dict(data), t)
+    def _fault(self, e: BaseException, t: int) -> None:
+        """A tick raised while a takeover is on: hold System 0 first, then record a named transition with the
+        cause, then end the take. Leader torque stays as it was (a held leader stays held: a real one let go with no
+        hand on it falls). A record that cannot be written leaves the take listed in ``unended``, so the file is
+        never marked whole; the error raised is always ``e``."""
+        frm = self.state
+        cause = f"{type(e).__name__}: {e}".rstrip(": ")
+        self._s0.hold(f"takeover fault in {frm}: {cause}")
+        if isinstance(e, TakeoverTimeout):
+            to, extra = "timed_out", {"limit_s": e.limit_s, "why": e.detail}
+            self._log(to, t, frm=e.state, why=str(e))
+        else:
+            to = "stopped" if isinstance(e, StopLatched) or not isinstance(e, Exception) else "faulted"
+            extra = {"why": cause, "error": type(e).__name__}
+            self._log(to, t, frm=frm, why=cause)
+        data = {"arm": self.arm, "from": e.state if isinstance(e, TakeoverTimeout) else frm, "to": to, **extra,
+                "leader_torque": "on" if self._torque else "off"}
+        try:
+            self._emit("takeover_transition", data, t)
+            self._end_take(t)
+        except Exception:  # noqa: BLE001 (the take stays in ``unended``: the file is never marked whole)
+            pass
+
+    def episode_over(self, end_reason: str, t: int) -> None:
+        """The episode ended (``TakeoverLoop._finish``). A take still on is ended in the file: when the episode
+        ended on anything but its time running out and System 0 is not latched, hold it first. Never raises."""
+        if self._take is None:
+            return
+        try:
+            if end_reason != "finished" and not self._s0.latched:
+                self._s0.hold(f"the episode ended ({end_reason}) during a takeover, in {self.state}")
+            latch = self._s0.latch.reason if self._s0.latched else ""
+            why = f"the episode ended ({end_reason}) during the takeover" + (f": {latch}" if latch else "")
+            self._log("ended", t, frm=self.state, why=why)
+            self._emit("takeover_transition", {"arm": self.arm, "from": self.state, "to": "ended", "why": why,
+                                               "leader_torque": "on" if self._torque else "off"}, t)
+            self._end_take(t)
+        except Exception:  # noqa: BLE001 (the take stays in ``unended``: the file is never marked whole)
+            pass
+
+    def _end_take(self, t: int) -> None:
+        """Write ``takeover_end`` for the take on now; it leaves ``unended`` only once the file holds it."""
+        take, self._take = self._take, None
+        if take is not None and self._emit("takeover_end", {"arm": self.arm}, t):
+            self.unended.discard(take)
+
+    def _emit(self, type_: str, data: Mapping[str, Any], t: int) -> bool:
+        """One event; True only if it reached the file."""
+        return bool(self._emit_raw(type_, dict(data), t))
 
 
 # ---------------------------------------------------------------- the loop wiring
@@ -580,6 +698,22 @@ class TakeoverLoop(ControlLoop):
         takeover.bind(self)
         self.takeover = takeover
         self.executor = _TakeoverExecutor(self.executor, takeover)
+
+    def _finish(self, result: Any, episode_open: bool, t0: int, first_step: int, lateness: list[int]) -> None:
+        """A take still on when the episode ends is ended in the file first (``Takeover.episode_over``)."""
+        try:
+            self.takeover.episode_over(result.end_reason, self._now())
+        finally:
+            super()._finish(result, episode_open, t0, first_step, lateness)
+
+    def mark_whole(self, interrupted: bool = False) -> bool:
+        """As ``ControlLoop.mark_whole``, and never while a takeover has no ``takeover_end`` in the file: that is
+        a named problem (``takeover_unended``), as for any record the file is missing."""
+        left = sorted(self.takeover.unended)
+        if left:
+            self.w.problem("takeover_unended", f"takeovers {left} of this session have no takeover_end in the file")
+            return False
+        return super().mark_whole(interrupted)
 
 
 # ---------------------------------------------------------------- what a recording shows
