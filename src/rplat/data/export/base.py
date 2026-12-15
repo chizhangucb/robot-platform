@@ -15,6 +15,8 @@ Rules, all fail closed:
   episode is silently dropped, and a refusal names each episode and the reason. An episode may be exported only if
   every version of it and of each source it was derived from lists the format in ``allowed_exports`` (empty means
   none), its rights are not unknown, and no restriction forbids exports (``no_export`` or ``no_export:<format>``).
+  B12's ``license_unknown`` and ``license_conflict`` marks (ADR 0016) mean unknown, named, whatever licence sits
+  beside them.
 - The allowed-exports decision is read again before each episode is read, and every refusal that lands while the
   job runs (a flag, a held-out lock, a rights change, a changed revision) discards the whole export.
 - The output appears in one rename: it is written beside its target and moved into place when complete, and its
@@ -129,6 +131,11 @@ def _versions(ds: Datasets, episode_id: str) -> list[tuple[str, Episode]]:
 
 
 def _rights_problem(e: Episode, fmt: str) -> str | None:
+    from rplat.data.rights import marks_problem
+
+    marked = marks_problem(e)
+    if marked:
+        return marked
     r = e.rights
     lic = r.license
     if lic is None or not lic.strip() or lic.strip().lower() in UNKNOWN:
@@ -166,7 +173,10 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
     restrictions, allowed exports; ``allowed_exports`` repeats the last). Every version, in the index and in the
     meta store, must allow the format and have known rights: the most restrictive wins. Missing or unknown rights
     (a license that is None, empty or blank included) mean not allowed. A refusal names the captured episode a
-    person labels, and the derived id too when it is not that one."""
+    person labels, and the derived id too when it is not that one. The licence check is ``rplat.data.rights``,
+    the one training runs too."""
+    from rplat.data.rights import version_problem
+
     chain: list[dict[str, Any]] = []
     reason: str | None = None
     who: str | None = None
@@ -191,6 +201,10 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
         # the captured episode is named by ``who`` already: say "its source" only for one in between
         where = "" if cur == episode_id or cur == root else f" (its source {cur})"
         for store, e in versions:
+            undecided = version_problem(ds, store, e) if reason is None else None
+            if undecided:  # the same check training runs (rplat.data.rights), named before allowed exports
+                who = who or _who(ds, episode_id)
+                reason = f"{who}{where}: {undecided} in the {store}"
             if reason is None and fmt not in e.allowed_exports:
                 who = who or _who(ds, episode_id)
                 reason = (f"{who}{where} does not allow a {fmt} export in the {store} "
