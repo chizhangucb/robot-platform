@@ -5,6 +5,7 @@ import re
 import pytest
 import yaml
 from dataset_helpers import EpSpec, record_session
+from export_helpers import decide_license
 from typer.testing import CliRunner
 
 from rplat.cli import build_app
@@ -41,7 +42,7 @@ def make(tmp_path, home):
         for p, _ in made:
             idx.ingest(p)
         for n, i in enumerate(ids):
-            idx.add_label(i, "license", "internal")
+            decide_license(idx, Platform().meta, i, "internal")
             for fmt in (allowed[n] if allowed else ("lerobot", "gr00t", "rlds")):
                 idx.add_label(i, "allowed_export", fmt)
         f = tmp_path / "recipe.yaml"

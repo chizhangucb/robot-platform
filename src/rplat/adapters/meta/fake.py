@@ -115,6 +115,27 @@ class FakeMetaStore(MetaStore):
                                    f"(version {self._db.versions[key]}, expected {version})")
             return self.put(record)
 
+    def put_if_unmoved(self, record, expect):
+        """Insert ``record`` as a new row (or nothing; an existing row must be equal) only if every ``(kind, id)``
+        in ``expect`` is still at its version (``None``: not stored), under the one lock every write takes
+        (``StaleVersion`` if any moved)."""
+        from rplat.store.integrity import StaleVersion
+
+        with self._db.lock:
+            moved = sorted(k for k, v in expect.items() if self._db.versions.get(k) != v)
+            if moved:
+                raise StaleVersion("written since they were read: " + ", ".join(
+                    f"{k} {i} (version {self._db.versions.get((k, i))}, expected {expect[(k, i)]})"
+                    for k, i in moved))
+            if record is None:
+                return None
+            old = self._db.rows.get((record.record_kind(), record.id))
+            if old is not None:
+                if type(record).model_validate_json(old[0]) == record:
+                    return record
+                raise ValueError(f"{record.record_kind()} {record.id} is already stored, with other fields")
+            return self.put(record)
+
     def put(self, record):
         from rplat.schema import WriteOnce
         from rplat.store.integrity import (

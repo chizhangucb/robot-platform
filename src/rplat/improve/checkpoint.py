@@ -1,0 +1,891 @@
+"""Trained checkpoints: made from one dataset revision by one local job, stored write-once, verified at start.
+
+Training (``train_checkpoint``, ``rplat train``):
+
+1. The revision's newest norm stats are verified for it (``verify_stats``, A03), the model-free audit passes
+   (``audit_view``), and every training episode's rights are read from both copies (index and meta store): any
+   restriction training does not understand refuses the run. Each read also takes every copy's write marker (the
+   meta row version, the count of index label rows), so a rights record written and put back is still seen.
+   Rights are read again, from every copy, after the frames are read, after the export is written and right
+   before the job is submitted (any change refuses the run), and after the job finishes. The checkpoint record is
+   stored in one step under the locks rights writes take (``_record_checkpoint``): a last full read, then a check
+   that no episode's meta row version moved since the first read, in the same transaction as the insert. Any
+   write found fails the job, with no record. No lock is held while the job runs.
+2. Frames are read only through the revision's ``TrainingView`` with its use checks, so held-out and eval
+   episodes never reach training. The station facts the frames were recorded under (control rate, the arm's joints
+   and command space) come from each session's snapshot record and must agree across sessions.
+3. The frames are written as a training dataset directory and the trainer runs as a ``compute`` job (a
+   subprocess with a time cap, ``rplat.adapters.compute.local``). Its exit status is recorded on the
+   ``TrainingJob``. A job that fails, crashes or times out yields no checkpoint and no artifact: its staging
+   directory is removed and nothing is put in the blob store.
+4. The artifact is staged under the job's own key (its staging directory, ``training/<job id>/``), checked against
+   what was asked (revision digest, stats, arm, joints, horizon, rate), then committed in one atomic step: one
+   ``put`` of the whole bytes to its content-addressed key (``checkpoints/<workspace>/<sha256>.bcmlp``, written
+   once: an existing key must hold the same bytes). The ``Checkpoint`` record is made with an id derived from the
+   artifact digest and its execution settings, so the same training gives the same checkpoint.
+5. Cleanup after a failure removes only the job's own staging directory. It never deletes a committed,
+   content-addressed blob: another job may hold the same bytes and commit its checkpoint at any moment. A failure
+   between the commit and the record can leave an unreferenced artifact blob; nothing names it, so nothing opens
+   it, and a training of the same bytes reuses it.
+
+The checkpoint's frozen execution settings (ADR 0008) hold the action and observation specs, horizon, steps per
+call, ``dt`` and the norm stats id; ``extra`` adds the control rate, the arm, its joints, the station's joint order,
+the command space, the artifact sha256, the revision digest, the recipe and its digest, and the seed.
+
+At start (``open_checkpoint``, ``open_for_station``, and the control loop's ``start_problems``) a checkpoint runs
+only if: its artifact is in the blob store with exactly the recorded sha256; the artifact agrees with the record;
+its norm stats record and artifact exist and match what the artifact was trained with; the station runs it at the
+same control rate, arm, joints, joint order, command space and steps per call; and it has a latency result for
+this host and this artifact within half the control period (``rplat.improve.latency``). Each refusal names why.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import shutil
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from rplat.station.executor import LoadRefused
+
+ARTIFACT_PREFIX = "checkpoints"
+ARTIFACT_SUFFIX = ".bcmlp"
+POLICY = "bc_mlp"
+TRAINER = "bc"
+COMPUTE = "local"
+#: the smallest scale a column is divided by (joint units): a joint that barely moved in training (a gripper held
+#: shut) is scaled by this, so a tiny std cannot blow its inputs or targets up
+STD_FLOOR = 0.01
+RECIPE_KEYS = frozenset({"name", "trainer", "policy", "compute", "max_seconds", "execution", "train"})
+EXECUTION_KEYS = frozenset({"horizon", "steps_per_call"})
+TRAIN_KEYS = frozenset({"seed", "steps", "batch_size", "lr", "hidden"})
+THREAD_ENV = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
+              "VECLIB_MAXIMUM_THREADS": "1", "NUMEXPR_NUM_THREADS": "1"}
+
+
+class CheckpointRefused(LoadRefused):
+    """A checkpoint that must not load or run here. The message names every reason."""
+
+    def __init__(self, reasons: Sequence[str]):
+        self.reasons = tuple(reasons)
+        super().__init__("; ".join(self.reasons))
+
+
+class TrainingRefused(ValueError):
+    """Training did not start: the revision, its stats, its rights or the recipe were refused. ``reasons`` names
+    each."""
+
+    def __init__(self, reasons: str | Sequence[str]):
+        self.reasons = (reasons,) if isinstance(reasons, str) else tuple(reasons)
+        super().__init__("; ".join(self.reasons))
+
+
+class TrainingFailed(RuntimeError):
+    """The training job ran and did not produce a checkpoint. ``job_id`` names its ``TrainingJob`` record."""
+
+    def __init__(self, message: str, job_id: str | None = None):
+        super().__init__(message)
+        self.job_id = job_id
+
+
+def canonical(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def artifact_key(workspace_id: str, sha: str) -> str:
+    return f"{ARTIFACT_PREFIX}/{workspace_id}/{sha}{ARTIFACT_SUFFIX}"
+
+
+# ---------------------------------------------------------------- recipe
+
+
+@dataclass(frozen=True)
+class TrainRecipe:
+    """A training recipe (``bc.yaml``)::
+
+        name: bc-sim6
+        trainer: bc
+        policy: bc_mlp
+        compute: local
+        max_seconds: 120          # the job's time cap
+        execution: {horizon: 10, steps_per_call: 5}
+        train: {seed: 0, steps: 2000, batch_size: 256, lr: 0.001, hidden: [64, 64]}
+
+    Every key is required: nothing that changes the checkpoint is left to a default.
+    """
+
+    name: str
+    max_seconds: float
+    horizon: int
+    steps_per_call: int
+    train: Mapping[str, Any]
+    trainer: str = TRAINER
+    policy: str = POLICY
+    compute: str = COMPUTE
+
+    @classmethod
+    def from_dict(cls, d: Any) -> "TrainRecipe":
+        from rplat.adapters.trainer.bc import check_recipe
+
+        if not isinstance(d, Mapping):
+            raise ValueError("a recipe is a mapping")
+        missing, extra = sorted(RECIPE_KEYS - set(d)), sorted(set(d) - RECIPE_KEYS)
+        if missing or extra:
+            raise ValueError(f"recipe keys: missing {missing}, unknown {extra}; a recipe has exactly "
+                             f"{sorted(RECIPE_KEYS)}")
+        if d["trainer"] != TRAINER or d["policy"] != POLICY or d["compute"] != COMPUTE:
+            raise ValueError(f"trainer, policy and compute must be {TRAINER}, {POLICY} and {COMPUTE} (the only ones "
+                             f"today), got {d['trainer']}, {d['policy']}, {d['compute']}")
+        if not isinstance(d["name"], str) or not d["name"].strip():
+            raise ValueError("name must be a non-empty string")
+        ms = d["max_seconds"]
+        if isinstance(ms, bool) or not isinstance(ms, (int, float)) or not (math.isfinite(ms) and 0 < ms <= 86400):
+            raise ValueError(f"max_seconds must be a number in (0, 86400], got {ms!r}")
+        ex = d["execution"]
+        if not isinstance(ex, Mapping) or set(ex) != EXECUTION_KEYS:
+            raise ValueError(f"execution must have exactly {sorted(EXECUTION_KEYS)}")
+        h, spc = ex["horizon"], ex["steps_per_call"]
+        for what, v in (("horizon", h), ("steps_per_call", spc)):
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise ValueError(f"execution.{what} must be a whole number >= 1, got {v!r}")
+        if spc + 1 > h:
+            raise ValueError(f"horizon {h} cannot cover {spc} steps per call while the next call runs: it needs "
+                             "steps_per_call + 1 rows")
+        tr = d["train"]
+        if not isinstance(tr, Mapping) or set(tr) != TRAIN_KEYS:
+            got = set(tr) if isinstance(tr, Mapping) else set()
+            raise ValueError(f"train must have exactly {sorted(TRAIN_KEYS)}: missing {sorted(TRAIN_KEYS - got)}, "
+                             f"unknown {sorted(got - TRAIN_KEYS)}")
+        checked = check_recipe({**dict(tr), "horizon": h})
+        return cls(name=d["name"], max_seconds=float(ms), horizon=h, steps_per_call=spc,
+                   train={k: checked[k] for k in sorted(TRAIN_KEYS)})
+
+    @classmethod
+    def load(cls, path: str | Path) -> "TrainRecipe":
+        try:
+            d = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError) as e:
+            raise ValueError(f"{path}: cannot read the recipe: {' '.join(str(e).split())}") from None
+        return cls.from_dict(d)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"name": self.name, "trainer": self.trainer, "policy": self.policy, "compute": self.compute,
+                "max_seconds": self.max_seconds,
+                "execution": {"horizon": self.horizon, "steps_per_call": self.steps_per_call},
+                "train": dict(self.train)}
+
+    def digest(self) -> str:
+        return sha256_hex(canonical(self.to_dict()).encode())
+
+    def trainer_recipe(self) -> dict[str, Any]:
+        return {**dict(self.train), "horizon": self.horizon}
+
+
+# ---------------------------------------------------------------- norm stats
+
+
+def norm_from_stats(art: Mapping[str, Any], arm: str, joints: Sequence[str]) -> dict[str, list[float]]:
+    """The state mean and std, the action std and the action range (min, max) per joint, from a stats artifact
+    (A03). A missing column is refused; a std below ``STD_FLOOR`` (a joint that barely moved) is raised to it.
+    The policy never commands past the action range the expert used in training."""
+    names = list(art.get("names") or [])
+    pos = {n: i for i, n in enumerate(names)}
+    fields = {"state": (("state_mean", "mean"), ("state_std", "std")),
+              "action": (("action_std", "std"), ("action_min", "min"), ("action_max", "max"))}
+    out: dict[str, list[float]] = {f: [] for fs in fields.values() for f, _ in fs}
+    missing = []
+    for j in joints:
+        for kind, fs in fields.items():
+            col = f"{kind}/{arm}/{j}"
+            if col not in pos:
+                missing.append(col)
+                continue
+            i = pos[col]
+            for f, src in fs:
+                try:
+                    v = float(art[src][i])
+                except (KeyError, IndexError, TypeError, ValueError):
+                    raise ValueError(f"the norm stats have no {src} for column {col}") from None
+                if not math.isfinite(v):
+                    raise ValueError(f"stats column {col} has a non-finite {f}")
+                out[f].append(max(v, STD_FLOOR) if src == "std" else v)
+    if missing:
+        raise ValueError(f"the norm stats have no column {missing[:4]}")
+    return out
+
+
+def _stats_artifact(blob: Any, ns: Any) -> dict[str, Any]:
+    """The stats numbers of ``ns``, refusing a missing artifact or bytes that do not match its digest."""
+    if not ns.artifact_key:
+        raise ValueError(f"norm stats {ns.id} have no artifact")
+    try:
+        data = blob.get(ns.artifact_key)
+    except (KeyError, FileNotFoundError):
+        raise ValueError(f"norm stats {ns.id}: artifact {ns.artifact_key} is missing") from None
+    if sha256_hex(data) != ns.digest:
+        raise ValueError(f"norm stats {ns.id}: artifact bytes do not match the recorded digest")
+    return json.loads(data)
+
+
+# ---------------------------------------------------------------- reading the training view
+
+
+@dataclass
+class ExportedView:
+    info: dict[str, Any]
+    episodes: list[str]
+    frames: int
+    snapshot_ids: list[str]
+    provenance: list[str]
+    #: every copy's rights, per episode and source, as read before the first frame: training is decided on them.
+    #: Read again after the frames, before the job is submitted and before its checkpoint is recorded: any change
+    #: refuses
+    rights: dict[str, str] = field(default_factory=dict)
+    #: the meta row version of every episode and source in ``rights``, read with it (``None``: not in the meta
+    #: store). The checkpoint record is stored only if none moved (``_record_checkpoint``)
+    versions: dict[str, int | None] = field(default_factory=dict)
+
+
+def _arm_binding(meta: Any, ds: Any, session_id: str, arm: str) -> tuple[float, Any, Any]:
+    """(control rate, the arm's device binding, the snapshot) a session was recorded under, from its snapshot
+    record. Missing or mismatched: refused."""
+    from rplat.schema import StationSnapshot
+
+    ses = ds.session(session_id)
+    try:
+        snap = meta.get(StationSnapshot, ses.snapshot_id)
+    except KeyError:
+        raise TrainingRefused(f"session {session_id}: its snapshot {ses.snapshot_id} is not in the store, so its "
+                              "control rate and joints are unknown") from None
+    if snap.digest != ses.snapshot_digest:
+        raise TrainingRefused(f"session {session_id}: snapshot {snap.id} does not have the digest the session "
+                              "recorded")
+    arms = [d for d in snap.devices if d.kind == "arm" and d.role == arm]
+    if len(arms) != 1:
+        raise TrainingRefused(f"session {session_id}: snapshot {snap.id} has no arm {arm!r}")
+    return float(snap.control_hz), arms[0], snap
+
+
+def _rights_problems(ds: Any, episode_id: str, read: dict[str, Any] | None = None,
+                     labels: Sequence[Mapping[str, Any]] = (), versions: dict[str, int | None] | None = None
+                     ) -> list[str]:
+    """Restrictions on an episode or any episode it was derived from, read from every copy (index and meta store).
+    Training understands no restriction words yet, so any restriction refuses it. ``read`` collects the rights of
+    every copy as read, per episode, with each copy's write marker: the meta row's version (every write bumps it)
+    and the number of index label rows (append-only), both read before the rights themselves. A later read that
+    finds any marker moved knows a rights record was written in between, even one put back as it was.
+    ``versions`` collects the meta row versions, for the check made with the checkpoint record
+    (``_record_checkpoint``). ``labels`` is the index's label table, read before any episode."""
+    from rplat.schema import Episode
+
+    out, cur, seen = [], episode_id, set()
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        copies, stores = [], []
+        index_writes = None
+        if ds.index is not None:
+            index_writes = sum(1 for r in labels if r["episode_id"] == cur)
+            try:
+                copies.append(ds.index.episode(cur))
+                stores.append("index")
+            except KeyError:
+                pass
+        try:
+            got, version = ds.meta.get_versioned(Episode, cur)
+        except KeyError:
+            got, version = None, None
+        if got is not None:
+            copies.append(got)
+            stores.append("meta")
+        if versions is not None:
+            versions[cur] = version
+        if read is not None:
+            read[cur] = canonical({"copies": [[s, e.rights.model_dump(mode="json"), e.derived_from]
+                                              for s, e in zip(stores, copies)],
+                                   "writes": {"meta": version, "index": index_writes}})
+        if not copies:
+            out.append(f"episode {cur} is in no store: its rights cannot be read")
+            break
+        restr = sorted({r for e in copies for r in e.rights.restrictions})
+        if restr:
+            out.append(f"episode {cur} carries rights restrictions {restr}: training does not understand them, so "
+                       "it does not use the episode")
+        nxt = {e.derived_from for e in copies}
+        if len(nxt) > 1:
+            out.append(f"episode {cur}: the index and the meta store disagree on its source")
+            break
+        cur = nxt.pop()
+    return out
+
+
+def _rights_read(ds: Any, episode_ids: Sequence[str], versions: dict[str, int | None] | None = None
+                 ) -> tuple[list[str], dict[str, str]]:
+    """(problems, what was read) for every episode and its sources, from every copy. A meta store that cannot tell
+    whether a record was written since it was read (no row versions) refuses: training could not tell either."""
+    missing = [m for m in ("get_versioned", "put_if_unmoved") if not callable(getattr(ds.meta, m, None))]
+    if missing:
+        raise TrainingRefused(f"meta store {type(ds.meta).__name__} has no {missing}: it cannot tell whether "
+                              "rights were written while training ran, so training does not start")
+    labels = ds.index.rows("label") if ds.index is not None else ()
+    read: dict[str, str] = {}
+    return [p for e in episode_ids for p in _rights_problems(ds, e, read, labels, versions)], read
+
+
+def _rights_again(ds: Any, episode_ids: Sequence[str], decided: Mapping[str, str], when: str) -> list[str]:
+    """Rights read again ``when``: any restriction, or any change in any copy since the rights training was decided
+    on (``decided``, from ``_rights_read`` before the first frame was read), is a problem named with its episode."""
+    problems, now = _rights_read(ds, episode_ids)
+    changed = sorted(e for e in set(now) | set(decided) if now.get(e) != decided.get(e))
+    if changed:
+        problems.append(f"the rights of episode {', '.join(changed)} were written since training was decided")
+    return [f"{when}: {p}" for p in problems]
+
+
+def export_view(ds: Any, revision: Any, ns: Any, stats_art: Mapping[str, Any], dest: Path) -> ExportedView:
+    """Write the revision's training view as a dataset directory for the trainer. Everything is read through the
+    ``TrainingView``, each episode checked for use as it is read."""
+    import numpy as np
+
+    from rplat.adapters.trainer.bc import DATASET_FORMAT, DATASET_VERSION, write_dataset
+    from rplat.data.loader import training_view
+
+    view = training_view(ds, revision)  # check=True: a changed, held-out or flagged revision is refused here
+    eval_ids = set(revision.episodes_in("eval"))
+    if not view.episodes:
+        raise TrainingRefused(f"revision {revision.id} has no training episodes")
+    versions: dict[str, int | None] = {}
+    problems, rights = _rights_read(ds, [ep.id for ep in view.episodes], versions)
+    if problems:
+        raise TrainingRefused(problems)
+    states, actions, eps, steps, weights = [], [], [], [], []
+    arm = joints = None
+    rate = None
+    command_space = None
+    snaps: list[str] = []
+    order: list[str] = []
+    provenance: set[str] = set()
+    for k, ep in enumerate(view.episodes):
+        if ep.id in eval_ids:  # never: the view serves the train split only. Checked again, fail closed
+            raise TrainingRefused([f"eval episode {ep.id} reached the training view"])
+        frames = view.episode_frames(ep)
+        if not frames:
+            raise TrainingRefused([f"episode {ep.id} has no trainable frame"])
+        roles = {f.arm for f in frames}
+        if len(roles) != 1:
+            raise TrainingRefused([f"episode {ep.id} has frames of arms {sorted(roles)}: bc trains one arm"])
+        role = roles.pop()
+        track = view.source.tracks(ep.session_id).arms[role]
+        hz, binding, snap = _arm_binding(ds.meta, ds, ep.session_id, role)
+        names = tuple(binding.joint_names)
+        if tuple(track.joint_names) != names or tuple(track.action_names) != names:
+            raise TrainingRefused([f"episode {ep.id}: recorded joints {list(track.joint_names)} and actions "
+                                   f"{list(track.action_names)} are not the snapshot's joints {list(names)}"])
+        if binding.command_space != "joint_position":
+            raise TrainingRefused([f"episode {ep.id}: arm {role} is commanded in {binding.command_space}; bc trains "
+                                   "absolute joint positions only"])
+        if arm is None:
+            arm, joints, rate, command_space = role, names, hz, binding.command_space
+            order = list(snap.safety_profile.get("joint_order") or [])
+        elif (role, names, hz, binding.command_space) != (arm, joints, rate, command_space):
+            raise TrainingRefused([f"episode {ep.id} was recorded at {hz:g} Hz on arm {role} with joints "
+                                   f"{list(names)}; earlier episodes at {rate:g} Hz on {arm} with {list(joints)}: "
+                                   "one checkpoint has one set of execution settings"])
+        elif list(snap.safety_profile.get("joint_order") or []) != order:
+            raise TrainingRefused([f"episode {ep.id}: the station's joint order differs from earlier episodes"])
+        if snap.id not in snaps:
+            snaps.append(snap.id)
+        provenance |= {view.ds.episode(ep.id).rights.provenance}
+        for f in frames:
+            states.append(f.state)
+            actions.append(f.action)
+            eps.append(k)
+            steps.append(f.step)
+            weights.append(f.weight)
+    # rights again, after every frame was read and before any is written: a restriction or any other rights change
+    # stored while the frames were read refuses the export (validity flags are checked at each read by the view
+    # itself). ``train_checkpoint`` reads them again once the bytes are final
+    problems = _rights_again(ds, [ep.id for ep in view.episodes], rights, "after the frames were read")
+    if problems:
+        raise TrainingRefused(problems)
+    if not order or [o for o in order if o.startswith(f"{arm}/")] != [f"{arm}/{j}" for j in joints]:
+        raise TrainingRefused([f"the snapshot's joint order {order} does not list arm {arm}'s joints in order"])
+    try:
+        norm = norm_from_stats(stats_art, arm, joints)
+    except ValueError as e:
+        raise TrainingRefused([str(e)]) from None
+    info = {"format": DATASET_FORMAT, "version": DATASET_VERSION, "revision_id": revision.id,
+            "revision_digest": revision.digest,
+            "norm": {"stats_id": ns.id, "stats_digest": ns.digest, **norm},
+            "arm": arm, "joints": list(joints), "units": "rad", "rate_hz": rate,
+            "episodes": [e.id for e in view.episodes], "frames": len(states)}
+    write_dataset(dest, info, {"state": np.asarray(states, dtype=np.float64),
+                               "action": np.asarray(actions, dtype=np.float64),
+                               "episode": np.asarray(eps, dtype=np.int64), "step": np.asarray(steps, dtype=np.int64),
+                               "weight": np.asarray(weights, dtype=np.float64)})
+    full = {**info, "joint_order": order, "command_space": command_space}
+    return ExportedView(full, [e.id for e in view.episodes], len(states), snaps, sorted(provenance), rights,
+                        versions)
+
+
+# ---------------------------------------------------------------- training
+
+
+@dataclass
+class TrainOutcome:
+    checkpoint: Any
+    job: Any
+    artifact_sha256: str
+    metrics: dict[str, float]
+    seconds: float
+    frames: int
+    episodes: int
+    reused: bool = False  # the same training was done before: same artifact, same checkpoint
+    log: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"checkpoint_id": self.checkpoint.id, "training_job_id": self.job.id,
+                "artifact_sha256": self.artifact_sha256, "artifact_key": self.checkpoint.artifact_key,
+                "metrics": self.metrics, "seconds": round(self.seconds, 3), "frames": self.frames,
+                "episodes": self.episodes, "reused": self.reused,
+                "dataset_revision_id": self.checkpoint.dataset_revision_id,
+                "norm_stats_id": self.checkpoint.execution.norm_stats_id}
+
+
+def _execution(policy: Any, recipe: TrainRecipe, exported: ExportedView, sha: str, revision: Any, ns: Any) -> Any:
+    from rplat.schema import ExecutionSettings
+
+    spec = policy.action_spec()
+    info = exported.info
+    extra = {"rate_hz": float(info["rate_hz"]), "arm": info["arm"], "joints": list(info["joints"]),
+             "joint_order": list(info["joint_order"]), "command_space": info["command_space"],
+             "artifact_sha256": sha, "artifact_format": "rplat.bc_mlp/1", "revision_digest": revision.digest,
+             "norm_stats_digest": ns.digest, "recipe": recipe.to_dict(), "recipe_sha256": recipe.digest(),
+             "seed": recipe.train["seed"], "data_provenance": list(exported.provenance)}
+    return ExecutionSettings(action_spec=spec, action_spec_sha256=spec.sha256(),
+                             observation_spec=policy.observation_spec(), horizon=recipe.horizon,
+                             steps_per_call=recipe.steps_per_call, dt=1.0 / float(info["rate_hz"]),
+                             norm_stats_id=ns.id, key_map={}, extra=extra)
+
+
+def checkpoint_id_for(workspace_id: str, task_id: str, revision_id: str, execution: Any) -> str:
+    """Content-addressed: the same artifact under the same settings, from the same revision, is the same id."""
+    from rplat.schema import derived_id
+
+    return derived_id("ck", workspace_id, task_id, revision_id, POLICY, canonical(execution.model_dump(mode="json")))
+
+
+def _commit_artifact(blob: Any, key: str, data: bytes, sha: str) -> None:
+    """Commit the staged artifact to its content-addressed key in one atomic ``put`` of the whole bytes. Write-once:
+    an existing blob must hold exactly these bytes, or the commit is refused. The check and the put are two steps
+    (the blob slot has no put-if-absent): other bytes landing between them are overwritten by the bytes the key's
+    sha256 names. Such bytes can only be corruption, never another valid artifact, and every reader checks the
+    sha256 (``open_checkpoint``). Never deleted on a later failure (see the module doc)."""
+    if blob.exists(key):
+        if sha256_hex(blob.get(key)) != sha:
+            raise TrainingFailed(f"blob {key} exists with other bytes than its name says: refusing to overwrite")
+        return
+    blob.put(key, data)
+    if sha256_hex(blob.get(key)) != sha:
+        raise TrainingFailed(f"blob {key} does not read back as written")
+
+
+def _record_checkpoint(ds: Any, ck: Any, exported: ExportedView, cid: str, job_id: str) -> Any:
+    """Store the checkpoint record ``ck`` only if no rights record of any trained episode or source, in either copy,
+    was written since training was decided on it. Returns the checkpoint already stored under ``ck``'s id (an equal
+    training made it: nothing new is stored, the same check still decides the job), else ``None``.
+
+    One step under the locks rights writes take. The index's lock file is held around all of it: the lookup of an
+    existing checkpoint, then a full rights read of both copies, then the meta store's write. That write is one
+    transaction under the database's write lock: it checks every episode's meta row version against the one read
+    before the first frame, then inserts the record. So a write landing anywhere after the first read, the lookup
+    included, is found by the full read or the version check, and none can land between that check and the
+    insert. A write found refuses
+    (``TrainingFailed``, the episode named), with no record. Held for reads and one insert, never while the job
+    runs."""
+    import contextlib
+
+    from rplat.schema import Checkpoint, Episode
+    from rplat.store.integrity import StaleVersion
+
+    when = "when the checkpoint was recorded"
+    with ds.index._locked() if ds.index is not None else contextlib.nullcontext():
+        existing = ds.meta.try_get(Checkpoint, ck.id)
+        problems = _rights_again(ds, exported.episodes, exported.rights, when)
+        if problems:
+            raise TrainingFailed(f"training job {cid}: " + "; ".join(problems), job_id)
+        expect = {(Episode.record_kind(), e): v for e, v in exported.versions.items()}
+        try:
+            ds.meta.put_if_unmoved(ck if existing is None else None, expect)
+            return existing
+        except StaleVersion as e:
+            raise TrainingFailed(f"training job {cid}: {when}: the rights records of episodes were {e}", job_id) \
+                from None
+
+
+def _record_success(meta: Any, job_id: str, ck_id: str, log: str, attempts: int = 3) -> Any:
+    """Mark the job succeeded with its checkpoint, trying again on a store error (the checkpoint is already
+    stored, so the job record should say so)."""
+    from rplat.schema import TrainingJob
+
+    for i in range(attempts):
+        try:
+            return meta.update(TrainingJob, job_id, status="succeeded", output_checkpoint_id=ck_id, log=log)
+        except Exception:
+            if i == attempts - 1:
+                raise
+    raise AssertionError("unreachable")
+
+
+def argument_problems(*, revision_id: Any, recipe: Any, member_id: Any, raw_dir: Any = None,
+                      wait_slack_s: Any = 60.0) -> list[str]:
+    """What is wrong with ``train_checkpoint``'s arguments, each named. Checked before anything is read, exported or
+    started."""
+    from rplat.schema import is_id
+
+    out = []
+    if not is_id(revision_id, "ds"):
+        out.append(f"revision {revision_id!r} is not a dataset revision id (ds_...)")
+    if not is_id(member_id, "mem"):
+        out.append(f"member {member_id!r} is not a member id (mem_...)")
+    if not isinstance(recipe, TrainRecipe):
+        out.append(f"recipe {type(recipe).__name__} is not a TrainRecipe (load it with TrainRecipe.load)")
+    if raw_dir is not None and not Path(raw_dir).is_dir():
+        out.append(f"raw dir {raw_dir} is not a directory")
+    w = wait_slack_s
+    if isinstance(w, bool) or not isinstance(w, (int, float)) or not (math.isfinite(w) and w >= 0):
+        out.append(f"wait_slack_s must be a finite number >= 0, got {w!r}")
+    return out
+
+
+def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, member_id: str, compute: Any = None,
+                     index: Any = None, raw_dir: Path | None = None, wait_slack_s: float = 60.0) -> TrainOutcome:
+    """Train ``recipe`` on revision ``revision_id`` as a local job and store the checkpoint. See the module doc.
+    Every argument is checked first (``argument_problems``): a bad one is ``TrainingRefused`` before any read."""
+    import time
+
+    bad = argument_problems(revision_id=revision_id, recipe=recipe, member_id=member_id, raw_dir=raw_dir,
+                            wait_slack_s=wait_slack_s)
+    if bad:
+        raise TrainingRefused(bad)
+
+    from rplat import slots
+    from rplat.adapters.trainer.bc import JOB_CODE
+    from rplat.data.index import Index
+    from rplat.data.loader import audit_view
+    from rplat.data.revision import Datasets, RevisionRefused
+    from rplat.data.stats import StaleStats, stats_for, verify_stats
+    from rplat.schema import Checkpoint, DatasetRevision, TrainingJob, new_id
+    from rplat.slots import JobSpec
+
+    t_start = time.perf_counter()
+    meta, blob = platform.meta, platform.blob
+    ds = Datasets.from_platform(platform, index=index or Index(platform.home / "index"), raw_dir=raw_dir)
+    try:
+        rev = meta.get(DatasetRevision, revision_id)
+    except KeyError:
+        raise TrainingRefused(f"no dataset revision {revision_id}") from None
+    ns = stats_for(ds, rev)
+    if ns is None:
+        raise TrainingRefused(f"revision {rev.id} has no norm stats: build it with a stats step")
+    try:
+        stats_art = verify_stats(ds, ns, rev)
+    except StaleStats as e:
+        raise TrainingRefused(f"norm stats {ns.id} are not fresh for revision {rev.id}: {e}") from None
+    rep = audit_view(ds, rev, stats=ns)
+    if not rep.ok:
+        raise TrainingRefused("the loader audit did not pass: " + "; ".join(
+            f"{f.check}: {f.message}" + (f" [{f.episode_id}]" if f.episode_id else "") for f in rep.findings[:5]))
+
+    job_id = new_id("job")
+    stage = platform.workdir("training", job_id)
+    data_dir, out_dir = stage / "data", stage / "out"
+    job = None
+    committed = None  # the checkpoint, once its record is stored: from then on the job made it
+    try:
+        try:
+            exported = export_view(ds, rev, ns, stats_art, data_dir)
+        except RevisionRefused as e:
+            raise TrainingRefused(str(e)) from None
+        job = meta.put(TrainingJob(id=job_id, workspace_id=rev.workspace_id, task_id=rev.task_id, trainer=TRAINER,
+                                   compute=COMPUTE, recipe=recipe.to_dict(), dataset_revision_id=rev.id,
+                                   status="running", requested_by=member_id,
+                                   log=f"training {exported.frames} frames of {len(exported.episodes)} episodes"))
+        rfile = stage / "recipe.json"
+        rfile.write_text(canonical(recipe.trainer_recipe()))
+        compute = compute or slots.create("compute", COMPUTE, root=platform.workdir("jobs"))
+        spec = JobSpec(name=f"train {recipe.name} on {rev.id}", max_cost_usd=0.0, max_seconds=recipe.max_seconds,
+                       command=(sys.executable, "-c", JOB_CODE, "--recipe", str(rfile),
+                                "--data", str(data_dir), "--out", str(out_dir)),
+                       env=dict(THREAD_ENV), workdir=str(stage))
+        # the export's bytes are final: the decision to train rests on rights read now, right before the job starts
+        problems = _rights_again(ds, exported.episodes, exported.rights, "before the job was submitted")
+        if problems:
+            raise TrainingRefused(problems)
+        cid = compute.submit(spec)
+        try:
+            st = compute.wait(cid, timeout=recipe.max_seconds + wait_slack_s)
+        except BaseException:
+            compute.cancel(cid)  # interrupted or the cap did not hold: stop it, nothing it wrote is used
+            raise
+        logs = compute.logs(cid)
+        tail = " | ".join(logs.strip().splitlines()[-5:])
+        if st.state != "succeeded":
+            raise TrainingFailed(f"training job {cid} {st.state}: {st.detail}" + (f"; log: {tail}" if tail else ""),
+                                 job_id)
+        art = out_dir / "model.bcmlp"
+        if not art.is_file():
+            raise TrainingFailed(f"training job {cid} exited 0 but wrote no artifact ({st.detail})", job_id)
+        data = art.read_bytes()
+        sha = sha256_hex(data)
+        policy = slots.create("policy", POLICY)
+        try:
+            policy.load_bytes(data)
+        except ValueError as e:
+            raise TrainingFailed(f"training job {cid} wrote an artifact that does not load: {e}", job_id) from None
+        h = policy.header
+        want = {"arm": exported.info["arm"], "joints": exported.info["joints"], "horizon": recipe.horizon,
+                "stats_id": ns.id, "stats_digest": ns.digest, "revision_digest": rev.digest,
+                "rate_hz": float(exported.info["rate_hz"]), "seed": recipe.train["seed"]}
+        got = {"arm": h["arm"], "joints": h["joints"], "horizon": h["horizon"], "stats_id": h["norm"]["stats_id"],
+               "stats_digest": h["norm"]["stats_digest"], "revision_digest": h["meta"].get("revision_digest"),
+               "rate_hz": h["meta"].get("rate_hz"), "seed": h["meta"].get("seed")}
+        if got != want:
+            bad = sorted(k for k in want if want[k] != got[k])
+            raise TrainingFailed(f"training job {cid} wrote an artifact that does not match what was asked: {bad}",
+                                 job_id)
+        result = json.loads((out_dir / "result.json").read_text())
+        metrics = {k: float(v) for k, v in result["metrics"].items()}
+        ex = _execution(policy, recipe, exported, sha, rev, ns)
+        ck_id = checkpoint_id_for(rev.workspace_id, rev.task_id, rev.id, ex)
+        key = artifact_key(rev.workspace_id, sha)
+        _commit_artifact(blob, key, data, sha)
+        # a restriction (or any rights write) that landed while the job ran: the job fails, no checkpoint record
+        # names the artifact (the blob stays unreferenced, see the module doc). Read without a lock, to name it
+        # early; ``_record_checkpoint`` makes the check that decides, under the locks
+        problems = _rights_again(ds, exported.episodes, exported.rights, "after the job finished")
+        if problems:
+            raise TrainingFailed(f"training job {cid}: " + "; ".join(problems), job_id)
+        ck = Checkpoint(id=ck_id, workspace_id=rev.workspace_id, task_id=rev.task_id, policy_adapter=POLICY,
+                        execution=ex, dataset_revision_id=rev.id, training_job_id=job_id, artifact_key=key,
+                        metrics={f"train/{k}": v for k, v in metrics.items()})
+        try:
+            existing = _record_checkpoint(ds, ck, exported, cid, job_id)
+        except ValueError:
+            existing = meta.try_get(Checkpoint, ck_id)  # made by a twin job at the same moment
+            if existing is None:
+                raise
+        reused = existing is not None
+        if reused:
+            ck = existing
+            if ck.execution != ex or ck.dataset_revision_id != rev.id or ck.artifact_key != key:
+                raise TrainingFailed(f"checkpoint {ck_id} exists with other settings or another artifact", job_id)
+        committed = ck
+        if not blob.exists(key) or sha256_hex(blob.get(key)) != sha:
+            # nothing in training deletes a committed blob; if it is gone or changed anyway, put the bytes back
+            blob.put(key, data)
+            if sha256_hex(blob.get(key)) != sha:
+                raise TrainingFailed(f"blob {key} does not read back as written", job_id)
+        job = _record_success(meta, job_id, ck.id, f"{st.detail}; {result.get('log', '')}"[:4000])
+        return TrainOutcome(checkpoint=ck, job=job, artifact_sha256=sha, metrics=metrics,
+                            seconds=time.perf_counter() - t_start, frames=exported.frames,
+                            episodes=len(exported.episodes), reused=reused, log=logs)
+    except BaseException as e:
+        # no blob is deleted here: the job's own staging directory is removed below, and a committed artifact may
+        # be held by a twin job's checkpoint (see the module doc)
+        if isinstance(e, TrainingFailed) and e.job_id is None:
+            e.job_id = job_id if job is not None else None
+        if job is not None:
+            try:
+                if committed is not None:  # the checkpoint exists and opens: say so, never "no output"
+                    meta.update(TrainingJob, job_id, status="failed", output_checkpoint_id=committed.id,
+                                log=f"checkpoint {committed.id} was stored, then recording the job's success "
+                                    f"failed: {type(e).__name__}: {e}"[:4000])
+                else:
+                    meta.update(TrainingJob, job_id, status="failed", log=f"{type(e).__name__}: {e}"[:4000])
+            except Exception:  # noqa: BLE001
+                pass
+        raise
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- loading and starting
+
+
+@dataclass
+class Opened:
+    checkpoint: Any
+    policy: Any
+    stats: Any
+    problems: list[str] = field(default_factory=list)
+
+
+def is_trained(ck: Any, policy: Any = None) -> bool:
+    """A checkpoint that holds learned weights: it names an artifact, a revision, a training job or norm stats, or
+    the policy given reports a loaded artifact. Such a checkpoint needs every start check, latency included. Any
+    one of these marks it: a configured policy (scripted, test policies) has none of them."""
+    ex = ck.execution
+    return any(x is not None for x in (ck.artifact_key, ck.dataset_revision_id, ck.training_job_id,
+                                       ex.norm_stats_id, ex.extra.get("artifact_sha256"),
+                                       getattr(policy, "artifact_sha256", None)))
+
+
+def open_checkpoint(meta: Any, blob: Any, checkpoint_id: str) -> Opened:
+    """Load a trained checkpoint's policy, verified: artifact bytes, artifact against record, norm stats."""
+    from rplat import slots
+    from rplat.schema import Checkpoint, NormStats
+
+    try:
+        ck = meta.get(Checkpoint, checkpoint_id)
+    except KeyError:
+        raise CheckpointRefused([f"no checkpoint {checkpoint_id}"]) from None
+    ex = ck.execution
+    extra = ex.extra
+    if ck.policy_adapter != POLICY:
+        raise CheckpointRefused([f"checkpoint {ck.id} is for policy {ck.policy_adapter}: only {POLICY} "
+                                 "checkpoints have an artifact loader today"])
+    sha = extra.get("artifact_sha256")
+    missing = [k for k in ("artifact_sha256", "rate_hz", "arm", "joints", "joint_order", "command_space",
+                           "revision_digest", "norm_stats_digest", "seed", "recipe_sha256") if extra.get(k) is None]
+    if ck.artifact_key is None:
+        missing.append("artifact_key")
+    if ck.dataset_revision_id is None:
+        missing.append("dataset_revision_id")
+    if ex.norm_stats_id is None:
+        missing.append("norm_stats_id")
+    if missing:
+        raise CheckpointRefused([f"checkpoint {ck.id} does not state {missing}: it does not start"])
+    try:
+        data = blob.get(ck.artifact_key)
+    except (KeyError, FileNotFoundError):
+        raise CheckpointRefused([f"checkpoint {ck.id}: artifact {ck.artifact_key} is missing"]) from None
+    if sha256_hex(data) != sha:
+        raise CheckpointRefused([f"checkpoint {ck.id}: the artifact bytes do not have the recorded sha256 {sha[:12]}"])
+    policy = slots.create("policy", POLICY)
+    try:
+        policy.load_bytes(data)
+    except ValueError as e:
+        raise CheckpointRefused([f"checkpoint {ck.id}: the artifact does not load: {e}"]) from None
+    h = policy.header
+    problems = []
+    if policy.action_spec().sha256() != ex.action_spec_sha256:
+        problems.append("the artifact's action spec differs from the checkpoint's")
+    if tuple(policy.observation_spec()) != tuple(ex.observation_spec):
+        problems.append("the artifact's observation spec differs from the checkpoint's")
+    if h["horizon"] != ex.horizon:
+        problems.append(f"the artifact's horizon {h['horizon']} is not the checkpoint's {ex.horizon}")
+    if not math.isclose(float(h["dt"]), ex.dt, rel_tol=1e-12):
+        problems.append(f"the artifact's dt {h['dt']} is not the checkpoint's {ex.dt}")
+    if h["arm"] != extra["arm"] or list(h["joints"]) != list(extra["joints"]):
+        problems.append("the artifact's arm or joints differ from the checkpoint's")
+    m = h["meta"]
+    if m.get("revision_digest") != extra["revision_digest"] or m.get("seed") != extra["seed"]:
+        problems.append("the artifact was trained on another revision state or seed than the checkpoint records")
+    if h["norm"]["stats_id"] != ex.norm_stats_id or h["norm"]["stats_digest"] != extra["norm_stats_digest"]:
+        problems.append("the artifact was trained with other norm stats than the checkpoint records")
+    ns = meta.try_get(NormStats, ex.norm_stats_id)
+    if ns is None:
+        problems.append(f"norm stats {ex.norm_stats_id} are missing")
+    else:
+        if ns.workspace_id != ck.workspace_id or ns.dataset_revision_id != ck.dataset_revision_id:
+            problems.append(f"norm stats {ns.id} belong to another workspace or revision")
+        if ns.digest != extra["norm_stats_digest"]:
+            problems.append(f"norm stats {ns.id} do not have the digest the checkpoint was trained with")
+        try:
+            art = _stats_artifact(blob, ns)
+            want = norm_from_stats(art, h["arm"], h["joints"])
+            have = {k: list(h["norm"][k]) for k in want}
+            if have != want:
+                problems.append(f"the artifact's normalization is not the numbers of norm stats {ns.id}")
+        except (ValueError, json.JSONDecodeError) as e:
+            problems.append(str(e))
+    if problems:
+        raise CheckpointRefused([f"checkpoint {ck.id}: {p}" for p in problems])
+    return Opened(ck, policy, ns)
+
+
+def station_problems(ck: Any, *, equipment: Any, rate_hz: float, steps_per_call: int,
+                     command_space: str | None = None) -> list[str]:
+    """Where the station's execution settings differ from the checkpoint's, each named."""
+    ex, extra = ck.execution, ck.execution.extra
+    out = []
+    if isinstance(rate_hz, bool) or not isinstance(rate_hz, (int, float)) or not (math.isfinite(rate_hz) and rate_hz > 0):
+        return [f"control rate {rate_hz!r} is not a number > 0"]
+    if extra.get("rate_hz") is None or not math.isclose(float(extra["rate_hz"]), float(rate_hz), rel_tol=1e-9):
+        out.append(f"control rate: the checkpoint runs at {extra.get('rate_hz')} Hz, the station at {rate_hz:g} Hz")
+    if not math.isclose(ex.dt * float(rate_hz), 1.0, rel_tol=1e-9):
+        out.append(f"control period: the checkpoint's dt is {ex.dt:.6g} s, the station's period {1 / rate_hz:.6g} s")
+    if steps_per_call != ex.steps_per_call:
+        out.append(f"chunk execution: the checkpoint runs {ex.steps_per_call} steps per call, the station is set to "
+                   f"{steps_per_call}")
+    arms = {a.role: a for a in equipment.arms}
+    arm = extra.get("arm")
+    if arm not in arms:
+        out.append(f"arm: the checkpoint drives {arm!r}, the station has {sorted(arms)}")
+    else:
+        names = [j.name for j in arms[arm].joints]
+        if names != list(extra.get("joints") or []):
+            out.append(f"joints: the checkpoint's {extra.get('joints')} are not the station's {names}")
+        if extra.get("command_space") not in tuple(arms[arm].command_spaces):
+            out.append(f"action space: the checkpoint commands {extra.get('command_space')}, arm {arm} takes "
+                       f"{list(arms[arm].command_spaces)}")
+    if command_space is not None and extra.get("command_space") != command_space:
+        out.append(f"action space: the checkpoint commands {extra.get('command_space')}, the station's snapshot "
+                   f"{command_space}")
+    if list(extra.get("joint_order") or []) != list(equipment.joint_order):
+        out.append(f"joint order: the checkpoint's {extra.get('joint_order')} is not the station's "
+                   f"{list(equipment.joint_order)}")
+    return out
+
+
+def start_problems(ck: Any, policy: Any, *, equipment: Any, rate_hz: float, steps_per_call: int,
+                   host: str | None = None) -> list[str]:
+    """The control loop's start check for a trained checkpoint (``is_trained``): the policy holds the
+    checkpoint's artifact, the station's settings match, and a latency result exists for this host. A configured
+    policy (no artifact, no revision) has nothing here to check and returns no problem."""
+    from rplat.improve.latency import latency_problem
+
+    if not is_trained(ck, policy):
+        return []
+    out = []
+    sha = ck.execution.extra.get("artifact_sha256")
+    if sha is None or getattr(policy, "artifact_sha256", None) != sha:
+        out.append(f"the policy does not hold checkpoint {ck.id}'s artifact ({str(sha)[:12]}): load it with "
+                   "open_checkpoint")
+    out += station_problems(ck, equipment=equipment, rate_hz=rate_hz, steps_per_call=steps_per_call)
+    why = latency_problem(ck, rate_hz=rate_hz, host=host)
+    if why:
+        out.append(why)
+    return out
+
+
+def open_for_station(meta: Any, blob: Any, checkpoint_id: str, *, equipment: Any, snapshot: Any,
+                     workspace_id: str, host: str | None = None) -> Opened:
+    """``open_checkpoint`` plus every start check against this station's snapshot (rate, arm, command space,
+    joint order, steps per call) and this host's latency result. Refused with every reason named."""
+    op = open_checkpoint(meta, blob, checkpoint_id)
+    ck = op.checkpoint
+    if ck.workspace_id != workspace_id:
+        raise CheckpointRefused([f"checkpoint {ck.id} is in another workspace"])
+    binding = [d for d in snapshot.devices if d.kind == "arm" and d.role == ck.execution.extra.get("arm")]
+    space = binding[0].command_space if binding else None
+    problems = station_problems(ck, equipment=equipment, rate_hz=float(snapshot.control_hz),
+                                steps_per_call=ck.execution.steps_per_call, command_space=space)
+    if binding == []:
+        problems.append(f"the station's snapshot has no arm {ck.execution.extra.get('arm')!r}")
+    problems += [p for p in start_problems(ck, op.policy, equipment=equipment, rate_hz=float(snapshot.control_hz),
+                                           steps_per_call=ck.execution.steps_per_call, host=host)
+                 if p not in problems]
+    if problems:
+        raise CheckpointRefused([f"checkpoint {ck.id}: {p}" for p in problems])
+    return op

@@ -35,6 +35,7 @@ from rplat.data.revision import (
     store_dependent,
     root_of,
     train_episode_ids,
+    training_licence_problems,
 )
 from rplat.schema import DatasetRevision, Episode, NormStats, new_id
 
@@ -119,6 +120,9 @@ def store_stats(ds: Datasets, revision: DatasetRevision, stats: Mapping[str, Any
     if stats is not None and read_at is None:
         raise ValueError("stats computed elsewhere need read_at: the raw file state they were computed from")
     check_revision(ds, revision)
+    undecided = training_licence_problems(ds, revision)  # stats are read from training data: a use (ADR 0016)
+    if undecided:
+        raise RevisionRefused(undecided)
     ids = sorted(train_episode_ids(revision))
     if not ids:
         raise ValueError(f"revision {revision.id} has no training episodes to compute stats from")
