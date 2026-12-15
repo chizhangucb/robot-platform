@@ -121,3 +121,121 @@ def test_a_policy_row_that_comes_past_the_wait_bound_is_not_taken(tmp_path):
     out = next(x for x in r.machine.log if x["to"] == "timed_out")
     entered = next(x for x in r.machine.log if x["to"] == "wait_policy")
     assert (out["t_ns"] - entered["t_ns"]) / 1e9 == pytest.approx(0.12)  # the tick the row came back on
+
+
+# ---------------------------------------------------------------- B04 round 2, F2: the bound again after leader I/O
+
+
+TORQUE = "torque_leader"  # the leader's torque write, named as a string: only System 0 calls it (tests/rules)
+
+
+def now_ns(r):
+    return r.clock.mono_ns() + r.clock.offset_ns
+
+
+def test_a_match_read_that_returns_past_the_sync_bound_is_not_taken(tmp_path):
+    """Codex probe: sync_s 0.39; the read that starts at 0.38 s returns at 0.42 s with a match. The bound is checked
+    again on a fresh clock after the read, so the match is not taken: held, named, no cue, no release."""
+    r = rig(tmp_path, device="hand", leader_drive=False, operator=ScriptedOperator(0.5, 0.5), episode_s=5.0,
+            settings={"sync_s": 0.39})
+    real = r.device.read
+    late = []
+
+    def read():
+        m = r.machine
+        if m.state == "sync" and m._held is not None:
+            age = (now_ns(r) - m._sync_t0) / 1e9
+            if age >= 0.38 and not late:
+                r.clock.tick(0.04)  # the read takes 40 ms
+                late.append(m._prev_t)
+            r.device.pose = m._held[m._idx] + (0.01 if late else 0.3)
+            r.device.goal = None
+        return real()
+
+    r.device.read = read
+    e, _ = held_and_named(r, "sync", 0.39)
+    assert late and "cued" not in [x["to"] for x in r.machine.log]
+    assert "returned" in e.detail and "past the bound" in e.detail
+    assert next(x for x in r.machine.log if x["to"] == "timed_out")["t_ns"] == late[0]  # on the read's own tick
+
+
+def test_a_cue_read_that_returns_past_the_cue_bound_never_releases(tmp_path):
+    """sync_s 0.39, release_s 0.2: the hand matches at 0.36 s, so the release tick is at 0.56 s, inside the 0.59 s
+    bound. That tick's read returns at 0.60 s: past the bound, so the leader is not released and nothing blends."""
+    r = rig(tmp_path, device="hand", leader_drive=False, operator=ScriptedOperator(0.5, 0.5), episode_s=5.0,
+            settings={"sync_s": 0.39, "release_s": 0.2})
+    real = r.device.read
+    late = []
+
+    def read():
+        m = r.machine
+        if m._held is not None and m.state in ("sync", "cued"):
+            age = (now_ns(r) - m._sync_t0) / 1e9
+            if m.state == "cued" and (now_ns(r) - m._t_state) / 1e9 >= 0.2 - 1e-9 and not late:
+                r.clock.tick(0.04)
+                late.append(m._prev_t)
+            r.device.pose = m._held[m._idx] + (0.01 if age >= 0.36 - 1e-9 else 0.3)
+            r.device.goal = None
+        return real()
+
+    r.device.read = read
+    e, _ = held_and_named(r, "cued", 0.59)
+    assert late and [x["to"] for x in r.machine.log][:2] == ["sync", "cued"]
+    assert "past the bound" in e.detail
+
+
+def test_a_torque_off_that_returns_past_the_cue_bound_never_blends(tmp_path):
+    """Leader drive on: the release's torque-off returns past the cue bound. The leader is off (the record says so),
+    but the follower never blends to it: held, named. A first run finds when the sim leader matches; the second sets
+    sync_s 30 ms past that, so the release tick is 30 ms inside the bound and the torque-off takes 40 ms."""
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    first = rig(tmp_path / "a", operator=ScriptedOperator(0.5, 0.5), episode_s=12.0)
+    first.run()
+    waited = next(x for x in first.machine.log if x["to"] == "cued")["waited_s"]
+    r = rig(tmp_path / "b", operator=ScriptedOperator(0.5, 0.5), episode_s=12.0,
+            settings={"sync_s": round(waited + 0.03, 6)})
+    real = getattr(r.device, TORQUE)
+    late = []
+
+    def torque(on):
+        out = real(on)
+        if not on and r.machine.state == "cued":
+            r.clock.tick(0.04)
+            late.append(r.machine._prev_t)
+        return out
+
+    setattr(r.device, TORQUE, torque)
+    s = r.machine.settings
+    _, rd = held_and_named(r, "cued", s.sync_s + s.release_s)
+    assert late
+    assert events(rd, "takeover_transition")[-1]["data"]["leader_torque"] == "off"
+
+
+def test_a_correcting_read_that_returns_past_the_bound_is_not_driven(tmp_path):
+    """correct_s 0.3: the read that starts just inside the bound returns past it. Its values never drive the
+    follower: the timeout is on that read's own tick."""
+    r = rig(tmp_path, device="hand", leader_drive=False, operator=ScriptedOperator(0.5, 5.0), episode_s=8.0,
+            settings={"correct_s": 0.3})
+    real = r.device.read
+    late = []
+
+    def read():
+        m = r.machine
+        if m._held is not None:
+            if m.state in ("sync", "cued"):
+                r.device.pose = m._held[m._idx] + 0.01
+                r.device.goal = None
+            elif m.state in ("blend_in", "takeover_start"):
+                r.device.goal = m._held[m._idx] + 0.2
+            elif m.state == "correcting" and (now_ns(r) - m._t_state) / 1e9 >= 0.28 - 1e-9 and not late:
+                r.clock.tick(0.04)
+                late.append(m._prev_t)
+        return real()
+
+    r.device.read = read
+    with pytest.raises(TakeoverTimeout) as e:
+        r.run()
+    assert e.value.state == "correcting" and r.s0.latched and late
+    assert "past the bound" in e.value.detail
+    assert next(x for x in r.machine.log if x["to"] == "timed_out")["t_ns"] == late[0]

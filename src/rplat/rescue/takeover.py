@@ -255,6 +255,7 @@ class Takeover:
         self._max_speed = np.asarray(lim.max_speed, dtype=float)
         self.arm = arm.role
         self._s0 = s0
+        self._clock = loop._now  # station time, as ``t``: a bound is checked again on it after leader I/O
         self._emit_raw = lambda type_, data, t: loop.w.call("event", type_, data, t_ns=t)[0]
         self._bound = True
 
@@ -361,6 +362,7 @@ class Takeover:
                 continue
             if st in _PERSON_DRIVES:
                 r = self._read(t, check_jump=True)
+                self._after_io(t)
                 if not r.engaged:
                     self._go(WAIT_POLICY if st == BLEND_IN else HANDBACK, t, "the person released the leader")
                     continue
@@ -418,6 +420,7 @@ class Takeover:
         if self.settings.leader_drive and not self._torque:
             self._s0.leader_torque(True)
             self._torque = True
+            self._after_io(t)
 
     def _clear_take_keep_torque(self) -> None:
         torque = self._torque
@@ -428,7 +431,9 @@ class Takeover:
         held = self._held[self._idx]
         if self.settings.leader_drive:
             self._s0.sync_leader(tuple(float(x) for x in held))
+            self._after_io(t)
         r = self._read(t, check_jump=False)
+        self._after_io(t)
         err = np.abs(r.values - held)
         if float(err.max()) <= self.settings.match_tol:
             self._go(CUED, t, "matched", error=round(float(err.max()), 6), tol=self.settings.match_tol,
@@ -449,7 +454,9 @@ class Takeover:
         held = self._held[self._idx]
         if self.settings.leader_drive:
             self._s0.sync_leader(tuple(float(x) for x in held))
+            self._after_io(t)
         r = self._read(t, check_jump=False)
+        self._after_io(t)
         err = np.abs(r.values - held)
         if float(err.max()) > self.settings.match_tol:
             # back to sync on the same clock: the bound runs from the takeover start (``_bound_of``)
@@ -462,6 +469,7 @@ class Takeover:
         if self.settings.leader_drive and self._torque:
             self._s0.leader_torque(False)
             self._torque = False
+            self._after_io(t)  # released, but nothing blends to it past the bound
         self._blend = Blend(prev, t, self.settings.blend_s, self.cap, self._lo, self._hi)
         self._go(BLEND_IN, t, "released")
         return None
@@ -513,6 +521,19 @@ class Takeover:
         self._last, self._last_time_ns = out, ns
         self._last_tick_ns = t
         return out
+
+    def _after_io(self, t: int) -> None:
+        """After a leader read or write in a state, and before anything it returned is acted on: the state's bound
+        again, on a fresh clock (the tick's ``t`` was read before the I/O). Past it: ``TakeoverTimeout`` (``pick``
+        holds, then records it); no match, no release, no follower move from it."""
+        if self._limit is None:
+            return
+        since, limit_s = self._limit
+        now = max(int(self._clock()), t)
+        over = now - since - limit_s * 1e9
+        if over > 0:
+            self._timeout(self.state, limit_s, now, f"{self._miss} (a leader read or write in {self.state} returned "
+                                                    f"{over / 1e9:.3f} s past the bound; nothing it returned was taken)")
 
     def _name(self, j: int) -> str:
         """The joint name of the ``j``-th leader joint (device order)."""
