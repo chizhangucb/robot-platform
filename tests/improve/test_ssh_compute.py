@@ -492,3 +492,15 @@ def test_a_status_read_while_the_launch_is_under_way_never_marks_it_never_starte
     t.join(10)
     assert out["jid"] == jid and seen == {"running"}, seen
     assert reader.wait(jid, timeout=20).state == "succeeded"
+
+
+def test_a_cancel_that_lands_before_the_command_starts_is_a_cancel(tmp_path):
+    """CI timing run on the round 3 head: submit no longer waits for the supervisor, so a cancel right after submit
+    can land before the command starts. The command then never runs, and the job reads cancelled, not failed 127."""
+    def cancel_first(script, stdin=b""):
+        return loop(script.replace("nohup sh -c", ": > cancel\nnohup sh -c", 1), stdin)
+
+    c = SSHCompute(host="box", base=str(tmp_path / "box"), run=cancel_first)
+    jid = c.submit(job(["sh", "-c", "echo ran > ran.txt; sleep 30"]))
+    st = c.wait(jid, timeout=20)
+    assert st.state == "cancelled" and not (tmp_path / "box" / jid / "ran.txt").exists(), st.detail

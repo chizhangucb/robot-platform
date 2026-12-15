@@ -102,7 +102,8 @@ try:
 except (OSError, subprocess.SubprocessError) as e:  # never started: a failed command, not a lost one
     with open(os.path.join(d, "log"), "ab") as out:
         out.write(("cannot start the command: %s\n" % e).encode())
-    finish(127, "exited")
+    # a cancel that came before the command started (submit does not wait for the supervisor) is a cancel
+    finish(127, "cancelled" if os.path.exists(os.path.join(d, "cancel")) else "exited")
     sys.exit(0)
 # the command runs and child.pid names its process group
 deadline, why = time.monotonic() + max_s, "exited"
