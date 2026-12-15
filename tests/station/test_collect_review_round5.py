@@ -17,6 +17,7 @@ else the recording carries a named problem (``applied_unrecorded``) and is never
 Each test here failed before the fix. The sweep sends a real SIGINT and a real SIGTERM at every line of the armed
 loop of a real collect run.
 """
+import gc
 import os
 import signal
 import sys
@@ -445,6 +446,13 @@ def _swept_run(home, monkeypatch, at=None, sig=signal.SIGINT):
         print(f"\n{run.left}")
         _FastSwitch._users = 0
         sys.setswitchinterval(switch_before)
+    from rplat.station.loop import _FrozenHeap  # round 7: the heap count too
+
+    if _FrozenHeap._users:
+        run.left = (run.left or "") + f" episode heap count left behind: {_FrozenHeap._users} episode(s) counted"
+        print(f"\n{run.left}")
+        _FrozenHeap._users = 0
+        gc.unfreeze()
     index_pending(p, [])  # a catch-up must not index what the run refused either
     bad = []
     for r in Index(p.home / "index").rows("session"):

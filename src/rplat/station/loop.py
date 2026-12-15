@@ -134,13 +134,14 @@ class _FrozenHeap:
     episode ``rplat collect``, 186 to 213 ms in CI's test process). Frozen, a collection walks only what this episode
     made.
 
-    Entering only freezes (it moves lists, no walk). Leaving thaws and collects, once System 0 has disarmed: without
-    it every episode froze the last one's garbage again and cycles piled up (CI ran out of memory). Counted across
-    threads, like the switch interval: only the last episode in the process to end thaws and collects, and only when
-    no System 0 in the process is armed (``run_if_none_armed``, which keeps any from arming until the collection is
-    done); else the heap stays frozen until a later episode's end. A stop that comes during the collection waits for
-    it, with nothing armed. Both run inside the episode's ``watching`` scope and are registered with
-    ``stop_signals.wait_in``: a stop signal there latches at once and its interrupt waits, so the count stays right."""
+    Entering freezes (it moves lists, no walk). Counted across threads, like the switch interval: the count goes up
+    and down inside the episode's ``watching`` scope, and both are registered with ``stop_signals.wait_in``, so a stop
+    signal there latches at once and its interrupt waits: the count stays right. After the scope, once System 0 has
+    disarmed and the stop handler is put back, ``thaw_if_last`` thaws and collects (without it every episode froze the
+    last one's garbage again and cycles piled up: CI ran out of memory), only if no episode in the process is counted
+    and no System 0 in the process is armed (``run_if_none_armed``, which keeps any from arming until it is done);
+    else the heap stays frozen until a later episode's end. A stop that comes during that collection waits for it,
+    with nothing armed. An interrupt there leaves at worst the heap thawed and not yet collected."""
 
     _lock = threading.Lock()
     _users = 0
@@ -151,11 +152,15 @@ class _FrozenHeap:
             _FrozenHeap._users += 1
 
     def __exit__(self, *exc: Any) -> bool:
-        with _FrozenHeap._lock:  # an episode entering meanwhile waits here, before it arms
+        with _FrozenHeap._lock:
             _FrozenHeap._users -= 1
+        return False
+
+    @staticmethod
+    def thaw_if_last() -> None:
+        with _FrozenHeap._lock:  # an episode entering meanwhile waits here, before it arms
             if _FrozenHeap._users == 0:
                 run_if_none_armed(_thaw_and_collect)
-        return False
 
 
 def _thaw_and_collect() -> None:
@@ -737,9 +742,12 @@ class ControlLoop:
         # thread no scope can put it in place: the episode arms only if the main thread's has (``_stop_path``)
         self._off_main = threading.current_thread() is not threading.main_thread()
         self._stop_path()
-        with stop_signals.watching(), _FrozenHeap():
-            return self._run_episode(initial_condition, source=source, task_id=task_id, task_version=task_version,
-                                     trial_plan_id=trial_plan_id, trial_index=trial_index)
+        try:
+            with stop_signals.watching(), _FrozenHeap():
+                return self._run_episode(initial_condition, source=source, task_id=task_id, task_version=task_version,
+                                         trial_plan_id=trial_plan_id, trial_index=trial_index)
+        finally:
+            _FrozenHeap.thaw_if_last()  # after the scope: System 0 disarmed, the stop handler put back
 
     def _stop_path(self) -> None:
         """Off the main thread: refuse to go on unless a stop signal now latches this System 0 (before the episode,
@@ -784,8 +792,8 @@ class ControlLoop:
         t0, k, last_k = clock.mono_ns(), 0, -1
         episode_open = False
         started = False
+        self._stop_path()  # nothing armed yet: a refusal here holds nothing
         try:  # before start: whatever fails once it armed (a stop landing as it returns too), the finally stops motion
-            self._stop_path()  # nothing armed yet: a refusal here holds nothing
             self.s0.start(self._token_for(index))  # a start that fails raises as before: nothing armed, no hold
             started = True
             recorded_ic = self._ic(initial_condition)

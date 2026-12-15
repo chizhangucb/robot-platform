@@ -157,25 +157,32 @@ def test_the_last_episode_to_end_leaves_the_heap_frozen_while_any_system0_is_arm
     assert ("collect", False, "MainThread") in calls  # the next episode, ending with nothing armed, collected
 
 
-def test_a_stop_signal_during_the_episodes_collection_leaves_the_count_right(tmp_path, monkeypatch):
-    """Guard (the count is new): a stop signal whose handler runs inside the end-of-episode collection latches at
-    once; its interrupt waits for the episode's scope to end (``stop_signals.wait_in``), so the count is put back."""
+def test_a_stop_signal_while_an_episode_counts_itself_out_latches_and_leaves_the_count_right(tmp_path, monkeypatch):
+    """Guard (the count is new): a stop signal whose handler runs while the episode takes itself off the heap count
+    (``_FrozenHeap.__exit__``, inside the episode's scope) latches at once; its interrupt waits for the scope's end
+    (``stop_signals.wait_in``), so the count is put back and the end collection still runs."""
     rig = _rig(tmp_path, "r")
-    real = gc.collect
+    real_lock = loop_mod._FrozenHeap._lock
+    exit_code = loop_mod._FrozenHeap.__exit__.__code__
     hit = []
 
-    def collect(*a, **k):
-        if sys._getframe(1).f_globals.get("__name__") == "rplat.station.loop" and not hit:
-            hit.append(True)
-            os.kill(os.getpid(), signal.SIGINT)
-            end = time.monotonic() + 1.0
-            while not rig.s0.latched and time.monotonic() < end:
-                pass
-            for _ in range(100_000):  # bytecodes: the main thread's handler runs here, inside the collection's frame
-                pass
-        return real(*a, **k)
+    class Lock:
+        def __enter__(self):
+            if sys._getframe(1).f_code is exit_code and not hit:
+                hit.append(True)
+                os.kill(os.getpid(), signal.SIGINT)
+                end = time.monotonic() + 1.0
+                while not rig.s0.latched and time.monotonic() < end:
+                    pass
+                for _ in range(100_000):  # bytecodes: the main thread's handler runs here, inside the exit
+                    pass
+            return real_lock.__enter__()
 
-    monkeypatch.setattr(gc, "collect", collect)
+        def __exit__(self, *exc):
+            return real_lock.__exit__(*exc)
+
+    monkeypatch.setattr(loop_mod._FrozenHeap, "_lock", Lock())
+    calls = _spy_heap(monkeypatch, rig)
     box = {}
     try:
         _run(rig, box, "r")
@@ -185,6 +192,7 @@ def test_a_stop_signal_during_the_episodes_collection_leaves_the_count_right(tmp
     assert hit and rig.s0.latched
     assert box["r"] == "KeyboardInterrupt", box  # raised once the scope ended, not inside the count
     assert loop_mod._FrozenHeap._users == 0
+    assert ("collect", False, "MainThread") in calls  # the end collection ran all the same
     assert not stop_signals._st.installed
 
 

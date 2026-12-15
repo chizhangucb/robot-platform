@@ -299,12 +299,14 @@ def test_an_episode_starts_without_walking_the_heap():
 
     ballast = [[i] for i in range(3_000_000)]  # noqa: F841 (alive through the measurement)
     gc.unfreeze()
+    heap = _FrozenHeap()
     try:
         t0 = time.perf_counter()
-        _FrozenHeap().__enter__()
+        heap.__enter__()
         took_ms = (time.perf_counter() - t0) * 1e3
         frozen = gc.get_freeze_count()
     finally:
+        heap.__exit__(None, None, None)  # round 7: the episode count goes back too
         gc.unfreeze()
     print(f"\nepisode heap freeze with 3 million objects, load average {os.getloadavg()[0]:.2f}: {took_ms:.3f} ms")
     assert frozen > 3_000_000
