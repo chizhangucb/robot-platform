@@ -3,8 +3,9 @@
 ``cotraining_data`` needs a twin at L3 (``rplat twin decide``). A lower twin is refused by that name. Real demos
 are the train episodes of a revision whose source is ``real``, read through ``TrainingView``. No real demo is a
 refusal, not a pass. Each generated episode is a sim session with source ``generated`` and a provenance that
-names the twin, the scene digest and the generator settings. The session is ingested only after the comparison
-passes, and only while the demo files still have the bytes that were read.
+names the twin, the scene that ran (read back from the model) and the generator settings. The session is published
+only after the comparison passes, and only while the demo files still have the bytes that were read. Every episode
+records its own start (seed, ball, tray, arm), so a reproduction starts where it started.
 """
 from __future__ import annotations
 
@@ -13,8 +14,10 @@ import json
 import math
 import os
 import signal
+import threading
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -265,65 +268,69 @@ def _on_sigterm(signum: int, frame: Any) -> None:
     raise SystemExit(128 + signum)
 
 
+@contextmanager
+def _signals_deferred() -> Iterator[None]:
+    """SIGINT and SIGTERM, from any thread of the process, wait until the block is done, then are delivered.
+
+    Python runs signal handlers in the main thread only, whichever thread the OS gave the signal to, so swapping
+    the handlers there holds them for the whole process (a per-thread mask does not). Off the main thread there is
+    nothing to swap: a handler never runs in this thread. This only shortens the cleanup's exposure; what makes it
+    safe is that every step is in the run journal and is finished again by the next open (``generate_journal``).
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    held: list[int] = []
+    state = {"open": True}
+    previous: dict[int, Any] = {}
+
+    def hold(signum: int, frame: Any) -> None:
+        if state["open"]:
+            held.append(signum)
+            return
+        # the block is over but this handler is not swapped back yet (a signal stopped the swap): put the old one
+        # back and act as it
+        prev = previous.get(signum, signal.SIG_DFL)
+        signal.signal(signum, prev if prev is not None else signal.SIG_DFL)
+        if callable(prev):
+            prev(signum, frame)
+        elif prev == signal.SIG_DFL:
+            signal.signal(signum, signal.SIG_DFL)
+            signal.raise_signal(signum)
+
+    try:  # swapped inside the try, each one recorded before it is swapped: a stop part way still swaps back
+        for s in (signal.SIGINT, signal.SIGTERM):
+            previous[s] = signal.getsignal(s)
+            signal.signal(s, hold)
+        yield
+    finally:
+        state["open"] = False
+        for s, h in previous.items():
+            signal.signal(s, h)
+        if held:
+            signal.raise_signal(held[0])
+
+
+def _raw_folder(ds: Any, out_dir: Any) -> Path:
+    """``out_dir`` must be the raw session folder a rebuild of this home reads (``ds.raw_dir``, else
+    ``<home>/sessions``). A generated session written anywhere else would be dropped by that rebuild while its
+    derivation stayed, so any other folder is refused by name, before anything runs."""
+    raw = getattr(ds, "raw_dir", None) or (Path(ds.home) / "sessions" if getattr(ds, "home", None) else None)
+    if raw is None:
+        raise GenerateRefused("the datasets name no raw session folder, so a rebuild could not find the generated "
+                              "session: refusing to generate")
+    if out_dir is None or Path(out_dir).resolve() != Path(raw).resolve():
+        raise GenerateRefused(f"generated sessions go to the raw session folder {raw}, the one a rebuild reads; "
+                              f"{out_dir} is another folder, where a rebuild would lose the session while its "
+                              "derivation stayed")
+    return Path(raw)
+
+
 def _staging_dir(out_dir: Path) -> Path:
     """Next to the publish directory, never inside it. ``rebuild`` scans the publish directory."""
     from rplat.data.index import STAGING_DIR_NAME
 
     return Path(out_dir).parent / STAGING_DIR_NAME
-
-
-def _index_names(index: Any, path: Path) -> bool:
-    """True when a session row names this file. A path that cannot be resolved is treated as named, so cleanup
-    does not delete it."""
-    try:
-        key = str(path.resolve())
-    except OSError:
-        return True
-    try:
-        sessions = index.sessions()
-    except Exception:
-        return True
-    for session in sessions:
-        for name in (session.raw_log_key, getattr(session, "recovered_log_key", None)):
-            if name and name == key:
-                return True
-    return False
-
-
-def _drop_own_derivation(meta: Any, derivation_id: str) -> None:
-    """Remove the derivation this run just stored, because the publish is being rolled back."""
-    from rplat.adapters.meta.rollback import forget_derivation
-
-    try:
-        forget_derivation(meta, derivation_id)
-    except ValueError as e:
-        raise GenerateRefused(str(e)) from None
-
-
-def _cleanup_failed_generate(ds: Any, session_id: str | None, paths: Sequence[Path],
-                             derivation_id: str | None = None) -> None:
-    """Drop this run's index rows and its derivation, then delete only files the index does not name.
-
-    SIGINT and SIGTERM are held until this returns, so a second interrupt cannot stop the cleanup halfway.
-    A signal that arrives while it runs is delivered afterwards, which raises that interrupt again.
-    """
-    held = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT, signal.SIGTERM])
-    try:
-        if derivation_id is not None:
-            _drop_own_derivation(ds.meta, derivation_id)
-        if session_id is not None:
-            try:
-                ds.index.drop_session(session_id)
-            except Exception:
-                if any(_index_names(ds.index, p) for p in paths):
-                    raise
-            ds.paths.pop(session_id, None)
-            ds._captured = None
-        for path in paths:
-            if path.is_file() and not _index_names(ds.index, path):
-                path.unlink()
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
 def _demo_stations(ds: Any, view: Any, station_id: str) -> None:
@@ -347,159 +354,229 @@ def _demo_stations(ds: Any, view: Any, station_id: str) -> None:
                               + ", ".join(bad))
 
 
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _stop_run(ds: Any, run: Any, lock: Any) -> None:
+    """Finish this run after anything stopped it (``generate_journal.finish``): committed when its switch landed,
+    else rolled back, its journal last. Signals wait until it is done. Whatever stops it here anyway (kill -9, an
+    error) leaves the journal, and the next open finishes the same way."""
+    from rplat.data import generate_journal as gj
+
+    done = False
+    try:
+        with _signals_deferred():
+            with ds.index._locked():
+                try:
+                    on_disk = gj.read_run(ds.index.root, run.run_id)
+                except gj.RunJournalError:
+                    on_disk = None
+                done = gj.finish(ds.index, ds.meta, on_disk or run)
+            ds.refresh()
+    finally:
+        lock.release(remove=done)
+
+
 def generate(ds: Any, revision: Any, scene: Any, state: Any, settings: GeneratorSettings, *, twin_id: str,
              out_dir: Path, station_id: str, snapshot_id: str, snapshot_digest: str,
              before_commit: Callable[[], None] | None = None) -> Generated:
-    """Roll ``settings.count`` episodes, compare them to the revision's real demos, and ingest the session.
+    """Roll ``settings.count`` episodes, compare them to the revision's real demos, and publish the session.
 
-    The session is written in a staging directory first, then published with ``Index.ingest`` (the same commit
-    ``rplat import`` and revise use). The derivation is written only after that publish. A failure, including
-    Ctrl-C and SIGTERM, removes only what this run staged.
+    All or nothing, with one commit point: the index switch (``Index.publish``). Before it, a run journal is
+    written, the draft is written in the staging folder, moved into ``out_dir`` and its derivation recorded; the
+    switch then lists the rows. A failure, Ctrl-C or SIGTERM (from any thread) before the switch removes all of it;
+    one after it leaves the committed set, as ``rplat import`` does. A run stopped where nothing can clean up
+    (kill -9) is finished by the next open or rebuild (``rplat.data.generate_journal``).
 
     ``before_commit`` runs after the comparison and before the file is written, so a test can change the demos
     and see the write refused. A refusal leaves no file.
     """
+    in_main = threading.current_thread() is threading.main_thread()
+    previous_term = signal.getsignal(signal.SIGTERM) if in_main else None
+    if in_main:
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        return _generate(ds, revision, scene, state, settings, twin_id=twin_id, out_dir=out_dir,
+                         station_id=station_id, snapshot_id=snapshot_id, snapshot_digest=snapshot_digest,
+                         before_commit=before_commit)
+    finally:
+        if in_main:
+            signal.signal(signal.SIGTERM, previous_term)
+
+
+def _generate(ds: Any, revision: Any, scene: Any, state: Any, settings: GeneratorSettings, *, twin_id: str,
+              out_dir: Path, station_id: str, snapshot_id: str, snapshot_digest: str,
+              before_commit: Callable[[], None] | None) -> Generated:
     import time
 
+    from rplat.data import generate_journal as gj
     from rplat.data.loader import training_view
     from rplat.data.revision import make_derivation
-
-    from rplat.data.index import STAGING_MCAP_PREFIX
-
-    previous_term = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGTERM, _on_sigterm)
-    draft: Path | None = None
-    final: Path | None = None
-    session_id: str | None = None
-    own_draft = False
-    own_final = False
-    own_derivation: str | None = None
-    try:
-        try:
-            assessment = require_decision(scene, state, DECISION)
-            if not isinstance(twin_id, str) or not twin_id.strip():
-                raise GenerateRefused(f"the twin has no id, got {twin_id!r}")
-            if revision.task_id is None:
-                raise GenerateRefused(f"revision {revision.id} has no task")
-            if assessment.scene_digest != scene.digest():
-                raise GenerateRefused("the assessed scene digest does not match the scene")
-            view = training_view(ds, revision)  # checks on: a refused revision never becomes a demo set
-            _demo_stations(ds, view, station_id)
-            real = real_demo_actions(view)
-            demo_episodes = tuple(ep.id for ep in view.episodes if ep.source == "real")
-            demo_sessions = sorted({ep.session_id for ep in view.episodes if ep.source == "real"})
-            if not demo_sessions:
-                raise GenerateRefused("no real demos in the training view")
-            token = _demo_token(ds, demo_sessions)
-            digest = settings.digest()
-            started = time.perf_counter()
-            gen = SimGenerator(count=settings.count, steps=settings.steps, seed=settings.seed, hz=settings.hz,
-                               shift_joint=settings.shift_joint, shift_rad=settings.shift_rad, twin_id=twin_id.strip(),
-                               scene_digest=assessment.scene_digest, settings_digest=digest, task=revision.task_id,
-                               scene=scene)
-            try:
-                episodes = list(gen.episodes(settings.count))
-            except SimGenError as e:
-                raise GenerateRefused(str(e)) from None
-            elapsed = time.perf_counter() - started
-            if len(episodes) != settings.count:
-                raise GenerateRefused(f"the generator returned {len(episodes)} episodes, not {settings.count}")
-            seeds = [settings.seed + i for i in range(len(episodes))]
-            compare_actions(generated_actions(episodes), real, mean_tol=settings.mean_tol_rad,
-                            std_tol=settings.std_tol_rad)
-            if before_commit is not None:
-                before_commit()
-            _guard_demos(ds, revision, demo_episodes, token)
-            prov = provenance(twin_id.strip(), assessment.scene_digest, digest)
-            out_dir = Path(out_dir)
-            out_dir.mkdir(parents=True, exist_ok=True)
-            staging = _staging_dir(out_dir)
-            staging.mkdir(parents=True, exist_ok=True)
-            draft = staging / f"{STAGING_MCAP_PREFIX}{os.getpid()}-{uuid.uuid4().hex}.mcap"
-            if draft.exists():
-                raise GenerateRefused(f"{draft} already exists")
-            own_draft = True  # from here the path is ours, including a signal raised as the write returns
-            session_id, ids = _write_with_seeds(
-                draft, episodes, seeds, workspace_id=revision.workspace_id, station_id=station_id,
-                snapshot_id=snapshot_id, snapshot_digest=snapshot_digest, task_id=revision.task_id,
-                task_version=revision.task_version, twin_id=twin_id.strip(), scene_digest=assessment.scene_digest,
-                settings_digest=digest, hz=settings.hz, provenance_text=prov)
-            final = out_dir / f"{session_id}.mcap"
-            if final.exists():
-                raise GenerateRefused(f"{final} already exists")
-            # the demos can change while the session is being written; check again before anything is recorded
-            _guard_demos(ds, revision, demo_episodes, token)
-            # publish from staging. the index names the final path; the file moves there only after the rows commit
-            built = ds.index.ingest(draft, raw_log_key=str(final.resolve()), meta=ds.meta)
-            if built.session.id != session_id:
-                raise GenerateRefused(f"indexed session {built.session.id} is not the file's {session_id}")
-            ds.refresh()
-            indexed_ids = tuple(e.id for e in ds.index.episodes(session_id))
-            if indexed_ids != tuple(ids):
-                raise GenerateRefused(f"indexed episodes {indexed_ids} are not the ones written")
-            for e in ds.index.episodes(session_id):
-                if e.source != "generated":
-                    raise GenerateRefused(f"episode {e.id} was indexed as {e.source!r}, not generated")
-                if e.rights.provenance != prov:
-                    raise GenerateRefused(f"episode {e.id} provenance is {e.rights.provenance!r}, not the generator's")
-            own_final = True
-            os.replace(draft, final)
-            own_draft = False
-            ds.paths[session_id] = final
-            drv = make_derivation(workspace_id=revision.workspace_id, operation="twin_generate", params={
-                "decision": DECISION, "settings": settings.to_dict(), "settings_digest": digest,
-                "twin_id": twin_id.strip(), "scene_digest": assessment.scene_digest, "provenance": prov,
-                "episode_ids": list(ids), "demo_revision": revision.id}, source_ids=tuple(demo_sessions),
-                source_digests=dict(token), output_id=session_id)
-            own_derivation = drv.id  # set before put, so a signal as put returns still rolls this row back
-            ds.meta.put(drv)
-        except BaseException:
-            paths = [p for p, owned in ((draft, own_draft), (final, own_final)) if owned and p is not None]
-            if paths or session_id is not None or own_derivation is not None:
-                _cleanup_failed_generate(ds, session_id, paths, own_derivation)
-            raise
-    finally:
-        signal.signal(signal.SIGTERM, previous_term)
-    rate = (len(ids) / elapsed * 60.0) if elapsed > 0 else float("inf")
-    return Generated(session_id, ids, prov, digest, assessment.scene_digest, twin_id.strip(), elapsed, rate,
-                     str(final), drv.id)
-
-
-def _write_with_seeds(path: Path, episodes: Sequence[Any], seeds: Sequence[int], *, provenance_text: str,
-                      **kw: Any) -> tuple[str, tuple[str, ...]]:
-    """Write one sealed session. Each episode's seed is in its initial condition.
-
-    ``SourceEpisode`` is frozen, so the seed travels beside the episode instead of on it.
-    """
-    from rplat.data.session import SessionMeta, SessionWriter
     from rplat.schema import new_id
 
-    if len(seeds) != len(episodes):
-        raise GenerateRefused(f"{len(seeds)} seeds for {len(episodes)} episodes")
+    assessment = require_decision(scene, state, DECISION)
+    if not isinstance(twin_id, str) or not twin_id.strip():
+        raise GenerateRefused(f"the twin has no id, got {twin_id!r}")
+    twin_id = twin_id.strip()
+    if revision.task_id is None:
+        raise GenerateRefused(f"revision {revision.id} has no task")
+    if assessment.scene_digest != scene.digest():
+        raise GenerateRefused("the assessed scene digest does not match the scene")
+    ds.index.finish_generates(ds.meta)  # a run that stopped earlier is finished before this one reads anything
+    view = training_view(ds, revision)  # checks on: a refused revision never becomes a demo set
+    _demo_stations(ds, view, station_id)
+    real = real_demo_actions(view)
+    demo_episodes = tuple(ep.id for ep in view.episodes if ep.source == "real")
+    demo_sessions = sorted({ep.session_id for ep in view.episodes if ep.source == "real"})
+    if not demo_sessions:
+        raise GenerateRefused("no real demos in the training view")
+    token = _demo_token(ds, demo_sessions)
+    out_dir = _raw_folder(ds, out_dir)
+    digest = settings.digest()
+    started = time.perf_counter()
+    gen = SimGenerator(count=settings.count, steps=settings.steps, seed=settings.seed, hz=settings.hz,
+                       shift_joint=settings.shift_joint, shift_rad=settings.shift_rad, twin_id=twin_id,
+                       scene_digest=assessment.scene_digest, settings_digest=digest, task=revision.task_id,
+                       scene=scene)
+    try:
+        pairs = list(gen.rollouts(settings.count))
+    except SimGenError as e:
+        raise GenerateRefused(str(e)) from None
+    elapsed = time.perf_counter() - started
+    if len(pairs) != settings.count:
+        raise GenerateRefused(f"the generator returned {len(pairs)} episodes, not {settings.count}")
+    episodes = [ep for ep, _ in pairs]
+    rolls = [r for _, r in pairs]
+    ran = {r.scene_digest for r in rolls}
+    if ran != {assessment.scene_digest}:
+        raise GenerateRefused(f"the scene that ran ({', '.join(sorted(d[:12] for d in ran))}) is not the assessed "
+                              f"twin scene {assessment.scene_digest[:12]}")
+    compare_actions(generated_actions(episodes), real, mean_tol=settings.mean_tol_rad,
+                    std_tol=settings.std_tol_rad)
+    if before_commit is not None:
+        before_commit()
+    _guard_demos(ds, revision, demo_episodes, token)
+    prov = provenance(twin_id, rolls[0].scene_digest, digest)  # the scene read back from the model that ran
+    if any(dict(ep.rights).get("origin") != prov for ep in episodes):
+        raise GenerateRefused("a generated episode's provenance is not the scene that ran")
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    staging = _staging_dir(out_dir)
+    staging.mkdir(parents=True, exist_ok=True)
+    run_id = uuid.uuid4().hex
+    session_id = new_id("ses")
+    ids = tuple(new_id("ep") for _ in episodes)
+    final = (out_dir / f"{session_id}.mcap").resolve()
+    draft = (staging / f"{run_id}.mcap").resolve()
+    for p in (final, draft):
+        if p.exists():
+            raise GenerateRefused(f"{p} already exists")
+    drv = make_derivation(workspace_id=revision.workspace_id, operation="twin_generate", params={
+        "decision": DECISION, "settings": settings.to_dict(), "settings_digest": digest,
+        "twin_id": twin_id, "scene_digest": rolls[0].scene_digest, "provenance": prov,
+        "episode_ids": list(ids), "demo_revision": revision.id}, source_ids=tuple(demo_sessions),
+        source_digests=dict(token), output_id=session_id)
+    run = gj.Run(run_id, gj.STAGED, session_id, str(draft), str(final), drv.id)
+    lock = gj.begin(ds.index.root, run)  # from here every step is in the journal
+    try:
+        run = _publish(ds, revision, run, lock, episodes, rolls, ids, drv, prov, demo_episodes, token,
+                       station_id=station_id, snapshot_id=snapshot_id, snapshot_digest=snapshot_digest,
+                       twin_id=twin_id, digest=digest, hz=settings.hz)
+    finally:
+        lock.release()  # a no-op after _stop_run; else the journal stays and the next open finishes the run
+    ds.paths[session_id] = final
+    rate = (len(ids) / elapsed * 60.0) if elapsed > 0 else float("inf")
+    return Generated(session_id, ids, prov, digest, rolls[0].scene_digest, twin_id, elapsed, rate, str(final),
+                     drv.id)
+
+
+def _publish(ds: Any, revision: Any, run: Any, lock: Any, episodes: Sequence[Any], rolls: Sequence[Any],
+             ids: Sequence[str], drv: Any, prov: str, demo_episodes: Sequence[str], token: Mapping[str, str], *,
+             station_id: str, snapshot_id: str, snapshot_digest: str, twin_id: str, digest: str, hz: float) -> Any:
+    """Write, move, record and switch, each step after the journal says it may happen; then close the run."""
+    from rplat.data import generate_journal as gj
+
+    session_id, run_id = run.session_id, run.run_id
+    draft, final = Path(run.draft), Path(run.final)
+    try:
+        _write_generated(draft, episodes, rolls, ids, session_id=session_id, run_id=run_id,
+                         workspace_id=revision.workspace_id, station_id=station_id, snapshot_id=snapshot_id,
+                         snapshot_digest=snapshot_digest, task_id=revision.task_id,
+                         task_version=revision.task_version, twin_id=twin_id, settings_digest=digest,
+                         hz=hz, provenance_text=prov)
+        # the demos can change while the session is being written; check again before anything is recorded
+        _guard_demos(ds, revision, demo_episodes, token)
+        built = ds.index._prepare(draft, str(final))  # read back from the bytes that will be published
+        _check_built(built, session_id, ids, prov, run_id)
+        run = gj.mark_publishing(ds.index.root, run)
+        os.replace(draft, final)
+        _fsync_dir(final.parent)
+        ds.meta.put(drv)
+        # the commit point: one index switch lists the rows; the demos are checked again under its lock
+        ds.index.publish([built], check=lambda: _guard_demos(ds, revision, demo_episodes, token), own_run=run_id)
+    except BaseException:
+        _stop_run(ds, run, lock)
+        raise
+    _stop_run(ds, run, lock)  # committed: closes the journal
+    return run
+
+
+def _check_built(built: Any, session_id: str, ids: Sequence[str], prov: str, run_id: str) -> None:
+    """The rows the switch will publish are the session that was written, every episode generated with this
+    provenance, and the file names this run."""
+    if built.session.id != session_id:
+        raise GenerateRefused(f"the file holds session {built.session.id}, not {session_id}")
+    if tuple(e.id for e in built.episodes) != tuple(ids):
+        raise GenerateRefused(f"the file holds episodes {[e.id for e in built.episodes]}, not the ones written")
+    if built.generate_run != run_id:
+        raise GenerateRefused(f"the file's generate marker names run {built.generate_run!r}, not {run_id}")
+    for e in built.episodes:
+        if e.source != "generated":
+            raise GenerateRefused(f"episode {e.id} reads back as {e.source!r}, not generated")
+        if e.rights.provenance != prov:
+            raise GenerateRefused(f"episode {e.id} provenance is {e.rights.provenance!r}, not the generator's")
+
+
+def _write_generated(path: Path, episodes: Sequence[Any], rolls: Sequence[Any], ids: Sequence[str], *,
+                     session_id: str, run_id: str, provenance_text: str, **kw: Any) -> None:
+    """Write one sealed session of generated episodes. Each episode's initial condition is its own start, read
+    back from the model after the reset (seed, ball pose, tray position, arm), tagged with the twin, the scene that
+    ran and the generator. The file records the run that wrote it (``generate_journal.MARKER``).
+
+    ``SourceEpisode`` is frozen, so the start travels beside the episode in its rollout.
+    """
+    from rplat.data.generate_journal import MARKER
+    from rplat.data.session import SessionMeta, SessionWriter
+
+    if not (len(rolls) == len(episodes) == len(ids)):
+        raise GenerateRefused(f"{len(rolls)} rollouts and {len(ids)} ids for {len(episodes)} episodes")
     hz = kw["hz"]
     period = round(1e9 / hz)
     _check_times(episodes, period)
     first = episodes[0].frames[0].time_ns
     clock = _Clock(first)
-    session_id = new_id("ses")
     meta = SessionMeta(session_id=session_id, workspace_id=kw["workspace_id"], station_id=kw["station_id"],
                        snapshot_id=kw["snapshot_id"], snapshot_digest=kw["snapshot_digest"], mode="sim",
                        started_at_ns=first)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         raise GenerateRefused(f"{path} already exists")
-    w = SessionWriter(path, meta, clock_ns=clock)
-    ids: list[str] = []
+    w = SessionWriter(path, meta, clock_ns=clock, markers={MARKER: {"run_id": run_id, "session_id": session_id}})
     try:
         w.add_arm(ROLE, JOINTS, hz)
-        for ep, seed in zip(episodes, seeds):
+        for ep, rolled, eid in zip(episodes, rolls, ids):
             start = ep.frames[0].time_ns
             end = ep.frames[-1].time_ns
-            ic = {"seed": seed, "tags": [f"twin:{kw['twin_id']}", f"scene:{kw['scene_digest']}",
-                                        f"generator:{kw['settings_digest']}"]}
+            if not rolled.start or rolled.start.get("seed") != rolled.seed:
+                raise GenerateRefused(f"rollout of seed {rolled.seed} has no start read back from the model")
+            ic = {**rolled.start, "tags": [f"twin:{kw['twin_id']}", f"scene:{rolled.scene_digest}",
+                                           f"generator:{kw['settings_digest']}"]}
             clock.t = start
-            eid = new_id("ep")
-            ids.append(eid)
             w.begin_episode(eid, source="generated", t_ns=start, task_id=kw["task_id"],
                             task_version=kw["task_version"], initial_condition=ic, provenance=provenance_text,
                             license=LICENSE, owner=OWNER, consent=CONSENT)
@@ -524,7 +601,6 @@ def _write_with_seeds(path: Path, episodes: Sequence[Any], seeds: Sequence[int],
         w.abandon()
         path.unlink(missing_ok=True)
         raise
-    return session_id, tuple(ids)
 
 
 def record_reference(path: Path, *, workspace_id: str, station_id: str, snapshot_id: str, snapshot_digest: str,
@@ -584,9 +660,11 @@ def record_reference(path: Path, *, workspace_id: str, station_id: str, snapshot
 
 
 def record_failure(path: Path, *, workspace_id: str, station_id: str, snapshot_id: str, snapshot_digest: str,
-                   task_id: str, seed: int, steps: int, hz: float = HZ) -> tuple[str, str, tuple[float, float, float], bool]:
+                   task_id: str, seed: int, steps: int, hz: float = HZ,
+                   record_start: bool = True) -> tuple[str, str, tuple[float, float, float], bool]:
     """One scripted episode recorded as source ``sim``, for a later failure replay. Returns session id, episode
-    id, ball position and whether the task succeeded."""
+    id, ball position and whether the task succeeded. The initial condition is the start read back after the reset;
+    with ``record_start`` False only the seed is recorded, as an episode of an older writer is."""
     from rplat.adapters.data_source.sim_generator import iter_rollouts
     from rplat.data.session import SessionMeta, SessionWriter
     from rplat.schema import new_id
@@ -607,7 +685,7 @@ def record_failure(path: Path, *, workspace_id: str, station_id: str, snapshot_i
         w.add_arm(ROLE, JOINTS, hz)
         clock.t = first
         w.begin_episode(eid, source="sim", t_ns=first, task_id=task_id, task_version=1,
-                        initial_condition={"seed": seed})
+                        initial_condition=ep.start if record_start else {"seed": seed})
         state = list(ep.frames[0].state)
         for i, frame in enumerate(ep.frames):
             clock.t = frame.time_ns

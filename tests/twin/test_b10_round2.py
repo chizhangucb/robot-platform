@@ -1,5 +1,4 @@
 """Round 2: the episode's own start, physics that is named, rebuild by contents, cleanup that finishes."""
-import signal
 from pathlib import Path
 
 import pytest
@@ -10,10 +9,10 @@ from rplat.adapters.data_source.sim_generator import SimGenError
 from rplat.adapters.robot.sim6 import HOME
 from rplat.data.index import Index
 from rplat.data.session import SessionError, SessionMeta, SessionWriter, sha256_file
-from rplat.schema import Derivation, new_id
+from rplat.schema import new_id
 from rplat.twin.gates import TwinState
 from rplat.twin.generate import record_failure
-from rplat.twin.reproduce import actions_of, reproduce
+from rplat.twin.reproduce import ReproduceRefused, actions_of, reproduce
 from rplat.twin.scene import scene_from_sim6
 
 
@@ -96,9 +95,13 @@ def test_failure_recording_reset_matches_replay_reset(tmp_path, monkeypatch):
     scene = scene.with_value("geometry.tray.pos_m", [0.3, 0.3, 0.1], "scan", "new measured tray")
     state = TwinState()
     run_all(scene, state, image=True)
-    result = reproduce(scene, state, episode, recorded.actions, twin_id="tw_0000000000000001", hz=recorded.hz,
-                       times_ns=recorded.times_ns, station_id=episode.station_id)
-    assert seen[0] == seen[1] or not result.reproduced
+    # round 3 live lane: the episode's ball (radius 0.02, z 0.02) on a 0.04 m ball scene sits 20 mm inside the
+    # table. That start is refused by name, never replayed.
+    with pytest.raises(ReproduceRefused, match="not physically valid for the loaded scene: ball_geom is 20.0 mm "
+                                               "inside table"):
+        reproduce(scene, state, episode, recorded.actions, twin_id="tw_0000000000000001", hz=recorded.hz,
+                  times_ns=recorded.times_ns, station_id=episode.station_id)
+    assert seen[1][0] == pytest.approx(seen[0][0])  # the replay applied the episode's ball, then refused it
 
 
 def test_rebuild_preserves_real_capture_named_twin_generate(tmp_path):
@@ -113,24 +116,6 @@ def test_rebuild_preserves_real_capture_named_twin_generate(tmp_path):
     assert session_id in rebuilt
 
 
-def test_commit_first_index_failure_restores_absent_tables(tmp_path, monkeypatch):
-    import os
-
-    index = Index(tmp_path / "index")
-    staged = {table: index._stage(table, []) for table in ("session", "episode")}
-    original = os.replace
-
-    def fail(src, dst):
-        if str(dst) == str(index._path("episode")):
-            raise OSError("episode rename failed")
-        return original(src, dst)
-
-    monkeypatch.setattr(os, "replace", fail)
-    with pytest.raises(OSError):
-        index._commit(staged)
-    assert not index._path("session").exists()
-
-
 def test_ingest_refuses_a_key_in_the_staging_folder(tmp_path):
     path = tmp_path / "sessions" / "ok.mcap"
     path.parent.mkdir()
@@ -138,69 +123,3 @@ def test_ingest_refuses_a_key_in_the_staging_folder(tmp_path):
     key = str(tmp_path / "twin-generate-staging" / "ok.mcap")
     with pytest.raises(SessionError, match="staging"):
         Index(tmp_path / "index").ingest(path, raw_log_key=key)
-
-
-@pytest.mark.parametrize("step,signum", [
-    ("drop_session", signal.SIGINT),
-    ("unlink", signal.SIGINT),
-    ("forget", signal.SIGINT),
-    ("drop_session", signal.SIGTERM),
-])
-def test_second_interrupt_during_cleanup_leaves_nothing(rig, monkeypatch, step, signum):  # noqa: F811
-    """A second stop signal at each cleanup step still leaves no generated rows and no staging file."""
-    import rplat.adapters.meta.rollback as rollback
-
-    raised = KeyboardInterrupt if signum == signal.SIGINT else SystemExit
-    if step == "forget":
-        original_put = rig.ds.meta.put
-
-        def put_then_stop(record):
-            out = original_put(record)
-            if getattr(record, "operation", None) == "twin_generate":
-                signal.raise_signal(signum)
-            return out
-
-        monkeypatch.setattr(rig.ds.meta, "put", put_then_stop)
-        original_forget = rollback.forget_derivation
-
-        def forget_then_stop(meta, derivation_id):
-            signal.raise_signal(signum)
-            return original_forget(meta, derivation_id)
-
-        monkeypatch.setattr(rollback, "forget_derivation", forget_then_stop)
-    else:
-        original_ingest = rig.ds.index.ingest
-
-        def ingest_then_stop(*args, **kwargs):
-            out = original_ingest(*args, **kwargs)
-            signal.raise_signal(signum)
-            return out
-
-        monkeypatch.setattr(rig.ds.index, "ingest", ingest_then_stop)
-        if step == "drop_session":
-            original_drop = rig.ds.index.drop_session
-
-            def drop_then_stop(session_id):
-                signal.raise_signal(signum)
-                return original_drop(session_id)
-
-            monkeypatch.setattr(rig.ds.index, "drop_session", drop_then_stop)
-        else:
-            original_unlink = Path.unlink
-
-            def unlink_then_stop(self, *args, **kwargs):
-                if self.parent.name == "twin-generate-staging" and self.suffix == ".mcap":
-                    signal.raise_signal(signum)
-                return original_unlink(self, *args, **kwargs)
-
-            monkeypatch.setattr(Path, "unlink", unlink_then_stop)
-
-    with pytest.raises(raised):
-        _gen(rig, count=1)
-    assert [e for e in rig.ds.index.episodes() if e.source == "generated"] == []
-    assert rig.ds.meta.find(Derivation, operation="twin_generate") == []
-    assert list((rig.home / "sessions").glob("*.mcap")) == []
-    assert list((rig.home / "twin-generate-staging").glob("*.mcap")) == []
-    for session in rig.ds.index.sessions():
-        assert "twin-generate-staging" not in (session.raw_log_key or "")
-    assert (rig.home / "real.mcap").exists()

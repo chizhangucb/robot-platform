@@ -452,7 +452,7 @@ def register(app: typer.Typer) -> None:
         from rplat.data.index import Index
         from rplat.data.revision import Datasets
         from rplat.twin.fidelity import VerdictRefused
-        from rplat.twin.reproduce import ReproduceRefused, actions_of, reproduce
+        from rplat.twin.reproduce import ReproduceRefused, actions_of, asset_pins_of, reproduce
 
         t = _Twin(target, workspace)
         scene, state = t.load()
@@ -472,8 +472,9 @@ def register(app: typer.Typer) -> None:
             rec = t.sync(require_level_assessment(scene, state))
             if rec is None:
                 raise ReproduceRefused("the twin has no record: its scene does not reach a level")
+            pins = asset_pins_of(ds.meta, ds.session(ep.session_id))
             result = reproduce(scene, state, ep, recorded.actions, twin_id=rec.id, hz=recorded.hz,
-                               times_ns=recorded.times_ns, station_id=t.station.id)
+                               times_ns=recorded.times_ns, station_id=t.station.id, asset_pins=pins)
         except (ReproduceRefused, VerdictRefused, FileNotFoundError, OSError) as e:
             typer.echo(str(e), err=True)
             raise typer.Exit(1) from None
@@ -492,7 +493,7 @@ def register(app: typer.Typer) -> None:
                      steps: int = typer.Option(40, "--steps", help="Control steps per episode."),
                      shift_joint: str = typer.Option(None, "--shift-joint", help="Joint to add --shift-rad to."),
                      shift_rad: float = typer.Option(0.0, "--shift-rad", help="Radians added to --shift-joint."),
-                     out: Path = typer.Option(None, "--out", help="Directory for the session file (default: <home>/sessions)."),
+                     out: Path = typer.Option(None, "--out", help="Directory for the session file: the raw session folder a rebuild reads (<home>/sessions). Any other folder is refused."),
                      workspace: str = Workspace, as_json: bool = JsonOption) -> None:
         """Generate sim episodes and ingest them when their action distribution matches the real demos.
 

@@ -44,6 +44,12 @@ def _arm():
 
 @pytest.fixture
 def rig(tmp_path):
+    return make_rig(tmp_path)
+
+
+def make_rig(tmp_path):
+    """The B10 rig: a sim6 station, an L3 twin, and a revision of two real demos. A plain function, so a child
+    process can build one too."""
     platform = Platform.ephemeral(tmp_path)
     ws = new_id("ws")
     station = ensure_station(platform.meta, "sim6", ws)
@@ -275,12 +281,11 @@ def test_generated_restrictions_that_are_null_are_refused():
 
 def test_a_preexisting_draft_is_not_deleted(rig, monkeypatch):
     """Cleanup deletes only the file this run staged. A neighbour in the staging directory stays."""
-    from rplat.data.index import STAGING_MCAP_PREFIX
     from rplat.schema import Derivation
 
     staging = rig.home / "twin-generate-staging"
     staging.mkdir(parents=True)
-    other = staging / f"{STAGING_MCAP_PREFIX}other.mcap"
+    other = staging / "other.mcap"
     other.write_bytes(b"another invocation owns this file")
     put = rig.ds.meta.put
 
@@ -328,7 +333,7 @@ def test_a_demo_flagged_invalid_before_commit_is_refused(rig):
 
 def test_a_demo_changed_during_the_write_is_refused(rig, monkeypatch):
     import rplat.twin.generate as mod
-    write = mod._write_with_seeds
+    write = mod._write_generated
 
     def change_after_write(*args, **kwargs):
         out = write(*args, **kwargs)
@@ -337,7 +342,7 @@ def test_a_demo_changed_during_the_write_is_refused(rig, monkeypatch):
         demo.write_bytes(demo.read_bytes() + b"changed during output write")
         return out
 
-    monkeypatch.setattr(mod, "_write_with_seeds", change_after_write)
+    monkeypatch.setattr(mod, "_write_generated", change_after_write)
     with pytest.raises(GenerateRefused, match="changed after it was read"):
         _gen(rig)
     assert list((rig.home / "sessions").glob("*.mcap")) == []

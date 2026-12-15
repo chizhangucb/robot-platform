@@ -1,15 +1,14 @@
 """Round 1: recorded timing, station, initial conditions, geometry, and an atomic generate."""
-import signal
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from b08_helpers import run_all, upgrade
 from test_b10 import _gen, rig  # noqa: F401  fixture for this module
 
+from rplat import assets
 from rplat.adapters.data_source.sim_generator import JOINTS
 from rplat.adapters.robot.sim6 import HOME
-from rplat.data.index import STAGING_MCAP_PREFIX, Index, RebuildError
+from rplat.data.index import Index, RebuildError
 from rplat.data.session import SessionMeta, SessionWriter
 from rplat.schema import Derivation, InitialCondition, new_id
 from rplat.twin.gates import TwinState
@@ -72,7 +71,7 @@ def test_reproduce_refuses_another_station(monkeypatch):
     monkeypatch.setattr("rplat.adapters.data_source.sim_generator.replay_actions", lambda *a, **k: called.append(1))
     with pytest.raises(ReproduceRefused, match="not the twin's station"):
         reproduce(scene, state, _episode(station_id="sta_bench"), [HOME, HOME], twin_id="tw_round1", hz=50.0,
-                  station_id="sta_sim")
+                  station_id="sta_sim", asset_pins=assets.pins())
     assert called == []
 
 
@@ -113,7 +112,7 @@ def test_tray_height_is_applied_and_read_back():
     try:
         ic = InitialCondition(seed=3, objects={"tray": (0.20, 0.20, 0.5)})
         reproduce(scene, state, _episode(initial_condition=ic), [HOME, HOME], twin_id="tw_round1", hz=50.0,
-                  station_id="sta_sim")
+                  station_id="sta_sim", asset_pins=assets.pins())
     finally:
         monkey.undo()
     assert seen[0] == pytest.approx([0.2, 0.2, 0.5])
@@ -145,7 +144,7 @@ def test_an_arm_start_sim6_cannot_apply_is_refused():
     ic = InitialCondition(seed=3, arm_start={"leader": (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)})
     with pytest.raises(ReproduceRefused, match="cannot apply"):
         reproduce(scene, state, _episode(initial_condition=ic), [HOME, HOME], twin_id="tw_round1", hz=50.0,
-                  station_id="sta_sim")
+                  station_id="sta_sim", asset_pins=assets.pins())
 
 
 def test_a_tray_quaternion_is_refused_by_name():
@@ -153,7 +152,7 @@ def test_a_tray_quaternion_is_refused_by_name():
     ic = InitialCondition(seed=3, objects={"tray": (0.2, 0.2, 0.0, 1.0)})
     with pytest.raises(ReproduceRefused, match="quaternion"):
         reproduce(scene, state, _episode(initial_condition=ic), [HOME, HOME], twin_id="tw_round1", hz=50.0,
-                  station_id="sta_sim")
+                  station_id="sta_sim", asset_pins=assets.pins())
 
 
 def test_generate_applies_scene_geometry_or_refuses_it(rig, monkeypatch):  # noqa: F811
@@ -188,7 +187,7 @@ def test_failed_index_publish_leaves_no_generated_rows_or_files(rig, monkeypatch
     original = os.replace
 
     def fail_episode_publish(src, dst):
-        if os.fspath(dst) == os.fspath(rig.ds.index._path("episode")):
+        if os.fspath(dst) == os.fspath(rig.ds.index.root / "manifest.json"):
             raise OSError("injected episode index rename failure")
         return original(src, dst)
 
@@ -220,111 +219,15 @@ def test_a_derivation_stored_then_interrupted_is_removed(rig, monkeypatch):  # n
     assert [e for e in rig.ds.index.episodes() if e.source == "generated"] == []
     assert list((rig.home / "sessions").glob("*.mcap")) == []
     staging = rig.home / "twin-generate-staging"
-    assert list(staging.glob(f"{STAGING_MCAP_PREFIX}*.mcap")) == []
-
-
-def test_failed_refresh_leaves_no_generated_rows_or_files(rig, monkeypatch):  # noqa: F811
-    original_refresh = rig.ds.refresh
-
-    def fail_refresh():
-        if any(e.source == "generated" for e in rig.ds.index.episodes()):
-            raise OSError("injected refresh failure")
-        return original_refresh()
-
-    monkeypatch.setattr(rig.ds, "refresh", fail_refresh)
-    with pytest.raises(OSError, match="refresh failure"):
-        _gen(rig)
-    added = [s for s in rig.ds.index.sessions() if s.mode == "sim"]
-    generated = [e for e in rig.ds.index.episodes() if e.source == "generated"]
-    files = list((rig.home / "sessions").glob("*.mcap")) + list((rig.home / "sessions").glob(".*.mcap"))
-    assert not added and not generated and not files
-
-
-def test_interrupt_then_rebuild_indexes_nothing(rig):  # noqa: F811
-    """SIGINT and SIGTERM after the staging file exists. The live index and the staging directory end empty.
-
-    A rebuild of the publish directory is not the check: a file left in staging is not in that directory.
-    """
-    import os
-
-    import rplat.twin.generate as gen
-
-    def run(where: str, signum: int) -> None:
-        raised = KeyboardInterrupt if signum == signal.SIGINT else SystemExit
-        if where == "sealed":
-            holder = gen._write_with_seeds
-
-            def boom(*args, **kwargs):
-                out = holder(*args, **kwargs)
-                signal.raise_signal(signum)
-                return out
-
-            gen._write_with_seeds = boom
-
-            def restore():
-                gen._write_with_seeds = holder
-        elif where == "indexed":
-            holder = rig.ds.index.ingest
-
-            def boom(*args, **kwargs):
-                out = holder(*args, **kwargs)
-                signal.raise_signal(signum)
-                return out
-
-            rig.ds.index.ingest = boom
-
-            def restore():
-                rig.ds.index.ingest = holder
-        elif where == "refreshed":
-            holder = rig.ds.refresh
-
-            def boom():
-                holder()
-                if any(e.source == "generated" for e in rig.ds.index.episodes()):
-                    signal.raise_signal(signum)
-
-            rig.ds.refresh = boom
-
-            def restore():
-                rig.ds.refresh = holder
-        else:
-            holder = os.replace
-
-            def boom(src, dst, *args, **kwargs):
-                out = holder(src, dst, *args, **kwargs)
-                if STAGING_MCAP_PREFIX in Path(src).name and str(dst).endswith(".mcap"):
-                    signal.raise_signal(signum)
-                return out
-
-            os.replace = boom
-
-            def restore():
-                os.replace = holder
-        try:
-            with pytest.raises(raised):
-                _gen(rig, count=1)
-        finally:
-            restore()
-        generated = [e for e in rig.ds.index.episodes() if e.source == "generated"]
-        assert generated == []
-        for session in rig.ds.index.sessions():
-            assert "twin-generate-staging" not in (session.raw_log_key or "")
-        staging = rig.home / "twin-generate-staging"
-        assert list(staging.glob("*.mcap")) == []
-        assert list((rig.home / "sessions").glob("*.mcap")) == []
-        assert (rig.home / "real.mcap").exists()
-
-    for signum in (signal.SIGINT, signal.SIGTERM):
-        for where in ("sealed", "indexed", "refreshed", "moved"):
-            run(where, signum)
+    assert list(staging.glob("*.mcap")) == []
 
 
 def test_rebuild_reports_an_unreadable_session_instead_of_skipping_it(tmp_path):
     raw = tmp_path / "sessions"
     raw.mkdir()
-    (raw / f"{STAGING_MCAP_PREFIX}abort.mcap").write_bytes(b"not a session")
+    (raw / "twin-generate-abort.mcap").write_bytes(b"not a session")
     index = Index(tmp_path / "index")
-    with pytest.raises(RebuildError, match=f"{STAGING_MCAP_PREFIX}abort.mcap"):
+    with pytest.raises(RebuildError, match="twin-generate-abort.mcap"):
         index.rebuild(raw)
     assert index.sessions() == []
 

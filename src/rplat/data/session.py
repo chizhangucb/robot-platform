@@ -164,8 +164,15 @@ class SessionWriter:
 
     def __init__(self, path: str | Path, meta: SessionMeta, *, clock_ns: Callable[[], int] | None = None,
                  commit_wait_s: float = COMMIT_WAIT_S, chunk_bytes: int = CHUNK_BYTES,
-                 chunk_seconds: float = CHUNK_SECONDS):
+                 chunk_seconds: float = CHUNK_SECONDS, markers: Mapping[str, Mapping[str, str]] | None = None):
+        """``markers`` are extra metadata records the writer states about the file (a generator's run marker).
+        They go right after ``rplat.session`` and may not reuse its name or the recovery record's."""
         self.path = Path(path)
+        for name, rec in (markers or {}).items():
+            if name in (META, META_END, META_RECOVERY) or not isinstance(name, str) or not name.strip():
+                raise SessionError(f"marker name {name!r} is reserved or blank")
+            if not all(isinstance(k, str) and isinstance(v, str) for k, v in dict(rec).items()):
+                raise SessionError(f"marker {name} must map text to text")
         self._clock = clock_ns or station_clock()
         self._commit_wait = round(commit_wait_s * 1e9)
         self._chunk_limit = chunk_bytes
@@ -186,6 +193,8 @@ class SessionWriter:
             raise SessionError(f"{self.path} exists: a session file is written once, recover or read it instead")
         self._fw = FileWriter(self.path, profile="rplat")
         self._fw.metadata(META, meta.to_record())  # outside chunks, right after the header: survives any crash
+        for name, rec in (markers or {}).items():
+            self._fw.metadata(name, dict(rec))
         self._fw.sync()
         for kind, topic in (("events", EVENTS), ("commits", COMMITS), ("write_times", WRITE_TIMES)):
             self.add_stream(topic, kind=kind)
@@ -555,6 +564,16 @@ class SessionReader:
     @property
     def sealed(self) -> bool:
         return self._raw.sealed
+
+    def metadata_record(self, name: str) -> dict[str, str] | None:
+        """One metadata record of the file (``rplat.recovery``, a writer's marker), None when the file has none."""
+        rec = dict(self._raw.metadata).get(name)
+        return dict(rec) if rec is not None else None
+
+    @property
+    def recovery_record(self) -> dict[str, str] | None:
+        """What a recovered copy says about its original (session and source sha256); None for any other file."""
+        return self.metadata_record(META_RECOVERY)
 
     @property
     def torn(self) -> bool:

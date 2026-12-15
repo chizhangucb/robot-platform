@@ -8,7 +8,7 @@ action is refused and nothing is called a reproduction.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from rplat.twin.fidelity import Assessment
@@ -34,7 +34,8 @@ def require_decision(scene: Any, state: Any, decision: str) -> Assessment:
     return assessment
 
 
-def _ic(episode: Any, scene_digest: str) -> dict[str, Any]:
+def _ic(episode: Any, scene_digest: str) -> tuple[dict[str, Any], str | None]:
+    """The episode's recorded initial condition, and the scene it says it ran on (its ``scene:`` tag), if any."""
     ic = episode.initial_condition
     if ic.seed is None and not dict(ic.objects):
         raise ReproduceRefused(f"episode {episode.id} has no initial condition: no seed and no object pose")
@@ -56,7 +57,7 @@ def _ic(episode: Any, scene_digest: str) -> dict[str, Any]:
         body["objects"] = {k: list(v) for k, v in ic.objects.items()}
     if ic.arm_start:
         body["arm_start"] = {k: list(v) for k, v in ic.arm_start.items()}
-    return body
+    return body, (scenes[0] if scenes else None)
 
 
 # Real ``rplat run`` episodes jitter (about 20 to 50 ms at 30 Hz). A gap past this is not a control tick.
@@ -154,17 +155,32 @@ class Reproduction:
     reproduced: bool
     ball_m: tuple[float, float, float]
     reason: str
+    start: dict = field(default_factory=dict)  # the episode's own start (recorded, or drawn where it ran)
+    applied_start: dict = field(default_factory=dict)  # what the twin held after the reset, read back
+    # the assessed twin scene that was loaded; ``scene_digest`` is the scene that ran, which differs from it only
+    # when the episode's own tray replaced the twin's (that value is sourced to the episode)
+    twin_scene_digest: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {"episode_id": self.episode_id, "twin_id": self.twin_id, "scene_digest": self.scene_digest,
+                "twin_scene_digest": self.twin_scene_digest,
                 "decision": self.decision, "level": self.level, "seed": self.seed, "steps": self.steps,
                 "replay_succeeded": self.replay_succeeded, "reproduced": self.reproduced,
-                "ball_m": list(self.ball_m), "reason": self.reason}
+                "ball_m": list(self.ball_m), "reason": self.reason, "start": self.start,
+                "applied_start": self.applied_start}
 
     def text(self) -> str:
         head = "reproduced" if self.reproduced else "not reproduced"
+        def pose(start: dict, name: str) -> str:
+            xs = dict(start.get("objects") or {}).get(name, ())
+            return "[" + ", ".join(f"{float(x):.4f}" for x in list(xs)[:3]) + "]"
+
+        ran = self.scene_digest[:12] + ("" if self.scene_digest == self.twin_scene_digest or not self.twin_scene_digest
+                                        else f" (twin {self.twin_scene_digest[:12]} with the episode's tray)")
         return (f"{self.decision}: {head} ({self.episode_id}, {self.steps} steps, ball "
-                f"{', '.join(f'{x:.4f}' for x in self.ball_m)} m)"
+                f"{', '.join(f'{x:.4f}' for x in self.ball_m)} m)\n"
+                f"scene {ran}; start ball {pose(self.start, 'ball')} tray {pose(self.start, 'tray')}, applied ball "
+                f"{pose(self.applied_start, 'ball')} tray {pose(self.applied_start, 'tray')}"
                 + (f"\n{self.reason}" if self.reason else ""))
 
 
@@ -184,20 +200,41 @@ def _same_station(episode: Any, station_id: str | None) -> None:
                                f"not the twin's station {station_id.strip()!r}")
 
 
+def asset_pins_of(meta: Any, session: Any) -> dict[str, str] | None:
+    """The sim6 asset pins the episode's station snapshot recorded for its follower arm, None when it recorded
+    none (then a seed cannot be drawn where the episode ran, and ``reproduce`` refuses by name)."""
+    from rplat.schema import StationSnapshot
+
+    snap_id = getattr(session, "snapshot_id", None)
+    if not snap_id or meta is None:
+        return None
+    snap = meta.try_get(StationSnapshot, snap_id)
+    if snap is None or (getattr(session, "snapshot_digest", None) and snap.digest != session.snapshot_digest):
+        return None
+    arms = [d for d in snap.devices if d.kind == "arm" and d.role == "follower"]
+    if len(arms) != 1:
+        return None
+    pins = dict(arms[0].params).get("asset_pins")
+    return dict(pins) if isinstance(pins, dict) or hasattr(pins, "items") else None
+
+
 def reproduce(scene: Any, state: Any, episode: Any, actions: Sequence[Sequence[float]], *, twin_id: str,
               hz: float | None = None, times_ns: Sequence[int] | None = None,
-              station_id: str | None = None) -> Reproduction:
+              station_id: str | None = None, asset_pins: Any = None) -> Reproduction:
     """Replay ``actions`` from the episode's initial condition. Refuses before any motion when the twin, the
     station, the outcome or the initial condition cannot support a failure reproduction.
 
-    The start is the episode's own. Recorded object poses are kept. A seed with no pose is drawn on the pinned
-    asset the episode ran on, never on the twin's scene. That start is applied to the twin and read back. If it
-    cannot be established, or it does not read back, the replay is refused by name.
+    The start is the episode's own (``recorded_start``). Recorded poses are kept. A part the episode did not record
+    is drawn from its seed on exactly the scene it recorded: its ``scene:`` tag (a generated episode: the twin
+    scene, which must be that scene), or with no tag the station's sim6 asset, whose pin ``asset_pins`` (from the
+    episode's station snapshot) must match this build. That start is applied to the twin and read back, and the
+    replay counts only when what the twin held equals the episode's start (``same_start``). Anything that cannot
+    be established exactly is refused by name.
 
     ``times_ns`` are the recorded action times. Each action is replayed at that time. ``hz`` is the nominal rate
     the integrator is opened at.
     """
-    from rplat.adapters.data_source.sim_generator import SimGenError, recorded_start, replay_actions
+    from rplat.adapters.data_source.sim_generator import SimGenError, recorded_start, replay_actions, same_start
 
     assessment = require_decision(scene, state, DECISION)
     if not isinstance(twin_id, str) or not twin_id.strip():
@@ -205,7 +242,7 @@ def reproduce(scene: Any, state: Any, episode: Any, actions: Sequence[Sequence[f
     _same_station(episode, station_id)
     if episode.outcome != "failure":
         raise ReproduceRefused(f"episode {episode.id} outcome is {episode.outcome!r}, not failure")
-    ic = _ic(episode, assessment.scene_digest)
+    ic, ran_on = _ic(episode, assessment.scene_digest)
     if not actions:
         raise ReproduceRefused(f"episode {episode.id} has no actions to replay")
     if hz is None and not times_ns:
@@ -213,11 +250,20 @@ def reproduce(scene: Any, state: Any, episode: Any, actions: Sequence[Sequence[f
     if hz is None:
         raise ReproduceRefused(f"episode {episode.id} has no replay rate")
     try:
-        start = recorded_start(ic)
-        rolled = replay_actions(start, actions, hz=hz, scene=scene, times_ns=times_ns)
+        start = recorded_start(ic, scene=scene, scene_digest=ran_on, asset_pins=asset_pins)
+        rolled = replay_actions(start, actions, hz=hz, scene=scene, times_ns=times_ns,
+                                start_ref=f"episode:{episode.id}:start")
     except SimGenError as e:
-        raise ReproduceRefused(str(e)) from None
+        raise ReproduceRefused(f"episode {episode.id}: {e}") from None
+    if rolled.loaded_scene_digest != assessment.scene_digest:
+        raise ReproduceRefused(f"the replay loaded scene {rolled.loaded_scene_digest[:12]}, the assessed twin scene "
+                               f"is {assessment.scene_digest[:12]}")
+    off = same_start(rolled.start, start)
+    if off:
+        raise ReproduceRefused(f"episode {episode.id}: the replay did not start where the episode did: "
+                               + "; ".join(off))
     reproduced = not rolled.success
     reason = "" if reproduced else "the replay succeeded: the failure did not come back"
-    return Reproduction(episode.id, twin_id.strip(), assessment.scene_digest, DECISION, assessment.level or "",
-                       ic.get("seed"), len(rolled.frames), rolled.success, reproduced, rolled.ball, reason)
+    return Reproduction(episode.id, twin_id.strip(), rolled.scene_digest, DECISION, assessment.level or "",
+                        ic.get("seed"), len(rolled.frames), rolled.success, reproduced, rolled.ball, reason,
+                        start, rolled.start, assessment.scene_digest)

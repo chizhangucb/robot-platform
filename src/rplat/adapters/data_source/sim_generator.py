@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from rplat.slots import DataSource, SourceEpisode, SourceFrame, register
@@ -101,6 +101,11 @@ class Rolled:
     frames: tuple[RolledFrame, ...]
     success: bool
     ball: tuple[float, float, float]
+    # what the episode really started from, read back after the reset: seed, ball [x, y, z, qw, qx, qy, qz],
+    # tray [x, y, z] and the arm. A reproduction starts from this, never from a seed drawn again.
+    start: dict = field(default_factory=dict)
+    scene_digest: str = ""  # the scene that ran: the one loaded and read back, with the start's tray written in
+    loaded_scene_digest: str = ""  # the scene loaded and read back, before the start moved anything in it
 
 
 def provenance(twin_id: str, scene_digest: str, settings_digest: str) -> str:
@@ -376,22 +381,31 @@ def _read_back_ic(robot: Any, ic: dict) -> None:
         raise SimGenError("initial condition was not applied: " + "; ".join(problems))
 
 
+def asset_scene() -> Any:
+    """The scene of the pinned sim6 asset: what runs when no twin scene is given."""
+    from rplat.twin.scene import scene_from_sim6
+
+    return scene_from_sim6()
+
+
 def _open(hz: float, clock: NsClock, scene: Any = None):
     """A connected sim6 and a System 0 that has passed its motion gate. The caller stops and disconnects.
 
-    With a scene, the model runs that scene's physics and geometry before anything moves. Without one, it runs
-    the asset.
+    The model runs ``scene`` (the pinned asset's own scene when it is None): every value is written and read back
+    before anything moves (``_honour_scene``). ``robot.ran_scene_digest`` is that scene's digest, set after the read
+    back, so a provenance built from it names what ran, never what a caller said.
     """
     from rplat.adapters.robot.sim6 import Sim6Arm
     from rplat.safety.system0 import System0
     from rplat.slots import is_fake
     from rplat.station.limits import limits_from_profile, safety_profile
 
+    ran = asset_scene() if scene is None else scene
+    _scene_digest(ran)
     robot = Sim6Arm(role=ROLE, control_hz=hz, clock=lambda: clock.ns / 1e9)
-    if scene is not None:
-        _honour_scene(robot, scene)
-    if not hasattr(robot, "_scene_dt"):
-        robot._scene_dt = float(robot.model.opt.timestep)
+    _honour_scene(robot, ran)  # every value written and read back, or refused by name
+    robot.ran_scene_digest = _scene_digest(ran)  # the scene whose every value was just read back from the model
+    robot.ran_scene = ran
     if not is_fake(type(robot)):
         raise SimGenError("sim6 is not a fake: refusing to move it")
     robot.connect()
@@ -399,6 +413,66 @@ def _open(hz: float, clock: NsClock, scene: Any = None):
     s0 = System0(robot, limits, clock_ns=clock)
     s0.start()
     return robot, s0
+
+
+def _scene_digest(scene: Any) -> str:
+    """The digest of a twin ``Scene``, computed here from its values. Anything that is not a ``Scene`` is refused:
+    a digest it reports about itself is never taken."""
+    from rplat.twin.scene import Scene
+
+    if not isinstance(scene, Scene):
+        raise SimGenError(f"a twin scene is required, so the rollout runs that scene's physics and geometry; got "
+                          f"{type(scene).__name__}")
+    return _digest(Scene.digest(scene), "the scene digest")
+
+
+def start_of(robot: Any, seed: Any = None) -> dict:
+    """The start the model holds now, read back from it: the ball's pose, the tray's position and the arm."""
+    truth = robot.truth()
+    adr = robot._ball_adr
+    ball = [float(x) for x in robot.data.qpos[adr:adr + 7]]
+    out: dict = {"objects": {"ball": ball, "tray": [float(x) for x in truth["tray_pos"]]},
+                 "arm_start": {robot.role: [float(x) for x in robot.data.qpos[robot._qadr]]}}
+    if isinstance(seed, int) and not isinstance(seed, bool):
+        out["seed"] = seed
+    for part in (ball, out["objects"]["tray"], out["arm_start"][robot.role]):
+        if not all(math.isfinite(x) for x in part):
+            raise SimGenError(f"the start read back from the model is not finite: {out}")
+    return out
+
+
+#: how far one body may sit inside another at the start before the start is not physical (m)
+PENETRATION_TOL = 0.001
+TRAY_KEY = "geometry.tray.pos_m"
+
+
+def physical_start(robot: Any) -> None:
+    """The start the model holds is one the loaded scene can hold: no body sits inside another (a recorded ball
+    pose for a smaller ball puts a larger one inside the table). Refused by name, before anything moves."""
+    m, d, mj = robot.model, robot.data, robot._mj
+    worst = []
+    for i in range(int(d.ncon)):
+        c = d.contact[i]
+        if float(c.dist) < -PENETRATION_TOL:
+            a = mj.mj_id2name(m, mj.mjtObj.mjOBJ_GEOM, c.geom1)
+            b = mj.mj_id2name(m, mj.mjtObj.mjOBJ_GEOM, c.geom2)
+            worst.append(f"{a} is {-float(c.dist) * 1000:.1f} mm inside {b}")
+    if worst:
+        raise SimGenError("the start is not physically valid for the loaded scene: " + "; ".join(worst))
+
+
+def scene_with_start(robot: Any, start: dict, ref: str) -> Any:
+    """The scene that ran: the loaded scene, with the tray where the start put it when that is not the scene's
+    own tray (an episode's recorded tray replaces the twin's). ``ref`` names where the start came from."""
+    scene = robot.ran_scene
+    tray = [float(x) for x in dict(start.get("objects") or {}).get("tray", ())]
+    have = scene.values.get(TRAY_KEY)
+    own = [float(x) for x in have.value] if have is not None else []
+    if len(tray) == 3 and (len(own) != 3 or any(abs(a - b) > IC_READBACK_ATOL for a, b in zip(tray, own))):
+        if not isinstance(ref, str) or not ref.strip():
+            raise SimGenError("the start moves the tray and names no source for it")
+        scene = scene.with_value(TRAY_KEY, tray, "capture", ref.strip())
+    return scene
 
 
 def _policy(hz: float):
@@ -417,8 +491,9 @@ def _finite(xs: Sequence[float], what: str) -> tuple[float, ...]:
 
 
 def iter_rollouts(seeds: Sequence[int], *, steps: int, hz: float = HZ, shift_joint: str | None = None,
-                  shift_rad: float = 0.0, scene: Any = None) -> Iterator[Rolled]:
-    """One scripted episode per seed, through System 0. The arm is closed when the iterator finishes or is closed."""
+                  shift_rad: float = 0.0, scene: Any = None, expect_scene: str | None = None) -> Iterator[Rolled]:
+    """One scripted episode per seed, through System 0. The arm is closed when the iterator finishes or is closed.
+    ``expect_scene``, when given, must be the digest of the scene read back from the model, or nothing moves."""
     from rplat.slots import PolicyInput
 
     steps = _whole(steps, "steps", 1)
@@ -434,11 +509,15 @@ def iter_rollouts(seeds: Sequence[int], *, steps: int, hz: float = HZ, shift_joi
     period = round(1e9 / hz)
     clock = NsClock(START_NS)
     robot, s0 = _open(hz, clock, scene)
+    ran = robot.ran_scene_digest
     policy = _policy(hz)
     try:
+        _expected(expect_scene, ran)
         for n, seed in enumerate(clean):
             s0.scene_reset({"seed": seed})
             _read_back_ic(robot, {"seed": seed})
+            physical_start(robot)
+            start = start_of(robot, seed)
             policy.reset()
             frames = []
             for _ in range(steps):
@@ -456,7 +535,7 @@ def iter_rollouts(seeds: Sequence[int], *, steps: int, hz: float = HZ, shift_joi
                     raise SimGenError(f"sim6 has {len(JOINTS)} joints")
                 frames.append(RolledFrame(clock.ns, state, commanded, applied))
             ball = _finite(robot.observe().extra["ball"][:3], "ball position")
-            yield Rolled(seed, tuple(frames), bool(robot.task_success()), ball)
+            yield Rolled(seed, tuple(frames), bool(robot.task_success()), ball, start, ran, ran)
             if n + 1 < len(clean):
                 clock.advance(period * 4)  # a gap, so the next episode's samples do not run into this one
     finally:
@@ -476,17 +555,13 @@ def _explicit_pose(value: Any, length: int) -> bool:
     return True
 
 
-def _system0_on_asset():
-    """System 0 on the pinned asset, so a seed is drawn where the station ran it.
-
-    This is not ``_open``: the replay opens the twin separately, and the asset draw must not be that open.
-    """
+def _asset_robot(clock: NsClock):
+    """sim6 on its pinned asset, exactly as a station built it (no twin scene written into it)."""
     from rplat.adapters.robot.sim6 import Sim6Arm
     from rplat.safety.system0 import System0
     from rplat.slots import is_fake
     from rplat.station.limits import limits_from_profile, safety_profile
 
-    clock = NsClock(START_NS)
     robot = Sim6Arm(role=ROLE, control_hz=HZ, clock=lambda: clock.ns / 1e9)
     if not is_fake(type(robot)):
         raise SimGenError("sim6 is not a fake: refusing to move it")
@@ -497,12 +572,35 @@ def _system0_on_asset():
     return robot, s0
 
 
-def recorded_start(ic: dict) -> dict:
-    """The episode's own ball, tray and arm, with nothing filled in by the twin.
+def _same_asset(asset_pins: Any) -> None:
+    """The asset the episode's station recorded (its snapshot's ``asset_pins``) must be the one pinned now, or the
+    seed cannot be drawn where it ran."""
+    from rplat import assets
+    from rplat.adapters.robot.sim6 import ASSET
 
-    A pose the episode already records is kept. A seed with no pose is drawn on the pinned sim6 asset, which is
-    the station a recorded episode ran on. The twin's model is never consulted, so its tray or ball radius cannot
-    become the start. A pose the asset cannot apply is refused by name.
+    if not hasattr(asset_pins, "get"):
+        raise SimGenError("the episode's station snapshot records no sim6 asset pin, so its seed cannot be drawn "
+                          "on the scene it ran on")
+    recorded = asset_pins.get(ASSET)
+    now = assets.pins().get(ASSET)
+    if not isinstance(recorded, str) or not recorded:
+        raise SimGenError(f"the episode's station snapshot records no pin for {ASSET}, so its seed cannot be drawn "
+                          "on the scene it ran on")
+    if recorded != now:
+        raise SimGenError(f"the episode ran on {ASSET} pinned {recorded[:12]}, this build pins {str(now)[:12]}: "
+                          "its seed cannot be drawn on the scene it ran on")
+
+
+def recorded_start(ic: dict, *, scene: Any = None, scene_digest: str | None = None,
+                   asset_pins: Any = None) -> dict:
+    """The episode's own start: ball pose, tray position and arm. Nothing is filled in from a scene the episode
+    did not run on.
+
+    A pose the episode recorded is kept. A part it did not record is drawn from its seed, on exactly the scene the
+    episode recorded: ``scene_digest`` (its ``scene:`` tag) means the episode ran on that scene, and ``scene`` must
+    be it (its digest after the read back is compared); no tag means it ran on the station's sim6 asset, and
+    ``asset_pins`` (what its station snapshot recorded) must be the asset pinned now. Anything else is refused by
+    name. The drawn values are read back from the model they were drawn on.
     """
     if not isinstance(ic, dict):
         raise SimGenError(f"an initial condition is a mapping, got {type(ic).__name__}")
@@ -514,40 +612,80 @@ def recorded_start(ic: dict) -> dict:
     need_arm = not _explicit_pose(arm.get(ROLE), len(JOINTS))
     if not (need_ball or need_tray or need_arm):
         return ic
-    robot, s0 = _system0_on_asset()
+    seed = ic.get("seed")
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        missing = [n for n, need in (("ball", need_ball), ("tray", need_tray), ("arm", need_arm)) if need]
+        raise SimGenError(f"the episode records no {', '.join(missing)} pose and no seed to draw it from")
+    clock = NsClock(START_NS)
+    if scene_digest is not None:
+        if scene is None:
+            raise SimGenError(f"the episode ran on scene {scene_digest[:12]}, which was not given: its seed cannot "
+                              "be drawn on the scene it ran on")
+        robot, s0 = _open(HZ, clock, scene)
+        ran = robot.ran_scene_digest
+        if ran != scene_digest:
+            try:
+                s0.stop()
+            finally:
+                robot.disconnect()
+            raise SimGenError(f"the episode ran on scene {scene_digest[:12]}, the scene given is {ran[:12]}: its "
+                              "seed cannot be drawn on the scene it ran on")
+    else:
+        _same_asset(asset_pins)
+        robot, s0 = _asset_robot(clock)
     try:
         try:
             s0.scene_reset(ic)
         except Exception as e:
             raise SimGenError(f"the recorded start could not be established: {e}") from None
-        truth = robot.truth()
-        drawn_ball = [float(x) for x in truth["ball_pos"]]
-        drawn_tray = [float(x) for x in truth["tray_pos"]]
-        drawn_arm = [float(x) for x in robot.data.qpos[robot._qadr]]
+        _read_back_ic(robot, ic)
+        physical_start(robot)
+        drawn = start_of(robot)
     finally:
         try:
             s0.stop()
         finally:
             robot.disconnect()
     if need_ball:
-        objects["ball"] = drawn_ball
+        objects["ball"] = drawn["objects"]["ball"]
     if need_tray:
-        objects["tray"] = drawn_tray
+        objects["tray"] = drawn["objects"]["tray"]
     if need_arm:
-        arm = dict(arm)
-        arm[ROLE] = drawn_arm
+        arm[ROLE] = drawn["arm_start"][ROLE]
     out = dict(ic)
     out["objects"] = objects
     out["arm_start"] = arm
     return out
 
 
+def same_start(applied: dict, wanted: dict, atol: float = IC_READBACK_ATOL) -> list[str]:
+    """Where the start a replay applied (read back) differs from the start it was asked for, one line each."""
+    problems = []
+    w_obj, a_obj = dict(wanted.get("objects") or {}), dict(applied.get("objects") or {})
+    w_ball = [float(x) for x in w_obj.get("ball", ())]
+    a_ball = [float(x) for x in a_obj.get("ball", ())]
+    if len(w_ball) == 3:
+        a_ball = a_ball[:3]
+    for name, want, got in (("ball", w_ball, a_ball),
+                            ("tray", [float(x) for x in w_obj.get("tray", ())],
+                             [float(x) for x in a_obj.get("tray", ())]),
+                            ("arm", [float(x) for x in dict(wanted.get("arm_start") or {}).get(ROLE, ())],
+                             [float(x) for x in dict(applied.get("arm_start") or {}).get(ROLE, ())])):
+        if not want or len(want) != len(got) or any(abs(a - b) > atol for a, b in zip(got, want)):
+            problems.append(f"{name} started at {got}, the episode started at {want} (limit {atol})")
+    return problems
+
+
 def replay_actions(initial_condition: dict, actions: Sequence[Sequence[float]], *, hz: float = HZ,
-                   scene: Any = None, times_ns: Sequence[int] | None = None) -> Rolled:
+                   scene: Any = None, times_ns: Sequence[int] | None = None,
+                   start_ref: str = "replayed start") -> Rolled:
     """Replay commanded actions from ``initial_condition`` through System 0. One episode, one seed or ball pose.
 
     With ``times_ns``, each action is held for its recorded gap. Without them, every action is held for one
-    period of ``hz``.
+    period of ``hz``. ``Rolled.start`` is the start read back after the reset. A start the loaded scene cannot
+    hold (one body inside another) is refused before anything moves. ``Rolled.scene_digest`` names the scene that
+    ran: the loaded one, with the start's tray written in under ``start_ref`` when it moved the tray;
+    ``Rolled.loaded_scene_digest`` is the scene as loaded.
     """
     hz = _hz(hz)
     if not isinstance(initial_condition, dict):
@@ -563,12 +701,16 @@ def replay_actions(initial_condition: dict, actions: Sequence[Sequence[float]], 
         holds = _holds_from_times(times_ns)
     clock = NsClock(START_NS)
     robot, s0 = _open(hz, clock, scene)
+    ran = robot.ran_scene_digest
     try:
         try:
             s0.scene_reset(initial_condition)
         except Exception as e:
             raise SimGenError(f"initial condition was not applied: {e}") from None
         _read_back_ic(robot, initial_condition)
+        physical_start(robot)
+        start = start_of(robot, initial_condition.get("seed"))
+        ran_with_start = _scene_digest(scene_with_start(robot, start, start_ref))
         frames = []
         for i, (raw, hold) in enumerate(zip(actions, holds)):
             # The hold is how long this command is simulated. The clock moves by the previous hold, so this
@@ -589,7 +731,7 @@ def replay_actions(initial_condition: dict, actions: Sequence[Sequence[float]], 
         ball = _finite(robot.observe().extra["ball"][:3], "ball position")
         seed = initial_condition.get("seed")
         return Rolled(seed if isinstance(seed, int) and not isinstance(seed, bool) else -1, tuple(frames),
-                      bool(robot.task_success()), ball)
+                      bool(robot.task_success()), ball, start, ran_with_start, ran)
     finally:
         try:
             s0.stop()
@@ -597,11 +739,21 @@ def replay_actions(initial_condition: dict, actions: Sequence[Sequence[float]], 
             robot.disconnect()
 
 
-def _episode(rolled: Rolled, *, twin_id: str, scene_digest: str, settings_digest: str, task: str) -> SourceEpisode:
+def _expected(expected: str | None, ran: str) -> None:
+    if expected is not None and expected != ran:
+        raise SimGenError(f"scene_digest {expected[:12]} was given, the scene that runs is {ran[:12]}: provenance "
+                          "names only the scene that ran, so nothing was rolled")
+
+
+def _episode(rolled: Rolled, *, twin_id: str, settings_digest: str, task: str,
+             expected_scene: str | None = None) -> SourceEpisode:
+    """A generated episode. Its provenance names the scene that ran (``rolled.scene_digest``, read back from the
+    model), never one a caller passed; an ``expected_scene`` that is not it is refused by name."""
     import numpy as np
 
+    _expected(expected_scene, rolled.scene_digest)
     names = tuple(f"{ROLE}/{j}" for j in JOINTS)
-    prov = provenance(twin_id, scene_digest, settings_digest)
+    prov = provenance(twin_id, rolled.scene_digest, settings_digest)
     frames = []
     for f in rolled.frames:
         frames.append(SourceFrame(
@@ -616,7 +768,11 @@ def _episode(rolled: Rolled, *, twin_id: str, scene_digest: str, settings_digest
 
 @register("data_source", "sim_generator")
 class SimGenerator(DataSource):
-    """Scripted sim6 episodes for co-training. Tests and ``rplat twin generate`` both use this class."""
+    """Scripted sim6 episodes for co-training. Tests and ``rplat twin generate`` both use this class.
+
+    ``scene`` is what runs (the pinned asset's scene when None). ``scene_digest``, when given, is what the caller
+    expects to run: a rollout whose read-back scene is another is refused, and provenance always names the scene
+    that ran."""
 
     CAPABILITIES = frozenset({"actions", "rights"})
     FAKE = True
@@ -626,7 +782,7 @@ class SimGenerator(DataSource):
     def __init__(self, count: int = 2, steps: int = 4, seed: int = 1, hz: float = HZ,
                  shift_joint: str | None = None, shift_rad: float = 0.0,
                  twin_id: str = "tw_0000000000000001",
-                 scene_digest: str = "ab" * 32, settings_digest: str = "cd" * 32,
+                 scene_digest: str | None = None, settings_digest: str = "cd" * 32,
                  task: str = "ball_into_tray", scene: Any = None):
         self.count = _whole(count, "count", 0)
         self.steps = _whole(steps, "steps", 1)
@@ -636,22 +792,31 @@ class SimGenerator(DataSource):
         self.shift_joint, self.shift_rad = shift_joint or None, float(shift_rad)
         if self.shift_joint == "":
             self.shift_joint = None
+        if not isinstance(twin_id, str) or not twin_id.strip():
+            raise SimGenError(f"twin_id must be a non-blank id, got {twin_id!r}")
         self.twin_id = twin_id
-        self.scene_digest = _digest(scene_digest, "scene_digest")
+        self.scene_digest = None if scene_digest is None else _digest(scene_digest, "scene_digest")
         self.settings_digest = _digest(settings_digest, "settings_digest")
-        provenance(twin_id, self.scene_digest, self.settings_digest)
         if not isinstance(task, str) or not task.strip():
             raise SimGenError(f"task must be non-blank text, got {task!r}")
         self.task = task.strip()
+        if scene is not None:
+            _scene_map(scene)
+            _scene_digest(scene)
         self.scene = scene
 
-    def episodes(self, limit: int) -> Iterator[SourceEpisode]:
+    def rollouts(self, limit: int) -> Iterator[tuple[SourceEpisode, Rolled]]:
+        """Each episode with the rollout it came from (its start read back, the scene that ran)."""
         n = _whole(limit, "limit", 0)
         n = min(n, self.count)
         if n <= 0:
             return
         seeds = [self.seed + i for i in range(n)]
         for rolled in iter_rollouts(seeds, steps=self.steps, hz=self.hz, shift_joint=self.shift_joint,
-                                    shift_rad=self.shift_rad, scene=self.scene):
-            yield _episode(rolled, twin_id=self.twin_id, scene_digest=self.scene_digest,
-                           settings_digest=self.settings_digest, task=self.task)
+                                    shift_rad=self.shift_rad, scene=self.scene, expect_scene=self.scene_digest):
+            yield _episode(rolled, twin_id=self.twin_id, settings_digest=self.settings_digest, task=self.task,
+                           expected_scene=self.scene_digest), rolled
+
+    def episodes(self, limit: int) -> Iterator[SourceEpisode]:
+        for ep, _rolled in self.rollouts(limit):
+            yield ep
