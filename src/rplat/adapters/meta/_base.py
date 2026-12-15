@@ -48,6 +48,11 @@ class SQLBackedStore(MetaStore):
         """Replace a stored mutable record only if it is still at ``version`` (``StaleVersion`` if it moved)."""
         return self._db.put_expecting(record, version)
 
+    def put_if_unmoved(self, record, expect):
+        """Store the write-once ``record`` (or nothing) only if every ``(kind, id)`` in ``expect`` is still at its
+        version, under the database's write lock (``StaleVersion`` if any moved)."""
+        return self._db.put_if_unmoved(record, expect)
+
     def referrers(self, dst_id: str, workspace_id: str | None = None) -> list[tuple[str, str, str]]:
         """``(kind, id, field path)`` of every stored record that names ``dst_id`` (lineage and impact queries)."""
         return self._db.referrers(dst_id, workspace_id)
