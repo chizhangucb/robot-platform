@@ -317,10 +317,10 @@ def test_an_inactive_system0_at_the_station_never_masks_the_armed_ones_write_in_
                                                                                        term_noted, line, in_flight):
     monkeypatch.setattr(round6, "teleop_rig", _rig_with_an_older_system0)
     s = round6._toctou(tmp_path, signal.SIGTERM, line)
-    n = s["writes_at_latch"] + (0 if in_flight == "out" else 1)
     assert s["acts_after_latch"] == (1 if in_flight == "out" else 0)
-    assert s["events"] == [{"reason": "operator stop: SIGTERM", "by": "signal",
-                            "write_in_flight": {"arm_write": n, "step": s["step"]}}]
+    # a write its gate refused is not in flight (round 8: the write decides)
+    flight = {"arm_write": s["writes_at_latch"], "step": s["step"]} if in_flight == "out" else None
+    assert s["events"] == [{"reason": "operator stop: SIGTERM", "by": "signal", "write_in_flight": flight}]
 
 
 def _fake_s0(station_id):
@@ -381,4 +381,4 @@ def test_with_several_system0s_armed_each_records_its_own_write_in_flight(by):
     assert flight(a) == {"arm_write": 3}
     assert flight(b) == {"arm_write": 1}
     assert flight(older) is None
-    assert all("_system0_writes_in_flight" not in e for s0 in (older, a, b) for e in s0.events)
+    assert all("_system0_writes_in_flight" not in e and "_trip" not in e for s0 in (older, a, b) for e in s0.events)

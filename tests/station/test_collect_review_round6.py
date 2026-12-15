@@ -585,12 +585,13 @@ def test_a_stop_past_the_final_gate_lets_that_one_write_out_and_the_stop_event_n
 
 
 @pytest.mark.parametrize("sig", STOPS, ids=STOP_IDS)
-def test_a_stop_at_the_final_gate_refuses_the_write_it_names(tmp_path, term_noted, sig):
-    """Named before the gate: the event says a write was in flight, the gate refuses it, nothing reaches the arm."""
+def test_a_stop_at_the_final_gate_refuses_the_write_and_names_none(tmp_path, term_noted, sig):
+    """The gate refuses the write, nothing reaches the arm, and the event names no write in flight: since round 8 the
+    write itself decides, and one its gate refused was never in flight (round 6 named it from before the gate)."""
     s = _toctou(tmp_path, sig, GATE)
     assert s["acts_after_latch"] == 0
     assert s["writes"] == s["writes_at_latch"] == s["applied"]
-    assert s["events"][0]["write_in_flight"] == {"arm_write": s["writes"] + 1, "step": s["step"]}
+    assert s["events"][0]["write_in_flight"] is None
 
 
 def test_a_stop_with_no_write_in_flight_says_so(tmp_path, term_noted):

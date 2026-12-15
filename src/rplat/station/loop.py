@@ -49,8 +49,9 @@ arms until after it disarms, and sets the latch as its first step, with no I/O a
 never waits for this one (a chunk write, a lock wait). Only then does anything else run (the interrupt, a failure
 record). The stop event names the arm write in flight at the latch, if any, with its control step (ADR 0007).
 Only the main thread can put the handler in place: an episode off it arms only while a main thread scope has
-(``stop_signals.stop_path``), else it refuses (``NoStopPath``) before System 0 starts, and holds at its next tick
-if that scope ends while it is armed.
+(``stop_signals.stop_path``), else it refuses (``NoStopPath``) before System 0 starts, and holds before its first
+write if System 0 armed with no handler in place (the scope ended between the check and the start). That scope
+cannot end under it: its end latches every System 0 armed under it before the handler goes back.
 
 Applied means recorded. A tick runs held from System 0's command to its three records, so a stop signal lands before
 the command or after the records. System 0 counts every arm write it starts (``arm_writes``); ``mark_whole`` writes
@@ -173,7 +174,7 @@ stop_signals.wait_in(_FrozenHeap.__enter__, _FrozenHeap.__exit__)  # an interrup
 
 class NoStopPath(RuntimeError):
     """An episode off the main thread with no working stop path: a stop signal would not latch its System 0. It does
-    not arm; one that loses the path while armed holds at its next tick."""
+    not arm, or holds before its first write if System 0 armed with no handler in place."""
 
 
 class Stopped(RuntimeError):
@@ -493,9 +494,13 @@ class ControlLoop:
         #: action is in the file. ``mark_whole`` checks the two agree before the file may say it is whole
         self._writes_base: int | None = getattr(system0, "arm_writes", None)
         self._applied_recorded = 0
-        #: (System 0's number for the next arm write, its control step), set before each command: a stop event that
-        #: names a write in flight gets its step from here
-        self._writing: tuple[int, int] | None = None
+        #: System 0's number for each recent arm write -> its control step, added before each command: a stop event
+        #: that names a write in flight gets that write's step from here, however late it is recorded (an episode off
+        #: the main thread may be ticks further on by then). Keyed by write: never the latest tick's step
+        self._write_steps: dict[int, int] = {}
+        #: System 0 events the loop could not record as they were (a write in flight System 0 could not decide, an
+        #: exception recording one): ``mark_whole`` names them as a problem, never marks the file whole
+        self._event_problems: list[str] = []
 
     @staticmethod
     def _verify(policy: Any, ex: Any) -> None:
@@ -523,17 +528,21 @@ class ControlLoop:
 
     def on_system0_event(self, e: Mapping[str, Any]) -> None:
         """System 0's own events (motion started or stopped, stop latch set or cleared) into the session file.
-        Never raises: System 0 calls it from inside a start or a stop."""
+        Never raises: System 0 calls it from inside a start or a stop. One it cannot record as it was is listed
+        (``_event_problems``), so the file is never marked whole without it."""
         try:
             d = {k: v for k, v in e.items() if k not in ("type", "t_ns")}
             w = d.get("write_in_flight")
-            if isinstance(w, dict) and self._writing is not None and w.get("arm_write") == self._writing[0]:
-                d["write_in_flight"] = {**w, "step": self._writing[1]}  # the control step that write is for
+            if isinstance(w, dict) and "undetermined" in w:
+                self._event_problems.append(f"{e.get('type')}: write in flight undetermined: {w['undetermined']}")
+            step = self._write_steps.get(w.get("arm_write")) if isinstance(w, dict) else None
+            if step is not None:
+                d["write_in_flight"] = {**w, "step": step}  # the control step that write is for
             t = e.get("t_ns")
             name = {"stop_latch_set": "stop_latch"}.get(e.get("type", ""), e.get("type", "system0"))
             self.w.event(name, d, t_ns=(t + self.clock.offset_ns) if isinstance(t, int) else self._now())
-        except Exception:  # noqa: BLE001 (a closed file must not turn a stop into a crash)
-            pass
+        except Exception as err:  # noqa: BLE001 (a closed file must not turn a stop into a crash; listed instead)
+            self._event_problems.append(f"{e.get('type')}: not recorded: {type(err).__name__}: {err}")
 
     def setup(self) -> None:
         """Streams, the clock offset and the policy load. Warm-up runs before every episode (``run_episode``)."""
@@ -674,7 +683,9 @@ class ControlLoop:
             cmd = self._applied if target is None else target
             s0_deadline = deadline_ns - self.clock.offset_ns if sending_row and deadline_ns is not None else None
             n = getattr(self.s0, "arm_writes", None)
-            self._writing = (n + 1, self._step) if isinstance(n, int) else None
+            if isinstance(n, int):
+                self._write_steps[n + 1] = self._step
+                self._write_steps.pop(n - 63, None)  # the last 64 writes: a stop event is recorded long before
             try:
                 step = self.s0.command(cmd, deadline_ns=s0_deadline)
             except StopLatched:
@@ -796,6 +807,10 @@ class ControlLoop:
         try:  # before start: whatever fails once it armed (a stop landing as it returns too), the finally stops motion
             self.s0.start(self._token_for(index))  # a start that fails raises as before: nothing armed, no hold
             started = True
+            if self._off_main and getattr(self.s0, "stop_scope", None) is None:
+                # armed with no handler in place (the main thread's scope ended after the check above): held below,
+                # before the first write. Armed under one, that scope's end latches it (``stop_signals``)
+                raise NoStopPath("episode off the main thread: System 0 armed with no stop handler in place")
             recorded_ic = self._ic(initial_condition)
             if initial_condition is not None and self.robot.has("reset_scene"):
                 with stop_signals.held():  # the reset and its record as one
@@ -824,7 +839,7 @@ class ControlLoop:
                 t_sched = t0 + k * period
                 clock.sleep_until(t_sched)
                 self.executor.check()  # a dead policy worker stops the episode here (held), never goes unseen
-                self._stop_path()  # off the main thread: a stop path gone (the main thread's scope ended) holds here
+                self._stop_path()  # a backstop only: the main thread's scope ending has latched System 0 already
                 if episode_open and self._tick_guard is not None:
                     self._tick_guard(self._now())
                 if self.w.failure is not None:  # a write failed off this thread (a System 0 event)
@@ -1022,6 +1037,9 @@ class ControlLoop:
         gap = self.unrecorded_writes()
         if gap is not None:  # applied means recorded, or the file says so: a named problem, never whole
             self.w.problem("applied_unrecorded", gap)
+            return False
+        if self._event_problems:  # a System 0 event the file does not hold as it was: named, never whole
+            self.w.problem("stop_event", "; ".join(self._event_problems))
             return False
         return self._event(WHOLE, {"episodes": self._episodes}) and self.w.failure is None
 

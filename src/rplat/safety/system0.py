@@ -7,13 +7,14 @@ import math
 import threading
 import time
 import weakref
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Sequence
 
 import numpy as np
 
 from rplat import stop_signals
-from rplat.safety.latch import StopLatch
+from rplat.safety.latch import TRIP, StopLatch
 from rplat.safety.limits import SafetyLimits
 from rplat.safety.stations import station_parts
 from rplat.safety.tokens import SPENT, token_problems
@@ -78,15 +79,13 @@ def _frozen(a: np.ndarray) -> np.ndarray:
     return a
 
 
-#: every System 0 alive in this process, held weakly: a stop reads each one's write in flight, and
-#: ``run_if_none_armed`` checks that none is armed
-_ALL: weakref.WeakSet[System0] = weakref.WeakSet()
+#: every System 0 alive in this process by its serial, held weakly (a dead one is dropped by key as a new one is made).
+#: Read with ``dict.copy()``, one C call under the interpreter lock: a System 0 made or dropped on another thread
+#: meanwhile can neither raise nor be missed (iterating a ``WeakSet`` raised when one was made mid-walk)
+_ALL: dict[int, weakref.ref[System0]] = {}
 _SERIAL = itertools.count(1)
 #: held to arm a System 0, and by ``run_if_none_armed`` for its whole call: no System 0 arms while that runs
 _ARMING = threading.Lock()
-#: the stop event's key for every System 0's write in flight at the latch (its serial -> write number). Each
-#: System 0 turns it into its own ``write_in_flight`` before it records the event (``System0._event``)
-_FLIGHTS = "_system0_writes_in_flight"
 
 
 def run_if_none_armed(fn: Callable[[], None]) -> bool:
@@ -94,18 +93,12 @@ def run_if_none_armed(fn: Callable[[], None]) -> bool:
     False (``fn`` not run) if one is armed. For work that holds the interpreter lock for long (a full garbage
     collection): the stop thread cannot latch meanwhile, so it must never run while anything can move."""
     with _ARMING:
-        if any(s._armed for s in list(_ALL)):
-            return False
+        for ref in _ALL.copy().values():
+            s = ref()
+            if s is not None and s._armed:
+                return False
         fn()
         return True
-
-
-def _flights(latch: StopLatch) -> dict[str, Any]:
-    """Read right after ``latch`` is set: the arm write at or past its final gate then, for every System 0 sharing
-    the latch, whichever one set it (a System 0 that is not armed has none, so it never masks the armed one's).
-    Plain reads, no lock: the latch is already set."""
-    return {_FLIGHTS: {s._serial: s._in_flight for s in list(_ALL)
-                       if s.latch is latch and s._in_flight is not None}}
 
 
 class System0:
@@ -168,6 +161,7 @@ class System0:
         self.ledger = SPENT  # spent tokens, process wide: no System 0, station or forget_station can drop one
         self.latch.subscribe(self._event)
         stop_signals.on_stop_signal(self._stop_signal)  # a stop signal latches at once, even mid write
+        stop_signals.on_scope_end(self._scope_ended)  # and so does the end of the stop scope it armed under
         self.robot, self.teleop, self.line = robot, teleop, line
         self.limits = limits
         self.station_id, self.workspace_id, self.session_id = station_id, workspace_id, session_id
@@ -207,11 +201,21 @@ class System0:
         #: arm writes started (``robot.act`` called), whether they returned or not: what a recording of this System
         #: 0's commands must hold an applied action for, one each (``rplat.station.loop``)
         self.arm_writes = 0
-        #: the arm write at or past its final gate, from just before that gate until ``robot.act`` returns (its
-        #: number, ``arm_writes`` once it is counted), else None. A latch set meanwhile names it in its event
-        #: (``write_in_flight``): the one write that may still reach the arm after the latch (ADR 0007)
-        self._in_flight: int | None = None
-        _ALL.add(self)
+        #: the number of the stop handler this System 0 armed under (``stop_signals.cover``), None when it armed with
+        #: none in place. While it is armed, the end of that handler's scope latches it (``_scope_ended``). Read
+        #: only: the control loop checks an episode off the main thread armed under one
+        self.stop_scope: int | None = None
+        # The write in flight, decided by the write itself (ADR 0007). ``_open``: (number, trips it passed its final
+        # gate at) from that gate until ``robot.act`` returns or raises. ``_flown``: (gate trips, end trips, number)
+        # of each write the latch was set during, listed as it ends, before ``_open`` is cleared. Both change and
+        # are read only under ``_flight_lock``, never held across I/O and never taken on the latch path
+        self._flight_lock = threading.Lock()
+        self._open: tuple[int, int] | None = None
+        self._flown: deque[tuple[int, int, int]] = deque(maxlen=16)
+        for k, ref in _ALL.copy().items():  # drop the dead by key: one made meanwhile on another thread stays
+            if ref() is None:
+                _ALL.pop(k, None)
+        _ALL[self._serial] = weakref.ref(self)
 
     # ------------------------------------------------------------ state
 
@@ -224,27 +228,47 @@ class System0:
         return self.latch.is_set
 
     def _event(self, e: dict[str, Any]) -> None:
-        if _FLIGHTS in e:  # a stop set by a System 0: this one's own write in flight, whichever System 0 set it
-            n = e[_FLIGHTS].get(self._serial)
-            e = {k: v for k, v in e.items() if k != _FLIGHTS}
-            e["write_in_flight"] = None if n is None else {"arm_write": n}
+        if e.get("type") == "stop_latch_set":  # whoever set it: this System 0's own write in flight at that set
+            trip = e.get(TRIP)
+            e = {k: v for k, v in e.items() if k != TRIP}
+            try:
+                e["write_in_flight"] = self._flight_at(trip)
+            except Exception as err:  # noqa: BLE001 (the file says so: a recording problem, never a guess)
+                e["write_in_flight"] = {"undetermined": f"{type(err).__name__}: {err}"}
         self.events.append(e)
         self._user_event(e)
+
+    def _flight_at(self, trip: Any) -> dict[str, int] | None:
+        """The arm write of this System 0 in flight when the latch was set with trip number ``trip``: one that passed
+        its final gate before that set (at fewer trips) and had not returned by then. The write's own record, under
+        its lock: open, or listed as it ended with a set during it."""
+        if not isinstance(trip, int) or isinstance(trip, bool):
+            raise ValueError(f"the stop event carries no trip number ({trip!r})")
+        with self._flight_lock:
+            o = self._open
+            if o is not None and o[1] < trip:
+                return {"arm_write": o[0]}
+            for gate, end, n in reversed(self._flown):
+                if gate < trip <= end:
+                    return {"arm_write": n}
+        return None
 
     def _stop_signal(self, name: str) -> Callable[[], None] | None:
         """A stop signal (Ctrl-C, SIGTERM): set the latch now, from the stop thread or the main thread's handler,
         whatever the control thread is doing. Only the flag: the listeners (the session file's ``stop_latch`` event)
         are told once the write it came in is done."""
-        return self.latch._trip(f"operator stop: {name}", "signal", detail=self._at_latch)
+        return self.latch._trip(f"operator stop: {name}", "signal")
 
-    def _at_latch(self) -> dict[str, Any]:
-        """Read right after the latch is set: the arm write that was at or past its final gate then, if any, for
-        every System 0 at this station (``_flights``). It goes out only if it had passed the gate; no write starts its
-        gate after the latch."""
-        return _flights(self.latch)
+    def _scope_ended(self, gen: int) -> Callable[[], None] | None:
+        """The stop scope numbered ``gen`` is ending: if this System 0 armed under it and is armed, set the latch now,
+        as a stop signal would (only the flag; the listeners are told after). Plain reads, no lock, no I/O."""
+        if self._armed and self.stop_scope == gen:
+            return self.latch._trip("the stop scope this System 0 armed under ended while it was armed: no stop "
+                                    "signal could reach it", "stop_scope")
+        return None
 
     def _set_latch(self, reason: str) -> None:
-        tell = self.latch._trip(reason, "system0", detail=self._at_latch)
+        tell = self.latch._trip(reason, "system0")
         if tell is not None:
             tell()
 
@@ -325,7 +349,13 @@ class System0:
                 self._leader_prev = None
                 self._trips_at_start = trips
                 with _ARMING:  # never while ``run_if_none_armed`` runs
+                    # the stop handler it arms under, then armed, then that handler still in place: a scope ending
+                    # meanwhile either sees it armed and latches it, or is seen here (``stop_signals``)
+                    self.stop_scope = gen = stop_signals.cover()
                     self._armed = True
+                    lost = gen is not None and not stop_signals.covered(gen)
+                if lost:
+                    self._set_latch("the stop scope ended as motion started: no stop signal could reach it")
                 self._watchdog.arm(now)
                 self._event({"type": "motion_started", "token": getattr(token, "id", None), "t_ns": now})
             except BaseException as e:
@@ -514,22 +544,31 @@ class System0:
                     raise StopLatched(self.latch.reason)
             _frozen(a)
             t_write = self._clock_ns()
-            # named before the gate: a latch from here until the write returns says this write was in flight. A
-            # latch before this store finds the gate closed; one after it lets at most this one write out
-            self._in_flight = self.arm_writes + 1
+            self._write_gate(t_write)  # again: a stop or a watchdog trip during fk or force wins
+            stale = deadline_ns is not None and t_write >= deadline_ns  # nothing after this read but the write
+            if stale:
+                a, clamped = _frozen(prev.copy()), []
+            n = self.arm_writes + 1
+            with self._flight_lock:  # the final gate on the latch, and this write marked open, as one step
+                gate = self.latch.trips
+                passed = gate == self._trips_at_start
+                if passed:
+                    self._open = (n, gate)
+            if not passed:
+                self._refuse()  # a stop since the gate above: nothing goes out, nothing is named
             try:
-                self._write_gate(t_write)  # again: a stop or a watchdog trip during fk or force wins
-                stale = deadline_ns is not None and t_write >= deadline_ns  # nothing after this read but the write
-                if stale:
-                    a, clamped = _frozen(prev.copy()), []
-                self.arm_writes += 1  # before the call: a write that raises part way may still have reached the arm
+                self.arm_writes = n  # before the call: a write that raises part way may still have reached the arm
                 try:
                     self.robot.act(a.copy())  # the robot's own copy: converting it in place changes nothing here
                 except BaseException as e:
                     self._hold(f"write failed: {type(e).__name__}: {e}")
                     raise
             finally:
-                self._in_flight = None
+                with self._flight_lock:  # a set during the write is listed before the write stops being open
+                    end = self.latch.trips
+                    if end != gate:
+                        self._flown.append((gate, end, n))
+                    self._open = None
             self._prev = a
             # Speed for the next command counts from when this write returned, never earlier: the robot took it
             # somewhere inside the call, so the real gap between two receipts is never shorter than the next dt.

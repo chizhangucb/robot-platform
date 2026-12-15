@@ -8,6 +8,11 @@ from typing import Any, Callable
 
 from rplat.slots import Identity
 
+#: the key of a ``stop_latch_set`` event that carries its set's trip number: ``trips`` as the latch became set, the
+#: same whichever of two setters at once counts first (the count when last cleared, plus one). For System 0 to name
+#: its own write in flight (``System0._event``), which strips it before the event is recorded
+TRIP = "_trip"
+
 
 class StopLatch:
     """Set by anything (System 0, the watchdog, a monitor, a button). Cleared only by a person.
@@ -24,6 +29,7 @@ class StopLatch:
         self._reason = ""
         self.last_reason = ""  # kept after a clear
         self.trips = 0
+        self._cleared_at = 0  # ``trips`` when last cleared: this set's trip number is one more
         self._clock_ns = clock_ns
         self._listeners: list[Any] = []
         self.listener_errors: list[str] = []
@@ -75,7 +81,8 @@ class StopLatch:
         self._set = True
         if not first:
             return None
-        e = {"type": "stop_latch_set", "reason": self._reason, "by": by, "t_ns": self._clock_ns()}
+        e = {"type": "stop_latch_set", "reason": self._reason, "by": by, "t_ns": self._clock_ns(),
+             TRIP: self._cleared_at + 1}
         if detail is not None:
             try:
                 e.update(detail())
@@ -91,6 +98,7 @@ class StopLatch:
             if not self._set:
                 return
             reason, self._reason = self._reason, ""
+            self._cleared_at = self.trips  # before it reads clear: the next set's number counts from here
             self._set = False
             self._claims = []  # a set that lands between these two finds the old list: latched, no event (safe)
         self._emit({"type": "stop_latch_cleared", "reason": reason, "by": by.subject, "t_ns": self._clock_ns()})

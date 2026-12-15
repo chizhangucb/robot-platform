@@ -24,6 +24,14 @@ Two scopes put the handler in place, both on the main thread only (elsewhere bot
 main thread cannot put it in place: it asks ``stop_path()`` whether a main thread scope has, with the stop thread
 taking the signals, and an episode there does not arm without one (``rplat.station.loop``).
 
+A scope never ends under an armed System 0 that relies on it. Each time the handler is put in place it gets a new
+number (``cover``); a System 0 that arms while it is in place keeps that number. Ending the scope first marks the
+handler not in place, then runs every scope-end hook (``on_scope_end``): each System 0 armed under that number sets
+its latch, as a stop signal would (a flag, no I/O, no lock), and only then are the handlers put back. A System 0
+arming meanwhile checks the number is still in place right after it arms, and latches itself if not
+(``covered``): one of the two always sees the other, so there is no instant where a System 0 that armed under the
+handler is armed with no stop path. The latches' follow-ups (the stop events) run after, like a signal's.
+
 - ``watching()``: the handler is in place for the whole scope. The loop wraps each episode in it, from before System
   0 arms until after it disarms, so there is no armed instant without it. Outside a held block a signal's follow-ups
   and effect run at once, right after the latch.
@@ -39,6 +47,7 @@ interrupt like Ctrl-C (``Terminated``) for a command that wants every stop to en
 from __future__ import annotations
 
 import contextlib
+import itertools
 import os
 import select
 import signal
@@ -60,9 +69,24 @@ SWITCH_INTERVAL_S = 0.0005
 #: a hook takes the signal's name and returns what to run once the block is done (or None)
 Hook = Callable[[str], "Callable[[], None] | None"]
 
-_hooks: list[Any] = []  # weak refs to bound methods, plain functions in a lambda
+#: the hooks by a serial: weak refs to bound methods (a dead one reads None and is dropped by key on a later
+#: registration, never by a callback the collector runs at any line), plain functions in a lambda. Read with
+#: ``dict.copy()``, one C call under the interpreter lock: a hook added or dropped on another thread meanwhile can
+#: neither raise nor be missed (a list pruned and put back could lose one added between the two; iterating a
+#: ``WeakSet`` raises if it changes size)
+_hooks: dict[int, Any] = {}
+#: what ``on_scope_end`` registered, the same way
+_scope_hooks: dict[int, Any] = {}
+_serial = itertools.count(1)
 #: what a hook or a follow-up raised: a stop must never fail because a hook did
 errors: list[str] = []
+
+
+def _register(reg: dict[int, Any], fn: Callable[..., Any]) -> None:
+    for k, ref in reg.copy().items():  # drop the dead by key: an entry added meanwhile is never touched
+        if ref() is None:
+            reg.pop(k, None)
+    reg[next(_serial)] = weakref.WeakMethod(fn) if hasattr(fn, "__self__") else (lambda f=fn: f)
 
 
 def on_stop_signal(fn: Hook) -> None:
@@ -70,8 +94,26 @@ def on_stop_signal(fn: Hook) -> None:
     weakly, so a dead System 0 drops off. ``fn`` may run twice for one signal, from the stop thread and from the
     main thread's handler, whichever comes first latching: it must do its work once, as setting a latch does (the
     second set finds it set and returns no follow-up)."""
-    _hooks[:] = [r for r in _hooks if r() is not None]
-    _hooks.append(weakref.WeakMethod(fn) if hasattr(fn, "__self__") else (lambda f=fn: f))
+    _register(_hooks, fn)
+
+
+def on_scope_end(fn: Callable[[int], "Callable[[], None] | None"]) -> None:
+    """Run ``fn(number)`` when the handler numbered ``number`` (``cover``) is about to be put back, after it is marked
+    not in place and before any handler goes back. Like a stop hook: a flag, no I/O, no lock; it returns what to run
+    after (or None). Held weakly like ``on_stop_signal``."""
+    _register(_scope_hooks, fn)
+
+
+def cover() -> int | None:
+    """The number of the handler in place now (a new one each time a scope puts it in place), or None when none is.
+    Plain reads, from any thread."""
+    n = _st.gen
+    return n if _st.installed else None
+
+
+def covered(n: int) -> bool:
+    """Whether the handler numbered ``n`` is still in place."""
+    return _st.installed and _st.gen == n
 
 
 #: (thread id, token) of every latch running now. The stop thread and the main thread's handler may latch at the
@@ -104,7 +146,7 @@ def _latch_all(name: str) -> None:
 
 def _stop_now(name: str) -> list[Callable[[], None]]:
     later = []
-    for ref in list(_hooks):
+    for ref in _hooks.copy().values():
         fn = ref()
         if fn is None:
             continue
@@ -132,6 +174,7 @@ class _State:
         self.mask: Any = None  # the main thread's signal mask before the scope blocked the stop signals
         self.wake: int | None = None  # the wakeup fd before the scope pointed it at the stop thread
         self.switch: tuple[float, float] | None = None  # (the switch interval before the scope, the one it set)
+        self.gen = 0  # the handler's number: one more each time it is put in place (``cover``)
 
 
 _st = _State()
@@ -379,6 +422,7 @@ def _install() -> bool:
                 continue
             _st.old[s] = prev  # before the install: whatever lands from here on, it is put back
             signal.signal(s, _handler)
+        _st.gen += 1  # a new number before it is marked in place: no System 0 arms under it until then
         _st.installed = True  # never marked in place while it is not
         if _st.old:
             _hand_to_taker()  # last: a signal before this is the main thread's, on our handler
@@ -389,17 +433,37 @@ def _install() -> bool:
 
 
 def _uninstall() -> None:
-    """Marked not in place first, then put back: once SIGINT's old handler is back it may raise at any line, and
-    the state must already say so (else the next scope would trust a handler that is gone). The previous handlers
-    stay listed until all are back."""
+    """Marked not in place first, then every System 0 armed under it latched (``_end_scope``), then put back: once
+    SIGINT's old handler is back it may raise at any line, and the state must already say so (else the next scope
+    would trust a handler that is gone). The previous handlers stay listed until all are back."""
+    gen = _st.gen
     _st.installed = False
     try:
         try:
+            _end_scope(gen)  # before anything goes back: from here no System 0 that relied on it is armed unlatched
             _take_back()  # first, while our handler is still in place for a signal that waited on this thread
         finally:
             _put_back(dict(_st.old))  # until each is back, a signal still finds our handler and its previous one
     finally:
         _st.old.clear()
+
+
+def _end_scope(gen: int) -> None:
+    """Every scope-end hook, first to last, each one's work a flag; their follow-ups wait for the drain, as a signal's
+    do. A hook that raises is listed and the next one still runs."""
+    later = []
+    for ref in _scope_hooks.copy().values():
+        fn = ref()
+        if fn is None:
+            continue
+        try:
+            after = fn(gen)
+        except Exception as e:  # noqa: BLE001 (one hook failing must not keep the next latch from being set)
+            errors.append(f"scope end hook: {type(e).__name__}: {e}")
+            continue
+        if after is not None:
+            later.append(after)
+    _st.later.extend(later)
 
 
 def _put_back(old: dict[int, Any]) -> None:
