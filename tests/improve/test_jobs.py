@@ -392,7 +392,7 @@ def test_a_sweep_while_an_attempt_is_inside_submit_leaves_its_resource_alone(tmp
 
 
 class Unpriced(FakeCloud):
-    """Stops its resources but cannot say what they charged (as hf_jobs, for a job with no price or start time)."""
+    """Stops its resources but cannot say what they charged (a provider that reports no price or start time)."""
 
     def resources(self):
         from dataclasses import replace
@@ -415,39 +415,28 @@ def test_an_attempt_whose_charge_is_unknown_keeps_its_estimate_outstanding(tmp_p
 
 
 def test_a_sweep_never_settles_an_unknown_charge_at_zero(tmp_path):
-    """The hf_jobs case: a fresh process sees a finished labelled job with no created_at and no price."""
-    from types import SimpleNamespace
+    """A fresh process sees a finished job the provider lists with no start time and no price (a cloud job API that
+    reports neither)."""
+    from rplat.adapters.compute._paid import Resource
 
-    from rplat.adapters.compute.hf_jobs import HFJobs
+    class NoPrice(FakeCloud):
+        def resources(self):
+            return (Resource(id="job-1", job_id="job-1", state="stopped", usd_per_hour=0.0, cost_usd=0.0,
+                             started_at=0.0, cost_known=False),)
 
-    class Hub:
-        def list_jobs_hardware(self):
-            return [SimpleNamespace(name="t4-small", unit_cost_usd=0.01, unit_label="minute",
-                                    availability="available")]
-
-        def list_jobs(self):
-            return [SimpleNamespace(id="job-1", labels={"rplat": "1"}, flavor="t4-small",
-                                    status=SimpleNamespace(stage="COMPLETED", message=None))]
-
-        def inspect_job(self, job_id):
-            return self.list_jobs()[0]
-
-    hf = HFJobs(Hub(), token="hf_canary_token_0123456789")
-    (res,) = hf.resources()
-    assert res.cost_known is False and res.state == "stopped"
     p = home(tmp_path)
     fc = cloud(tmp_path)
     r = run(p, fc, cmd=["true"])
     j = jobs.journal(p.meta, WS, r.run_id)
     row = jobs.Ledger(p.meta, WS, policy()).admit(
-        jobs.Estimate(amount=Decimal("1.00"), currency="USD", provider="hf_jobs", resource="attempt",
+        jobs.Estimate(amount=Decimal("1.00"), currency="USD", provider="cloud_jobs", resource="attempt",
                       basis="estimate: at most 1.00"), requested_by=MEM)
     rid = "job_0000000000000009"
     jobs.append(p.meta, WS, rid, "run", **{k: v for k, v in j.head.items() if k not in ("run_id", "seq", "entry", "at")})
     jobs.append(p.meta, WS, rid, "claim", attempt=1, runner=dead_runner())
     jobs.append(p.meta, WS, rid, "attempt", attempt=1, job_id="job-1", estimate_id=row.id, max_cost_usd="1.00",
                 max_seconds=60.0, started_at=0.0, resumed_from={})
-    rep = jobs.sweep(p, "gpu", adapter=hf, workspace_id=WS)
+    rep = jobs.sweep(p, "gpu", adapter=NoPrice(root=tmp_path / "noprice", usd_per_hour=36.0), workspace_id=WS)
     assert rep.actuals == [] and any("cannot say what job-1 charged" in x for x in rep.problems)
     assert jobs.journal(p.meta, WS, rid).actual(1) is None
 

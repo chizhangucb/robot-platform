@@ -21,7 +21,7 @@ refused by the runner, never run untracked.
   pull that cannot copy every finished file the job wrote raises (``CheckpointsUnmirrored`` when it can say which
   files, or that the machine holding them is gone); it never returns less as if that were all.
 
-An adapter that cannot mirror at all (``mirrors`` is False, say hf_jobs with no repo to mirror to) is run with its
+An adapter that cannot mirror at all (``mirrors`` is False, say a cloud job service with no storage to mirror to) is run with its
 mirror off: nothing is promised, so nothing is resumed.
 
 Checkpoint files: a job writes each one whole under a temporary name starting with ``.`` and renames it into
