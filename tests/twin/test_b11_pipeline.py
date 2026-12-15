@@ -133,12 +133,14 @@ def test_alignment_and_the_gate_use_the_twins_cameras_not_the_capture_calibratio
     """Review R1: an anchor calibration inside the tolerance (every anchor 3 mm off, one way) is accepted, but the
     station frame still comes from the scene: the alignment target, the recorded errors and the gate's render poses
     are the twin's cameras, so the splat lands where the truth is."""
+    from rplat import slots
     from rplat.twin.align import rotation_angle_deg
-    from rplat.twin.scene import camera_poses
 
     p, scene, d, path, fc = setup
     cap = _tampered(sim_capture, tmp_path, "shift3mm", _every(lambda c: c + [0.003, 0.0, 0.0]))
-    twin_cams = camera_poses(scene)
+    arm = slots.create("robot", "sim6")
+    arm.connect()
+    twin_cams = arm.camera_poses()  # the L1 scene's cameras (test_the_scenes_cameras_are_where_sim6_puts_them_at_home)
     seen = {}
     real_cams = sp._Cameras
 
@@ -150,8 +152,8 @@ def test_alignment_and_the_gate_use_the_twins_cameras_not_the_capture_calibratio
     monkeypatch.setattr(sp, "_Cameras", Spy)
     r = run(p, scene, d, path, cap, fc)
     assert r.state == "promoted", r.reason
-    assert r.stages["capture"]["anchors_vs_twin"]["front"]["position_m"] == pytest.approx(0.003)
     assert r.stages["alignment_vs_truth"]["max_point_error_m"] < 1e-6, "the 3 mm in capture.json did not move it"
+    assert r.stages["capture"]["anchors_vs_twin"]["front"]["position_m"] == pytest.approx(0.003)
     a = r.stages["alignment"]
     t = Similarity.from_dict(a["transform"])
     for cam, (c, rot, fovy) in twin_cams.items():
@@ -301,8 +303,8 @@ def test_a_scene_write_that_fails_removes_the_splat_directory(tmp_path, monkeypa
     assert path.read_bytes() == before and list((d / "splats").iterdir()) == []
 
 
-def _promote_with(tmp_path, monkeypatch, fake_replace):
-    """promote one splat with ``os.replace`` in splat.py swapped for ``fake_replace(real, src, dst, scene_path)``."""
+def _promote_with(tmp_path, monkeypatch, fake_replace, which="replace"):
+    """promote one splat with ``os.<which>`` in splat.py swapped for ``fake_replace(real, src, dst, scene_path)``."""
     import hashlib
     import os
 
@@ -315,11 +317,11 @@ def _promote_with(tmp_path, monkeypatch, fake_replace):
     scene.save(path)
     ply = b"a complete splat"
     new = sp.scene_with_splat(scene, hashlib.sha256(ply).hexdigest(), "c" * 64, 0.001, "job_x")
-    real = os.replace
-    monkeypatch.setattr(sp.os, "replace", lambda src, dst: fake_replace(real, src, dst, path))
+    real = getattr(os, which)
+    monkeypatch.setattr(sp.os, which, lambda src, dst: fake_replace(real, src, dst, path))
     with pytest.raises((KeyboardInterrupt, OSError)):
         sp.promote(d, path, scene.digest(), new, "job_x", {"splat.ply": ply})
-    monkeypatch.setattr(sp.os, "replace", real)
+    monkeypatch.setattr(sp.os, which, real)
     return scene, new, d, path
 
 
@@ -342,6 +344,16 @@ def test_an_interrupt_before_the_scene_is_replaced_removes_the_new_splat(tmp_pat
         raise KeyboardInterrupt
 
     old, _, d, path = _promote_with(tmp_path, monkeypatch, sigint)
+    assert Scene.load(path).digest() == old.digest() and list((d / "splats").iterdir()) == []
+
+
+def test_an_interrupt_right_after_the_splat_dir_is_renamed_removes_it(tmp_path, monkeypatch):
+    """The scene was not replaced, so it does not name the splat: no unused directory is left either."""
+    def rename_then_sigint(real, src, dst, scene_path):
+        real(src, dst)
+        raise KeyboardInterrupt
+
+    old, _, d, path = _promote_with(tmp_path, monkeypatch, rename_then_sigint, "rename")
     assert Scene.load(path).digest() == old.digest() and list((d / "splats").iterdir()) == []
 
 

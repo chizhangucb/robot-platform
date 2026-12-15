@@ -657,8 +657,8 @@ def promote(twin_dir: Path, scene_path: Path, expected_digest: str, new_scene: A
                 raise SplatError(f"the twin's scene changed while the splat ran, or cannot be read: {e}") from None
             if final.exists():
                 raise SplatError(f"{final} exists: run {run_id} was promoted already")
-            os.rename(staged, final)
-            try:
+            try:  # final did not exist under the lock, so whatever is there now is this run's
+                os.rename(staged, final)
                 _write_whole(scene_path, new_scene.to_yaml().encode("utf-8"))
             except BaseException:
                 if not _scene_names(scene_path, splat_sha):
