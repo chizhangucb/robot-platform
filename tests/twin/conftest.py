@@ -15,3 +15,11 @@ def trial_scene(sim6_scene) -> Scene:
     from rplat.adapters.robot import _sim6_trials as real
 
     return sim6_scene.with_value("physics.timestep_s", real.REAL_TIMESTEP_S, "measured", "standin-measurements-1")
+
+
+@pytest.fixture(scope="session")
+def sim_capture(tmp_path_factory):
+    """One sim6 capture bundle (B11) for every test that only reads it."""
+    from rplat.twin.capture import capture_sim
+
+    return capture_sim(tmp_path_factory.mktemp("b11") / "capture")

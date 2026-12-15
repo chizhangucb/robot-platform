@@ -9,6 +9,8 @@
   rplat twin decide sim6 contact_outcome      exit 1 when the twin's level is too low for that decision
   rplat twin reproduce EPISODE                replay a failed episode's initial condition (needs L2)
   rplat twin generate --demos DS              sim episodes for co-training, checked against real demos (needs L3)
+  rplat twin capture sim6 --out DIR           the capture guide, and a capture bundle that follows it (rendered for sim6)
+  rplat twin splat sim6 --capture DIR --on T  pose solve, train as a compute job, align, gate every view, promote
 """
 from __future__ import annotations
 
@@ -544,6 +546,118 @@ def register(app: typer.Typer) -> None:
              f"generated {len(result.episode_ids)} episodes in {result.elapsed_s:.2f} s "
              f"({rate:.1f} episodes/min) loadavg {load[0]} {load[1]} {load[2]}\n"
              f"session {result.session_id}\nprovenance {result.provenance}")
+
+    @grp.command("capture")
+    def capture_cmd(ctx: typer.Context, target: str = Target,
+                    out: Path = typer.Option(None, "--out", help="New directory for the capture bundle."),
+                    guide_only: bool = typer.Option(False, "--guide", help="Print the capture guide and stop."),
+                    width: int = typer.Option(160, "--width", help="Frame width in pixels."),
+                    height: int = typer.Option(120, "--height", help="Frame height in pixels."),
+                    as_json: bool = JsonOption) -> None:
+        """The capture guide for a station, and a capture bundle that follows it.
+
+        sim6 is simulated, so its capture is rendered (the truth is known). Exit 1 when the guide or the capture is
+        refused; nothing is left behind.
+        """
+        from rplat.twin.capture import CaptureError, capture_sim, default_guide, load_capture
+
+        if target not in TARGETS:
+            raise typer.BadParameter(f"unknown station {target!r}; known: {', '.join(TARGETS)}", param_hint="STATION")
+        try:
+            guide = default_guide(target, width, height)
+            bad = guide.problems()
+            if bad:
+                raise CaptureError("; ".join(bad))
+            if guide_only:
+                emit({"guide": guide.to_dict(), "text": guide.text()}, wants_json(ctx, as_json), guide.text())
+                return
+            if out is None:
+                raise typer.BadParameter("give --out (a new directory), or --guide to print the guide only",
+                                         param_hint="--out")
+            cap = load_capture(capture_sim(out, guide))
+        except CaptureError as e:
+            typer.echo(f"refused: {e}", err=True)
+            raise typer.Exit(1) from None
+        body = {"capture": str(cap.path), "digest": cap.digest, "source": cap.source, "frames": len(cap.frames),
+                "guide_frames": len(cap.of_role("guide")), "anchors": sorted(cap.anchors), "guide": guide.to_dict()}
+        emit(body, wants_json(ctx, as_json), guide.text() + f"\nwrote {cap.path}: {len(cap.frames)} frames "
+             f"({body['guide_frames']} guide, anchors {', '.join(body['anchors'])}), digest {cap.digest[:12]}")
+
+    @grp.command("splat")
+    def splat_cmd(ctx: typer.Context, target: str = Target,
+                  capture: Path = typer.Option(..., "--capture", help="Capture bundle (rplat twin capture)."),
+                  on: str = typer.Option(..., "--on", help="Compute target for the training job (compute.yaml)."),
+                  member: str = typer.Option(..., "--member", help="Member id of who asks for the job."),
+                  solver: str = typer.Option("fake", "--solver", help="Pose solver: fake (sim captures) or "
+                                             "colmap_text (a COLMAP text model, --colmap-model)."),
+                  colmap_model: Path = typer.Option(None, "--colmap-model", help="COLMAP text model directory."),
+                  solver_seed: int = typer.Option(0, "--solver-seed", help="fake solver: seed of its frame."),
+                  solver_noise_mm: float = typer.Option(0.0, "--solver-noise-mm", help="fake solver: centre noise."),
+                  solver_noise_deg: float = typer.Option(0.0, "--solver-noise-deg", help="fake solver: turn noise."),
+                  trainer: str = typer.Option("fake", "--trainer", help="Splat trainer inside the job."),
+                  tolerance: float = typer.Option(0.05, "--tolerance", help="Image gate: mean abs difference per view."),
+                  align_mm: float = typer.Option(5.0, "--align-tolerance-mm", help="Anchor centre error allowed."),
+                  align_deg: float = typer.Option(1.0, "--align-tolerance-deg", help="Anchor turn error allowed."),
+                  max_seconds: float = typer.Option(600.0, "--max-seconds", help="Cap on the training job."),
+                  request: str = typer.Option(None, "--request", help="The approved spend request (ev_...)."),
+                  compute_settings: Path = typer.Option(None, "--compute-settings", help="Compute targets (YAML)."),
+                  settings: Path = typer.Option(None, "--settings", help="Improve settings with the spend cap."),
+                  workspace: str = Workspace, as_json: bool = JsonOption) -> None:
+        """Pose solve, train the splat as a job, align it to the calibrated cameras, gate every view, promote it.
+
+        Exit 0 promoted (the scene names the splat), 1 rejected or the job failed (the twin is unchanged), 2 refused
+        before anything started, 3 waiting for a person's yes on the job's cost.
+        """
+        from rplat.improve.jobs import JobsRefused
+        from rplat.improve.ledger import ApprovalNeeded, SpendPolicy
+        from rplat.twin.splat import SplatRefused, run_pipeline
+
+        t = _Twin(target, workspace)
+        scene, _ = t.load()
+        if solver == "fake":
+            if colmap_model is not None:
+                raise typer.BadParameter("--colmap-model is for --solver colmap_text", param_hint="--colmap-model")
+            opts = {"seed": solver_seed, "noise_m": solver_noise_mm / 1000.0, "noise_deg": solver_noise_deg}
+        else:
+            if solver_noise_mm or solver_noise_deg or solver_seed:
+                raise typer.BadParameter("--solver-seed and --solver-noise-* are for --solver fake")
+            opts = {"model_dir": str(colmap_model)} if colmap_model is not None else {}
+        try:
+            run = run_pipeline(t.platform, scene=scene, twin_dir=t.dir, scene_path=t.scene_path, capture_dir=capture,
+                               target=on, workspace_id=t.workspace, member_id=member, solver=solver,
+                               solver_options=opts, trainer=trainer, image_tolerance=tolerance,
+                               align_tolerance_m=align_mm / 1000.0, align_tolerance_deg=align_deg,
+                               max_seconds=max_seconds, policy=SpendPolicy.load(t.platform.home, settings),
+                               request_id=request, settings=compute_settings)
+        except ApprovalNeeded as e:
+            emit({"status": "waiting_approval", "request_id": e.request_id, "reasons": list(e.reasons)},
+                 wants_json(ctx, as_json), f"waiting for a person's yes: {e}\n  rplat ledger approve {e.request_id}"
+                 f"  (signed in), then run again with --request {e.request_id}")
+            raise typer.Exit(3) from None
+        except (SplatRefused, JobsRefused) as e:
+            typer.echo(f"refused: {e}", err=True)
+            raise typer.Exit(2) from None
+        body = run.to_dict()
+        lines = [f"{run.state}: {run.reason}"]
+        st = run.stages
+        if "job" in st:
+            lines.append(f"job {st['job']['run_id']} {st['job']['state']} (cost {st['job']['cost_usd']:.6f} USD)")
+        if "alignment_vs_truth" in st:
+            v = st["alignment_vs_truth"]
+            lines.append(f"alignment against sim truth: worst cell point {v['max_point_error_m'] * 1000:.3f} mm, "
+                         f"scale {v['scale_error']:.2e}, turn {v['rotation_error_deg']:.4f} deg")
+        if "gate" in st:
+            lines.append("image gate per view: " + ", ".join(f"{c} {e:.4f}" for c, e in sorted(st["gate"]["per_view"].items()))
+                         + f" (tolerance {st['gate']['tolerance']})")
+        if run.state == "promoted":
+            s = _status(t)
+            body["status"] = s
+            lines.append(f"splat in {run.splat_dir}; record the image gate after geometry and contact pass on this "
+                         f"scene: rplat twin gate {target} image -e {run.splat_dir}/evidence/image_evidence.json")
+            lines.append(_text(s))
+        emit(body, wants_json(ctx, as_json), "\n".join(lines))
+        if run.state != "promoted":
+            raise typer.Exit(1)
 
     app.add_typer(grp, name="twin")
 
