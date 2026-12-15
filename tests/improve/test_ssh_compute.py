@@ -342,3 +342,19 @@ def test_a_job_being_launched_is_never_listed_stopped(tmp_path):
         assert seen and all(state == "running" for _, state in seen), seen
     finally:
         c.cancel(out["jid"])
+
+
+def test_checkpoints_are_pulled_by_a_process_that_did_not_start_the_job(tmp_path):
+    """A sweep in a new process pulls a dead runner's checkpoints before it stops the command."""
+    c = box(tmp_path)
+    jid = c.submit(job(["sh", "-c", 'echo w > checkpoints/c.pt; sleep 20']))
+    try:
+        for _ in range(100):
+            if (tmp_path / "box" / jid / "checkpoints" / "c.pt").exists():
+                break
+            time.sleep(0.05)
+        assert box(tmp_path).pull_checkpoints(jid, tmp_path / "out") == ["c.pt"]
+        with pytest.raises(Exception):
+            box(tmp_path).pull_checkpoints("ssh-000000000000", tmp_path / "out2")
+    finally:
+        c.cancel(jid)

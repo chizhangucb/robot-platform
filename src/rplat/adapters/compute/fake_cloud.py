@@ -363,10 +363,22 @@ class FakeCloud(Compute):
             return j.dropped
 
     def pull_checkpoints(self, job_id: str, dest: str | Path) -> list[str]:
-        j = self._job(job_id)
-        if j.instance is None:
+        """Copy the job's finished checkpoint files. A job another process started (a sweep after its runner died)
+        is found through the books: its instance names the disk."""
+        with self._lock:
+            j = self._jobs.get(job_id)
+        if j is not None:
+            iid = j.instance
+        else:
+            with self._books() as books:
+                hits = [i["id"] for i in sorted(books["instances"].values(), key=lambda i: i["started_at"])
+                        if i["job_id"] == job_id]
+            if not hits:
+                raise KeyError(f"no job {job_id!r}")
+            iid = hits[-1]
+        if iid is None:
             return []
-        return copy_checkpoints(self._disk(j.instance) / "checkpoints", Path(dest))
+        return copy_checkpoints(self._disk(iid) / "checkpoints", Path(dest))
 
     def shutdown(self) -> None:
         """Stop every job of this process and terminate every instance in the books that a terminate can stop."""

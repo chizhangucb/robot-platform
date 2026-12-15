@@ -362,7 +362,8 @@ class SSHCompute(Compute):
         return bool(self._probe(job_id)["dropped"])
 
     def pull_checkpoints(self, job_id: str, dest: str | Path) -> list[str]:
-        self._known(job_id)
+        # Any job dir on the box, not only this process's: a sweep pulls a dead runner's checkpoints before it stops
+        # the command. Reading only; a job id that names no dir fails the cd.
         out = self._call(f"cd {self._dir(job_id)}/checkpoints\ntar -cf - .\n", what="pull")
         dest = Path(dest)
         dest.mkdir(parents=True, exist_ok=True)

@@ -812,3 +812,15 @@ def test_a_sweep_that_cannot_mirror_before_it_stops_says_what_was_lost(tmp_path,
     assert sum(w.startswith("checkpoints lost") for w in whys) == 1, whys
     jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, terminate=True, teardown_s=5)
     assert sum(e.data["why"].startswith("checkpoints lost") for e in jobs.leftover_alerts(p.meta, WS)) == 1
+
+
+def test_a_sweep_in_another_process_mirrors_a_dead_runners_checkpoints(tmp_path):
+    """Live proof C: the sweep runs in a new process, whose adapter never started the job; its pull failed (no job)
+    and the checkpoints were called lost. The fake finds the job's disk through the provider's books."""
+    p, fc = home(tmp_path), cloud(tmp_path)
+    run_id = _orphan(p, fc, ["sh", "-c", 'echo w > "$RPLAT_CHECKPOINT_DIR/b.ckpt"; sleep 30'])
+    fresh = FakeCloud(root=fc.root, usd_per_hour=36.0, poll_s=0.01)
+    rep = jobs.sweep(p, "gpu", adapter=fresh, workspace_id=WS, terminate=True, teardown_s=5)
+    j = jobs.journal(p.meta, WS, run_id)
+    assert rep.terminated and "b.ckpt" in j.mirror() and not j.of("mirror_failed"), rep.problems
+    fc.shutdown()
