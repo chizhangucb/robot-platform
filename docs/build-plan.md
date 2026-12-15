@@ -8,12 +8,12 @@ Status: **draft, waiting for Chi's go.** Nothing here is built, ticketed or spen
 
 ## What changes
 
-The scaffold at `528c7c5` (about 1,300 lines, 4 tests, broken `rplat` command) becomes the full platform in the spec, v0 to v2, sim-proven. 53 PRs in 4 phases, plus one proof run.
+The scaffold at `528c7c5` (about 1,300 lines, 4 tests, broken `rplat` command) becomes the full platform in the spec, v0 to v2, sim-proven. 54 PRs in 4 phases, plus one proof run.
 
 - **F, Foundations (11 PRs):** working command, CI, rules as checks, research, ADRs, frozen contracts, System 0, deploy, storage cap, one hand-run loop.
 - **A, v0 loop (14 PRs):** one task on `sim6` from baseline to a confirmed gain, with lineage, by one command, visible in the web app.
 - **B, v1 (15 PRs):** second arm and second policy by config, takeover and rescue, offline stations, twins, real adapters behind skips.
-- **C, v2 (13 PRs):** fleet, rollouts, line signals, upper rungs, agents inside the fence, on-prem package, final proof.
+- **C, v2 (14 PRs):** fleet, rollouts, line signals, upper rungs, agents inside the fence, on-prem package, final proof, and an Isaac Lab simulator (C14, added 2026-12-15).
 
 ## Rules for every PR
 
@@ -55,7 +55,7 @@ No PR waits for a design review. These do wait, because they are hers:
 | Require CI on main | after F02 | one repo setting to click |
 | First Railway deploy | F09 | price check from Railway's pricing page, monthly estimate |
 | Google sign-in client | A13 | email link works without it; Google stays behind a skip until she approves |
-| Any paid GPU job | B02, B11, B14, C04 | HF Jobs vs RunPod estimate for that exact job. Sim-proven needs none |
+| Any paid GPU job | B02, B11, B14, C04, C14 | HF Jobs vs RunPod estimate for that exact job. Sim-proven needs none |
 | Planner and judge key | C06, C09 | only when the real adapters get their live run |
 | Bench time, real motion | B13 | runbook. Read-only first. Motion needs a person's start |
 
@@ -80,7 +80,7 @@ after A12, in parallel:
 after B15, in parallel:
   C01 -> C02                   C03   C04   C05
   C06 -> C07 -> C08            C09   C10   C11   C12
-  C13 last
+  C13 last                     C14 (B01, B08, B14), not needed by C13
 ```
 
 - F04 starts at the same time as F01. Research does not need the command to work.
@@ -708,12 +708,23 @@ Exit: the v2 stage test (C13). That is done.
 - [ ] Live: fresh clone, network off: `uv run pytest` and `uv run rplat demo`. Then the deployed app shows the same build. Pass: all green.
 - [ ] Perf: full offline suite. Fails above 10 min on CI, slow tests marked and run nightly if needed.
 
+## C14 Isaac Lab simulator
+
+- Tier: ordinary. Linear: CHI-1020.
+- [ ] Depends: B01 (a second arm proves the simulator slot), B08 (the scene description), B14 (rented GPUs and paid job tracking). C13 does not wait for it.
+- [ ] Files: `src/rplat/adapters/simulator/isaac_lab.py`, `src/rplat/adapters/simulator/isaac_server/` (the part that runs next to Isaac Lab), `src/rplat/adapters/simulator/fake_isaac.py`, `pyproject.toml` (optional extra), `tests/conformance/simulator/`, `tests/adapters/`.
+- [ ] Change: `simulator: isaac_lab` as a second real simulator. Isaac Lab needs an NVIDIA RTX GPU (check NVIDIA's current requirements; at the time of writing Isaac Sim needs RT cores, so A100 and H100 do not qualify), so it runs on a rented GPU through B14 or an on-prem box over `ssh`, and the station on this Mac talks to a small server next to it. The `sim6` cell (arm, ball, tray) is built from the same scene description the twin uses, so the two simulators run the same task. Episodes run in sim time, so network delay slows a run but never changes it. Every command still goes through System 0. CI uses a fake server.
+- [ ] Result: the `sim6` task runs on Isaac Lab with config changes only, and its results sit next to MuJoCo's for the same seeds and policy.
+- [ ] Unit: simulator conformance on the fake server; `git diff` of the run shows config only; the real adapter skips with the unmet requirement named (no NVIDIA GPU); a dropped connection to the server ends the episode with a named reason and leaves the arm held.
+- [ ] Live: CI and the Mac run against the fake server. One real run on a rented RTX GPU, after Chi's yes and capped at 5 USD: `rplat run --station sim6-isaac --policy scripted -n 10`. Pass: completes, success rate reported next to MuJoCo's on the same seeds, GPU released and the ledger shows the cost.
+- [ ] Perf: sim steps per second end to end on the rented GPU. Fails below 30 per second, real time for a 30 Hz episode (estimate).
+
 ---
 
 ## What stays unproven after this plan
 
 - Anything on a real arm. Hardware-proven starts at zero.
-- Real GPU training, real splat training, real openpi and GR00T servers, real planner and judge models. Adapters exist and skip.
+- Real GPU training, real Isaac Lab runs beyond the one capped proof run, real splat training, real openpi and GR00T servers, real planner and judge models. Adapters exist and skip.
 - Google sign-in, until the OAuth client is approved.
 - Perf budgets are picks. The first green run of each sets the real baseline.
 - Whether Sonnet medium holds for ordinary PRs. If more than about 1 in 4 bounce at first review, Chi hears before anything steps up.
