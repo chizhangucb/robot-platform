@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import shutil
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -51,6 +52,8 @@ from rplat.schema.vocab import OUTCOMES, VALIDITY_FLAGS
 
 TABLES = ("session", "episode", "stream", "event", "label")
 RAW_TABLES = ("session", "episode", "stream", "event")  # rebuilt from the raw files
+# The generator's draft names. A leading dot is not a rule: Path.glob("*.mcap") matches those on Python 3.12.
+STAGING_MCAP_PREFIX = "twin-generate-"
 SINGLE_LABELS = ("outcome", "failure_label", "judge_id", "license")  # the latest one wins; license is Rights.license
 MULTI_LABELS = ("label", "validity_flag", "allowed_export")  # each one adds
 
@@ -79,6 +82,17 @@ _SCHEMAS: dict[str, pa.Schema] = {
 def _dt(ns: int) -> datetime:
     """A time derived from the file, never from the clock, so a rebuild gives the same record."""
     return datetime.fromtimestamp(ns / 1e9, tz=timezone.utc)
+
+
+def indexable_raw_mcap(path: Path) -> bool:
+    """A file ``rebuild`` may read. Recovered copies are reached through their original. A twin-generate draft
+    (``twin-generate-*.mcap``) is not a session, wherever it sits."""
+    name = path.name
+    if not name.endswith(".mcap") or name.endswith(".recovered.mcap"):
+        return False
+    if name.startswith(STAGING_MCAP_PREFIX):
+        return False
+    return True
 
 
 class RebuildError(SessionError):
@@ -340,26 +354,61 @@ class Index:
                        "log_time_ns": e.log_time_ns, "record_json": rec(e)} for e in built.events],
         }
 
-    def _replace(self, builts: Sequence[Built], *, everything: bool = False) -> None:
+    def _commit(self, staged: dict[str, Path]) -> None:
+        """Rename staged tables into place. A failed rename puts the previous tables back, so one table cannot
+        move ahead of the others."""
+        backups: dict[str, Path] = {}
+        installed: list[str] = []
+        try:
+            for table, tmp in staged.items():
+                dest = self._path(table)
+                if dest.exists():
+                    bak = dest.with_name(dest.name + ".restoring")
+                    shutil.copy2(dest, bak)
+                    backups[table] = bak
+                os.replace(tmp, dest)
+                installed.append(table)
+        except BaseException:
+            for table in reversed(installed):
+                bak = backups.get(table)
+                if bak is not None and bak.exists():
+                    os.replace(bak, self._path(table))
+            for bak in backups.values():
+                bak.unlink(missing_ok=True)
+            for tmp in staged.values():
+                tmp.unlink(missing_ok=True)
+            raise
+        else:
+            for bak in backups.values():
+                bak.unlink(missing_ok=True)
+
+    def _replace(self, builts: Sequence[Built], *, everything: bool = False, drop_ids: Sequence[str] = ()) -> None:
         """Put the rows of ``builts`` in the four tables, replacing those sessions (or, with ``everything``, all
-        rows). Every new table file is written and fsynced before any is renamed into place."""
-        ids = {b.session.id for b in builts}
+        rows). ``drop_ids`` are removed and not added back. Every new table file is written and fsynced before any
+        is renamed into place, and a failed rename restores the previous files."""
+        ids = {b.session.id for b in builts} | set(drop_ids)
         new = [self._rows(b) for b in builts]
         with self._locked():
             staged = {}
             for table in RAW_TABLES:
                 keep = [] if everything else [r for r in self.rows(table) if r["session_id"] not in ids]
                 staged[table] = self._stage(table, [*keep, *(r for n in new for r in n[table])])
-            for table, tmp in staged.items():
-                os.replace(tmp, self._path(table))
+            self._commit(staged)
+
+    def drop_session(self, session_id: str) -> None:
+        """Remove one session from the raw tables. The raw file and any label rows are left untouched."""
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError(f"session_id must be a non-blank id, got {session_id!r}")
+        self._replace((), drop_ids=(session_id.strip(),))
 
     def rebuild(self, raw_dir: str | Path, *, meta: Any = None) -> list[str]:
         """Replace the four rebuilt tables with what every raw file in ``raw_dir`` gives. Labels are kept. Returns
         the session ids. A recovered copy (``*.recovered.mcap``) is never indexed on its own: its original is.
+        A ``twin-generate-*.mcap`` draft is not a session and is skipped by that name.
 
         All or nothing: every file is read first, and one that cannot be read fails the whole rebuild with
         ``RebuildError`` naming each bad file, leaving the old index exactly as it was."""
-        files = sorted(p for p in Path(raw_dir).glob("*.mcap") if not p.name.endswith(".recovered.mcap"))
+        files = sorted(p for p in Path(raw_dir).glob("*.mcap") if indexable_raw_mcap(p))
         builts, bad = [], {}
         for p in files:
             try:

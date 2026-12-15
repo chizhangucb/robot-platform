@@ -10,8 +10,9 @@ fake. ``robot`` is not one of the slots ``rplat.yaml`` chooses today (``config.C
 (A05) names it in the station config and applies the fake rule itself: ``is_fake(cls)`` and ``allow_fakes``.
 Nothing else is needed to move it: System 0 sees a fake and takes no start token (ADR 0005 is about real arms).
 
-Time. One ``act`` is one control tick: the arm's position targets are set and physics runs ``1 / control_hz`` of sim
-time (the time step is the largest of at most 2 ms that divides the period). ``Observation.t`` is read from ``clock``
+Time. One ``act`` is one control tick: the arm's position targets are set and physics runs ``_substeps`` of the
+current timestep. That is ``1 / control_hz`` unless a replay has set the hold to a recorded gap. The settle clock
+uses that same sim time. ``Observation.t`` is read from ``clock``
 (seconds, ``time.monotonic`` by default), so a station running faster than real time passes its sim clock here and the
 same clock to System 0.
 
@@ -83,8 +84,9 @@ def ball_in_tray(ball_pos: Sequence[float], tray_pos: Sequence[float], radius: f
     not. Whether it is also at rest is ``SETTLE_S`` and ``REST_SPEED`` (``Sim6Arm.task_success``)."""
     bx, by, bz = (float(v) for v in ball_pos[:3])
     tx, ty = float(tray_pos[0]), float(tray_pos[1])
+    tz = float(tray_pos[2]) if len(tray_pos) > 2 else 0.0
     inside = abs(bx - tx) <= TRAY_INNER_FACE - radius / 2 and abs(by - ty) <= TRAY_INNER_FACE - radius / 2
-    return inside and abs(bz - (TRAY_FLOOR_TOP + radius)) <= REST_Z_TOL
+    return inside and abs(bz - (tz + TRAY_FLOOR_TOP + radius)) <= REST_Z_TOL
 
 
 def _positive(v: float, what: str) -> float:
@@ -195,8 +197,10 @@ class Sim6Arm(Robot):
             self._mj.mj_step(self.model, d)
         why = self._health()
         if not why:
-            inside = ball_in_tray(d.xpos[self._ball_body], d.xpos[self._tray_body]) and self.ball_speed() < REST_SPEED
-            self._settled_s = self._settled_s + 1.0 / self.control_hz if inside else 0.0
+            radius = float(self.model.geom("ball_geom").size[0])
+            inside = ball_in_tray(d.xpos[self._ball_body], d.xpos[self._tray_body], radius) and self.ball_speed() < REST_SPEED
+            step_s = float(self._substeps) * float(self.model.opt.timestep)
+            self._settled_s = self._settled_s + step_s if inside else 0.0
         if why:
             self.fault = why
             raise Sim6Fault(f"simulation faulted: {why}")
@@ -210,7 +214,13 @@ class Sim6Arm(Robot):
         get = (lambda k, dflt=None: ic.get(k, dflt)) if isinstance(ic, Mapping) else (lambda k, dflt=None: getattr(ic, k, dflt))
         if ic is not None and (get("lighting") or get("sku")):
             raise ValueError("sim6 does not vary lighting or sku; leave them unset")
-        start = (get("arm_start", {}) or {}).get(self.role)
+        raw_start = get("arm_start", {}) or {}
+        if not isinstance(raw_start, Mapping):
+            raw_start = {}
+        extra = sorted(str(k) for k in raw_start if k != self.role)
+        if extra:
+            raise ValueError(f"arm_start has {extra}, which sim6 cannot apply")
+        start = raw_start.get(self.role)
         q = self._pose(HOME if start is None else start, "arm_start")
         if (q < self._lo).any() or (q > self._hi).any():
             raise ValueError("arm_start is outside the joint limits")
@@ -229,8 +239,9 @@ class Sim6Arm(Robot):
         tray = objects.get("tray")
         if tray is not None:
             tray = tuple(float(v) for v in tray)
-            if len(tray) < 2 or not all(math.isfinite(v) for v in tray):
-                raise ValueError("tray pose is [x, y] (or more) in meters")
+            if len(tray) not in (2, 3) or not all(math.isfinite(v) for v in tray):
+                raise ValueError("tray pose is [x, y] or [x, y, z] in meters; sim6 cannot apply a quaternion or a "
+                                 "non-finite component")
         self._apply_scene(tuple(q), ball, tray)
         self.resets.append(ic)
 
@@ -240,7 +251,8 @@ class Sim6Arm(Robot):
 
     def task_success(self) -> bool:
         """The ball is in the tray (geometry) and has stayed there at rest for ``SETTLE_S``. A ball rolling over a
-        wall, on a wall top or still moving is not a success yet. ``observe().extra["in_tray"]`` is this."""
+        wall, on a wall top or still moving is not a success yet. ``observe().extra["in_tray"]`` is this.
+        The ball radius is the one in the model, so a scene that changed it is judged at that size."""
         return self._settled_s >= SETTLE_S - 1e-9
 
     # ------------------------------------------------------------ scene, truth, watchdog
@@ -257,13 +269,14 @@ class Sim6Arm(Robot):
         self._mj.mj_resetData(m, d)
         d.qpos[self._qadr] = q
         d.ctrl[:] = q  # the servos hold where the arm starts
-        b = list(ball) + ([BALL_RADIUS] if len(ball) == 2 else [])
+        radius = float(m.geom("ball_geom").size[0])
+        b = list(ball) + ([radius] if len(ball) == 2 else [])
         quat = list(ball[3:7]) if len(ball) == 7 else [1.0, 0.0, 0.0, 0.0]
         d.qpos[self._ball_adr:self._ball_adr + 3] = b[:3]
         d.qpos[self._ball_adr + 3:self._ball_adr + 7] = quat
         m.body_pos[self._tray_body] = self._tray_home
         if tray is not None:
-            m.body_pos[self._tray_body][:2] = tray[:2]
+            m.body_pos[self._tray_body][:len(tray)] = tray
         self._mj.mj_forward(m, d)
         self._settled_s = 0.0
         self.fault = None
@@ -284,7 +297,8 @@ class Sim6Arm(Robot):
         d = self.data
         ball = [float(v) for v in d.xpos[self._ball_body]]
         tray = [float(v) for v in d.xpos[self._tray_body]]
-        return {"in_tray": self.task_success(), "ball_pos": ball, "tray_pos": tray, "ball_radius": BALL_RADIUS,
+        return {"in_tray": self.task_success(), "ball_pos": ball, "tray_pos": tray,
+                "ball_radius": float(self.model.geom("ball_geom").size[0]),
                 "ball_speed": self.ball_speed(), "settled_s": self._settled_s, "sim_time": float(d.time)}
 
     # ------------------------------------------------------------ what a renderer needs (no vendor type leaves here)

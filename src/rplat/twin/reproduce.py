@@ -59,19 +59,59 @@ def _ic(episode: Any, scene_digest: str) -> dict[str, Any]:
     return body
 
 
+# Real ``rplat run`` episodes jitter (about 20 to 50 ms at 30 Hz). A gap past this is not a control tick.
+MAX_COMMAND_GAP_NS = 200_000_000
+
+
 @dataclass(frozen=True)
 class RecordedActions:
-    """Commanded actions and the one rate they were recorded at."""
+    """Commanded actions at the times they were recorded. ``hz`` is the nominal rate from the median gap."""
 
     actions: tuple[tuple[float, ...], ...]
     hz: float
+    times_ns: tuple[int, ...]
+
+
+def command_timeline(times: Any, episode_id: str) -> tuple[tuple[int, ...], float]:
+    """Action times that can be replayed, and the nominal rate (median gap).
+
+    Refuses non-finite times, times that do not strictly increase, a single sample (the rate is unknown), or a
+    gap over ``MAX_COMMAND_GAP_NS``. Uneven gaps inside that limit are kept and replayed at those times.
+    """
+    import math
+
+    import numpy as np
+
+    arr = np.asarray(times)
+    if arr.size == 0 or getattr(arr.dtype, "kind", "") not in "iuf":
+        raise ReproduceRefused(f"episode {episode_id} commanded action times are not finite")
+    floated = arr.astype(float)
+    if not np.isfinite(floated).all():
+        raise ReproduceRefused(f"episode {episode_id} commanded action times are not finite")
+    as_int = arr.astype(np.int64)
+    if arr.dtype.kind == "f" and not np.array_equal(as_int.astype(float), floated):
+        raise ReproduceRefused(f"episode {episode_id} commanded action times are not whole nanoseconds")
+    if len(as_int) < 2:
+        raise ReproduceRefused(f"episode {episode_id} has no positive time gap between commanded actions, "
+                               "so the replay timing is unknown")
+    gaps = np.diff(as_int)
+    if int(gaps.min()) < 1:
+        raise ReproduceRefused(f"episode {episode_id} commanded action times are not increasing")
+    widest = int(gaps.max())
+    if widest > MAX_COMMAND_GAP_NS:
+        raise ReproduceRefused(f"episode {episode_id} has a {widest} ns gap between commanded actions, "
+                               f"over the limit of {MAX_COMMAND_GAP_NS} ns")
+    med = float(np.median(gaps))
+    if not math.isfinite(med) or med < 1:
+        raise ReproduceRefused(f"episode {episode_id} commanded action times are not finite")
+    return tuple(int(t) for t in as_int), 1e9 / med
 
 
 def actions_of(episode: Any, path: Any, sha256: str) -> RecordedActions:
     """Commanded actions of one episode, from the bytes the index hashed. A changed file is refused.
 
-    The rate is the gap between those actions. Uneven or missing gaps are refused: a replay at another
-    rate is a different experiment."""
+    Each action keeps its recorded time. The nominal rate is the median gap, for the integrator. A replay
+    uses the recorded times, not one even rate."""
     import numpy as np
 
     from rplat.data.loader import RawFileChanged, cached_tracks
@@ -97,15 +137,8 @@ def actions_of(episode: Any, path: Any, sha256: str) -> RecordedActions:
         raise ReproduceRefused(f"episode {episode.id} has a non-finite commanded action")
     if rows.shape[1] != 6:
         raise ReproduceRefused(f"episode {episode.id} actions have width {rows.shape[1]}, sim6 has 6 joints")
-    times = np.asarray(arm.t[lo:hi])
-    gaps = np.diff(times.astype(np.int64))
-    if len(gaps) == 0 or int(gaps.min()) < 1:
-        raise ReproduceRefused(f"episode {episode.id} has no positive time gap between commanded actions, "
-                               "so the replay rate is unknown")
-    if int(gaps.min()) != int(gaps.max()):
-        raise ReproduceRefused(f"episode {episode.id} commanded actions are not evenly spaced "
-                               f"({int(gaps.min())} to {int(gaps.max())} ns), so the replay rate is ambiguous")
-    return RecordedActions(tuple(tuple(float(x) for x in row) for row in rows), 1e9 / int(gaps[0]))
+    times_ns, hz = command_timeline(arm.t[lo:hi], episode.id)
+    return RecordedActions(tuple(tuple(float(x) for x in row) for row in rows), hz, times_ns)
 
 
 @dataclass(frozen=True)
@@ -135,24 +168,48 @@ class Reproduction:
                 + (f"\n{self.reason}" if self.reason else ""))
 
 
+def _same_station(episode: Any, station_id: str | None) -> None:
+    """Refuse an episode recorded on a station other than the twin's. A stand-in episode with no station, and no
+    twin station either, is left to the level check (tests that never reach a replay)."""
+    ep_station = getattr(episode, "station_id", None)
+    has_episode = isinstance(ep_station, str) and bool(ep_station.strip())
+    has_twin = isinstance(station_id, str) and bool(station_id.strip())
+    if not has_episode and not has_twin and ep_station is None and station_id is None:
+        return
+    if not has_twin:
+        raise ReproduceRefused(f"episode {getattr(episode, 'id', '?')} was recorded on station {ep_station!r}, "
+                               "and the twin station was not given")
+    if ep_station != station_id.strip():
+        raise ReproduceRefused(f"episode {episode.id} was recorded on station {ep_station!r}, "
+                               f"not the twin's station {station_id.strip()!r}")
+
+
 def reproduce(scene: Any, state: Any, episode: Any, actions: Sequence[Sequence[float]], *, twin_id: str,
-              hz: float | None = None) -> Reproduction:
+              hz: float | None = None, times_ns: Sequence[int] | None = None,
+              station_id: str | None = None) -> Reproduction:
     """Replay ``actions`` from the episode's initial condition. Refuses before any motion when the twin, the
-    outcome or the initial condition cannot support a failure reproduction."""
+    station, the outcome or the initial condition cannot support a failure reproduction.
+
+    ``times_ns`` are the recorded action times. Each action is replayed at that time. ``hz`` is the nominal rate
+    the integrator is opened at.
+    """
     from rplat.adapters.data_source.sim_generator import SimGenError, replay_actions
 
     assessment = require_decision(scene, state, DECISION)
     if not isinstance(twin_id, str) or not twin_id.strip():
         raise ReproduceRefused(f"the twin has no id, got {twin_id!r}")
+    _same_station(episode, station_id)
     if episode.outcome != "failure":
         raise ReproduceRefused(f"episode {episode.id} outcome is {episode.outcome!r}, not failure")
     ic = _ic(episode, assessment.scene_digest)
     if not actions:
         raise ReproduceRefused(f"episode {episode.id} has no actions to replay")
+    if hz is None and not times_ns:
+        raise ReproduceRefused(f"episode {episode.id} has no replay timing")
     if hz is None:
         raise ReproduceRefused(f"episode {episode.id} has no replay rate")
     try:
-        rolled = replay_actions(ic, actions, hz=hz, scene=scene)
+        rolled = replay_actions(ic, actions, hz=hz, scene=scene, times_ns=times_ns)
     except SimGenError as e:
         raise ReproduceRefused(str(e)) from None
     reproduced = not rolled.success

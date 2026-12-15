@@ -110,32 +110,244 @@ def provenance(twin_id: str, scene_digest: str, settings_digest: str) -> str:
     return f"sim:twin:{twin_id.strip()}:scene:{_digest(scene_digest, 'scene_digest')}:generator:{_digest(settings_digest, 'settings_digest')}"
 
 
-def _honour_scene(robot: Any, scene: Any) -> None:
-    """Write the twin scene's physics into the model the rollout will run. The arm's control rate owns the
-    integrator step, so ``physics.timestep_s`` is not copied over it. A missing or unusable value is refused."""
-    import mujoco
+# Cameras and visual values do not move the arm or the ball. Every other scene value is written and read
+# back, or the scene is refused by name. Provenance may name the scene only after that succeeds.
+_ROLLOUT_SKIP = ("cameras", "visual")
+SCENE_ATOL = 1e-6
+# The integrator step stays this close to physics.timestep_s while a control gap is matched exactly.
+TIMESTEP_FIT_ATOL_S = 2e-4
+IC_READBACK_ATOL = 1e-5
 
-    from rplat.adapters.robot._sim6_trials import SceneNotHonoured, _write, physics_keys
 
+def _scene_map(scene: Any):
     values = getattr(scene, "values", None)
     if not isinstance(values, dict) and not hasattr(values, "keys"):
-        raise SimGenError("a twin scene is required, so the rollout runs that scene's physics")
-    for key in physics_keys():
-        if key == "physics.timestep_s":
+        raise SimGenError("a twin scene is required, so the rollout runs that scene's physics and geometry")
+    return values
+
+
+def _scene_value(values: Any, key: str) -> Any:
+    item = values[key]
+    return item.value if hasattr(item, "value") else item
+
+
+def _fit_step(hold_s: float, scene_dt: float) -> tuple[int, float]:
+    """``hold_s`` of sim time as whole steps near ``scene_dt``. The gap is exact; the step stays within
+    ``TIMESTEP_FIT_ATOL_S`` of the scene, or the scene is refused."""
+    if not (math.isfinite(hold_s) and hold_s > 0 and math.isfinite(scene_dt) and scene_dt > 0):
+        raise SimGenError(f"physics.timestep_s {scene_dt} s cannot be applied across {hold_s} s")
+    n = max(1, int(round(hold_s / scene_dt)))
+    dt = hold_s / n
+    if abs(dt - scene_dt) > TIMESTEP_FIT_ATOL_S:
+        raise SimGenError(f"physics.timestep_s {scene_dt} s cannot be applied across {hold_s:.6f} s "
+                          f"(nearest step {dt:.6f} s, limit {TIMESTEP_FIT_ATOL_S} s)")
+    return n, dt
+
+
+def _set_hold(robot: Any, hold_ns: int) -> None:
+    n, dt = _fit_step(hold_ns / 1e9, float(robot._scene_dt))
+    robot.model.opt.timestep = dt
+    robot._substeps = n
+
+
+def _holds_from_times(times: Sequence[int]) -> list[int]:
+    """How long each commanded action is held, in ns. The last action repeats the previous gap: the recording
+    does not say how long it was held after the last sample."""
+    if len(times) < 2:
+        raise SimGenError("there is no gap between commanded actions, so the replay timing is unknown")
+    deltas = [int(times[i] - times[i - 1]) for i in range(1, len(times))]
+    if any(d < 1 for d in deltas):
+        raise SimGenError("commanded action times are not increasing")
+    return [*deltas, deltas[-1]]
+
+
+def _listed(value: Any) -> Any:
+    if isinstance(value, (list, tuple)):
+        return [float(x) for x in value]
+    return float(value)
+
+
+def _close_enough(key: str, got: Any, want: Any, atol: float) -> None:
+    import numpy as np
+
+    g = np.atleast_1d(np.asarray(got, dtype=float))
+    w = np.atleast_1d(np.asarray(want if isinstance(want, (list, tuple)) else [want], dtype=float))
+    if g.shape != w.shape or not np.allclose(g, w, rtol=0.0, atol=atol):
+        raise SimGenError(f"{key} read back {_listed(got)}, not {_listed(want)} (limit {atol})")
+
+
+def _write_geometry(model: Any, key: str, value: Any) -> None:
+    """Write one geometry value into the model the rollout runs, or refuse it by name."""
+    import numpy as np
+
+    from rplat.adapters.robot._sim6_trials import SceneNotHonoured, _numbers
+
+    try:
+        if key == "geometry.ball.radius_m":
+            gid = model.geom("ball_geom").id
+            radius = float(_numbers(key, value, 0)[0])
+            model.geom_size[gid, 0] = radius
+            model.geom_rbound[gid] = radius
+        elif key == "geometry.table.half_extents_m":
+            gid = model.geom("table").id
+            model.geom_size[gid] = _numbers(key, value, 3)
+            model.geom_rbound[gid] = float(np.linalg.norm(model.geom_size[gid]))
+        elif key == "geometry.table.pos_m":
+            model.geom_pos[model.geom("table").id] = _numbers(key, value, 3)
+        elif key == "geometry.tray.pos_m":
+            model.body_pos[model.body("tray").id] = _numbers(key, value, 3)
+        elif key == "geometry.tray.floor_half_extents_m":
+            gid = model.geom("tray_floor").id
+            model.geom_size[gid] = _numbers(key, value, 3)
+            model.geom_rbound[gid] = float(np.linalg.norm(model.geom_size[gid]))
+        elif key.startswith("geometry.joint.") and key.endswith(".range_rad"):
+            name = key.split(".")[2]
+            lo, hi = (float(x) for x in _numbers(key, value, 2))
+            model.jnt_range[model.joint(name).id] = (lo, hi)
+            model.actuator_ctrlrange[model.actuator(name).id] = (lo, hi)
+        elif key.startswith("geometry.link.") and key.endswith(".offset_m"):
+            body = key.split(".")[2]
+            model.body_pos[model.body(body).id] = _numbers(key, value, 3)
+        else:
+            raise SimGenError(f"{key}: the rollout has no place for this geometry value")
+    except SceneNotHonoured as e:
+        raise SimGenError(str(e)) from None
+    except KeyError as e:
+        raise SimGenError(f"{key}: the rollout has no place for this geometry value ({e})") from None
+
+
+def _read_geometry(model: Any, key: str) -> Any:
+    if key == "geometry.ball.radius_m":
+        return float(model.geom_size[model.geom("ball_geom").id, 0])
+    if key == "geometry.table.half_extents_m":
+        return [float(x) for x in model.geom_size[model.geom("table").id]]
+    if key == "geometry.table.pos_m":
+        return [float(x) for x in model.geom_pos[model.geom("table").id]]
+    if key == "geometry.tray.pos_m":
+        return [float(x) for x in model.body_pos[model.body("tray").id]]
+    if key == "geometry.tray.floor_half_extents_m":
+        return [float(x) for x in model.geom_size[model.geom("tray_floor").id]]
+    if key.startswith("geometry.joint.") and key.endswith(".range_rad"):
+        name = key.split(".")[2]
+        return [float(x) for x in model.jnt_range[model.joint(name).id]]
+    if key.startswith("geometry.link.") and key.endswith(".offset_m"):
+        body = key.split(".")[2]
+        return [float(x) for x in model.body_pos[model.body(body).id]]
+    raise SimGenError(f"{key}: the rollout has no place for this geometry value")
+
+
+def _refresh_arm(robot: Any) -> None:
+    """Joint limits and the tray's home pose follow the model that was just written."""
+    from rplat.adapters.robot.sim6 import MAX_JOINT_RATE, SO101_JOINTS
+    from rplat.slots import ArmProfile, EquipmentProfile, JointSpec
+
+    model = robot.model
+    robot._lo = robot._np.array([float(model.jnt_range[i][0]) for i in robot._jid])
+    robot._hi = robot._np.array([float(model.jnt_range[i][1]) for i in robot._jid])
+    specs = tuple(JointSpec(name, float(lo), float(hi), max_velocity=MAX_JOINT_RATE)
+                  for name, lo, hi in zip(SO101_JOINTS, robot._lo, robot._hi))
+    robot._eq = EquipmentProfile(arms=(ArmProfile(
+        role=robot.role, joints=specs, command_spaces=("joint_position",), rate_hz=robot.control_hz,
+        serial=f"sim6-{robot.role}", model="sim6"),), model="sim6")
+    robot._tray_home = model.body_pos[robot._tray_body].copy()
+
+
+def _honour_scene(robot: Any, scene: Any) -> None:
+    """Write every scene value that changes the rollout, then read it back.
+
+    Physics and geometry are applied. A value with no place in the model, or one that does not read back within
+    its tolerance, is refused by name. Cameras and visual values are not part of the rollout. The control gap is
+    matched exactly, and the integrator step stays within ``TIMESTEP_FIT_ATOL_S`` of ``physics.timestep_s``.
+    """
+    import mujoco
+
+    from rplat.adapters.robot._sim6_trials import SceneNotHonoured, _read, _write, physics_keys
+
+    values = _scene_map(scene)
+    model = robot.model
+    written: dict[str, Any] = {}
+    for key in values:
+        section = key.split(".", 1)[0] if isinstance(key, str) else ""
+        if section in _ROLLOUT_SKIP:
             continue
+        if section not in ("physics", "geometry"):
+            raise SimGenError(f"scene key {key}: the rollout does not know this value, so it cannot run the scene")
+    for key in physics_keys():
         if key not in values:
             raise SimGenError(f"the scene has no {key}, so the twin's physics cannot be run")
+        written[key] = _scene_value(values, key)
+        if key == "physics.timestep_s":
+            continue
         try:
-            _write(robot.model, key, values[key].value)
+            _write(model, key, written[key])
         except SceneNotHonoured as e:
             raise SimGenError(str(e)) from None
-    mujoco.mj_setConst(robot.model, robot.data)
+    for key in values:
+        if isinstance(key, str) and key.startswith("geometry."):
+            want = _scene_value(values, key)
+            _write_geometry(model, key, want)
+            written[key] = want
+    mujoco.mj_setConst(model, robot.data)
+    scene_dt = float(written["physics.timestep_s"])
+    robot._scene_dt = scene_dt
+    n, dt = _fit_step(1.0 / robot.control_hz, scene_dt)
+    model.opt.timestep = dt
+    robot._substeps = n
+    got = _read(model)
+    for key, want in written.items():
+        atol = TIMESTEP_FIT_ATOL_S if key == "physics.timestep_s" else SCENE_ATOL
+        have = got[key] if key.startswith("physics.") else _read_geometry(model, key)
+        _close_enough(key, have, want, atol)
+    _refresh_arm(robot)
+
+
+def _read_back_ic(robot: Any, ic: dict) -> None:
+    """Every physical initial-condition value must match the sim after the reset, or the reset is refused."""
+    atol = IC_READBACK_ATOL
+    problems = []
+    arm_start = ic.get("arm_start") or {}
+    arm = None
+    if hasattr(arm_start, "items"):
+        arm = dict(arm_start).get(robot.role)
+    if arm is not None:
+        got = [float(x) for x in robot.data.qpos[robot._qadr]]
+        want = [float(x) for x in arm]
+        if len(got) != len(want) or any(abs(a - b) > atol for a, b in zip(got, want)):
+            problems.append(f"arm_start[{robot.role}] read back {got}, not {want}")
+    objects = dict(ic.get("objects") or {})
+    truth = robot.truth()
+    radius = float(robot.model.geom("ball_geom").size[0])
+    if "ball" in objects:
+        raw = [float(v) for v in objects["ball"]]
+        want = raw + [radius] if len(raw) == 2 else raw[:3]
+        got = truth["ball_pos"]
+        if any(abs(a - b) > atol for a, b in zip(got, want)):
+            problems.append(f"ball read back {got}, not {want}")
+        if len(raw) == 7:
+            quat = [float(x) for x in robot.data.qpos[robot._ball_adr + 3:robot._ball_adr + 7]]
+            if any(abs(a - b) > atol for a, b in zip(quat, raw[3:7])):
+                problems.append(f"ball quaternion read back {quat}, not {raw[3:7]}")
+    elif ic.get("seed") is not None:
+        sx, sy = robot._seeded_ball(ic["seed"])
+        got = truth["ball_pos"]
+        want = [sx, sy, radius]
+        if any(abs(a - b) > atol for a, b in zip(got, want)):
+            problems.append(f"seed {ic['seed']} ball read back {got}, not {want}")
+    if "tray" in objects:
+        want = [float(v) for v in objects["tray"]]
+        got = truth["tray_pos"]
+        if any(abs(float(got[i]) - want[i]) > atol for i in range(len(want))):
+            shown = [float(got[i]) for i in range(len(want))]
+            problems.append(f"tray read back {shown}, not {want}")
+    if problems:
+        raise SimGenError("initial condition was not applied: " + "; ".join(problems))
 
 
 def _open(hz: float, clock: NsClock, scene: Any = None):
     """A connected sim6 and a System 0 that has passed its motion gate. The caller stops and disconnects.
 
-    With a scene, the model runs that scene's physics before anything moves. Without one, it runs the asset.
+    With a scene, the model runs that scene's physics and geometry before anything moves. Without one, it runs
+    the asset.
     """
     from rplat.adapters.robot.sim6 import Sim6Arm
     from rplat.safety.system0 import System0
@@ -145,6 +357,8 @@ def _open(hz: float, clock: NsClock, scene: Any = None):
     robot = Sim6Arm(role=ROLE, control_hz=hz, clock=lambda: clock.ns / 1e9)
     if scene is not None:
         _honour_scene(robot, scene)
+    if not hasattr(robot, "_scene_dt"):
+        robot._scene_dt = float(robot.model.opt.timestep)
     if not is_fake(type(robot)):
         raise SimGenError("sim6 is not a fake: refusing to move it")
     robot.connect()
@@ -191,6 +405,7 @@ def iter_rollouts(seeds: Sequence[int], *, steps: int, hz: float = HZ, shift_joi
     try:
         for n, seed in enumerate(clean):
             s0.scene_reset({"seed": seed})
+            _read_back_ic(robot, {"seed": seed})
             policy.reset()
             frames = []
             for _ in range(steps):
@@ -219,21 +434,42 @@ def iter_rollouts(seeds: Sequence[int], *, steps: int, hz: float = HZ, shift_joi
 
 
 def replay_actions(initial_condition: dict, actions: Sequence[Sequence[float]], *, hz: float = HZ,
-                   scene: Any = None) -> Rolled:
-    """Replay commanded actions from ``initial_condition`` through System 0. One episode, one seed or ball pose."""
+                   scene: Any = None, times_ns: Sequence[int] | None = None) -> Rolled:
+    """Replay commanded actions from ``initial_condition`` through System 0. One episode, one seed or ball pose.
+
+    With ``times_ns``, each action is held for its recorded gap. Without them, every action is held for one
+    period of ``hz``.
+    """
     hz = _hz(hz)
     if not isinstance(initial_condition, dict):
         raise SimGenError(f"an initial condition is a mapping, got {type(initial_condition).__name__}")
     if not actions:
         raise SimGenError("there are no actions to replay")
     period = round(1e9 / hz)
+    if times_ns is None:
+        holds = [period] * len(actions)
+    else:
+        if len(times_ns) != len(actions):
+            raise SimGenError(f"{len(times_ns)} action times for {len(actions)} actions")
+        holds = _holds_from_times(times_ns)
     clock = NsClock(START_NS)
     robot, s0 = _open(hz, clock, scene)
     try:
-        s0.scene_reset(initial_condition)
+        try:
+            s0.scene_reset(initial_condition)
+        except Exception as e:
+            raise SimGenError(f"initial condition was not applied: {e}") from None
+        _read_back_ic(robot, initial_condition)
         frames = []
-        for raw in actions:
-            clock.advance(period)
+        for i, (raw, hold) in enumerate(zip(actions, holds)):
+            # The hold is how long this command is simulated. The clock moves by the previous hold, so this
+            # command is issued at its recorded time and System 0's speed limit sees that same gap.
+            if times_ns is None:
+                clock.advance(int(hold))
+            elif i:
+                clock.advance(int(holds[i - 1]))
+            if times_ns is not None:
+                _set_hold(robot, int(hold))
             obs = robot.observe()
             state = _finite(obs.joints, "joint state")
             commanded = _finite(raw, "commanded action")

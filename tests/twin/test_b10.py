@@ -201,7 +201,8 @@ def test_a_seeded_failure_reproduces(rig):
     ep = rig.ds.index.episode(eid)
     from rplat.twin.reproduce import actions_of
     recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
-    result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz)
+    result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
+                       times_ns=recorded.times_ns, station_id=rig.station.id)
     assert result.reproduced is True
     assert result.replay_succeeded is False
     assert result.seed == FAIL_SEED
@@ -220,7 +221,8 @@ def test_a_success_labeled_as_failure_does_not_count(rig):
     ep = rig.ds.index.episode(eid)
     from rplat.twin.reproduce import actions_of
     recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
-    result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz)
+    result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
+                       times_ns=recorded.times_ns, station_id=rig.station.id)
     assert result.reproduced is False
     assert "succeeded" in result.reason
 
@@ -236,7 +238,8 @@ def test_unknown_outcome_and_blank_condition_are_refused(rig):
     from rplat.twin.reproduce import actions_of
     recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
     with pytest.raises(ReproduceRefused, match="outcome is 'unknown'"):
-        reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz)
+        reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
+                  times_ns=recorded.times_ns, station_id=rig.station.id)
 
 
 def test_a_provenance_that_does_not_name_the_twin_is_refused():
@@ -270,16 +273,28 @@ def test_generated_restrictions_that_are_null_are_refused():
         _episode_rights(sd, "generated", "sim", "ep_x")
 
 
-def test_a_preexisting_draft_is_not_deleted(rig):
-    import os
-    out = rig.home / "sessions"
-    out.mkdir()
-    draft = out / f".twin-generate-{os.getpid()}.mcap"
-    draft.write_bytes(b"another invocation owns this file")
-    with pytest.raises(GenerateRefused, match="already exists"):
+def test_a_preexisting_draft_is_not_deleted(rig, monkeypatch):
+    """Cleanup deletes only the file this run staged. A neighbour in the staging directory stays."""
+    from rplat.data.index import STAGING_MCAP_PREFIX
+    from rplat.schema import Derivation
+
+    staging = rig.home / "twin-generate-staging"
+    staging.mkdir(parents=True)
+    other = staging / f"{STAGING_MCAP_PREFIX}other.mcap"
+    other.write_bytes(b"another invocation owns this file")
+    put = rig.ds.meta.put
+
+    def deny(record):
+        if isinstance(record, Derivation) and record.operation == "twin_generate":
+            raise PermissionError("injected derivation write denied")
+        return put(record)
+
+    monkeypatch.setattr(rig.ds.meta, "put", deny)
+    with pytest.raises(PermissionError, match="write denied"):
         _gen(rig)
-    assert draft.exists()
-    assert draft.read_bytes() == b"another invocation owns this file"
+    assert other.read_bytes() == b"another invocation owns this file"
+    assert [p for p in staging.glob("*.mcap") if p != other] == []
+    assert list((rig.home / "sessions").glob("*.mcap")) == []
 
 
 def test_a_derivation_failure_leaves_no_published_session(rig, monkeypatch):
@@ -341,7 +356,8 @@ def test_replay_uses_the_recorded_rate(rig):
     from rplat.twin.reproduce import actions_of
     recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
     assert recorded.hz == pytest.approx(25.0)
-    result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz)
+    result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
+                       times_ns=recorded.times_ns, station_id=rig.station.id)
     assert result.reproduced is True
     assert result.replay_succeeded is False
 

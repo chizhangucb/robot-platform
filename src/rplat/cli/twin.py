@@ -472,7 +472,8 @@ def register(app: typer.Typer) -> None:
             rec = t.sync(require_level_assessment(scene, state))
             if rec is None:
                 raise ReproduceRefused("the twin has no record: its scene does not reach a level")
-            result = reproduce(scene, state, ep, recorded.actions, twin_id=rec.id, hz=recorded.hz)
+            result = reproduce(scene, state, ep, recorded.actions, twin_id=rec.id, hz=recorded.hz,
+                               times_ns=recorded.times_ns, station_id=t.station.id)
         except (ReproduceRefused, VerdictRefused, FileNotFoundError, OSError) as e:
             typer.echo(str(e), err=True)
             raise typer.Exit(1) from None
