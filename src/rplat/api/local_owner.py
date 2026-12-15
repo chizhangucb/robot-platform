@@ -254,6 +254,7 @@ def _plan(snap: Mapping[str, Any], meta: Any) -> tuple[list[dict[str, Any]], dic
     captured here (``provenance`` ``station_capture``) in ``ws_000000000000000a``, with its own rights unmarked and a
     clear licence named, is covered; an imported, derived or any other episode never is."""
     from rplat.data.index import LICENSE_CONFLICT, LICENSE_UNKNOWN, clean_license, license_row_recorded
+    from rplat.data.rights import has_restriction
     from rplat.schema import Episode, Rights
 
     capture = Rights().provenance  # "station_capture": the default for data captured here
@@ -268,7 +269,7 @@ def _plan(snap: Mapping[str, Any], meta: Any) -> tuple[list[dict[str, Any]], dic
                else "other_workspace" if LOCAL_WORKSPACE_ID not in {row["workspace_id"], ep.workspace_id}
                or row["workspace_id"] != ep.workspace_id
                else "not_captured" if ep.rights.provenance != capture
-               else "marked" if {LICENSE_UNKNOWN, LICENSE_CONFLICT} & set(ep.rights.restrictions)
+               else "marked" if has_restriction(ep, LICENSE_UNKNOWN) or has_restriction(ep, LICENSE_CONFLICT)
                else "unclear" if clean_license(row["value"]) is None
                else None)
         if why:

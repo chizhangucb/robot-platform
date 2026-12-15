@@ -32,6 +32,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from rplat.data.import_journal import fsync_dir
+from rplat.data.rights import UNCLEAR_LICENSES as UNCLEAR_LICENSES  # CHI-1030: one definition, in rights
+from rplat.data.rights import UNKNOWN, has_restriction, normal_restriction, restriction_key
+from rplat.data.rights import clean_license as clean_license
 from rplat.data.session import (
     COMMITS,
     WRITE_TIMES,
@@ -98,14 +101,8 @@ IMPORT_EVENT = "source_import"  # written by ``rplat.data.source_ingest``: where
 LICENSE_UNKNOWN = "license_unknown"  # in ``Rights.restrictions``: no clear licence, so no export is ever allowed
 
 
-UNCLEAR_LICENSES = frozenset({"", "unknown", "other", "none", "unlicensed", "n/a", "na", "null"})
-
-
-def clean_license(value: object) -> str | None:
-    """The licence as stated, or None when it is missing or not a licence (``other``, ``unknown``)."""
-    if isinstance(value, str) and value.strip().lower() not in UNCLEAR_LICENSES:
-        return value.strip()
-    return None
+# ``UNCLEAR_LICENSES`` and ``clean_license`` live in ``rplat.data.rights`` (CHI-1030: one definition of an unclear
+# licence); they are imported above and stay readable from here for the callers that import them from the index.
 
 
 LICENSE_CONFLICT = "license_conflict"  # in ``Rights.restrictions``: the sources named different licences
@@ -113,14 +110,16 @@ BASIS_CAPTURE = "station_capture"  # a carried claim whose origin was captured h
 
 
 def _csv(v: object) -> tuple[tuple[str, ...], bool]:
-    """(the restrictions a claim names, whether any part of it is not a restriction name). Nothing unreadable is
-    dropped: it is kept as text and makes the licence unknown."""
+    """(the restrictions a claim names, in the form rplat writes them (``normal_restriction``), whether any part of
+    it is not a restriction name). Nothing unreadable is dropped: it is kept as text and makes the licence unknown.
+    An empty part is left out, as before; one of spaces or invisible characters only is kept as stated."""
     if v is None:
         return (), False
     if isinstance(v, str):
-        return tuple(x for x in v.split(",") if x), False
+        return tuple(normal_restriction(x) or x for x in v.split(",") if x), False
     if isinstance(v, (list, tuple)):
-        return tuple(x if isinstance(x, str) else repr(x) for x in v if x != ""), any(not isinstance(x, str) for x in v)
+        return (tuple((normal_restriction(x) or x) if isinstance(x, str) else repr(x) for x in v if x != ""),
+                any(not isinstance(x, str) for x in v))
     return (repr(v),), True
 
 
@@ -199,7 +198,7 @@ def session_rights(events: Sequence[dict[str, Any]], episode_id: str | None = No
 
 def exports_blocked(ep: Episode) -> bool:
     """True when the episode's licence is unknown or in conflict: no export is allowed until a person decides."""
-    return LICENSE_UNKNOWN in ep.rights.restrictions
+    return has_restriction(ep, LICENSE_UNKNOWN)
 
 
 def _dt(ns: int) -> datetime:
@@ -218,7 +217,7 @@ def _refuse_staging_pointer(key: str) -> None:
 
 
 _RIGHTS = ("provenance", "license", "owner", "consent")
-_BLANK_RIGHTS = frozenset({"unknown", "unspecified", "undecided"})
+_BLANK_RIGHTS = UNKNOWN  # a stated rights key must not be blank or one of these; clarity is the export's (rights)
 
 
 def _stated_text(value: Any, what: str, episode_id: str) -> str:
@@ -244,7 +243,8 @@ def _restrictions(sd: Mapping[str, Any], episode_id: str) -> tuple[str, ...]:
     restr = sd.get("restrictions")
     if not isinstance(restr, (list, tuple)) or not all(isinstance(x, str) and x.strip() for x in restr):
         raise SessionError(f"episode {episode_id}: restrictions must be a list of non-blank strings, got {restr!r}")
-    return tuple(x.strip() for x in restr)
+    # the form rplat writes (CHI-1030); one made only of invisible characters is kept as stated, never dropped
+    return tuple(dict.fromkeys(normal_restriction(x) or x for x in restr))
 
 
 def _episode_rights(sd: Mapping[str, Any], source: str, mode: str, episode_id: str,
@@ -879,10 +879,11 @@ class Index:
         episode that joins a session meanwhile is never left out. The decider is picked and checked as for a
         licence (``rights_decider``, ADR 0016): a named member must be a live person Admin of each episode's
         workspace; with none named the system picks the local owner of a plain local home, in its local workspace
-        only. A grant is refused when the export would refuse the episode's rights: the export's own rule,
-        ``rplat.data.rights.export_rights_problem`` (a missing or unknown licence, a ``license_unknown`` mark, a
-        ``no_export`` or ``no_export:<fmt>`` restriction), or when an ``export_decided`` record of it does not
-        check out.
+        only. A grant is refused when the export would refuse the episode's rights: the export's own checks on the
+        same copies, ``rplat.data.rights.export_problem`` (every copy of the episode and of each source an export reads:
+        the index copy, and the meta store copy a revision holds; a missing or unknown licence, a licence with no recorded decision behind it, a
+        ``license_unknown`` mark, a ``no_export`` or ``no_export:<fmt>`` restriction), or when an
+        ``export_decided`` record of it does not check out.
 
         The decision is the latest for each episode and format: with no ``time_ns`` its time is the clock, or one
         past the latest export row of those episodes (for a grant, also past the latest withdrawal record in the
@@ -913,20 +914,21 @@ class Index:
             want = set(session_ids)
             ids = list(dict.fromkeys([*episode_ids, *(r["episode_id"] for r in snap["episode"]
                                                       if r["session_id"] in want)]))
-            if allow:
-                from rplat.data.rights import export_rights_problem
-
-                blocked = [(i, why) for i in ids if (why := export_rights_problem(
-                    _decided(Episode.model_validate_json(rows[i]["record_json"]), snap["label"]), fmt))]
-                if blocked:
-                    how = ("; a workspace admin decides a licence with rplat data license"
-                           if any("licen" in why for _, why in blocked) else "")
-                    raise RightsRefused(f"no {fmt} export can be allowed: "
-                                        + "; ".join(f"episode {i}: {why}" for i, why in blocked)
-                                        + f"{how}; nothing was recorded")
             who: dict[str, str] = {}
             for ws in sorted({rows[i]["workspace_id"] for i in ids}):
                 who[ws], meta = rights_decider(self.root, ws, member_id, meta)
+            if allow:  # the export's own rights checks on the copies it reads (index and meta store), read now
+                from rplat.data.revision import Datasets
+                from rplat.data.rights import export_problem, revision_copies
+
+                ds = Datasets(meta=meta, index=self)
+                held = revision_copies(ds)  # a meta copy no revision holds (a capture's) no export reads
+                blocked = [why for i in ids if (why := export_problem(ds, i, fmt, held))]
+                if blocked:
+                    how = ("; a workspace admin decides a licence with rplat data license"
+                           if any("licen" in why for why in blocked) else "")
+                    raise RightsRefused(f"no {fmt} export can be allowed: " + "; ".join(blocked)
+                                        + f"{how}; nothing was recorded")
             recorded = {i: recorded_export_decisions(meta, i) for i in ids}
             if allow:
                 bad = [b for i in ids for b in recorded[i][1]]
@@ -1296,7 +1298,8 @@ def _decided(ep: Episode, labels: Sequence[dict[str, Any]]) -> Episode:
         # a person named the licence (the export checks add_label recorded it): it replaces the claim, marks go
         update["rights"] = ep.rights.model_copy(update={
             "license": last["value"].strip(),
-            "restrictions": tuple(r for r in ep.rights.restrictions if r not in (LICENSE_UNKNOWN, LICENSE_CONFLICT))})
+            "restrictions": tuple(r for r in ep.rights.restrictions
+                                  if restriction_key(r) not in (LICENSE_UNKNOWN, LICENSE_CONFLICT))})
     elif last is not None:  # the latest licence row is not a person's clear decision (written past add_label): unknown
         update["rights"] = ep.rights.model_copy(update={
             "license": None, "restrictions": tuple(dict.fromkeys([*ep.rights.restrictions, LICENSE_UNKNOWN]))})
