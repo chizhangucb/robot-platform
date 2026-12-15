@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from rplat import stop_signals
 from rplat.adapters import mcap_io
 from rplat.adapters.mcap_io import FileWriter
 from rplat.data.index import MANIFEST, Index
@@ -210,10 +211,11 @@ def test_two_first_collects_on_one_station_make_one_station_and_one_task(tmp_pat
 
     a = threading.Thread(target=run)
     b = threading.Thread(target=run, args=(pause.in_window,))
-    a.start()
-    b.start()
-    a.join(120)
-    b.join(120)
+    with stop_signals.watching():  # round 7: an episode off the main thread arms only inside a main thread scope
+        a.start()
+        b.start()
+        a.join(120)
+        b.join(120)
     p.meta.find = pause.real
     assert errs == [] and len(outs) == 2
     stations = [s for s in p.meta.find(Station, name="sim6") if s.workspace_id == WS]

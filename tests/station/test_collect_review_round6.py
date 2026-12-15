@@ -314,8 +314,12 @@ def test_an_episode_starts_without_walking_the_heap():
 def test_two_episodes_on_two_threads_put_the_switch_interval_back(tmp_path):
     """CI found every test after round 2's two concurrent collects running at a 0.5 ms switch interval: each episode
     saved the interval it found and put that back, so the one that started second saved the first one's 0.5 ms and,
-    ending last, left it for good. The interval is lowered while any episode runs and put back when the last ends."""
-    before = sys.getswitchinterval()
+    ending last, left it for good. The interval is lowered while any episode runs and put back when the last ends.
+
+    Round 7: an episode off the main thread arms only inside a main thread scope (its stop path), so the two run
+    inside ``watching()``. That scope lowers the interval itself; the test sets its own inside it (as a station's
+    code may) so the episodes' lowering and putting back still show."""
+    outer = sys.getswitchinterval()
     for name in ("a", "b"):
         (tmp_path / name).mkdir()
     rigs = [teleop_rig(tmp_path / name, SimLeader(waypoints=[(0.2,) * 6]), episode_s=s)
@@ -328,6 +332,10 @@ def test_two_episodes_on_two_threads_put_the_switch_interval_back(tmp_path):
         except BaseException as e:  # noqa: BLE001
             errs.append(f"{type(e).__name__}: {e}")
 
+    scope = stop_signals.watching()
+    scope.__enter__()
+    sys.setswitchinterval(0.002)
+    before = sys.getswitchinterval()
     try:
         a = threading.Thread(target=run, args=(rigs[0],))
         a.start()
@@ -342,9 +350,10 @@ def test_two_episodes_on_two_threads_put_the_switch_interval_back(tmp_path):
         b.join(60)
         after = sys.getswitchinterval()
     finally:
+        scope.__exit__(None, None, None)
         for rig in rigs:
             _close(rig)
-        sys.setswitchinterval(before)
+        sys.setswitchinterval(outer)
     assert errs == []
     assert lowered < before  # the first episode lowered it
     assert during_b in (None, lowered)  # still lowered while the second runs

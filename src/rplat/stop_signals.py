@@ -20,7 +20,9 @@ started inside a scope inherit the blocked signals, and the threads rplat starts
 (``off_this_thread``), so the kernel hands a signal straight to the stop thread. A process started inside a scope
 inherits the blocked signals too (nothing on the station path starts one).
 
-Two scopes put the handler in place, both on the main thread only (elsewhere both change nothing):
+Two scopes put the handler in place, both on the main thread only (elsewhere both change nothing). Code off the
+main thread cannot put it in place: it asks ``stop_path()`` whether a main thread scope has, with the stop thread
+taking the signals, and an episode there does not arm without one (``rplat.station.loop``).
 
 - ``watching()``: the handler is in place for the whole scope. The loop wraps each episode in it, from before System
   0 arms until after it disarms, so there is no armed instant without it. Outside a held block a signal's follow-ups
@@ -263,6 +265,19 @@ def _take_back() -> None:
 
 def _main() -> bool:
     return threading.current_thread() is threading.main_thread()
+
+
+def stop_path() -> str | None:
+    """None when a stop signal now latches every System 0 in this process at once, whatever thread it runs on: the
+    handler is in place (a scope is open on the main thread) and the stop thread takes the signals. Else why not.
+    Plain reads, from any thread."""
+    if not _st.installed:
+        return ("no stop handler is in place: a stop signal would latch nothing. Off the main thread an episode arms "
+                "only inside stop_signals.watching() opened on the main thread")
+    t = _taker.thread
+    if _st.mask is None or t is None or _taker.pid != os.getpid() or not t.is_alive():
+        return "the stop thread is not taking the stop signals: a stop signal could wait on a busy main thread"
+    return None
 
 
 def holding() -> bool:

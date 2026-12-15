@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import math
 import threading
 import time
+import weakref
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Sequence
 
@@ -76,6 +78,36 @@ def _frozen(a: np.ndarray) -> np.ndarray:
     return a
 
 
+#: every System 0 alive in this process, held weakly: a stop reads each one's write in flight, and
+#: ``run_if_none_armed`` checks that none is armed
+_ALL: weakref.WeakSet[System0] = weakref.WeakSet()
+_SERIAL = itertools.count(1)
+#: held to arm a System 0, and by ``run_if_none_armed`` for its whole call: no System 0 arms while that runs
+_ARMING = threading.Lock()
+#: the stop event's key for every System 0's write in flight at the latch (its serial -> write number). Each
+#: System 0 turns it into its own ``write_in_flight`` before it records the event (``System0._event``)
+_FLIGHTS = "_system0_writes_in_flight"
+
+
+def run_if_none_armed(fn: Callable[[], None]) -> bool:
+    """Run ``fn`` only if no System 0 in this process is armed, and keep every one from arming until it returns.
+    False (``fn`` not run) if one is armed. For work that holds the interpreter lock for long (a full garbage
+    collection): the stop thread cannot latch meanwhile, so it must never run while anything can move."""
+    with _ARMING:
+        if any(s._armed for s in list(_ALL)):
+            return False
+        fn()
+        return True
+
+
+def _flights(latch: StopLatch) -> dict[str, Any]:
+    """Read right after ``latch`` is set: the arm write at or past its final gate then, for every System 0 sharing
+    the latch, whichever one set it (a System 0 that is not armed has none, so it never masks the armed one's).
+    Plain reads, no lock: the latch is already set."""
+    return {_FLIGHTS: {s._serial: s._in_flight for s in list(_ALL)
+                       if s.latch is latch and s._in_flight is not None}}
+
+
 class System0:
     """The only object that writes to a station's motors: robot, leader arm and line outputs.
 
@@ -127,6 +159,7 @@ class System0:
 
         self.events: list[dict[str, Any]] = []
         self._user_event = on_event or (lambda e: None)
+        self._serial = next(_SERIAL)
         if station_id:
             parts = station_parts(station_id)
             self.latch = parts.latch
@@ -178,6 +211,7 @@ class System0:
         #: number, ``arm_writes`` once it is counted), else None. A latch set meanwhile names it in its event
         #: (``write_in_flight``): the one write that may still reach the arm after the latch (ADR 0007)
         self._in_flight: int | None = None
+        _ALL.add(self)
 
     # ------------------------------------------------------------ state
 
@@ -190,6 +224,10 @@ class System0:
         return self.latch.is_set
 
     def _event(self, e: dict[str, Any]) -> None:
+        if _FLIGHTS in e:  # a stop set by a System 0: this one's own write in flight, whichever System 0 set it
+            n = e[_FLIGHTS].get(self._serial)
+            e = {k: v for k, v in e.items() if k != _FLIGHTS}
+            e["write_in_flight"] = None if n is None else {"arm_write": n}
         self.events.append(e)
         self._user_event(e)
 
@@ -200,10 +238,10 @@ class System0:
         return self.latch._trip(f"operator stop: {name}", "signal", detail=self._at_latch)
 
     def _at_latch(self) -> dict[str, Any]:
-        """Read right after the latch is set: the arm write that was at or past its final gate then, if any. It goes
-        out only if it had passed the gate; no write starts its gate after the latch."""
-        n = self._in_flight
-        return {"write_in_flight": None if n is None else {"arm_write": n}}
+        """Read right after the latch is set: the arm write that was at or past its final gate then, if any, for
+        every System 0 at this station (``_flights``). It goes out only if it had passed the gate; no write starts its
+        gate after the latch."""
+        return _flights(self.latch)
 
     def _set_latch(self, reason: str) -> None:
         tell = self.latch._trip(reason, "system0", detail=self._at_latch)
@@ -286,7 +324,8 @@ class System0:
                 self._prev, self._prev_ns = q, now
                 self._leader_prev = None
                 self._trips_at_start = trips
-                self._armed = True
+                with _ARMING:  # never while ``run_if_none_armed`` runs
+                    self._armed = True
                 self._watchdog.arm(now)
                 self._event({"type": "motion_started", "token": getattr(token, "id", None), "t_ns": now})
             except BaseException as e:

@@ -48,6 +48,9 @@ first: the stop handler is in place for the whole episode (``rplat.stop_signals.
 arms until after it disarms, and sets the latch as its first step, with no I/O and no lock, from a stop thread that
 never waits for this one (a chunk write, a lock wait). Only then does anything else run (the interrupt, a failure
 record). The stop event names the arm write in flight at the latch, if any, with its control step (ADR 0007).
+Only the main thread can put the handler in place: an episode off it arms only while a main thread scope has
+(``stop_signals.stop_path``), else it refuses (``NoStopPath``) before System 0 starts, and holds at its next tick
+if that scope ends while it is armed.
 
 Applied means recorded. A tick runs held from System 0's command to its three records, so a stop signal lands before
 the command or after the records. System 0 counts every arm write it starts (``arm_writes``); ``mark_whole`` writes
@@ -79,6 +82,7 @@ import numpy as np
 from rplat import stop_signals
 from rplat.data.session import WHOLE, MarkedWhole, SealedError, SessionReader, joint_topic
 from rplat.safety import SafetyError, StopLatched
+from rplat.safety.system0 import run_if_none_armed
 from rplat.station.executor import ActionMap, ChunkExecutor, LoadRefused, ObservationSource, PolicyError, Sample
 from rplat.station.startpose import StartPose, StartPoseBlocked
 
@@ -130,19 +134,41 @@ class _FrozenHeap:
     episode ``rplat collect``, 186 to 213 ms in CI's test process). Frozen, a collection walks only what this episode
     made.
 
-    Entering only freezes (it moves lists, no walk). Leaving thaws and collects, after the stop handler is put back
-    and System 0 has disarmed: a stop that comes during that collection waits for it, with nothing armed. Without it
-    every episode froze the last one's garbage again and cycles piled up (CI ran out of memory). No count to get
-    wrong: an interrupt anywhere here leaves at worst a heap frozen until the next episode ends. One episode at a time
-    per process (a second loop running at once in the same process would have its heap thawed by this one)."""
+    Entering only freezes (it moves lists, no walk). Leaving thaws and collects, once System 0 has disarmed: without
+    it every episode froze the last one's garbage again and cycles piled up (CI ran out of memory). Counted across
+    threads, like the switch interval: only the last episode in the process to end thaws and collects, and only when
+    no System 0 in the process is armed (``run_if_none_armed``, which keeps any from arming until the collection is
+    done); else the heap stays frozen until a later episode's end. A stop that comes during the collection waits for
+    it, with nothing armed. Both run inside the episode's ``watching`` scope and are registered with
+    ``stop_signals.wait_in``: a stop signal there latches at once and its interrupt waits, so the count stays right."""
+
+    _lock = threading.Lock()
+    _users = 0
 
     def __enter__(self) -> None:
-        gc.freeze()
+        with _FrozenHeap._lock:
+            gc.freeze()
+            _FrozenHeap._users += 1
 
     def __exit__(self, *exc: Any) -> bool:
-        gc.unfreeze()
-        gc.collect()
+        with _FrozenHeap._lock:  # an episode entering meanwhile waits here, before it arms
+            _FrozenHeap._users -= 1
+            if _FrozenHeap._users == 0:
+                run_if_none_armed(_thaw_and_collect)
         return False
+
+
+def _thaw_and_collect() -> None:
+    gc.unfreeze()
+    gc.collect()
+
+
+stop_signals.wait_in(_FrozenHeap.__enter__, _FrozenHeap.__exit__)  # an interrupt there would leave the count wrong
+
+
+class NoStopPath(RuntimeError):
+    """An episode off the main thread with no working stop path: a stop signal would not latch its System 0. It does
+    not arm; one that loses the path while armed holds at its next tick."""
 
 
 class Stopped(RuntimeError):
@@ -457,6 +483,7 @@ class ControlLoop:
         self._episode_calls: list[str] = []  # calls recorded this episode
         self._sent_late = 0
         self._set_up = False
+        self._off_main = False  # this episode runs off the main thread: it checks the stop path (``_stop_path``)
         #: applied means recorded: System 0's arm writes since this loop began, against the ticks whose applied
         #: action is in the file. ``mark_whole`` checks the two agree before the file may say it is whole
         self._writes_base: int | None = getattr(system0, "arm_writes", None)
@@ -706,10 +733,21 @@ class ControlLoop:
         if self.w.failure is not None:
             raise RecordingFailed(f"the session's recording failed earlier: {self.w.failure}")
         # the stop handler is in place from before System 0 arms until after it disarms: a stop signal at any
-        # instant between latches first, in the handler, before any other work (``rplat.stop_signals``)
-        with _FrozenHeap(), stop_signals.watching():
+        # instant between latches first, in the handler, before any other work (``rplat.stop_signals``). Off the main
+        # thread no scope can put it in place: the episode arms only if the main thread's has (``_stop_path``)
+        self._off_main = threading.current_thread() is not threading.main_thread()
+        self._stop_path()
+        with stop_signals.watching(), _FrozenHeap():
             return self._run_episode(initial_condition, source=source, task_id=task_id, task_version=task_version,
                                      trial_plan_id=trial_plan_id, trial_index=trial_index)
+
+    def _stop_path(self) -> None:
+        """Off the main thread: refuse to go on unless a stop signal now latches this System 0 (before the episode,
+        right before it arms, and every tick)."""
+        if self._off_main:
+            why = stop_signals.stop_path()
+            if why is not None:
+                raise NoStopPath(f"episode off the main thread: {why}")
 
     def _run_episode(self, initial_condition: Any, **kw: Any) -> EpisodeResult:
         with _FastSwitch():  # whatever fails, from the warm-up to System 0's stop, the interval goes back
@@ -747,6 +785,7 @@ class ControlLoop:
         episode_open = False
         started = False
         try:  # before start: whatever fails once it armed (a stop landing as it returns too), the finally stops motion
+            self._stop_path()  # nothing armed yet: a refusal here holds nothing
             self.s0.start(self._token_for(index))  # a start that fails raises as before: nothing armed, no hold
             started = True
             recorded_ic = self._ic(initial_condition)
@@ -777,6 +816,7 @@ class ControlLoop:
                 t_sched = t0 + k * period
                 clock.sleep_until(t_sched)
                 self.executor.check()  # a dead policy worker stops the episode here (held), never goes unseen
+                self._stop_path()  # off the main thread: a stop path gone (the main thread's scope ended) holds here
                 if episode_open and self._tick_guard is not None:
                     self._tick_guard(self._now())
                 if self.w.failure is not None:  # a write failed off this thread (a System 0 event)
