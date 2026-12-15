@@ -10,13 +10,10 @@ Internal robot deployment platform. Read `PLAN.md` first: it is the build plan a
 
 ## Agent skills
 
-### Issue tracker
+### Tickets
 
-Specs and issues live in GitHub Issues (`gh`). Status lives in Linear, project Robot Platform, one ticket per PR. See `docs/agents/issue-tracker.md`.
-
-### Triage labels
-
-The five default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+All tickets live in Linear (team CHI, project Robot Platform), never in GitHub Issues. Follow the `ticket-flow` skill. See `docs/agents/issue-tracker.md`.
+If you can't load the skill or reach Linear, don't file anywhere else: put the ask in your final report and the launcher files it.
 
 ### Domain docs
 

@@ -7,6 +7,8 @@
   rplat twin standin sim6 --out DIR           write the stand-in real station's public measurements (for the live proof)
   rplat twin calibrate sim6                   fit the twin's mass and friction to a stand-in real sim, report the residual
   rplat twin decide sim6 contact_outcome      exit 1 when the twin's level is too low for that decision
+  rplat twin reproduce EPISODE                replay a failed episode's initial condition (needs L2)
+  rplat twin generate --demos DS              sim episodes for co-training, checked against real demos (needs L3)
 """
 from __future__ import annotations
 
@@ -441,4 +443,113 @@ def register(app: typer.Typer) -> None:
         if not ok:
             raise typer.Exit(1)
 
+    @grp.command("reproduce")
+    def reproduce_cmd(ctx: typer.Context, episode: str = typer.Argument(..., help="Episode id of a recorded failure."),
+                      target: str = typer.Option("sim6", "--station", help="Twin to replay in."),
+                      workspace: str = Workspace, as_json: bool = JsonOption) -> None:
+        """Replay the episode's initial condition and commanded actions in the twin. Needs failure_reproduction
+        (L2). Exit 1 when the twin is too low, the episode is not a failure, or the replay does not fail again."""
+        import os
+
+        from rplat.data.index import Index
+        from rplat.data.revision import Datasets
+        from rplat.twin.fidelity import VerdictRefused
+        from rplat.twin.reproduce import ReproduceRefused, actions_of, asset_pins_of, reproduce
+
+        t = _Twin(target, workspace)
+        scene, state = t.load()
+        ds = Datasets.from_platform(t.platform, index=Index(t.platform.home / "index"))
+        try:
+            ep = ds.index.episode(episode)
+        except KeyError as e:
+            typer.echo(str(e), err=True)
+            raise typer.Exit(2) from None
+        if ep.workspace_id != t.workspace:
+            typer.echo(f"episode {episode} is in workspace {ep.workspace_id}, not {t.workspace}", err=True)
+            raise typer.Exit(1)
+        try:
+            path = ds.session_path(ep.session_id)
+            sha = ds.expected_sha256(ep.session_id) or ""
+            recorded = actions_of(ep, path, sha)
+            rec = t.sync(require_level_assessment(scene, state))
+            if rec is None:
+                raise ReproduceRefused("the twin has no record: its scene does not reach a level")
+            pins = asset_pins_of(ds.meta, ds.session(ep.session_id))
+            result = reproduce(scene, state, ep, recorded.actions, twin_id=rec.id, hz=recorded.hz,
+                               times_ns=recorded.times_ns, station_id=t.station.id, asset_pins=pins)
+        except (ReproduceRefused, VerdictRefused, FileNotFoundError, OSError) as e:
+            typer.echo(str(e), err=True)
+            raise typer.Exit(1) from None
+        load = tuple(round(x, 2) for x in os.getloadavg())
+        body = {**result.to_dict(), "loadavg": list(load)}
+        emit(body, wants_json(ctx, as_json), result.text() + f"\nloadavg {load[0]} {load[1]} {load[2]}")
+        if not result.reproduced:
+            raise typer.Exit(1)
+
+    @grp.command("generate")
+    def generate_cmd(ctx: typer.Context,
+                     target: str = typer.Option("sim6", "--station", help="Twin the episodes are generated in."),
+                     demos: str = typer.Option(..., "--demos", help="Dataset revision id of the real demos."),
+                     count: int = typer.Option(50, "--count", help="How many episodes to generate."),
+                     seed: int = typer.Option(1, "--seed", help="First episode seed. Later episodes add 1."),
+                     steps: int = typer.Option(40, "--steps", help="Control steps per episode."),
+                     shift_joint: str = typer.Option(None, "--shift-joint", help="Joint to add --shift-rad to."),
+                     shift_rad: float = typer.Option(0.0, "--shift-rad", help="Radians added to --shift-joint."),
+                     out: Path = typer.Option(None, "--out", help="Directory for the session file: the raw session folder a rebuild reads (<home>/sessions). Any other folder is refused."),
+                     workspace: str = Workspace, as_json: bool = JsonOption) -> None:
+        """Generate sim episodes and ingest them when their action distribution matches the real demos.
+
+        Needs cotraining_data (L3). Exit 1 when the twin is too low, there are no real demos, or a joint's mean
+        or standard deviation is past the limit. Nothing is written in that case.
+        """
+        import os
+
+        from rplat.data.index import Index
+        from rplat.data.revision import Datasets
+        from rplat.schema import DatasetRevision
+        from rplat.station.snapshot import current_snapshot
+        from rplat.twin.fidelity import VerdictRefused
+        from rplat.twin.generate import GenerateRefused, GeneratorSettings, generate
+
+        t = _Twin(target, workspace)
+        scene, state = t.load()
+        ds = Datasets.from_platform(t.platform, index=Index(t.platform.home / "index"))
+        try:
+            rev = ds.meta.get(DatasetRevision, demos)
+        except KeyError:
+            typer.echo(f"no dataset revision {demos}", err=True)
+            raise typer.Exit(2) from None
+        if rev.workspace_id != t.workspace:
+            typer.echo(f"revision {demos} is in workspace {rev.workspace_id}, not {t.workspace}", err=True)
+            raise typer.Exit(1)
+        snap = current_snapshot(t.platform.meta, t.station)
+        if snap is None or not snap.digest:
+            typer.echo(f"station {target} has no snapshot: enroll it before generating data", err=True)
+            raise typer.Exit(1)
+        try:
+            rec = t.sync(require_level_assessment(scene, state))
+            if rec is None:
+                raise GenerateRefused("the twin has no record: its scene does not reach a level")
+            settings = GeneratorSettings(seed=seed, count=count, steps=steps, shift_joint=shift_joint, shift_rad=shift_rad)
+            out_dir = out or (t.platform.home / "sessions")
+            result = generate(ds, rev, scene, state, settings, twin_id=rec.id, out_dir=out_dir,
+                              station_id=t.station.id, snapshot_id=snap.id, snapshot_digest=snap.digest)
+        except (GenerateRefused, VerdictRefused, ValueError, OSError) as e:
+            typer.echo(str(e), err=True)
+            raise typer.Exit(1) from None
+        load = tuple(round(x, 2) for x in os.getloadavg())
+        rate = result.episodes_per_min
+        body = {**result.to_dict(), "loadavg": list(load)}
+        emit(body, wants_json(ctx, as_json),
+             f"generated {len(result.episode_ids)} episodes in {result.elapsed_s:.2f} s "
+             f"({rate:.1f} episodes/min) loadavg {load[0]} {load[1]} {load[2]}\n"
+             f"session {result.session_id}\nprovenance {result.provenance}")
+
     app.add_typer(grp, name="twin")
+
+
+def require_level_assessment(scene, state):
+    """The assessed twin, including one that has not reached a level. ``sync`` needs the assessment either way."""
+    from rplat.twin import fidelity as fid
+
+    return fid.assess(scene, state)

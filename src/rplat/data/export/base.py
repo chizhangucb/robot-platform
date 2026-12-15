@@ -553,6 +553,19 @@ def sweep_partials(parent: Path) -> list[Path]:
     return swept
 
 
+def _episode_manifest(ds: Datasets, index: int, episode: EpisodeData) -> dict[str, Any]:
+    """One exported episode, including the data source (real, sim, generated) and its provenance, so a reader of
+    the manifest can tell generated data from captured data without the index."""
+    try:
+        rec = ds.episode(episode.episode_id)
+    except KeyError as e:
+        raise ExportRefused([f"episode {episode.episode_id} is not in the index or the meta store"]) from e
+    return {"episode_index": index, "episode_id": episode.episode_id, "segment": episode.segment,
+            "session_id": episode.session_id, "frames": len(episode), "start_time_ns": int(episode.time_ns[0]),
+            "end_time_ns": int(episode.time_ns[-1]), "episode_source": rec.source,
+            "provenance": rec.rights.provenance}
+
+
 def run_export(ds: Datasets, revision: DatasetRevision, fmt: str, out: str | Path, writer: Writer, *,
                fps: int | None = None) -> Exported:
     """Gather (checked), write beside ``out``, settle, write the manifest, record the event, move into place.
@@ -587,9 +600,7 @@ def run_export(ds: Datasets, revision: DatasetRevision, fmt: str, out: str | Pat
             "control_source": "its own field, per arm, next to the takeover phase",
             "timing": f"frames are not resampled; an episode is split at gaps over {GAP_PERIODS} periods; "
                       "capture time of every frame is kept (time_ns)",
-            "episodes": [{"episode_index": k, "episode_id": e.episode_id, "segment": e.segment,
-                          "session_id": e.session_id, "frames": len(e), "start_time_ns": int(e.time_ns[0]),
-                          "end_time_ns": int(e.time_ns[-1])} for k, e in enumerate(data.episodes)],
+            "episodes": [_episode_manifest(ds, k, e) for k, e in enumerate(data.episodes)],
             "gaps": data.gaps, "source_episodes": source_ids,
             "sessions": sessions, "frames": data.frames,
             "allowed_exports_decision": snapshot, "permission_snapshot": {
