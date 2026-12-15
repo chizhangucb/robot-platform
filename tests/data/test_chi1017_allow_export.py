@@ -94,7 +94,7 @@ def test_the_grant_says_when_an_older_revision_must_be_revised_again(home, tmp_p
     code, out = run("data", "allow-export", eid, "lerobot")
     assert code == 0 and "run `rplat data revise` again" in out, out
     code, out = run("export", "lerobot", old.id, "--out", str(tmp_path / "old"), "--raw-dir", str(home))
-    assert code == 1 and "does not allow a lerobot export in the meta" in out, out
+    assert code == 1 and "does not allow a lerobot export in the meta" in out and "then revise again" in out, out
 
 
 def test_a_session_id_allows_every_episode_of_it(home):
@@ -124,6 +124,7 @@ def test_a_withdrawal_is_recorded_and_refuses_the_next_export(home, tmp_path):
     code, out = run("export", "lerobot", world.revise([{"step": "curate"}]).revision.id, "--out",
                     str(tmp_path / "no"), "--raw-dir", str(home))
     assert code == 1 and "does not allow a lerobot export in the index" in out and not (tmp_path / "no").exists()
+    assert "allows one with rplat data allow-export)" in out, out  # the index copy: no revise needed
     assert export(world, tmp_path, "g", fmt="gr00t")[0] == 0  # the other format still exports
 
 
