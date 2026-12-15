@@ -28,8 +28,12 @@ Data shape:
   refuses the history by name.
 - **Good.** A promotion with no baseline (the station's first, or one made when no clean checkpoint was left) is a
   starting point and counts as good; so does a promotion whose regression check passed, and a restored checkpoint.
-  A checkpoint with **any** recorded regression on this station is never a baseline or a restore target. The last
-  good checkpoint is the newest good row whose checkpoint has no recorded regression.
+  **Bad**, one definition everywhere: a checkpoint with **any** recorded regression on this station, whatever a
+  later verdict says (a pass recorded after one is incomplete). A bad checkpoint is never the runnable default, a
+  baseline, a restore target or promoted again; a check of a bad default restores from the recorded regression
+  without running trials. The last good checkpoint is the newest good row whose checkpoint is not bad. A promotion
+  is never its own baseline: its recorded baseline is the last good checkpoint other than itself (none: a starting
+  point).
 - **Eligible baseline** (``History.baseline_problem``, the one rule for every verdict, restore and baseline choice):
   the checkpoint of a good promotion before the checked one, with no recorded regression. A verdict of either
   outcome is decisive only if its baseline is eligible when it commits, read with the append (``append_check``, the
@@ -37,7 +41,9 @@ Data shape:
   naming the baseline, the reason added): no restore or exclusion follows from it, and a later check compares the
   checkpoint against an eligible baseline. A verdict that committed while its baseline was eligible stands.
 - **Restore** is its own ``rollback`` row (``comparison_id`` set) plus a ``promotion_restored`` event naming both
-  checkpoints, the check and the reason. It follows only from a decisive regression. The target is the compared
+  checkpoints, the check and the reason. It follows only from a decisive regression. A check whose regression was
+  already restored by another check of the same promotion writes ``restore_already_done`` (info), naming that
+  rollback row and check, never ``restore_refused``. The target is the compared
   baseline if it is still eligible, else the last good checkpoint before the regressed promotion, read under the lock. No clean target, or a target that cannot be
   verified, writes ``restore_refused`` (critical): the station then has no runnable default (``station_default``
   refuses, so does every session start without an explicit policy) until a person promotes a verified checkpoint.
@@ -79,6 +85,7 @@ DEFAULT_PAIRS, DEFAULT_SEED, DEFAULT_EPISODE_S = 10, 9000, 12.0
 CHECK_EVENT = "regression_check"
 RESTORE_EVENT = "promotion_restored"
 RESTORE_REFUSED_EVENT = "restore_refused"
+RESTORE_DONE_EVENT = "restore_already_done"
 _TRIES = 16
 
 
@@ -94,6 +101,14 @@ class PointerStale(RuntimeError):
     def __init__(self, record: Any, msg: str):
         self.record = record
         super().__init__(msg)
+
+
+class _AlreadyRestored(Exception):
+    """The checked promotion was already restored, by another check: its rollback row is ``row``."""
+
+    def __init__(self, row: Any):
+        self.row = row
+        super().__init__(row.id)
 
 
 class CheckRefused(PromotionRefused):
@@ -193,11 +208,16 @@ class History:
         return [e for e in self.checks if e.data.get("promotion_id") == promotion_id]
 
     def verdict(self, promotion_id: str) -> bool | None:
-        """The newest decisive regression verdict on ``promotion_id``: True regressed, False passed, None never
-        decided (an incomplete check decides nothing and never clears an earlier verdict)."""
-        found = [e.data.get("regressed") for e in self.checks_of(promotion_id)]
-        decisive = [v for v in found if v is not None]
-        return decisive[-1] if decisive else None
+        """The verdict on ``promotion_id``: True if any check recorded it regressed (a later pass never clears
+        one), else False if a check passed it, else None (never decided: an incomplete check decides nothing)."""
+        found = {e.data.get("regressed") for e in self.checks_of(promotion_id)}
+        return True if True in found else False if False in found else None
+
+    def regressions_of(self, checkpoint_id: str) -> list[Any]:
+        """The checks that recorded ``checkpoint_id`` regressed on this station, in sequence."""
+        of_row = {r.id: r.checkpoint_id for r in self.rows}
+        return [e for e in self.checks if e.data.get("regressed") is True and checkpoint_id in
+                (of_row.get(e.data.get("promotion_id")), e.data.get("checkpoint_id"))]
 
     def regressed_checkpoints(self) -> set[str]:
         """Every checkpoint with any recorded regression on this station (a later pass never clears one)."""
@@ -209,20 +229,24 @@ class History:
         return out
 
     def is_good(self, seq: int) -> bool:
+        """Row ``seq`` is good: its checkpoint has no recorded regression on this station, and it is a starting
+        point, a restore, or a promotion whose check passed."""
         row = self.rows[seq]
         v = self.verdict(row.id)
-        if v is True:
+        if v is True or row.checkpoint_id in self.regressed_checkpoints():
             return False
         starting_point = row.action == "promote" and row.previous_checkpoint_id is None
         return starting_point or row.action == "rollback" or v is False
 
-    def last_good(self, before: int | None = None) -> str | None:
+    def last_good(self, before: int | None = None, exclude: str | None = None) -> str | None:
         """The checkpoint of the newest good row before ``before`` (default: all rows) whose checkpoint has no
-        recorded regression: the only kind of baseline or restore target there is."""
+        recorded regression and is not ``exclude`` (a promotion is never its own baseline): the only kind of
+        baseline or restore target there is."""
         end = len(self.rows) if before is None else before
         bad = self.regressed_checkpoints()
         for seq in range(end - 1, -1, -1):
-            if self.is_good(seq) and self.rows[seq].checkpoint_id not in bad:
+            ck = self.rows[seq].checkpoint_id
+            if self.is_good(seq) and ck not in bad and ck != exclude:
                 return self.rows[seq].checkpoint_id
         return None
 
@@ -235,6 +259,8 @@ class History:
             return f"promotion {promotion_id} is not in the station's history"
         if not baseline:
             return f"no baseline is named for promotion {promotion_id}"
+        if baseline == self.rows[seq].checkpoint_id:
+            return f"the baseline {baseline} is the checked checkpoint itself"
         if baseline in self.regressed_checkpoints():
             return f"the baseline {baseline} has a recorded regression"
         if not any(self.rows[i].checkpoint_id == baseline and self.is_good(i) for i in range(seq)):
@@ -246,10 +272,10 @@ class History:
         cur = self.current
         if cur is None:
             return None, f"station {station_name} has no promoted checkpoint"
-        if self.verdict(cur.id) is True:
+        if cur.action == "promote" and cur.checkpoint_id in self.regressed_checkpoints():
             return None, (f"station {station_name}: its promoted checkpoint {cur.checkpoint_id} regressed and the "
                           "last good one could not be restored; promote a verified checkpoint")
-        if cur.action == "rollback" and cur.checkpoint_id in self.regressed_checkpoints():
+        if cur.checkpoint_id in self.regressed_checkpoints():
             return None, (f"station {station_name}: its restored checkpoint {cur.checkpoint_id} has a recorded "
                           "regression; promote a verified checkpoint")
         return cur.checkpoint_id, None
@@ -414,7 +440,11 @@ def promote(platform: Any, checkpoint_id: str, *, station: str = "sim6", member_
     def decide(h: History) -> tuple[str, str | None]:
         if h.current is not None and h.current.checkpoint_id == checkpoint_id:
             raise PromotionRefused(f"checkpoint {checkpoint_id} is already station {st.name}'s default")
-        return checkpoint_id, h.last_good()
+        found = h.regressions_of(checkpoint_id)
+        if found:
+            raise PromotionRefused(f"checkpoint {checkpoint_id} has a recorded regression on station {st.name} "
+                                   f"(check {found[-1].id}): it is never the default again")
+        return checkpoint_id, h.last_good(exclude=checkpoint_id)
 
     return _commit(platform, station=st, workspace_id=workspace_id, action="promote", member_id=member_id,
                    comparison_id=comparison_id, wiring=wiring, allow_fakes=allow_fakes, decide=decide)
@@ -522,6 +552,7 @@ class CheckResult:
     plan_id: str | None = None
     drop: float | None = None
     restored: Any = None  # the rollback Promotion, when restored
+    restored_by: Any = None  # the rollback Promotion another check wrote for the same regression
     restore_event: Any = None
     reasons: list[str] = field(default_factory=list)
     trials: list[Any] = field(default_factory=list)
@@ -535,6 +566,7 @@ class CheckResult:
                 "ci_diff": list(c.ci_diff) if c else None, "drop": self.drop,
                 "restored_promotion_id": self.restored.id if self.restored else None,
                 "restored_checkpoint_id": self.restored.checkpoint_id if self.restored else None,
+                "already_restored_promotion_id": self.restored_by.id if self.restored_by else None,
                 "restore_event_id": self.restore_event.id if self.restore_event else None,
                 "reasons": list(self.reasons)}
 
@@ -579,6 +611,13 @@ def _undecided(h: History, data: dict[str, Any]) -> dict[str, Any]:
     if d.get("regressed") is None:
         return d
     why = h.baseline_problem(d.get("baseline_id"), d.get("promotion_id"))
+    row = next((r for r in h.rows if r.id == d.get("promotion_id")), None)
+    earlier = h.regressions_of(row.checkpoint_id) if row is not None else []
+    if why is None and d["regressed"] is False and earlier:
+        d.update(regressed=None, reasons=[*(d.get("reasons") or []), (
+            f"checkpoint {row.checkpoint_id} already has a recorded regression on this station (check "
+            f"{earlier[-1].id}): a later pass never clears one, so this pass decides nothing")])
+        return d
     if why is not None:
         found = "regressed" if d["regressed"] else "passed"
         d.update(regressed=None, ineligible_baseline_id=d.get("baseline_id"), reasons=[
@@ -656,8 +695,8 @@ def check_regression(platform: Any, *, station: str = "sim6", member_id: str, wo
     if cur.action == "rollback":
         raise CheckRefused([f"station {st.name} runs restored checkpoint {cur.checkpoint_id}, its known good "
                             "baseline: nothing to check", *repaired])
-    if h.verdict(cur.id) is True:  # decided regressed and not restored (a run stopped after its verdict): restore
-        ev = [e for e in h.checks_of(cur.id) if e.data.get("regressed") is True][-1]
+    if cur.checkpoint_id in h.regressed_checkpoints():  # regressed, not restored (a run stopped after it): restore
+        ev = h.regressions_of(cur.checkpoint_id)[-1]
         res = CheckResult("regressed", st.id, cur.id, cur.checkpoint_id, ev.data.get("baseline_id") or
                           cur.previous_checkpoint_id, ev, reasons=[*ev.data.get("reasons", []),
                                                                    f"verdict {ev.id} was already recorded: restoring "
@@ -671,7 +710,7 @@ def check_regression(platform: Any, *, station: str = "sim6", member_id: str, wo
     if recorded is None:
         raise CheckRefused(f"promotion {cur.id} has no recorded baseline: it is the station's starting point")
     why_not = h.baseline_problem(recorded, cur.id)
-    baseline = recorded if why_not is None else h.last_good(before=len(h.rows) - 1)
+    baseline = recorded if why_not is None else h.last_good(before=len(h.rows) - 1, exclude=cur.checkpoint_id)
     if baseline is None:
         raise CheckRefused(f"promotion {cur.id}: its recorded baseline is no longer eligible ({why_not}), and no "
                            "earlier checkpoint on the station is clean: nothing to compare against")
@@ -740,6 +779,9 @@ def _restore(platform: Any, res: CheckResult, *, station: Any, workspace_id: str
     reason = "; ".join(res.reasons)
 
     def decide(h: History) -> tuple[str, str]:
+        seq = next((i for i, r in enumerate(h.rows) if r.id == res.promotion_id), None)
+        if seq is not None and seq + 1 < len(h.rows) and h.rows[seq + 1].action == "rollback":
+            raise _AlreadyRestored(h.rows[seq + 1])  # another check of the same promotion restored it first
         if h.current is None or h.current.id != res.promotion_id:
             raise PromotionRefused(f"station {station.name} moved on since the check (now "
                                    f"{h.current.id if h.current else None}): nothing restored")
@@ -747,7 +789,7 @@ def _restore(platform: Any, res: CheckResult, *, station: Any, workspace_id: str
             raise PromotionRefused(f"station {station.name}: checkpoint {res.checkpoint_id} has no decisive "
                                    "regression verdict: nothing restored")
         eligible = h.baseline_problem(res.baseline_id, res.promotion_id) is None
-        target = res.baseline_id if eligible else h.last_good(before=len(h.rows) - 1)
+        target = res.baseline_id if eligible else h.last_good(before=len(h.rows) - 1, exclude=res.checkpoint_id)
         if target is None or h.baseline_problem(target, res.promotion_id) is not None:
             raise PromotionRefused(f"station {station.name}: no clean checkpoint to restore (the baseline "
                                    f"{res.baseline_id} and every earlier one is regressed or was never good); "
@@ -761,6 +803,9 @@ def _restore(platform: Any, res: CheckResult, *, station: Any, workspace_id: str
     except PointerStale as e:  # the rollback row landed (station_default reads it); say the pointer is stale
         rec = e.record
         res.reasons.append(str(e))
+    except _AlreadyRestored as e:  # not a refusal: the station already runs the restored checkpoint
+        _already_restored(meta, res, e.row, station=station, workspace_id=workspace_id)
+        return
     except PromotionRefused as e:
         res.restore_event = meta.put(Event(workspace_id=workspace_id, station_id=station.id,
                                            type=RESTORE_REFUSED_EVENT, severity="critical", data={
@@ -780,3 +825,26 @@ def _restore(platform: Any, res: CheckResult, *, station: Any, workspace_id: str
         "baseline_id": res.baseline_id,
         "regressed_promotion_id": res.promotion_id, "restore_promotion_id": rec.id, "check_event_id": res.event.id,
         "comparison_id": res.comparison.id if res.comparison else None, "reason": reason, "recovered": False})
+
+
+def _already_restored(meta: Any, res: CheckResult, row: Any, *, station: Any, workspace_id: str) -> None:
+    """Record (info, once per check) that another check of the same promotion already restored it, naming that
+    check's rollback row and check event (None while its run has not logged it yet)."""
+    from rplat.schema import Event, derived_id
+    from rplat.store.integrity import StaleVersion
+
+    done = meta.try_get(Event, restore_event_id(workspace_id, row.id))
+    other = done.data.get("check_event_id") if done is not None else None
+    res.restored_by = row
+    eid = derived_id("ev", workspace_id, res.event.id, RESTORE_DONE_EVENT)
+    ev = Event(id=eid, workspace_id=workspace_id, station_id=station.id, type=RESTORE_DONE_EVENT, severity="info",
+               data={"promotion_id": res.promotion_id, "regressed_checkpoint_id": res.checkpoint_id,
+                     "check_event_id": res.event.id, "restore_promotion_id": row.id,
+                     "restored_checkpoint_id": row.checkpoint_id, "restored_by_check_event_id": other,
+                     "restore_event_id": done.id if done is not None else None})
+    try:
+        res.restore_event = meta.put_if_unmoved(ev, {(Event.record_kind(), eid): None})
+    except StaleVersion:
+        res.restore_event = meta.get(Event, eid)
+    res.reasons.append(f"already restored: {row.checkpoint_id} as {row.id}, by check {other or '(not logged yet)'}; "
+                       "nothing more to do")

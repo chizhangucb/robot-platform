@@ -318,7 +318,8 @@ def register(app: typer.Typer) -> None:
                         settings: Path = SettingsOption, workspace: str = WorkspaceOption,
                         as_json: bool = JsonOption) -> None:
         """Compare the promoted checkpoint with its recorded baseline on the station; restore the baseline if it
-        regressed. Exit 0 passed, 3 regressed and restored, 1 incomplete or restore refused, 2 refused."""
+        regressed. Exit 0 passed, 3 regressed and restored (by this check or another), 1 incomplete or restore
+        refused, 2 refused."""
         import time
 
         from rplat.improve.promote import CheckRefused, PromotionRefused, RegressionRule, check_regression
@@ -340,11 +341,14 @@ def register(app: typer.Typer) -> None:
                  f"  {secs:.1f} s ({load_before} before, {load_after} after)"]
         if res.restored is not None:
             lines.append(f"  RESTORED {res.restored.checkpoint_id} as {res.restored.id} (logged {res.restore_event.id})")
+        elif res.restored_by is not None:
+            lines.append(f"  ALREADY RESTORED {res.restored_by.checkpoint_id} as {res.restored_by.id} by another check "
+                         f"(logged {res.restore_event.id})")
         elif res.restore_event is not None:
             lines.append(f"  RESTORE REFUSED (logged {res.restore_event.id})")
         emit(d, wants_json(ctx, as_json), "\n".join(lines))
         if res.status == "regressed":
-            raise typer.Exit(3 if res.restored is not None else 1)
+            raise typer.Exit(3 if res.restored is not None or res.restored_by is not None else 1)
         if res.status != "passed":
             raise typer.Exit(1)
 

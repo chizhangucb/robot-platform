@@ -14,8 +14,8 @@ import test_review_a11_r1 as r1
 from test_review_a11_r1 import RULE, _check_c, _Platform, _verdict, _Wiring
 
 from rplat.improve.checkpoint import CheckpointRefused
-from rplat.improve.promote import (RESTORE_EVENT, RESTORE_REFUSED_EVENT, append_check, check_regression, history,
-                                   reconcile, station_default)
+from rplat.improve.promote import (RESTORE_EVENT, RESTORE_REFUSED_EVENT, CheckRefused, PromotionRefused, append_check,
+                                   check_regression, history, promote, reconcile, station_default)
 from rplat.schema import Event, Station, new_id
 
 
@@ -151,3 +151,133 @@ def test_every_verdict_writer_holds_the_rule(abc, regressed, baseline):
         "reasons": ["x"]})
     assert ev.data["regressed"] is None and ev.data["ineligible_baseline_id"] == base
     assert rc.checkpoint_id not in history(meta, ws, sta.id).regressed_checkpoints()
+
+
+# ---------------------------------------------------------------- round 2 live lane, same class
+
+
+def test_any_recorded_regression_is_bad_whatever_a_later_verdict_says(abc, monkeypatch):
+    """Lane 1 (s_conflict.sh): a strict check records C regressed and is killed before its rollback row; a lenient
+    check that started meanwhile then records a pass. C is still bad: not runnable as the default, not good, and the
+    next check restores from the recorded regression without running trials again."""
+    import rplat.improve.promote as mod
+
+    class Killed(BaseException):
+        pass
+
+    meta, ws, sta, (ra, rb, rc), task = abc
+    real = mod._restore
+    monkeypatch.setattr(mod, "_restore", lambda *a, **k: (_ for _ in ()).throw(Killed()))
+    killed = []
+
+    def strict_check_lands():
+        try:
+            _check_c(meta, ws, sta, task, monkeypatch, during=None, baseline_only=True)
+        except Killed:
+            killed.append(1)
+
+    lenient = _check_c(meta, ws, sta, task, monkeypatch, during=strict_check_lands, baseline_only=False)
+    assert killed and lenient.status == "incomplete" and lenient.restored is None
+    assert any("never clears" in r for r in lenient.reasons)
+    h = history(meta, ws, sta.id)
+    assert h.verdict(rc.id) is True and not h.is_good(2) and rc.checkpoint_id in h.regressed_checkpoints()
+    with pytest.raises(PromotionRefused, match="regressed and the last good one could not be restored"):
+        station_default(meta, ws, sta.id)
+    monkeypatch.setattr(mod, "_restore", real)
+    res = check_regression(_Platform(meta), member_id=new_id("mem"), workspace_id=ws, rule=RULE, wiring=_Wiring(),
+                           allow_fakes=True, runner=_no_trials)
+    assert res.status == "regressed" and res.restored.checkpoint_id == rb.checkpoint_id
+    assert station_default(meta, ws, sta.id) == rb.checkpoint_id
+
+
+def test_a_pass_appended_after_a_regression_never_clears_it(abc):
+    meta, ws, sta, (ra, rb, rc), task = abc
+    _verdict(meta, ws, sta, rc, True)
+    ev = _verdict(meta, ws, sta, rc, False)
+    assert ev.data["regressed"] is None
+    h = history(meta, ws, sta.id)
+    assert h.verdict(rc.id) is True and not h.is_good(2)
+    with pytest.raises(PromotionRefused, match="could not be restored"):
+        station_default(meta, ws, sta.id)
+
+
+def test_a_checkpoint_with_a_recorded_regression_is_never_promoted_again(abc):
+    meta, ws, sta, (ra, rb, rc), task = abc
+    _verdict(meta, ws, sta, rb, True)
+    with pytest.raises(PromotionRefused, match=f"{rb.checkpoint_id} has a recorded regression"):
+        promote(_Platform(meta), rb.checkpoint_id, member_id=new_id("mem"), workspace_id=ws, wiring=_Wiring(),
+                allow_fakes=True)
+    assert len(history(meta, ws, sta.id).rows) == 3
+
+
+def test_a_promotion_is_never_its_own_baseline_and_its_check_never_crashes(abc, monkeypatch):
+    """Lane 2: re-promoting A after an unchecked C recorded A as its own baseline, and the check crashed ("a
+    contender is listed twice"). The baseline is the previous eligible checkpoint other than itself (B here)."""
+    meta, ws, sta, (ra, rb, rc), task = abc
+    rec = promote(_Platform(meta), ra.checkpoint_id, member_id=new_id("mem"), workspace_id=ws, wiring=_Wiring(),
+                  allow_fakes=True)
+    assert rec.previous_checkpoint_id == rb.checkpoint_id != ra.checkpoint_id
+    res = _check_c(meta, ws, sta, task, monkeypatch, during=None, baseline_only=False)
+    assert res.status == "passed" and res.baseline_id == rb.checkpoint_id
+
+
+def test_a_promotion_with_no_other_eligible_checkpoint_is_a_starting_point_not_its_own_baseline(abc, monkeypatch):
+    meta, ws, sta, (ra, rb, rc), task = abc
+    _verdict(meta, ws, sta, rb, True)  # B bad, C unchecked: only A is clean
+    rec = promote(_Platform(meta), ra.checkpoint_id, member_id=new_id("mem"), workspace_id=ws, wiring=_Wiring(),
+                  allow_fakes=True)
+    assert rec.previous_checkpoint_id is None
+    with pytest.raises(CheckRefused, match="starting point"):
+        _check_c(meta, ws, sta, task, monkeypatch, during=None, baseline_only=False)
+
+
+def test_a_check_whose_baseline_is_the_checked_checkpoint_decides_nothing(abc):
+    meta, ws, sta, (ra, rb, rc), task = abc
+    ev = append_check(meta, workspace_id=ws, station_id=sta.id, data={
+        "promotion_id": rc.id, "checkpoint_id": rc.checkpoint_id, "baseline_id": rc.checkpoint_id, "regressed": True,
+        "reasons": ["x"]})
+    assert ev.data["regressed"] is None and "itself" in ev.data["reasons"][-1]
+
+
+def test_the_losing_check_of_two_says_the_other_one_restored_and_is_not_critical(abc, monkeypatch):
+    """Lane 3: two checks of C at once both find it regressed. The one that restores second must not write a
+    critical restore_refused: it records that the other check already restored it, naming both."""
+    meta, ws, sta, (ra, rb, rc), task = abc
+    other = []
+    first = _check_c(meta, ws, sta, task, monkeypatch, baseline_only=True,
+                     during=lambda: other.append(_check_c(meta, ws, sta, task, monkeypatch, during=None,
+                                                          baseline_only=True)))
+    (winner,) = other
+    assert winner.restored is not None and first.restored is None
+    assert meta.find(Event, type=RESTORE_REFUSED_EVENT) == []
+    assert first.restored_by.id == winner.restored.id
+    ev = first.restore_event
+    assert ev.type == "restore_already_done" and ev.severity == "info"
+    assert ev.data["restore_promotion_id"] == winner.restored.id
+    assert ev.data["restored_by_check_event_id"] == winner.event.id and ev.data["check_event_id"] == first.event.id
+    assert first.to_dict()["already_restored_promotion_id"] == winner.restored.id
+    assert station_default(meta, ws, sta.id) == rb.checkpoint_id
+
+
+# ---------------------------------------------------------------- money settings: quoted plain digits only
+
+
+@pytest.mark.parametrize("text", ["total_cap: 20:00", "total_cap: 017", "total_cap: 0x14", "total_cap: 1_000",
+                                  "total_cap: 20", "total_cap: 20.5", "ask_above: 3"])
+def test_an_unquoted_yaml_number_is_refused_by_name(tmp_path, text):
+    from rplat.improve.ledger import SpendPolicy
+
+    (tmp_path / "improve.yaml").write_text(f"spend: {{{text}}}\n")
+    pol = SpendPolicy.load(tmp_path)
+    key = text.split(":")[0]
+    assert any(f"spend.{key}" in p and "quoted string" in p for p in pol.problems), pol.problems
+    assert pol.paid_problems()
+
+
+@pytest.mark.parametrize("v", [" 7", "7 ", "\t1", "1\n", " 1", "1 ", "\x1c5", "5\x00", " 5"])
+def test_money_with_anything_around_the_digits_is_refused(v):
+    from rplat.improve.ledger import SpendPolicy, money
+
+    with pytest.raises(ValueError):
+        money(v, "x")
+    assert SpendPolicy.from_dict({"total_cap": v}, "t").problems

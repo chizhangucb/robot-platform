@@ -30,12 +30,12 @@ def meta(request, tmp_path):
 # ---------------------------------------------------------------- money and settings, fail closed
 
 
-@pytest.mark.parametrize("v,want", [("12.50", "12.50"), (5, "5.00"), ("0", "0.00"), (" 7 ", "7.00")])
+@pytest.mark.parametrize("v,want", [("12.50", "12.50"), (5, "5.00"), ("0", "0.00"), ("007", "7.00")])
 def test_money_is_exact_whole_cents(v, want):
     assert money(v, "x") == Decimal(want)
 
 
-@pytest.mark.parametrize("v", [12.5, 0.1, True, None, "", "  ", "NaN", "nan", "Infinity", "-1", -3, "1.005", "abc",
+@pytest.mark.parametrize("v", [12.5, 0.1, True, None, "", "  ", " 7 ", "NaN", "nan", "Infinity", "-1", -3, "1.005", "abc",
                                [1], "1e9"])
 def test_money_refuses_floats_blank_nan_negative_and_fractions_of_a_cent(v):
     with pytest.raises(ValueError):
@@ -80,7 +80,7 @@ def test_a_settings_file_that_does_not_parse_refuses_paid_jobs(tmp_path, text):
 
 
 def test_settings_file_sets_cap_and_threshold(tmp_path):
-    (tmp_path / "improve.yaml").write_text('spend: {total_cap: "20.00", ask_above: 3}\n')
+    (tmp_path / "improve.yaml").write_text('spend: {total_cap: "20.00", ask_above: "3"}\n')
     pol = SpendPolicy.load(tmp_path)
     assert (pol.total_cap, pol.ask_above, pol.problems) == (Decimal("20.00"), Decimal("3.00"), ())
 

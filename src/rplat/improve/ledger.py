@@ -6,7 +6,7 @@ Data shape:
 
       spend:
         currency: USD        # one currency per ledger
-        total_cap: "50.00"   # money: a string or a whole number, never a float
+        total_cap: "50.00"   # money: a quoted string of plain digits, never a YAML number
         ask_above: "5.00"    # a job estimated above this needs a person's yes
 
   No file or no ``total_cap``: the cap is 0, so no paid job runs until a cap is set. No ``ask_above``: $5.00 (Chi's
@@ -91,9 +91,10 @@ class ApprovalRefused(PermissionError):
 
 def money(v: Any, what: str) -> Decimal:
     """``v`` as exact money in whole cents. A plain decimal string (ASCII digits, at most two decimals: ``"12.50"``,
-    ``"7"``) or a whole number only: a float, bool, blank, sign, exponent, underscore, non-ASCII digit, NaN,
-    infinity, a negative amount, more than two decimals or more than ``MAX_MONEY`` is refused with ``what`` named.
-    Every refusal is a ``ValueError``, never an arithmetic error."""
+    ``"7"``, nothing around them) or a whole number only: a float, bool, blank, whitespace or control character,
+    sign, exponent, underscore, non-ASCII digit, NaN, infinity, a negative amount, more than two decimals or more
+    than ``MAX_MONEY`` is refused with ``what`` named. Every refusal is a ``ValueError``, never an arithmetic error.
+    Money settings take strings only (``SpendPolicy.from_dict``)."""
     if isinstance(v, bool) or v is None or isinstance(v, float):
         raise ValueError(f"{what} must be money written as a string such as \"12.50\" or a whole number, got {v!r}")
     if isinstance(v, Decimal):
@@ -105,8 +106,8 @@ def money(v: Any, what: str) -> Decimal:
             raise ValueError(f"{what} {v!r} is above {MAX_MONEY}")
         d = Decimal(v)
     elif isinstance(v, str):
-        s = v.strip()
-        if not s:
+        s = v  # never stripped: anything around the digits is refused, not trimmed
+        if not s.strip():
             raise ValueError(f"{what} is blank")
         if s.lstrip("+-").lower() in ("nan", "snan", "inf", "infinity"):
             raise ValueError(f"{what} {v!r} is not a finite amount")
@@ -183,6 +184,11 @@ class SpendPolicy:
         for k, default in (("total_cap", DEFAULT_TOTAL_CAP), ("ask_above", DEFAULT_ASK_ABOVE)):
             if k not in d:
                 vals[k] = default
+                continue
+            if not isinstance(d[k], str):  # YAML reads 20:00, 017, 0x14 and 1_000 as numbers: never guess
+                vals[k] = None
+                problems.append(f"{source}: spend.{k} must be a quoted string of plain digits such as \"20.00\", "
+                                f"got the YAML {type(d[k]).__name__} {d[k]!r}")
                 continue
             try:
                 vals[k] = money(d[k], f"{source}: spend.{k}")
