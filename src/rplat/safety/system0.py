@@ -682,8 +682,9 @@ class System0:
     def _leader_io(self, trips: int, why: str, io: Callable[..., Any], *args: Any) -> Any:
         """One leader read or write, under ``_leader_lock`` (one leader call at a time) and never under ``_lock``:
         ``hold`` takes that lock, so a leader stuck in its I/O would delay every stop. A stop since the gate
-        (``trips``, read lock free as the latch is set) refuses it before it starts; any failure holds the whole
-        station, the arm too. Caller holds ``_leader_lock`` and not ``_lock``."""
+        (``trips``, read lock free as the latch is set) refuses it before it starts; a stop after that check finds it
+        in flight, as for the arm's write. Any failure holds the whole station, the arm too. Caller holds
+        ``_leader_lock`` and not ``_lock``."""
         if self.latch.trips != trips:
             with self._lock:
                 self._refuse()
