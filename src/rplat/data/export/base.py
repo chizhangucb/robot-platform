@@ -39,6 +39,11 @@ Rules, all fail closed:
 - The action is the **applied** action (ADR 0008), read through the view. A step with no applied action refuses
   its episode (named, with the reason) and so the job. The applied-action spec (names, space, reference) is in
   the manifest.
+- An export has one rate (``--fps``, else the revision's main recorded rate), and frames are not resampled. Before
+  anything is written, every episode not recorded at that rate is refused by name with both rates, and a revision
+  that mixes rates says so: an episode's recorded rate is what its control-step streams state (``nominal_hz``,
+  every arm states one and they agree; none means refused) and its control steps must be stamped at it. Without
+  this, a 30 Hz episode in a 50 Hz export had a "gap" at every step and came out as one-frame episodes.
 - Time is never squashed. Frames the view drops (pause, sync, blend, rewind) leave real gaps. An episode is
   **split at every gap longer than 1.5 periods into separate exported episodes**, each starting at frame 0, and the
   mapping (source episode, segment, time range) is recorded in the manifest and in the side table. A recording
@@ -54,6 +59,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import time
@@ -328,13 +334,79 @@ def _episode_data(view: TrainingView, ep: Any, task: str, arms: tuple[str, ...],
                        phase, source, step)
 
 
-def _infer_fps(episodes: Sequence[EpisodeData], fps: int | None) -> int:
-    """The export rate: the recorded rate (median step over all episodes), or ``fps`` if it is that rate within
-    the tolerance. Frames are not resampled, so another rate is refused."""
+def _pooled_rate(episodes: Sequence[EpisodeData]) -> float:
+    """The median step rate over the trainable frames of all episodes."""
     dts = [np.diff(e.time_ns) for e in episodes if len(e) > 1]
     if not dts:
         raise ExportRefused(["no episode has two trainable frames, so there is no frame rate to export"])
-    rate = 1e9 / float(np.median(np.concatenate(dts)))
+    return 1e9 / float(np.median(np.concatenate(dts)))
+
+
+def _check_fps(fps: Any) -> None:
+    """A rate given by the caller must be a whole number above 0 (``0`` never means "the recorded rate")."""
+    if fps is not None and (isinstance(fps, bool) or not isinstance(fps, (int, np.integer)) or fps < 1):
+        raise ExportRefused([f"export rate {fps!r} is not a whole number of frames per second above 0"])
+
+
+def _off(rate: float, want: int) -> bool:
+    return not (math.isfinite(rate) and abs(rate - want) / want <= FPS_TOLERANCE)
+
+
+def rate_problems(ds: Datasets, view: TrainingView, episodes: Sequence[Any], want: int, *,
+                  declared: bool) -> list[str]:
+    """Every episode not recorded at the export rate ``want``, by name with both rates. An episode's recorded rate
+    is what its control-step streams state (``nominal_hz``: every arm states one and they agree), and its control
+    steps must be stamped at that rate (median step over all its control steps, trainable or not). Frames are not
+    resampled, so an episode at another rate cannot be one of the export's: at a higher export rate every one of
+    its steps is a gap and it would be cut into one-frame episodes. ``declared``: ``want`` came from ``--fps``."""
+    out: list[str] = []
+    rates: dict[float, int] = {}
+    how = "given by --fps" if declared else "the revision's main recorded rate"
+    for ep in episodes:
+        who = _who(ds, ep.id)
+        stated: set[float] = set()
+        steps: list[np.ndarray] = []
+        why: str | None = None
+        for role, (arm, lo, hi, _) in sorted(view.source.arrays(ep).items()):
+            hz = arm.nominal_hz
+            if hz is None or not math.isfinite(hz) or hz <= 0:
+                why = why or (f"{who}: arm {role} states no recording rate (its control steps have no nominal_hz), "
+                              "so whether it was recorded at the export rate cannot be told")
+            else:
+                stated.add(float(hz))
+            if hi - lo > 1:
+                steps.append(np.diff(arm.t[lo:hi]))
+        if why is None and len(stated) > 1:
+            why = f"{who}: its arms state different rates ({', '.join(f'{h:g} Hz' for h in sorted(stated))})"
+        if why is not None:
+            out.append(why)
+            continue
+        hz = stated.pop() if stated else None
+        if hz is None:
+            out.append(f"{who} has no arm to read a recording rate from")
+            continue
+        rates[round(hz, 3)] = rates.get(round(hz, 3), 0) + 1
+        med = float(np.median(np.concatenate(steps))) if steps else None
+        measured = 1e9 / med if med else None
+        if measured is not None and abs(measured - hz) / hz > FPS_TOLERANCE:
+            out.append(f"{who} states {hz:g} Hz but its control steps are stamped at {measured:.2f} Hz, so its "
+                       f"recorded rate is not known (the export rate is {want} Hz, {how})")
+        elif _off(hz, want) or (measured is not None and _off(measured, want)):
+            seen = f" (stamped at {measured:.2f} Hz)" if measured is not None else ""
+            out.append(f"{who} was recorded at {hz:g} Hz{seen}, the export rate is {want} Hz ({how})")
+    if out and len(rates) > 1:
+        mix = "; ".join(f"{h:g} Hz: {n} episode{'s' if n != 1 else ''}" for h, n in sorted(rates.items()))
+        out.insert(0, f"revision mixes recording rates ({mix}) and an export has one rate")
+    if out:
+        out.append("frames are not resampled on export (a derivation of its own, ADR 0008): derive a revision whose "
+                   "episodes were all recorded at one rate, and export it at that rate")
+    return out
+
+
+def _infer_fps(episodes: Sequence[EpisodeData], fps: int | None) -> int:
+    """The export rate: the recorded rate (median step over all episodes), or ``fps`` if it is that rate within
+    the tolerance. Frames are not resampled, so another rate is refused."""
+    rate = _pooled_rate(episodes)
     want = fps or max(1, round(rate))
     if abs(rate - want) / want > FPS_TOLERANCE:
         raise ExportRefused([f"the recordings run at {rate:.1f} Hz, not {want} Hz: frames are not resampled on "
@@ -393,6 +465,7 @@ def gather(ds: Datasets, revision: DatasetRevision, fmt: str, *, fps: int | None
            on_episode: Callable[[str], None] | None = None) -> ExportData:
     """Read the revision's train view into arrays. Everything is checked first and again as it is read; any
     refusal is an ``ExportRefused`` for the whole job."""
+    _check_fps(fps)
     ds.refresh()
     try:
         view = training_view(ds, revision)  # check_revision runs here, always
@@ -435,6 +508,10 @@ def gather(ds: Datasets, revision: DatasetRevision, fmt: str, *, fps: int | None
         if on_episode:
             on_episode(ep.id)
         whole.append(_episode_data(view, ep, task, arms, names))
+    problems = rate_problems(ds, view, view.episodes, fps or max(1, round(_pooled_rate(whole))),
+                             declared=fps is not None)
+    if problems:  # one rate per export: an episode at another would be cut at every step (CHI-1014)
+        raise ExportRefused(problems)
     rate = _infer_fps(whole, fps)
     gaps: list[dict[str, Any]] = []
     data = [piece for e in whole for piece in split_at_gaps(e, rate, gaps, _who(ds, e.episode_id),
