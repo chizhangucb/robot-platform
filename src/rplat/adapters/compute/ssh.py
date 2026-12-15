@@ -161,13 +161,15 @@ _GROUPS = ("python3 -c 'import os, sys\n"
            "    except OSError:\n"
            "        pass\n"
            "sys.exit(0 if hit else 1)'")
-#: Shell lines, run in a job dir: ``alive`` is 1 while the supervisor runs (or, before ``sup.pid`` exists, its
-#: launcher), 2 while it is gone but process group ``sup.pid`` or ``child.pid`` still has a member (a command
-#: starting or running without its supervisor), else 0. ``exit.json`` (the supervisor's own final record, written
-#: once the command's group is gone) is 0.
+#: Shell lines, run in a job dir: ``alive`` is 1 while the launching shell or the supervisor runs, 2 while both are
+#: gone but process group ``sup.pid`` or ``child.pid`` still has a member (a command starting or running without
+#: its supervisor), else 0. ``exit.json`` (the supervisor's own final record, written once the command's group is
+#: gone) is 0. The launching shell is checked first: it writes ``sup.pid`` before it exits, so once it is seen gone,
+#: ``sup.pid`` read next is there or never will be (checked the other way round, a launch finishing between the two
+#: reads looked stopped).
 _ALIVE = ('alive=0\nif [ -f exit.json ]; then alive=0\n'
+          'elif [ -f launch.pid ] && kill -0 "$(cat launch.pid)" 2>/dev/null; then alive=1\n'
           'elif [ -f sup.pid ] && kill -0 "$(cat sup.pid)" 2>/dev/null; then alive=1\n'
-          'elif [ ! -f sup.pid ] && [ -f launch.pid ] && kill -0 "$(cat launch.pid)" 2>/dev/null; then alive=1\n'
           f'elif {_GROUPS} 0 sup.pid child.pid 2>/dev/null; then alive=2\n'
           'fi\n')
 #: Shell lines, run in a job dir: ask the supervisor to stop (``cancel``: a command not yet exec'd never runs). With
@@ -269,7 +271,7 @@ class SSHCompute(Compute):
         # directory fails when status already marked the job never started.
         sup = ('L=$1; shift; while [ ! -f sup.pid ]; do kill -0 "$L" 2>/dev/null || [ -f sup.pid ] || exit 0; '
                'sleep 0.01; done; exec python3 sup.py "$@"')
-        script = (f"umask 077\nmkdir -p {self._base()}\nmkdir {hidden}\ncd {hidden}\necho $$ > launch.pid\n"
+        script = (f"umask 077\nmkdir -p {self._base()}\nmkdir {hidden}\ncd {hidden}\necho $$ > .launch\nmv -f .launch launch.pid\n"
                   f"mkdir checkpoints\ntar -xf -\nmv {hidden} {d}\ncd {d}\n"
                   f"nohup sh -c {shlex.quote(sup)} rplat-sup $$ \"$PWD\" {rest} >/dev/null 2>&1 </dev/null &\n"
                   "echo $! > .launched\nmv -f .launched sup.pid\n")
@@ -303,10 +305,11 @@ class SSHCompute(Compute):
         never = (f"if [ ! -d {d} ]; then\n"
                  f"  if mkdir -p {self._base()} && mkdir {h} 2>/dev/null; then : > {h}/void; fi\n"
                  f"  if [ ! -d {d} ]; then\n"
-                 f"    if [ -f {h}/void ]; then echo NEVER; exit 0; fi\n"
-                 f"    if [ -f {h}/launch.pid ] && ! kill -0 \"$(cat {h}/launch.pid)\" 2>/dev/null; then echo NEVER; "
-                 "exit 0; fi\n"
-                 "    echo LAUNCHING; exit 0\n  fi\nfi\n")
+                 f"    if [ -f {h}/void ] && [ ! -d {d} ]; then echo NEVER; exit 0; fi\n"
+                 f"    lp=$(cat {h}/launch.pid 2>/dev/null || true)\n"
+                 f"    if [ -n \"$lp\" ] && ! kill -0 \"$lp\" 2>/dev/null && [ ! -d {d} ]; then echo NEVER; exit 0; fi\n"
+                 f"    if [ ! -d {d} ]; then echo LAUNCHING; exit 0; fi\n"
+                 "  fi\nfi\n")
         out = self._call(f"{never}cd {d}\n{_ALIVE}if [ -f exit.json ]; then echo EXIT; cat exit.json; "
                          "elif [ $alive = 1 ]; then echo RUNNING; elif [ $alive = 2 ]; then echo ORPHAN; "
                          "else echo GONE; fi\n", what="status").decode(errors="replace")

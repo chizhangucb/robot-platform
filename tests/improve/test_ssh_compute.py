@@ -472,7 +472,7 @@ def test_a_status_read_while_the_launch_is_under_way_never_marks_it_never_starte
     import threading
 
     def slow_launch(script, stdin=b""):
-        return loop(re.sub(r"\nmv (\S+) ", r"\nsleep 1.5\nmv \1 ", script, count=1), stdin)
+        return loop(re.sub(r"\nmv (\S+/\.ssh-\S+) ", r"\nsleep 1.5\nmv \1 ", script, count=1), stdin)
 
     c = SSHCompute(host="box", base=str(tmp_path / "box"), run=slow_launch)
     out = {}
@@ -487,7 +487,8 @@ def test_a_status_read_while_the_launch_is_under_way_never_marks_it_never_starte
     reader._jobs[jid] = job(["true"])
     seen = set()
     while t.is_alive() and time.monotonic() < end:
-        seen.add(reader.status(jid).state)
+        _s = reader.status(jid)
+        seen.add(_s.state if _s.state == "running" else (_s.state, _s.detail))
         time.sleep(0.05)
     t.join(10)
     assert out["jid"] == jid and seen == {"running"}, seen
