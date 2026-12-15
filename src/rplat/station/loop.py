@@ -95,24 +95,23 @@ MAX_SPIN_NS = 15_000_000  # and at most this long, however late the OS wakes us
 
 class _FrozenHeap:
     """For an episode, everything alive before it is left out of the garbage collector's walks (``gc.freeze``). A
-    full collection holds the interpreter lock, so it holds the stop thread too: in a long run it walked the whole
-    heap (12.8 ms inside an armed episode of a 20 episode `rplat collect`, 43 to 146 ms in the test suite's process)
-    and a stop that came then waited for it. Frozen, a collection walks only what this episode made.
+    collection is one C call that holds the interpreter lock for its whole walk, so the stop thread cannot latch until
+    it ends: a full collection of a large heap is tens of milliseconds (12.8 ms inside an armed episode of a 20
+    episode ``rplat collect``, 186 to 213 ms in CI's test process). Frozen, a collection walks only what this episode
+    made.
 
-    Entering thaws what an earlier episode froze and freezes everything again, before the stop handler is in place
-    and before anything is armed. No collection here: both steps only move lists (no walk of the heap), while a
-    collection of a large heap holds the interpreter lock for its whole walk (190 ms on CI) and a stop that came then
-    waited for it. Garbage frozen with the rest waits for the first collection after the episode. No count to get
-    wrong: an interrupt anywhere in here, or an exit that never ran, leaves at worst a heap frozen until the next
-    episode thaws it. One episode at a time per process (a second loop running at once in the same process would
-    have its heap thawed by this one)."""
+    Entering only freezes (it moves lists, no walk). Leaving thaws and collects, after the stop handler is put back
+    and System 0 has disarmed: a stop that comes during that collection waits for it, with nothing armed. Without it
+    every episode froze the last one's garbage again and cycles piled up (CI ran out of memory). No count to get
+    wrong: an interrupt anywhere here leaves at worst a heap frozen until the next episode ends. One episode at a time
+    per process (a second loop running at once in the same process would have its heap thawed by this one)."""
 
     def __enter__(self) -> None:
-        gc.unfreeze()
         gc.freeze()
 
     def __exit__(self, *exc: Any) -> bool:
         gc.unfreeze()
+        gc.collect()
         return False
 
 

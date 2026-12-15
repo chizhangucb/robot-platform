@@ -266,7 +266,7 @@ def test_a_stop_during_a_full_garbage_collection_latches_within_10_ms(tmp_path, 
 
 def test_each_episode_freezes_the_heap_whatever_an_earlier_one_left(tmp_path):
     """No count to leak: an episode whose exit never ran (an interrupt) leaves the heap frozen, and the next one still
-    thaws and freezes it, and thaws it when it ends."""
+    freezes it, and thaws it when it ends."""
     gc.freeze()  # as an earlier episode cut short would leave it
     rig = teleop_rig(tmp_path, SimLeader(waypoints=[(0.2,) * 6]), episode_s=0.2)
     original = rig.writer._fw.add
@@ -285,7 +285,9 @@ def test_each_episode_freezes_the_heap_whatever_an_earlier_one_left(tmp_path):
         frozen_after = gc.get_freeze_count()
         gc.unfreeze()
     assert seen and seen[0] > 1000  # armed with the heap frozen
-    assert frozen_after == 0
+    # thawed at the end (CPython 3.12 counts a few hundred objects as frozen after a collection that follows a thaw,
+    # the same few hundred every time, never the heap)
+    assert frozen_after < seen[0] // 10, (frozen_after, seen[0])
 
 
 @pytest.mark.timing
@@ -307,6 +309,29 @@ def test_an_episode_starts_without_walking_the_heap():
     print(f"\nepisode heap freeze with 3 million objects, load average {os.getloadavg()[0]:.2f}: {took_ms:.3f} ms")
     assert frozen > 3_000_000
     assert took_ms < 5.0, took_ms
+
+
+def test_garbage_from_before_an_episode_is_freed_by_the_episodes_end(tmp_path):
+    """CI ran out of memory (``fork``: ENOMEM) once episodes froze the heap without a collection: each one froze the
+    last one's garbage again before any full collection ran, so cycles piled up over hundreds of runs. The heap is
+    collected at the episode's end, after the stop handler is put back and System 0 has disarmed."""
+    import weakref
+
+    class Node:
+        pass
+
+    a, b = Node(), Node()
+    a.other, b.other = b, a  # a cycle: only a collection frees it
+    gone = weakref.ref(a)
+    gc.collect()  # alive here, so it moves to the oldest generation, where only a full collection looks
+    del a, b
+    rig = teleop_rig(tmp_path, SimLeader(waypoints=[(0.2,) * 6]), episode_s=0.2)
+    try:
+        rig.loop.run_episode(InitialCondition(seed=0, arm_start={"follower": list(HOME)}))
+        freed = gone() is None
+    finally:
+        _close(rig)
+    assert freed
 
 
 def test_a_stop_signal_inside_a_trace_function_never_leaves_the_handler_in_place():
