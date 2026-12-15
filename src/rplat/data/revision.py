@@ -525,45 +525,15 @@ def check_revision(ds: Datasets, rev: DatasetRevision, derivation: Derivation | 
         raise RevisionRefused(list(dict.fromkeys(reasons)))
 
 
-def _fresh_episode(ds: Datasets, episode_id: str) -> Episode:
-    """An episode as the stores hold it now, nothing cached: the index (with its labels) and the meta store,
-    with the refusing flags of both (a captured episode is mirrored into the meta store, where it can be
-    flagged too)."""
-    found = []
-    if ds.index is not None:
-        try:
-            found.append(ds.index.episode(episode_id))
-        except KeyError:
-            pass
-    try:
-        found.append(ds.meta.get(Episode, episode_id))
-    except KeyError:
-        pass
-    if not found:
-        raise KeyError(f"no episode {episode_id} in the index or the meta store")
-    flags = tuple(dict.fromkeys(f for e in found for f in e.validity_flags))
-    return found[0].model_copy(update={"validity_flags": flags})
-
-
-def _fresh_sources(ds: Datasets, episode_id: str) -> list[str]:
-    """What every stored copy of an episode says it was derived from (index and meta), read now."""
-    out = set()
-    if ds.index is not None:
-        try:
-            out.add(ds.index.episode(episode_id).derived_from)
-        except KeyError:
-            pass
-    got = ds.meta.try_get(Episode, episode_id)
-    if got is not None:
-        out.add(got.derived_from)
-    return sorted(x for x in out if x is not None)
-
-
 def use_problem(ds: Datasets, rev: DatasetRevision, episode_id: str) -> str | None:
     """Why ``episode_id`` must not be read for training now, or None: a refusing flag on it or any source of it,
     a licence nobody has decided (``rplat.data.rights.licence_problem``, the check export runs too), or a held-out
     lock on it, its origin or its session. Read fresh from the index and the meta store on every
-    call (no cache), so a flag or a lock written anywhere binds the next call."""
+    call (no cache), so a flag or a lock written anywhere binds the next call. The episodes and the licence check
+    share one read of the stores for the call (``rplat.data.rights.RightsRead``, CHI-1008)."""
+    from rplat.data.rights import RightsRead, licence_problem
+
+    read = RightsRead(ds)
     try:
         chain, todo, seen = [], [episode_id], set()
         while todo:  # every copy's source counts: the union of the index's and the meta store's links
@@ -571,8 +541,11 @@ def use_problem(ds: Datasets, rev: DatasetRevision, episode_id: str) -> str | No
             if cur in seen:
                 continue
             seen.add(cur)
-            chain.append(_fresh_episode(ds, cur))
-            todo += [s for s in _fresh_sources(ds, cur) if s not in seen]
+            versions = read.versions(cur)  # index (with its labels), then meta; the refusing flags of both
+            flags = tuple(dict.fromkeys(f for _, e in versions for f in e.validity_flags))
+            chain.append(versions[0][1].model_copy(update={"validity_flags": flags}))
+            todo += [s for s in sorted({e.derived_from for _, e in versions if e.derived_from is not None})
+                     if s not in seen]
     except KeyError as e:
         return str(e.args[0])
     for e in chain:
@@ -582,9 +555,7 @@ def use_problem(ds: Datasets, rev: DatasetRevision, episode_id: str) -> str | No
             return f"episode {episode_id}{where} is flagged {', '.join(bad)} now: it never trains"
     for sid in deleting_sessions(ds, {e.session_id for e in chain}):
         return f"episode {episode_id}: {_deleting_reason(sid)}"
-    from rplat.data.rights import licence_problem
-
-    why = licence_problem(ds, episode_id)  # training is a use, like export (ADR 0016): the same check
+    why = licence_problem(ds, episode_id, read)  # training is a use, like export (ADR 0016): the same check
     if why:
         return f"{why}: no training or export until a workspace admin decides the licence (rplat data license)"
     held = {e for h in held_out_sets(ds, rev.workspace_id) for e in h.episode_ids}
@@ -597,7 +568,7 @@ def use_problem(ds: Datasets, rev: DatasetRevision, episode_id: str) -> str | No
     sessions = {e.session_id for e in chain}
     for h in sorted(held):
         try:
-            sid = _fresh_episode(ds, h).session_id
+            sid = read.versions(h)[0][1].session_id
         except KeyError:
             return f"held-out episode {h} is in no store: cannot tell whether episode {episode_id} is held out"
         if sid in sessions:
@@ -607,12 +578,14 @@ def use_problem(ds: Datasets, rev: DatasetRevision, episode_id: str) -> str | No
 
 def training_licence_problems(ds: Datasets, rev: DatasetRevision) -> list[str]:
     """Every train episode of ``rev`` whose licence is not decided (ADR 0016), each named. Building a revision is
-    not refused for it (the decision may come later, and every read checks again); using it to train is."""
-    from rplat.data.rights import licence_problem
+    not refused for it (the decision may come later, and every read checks again); using it to train is. One read
+    of the stores for every episode (``RightsRead``, CHI-1008)."""
+    from rplat.data.rights import RightsRead, licence_problem
 
     out = []
+    read = RightsRead(ds)
     for eid in train_episode_ids(rev):
-        why = licence_problem(ds, eid)
+        why = licence_problem(ds, eid, read)
         if why:
             out.append(f"{why}: no training or export until a workspace admin decides the licence (rplat data license)")
     return out

@@ -35,7 +35,7 @@ import pyarrow.parquet as pq
 
 from rplat.data.import_journal import fsync_dir
 from rplat.data.rights import UNCLEAR_LICENSES as UNCLEAR_LICENSES  # CHI-1030: one definition, in rights
-from rplat.data.rights import UNKNOWN, has_restriction, normal_restriction, restriction_key
+from rplat.data.rights import has_restriction, is_restriction, normal_restriction, unknown_word
 from rplat.data.rights import clean_license as clean_license
 from rplat.data.session import (
     COMMITS,
@@ -228,11 +228,13 @@ def _refuse_staging_pointer(key: str) -> None:
 
 
 _RIGHTS = ("provenance", "license", "owner", "consent")
-_BLANK_RIGHTS = UNKNOWN  # a stated rights key must not be blank or one of these; clarity is the export's (rights)
 
 
 def _stated_text(value: Any, what: str, episode_id: str) -> str:
-    if not isinstance(value, str) or not value.strip() or value.strip().lower() in _BLANK_RIGHTS:
+    """A rights value a raw file states: text that is not blank and not a word of ``rights.UNKNOWN`` in any spelling
+    (``unknown_word``: ``UNKNOWN``, ``Un specified``, a wide or look-alike ``unknown``), the same key the export reads
+    with. Whether a licence is clear is the export's (``rights``)."""
+    if not isinstance(value, str) or not value.strip() or unknown_word(value):
         raise SessionError(f"episode {episode_id}: {what} must be non-blank text, got {value!r}")
     return value.strip()
 
@@ -983,11 +985,12 @@ class Index:
                 who[ws], meta = rights_decider(self.root, ws, member_id, meta)
             if allow:  # the export's own rights checks on the copies it reads (index and meta store), read now
                 from rplat.data.revision import Datasets
-                from rplat.data.rights import export_problem, revision_copies
+                from rplat.data.rights import RightsRead, export_problem, revision_copies
 
                 ds = Datasets(meta=meta, index=self)
-                held = revision_copies(ds)  # a meta copy no revision holds (a capture's) no export reads
-                blocked = [why for i in ids if (why := export_problem(ds, i, fmt, held))]
+                read = RightsRead(ds)  # one read of the stores for every episode of this grant (CHI-1008)
+                held = revision_copies(ds, read)  # a meta copy no revision holds (a capture's) no export reads
+                blocked = [why for i in ids if (why := export_problem(ds, i, fmt, held, read))]
                 if blocked:
                     how = ("; a workspace admin decides a licence with rplat data license"
                            if any("licen" in why for why in blocked) else "")
@@ -1363,7 +1366,7 @@ def _decided(ep: Episode, labels: Sequence[dict[str, Any]]) -> Episode:
         update["rights"] = ep.rights.model_copy(update={
             "license": last["value"].strip(),
             "restrictions": tuple(r for r in ep.rights.restrictions
-                                  if restriction_key(r) not in (LICENSE_UNKNOWN, LICENSE_CONFLICT))})
+                                  if not (is_restriction(r, LICENSE_UNKNOWN) or is_restriction(r, LICENSE_CONFLICT)))})
     elif last is not None:  # the latest licence row is not a person's clear decision (written past add_label): unknown
         update["rights"] = ep.rights.model_copy(update={
             "license": None, "restrictions": tuple(dict.fromkeys([*ep.rights.restrictions, LICENSE_UNKNOWN]))})
