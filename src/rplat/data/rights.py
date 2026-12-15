@@ -18,15 +18,22 @@ episode and of each source it derives from, so the rule lives here once.
 Whether a licence is clear (``clean_license``, ``UNCLEAR_LICENSES``) and how a restriction label is read
 (``restriction_key``, ``normal_restriction``) are defined here once too, for every reader (CHI-1030, ADR 0016).
 
+A recorded decision clears the marks wherever they are read: on the index copy (``Index`` lays the decision over the
+row) and on any other copy whose licence a ``license_decided`` record names, in any spelling of the mark, so a copy an
+older ``rplat data revise`` wrote with an odd-case mark beside a decided licence is not refused for it (CHI-1030). The
+stored copy is never rewritten for it.
+
 A copy with no licence at all passes here (data captured here trains with none, as before B12); export refuses a
-missing licence separately, with ``export_rights_problem``, which ``rplat data allow-export`` runs too before it
-records a grant, so the grant and the export can never disagree on rights (CHI-1017).
+missing licence separately. ``copy_export_checks`` is every rights check the export runs on one stored copy, and
+``export_problem`` runs it on every copy of an episode and of each source it derives from: the export calls the
+first on each copy it reads and ``rplat data allow-export`` (``Index.decide_export``) calls the second before it
+records a grant, so the grant and the export read the same copies with the same checks (CHI-1017, CHI-1030).
 """
 from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 from rplat.schema import Episode
@@ -101,14 +108,16 @@ def marks_problem(e: Episode) -> str | None:
 
 
 def export_rights_problem(e: Episode, fmt: str) -> str | None:
-    """Why the rights of this copy ``e`` forbid exporting it as ``fmt``, or None: a mark (``marks_problem``), a
-    licence that names no licence (``clean_license``: missing, blank, or any spelling of ``UNCLEAR_LICENSES``), an
-    unknown provenance, owner or consent, or a ``no_export`` or ``no_export:<fmt>`` restriction in any case or
-    spacing (``restriction_key``). The one rule the export checks on every copy and ``Index.decide_export`` checks
-    before a grant (CHI-1017, CHI-1030)."""
-    marked = marks_problem(e)
-    if marked:
-        return marked
+    """Why the rights of this copy ``e``, read alone, forbid exporting it as ``fmt``, or None: a mark
+    (``marks_problem``) or what ``_rights_problem`` refuses. A mark here refuses whatever decision is recorded: the
+    export and the grant ask ``copy_export_checks``, which reads the marks with the decisions behind them."""
+    return marks_problem(e) or _rights_problem(e, fmt)
+
+
+def _rights_problem(e: Episode, fmt: str) -> str | None:
+    """The copy's own rights, marks aside: a licence that names no licence (``clean_license``: missing, blank, or
+    any spelling of ``UNCLEAR_LICENSES``), an unknown provenance, owner or consent, or a ``no_export`` or
+    ``no_export:<fmt>`` restriction in any case or spacing (``restriction_key``)."""
     r = e.rights
     lic = r.license
     if clean_license(lic) is None:
@@ -121,6 +130,21 @@ def export_rights_problem(e: Episode, fmt: str) -> str | None:
         if _forbids_export(res, fmt):
             return f"rights restrict exports ({res})"
     return None
+
+
+def copy_export_checks(ds: Any, store: str, e: Episode, fmt: str) -> tuple[str | None, str | None]:
+    """Every rights check the export runs on the stored copy ``e`` (``store`` is index or meta) for ``fmt``, in two
+    stages: ``(whether its licence is decided, its own rights)``. The first is ``version_problem``, the check training
+    runs too (marks read with the decisions behind them); the second ``_rights_problem``. The one list: the export
+    names the first before a missing allowed export and the second after it, and the grant asks both
+    (``copy_export_problem``, through ``export_problem``)."""
+    return version_problem(ds, store, e), _rights_problem(e, fmt)
+
+
+def copy_export_problem(ds: Any, store: str, e: Episode, fmt: str) -> str | None:
+    """The first problem ``copy_export_checks`` names for the copy ``e``, or None."""
+    undecided, own = copy_export_checks(ds, store, e, fmt)
+    return undecided or own
 
 
 def _index_episode(ds: Any, episode_id: str) -> Episode | None:
@@ -165,6 +189,22 @@ def _recorded_decisions(ds: Any, workspace_id: str, episode_id: str) -> list[tup
     return out
 
 
+def _record_names(ds: Any, root_id: str, lic: str) -> bool:
+    """Whether a recorded licence decision for captured episode ``root_id`` names ``lic``: with the episode in the
+    index, any ``license_decided`` record (the index copy is held to the latest decision on its own); with no index,
+    the latest records, all naming it."""
+    lic = lic.strip()
+    ep = _index_episode(ds, root_id)
+    if ep is not None:
+        return any(v == lic for _, v in _recorded_decisions(ds, ep.workspace_id, root_id))
+    root = ds.meta.try_get(Episode, root_id)
+    found = _recorded_decisions(ds, root.workspace_id, root_id) if root is not None else []
+    if not found:
+        return False
+    latest = max(t for t, _ in found)
+    return {v for t, v in found if t == latest} == {lic}
+
+
 def copy_problem(ds: Any, root_id: str, lic: str) -> str | None:
     """Why licence ``lic``, copied onto a version of captured episode ``root_id`` outside the index, has no decision
     behind it, or None. With the episode in the index: a ``license_decided`` record for ``lic`` (the index copy is
@@ -175,7 +215,7 @@ def copy_problem(ds: Any, root_id: str, lic: str) -> str | None:
     if ep is not None:
         if ds.index.license_row(root_id) is None and ep.rights.license is not None and ep.rights.license.strip() == lic:
             return None  # nobody decided: the claim read from raw, which the index copy carries too
-        if any(v == lic for _, v in _recorded_decisions(ds, ep.workspace_id, root_id)):
+        if _record_names(ds, root_id, lic):
             return None
         return (f"no recorded licence decision for captured episode {root_id} names {lic!r}, and it is not the "
                 "licence its raw file claims")
@@ -196,26 +236,34 @@ def copy_problem(ds: Any, root_id: str, lic: str) -> str | None:
     return None
 
 
+#: What clears a refusal of a copy outside the index: deciding again does not rewrite it, a revise does.
+_STALE_COPY = ("; this copy is the one the latest rplat data revise holding the episode wrote, and a licence decision "
+               "does not rewrite it: once a workspace admin has decided the licence (rplat data license), run rplat "
+               "data revise again with the episode")
+
+
 def version_problem(ds: Any, store: str, e: Episode) -> str | None:
-    """Why this stored copy ``e`` (``store`` is index or meta) must not be used for its licence, or None."""
+    """Why this stored copy ``e`` (``store`` is index or meta) must not be used for its licence, or None. A mark on
+    the index copy is cleared by the decision ``Index`` lays over it; on any other copy, by a recorded decision
+    naming the copy's licence (``_record_names``), in any spelling of the mark, the copy left as stored."""
     from rplat.data.revision import root_of
 
-    why = marks_problem(e)
-    if why:
-        return why
+    marked = marks_problem(e)
     if store == "index":
-        return row_problem(ds, e)
+        return marked or row_problem(ds, e)
     lic = e.rights.license
     if lic is None:
-        return None
+        return f"{marked}{_STALE_COPY}" if marked else None
     try:
         root = root_of(ds, e.id)
     except (KeyError, ValueError) as err:
         return f"rights are unknown (licence {lic!r} copied in the {store} store: {err.args[0] if err.args else err})"
+    if marked:
+        return None if _record_names(ds, root, lic) else f"{marked}{_STALE_COPY}"
     why = copy_problem(ds, root, lic)
     if why:
         return (f"rights are unknown (licence {lic!r} copied in the {store} store has no decision behind it: {why}; "
-                "a copied licence is never a decision by itself)")
+                f"a copied licence is never a decision by itself){_STALE_COPY}")
     return None
 
 
@@ -233,23 +281,42 @@ def _versions(ds: Any, episode_id: str) -> list[tuple[str, Episode]]:
     return found
 
 
-def licence_problem(ds: Any, episode_id: str) -> str | None:
-    """Why ``episode_id`` must not be used (trained on, read for stats) for its licence now, or None. Every copy of
-    it and of every source it derives from, in the index and the meta store, read fresh: the first problem wins."""
+def _walk(ds: Any, episode_id: str) -> Iterator[tuple[str, list[tuple[str, Episode]]]]:
+    """``(episode id, its stored copies)`` for ``episode_id`` and every source it derives from (the union of the
+    derivation links of the index and the meta store), read fresh. ``KeyError`` names an episode in no store."""
     todo, seen = [episode_id], set()
-    while todo:  # every copy's source is a source: the union of the derivation links of the index and the meta
+    while todo:
         cur = todo.pop(0)
         if cur in seen:
             continue
         seen.add(cur)
-        try:
-            versions = _versions(ds, cur)
-        except KeyError as err:
-            return str(err.args[0])
-        where = "" if cur == episode_id else f" (its source {cur})"
-        for store, e in versions:
-            why = version_problem(ds, store, e)
-            if why:
-                return f"episode {episode_id}{where}: {why} in the {store}"
+        versions = _versions(ds, cur)
+        yield cur, versions
         todo += sorted({e.derived_from for _, e in versions if e.derived_from is not None})
+
+
+def _chain_problem(ds: Any, episode_id: str, check: Callable[[str, Episode], str | None]) -> str | None:
+    """The first problem ``check(store, copy)`` names on any copy of ``episode_id`` or of a source, or None."""
+    try:
+        for cur, versions in _walk(ds, episode_id):
+            where = "" if cur == episode_id else f" (its source {cur})"
+            for store, e in versions:
+                why = check(store, e)
+                if why:
+                    return f"episode {episode_id}{where}: {why} in the {store}"
+    except KeyError as err:
+        return str(err.args[0])
     return None
+
+
+def licence_problem(ds: Any, episode_id: str) -> str | None:
+    """Why ``episode_id`` must not be used (trained on, read for stats) for its licence now, or None. Every copy of
+    it and of every source it derives from, in the index and the meta store, read fresh: the first problem wins."""
+    return _chain_problem(ds, episode_id, lambda store, e: version_problem(ds, store, e))
+
+
+def export_problem(ds: Any, episode_id: str, fmt: str) -> str | None:
+    """Why the rights of ``episode_id`` forbid exporting it as ``fmt``, or None: ``copy_export_problem`` on every
+    copy of it and of every source it derives from, the copies and checks the export reads. What a grant checks
+    (``Index.decide_export``), so a grant never stands where the export would refuse the rights."""
+    return _chain_problem(ds, episode_id, lambda store, e: copy_export_problem(ds, store, e, fmt))

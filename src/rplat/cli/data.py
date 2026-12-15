@@ -189,7 +189,8 @@ def register(app: typer.Typer) -> None:
         (ADR 0016): only an Admin of the episode's workspace, signed in, or with nobody signed in on a plain local
         home its local owner, in the local workspace only. Who and when is recorded and shows in `rplat data audit`
         and `rplat data lineage`. A grant is refused when the export would refuse the episode's rights (a missing
-        or unknown licence, no_export or no_export:FORMAT). All or nothing. A revision reads the meta store's one
+        or unknown licence, no_export or no_export:FORMAT) on any copy it reads, the meta store's copy included:
+        when that copy is older than a licence decision, run `rplat data revise` again first. All or nothing. A revision reads the meta store's one
         copy of each episode, written by the latest `rplat data revise` that holds it: a revision whose copy was
         written before a grant exports once `rplat data revise` runs again with those episodes (the command names
         such revisions). A withdrawal refuses the next export of every revision. Exit 1 when refused (the reason

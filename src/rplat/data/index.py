@@ -879,10 +879,11 @@ class Index:
         episode that joins a session meanwhile is never left out. The decider is picked and checked as for a
         licence (``rights_decider``, ADR 0016): a named member must be a live person Admin of each episode's
         workspace; with none named the system picks the local owner of a plain local home, in its local workspace
-        only. A grant is refused when the export would refuse the episode's rights: the export's own rule,
-        ``rplat.data.rights.export_rights_problem`` (a missing or unknown licence, a ``license_unknown`` mark, a
-        ``no_export`` or ``no_export:<fmt>`` restriction), or when an ``export_decided`` record of it does not
-        check out.
+        only. A grant is refused when the export would refuse the episode's rights: the export's own checks on the
+        same copies, ``rplat.data.rights.export_problem`` (every copy of the episode and of each source, in the index
+        and the meta store: a missing or unknown licence, a licence with no recorded decision behind it, a
+        ``license_unknown`` mark, a ``no_export`` or ``no_export:<fmt>`` restriction), or when an
+        ``export_decided`` record of it does not check out.
 
         The decision is the latest for each episode and format: with no ``time_ns`` its time is the clock, or one
         past the latest export row of those episodes (for a grant, also past the latest withdrawal record in the
@@ -913,20 +914,20 @@ class Index:
             want = set(session_ids)
             ids = list(dict.fromkeys([*episode_ids, *(r["episode_id"] for r in snap["episode"]
                                                       if r["session_id"] in want)]))
-            if allow:
-                from rplat.data.rights import export_rights_problem
-
-                blocked = [(i, why) for i in ids if (why := export_rights_problem(
-                    _decided(Episode.model_validate_json(rows[i]["record_json"]), snap["label"]), fmt))]
-                if blocked:
-                    how = ("; a workspace admin decides a licence with rplat data license"
-                           if any("licen" in why for _, why in blocked) else "")
-                    raise RightsRefused(f"no {fmt} export can be allowed: "
-                                        + "; ".join(f"episode {i}: {why}" for i, why in blocked)
-                                        + f"{how}; nothing was recorded")
             who: dict[str, str] = {}
             for ws in sorted({rows[i]["workspace_id"] for i in ids}):
                 who[ws], meta = rights_decider(self.root, ws, member_id, meta)
+            if allow:  # the export's own rights checks on the copies it reads (index and meta store), read now
+                from rplat.data.revision import Datasets
+                from rplat.data.rights import export_problem
+
+                ds = Datasets(meta=meta, index=self)
+                blocked = [why for i in ids if (why := export_problem(ds, i, fmt))]
+                if blocked:
+                    how = ("; a workspace admin decides a licence with rplat data license"
+                           if any("licen" in why for why in blocked) else "")
+                    raise RightsRefused(f"no {fmt} export can be allowed: " + "; ".join(blocked)
+                                        + f"{how}; nothing was recorded")
             recorded = {i: recorded_export_decisions(meta, i) for i in ids}
             if allow:
                 bad = [b for i in ids for b in recorded[i][1]]

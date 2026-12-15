@@ -15,9 +15,9 @@ Rules, all fail closed:
   episode is silently dropped, and a refusal names each episode and the reason. An episode may be exported only if
   every version of it and of each source it was derived from lists the format in ``allowed_exports`` (empty means
   none), its rights are not unknown, and no restriction forbids exports (``no_export`` or ``no_export:<format>``, in
-  any case or spacing; ``rplat.data.rights.export_rights_problem``).
+  any case or spacing; ``rplat.data.rights.copy_export_checks``, which the grant runs on the same copies).
   B12's ``license_unknown`` and ``license_conflict`` marks (ADR 0016) mean unknown, named, whatever licence sits
-  beside them. A withdrawal (``rplat data allow-export --withdraw``) refuses too, read from the index's label rows
+  beside them, until a recorded licence decision names that licence (CHI-1030). A withdrawal (``rplat data allow-export --withdraw``) refuses too, read from the index's label rows
   and from the meta store's ``export_decided`` records, so it holds whatever index the export reads (CHI-1017).
 - The allowed-exports decision is read again before each episode is read, and every refusal that lands while the
   job runs (a flag, a held-out lock, a rights change, a changed revision) discards the whole export.
@@ -74,7 +74,7 @@ import numpy as np
 
 from rplat.data.loader import TrainingView, stated_hz, training_view
 from rplat.data.index import export_withdrawal_problem
-from rplat.data.rights import export_rights_problem
+from rplat.data import rights
 from rplat.data.revision import (
     Datasets,
     RevisionRefused,
@@ -159,9 +159,8 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
     meta store, must allow the format and have known rights: the most restrictive wins. Missing or unknown rights
     (a license that is None, empty or blank included) mean not allowed. A refusal names the captured episode a
     person labels, and the derived id too when it is not that one. The licence check is ``rplat.data.rights``,
-    the one training runs too."""
-    from rplat.data.rights import version_problem
-
+    the one training runs too, and the grant runs the same rights checks on the same copies
+    (``rplat.data.rights.copy_export_checks``)."""
     chain: list[dict[str, Any]] = []
     reason: str | None = None
     who: str | None = None
@@ -192,8 +191,10 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
                       "allowed_exports": {store: sorted(e.allowed_exports) for store, e in versions},
                       "permissions": {store: _rights_of(e) for store, e in versions}})
         for store, e in versions:
-            undecided = version_problem(ds, store, e) if reason is None else None
-            if undecided:  # the same check training runs (rplat.data.rights), named before allowed exports
+            # every rights check, the one list the grant runs too (rights.export_problem): whether the licence is
+            # decided (the check training runs) named before allowed exports, the copy's own rights after
+            undecided, own = rights.copy_export_checks(ds, store, e, fmt) if reason is None else (None, None)
+            if undecided:
                 who = who or _who(ds, episode_id)
                 reason = f"{who}{where}: {undecided} in the {store}"
             if reason is None and fmt not in e.allowed_exports:
@@ -203,11 +204,9 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
                        "ran: allow it with rplat data allow-export, then run rplat data revise again")
                 reason = (f"{who}{where} does not allow a {fmt} export in the {store} "
                           f"(allowed exports: {sorted(e.allowed_exports) or 'none'}; {how})")
-            if reason is None:
-                why = export_rights_problem(e, fmt)
-                if why:
-                    who = who or _who(ds, episode_id)
-                    reason = f"{who}{where}: {why} in the {store}"
+            if reason is None and own:
+                who = who or _who(ds, episode_id)
+                reason = f"{who}{where}: {own} in the {store}"
         todo += sorted({e.derived_from for _, e in versions if e.derived_from is not None})
     return {"episode_id": episode_id, "format": fmt, "allowed": reason is None, "reason": reason, "chain": chain}
 
