@@ -38,7 +38,8 @@ def test_a_failed_twins_cleanup_never_deletes_the_artifact_a_successful_twin_com
     after its reference check found no checkpoint, before its delete). The other commits its checkpoint in that
     gap. Released, the failing job must not take the bytes away."""
     meta, blob = trained.platform.meta, trained.platform.blob
-    real_put, real_find, real_update, real_delete = meta.put, meta.find, meta.update, blob.delete
+    # the checkpoint record's one write is ``put_if_unmoved`` (round 3: under the rights locks)
+    real_put, real_find, real_update, real_delete = meta.put_if_unmoved, meta.find, meta.update, blob.delete
     paused, release = threading.Event(), threading.Event()
     deleted, failed = [], {}
 
@@ -50,10 +51,10 @@ def test_a_failed_twins_cleanup_never_deletes_the_artifact_a_successful_twin_com
             paused.set()
             assert release.wait(120)
 
-    def put(rec):
+    def put(rec, expect):
         if isinstance(rec, Checkpoint) and failing():
             raise OSError("checkpoint record not stored")
-        return real_put(rec)
+        return real_put(rec, expect)
 
     def find(cls, **filters):
         out = real_find(cls, **filters)
@@ -71,7 +72,7 @@ def test_a_failed_twins_cleanup_never_deletes_the_artifact_a_successful_twin_com
             deleted.append(key)
         return real_delete(key)
 
-    monkeypatch.setattr(meta, "put", put)
+    monkeypatch.setattr(meta, "put_if_unmoved", put)
     monkeypatch.setattr(meta, "find", find)
     monkeypatch.setattr(meta, "update", update)
     monkeypatch.setattr(blob, "delete", delete)

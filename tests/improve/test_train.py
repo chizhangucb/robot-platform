@@ -212,14 +212,14 @@ def test_a_failure_after_the_commit_stores_no_checkpoint_and_keeps_the_content_a
     """Round 1: cleanup never deletes a committed, content-addressed blob (a twin job may hold it). The failed job
     leaves no checkpoint and no staging; its bytes stay unreferenced, and the same training later reuses them."""
     meta, blob = trained.platform.meta, trained.platform.blob
-    real_put = meta.put
+    real_put = meta.put_if_unmoved  # the checkpoint record's one write (round 3: under the rights locks)
 
-    def put(rec):
+    def put(rec, expect):
         if isinstance(rec, Checkpoint):
             raise OSError("disk full")
-        return real_put(rec)
+        return real_put(rec, expect)
 
-    monkeypatch.setattr(meta, "put", put)
+    monkeypatch.setattr(meta, "put_if_unmoved", put)
     n, jobs = len(meta.find(Checkpoint)), {j.id for j in meta.find(TrainingJob)}
     with pytest.raises(OSError):
         train(trained, seed=11)
@@ -287,16 +287,19 @@ def test_a_failed_retrain_never_deletes_an_artifact_a_checkpoint_uses(trained, m
 
 def test_bytes_removed_by_a_twin_before_the_record_lands_are_put_back(trained, monkeypatch):
     meta, blob = trained.platform.meta, trained.platform.blob
-    real = meta.put
+    real = meta.put_if_unmoved  # the checkpoint record's one write (round 3: under the rights locks)
+    hit = []
 
-    def put(rec):
+    def put(rec, expect):
         if isinstance(rec, Checkpoint):  # the twin's failure path deletes the shared bytes right here
             blob.delete(rec.artifact_key)
-        return real(rec)
+            hit.append(rec.id)
+        return real(rec, expect)
 
-    monkeypatch.setattr(meta, "put", put)
+    monkeypatch.setattr(meta, "put_if_unmoved", put)
     out = train(trained, seed=12)
     monkeypatch.undo()
+    assert hit == [out.checkpoint.id]
     from rplat.improve.checkpoint import open_checkpoint
 
     assert open_checkpoint(meta, blob, out.checkpoint.id).policy.artifact_sha256 == out.artifact_sha256
