@@ -171,6 +171,9 @@ class System0:
         self._prev_ns = 0
         self.holds: list[dict[str, Any]] = []
         self.counts = {"commands": 0, "stale": 0, **{c: 0 for c in CLAMPS}}
+        #: arm writes started (``robot.act`` called), whether they returned or not: what a recording of this System
+        #: 0's commands must hold an applied action for, one each (``rplat.station.loop``)
+        self.arm_writes = 0
 
     # ------------------------------------------------------------ state
 
@@ -460,6 +463,7 @@ class System0:
             stale = deadline_ns is not None and t_write >= deadline_ns  # nothing after this read but the write
             if stale:
                 a, clamped = _frozen(prev.copy()), []
+            self.arm_writes += 1  # before the call: a write that raises part way may still have reached the arm
             try:
                 self.robot.act(a.copy())  # the robot's own copy: converting it in place changes nothing here
             except BaseException as e:

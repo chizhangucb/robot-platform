@@ -43,7 +43,16 @@ lateness from the recorded control steps and the ``control_loop`` events alone.
 
 Stops. A stop latch during a tick records one ``safety_override`` frame flagged ``stop_latch``, ends the episode
 with reason ``stop_latch`` and raises ``Stopped``. Any other failure holds System 0 (latch set, torque on, nothing
-more sent), ends the episode ``aborted`` and re-raises.
+more sent), ends the episode ``aborted`` and re-raises. A stop signal (Ctrl-C, SIGTERM, SIGHUP, SIGQUIT) latches
+first: the stop handler is in place for the whole episode (``rplat.stop_signals.watching``), from before System 0
+arms until after it disarms, and sets the latch as its first step, with no I/O and no lock. Only then does anything
+else run (the interrupt, a failure record).
+
+Applied means recorded. A tick runs held from System 0's command to its three records, so a stop signal lands before
+the command or after the records. System 0 counts every arm write it starts (``arm_writes``); ``mark_whole`` writes
+``recording_complete`` only when the file holds one applied action per write since the loop began. Any gap (an
+interrupt that is no signal, a write that raised after reaching the arm) is a named problem (``applied_unrecorded``)
+and the file is never indexed.
 
 What a policy reads (for A10): only what the station records, by the policy's observation spec: an arm's joint
 states and the camera images (``ObservationSource``), and the task instruction. A policy that asks for the ball's
@@ -227,9 +236,9 @@ class _GuardedWriter:
     """The loop's session writer. No retries: the first write that fails (any part: chunk, futures, state, frame,
     event) marks the recording failed, in the writer itself too (``mark_problem``), writes one best-effort
     ``record_failed`` event, and raises ``RecordingFailed``; every write after it is a no-op. A stop signal during a
-    call sets the stop latch at once and is raised only once the call is done, which is no failure. Any
-    ``BaseException`` that escapes a call before the writer returned it is a failure the same way and is raised as
-    itself. Once the recording is marked whole every write is refused here, before the writer is called: not
+    call (waiting for the lock included) sets the stop latch at once and is raised only once the call is done, which
+    is no failure. Any ``BaseException`` that escapes a call before the writer returned it is a failure the same way
+    and is raised as itself. Once the recording is marked whole every write is refused here, before the writer is called: not
     written, no failure, listed by the writer (``refused``) so the run reports it. Nothing is ever written twice, so
     the file's order is the write order. A write to a sealed file raises ``SealedError`` as before.
 
@@ -252,51 +261,59 @@ class _GuardedWriter:
         """One write: (written, what the writer returned), or with ``_value`` only what the writer returned. Not
         written (False) once the recording has failed.
 
-        The whole call runs held (``rplat.stop_signals``): a stop signal sets the stop latch at once, and its
-        interrupt is raised only once the call is done. ``done`` is set only after the writer returned this very
-        call, inside the hold: the one proof that it completed, never inferred from the writer having no problem.
-        Anything that escapes before it is set (an exception, a Ctrl-C before the hold took over, anything inside
-        the writer) marks the recording failed."""
-        try:  # first: from the very first line, whatever escapes is caught below
-            done: str | None = None
-            out = None
-            with self._lock, stop_signals.held():
-                if self.failure is not None:
-                    done = "skipped"  # the recording already failed: nothing further is written
-                elif getattr(self.raw, "whole", False) is True:  # marked whole: closed before the marker was written
-                    refuse = getattr(self.raw, "refuse", None)
-                    if refuse is not None:
-                        refuse(f"{name} {a[0]}" if name == "event" and a else name)
-                    done = "refused"
-                else:
-                    try:
-                        out = getattr(self.raw, name)(*a, **kw)
-                    except MarkedWhole:
-                        done = "refused"  # after the marker: refused and listed by the writer, the file stays whole
+        The hold comes first (``rplat.stop_signals``), before the lock: a stop signal from then on sets the stop
+        latch at once in its handler, even while this call waits for the lock or the write stalls, and its
+        interrupt is raised only once the call is done. A signal before the hold is raised before anything of this
+        call was tried. ``done`` is set only after the writer returned this very call, inside the hold: the one
+        proof that it completed, never inferred from the writer having no problem. Anything that escapes before it
+        is set (an exception, anything inside the writer) marks the recording failed."""
+        with stop_signals.held():
+            try:  # first: from the very first line, whatever escapes is caught below
+                done: str | None = None
+                out = None
+                with self._lock:
+                    if self.failure is not None:
+                        done = "skipped"  # the recording already failed: nothing further is written
+                    elif getattr(self.raw, "whole", False) is True:  # marked whole: closed before the marker
+                        refuse = getattr(self.raw, "refuse", None)
+                        if refuse is not None:
+                            refuse(f"{name} {a[0]}" if name == "event" and a else name)
+                        done = "refused"
                     else:
-                        done = "written"
-        except SealedError:
-            raise
-        except Exception as e:  # noqa: BLE001
-            if locals().get("done") is not None:
-                raise  # the call completed; what came after it (a signal's own handler) is raised as itself
-            self.fail(name, e, kw.get("policy_call_id"))
-            raise RecordingFailed(f"writing {name} failed: {type(e).__name__}: {e}") from e
-        except BaseException as e:
-            if locals().get("done") is None:  # cut short, or never reached the writer: the file cannot be trusted
+                        try:
+                            out = getattr(self.raw, name)(*a, **kw)
+                        except MarkedWhole:
+                            done = "refused"  # after the marker: refused and listed by the writer, the file stays whole
+                        else:
+                            done = "written"
+            except SealedError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                if locals().get("done") is not None:
+                    raise  # the call completed; what came after it is raised as itself
                 self.fail(name, e, kw.get("policy_call_id"))
-            raise
+                raise RecordingFailed(f"writing {name} failed: {type(e).__name__}: {e}") from e
+            except BaseException as e:
+                if locals().get("done") is None:  # cut short inside the call: the file cannot be trusted
+                    self.fail(name, e, kw.get("policy_call_id"))
+                raise
         return out if _value else (done == "written", out)
 
     def fail(self, part: str, e: BaseException, call_id: str | None = None) -> None:
-        """Mark the recording failed (once) and write the one ``record_failed`` event, best effort."""
-        with self._lock:
-            self._fail(part, e, call_id)
+        """Mark the recording failed (once) and write the one ``record_failed`` event, best effort. Held, then the
+        lock: a stop signal meanwhile latches at once and never waits on this I/O."""
+        with stop_signals.held(), self._lock:
+            self._fail(part, f"{type(e).__name__}: {e}", call_id)
 
-    def _fail(self, part: str, e: BaseException, call_id: str | None) -> None:
+    def problem(self, part: str, why: str) -> None:
+        """Mark the recording failed for a problem no write raised (``ControlLoop.mark_whole``'s count check)."""
+        with stop_signals.held(), self._lock:
+            self._fail(part, why, None)
+
+    def _fail(self, part: str, error: str, call_id: str | None) -> None:
         if self.failure is not None:
             return
-        self.failure = {"part": part, "error": f"{type(e).__name__}: {e}"}
+        self.failure = {"part": part, "error": error}
         if call_id is not None:
             self.failure["policy_call_id"] = call_id
         mark = getattr(self.raw, "mark_problem", None)
@@ -386,6 +403,10 @@ class ControlLoop:
         self._episode_calls: list[str] = []  # calls recorded this episode
         self._sent_late = 0
         self._set_up = False
+        #: applied means recorded: System 0's arm writes since this loop began, against the ticks whose applied
+        #: action is in the file. ``mark_whole`` checks the two agree before the file may say it is whole
+        self._writes_base: int | None = getattr(system0, "arm_writes", None)
+        self._applied_recorded = 0
 
     @staticmethod
     def _verify(policy: Any, ex: Any) -> None:
@@ -553,35 +574,37 @@ class ControlLoop:
             bad = self.start_pose.problems(np.asarray(self.robot.observe().joints, dtype=float))
             if bad:
                 raise StartPoseBlocked(bad)
-        t_issue = self._now()  # from here to the command: arithmetic only
-        if sending_row and deadline_ns is not None and t_issue + self._margin_ns >= deadline_ns:
-            target, sending_row = None, False
-            flags = tuple(f for f in flags if f != "late") + ("stale",)
-        cmd = self._applied if target is None else target
-        s0_deadline = deadline_ns - self.clock.offset_ns if sending_row and deadline_ns is not None else None
-        try:
-            step = self.s0.command(cmd, deadline_ns=s0_deadline)
-        except StopLatched:
-            self._record_step(t_issue, cmd, None, "safety_override", None, None, ("stop_latch",))
-            raise
-        t_applied = step.t_ns + self.clock.offset_ns
-        self._s0_cost.append(max(0, t_applied - t_issue))
-        self._margin_ns = self.system0_margin_ns()  # for the next tick, computed now, never between check and command
-        self._applied = step.applied
-        commanded = step.commanded
-        if step.stale:  # System 0 found the deadline gone after its own checks: it held, the row never went out
-            sending_row, commanded = False, step.applied
-            flags = tuple(f for f in flags if f != "late") + ("stale",)
-        if sending_row:
-            self._gate_pending = False
-            self._sent_calls.add(call_id)
-            if deadline_ns is not None and t_applied > deadline_ns:  # System 0 took longer than its margin
-                self._event("row_sent_late", {"policy_call_id": call_id, "offset": offset, "deadline_ns": deadline_ns,
-                                              "issued_ns": t_issue, "written_ns": t_applied})
-                self._sent_late += 1
-        flags = tuple(flags) + (("clamped",) if step.clamped else ())
-        self._last_flags = flags
-        self._record_step(t_issue, commanded, (step.applied, t_applied), source, call_id, offset, flags)
+        with stop_signals.held():  # the command and its records as one: a stop latches at once, raised after both
+            t_issue = self._now()  # from here to the command: arithmetic only
+            if sending_row and deadline_ns is not None and t_issue + self._margin_ns >= deadline_ns:
+                target, sending_row = None, False
+                flags = tuple(f for f in flags if f != "late") + ("stale",)
+            cmd = self._applied if target is None else target
+            s0_deadline = deadline_ns - self.clock.offset_ns if sending_row and deadline_ns is not None else None
+            try:
+                step = self.s0.command(cmd, deadline_ns=s0_deadline)
+            except StopLatched:
+                self._record_step(t_issue, cmd, None, "safety_override", None, None, ("stop_latch",))
+                raise
+            t_applied = step.t_ns + self.clock.offset_ns
+            self._s0_cost.append(max(0, t_applied - t_issue))
+            self._margin_ns = self.system0_margin_ns()  # for the next tick, now, never between check and command
+            self._applied = step.applied
+            commanded = step.commanded
+            if step.stale:  # System 0 found the deadline gone after its own checks: it held, the row never went out
+                sending_row, commanded = False, step.applied
+                flags = tuple(f for f in flags if f != "late") + ("stale",)
+            if sending_row:
+                self._gate_pending = False
+                self._sent_calls.add(call_id)
+                if deadline_ns is not None and t_applied > deadline_ns:  # System 0 took longer than its margin
+                    self._event("row_sent_late", {"policy_call_id": call_id, "offset": offset,
+                                                  "deadline_ns": deadline_ns, "issued_ns": t_issue,
+                                                  "written_ns": t_applied})
+                    self._sent_late += 1
+            flags = tuple(flags) + (("clamped",) if step.clamped else ())
+            self._last_flags = flags
+            self._record_step(t_issue, commanded, (step.applied, t_applied), source, call_id, offset, flags)
         return t_issue
 
     def system0_margin_ns(self) -> int:
@@ -596,15 +619,19 @@ class ControlLoop:
     def _record_step(self, t_issue: int, commanded: np.ndarray, applied: tuple[np.ndarray, int] | None,
                      source: str, call_id: str | None, offset: int | None, flags: tuple[str, ...]) -> None:
         """One tick's records, held as one: a stop signal latches at once, and its interrupt waits until the
-        commanded action, the applied action and the control step are all written, so no tick is half recorded."""
+        commanded action, the applied action and the control step are all written, so no tick is half recorded.
+        A tick whose applied action reached the file for every arm counts toward ``mark_whole``'s check."""
         with stop_signals.held():
+            got = 0
             for role, idx in self.arms.items():
                 self.w.action_commanded(role, t_issue, np.asarray(commanded)[idx].tolist())
                 if applied is not None:
-                    self.w.action_applied(role, applied[1], applied[0][idx].tolist())
+                    got += self.w.call("action_applied", role, applied[1], applied[0][idx].tolist())[0]
                 self.w.control_step(role, t_issue, self._step, control_source=source, takeover_phase="autonomous",
                                     policy_call_id=call_id or "", chunk_offset=offset, flags=flags,
                                     applied_time_ns=applied[1] if applied is not None else None)
+            if applied is not None and got == len(self.arms):
+                self._applied_recorded += 1
 
     # ------------------------------------------------------------ one episode
 
@@ -616,13 +643,18 @@ class ControlLoop:
             raise RuntimeError("setup() first")
         if self.w.failure is not None:
             raise RecordingFailed(f"the session's recording failed earlier: {self.w.failure}")
+        # the stop handler is in place from before System 0 arms until after it disarms: a stop signal at any
+        # instant between latches first, in the handler, before any other work (``rplat.stop_signals``)
+        with stop_signals.watching():
+            return self._run_episode(initial_condition, source=source, task_id=task_id, task_version=task_version,
+                                     trial_plan_id=trial_plan_id, trial_index=trial_index)
+
+    def _run_episode(self, initial_condition: Any, **kw: Any) -> EpisodeResult:
         switch = sys.getswitchinterval()
         sys.setswitchinterval(min(switch, SWITCH_INTERVAL_S))
         try:
             try:
-                result = self._episode(initial_condition, source=source, task_id=task_id,
-                                       task_version=task_version, trial_plan_id=trial_plan_id,
-                                       trial_index=trial_index)
+                result = self._episode(initial_condition, **kw)
             except RecordingFailed as e:
                 self._hold_for_recording(str(e))  # a failure in finalisation, after the stop
                 raise
@@ -655,12 +687,15 @@ class ControlLoop:
         first_step = self._step
         t0, k, last_k = clock.mono_ns(), 0, -1
         episode_open = False
-        self.s0.start(self._token_for(index))
-        try:  # the very next statement after start: whatever fails from here, the finally below stops motion
+        started = False
+        try:  # before start: whatever fails once it armed (a stop landing as it returns too), the finally stops motion
+            self.s0.start(self._token_for(index))  # a start that fails raises as before: nothing armed, no hold
+            started = True
             recorded_ic = self._ic(initial_condition)
             if initial_condition is not None and self.robot.has("reset_scene"):
-                self.s0.scene_reset(initial_condition)  # through System 0: a recorded write, never a new robot
-                self._event("scene_reset", {"initial_condition": self._ic(initial_condition)})
+                with stop_signals.held():  # the reset and its record as one
+                    self.s0.scene_reset(initial_condition)  # through System 0: a recorded write, never a new robot
+                    self._event("scene_reset", {"initial_condition": self._ic(initial_condition)})
                 if self._placement is not None:  # what the scene really holds now, before the arm moves
                     recorded_ic = {**recorded_ic, "objects": {k: [float(x) for x in v]
                                                               for k, v in self._placement().items()}}
@@ -754,22 +789,25 @@ class ControlLoop:
         except StartPoseBlocked:
             raise  # not a fault: motion stops normally, the latch stays clear
         except StopLatched:
+            if not started:
+                raise  # the start itself met the latch: as before, nothing armed
             result.end_reason = "stop_latch"
             raise Stopped(f"stop latch: {self.s0.latch.reason}") from None
         except BaseException as e:
-            if not isinstance(e, SafetyError):
+            if not isinstance(e, SafetyError) and (started or self.s0.armed):
                 self.s0.hold(f"abnormal exit: {type(e).__name__}: {e}")
             raise
         finally:
             try:
-                self.s0.stop()
+                self.s0.stop()  # nothing to do when it never armed
             finally:
-                result.ticks = len(lateness)
-                result.skipped = (last_k + 1) - len(lateness)
-                result.lateness_ms = _percentiles(lateness)
-                if self._sent_late:
-                    result.flags["sent_late"] = self._sent_late
-                self._finish(result, episode_open, t0, first_step, lateness)
+                if started:  # a start that failed ran no episode: nothing to finish, as before
+                    result.ticks = len(lateness)
+                    result.skipped = (last_k + 1) - len(lateness)
+                    result.lateness_ms = _percentiles(lateness)
+                    if self._sent_late:
+                        result.flags["sent_late"] = self._sent_late
+                    self._finish(result, episode_open, t0, first_step, lateness)
         return result
 
     def _hold_for_recording(self, reason: str) -> None:
@@ -875,7 +913,26 @@ class ControlLoop:
             return False
         if (closed is not None and closed.record_failure is not None) or self.w.failure is not None:
             return False
+        gap = self.unrecorded_writes()
+        if gap is not None:  # applied means recorded, or the file says so: a named problem, never whole
+            self.w.problem("applied_unrecorded", gap)
+            return False
         return self._event(WHOLE, {"episodes": self._episodes}) and self.w.failure is None
+
+    def unrecorded_writes(self) -> str | None:
+        """Why the file does not hold one applied action for every arm write System 0 made since this loop began, or
+        None when it does. A write counts from the moment System 0 calls the arm (``System0.arm_writes``), so one
+        that raised part way counts too; a tick counts once its applied action is in the file for every arm. Any
+        gap between the two (an interrupt between the command and its records, a write that raised after reaching
+        the arm) is named here."""
+        writes = getattr(self.s0, "arm_writes", None)
+        if not isinstance(writes, int) or not isinstance(self._writes_base, int):
+            return "System 0 does not count its arm writes: the recording cannot show every applied command is in it"
+        n = writes - self._writes_base
+        if n != self._applied_recorded:
+            return (f"System 0 wrote {n} arm commands, the file holds the applied action of "
+                    f"{self._applied_recorded}")
+        return None
 
 
 # ---------------------------------------------------------------- jitter from the file

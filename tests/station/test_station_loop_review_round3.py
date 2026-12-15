@@ -57,7 +57,8 @@ def test_nothing_runs_between_start_and_the_try_that_stops_motion():
 
     src = inspect.getsource(loop.ControlLoop._episode).splitlines()
     i = next(n for n, line in enumerate(src) if "self.s0.start(" in line)
-    assert src[i + 1].strip().startswith("try:")
+    # round 5: start runs inside the try itself, so not even a stop landing as start returns escapes the finally
+    assert src[i - 1].strip().startswith("try:")
 
 
 @pytest.mark.parametrize("path", ["close", "reset"])

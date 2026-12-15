@@ -291,22 +291,30 @@ def _line_sigint(code, nth=1):
     return trace, hit
 
 
-def test_a_ctrl_c_in_the_guard_before_the_writer_is_called_marks_the_recording_failed(tmp_path):
-    """The guard's second line: inside its ``try`` (its first line is the ``try`` itself, the same as landing just
-    before the call: nothing of this write has started)."""
+@pytest.mark.parametrize("nth", range(2, 12))
+def test_a_ctrl_c_on_any_line_of_the_guard_is_held_through_the_write_or_never_lets_the_file_say_whole(tmp_path, nth):
+    """Round 4 asserted a Ctrl-C on the guard's second line marked the recording failed. Round 5 puts the hold first,
+    before the lock, so a Ctrl-C on any line of the guard is held until the write is done: the write is in the file
+    and nothing failed. Either way a file never says it is whole while missing the write."""
     w = SessionWriter(tmp_path / "s.mcap", _meta())
     w.add_arm("follower", ["a"], 50.0)
     g = _GuardedWriter(w, lambda: 2_000_000_000)
-    trace, hit = _line_sigint(_GuardedWriter.call.__code__, nth=2)
+    trace, hit = _line_sigint(_GuardedWriter.call.__code__, nth=nth)
     sys.settrace(trace)
     try:
         with pytest.raises(KeyboardInterrupt):
             g.control_step("follower", 2_000_000_000, 0, control_source="human", takeover_phase="autonomous")
     finally:
         sys.settrace(None)
-    assert hit and g.failure is not None and w.problem is not None
-    w.close()
-    assert recording_problem(w.path) is not None  # no marker: never indexed
+    assert hit
+    if g.failure is None:
+        assert w.problem is None and w.mark_whole() is not None
+        w.close()
+        assert len(list(SessionReader(w.path).messages([control_topic("follower")]))) == 1
+        assert recording_problem(w.path) is None
+    else:
+        w.close()
+        assert recording_problem(w.path) is not None  # no marker: never indexed
 
 
 def test_a_ctrl_c_held_through_a_whole_guarded_write_is_no_failure_and_the_write_is_in_the_file(tmp_path):
