@@ -189,7 +189,12 @@ def test_sigterm_with_its_default_action_ends_the_process_only_after_the_held_bl
             with open({str(out)!r}, "a") as f:
                 f.write(s + "\\n")
 
-        def hook(name):
+        done = []
+
+        def hook(name):  # once, as a latch is set once: it may be called by the stop thread and the main thread
+            if done:
+                return None
+            done.append(name)
             log("hook " + name)
             return lambda: log("follow-up")
 

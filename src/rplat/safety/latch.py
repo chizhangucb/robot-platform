@@ -15,6 +15,8 @@ class StopLatch:
     Setting is lock free on purpose: the watchdog must be able to set it even while a write is stuck, and setting
     never raises (a failing listener is recorded in ``listener_errors``). The first reason is kept until a person
     clears it. ``trips`` counts every set, so System 0 sees a latch that was set, even if cleared again since.
+    Two threads may set it at once (the stop signal thread, the watchdog, the control thread): both return with it
+    set, and only the first tells the listeners (one ``stop_latch_set`` event per set).
     """
 
     def __init__(self, clock_ns: Callable[[], int] = time.monotonic_ns):
@@ -26,6 +28,7 @@ class StopLatch:
         self._listeners: list[Any] = []
         self.listener_errors: list[str] = []
         self._clear_lock = threading.Lock()
+        self._claims: list[object] = []  # who set it since the last clear: the first one tells the listeners
 
     @property
     def is_set(self) -> bool:
@@ -33,7 +36,7 @@ class StopLatch:
 
     @property
     def reason(self) -> str:
-        return self._reason
+        return self._reason or ("stop" if self._set else "")  # a second setter may return before the first named it
 
     def subscribe(self, fn: Callable[[dict[str, Any]], None]) -> None:
         """Call ``fn`` on set and clear. Bound methods are held weakly, so a dead System 0 drops off."""
@@ -54,16 +57,30 @@ class StopLatch:
         if tell is not None:
             tell()
 
-    def _trip(self, reason: str, by: str) -> Callable[[], None] | None:
-        """Set the latch and return the call that tells the listeners (None if it was set already). A signal
-        handler sets the latch this way and tells the listeners only once the write it interrupted is done
-        (``rplat.stop_signals``): a listener may write to that same file."""
+    def _trip(self, reason: str, by: str, detail: Callable[[], dict[str, Any]] | None = None
+              ) -> Callable[[], None] | None:
+        """Set the latch and return the call that tells the listeners (None if it was set already, or another thread
+        is setting it right now and tells them). A signal handler sets the latch this way and tells the listeners
+        only once the write it interrupted is done (``rplat.stop_signals``): a listener may write to that same file.
+        ``detail()`` is read once the latch is set and added to the event (System 0: the write in flight)."""
         if self._set:
             return None
-        self._reason = self.last_reason = reason or "stop"
+        claims = self._claims  # one list call decides who is first, whatever thread runs meanwhile
+        me = object()
+        claims.append(me)
+        first = claims[0] is me
+        if first:
+            self._reason = self.last_reason = reason or "stop"
         self.trips += 1  # before _set: System 0 checks trips alone on the write path
         self._set = True
+        if not first:
+            return None
         e = {"type": "stop_latch_set", "reason": self._reason, "by": by, "t_ns": self._clock_ns()}
+        if detail is not None:
+            try:
+                e.update(detail())
+            except Exception as err:  # noqa: BLE001 (a stop never fails because its detail did)
+                self.listener_errors.append(f"latch detail: {type(err).__name__}: {err}")
         return lambda: self._emit(e)
 
     def clear(self, by: Identity) -> None:
@@ -75,4 +92,5 @@ class StopLatch:
                 return
             reason, self._reason = self._reason, ""
             self._set = False
+            self._claims = []  # a set that lands between these two finds the old list: latched, no event (safe)
         self._emit({"type": "stop_latch_cleared", "reason": reason, "by": by.subject, "t_ns": self._clock_ns()})

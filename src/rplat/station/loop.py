@@ -45,8 +45,9 @@ Stops. A stop latch during a tick records one ``safety_override`` frame flagged 
 with reason ``stop_latch`` and raises ``Stopped``. Any other failure holds System 0 (latch set, torque on, nothing
 more sent), ends the episode ``aborted`` and re-raises. A stop signal (Ctrl-C, SIGTERM, SIGHUP, SIGQUIT) latches
 first: the stop handler is in place for the whole episode (``rplat.stop_signals.watching``), from before System 0
-arms until after it disarms, and sets the latch as its first step, with no I/O and no lock. Only then does anything
-else run (the interrupt, a failure record).
+arms until after it disarms, and sets the latch as its first step, with no I/O and no lock, from a stop thread that
+never waits for this one (a chunk write, a lock wait). Only then does anything else run (the interrupt, a failure
+record). The stop event names the arm write in flight at the latch, if any, with its control step (ADR 0007).
 
 Applied means recorded. A tick runs held from System 0's command to its three records, so a stop signal lands before
 the command or after the records. System 0 counts every arm write it starts (``arm_writes``); ``mark_whole`` writes
@@ -62,6 +63,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import gc
 import io
 import math
 import sys
@@ -89,6 +91,27 @@ SETTLE_S = 1.0  # after auto-home, how long the arm may take to come within the 
 SWITCH_INTERVAL_S = 0.0005
 SPIN_NS = 1_000_000  # spin at least the last millisecond before a tick
 MAX_SPIN_NS = 15_000_000  # and at most this long, however late the OS wakes us
+
+
+class _FrozenHeap:
+    """For an episode, everything alive before it is left out of the garbage collector's walks (``gc.freeze``). A
+    full collection holds the interpreter lock, so it holds the stop thread too: in a long run it walked the whole
+    heap (12.8 ms inside an armed episode of a 20 episode `rplat collect`, 43 to 146 ms in the test suite's process)
+    and a stop that came then waited for it. Frozen, a collection walks only what this episode made.
+
+    Entering thaws what an earlier episode froze, collects, and freezes, all before the stop handler is in place
+    and before anything is armed. No count to get wrong: an interrupt anywhere in here, or an exit that never ran,
+    leaves at worst a heap frozen until the next episode thaws it. One episode at a time per process (a second loop
+    running at once in the same process would have its heap thawed and collected by this one)."""
+
+    def __enter__(self) -> None:
+        gc.unfreeze()
+        gc.collect()
+        gc.freeze()
+
+    def __exit__(self, *exc: Any) -> bool:
+        gc.unfreeze()
+        return False
 
 
 class Stopped(RuntimeError):
@@ -407,6 +430,9 @@ class ControlLoop:
         #: action is in the file. ``mark_whole`` checks the two agree before the file may say it is whole
         self._writes_base: int | None = getattr(system0, "arm_writes", None)
         self._applied_recorded = 0
+        #: (System 0's number for the next arm write, its control step), set before each command: a stop event that
+        #: names a write in flight gets its step from here
+        self._writing: tuple[int, int] | None = None
 
     @staticmethod
     def _verify(policy: Any, ex: Any) -> None:
@@ -437,6 +463,9 @@ class ControlLoop:
         Never raises: System 0 calls it from inside a start or a stop."""
         try:
             d = {k: v for k, v in e.items() if k not in ("type", "t_ns")}
+            w = d.get("write_in_flight")
+            if isinstance(w, dict) and self._writing is not None and w.get("arm_write") == self._writing[0]:
+                d["write_in_flight"] = {**w, "step": self._writing[1]}  # the control step that write is for
             t = e.get("t_ns")
             name = {"stop_latch_set": "stop_latch"}.get(e.get("type", ""), e.get("type", "system0"))
             self.w.event(name, d, t_ns=(t + self.clock.offset_ns) if isinstance(t, int) else self._now())
@@ -581,6 +610,8 @@ class ControlLoop:
                 flags = tuple(f for f in flags if f != "late") + ("stale",)
             cmd = self._applied if target is None else target
             s0_deadline = deadline_ns - self.clock.offset_ns if sending_row and deadline_ns is not None else None
+            n = getattr(self.s0, "arm_writes", None)
+            self._writing = (n + 1, self._step) if isinstance(n, int) else None
             try:
                 step = self.s0.command(cmd, deadline_ns=s0_deadline)
             except StopLatched:
@@ -645,7 +676,7 @@ class ControlLoop:
             raise RecordingFailed(f"the session's recording failed earlier: {self.w.failure}")
         # the stop handler is in place from before System 0 arms until after it disarms: a stop signal at any
         # instant between latches first, in the handler, before any other work (``rplat.stop_signals``)
-        with stop_signals.watching():
+        with _FrozenHeap(), stop_signals.watching():
             return self._run_episode(initial_condition, source=source, task_id=task_id, task_version=task_version,
                                      trial_plan_id=trial_plan_id, trial_index=trial_index)
 

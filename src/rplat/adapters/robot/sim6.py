@@ -89,6 +89,13 @@ def ball_in_tray(ball_pos: Sequence[float], tray_pos: Sequence[float], radius: f
     return inside and abs(bz - (tz + TRAY_FLOOR_TOP + radius)) <= REST_Z_TOL
 
 
+def load_engine() -> None:
+    """Import MuJoCo now (it is otherwise imported when the first arm is built). A command calls this while a stop
+    signal is held (``rplat.stop_signals.held``), so a Ctrl-C never lands inside MuJoCo's native module init, which
+    turns it into ``ImportError: initialization failed``."""
+    import mujoco  # noqa: F401
+
+
 def _positive(v: float, what: str) -> float:
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not (math.isfinite(v) and v > 0):
         raise ValueError(f"{what} must be a finite number > 0, got {v!r}")

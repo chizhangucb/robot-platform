@@ -174,6 +174,10 @@ class System0:
         #: arm writes started (``robot.act`` called), whether they returned or not: what a recording of this System
         #: 0's commands must hold an applied action for, one each (``rplat.station.loop``)
         self.arm_writes = 0
+        #: the arm write at or past its final gate, from just before that gate until ``robot.act`` returns (its
+        #: number, ``arm_writes`` once it is counted), else None. A latch set meanwhile names it in its event
+        #: (``write_in_flight``): the one write that may still reach the arm after the latch (ADR 0007)
+        self._in_flight: int | None = None
 
     # ------------------------------------------------------------ state
 
@@ -190,9 +194,21 @@ class System0:
         self._user_event(e)
 
     def _stop_signal(self, name: str) -> Callable[[], None] | None:
-        """A stop signal (Ctrl-C, SIGTERM) came while a write was held: set the latch now, from the handler. Only
-        the flag: the listeners (the session file's ``stop_latch`` event) are told once that write is done."""
-        return self.latch._trip(f"operator stop: {name}", "signal")
+        """A stop signal (Ctrl-C, SIGTERM): set the latch now, from the stop thread or the main thread's handler,
+        whatever the control thread is doing. Only the flag: the listeners (the session file's ``stop_latch`` event)
+        are told once the write it came in is done."""
+        return self.latch._trip(f"operator stop: {name}", "signal", detail=self._at_latch)
+
+    def _at_latch(self) -> dict[str, Any]:
+        """Read right after the latch is set: the arm write that was at or past its final gate then, if any. It goes
+        out only if it had passed the gate; no write starts its gate after the latch."""
+        n = self._in_flight
+        return {"write_in_flight": None if n is None else {"arm_write": n}}
+
+    def _set_latch(self, reason: str) -> None:
+        tell = self.latch._trip(reason, "system0", detail=self._at_latch)
+        if tell is not None:
+            tell()
 
     # ------------------------------------------------------------ motion gate
 
@@ -314,13 +330,13 @@ class System0:
             finally:
                 self._lock.release()
             return
-        self.latch.set(reason)
+        self._set_latch(reason)
         self._watchdog.disarm()
         if self._armed:
             self._record_hold(reason)
 
     def _hold(self, reason: str) -> None:
-        self.latch.set(reason)
+        self._set_latch(reason)
         self._end_start(reason)
 
     def _end_start(self, reason: str) -> None:
@@ -459,16 +475,22 @@ class System0:
                     raise StopLatched(self.latch.reason)
             _frozen(a)
             t_write = self._clock_ns()
-            self._write_gate(t_write)  # again: a stop or a watchdog trip during fk or force wins
-            stale = deadline_ns is not None and t_write >= deadline_ns  # nothing after this read but the write
-            if stale:
-                a, clamped = _frozen(prev.copy()), []
-            self.arm_writes += 1  # before the call: a write that raises part way may still have reached the arm
+            # named before the gate: a latch from here until the write returns says this write was in flight. A
+            # latch before this store finds the gate closed; one after it lets at most this one write out
+            self._in_flight = self.arm_writes + 1
             try:
-                self.robot.act(a.copy())  # the robot's own copy: converting it in place changes nothing here
-            except BaseException as e:
-                self._hold(f"write failed: {type(e).__name__}: {e}")
-                raise
+                self._write_gate(t_write)  # again: a stop or a watchdog trip during fk or force wins
+                stale = deadline_ns is not None and t_write >= deadline_ns  # nothing after this read but the write
+                if stale:
+                    a, clamped = _frozen(prev.copy()), []
+                self.arm_writes += 1  # before the call: a write that raises part way may still have reached the arm
+                try:
+                    self.robot.act(a.copy())  # the robot's own copy: converting it in place changes nothing here
+                except BaseException as e:
+                    self._hold(f"write failed: {type(e).__name__}: {e}")
+                    raise
+            finally:
+                self._in_flight = None
             self._prev = a
             # Speed for the next command counts from when this write returned, never earlier: the robot took it
             # somewhere inside the call, so the real gap between two receipts is never shorter than the next dt.

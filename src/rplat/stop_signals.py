@@ -1,13 +1,26 @@
-"""Stop signals: a stop latches first, in the handler itself, before anything else runs.
+"""Stop signals: a stop latches first, before anything else runs, whatever the control thread is doing.
 
-A stop signal (SIGINT, SIGTERM, SIGHUP, SIGQUIT) that reaches our handler runs every stop hook at once, as the
-handler's first step: System 0 registers one per instance, and it sets that System 0's stop latch. A hook sets a flag
-and nothing more: no I/O, no lock that recording code can hold. Everything else (the hooks' follow-ups, such as the
-latch's listeners that record the stop in the session file, and the signal's own effect, ``KeyboardInterrupt`` for a
-Ctrl-C) runs after the latch.
+A stop signal (SIGINT, SIGTERM, SIGHUP, SIGQUIT) runs every stop hook at once: System 0 registers one per instance,
+and it sets that System 0's stop latch. A hook sets a flag and nothing more: no I/O, no lock that recording code can
+hold. Everything else (the hooks' follow-ups, such as the latch's listeners that record the stop in the session
+file, and the signal's own effect, ``KeyboardInterrupt`` for a Ctrl-C) runs after the latch, on the main thread.
 
-Two scopes put the handler in place, both on the main thread only (signals only reach it; elsewhere both change
-nothing):
+Who runs the hooks. A Python signal handler runs only on the main thread, between bytecodes, so a main thread inside
+a system call the kernel will not cut short (a disk write, a lock wait in C) runs it only once that call returns:
+a chunk write measured 21 to 238 ms under disk load. So while a scope is open the main thread blocks the stop
+signals, and a stop thread of this module takes them. The kernel gives a signal to a thread that does not block it;
+Python's C-level handler, run on that thread, writes the signal's number to the wakeup fd; the stop thread, waiting
+on that fd, runs the hooks at once. It needs the interpreter lock for that, which a thread in a system call, a lock
+wait or a C call that releases it has let go of, and which pure Python code hands over within the switch interval.
+The main thread's handler still runs, at its next bytecode: it latches too if the stop thread has not yet (one of
+the two does it, one at a time), then runs the follow-ups and the effect. The limit: a C call that holds the
+interpreter lock throughout delays both until it returns; nothing written in Python can run meanwhile. A full garbage
+collection is one: the control loop freezes the heap for each episode, so one inside it is short. Threads
+started inside a scope inherit the blocked signals, and the threads rplat starts block them on themselves
+(``off_this_thread``), so the kernel hands a signal straight to the stop thread. A process started inside a scope
+inherits the blocked signals too (nothing on the station path starts one).
+
+Two scopes put the handler in place, both on the main thread only (elsewhere both change nothing):
 
 - ``watching()``: the handler is in place for the whole scope. The loop wraps each episode in it, from before System
   0 arms until after it disarms, so there is no armed instant without it. Outside a held block a signal's follow-ups
@@ -18,19 +31,29 @@ nothing):
 
 A signal that was ignored (``SIG_IGN``, as under ``nohup``) stays ignored, and one whose handler was not set from
 Python is left alone (it cannot be put back). A signal whose previous handler is ``SIG_DFL`` gets the default action
-(for SIGTERM the process ends) once the held block is done.
+(for SIGTERM the process ends) once the held block is done. ``as_interrupt`` turns SIGTERM and SIGHUP into an
+interrupt like Ctrl-C (``Terminated``) for a command that wants every stop to end its run cleanly.
 """
 from __future__ import annotations
 
+import contextlib
+import os
+import select
 import signal
+import sys
 import threading
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 #: the signals that mean stop: each one latches at once
 STOP_SIGNALS: tuple[signal.Signals, ...] = tuple(
     getattr(signal, n) for n in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT") if hasattr(signal, n))
+_STOP_NUMS = frozenset(int(s) for s in STOP_SIGNALS)
+#: while a scope is open, a thread holding the interpreter lock gives it up after at most this long when another
+#: wants it (Python's default is 5 ms), so the stop thread waits at most about this for it behind pure Python code
+#: on any thread. The control loop runs its episodes at this interval already (``rplat.station.loop``)
+SWITCH_INTERVAL_S = 0.0005
 
 #: a hook takes the signal's name and returns what to run once the block is done (or None)
 Hook = Callable[[str], "Callable[[], None] | None"]
@@ -42,9 +65,21 @@ errors: list[str] = []
 
 def on_stop_signal(fn: Hook) -> None:
     """Run ``fn(signal name)`` at once when a stop signal comes while the handler is in place. Bound methods are held
-    weakly, so a dead System 0 drops off."""
+    weakly, so a dead System 0 drops off. ``fn`` may run twice for one signal, from the stop thread and from the
+    main thread's handler, whichever comes first latching: it must do its work once, as setting a latch does (the
+    second set finds it set and returns no follow-up)."""
     _hooks[:] = [r for r in _hooks if r() is not None]
     _hooks.append(weakref.WeakMethod(fn) if hasattr(fn, "__self__") else (lambda f=fn: f))
+
+
+#: the stop thread and the main thread's handler latch one at a time, so whichever comes second finds the first's
+#: follow-ups already listed (re-entrant: a second signal's handler may run inside the first's)
+_latching = threading.RLock()
+
+
+def _latch_all(name: str) -> None:
+    with _latching:
+        _st.later.extend(_stop_now(name))
 
 
 def _stop_now(name: str) -> list[Callable[[], None]]:
@@ -74,9 +109,138 @@ class _State:
         self.draining = False
         self.came: list[tuple[int, Any]] = []  # (signal, its previous handler), in the order they came
         self.later: list[Callable[[], None]] = []  # the hooks' follow-ups
+        self.mask: Any = None  # the main thread's signal mask before the scope blocked the stop signals
+        self.wake: int | None = None  # the wakeup fd before the scope pointed it at the stop thread
+        self.switch: tuple[float, float] | None = None  # (the switch interval before the scope, the one it set)
 
 
 _st = _State()
+
+
+class _Taker:
+    """The stop thread, one per process: it waits on its pipe, Python's wakeup fd while a scope is open."""
+
+    def __init__(self) -> None:
+        self.pid = -1
+        self.thread: threading.Thread | None = None
+        self.w = -1  # the pipe's write end: the wakeup fd while a scope is open
+        self.forward = -1  # the wakeup fd the scope replaced: every byte is passed on to it
+        self.cv = threading.Condition()
+        self.asked = 0  # flushes the main thread asked for (a 0 byte each: no signal has number 0)
+        self.done = 0  # flushes the stop thread has answered, every signal byte before each one latched
+
+
+_taker = _Taker()
+#: how long a scope's end waits for the stop thread to latch a signal it was already given (it takes microseconds)
+FLUSH_S = 0.1
+
+
+def _take(r: int) -> None:
+    """The stop thread: every stop signal's number that the C-level handler writes, latched at once."""
+    with contextlib.suppress(Exception):
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)  # it is the thread meant to take them
+    while True:
+        try:
+            got = os.read(r, 512)
+        except OSError:
+            return
+        if not got:
+            return
+        flushes = 0
+        while got:
+            for b in got:
+                if b == 0:
+                    flushes += 1
+                    continue
+                fwd = _taker.forward
+                if fwd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.write(fwd, bytes((b,)))
+                if b in _STOP_NUMS:
+                    try:
+                        _latch_all(signal.Signals(b).name)
+                    except Exception as e:  # noqa: BLE001 (the thread must outlive any hook)
+                        errors.append(f"stop thread: {type(e).__name__}: {e}")
+            # a signal this thread was given runs its C handler as the read returns: its byte is in the pipe now
+            got = os.read(r, 512) if flushes and select.select([r], [], [], 0)[0] else b""
+        if flushes:
+            with _taker.cv:
+                _taker.done += flushes
+                _taker.cv.notify_all()
+
+
+def _flush_taker() -> None:
+    """Wait until the stop thread has latched every signal it was already given (a scope's end: after it, a signal
+    it is late with would meet the handler put back)."""
+    t = _taker.thread
+    if t is None or _taker.pid != os.getpid() or not t.is_alive():
+        return
+    with _taker.cv:
+        _taker.asked += 1
+        n = _taker.asked
+    try:
+        os.write(_taker.w, b"\0")
+    except OSError:
+        return
+    with _taker.cv:
+        if not _taker.cv.wait_for(lambda: _taker.done >= n, timeout=FLUSH_S):
+            errors.append(f"stop thread did not answer within {FLUSH_S} s")
+
+
+def off_this_thread() -> None:
+    """Block the stop signals on the calling thread: a thread rplat starts calls it first, so the kernel never gives
+    a stop signal to a thread that may be busy, and the stop thread takes it at once. Never raises."""
+    with contextlib.suppress(Exception):
+        signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+
+
+def _taker_running() -> bool:
+    """Start the stop thread in this process if it is not running. False if it cannot run (then the main thread's
+    handler alone latches, as it would without one)."""
+    t = _taker.thread
+    if t is not None and _taker.pid == os.getpid() and t.is_alive():
+        return True
+    try:
+        r, w = os.pipe()
+        os.set_blocking(w, False)
+        th = threading.Thread(target=_take, args=(r,), name="rplat-stop-signals", daemon=True)
+        th.start()
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"stop thread did not start: {type(e).__name__}: {e}")
+        return False
+    _taker.pid, _taker.thread, _taker.w = os.getpid(), th, w
+    return True
+
+
+def _hand_to_taker() -> None:
+    """Point the wakeup fd at the stop thread, then block the stop signals on this (the main) thread: from here a
+    signal goes to a thread that is free to take it, never to a main thread stuck in a call."""
+    if not _taker_running():
+        return
+    prev = signal.set_wakeup_fd(_taker.w, warn_on_full_buffer=False)
+    _st.wake = prev
+    _taker.forward = prev if prev != _taker.w else -1
+    was = sys.getswitchinterval()
+    _st.switch = (was, min(was, SWITCH_INTERVAL_S))
+    sys.setswitchinterval(_st.switch[1])
+    _st.mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+
+
+def _take_back() -> None:
+    """Unblock first (a signal waiting on this thread lands now, on our handler, still in place), let the stop thread
+    latch any signal it was already given, then the wakeup fd back. Each step runs even if another raised."""
+    mask, wake, switch = _st.mask, _st.wake, _st.switch
+    _st.mask = _st.wake = _st.switch = None
+    try:
+        if mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)  # a signal from here on comes to this thread
+            _flush_taker()  # and one the stop thread was given before is latched now, while our handler is in place
+    finally:
+        if switch is not None and sys.getswitchinterval() == switch[1]:  # unless the scope's code set its own
+            sys.setswitchinterval(switch[0])
+        if wake is not None:
+            _taker.forward = -1
+            signal.set_wakeup_fd(wake)
 
 
 def _main() -> bool:
@@ -89,7 +253,7 @@ def holding() -> bool:
 
 
 def _handler(signum: int, frame: Any) -> None:
-    _st.later.extend(_stop_now(signal.Signals(signum).name))  # first, before anything else: the latch
+    _latch_all(signal.Signals(signum).name)  # first, before anything else: the latch (done if the stop thread was first)
     if all(s != signum for s, _ in _st.came):
         _st.came.append((signum, _st.old.get(signum, _default(signum))))
     if _st.blocks or _st.busy or _st.draining or _entering(frame):
@@ -140,6 +304,7 @@ def _drain() -> None:
                         prev(s, None)
                     else:  # SIG_DFL: the default action (for SIGTERM the process ends here, as it would have)
                         signal.signal(s, signal.SIG_DFL)
+                        signal.pthread_sigmask(signal.SIG_UNBLOCK, (s,))  # raised on this thread: not blocked here
                         signal.raise_signal(s)
                 except BaseException as e:  # noqa: BLE001 (every signal gets its effect; the first exception is raised)
                     first = first or e
@@ -167,7 +332,9 @@ def _install() -> bool:
                 continue
             _st.old[s] = prev  # before the install: whatever lands from here on, it is put back
             signal.signal(s, _handler)
-        _st.installed = True  # last: never marked in place while it is not
+        _st.installed = True  # never marked in place while it is not
+        if _st.old:
+            _hand_to_taker()  # last: a signal before this is the main thread's, on our handler
     except BaseException:
         _uninstall()
         raise
@@ -180,7 +347,10 @@ def _uninstall() -> None:
     stay listed until all are back."""
     _st.installed = False
     try:
-        _put_back(dict(_st.old))  # until each is back, a signal still finds our handler and its previous one here
+        try:
+            _take_back()  # first, while our handler is still in place for a signal that waited on this thread
+        finally:
+            _put_back(dict(_st.old))  # until each is back, a signal still finds our handler and its previous one
     finally:
         _st.old.clear()
 
@@ -270,3 +440,60 @@ class watching:
 #: block's end, the next signal, or the end of ``watching``)
 _WAIT_IN = frozenset({watching.__enter__.__code__, watching.__exit__.__code__, held.__enter__.__code__,
                       held.__exit__.__code__})
+
+
+class Terminated(KeyboardInterrupt):
+    """SIGTERM or SIGHUP, raised like a Ctrl-C (``as_interrupt``): a run that catches the interrupt seals and indexes
+    its session the same way. ``signum`` says which; a command exits ``128 + signum``."""
+
+    def __init__(self, signum: int):
+        self.signum = int(signum)
+        super().__init__(signal.Signals(self.signum).name)
+
+
+def _chain(e: BaseException) -> Iterator[BaseException]:
+    seen: set[int] = set()
+    x: BaseException | None = e
+    while x is not None and id(x) not in seen:
+        seen.add(id(x))
+        yield x
+        x = x.__cause__ or x.__context__
+
+
+def interrupted(e: BaseException) -> bool:
+    """Whether ``e`` is an interrupt or was raised from one (a stop that landed inside a native module's init comes
+    back as ``ImportError: initialization failed``, raised from the ``KeyboardInterrupt``)."""
+    return any(isinstance(x, KeyboardInterrupt) for x in _chain(e))
+
+
+def exit_code(e: BaseException) -> int:
+    """The exit status for a run ended by ``e`` or by what it was raised from: ``128 + signum`` for a ``Terminated``,
+    130 (Ctrl-C) for any other interrupt."""
+    for x in _chain(e):
+        if isinstance(x, Terminated):
+            return 128 + x.signum
+    return 130
+
+
+def _raise_terminated(signum: int, frame: Any) -> None:
+    raise Terminated(signum)
+
+
+@contextlib.contextmanager
+def as_interrupt() -> Iterator[None]:
+    """For the scope (main thread only): SIGTERM and SIGHUP raise ``Terminated`` instead of ending the process, so
+    they stop a run like a Ctrl-C (latched first, sealed and indexed after). An ignored one (``nohup``) stays
+    ignored, and one with a handler of its own keeps it. Put back after."""
+    old: dict[int, Any] = {}
+    if _main():
+        try:
+            for name in ("SIGTERM", "SIGHUP"):
+                s = getattr(signal, name, None)
+                if s is not None and signal.getsignal(s) == signal.SIG_DFL:
+                    old[s] = signal.SIG_DFL
+                    signal.signal(s, _raise_terminated)
+            yield
+        finally:
+            _put_back(old)
+    else:
+        yield
