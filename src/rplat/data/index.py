@@ -415,6 +415,8 @@ class Index:
         self.incomplete_imports: dict[str, str] = {}  # session id -> why the last rebuild left it out
         self.swept: list[str] = []  # what the last rebuild swept or rolled forward, one line per import
         self.dropped_labels: list[dict[str, Any]] = []  # labels the last rebuild moved to ``label_dropped``
+        self.left_unsealed: dict[str, str] = {}  # file name -> why the last rebuild left it out (``recover_unsealed``)
+        self.switched = False  # whether the last rebuild switched a new generation in (False: nothing changed)
         self._held = threading.local()  # (pid, depth): how deep this thread holds the writer lock through this object
         self.finished: list[str] = []  # what opening this index finished of generate runs that stopped
         self.finish_generates()
@@ -677,7 +679,7 @@ class Index:
                        "log_time_ns": e.log_time_ns, "record_json": rec(e)} for e in built.events],
         }
 
-    def rebuild(self, raw_dir: str | Path, *, meta: Any = None) -> list[str]:
+    def rebuild(self, raw_dir: str | Path, *, meta: Any = None, recover_unsealed: bool = True) -> list[str]:
         """Replace the four rebuilt tables with what every raw file in ``raw_dir`` gives. Labels are kept. Returns
         the session ids. No file is chosen or skipped by its name (``_read_raw``): a recovered copy is known by the
         recovery record inside it and is reached through its original when that is here. A ``twin generate`` run
@@ -695,14 +697,26 @@ class Index:
         current index) or its raw journal says committed, and every session it names is there with the bytes it
         committed. Its failing episodes get their ``invalid`` labels in the same generation as the episodes. An
         import that is not committed is never indexed; once nothing runs it any more, it is swept after the switch
-        (``swept`` has a line for each). Why each session was left out is in ``incomplete_imports``."""
+        (``swept`` has a line for each). Why each session was left out is in ``incomplete_imports``.
+
+        Unsealed files (CHI-988). A run that is still recording has an unsealed file that no index lists, exactly like
+        one a crash left, and nothing on disk tells them apart. With ``recover_unsealed=False`` (``rplat index
+        rebuild``, which may run next to a collect) such a file is left as it is: not read, not recovered, not
+        indexed, named in ``left_unsealed``; so is one that cannot be read and that no index lists (a run that has
+        just created it). An unsealed file the index already lists was recovered before, and is read as ever.
+
+        A rebuild that would switch in exactly the rows the index holds switches nothing (``switched`` is False), so
+        a second rebuild in a row changes nothing."""
         from rplat.data.import_journal import sweep
 
         raw = Path(raw_dir)
         with self._locked():  # an import publishing meanwhile waits: what is published cannot move under the decision
             self.finish_generates(meta)  # a generate run that stopped is finished before anything is read
             self.incomplete_imports = {}
-            pairs, bad = self._read_raw(raw)
+            self.left_unsealed = {}
+            self.switched = False
+            listed = None if recover_unsealed else {Path(r["raw_log_key"] or "").name for r in self.rows("session")}
+            pairs, bad = self._read_raw(raw, listed)
             seen: dict[str, tuple[str, Built]] = {}
             unique = []
             paths: dict[str, Path] = {}
@@ -752,32 +766,53 @@ class Index:
             # a generation that unlists published sessions (another folder, a lost file) ends what this index can
             # vouch for: an import whose journal went pending before now may have been one of them
             unlisted = published - {b.session.id for b in builts}
-            self._commit(changes, reborn=bool(unlisted))  # episodes and their invalid labels switch in together
+            # no birth yet (a new index): the first generation is written, so the index vouches from now on
+            if unlisted or self.born_ns() is None or any(rows != self.rows(t) for t, rows in changes.items()):
+                self._commit(changes, reborn=bool(unlisted))  # episodes and their invalid labels switch in together
+                self.switched = True
             self.dropped_labels = gone
         return [b.session.id for b in builts]
 
-    def _read_raw(self, raw: Path) -> tuple[list[tuple[Path, Built]], dict[str, str]]:
+    def _read_raw(self, raw: Path, listed: set[str] | None = None) -> tuple[list[tuple[Path, Built]], dict[str, str]]:
         """Every ``*.mcap`` file of ``raw`` read into records, and each file that cannot be read with why. What a file
         is comes from its own content, never its name: a recovered copy (it records ``rplat.recovery``) is reached
         through its original when the original is here with the bytes the copy names, and is indexed on its own,
-        flagged ``recovered``, when it is not. Every other sealed session is indexed whatever it is called."""
+        flagged ``recovered``, when it is not. Every other sealed session is indexed whatever it is called.
+
+        ``listed`` (the file names the current index lists) leaves out each unsealed or unreadable file it does not
+        name, and the recovered copies of those sessions, into ``left_unsealed``; None reads them all."""
         files = sorted(p for p in raw.glob("*.mcap") if p.is_file())
         copies: list[tuple[Path, dict[str, str]]] = []
         pairs: list[tuple[Path, Built]] = []
         bad: dict[str, str] = {}
+        left: set[str] = set()  # sessions of unsealed files left out: their copies are left out too
         for p in files:
             try:
-                rec = SessionReader(p).recovery_record
+                reader = SessionReader(p)
+                rec = reader.recovery_record
                 if rec is not None:
                     copies.append((p, rec))
                     continue
+                if listed is not None and p.name not in listed and not reader.sealed:
+                    left.add(reader.meta.session_id)
+                    self.left_unsealed[p.name] = ("unsealed and no index lists it: a run may still be writing it, or a "
+                                                  "crash left it; left as it is (an index rebuild with "
+                                                  "--recover-unsealed recovers it once no run is writing)")
+                    continue
                 pairs.append((p, self._prepare(p)))
             except Exception as e:  # noqa: BLE001 - report every bad file, whatever is wrong with it
+                if listed is not None and p.name not in listed:
+                    self.left_unsealed[p.name] = (f"cannot be read ({type(e).__name__}: {e}) and no index lists it: "
+                                                  "a run may have just created it; left as it is")
+                    continue
                 bad[p.name] = f"{type(e).__name__}: {e}"
         originals = {(b.session.id, b.session.raw_sha256) for _, b in pairs}
         for p, rec in copies:
             if (rec.get("session_id"), rec.get("source_sha256")) in originals:
                 continue  # its original is here: the original's row lists this copy
+            if rec.get("session_id") in left:
+                self.left_unsealed[p.name] = "the recovered copy of an unsealed file left out above: left as it is"
+                continue
             try:
                 pairs.append((p, self._prepare(p)))
             except Exception as e:  # noqa: BLE001
