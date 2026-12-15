@@ -1,8 +1,8 @@
 """CHI-1014: an export has one rate. A revision that mixes recording rates (50 Hz demos plus 30 Hz captures) was cut
 into one-frame episodes (every 33 ms step of a 30 Hz episode is a "gap" at 50 Hz), so 2 + 2 episodes exported as
-1204. Now every episode whose recorded rate (stated by its control-step streams, and measured from their stamps) is
-not the export rate is refused by name with both rates, for every format, before anything is written. Each test
-here failed on 5a3ce57."""
+1204. Now every episode whose recorded rate (stated by its control-step streams, and kept by their stamps step by
+step, ``rplat.data.timing``) is not the export rate is refused by name with both rates, for every format, before
+anything is written. Each test here failed on 5a3ce57."""
 import pytest
 from dataset_helpers import ARM, JOINTS, EpSpec, World
 from export_helpers import ALL, allow
@@ -73,7 +73,8 @@ def test_an_episode_whose_stamps_are_not_its_stated_rate_is_refused(world, tmp_p
     with pytest.raises(ExportRefused) as e:
         export_revision(world.ds, rev, "lerobot", out)
     msg = str(e.value)
-    assert f"episode {ids[0]} states 30 Hz but its control steps are stamped at 50.00 Hz" in msg
+    assert f"episode {ids[0]}: arm {ARM}: step 3 is -40.0 ms off the stated grid kept since step 0" in msg
+    assert "the stamps run at a 20.00 ms period there, about 50.00 Hz" in msg
     nothing_written(world, tmp_path, out)
 
 
