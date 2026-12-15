@@ -247,3 +247,31 @@ def _get_with_checkpoint(meta, task):
         return real(cls, id_)
 
     return get
+
+
+def test_a_restore_whose_station_pointer_is_stale_is_still_logged_as_restored(pair, monkeypatch):
+    """The rollback row landed: the check must not crash between the row and its restore event."""
+    from a10_kit import WS as LOCAL
+
+    import rplat.improve.promote as mod
+
+    p, pr = pair
+    kw = dict(member_id=pr.member, workspace_id=LOCAL, allow_fakes=True)
+    promote(p, pr.good, **kw)
+    promote(p, pr.worse, **kw)
+    monkeypatch.setattr(mod, "_point_station", lambda *a, **k: False)
+
+    def run(platform, plan, **k):
+        from rplat.schema import Trial
+
+        base = min(plan.trials, key=lambda s: s.index).checkpoint_id
+        return [platform.meta.put(Trial(workspace_id=plan.workspace_id, plan_id=plan.id, index=s.index,
+                                        checkpoint_id=s.checkpoint_id, station_id=s.station_id,
+                                        initial_condition=s.initial_condition, success=s.checkpoint_id == base))
+                for s in plan.trials]
+
+    res = check_regression(p, rule=RegressionRule.from_dict({"metric": "success_rate", "max_drop": 0.1,
+                                                             "pairs": 4}), runner=run, **kw)
+    assert res.restored is not None and res.restore_event.type == "promotion_restored"
+    assert any("was not updated" in r for r in res.reasons)
+    assert station_default(p.meta, LOCAL, res.station_id) == pr.good

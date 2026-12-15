@@ -531,6 +531,9 @@ def _restore(platform: Any, res: CheckResult, *, station: Any, workspace_id: str
                       action="rollback", member_id=member_id,
                       comparison_id=res.comparison.id if res.comparison else None, wiring=wiring,
                       allow_fakes=allow_fakes, decide=decide)
+    except PointerStale as e:  # the rollback row landed (station_default reads it); say the pointer is stale
+        rec = e.record
+        res.reasons.append(str(e))
     except PromotionRefused as e:
         res.restore_event = meta.put(Event(workspace_id=workspace_id, station_id=station.id,
                                            type=RESTORE_REFUSED_EVENT, severity="critical", data={

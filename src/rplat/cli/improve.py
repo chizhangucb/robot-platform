@@ -294,7 +294,7 @@ def register(app: typer.Typer) -> None:
                     config: Path = typer.Option(None, "--config", "-c", help="Station config (YAML)."),
                     workspace: str = WorkspaceOption, as_json: bool = JsonOption) -> None:
         """Make CHECKPOINT the station's default, after A10's start verification for that station and host."""
-        from rplat.improve.promote import PromotionRefused, promote
+        from rplat.improve.promote import PointerStale, PromotionRefused, promote
 
         wiring, allow = _station_args(station, config)
         try:
@@ -302,6 +302,9 @@ def register(app: typer.Typer) -> None:
                           comparison_id=comparison, wiring=wiring, allow_fakes=allow)
         except PromotionRefused as e:
             _refuse(str(e))
+        except PointerStale as e:
+            typer.echo(f"error: {e}", err=True)
+            raise typer.Exit(1) from None
         emit(rec.model_dump(mode="json"), wants_json(ctx, as_json),
              f"{rec.id}  promote {rec.checkpoint_id} on {station}  baseline (last good) "
              f"{rec.previous_checkpoint_id}  by {rec.approved_by}")
