@@ -182,3 +182,17 @@ def test_a_listed_file_that_cannot_be_read_refuses_and_changes_nothing(home):
     code, out = run("index", "rebuild")
     assert code == 2 and path.name in out and "the index is as it was" in out
     assert (home / "index" / "manifest.json").read_bytes() == manifest
+
+
+def test_a_meta_record_the_store_refuses_is_named_not_a_traceback(home, monkeypatch):
+    from rplat.adapters.meta._base import SQLBackedStore
+
+    def refuse(self, record, expect):
+        raise ValueError("injected: the store refuses it")
+
+    monkeypatch.setattr(SQLBackedStore, "put_if_unmoved", refuse)
+    sid, _, _ = pre_marker_capture(home / "sessions", episodes=1)
+    code, out = run("index", "rebuild")
+    assert code == 0 and "Traceback" not in out, out
+    assert f"session {sid} not stored in the meta store: ValueError: injected" in out
+    assert [s.id for s in Index(home / "index").sessions()] == [sid]

@@ -81,10 +81,13 @@ def _rebuild(cfg: Any, index_dir: Path, raw: Path, *, recover_unsealed: bool, un
             typer.echo(f"refused: {len(e.bad)} raw file(s) cannot be indexed; the index is as it was", err=True)
             raise typer.Exit(2) from None
         caught = [sid for sid in ids if sid not in before]
-        stored = _store_records(idx, platform.meta, raw, caught)
+        problems: list[str] = []
+        stored = _store_records(idx, platform.meta, raw, caught, problems)
     sessions = {r["session_id"]: r for r in idx.rows("session")}
     return {
-        "index": str(index_dir), "raw_dir": str(raw), "sessions": len(ids), "changed": idx.switched,
+        "index": str(index_dir), "raw_dir": str(raw), "sessions": len(ids),
+        "changed": bool(idx.switched or idx.swept or idx.finished or any(stored.values())),
+        "meta_problems": problems,
         "caught_up": [{"session_id": sid, "raw_log_key": sessions[sid]["raw_log_key"],
                        "episodes": sessions[sid]["num_episodes"], "meta_records": stored.get(sid, 0)}
                       for sid in caught],
@@ -108,11 +111,12 @@ def _here(raw: Path, key: str | None) -> bool:
     return (raw / p.name).is_file()
 
 
-def _store_records(idx: Any, meta: Any, raw: Path, caught: list[str]) -> dict[str, int]:
+def _store_records(idx: Any, meta: Any, raw: Path, caught: list[str], problems: list[str]) -> dict[str, int]:
     """The meta session and episode records a catch-up stores, for each captured session this rebuild caught up
     (``rplat.station.loop.index_session``): only records the store does not hold, each inserted only while it is
     still absent, so an outcome or label a run stored meanwhile is never replaced. An imported or generated session
-    has none (its import or run never stores them), so it gets none here."""
+    has none (its import or run never stores them), so it gets none here. A record the store refuses is named in
+    ``problems``; the index stays rebuilt (the next catch-up completes the missing side)."""
     from rplat.data.generate_journal import MARKER
     from rplat.data.index import IMPORT_EVENT
     from rplat.data.session import SessionReader
@@ -144,6 +148,8 @@ def _store_records(idx: Any, meta: Any, raw: Path, caught: list[str]) -> dict[st
                 n += 1
             except StaleVersion:
                 continue  # stored meanwhile by the run itself: its record wins
+            except Exception as e:  # noqa: BLE001 - said, never a traceback after the index switched
+                problems.append(f"{rec.record_kind()} {rec.id} not stored in the meta store: {type(e).__name__}: {e}")
         out[sid] = n
     return out
 
@@ -158,6 +164,7 @@ def _render(d: dict[str, Any]) -> str:
         lines.append(f"  unlisted {u['session_id']} ({u['raw_log_key'] or 'no raw file recorded'}): {u['why']}")
     for what, why in d["left_out"].items():
         lines.append(f"  not indexed {what}: {why}")
+    lines += [f"  {x}" for x in d["meta_problems"]]
     if d["labels_archived"]:
         lines.append(f"  {d['labels_archived']} label(s) of sessions no raw file holds moved to label_dropped")
     lines.append(f"index rebuilt from {d['raw_dir']}: {d['sessions']} session(s)"
