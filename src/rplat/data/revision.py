@@ -100,11 +100,14 @@ class Datasets:
     @classmethod
     def from_platform(cls, platform: Any, *, index: Any = None, raw_dir: Path | None = None) -> "Datasets":
         """The platform's stores with ``index``. On a plain local home, the first open runs the one upgrade of
-        licence rows older writers left (``rplat.api.local_owner.upgrade_older_licence_rows``)."""
+        licence rows older writers left (``rplat.api.local_owner.upgrade_older_licence_rows``), and finishes any
+        ``twin generate`` run that stopped (``rplat.data.generate_journal``), its derivation included."""
         if index is not None:
             from rplat.api.local_owner import upgrade_older_licence_rows
 
             upgrade_older_licence_rows(index, platform.meta)
+            if hasattr(index, "finish_generates"):
+                index.finish_generates(platform.meta)  # a twin generate run that stopped: its derivation goes too
         return cls(meta=platform.meta, blob=platform.blob, index=index, raw_dir=raw_dir, home=platform.home)
 
     def captured(self) -> dict[str, Episode]:
