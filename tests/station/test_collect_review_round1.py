@@ -485,7 +485,7 @@ def test_ctrl_c_in_an_a06_run_also_seals_indexes_and_closes(tmp_path, monkeypatc
 
     with pytest.raises(SessionInterrupted) as got:
         run_sim_session(Platform.ephemeral(tmp_path / "home"), SimWiring(control_hz=50.0), episodes=2,
-                        episode_s=0.3, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, sim_time=True,
+                        policy_name="scripted", episode_s=0.3, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, sim_time=True,
                         threaded=False, on_episode=ctrl_c)
     assert t.leaked() == []
     assert [(s, i) for _, s, i in files(tmp_path / "home")] == [(True, True)]
@@ -496,7 +496,7 @@ def test_a_refused_a06_setup_leaves_no_file_and_no_live_sim(tmp_path, monkeypatc
     t = Tracked(monkeypatch)
     with pytest.raises(ValueError, match="steps_per_call"):  # refused after the simulator is open
         run_sim_session(Platform.ephemeral(tmp_path / "home"), SimWiring(control_hz=50.0), episodes=1,
-                        steps_per_call=5, horizon=2, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True,
+                        policy_name="scripted", steps_per_call=5, horizon=2, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True,
                         sim_time=True, threaded=False)
     assert t.leaked() == [] and files(tmp_path / "home") == []
 
@@ -521,7 +521,7 @@ def test_the_outcome_label_can_be_checked_from_the_raw_file(tmp_path):
 
 def test_with_defaults_an_a06_episode_end_records_nothing_new(tmp_path):
     out = run_sim_session(Platform.ephemeral(tmp_path / "home"), SimWiring(control_hz=50.0), episodes=1,
-                          episode_s=0.3, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, sim_time=True,
+                          policy_name="scripted", episode_s=0.3, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, sim_time=True,
                           threaded=False)
     data = [e["data"] for e in SessionReader(out.path).events() if e["type"] == "episode_end"]
     assert data and all(set(d) == {"episode_id", "reason"} for d in data)
