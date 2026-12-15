@@ -455,6 +455,7 @@ class AuditReport:
     episodes: int = 0
     frames: int = 0
     dropped_frames: int = 0  # in the train windows but never trainable
+    exports: list[dict[str, Any]] = field(default_factory=list)  # export grants and withdrawals: a record, no finding
 
     @property
     def ok(self) -> bool:
@@ -464,13 +465,16 @@ class AuditReport:
         return {"revision_id": self.revision_id, "ok": self.ok, "episodes": self.episodes, "frames": self.frames,
                 "dropped_frames": self.dropped_frames,
                 "findings": [{"check": f.check, "message": f.message, "episode_id": f.episode_id}
-                             for f in self.findings]}
+                             for f in self.findings],
+                "exports": list(self.exports)}
 
     def render(self) -> str:
+        from rplat.data.revision import render_exports
+
         head = (f"revision {self.revision_id}: audit {'pass' if self.ok else 'FAIL'} "
                 f"({self.episodes} episodes, {self.frames} frames, {self.dropped_frames} never train)")
         return "\n".join([head, *(f"  {f.check}: {f.message}" + (f" [{f.episode_id}]" if f.episode_id else "")
-                                  for f in self.findings)])
+                                  for f in self.findings), *render_exports(self.exports)])
 
 
 def audit_view(ds: "Datasets", revision: "DatasetRevision", *, stats: "NormStats | None" = None,
@@ -480,7 +484,9 @@ def audit_view(ds: "Datasets", revision: "DatasetRevision", *, stats: "NormStats
     one ``revision`` finding."""
     from rplat.data.revision import RevisionRefused, check_revision, root_of, train_episode_ids
 
-    rep = AuditReport(revision.id)
+    from rplat.data.revision import export_permissions
+
+    rep = AuditReport(revision.id, exports=export_permissions(ds, revision))
     try:
         check_revision(ds, revision)
     except RevisionRefused as e:

@@ -16,7 +16,8 @@ episode and of each source it derives from, so the rule lives here once.
   record, or two records tied at the latest time that disagree: refused by name.
 
 A copy with no licence at all passes here (data captured here trains with none, as before B12); export refuses a
-missing licence separately.
+missing licence separately, with ``export_rights_problem``, which ``rplat data allow-export`` runs too before it
+records a grant, so the grant and the export can never disagree on rights (CHI-1017).
 """
 from __future__ import annotations
 
@@ -24,6 +25,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from rplat.schema import Episode
+
+
+#: Rights values that mean nobody decided: not exportable.
+UNKNOWN = frozenset({"unknown", "unspecified", "undecided"})
 
 
 def marks_problem(e: Episode) -> str | None:
@@ -34,6 +39,28 @@ def marks_problem(e: Episode) -> str | None:
     if marks:
         return (f"rights are unknown ({', '.join(marks)}: no workspace admin has decided the licence, "
                 f"license is {e.rights.license!r})")
+    return None
+
+
+def export_rights_problem(e: Episode, fmt: str) -> str | None:
+    """Why the rights of this copy ``e`` forbid exporting it as ``fmt``, or None: a mark (``marks_problem``), a
+    licence that is missing, blank or unknown, an unknown provenance, owner or consent, or a ``no_export`` or
+    ``no_export:<fmt>`` restriction. The one rule the export checks on every copy and ``Index.decide_export`` checks
+    before a grant (CHI-1017)."""
+    marked = marks_problem(e)
+    if marked:
+        return marked
+    r = e.rights
+    lic = r.license
+    if lic is None or not lic.strip() or lic.strip().lower() in UNKNOWN:
+        return f"rights are unknown (license is {lic!r})"
+    for name in ("provenance", "owner", "consent"):
+        v = getattr(r, name)
+        if isinstance(v, str) and v.strip().lower() in UNKNOWN:
+            return f"rights are unknown ({name} is {v!r})"
+    for res in r.restrictions:
+        if res in ("no_export", f"no_export:{fmt}"):
+            return f"rights restrict exports ({res})"
     return None
 
 
