@@ -52,7 +52,9 @@ Data shape:
 - **A run stopped part way** (kill -9 between a row and its pointer or log, or between a verdict and its
   restore) is finished from the history by ``reconcile``, which every session start, promote and check runs first:
   a missing ``promotion_restored`` event is written (``recovered`` true, derived id so never twice) and the pointer
-  set. A check on a promotion already decided regressed restores it without running the trials again.
+  set. Who restored is read from the rollback row (``restored_by``: the regression verdict whose comparison the
+  row names), never from the latest verdict; a row that does not single one out is logged with no check and says
+  so. A check on a promotion already decided regressed restores it without running the trials again.
 - **The station's pointer** ``Station.live_checkpoint_id`` follows the runnable default (``None`` when there is
   none), by compare-and-set on the station's row version, so a late writer never points it back. The history is the
   source; ``station_default`` reads it, and a session start refuses a pointer that disagrees with it.
@@ -508,6 +510,18 @@ def _log_restore(meta: Any, *, workspace_id: str, station_id: str, data: dict[st
         return meta.get(Event, eid)
 
 
+def restored_by(h: History, row: Any) -> tuple[Any, str | None]:
+    """The check whose restore committed rollback ``row``, read from the row itself: the one regression verdict on
+    the checkpoint it replaced whose comparison is the row's ``comparison_id`` (written in the row's own atomic
+    append). ``(None, why)`` when the row does not single one out; never the latest verdict by default."""
+    found = [e for e in h.regressions_of(row.previous_checkpoint_id)
+             if e.data.get("comparison_id") == row.comparison_id] if row.previous_checkpoint_id else []
+    if len(found) == 1:
+        return found[0], None
+    return None, (f"the check that restored {row.id} is not recorded: its row names comparison {row.comparison_id}, "
+                  f"which {len(found)} regression verdicts on {row.previous_checkpoint_id} share")
+
+
 def reconcile(meta: Any, station: Any, workspace_id: str) -> list[str]:
     """Finish what a run killed part way left behind, from the history (the source): a newest rollback row with
     no ``promotion_restored`` event gets it (``recovered`` true), and ``Station.live_checkpoint_id`` is set to the
@@ -520,14 +534,13 @@ def reconcile(meta: Any, station: Any, workspace_id: str) -> list[str]:
     if cur is not None and cur.action == "rollback" and \
             meta.try_get(Event, restore_event_id(workspace_id, cur.id)) is None:
         regressed = h.rows[-2] if len(h.rows) > 1 else None
-        checks = [e for e in h.checks_of(regressed.id) if e.data.get("regressed") is True] if regressed else []
-        check = checks[-1] if checks else None
+        check, unknown = restored_by(h, cur)
         _log_restore(meta, workspace_id=workspace_id, station_id=station.id, data={
             "from_checkpoint_id": cur.previous_checkpoint_id, "to_checkpoint_id": cur.checkpoint_id,
             "baseline_id": check.data.get("baseline_id") if check else None,
             "regressed_promotion_id": regressed.id if regressed else None, "restore_promotion_id": cur.id,
             "check_event_id": check.id if check else None, "comparison_id": cur.comparison_id,
-            "reason": "; ".join(check.data.get("reasons") or []) if check else "",
+            "reason": "; ".join(check.data.get("reasons") or []) if check else unknown,
             "recovered": True})
         done.append(f"logged restore {cur.id} of {cur.checkpoint_id}, which a stopped run left unlogged")
     want, _ = h.runnable(station.name)
@@ -829,12 +842,14 @@ def _restore(platform: Any, res: CheckResult, *, station: Any, workspace_id: str
 
 def _already_restored(meta: Any, res: CheckResult, row: Any, *, station: Any, workspace_id: str) -> None:
     """Record (info, once per check) that another check of the same promotion already restored it, naming that
-    check's rollback row and check event (None while its run has not logged it yet)."""
+    check's rollback row and the check the row names (``restored_by``; None when the row does not single one
+    out)."""
     from rplat.schema import Event, derived_id
     from rplat.store.integrity import StaleVersion
 
     done = meta.try_get(Event, restore_event_id(workspace_id, row.id))
-    other = done.data.get("check_event_id") if done is not None else None
+    other, _ = restored_by(history(meta, workspace_id, station.id), row)  # from the row, not from its log
+    other = other.id if other is not None else None
     res.restored_by = row
     eid = derived_id("ev", workspace_id, res.event.id, RESTORE_DONE_EVENT)
     ev = Event(id=eid, workspace_id=workspace_id, station_id=station.id, type=RESTORE_DONE_EVENT, severity="info",
@@ -846,5 +861,5 @@ def _already_restored(meta: Any, res: CheckResult, row: Any, *, station: Any, wo
         res.restore_event = meta.put_if_unmoved(ev, {(Event.record_kind(), eid): None})
     except StaleVersion:
         res.restore_event = meta.get(Event, eid)
-    res.reasons.append(f"already restored: {row.checkpoint_id} as {row.id}, by check {other or '(not logged yet)'}; "
+    res.reasons.append(f"already restored: {row.checkpoint_id} as {row.id}, by check {other or '(not recorded)'}; "
                        "nothing more to do")

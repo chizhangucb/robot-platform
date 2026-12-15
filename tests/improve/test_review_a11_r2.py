@@ -281,3 +281,72 @@ def test_money_with_anything_around_the_digits_is_refused(v):
     with pytest.raises(ValueError):
         money(v, "x")
     assert SpendPolicy.from_dict({"total_cap": v}, "t").problems
+
+
+# ---------------------------------------------------------------- round 3: who restored, read from the row
+
+
+def _winner_dies_before_its_log(abc, monkeypatch, *, unstartable=False):
+    """Two overlapping checks regress C. The winner commits the rollback row and is killed before it logs
+    ``promotion_restored``; the loser records its verdict and ``restore_already_done``."""
+    import rplat.improve.promote as mod
+
+    class Killed(BaseException):
+        pass
+
+    meta, ws, sta, (ra, rb, rc), task = abc
+    real_log, winner = mod._log_restore, []
+
+    def kill_log(*a, **kw):
+        winner.append(kw["data"])
+        raise Killed()
+
+    def concurrent_winner():
+        monkeypatch.setattr(mod, "_log_restore", kill_log)
+        try:
+            _check_c(meta, ws, sta, task, monkeypatch, during=None, baseline_only=True)
+        except Killed:
+            pass
+        monkeypatch.setattr(mod, "_log_restore", real_log)
+
+    if unstartable:  # both checks find C unstartable: no comparison on either; the winner runs before the loser's verdict
+        def verify(platform, ck, **k):
+            if ck == rc.checkpoint_id:
+                raise CheckpointRefused(["sha256 does not match"])
+
+        monkeypatch.setattr(mod, "verify_for_station", verify)
+        real_append, fired = mod.append_check, []
+
+        def append(meta_, **k):
+            if not fired:
+                fired.append(1)
+                concurrent_winner()
+            return real_append(meta_, **k)
+
+        monkeypatch.setattr(mod, "append_check", append)
+        loser = _check_c(meta, ws, sta, task, monkeypatch, during=None, baseline_only=True)
+    else:
+        loser = _check_c(meta, ws, sta, task, monkeypatch, during=concurrent_winner, baseline_only=True)
+    assert loser.restored_by is not None and winner
+    assert meta.find(Event, type=RESTORE_EVENT) == []
+    return meta, ws, sta, winner[0], loser
+
+
+def test_a_recovered_restore_names_the_check_that_committed_the_rollback_row(abc, monkeypatch):
+    meta, ws, sta, won, loser = _winner_dies_before_its_log(abc, monkeypatch)
+    assert loser.restore_event.data["restored_by_check_event_id"] == won["check_event_id"] != loser.event.id
+    reconcile(meta, meta.get(Station, sta.id), ws)
+    (log,) = meta.find(Event, type=RESTORE_EVENT)
+    assert (log.data["check_event_id"], log.data["comparison_id"]) == (won["check_event_id"], won["comparison_id"])
+    assert log.data["recovered"] is True and log.data["baseline_id"] == won["baseline_id"]
+
+
+def test_a_rollback_row_that_does_not_say_which_check_restored_it_is_logged_as_unknown_never_guessed(abc,
+                                                                                                    monkeypatch):
+    """Both checks found C unstartable (no comparison on either): the row cannot tell them apart, so the recovered
+    log names no check and says so, rather than picking the latest verdict."""
+    meta, ws, sta, won, loser = _winner_dies_before_its_log(abc, monkeypatch, unstartable=True)
+    assert won["comparison_id"] is None and loser.restore_event.data["restored_by_check_event_id"] is None
+    reconcile(meta, meta.get(Station, sta.id), ws)
+    (log,) = meta.find(Event, type=RESTORE_EVENT)
+    assert log.data["check_event_id"] is None and "not recorded" in log.data["reason"]
