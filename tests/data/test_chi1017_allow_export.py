@@ -1,0 +1,296 @@
+"""CHI-1017: `rplat data allow-export` grants, and with `--withdraw` takes back, export permission for a format.
+
+Before it, `allowed_export` could only be set by calling `Index.add_label` from Python, so someone using only the
+CLI could record, licence, revise and audit data but never export it. The command goes through the same decider and
+role check as `rplat data license` (ADR 0016): an Admin of the episode's workspace, or with nobody signed in on a
+plain local home the local owner. Who and when is recorded on the label row and in the meta store, and both a grant
+and a withdrawal show in `rplat data audit` and `rplat data lineage`. A withdrawal is a recorded row, never a delete:
+the latest decision per format wins, and the next export is refused.
+"""
+import json
+import re
+
+import pytest
+from dataset_helpers import World
+from export_helpers import admin_of, pattern_specs
+from test_b12_round4_local_owner import local_import, owners
+from typer.testing import CliRunner
+
+from rplat.cli import build_app
+from rplat.data.export import export_decision
+from rplat.data.index import EXPORT_DECIDED, EXPORT_WITHDRAWN, RightsRefused
+from rplat.schema import Event, Member, Role, Workspace
+from rplat.schema.ids import derived_id
+from rplat.station.snapshot import LOCAL_WORKSPACE_ID as LOCAL
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """A plain local home: RPLAT_HOME, default config (sqlite meta, no sync), nobody signed in."""
+    h = tmp_path / "home"
+    monkeypatch.setenv("RPLAT_HOME", str(h))
+    for var in ("RPLAT_TOKEN", "RPLAT_META", "RPLAT_LOGIN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.chdir(tmp_path)  # no rplat.yaml
+    return h
+
+
+def run(*args):
+    r = CliRunner().invoke(build_app(), list(args))
+    return r.exit_code, re.sub(r"\x1b\[[0-9;]*m", "", r.output)
+
+
+def captured(home, n=1):
+    """``n`` captured episodes in the plain local workspace, each with the licence ``internal`` decided by CLI."""
+    world = World(home)
+    world.ws = LOCAL
+    ids = world.add(pattern_specs(n), name="s0")
+    for i in ids:
+        code, out = run("data", "license", i, "internal")
+        assert code == 0, out
+    world.ds.refresh()
+    return world, ids
+
+
+def export(world, tmp_path, name, fmt="lerobot"):
+    rev = world.revise([{"step": "curate"}]).revision
+    return run("export", fmt, rev.id, "--out", str(tmp_path / name), "--raw-dir", str(world.home))
+
+
+def export_rows(world, eid):
+    return [r for r in world.index.rows("label") if r["episode_id"] == eid
+            and r["key"] in ("allowed_export", EXPORT_WITHDRAWN)]
+
+
+# ---------------------------------------------------------------- the gap: the CLI alone can now export
+
+
+def test_the_cli_alone_allows_an_export_and_records_who_and_when(home, tmp_path):
+    world, (eid,) = captured(home)
+    code, out = export(world, tmp_path, "before")
+    assert code == 1 and "does not allow a lerobot export" in out, out
+    code, out = run("--json", "data", "allow-export", eid, "lerobot")
+    assert code == 0, out
+    (owner,) = owners(world.platform.meta)
+    d = json.loads(out)
+    assert d == {"format": "lerobot", "action": "allowed", "member_id": owner.id, "local_owner": True,
+                 "episodes": [eid], "revise_again": [eid]}  # the revision made before keeps its own copy
+    (row,) = export_rows(world, eid)
+    assert row["key"] == "allowed_export" and row["value"] == "lerobot" and row["member_id"] == owner.id
+    assert isinstance(row["time_ns"], int) and row["time_ns"] > 0
+    (ev,) = world.platform.meta.find(Event, type=EXPORT_DECIDED, episode_id=eid)
+    assert dict(ev.data) == {"episode_id": eid, "format": "lerobot", "action": "allowed", "member_id": owner.id,
+                             "time_ns": row["time_ns"]}
+    world.ds.refresh()
+    code, out = export(world, tmp_path, "after")  # revised again, as the command said
+    assert code == 0 and (tmp_path / "after/meta/info.json").is_file(), out
+
+
+def test_the_grant_says_when_an_older_revision_must_be_revised_again(home, tmp_path):
+    world, (eid,) = captured(home)
+    code, out = run("data", "allow-export", eid, "rlds")
+    assert code == 0 and "revise" not in out, out  # no revision yet: nothing to say
+    old = world.revise([{"step": "curate"}]).revision
+    code, out = run("data", "allow-export", eid, "lerobot")
+    assert code == 0 and "run `rplat data revise` again" in out, out
+    code, out = run("export", "lerobot", old.id, "--out", str(tmp_path / "old"), "--raw-dir", str(home))
+    assert code == 1 and "does not allow a lerobot export in the meta" in out, out
+
+
+def test_a_session_id_allows_every_episode_of_it(home):
+    world, ids = captured(home, n=2)
+    code, out = run("data", "allow-export", world.index.episode(ids[0]).session_id, "rlds")
+    assert code == 0 and "2 episode(s)" in out, out
+    assert all("rlds" in world.index.episode(i).allowed_exports for i in ids)
+
+
+# ---------------------------------------------------------------- withdrawal: recorded, never a delete
+
+
+def test_a_withdrawal_is_recorded_and_refuses_the_next_export(home, tmp_path):
+    world, (eid,) = captured(home)
+    assert run("data", "allow-export", eid, "lerobot")[0] == 0
+    assert run("data", "allow-export", eid, "gr00t")[0] == 0
+    world.ds.refresh()
+    assert export(world, tmp_path, "ok")[0] == 0
+    code, out = run("--json", "data", "allow-export", "--withdraw", eid, "lerobot")
+    assert code == 0, out
+    assert json.loads(out)["action"] == "withdrawn"
+    rows = export_rows(world, eid)
+    assert [(r["key"], r["value"]) for r in rows] == [("allowed_export", "lerobot"), ("allowed_export", "gr00t"),
+                                                       (EXPORT_WITHDRAWN, "lerobot")]  # history kept
+    world.ds.refresh()
+    assert world.index.episode(eid).allowed_exports == ("gr00t",)  # only the withdrawn format goes
+    code, out = run("export", "lerobot", world.revise([{"step": "curate"}]).revision.id, "--out",
+                    str(tmp_path / "no"), "--raw-dir", str(home))
+    assert code == 1 and "does not allow a lerobot export in the index" in out and not (tmp_path / "no").exists()
+    assert export(world, tmp_path, "g", fmt="gr00t")[0] == 0  # the other format still exports
+
+
+def test_a_withdrawal_refuses_an_export_of_a_revision_made_before_it(home, tmp_path):
+    """The meta store keeps the copy a revision mirrored; the index copy is read fresh, the most restrictive wins."""
+    world, (eid,) = captured(home)
+    assert run("data", "allow-export", eid, "lerobot")[0] == 0
+    world.ds.refresh()
+    rev = world.revise([{"step": "curate"}]).revision
+    assert run("export", "lerobot", rev.id, "--out", str(tmp_path / "ok"), "--raw-dir", str(home))[0] == 0
+    assert run("data", "allow-export", "--withdraw", eid, "lerobot")[0] == 0
+    code, out = run("export", "lerobot", rev.id, "--out", str(tmp_path / "no"), "--raw-dir", str(home))
+    assert code == 1 and eid in out and "does not allow" in out, out
+
+
+def test_allowing_again_after_a_withdrawal_exports_again(home, tmp_path):
+    world, (eid,) = captured(home)
+    for args in (("lerobot",), ("--withdraw", "lerobot"), ("lerobot",)):
+        assert run("data", "allow-export", eid, *args)[0] == 0
+    world.ds.refresh()
+    assert "lerobot" in world.index.episode(eid).allowed_exports and len(export_rows(world, eid)) == 3
+    assert export(world, tmp_path, "again")[0] == 0
+
+
+def test_a_grant_and_a_withdrawal_at_the_same_time_read_as_withdrawn(home):
+    """Two decisions with nothing to order them: fail closed."""
+    world, (eid,) = captured(home)
+    world.index.decide_export([eid], "lerobot", allow=True, time_ns=5)
+    world.index.decide_export([eid], "lerobot", allow=False, time_ns=5)
+    world.index.decide_export([eid], "rlds", allow=False, time_ns=6)
+    world.index.decide_export([eid], "rlds", allow=True, time_ns=6)
+    assert world.index.episode(eid).allowed_exports == ()
+
+
+def test_a_withdrawal_takes_back_a_grant_made_through_add_label_too(home):
+    world, (eid,) = captured(home)
+    world.index.add_label(eid, "allowed_export", "lerobot")  # the Python path main has
+    assert run("data", "allow-export", "--withdraw", eid, "lerobot")[0] == 0
+    world.ds.refresh()
+    assert not export_decision(world.ds, eid, "lerobot")["allowed"]
+
+
+# ---------------------------------------------------------------- refused by name, nothing recorded
+
+
+def test_an_unknown_format_is_refused_by_name(home):
+    world, (eid,) = captured(home)
+    before = len(world.index.rows("label"))
+    code, out = run("data", "allow-export", eid, "parquet")
+    assert code == 2 and "parquet" in out and "lerobot" in out and "rlds" in out, out
+    with pytest.raises(ValueError, match="unknown export format 'parquet'"):
+        world.index.decide_export([eid], "parquet", allow=True)
+    assert len(world.index.rows("label")) == before
+
+
+@pytest.mark.parametrize("ref", ["ep_000000000000000000000000", "ses_000000000000000000000000", "nonsense"])
+def test_an_unknown_ref_is_refused_by_name(home, ref):
+    world, (eid,) = captured(home)
+    before = len(world.index.rows("label"))
+    code, out = run("data", "allow-export", eid, ref, "lerobot")
+    assert code == 2 and ref in out, out
+    with pytest.raises(KeyError, match="ep_000000000000000000000000"):
+        world.index.decide_export([eid, "ep_000000000000000000000000"], "lerobot", allow=True)
+    assert len(world.index.rows("label")) == before
+
+
+def test_an_unknown_licence_refuses_the_grant_for_every_target(home, tmp_path):
+    """All or nothing: one blocked episode and nothing is recorded, for it or the clear one beside it."""
+    world, (clear,) = captured(home)
+    blocked = local_import(world, tmp_path)[0]
+    before = len(world.index.rows("label"))
+    code, out = run("data", "allow-export", clear, blocked, "lerobot")
+    assert code == 1 and "refused" in out and blocked in out and "no clear licence" in out, out
+    assert len(world.index.rows("label")) == before
+    assert world.platform.meta.find(Event, type=EXPORT_DECIDED) == []
+
+
+def test_a_withdrawal_needs_no_clear_licence(home, tmp_path):
+    world = World(home)
+    blocked = local_import(world, tmp_path)[0]
+    code, out = run("data", "allow-export", "--withdraw", blocked, "lerobot")
+    assert code == 0, out
+
+
+def test_unclear_login_state_is_refused_as_license_is(home):
+    world, (eid,) = captured(home)
+    (home / "login.json").write_text("{invalid")
+    before = len(world.index.rows("label"))
+    for args in ((eid, "lerobot"), ("--withdraw", eid, "lerobot")):
+        code, out = run("data", "allow-export", *args)
+        assert code == 1 and "refused" in out, out
+    assert len(world.index.rows("label")) == before
+
+
+# ---------------------------------------------------------------- the same role check as a licence
+
+
+def _engineer(meta, ws):
+    mem = derived_id("mem", ws, "test-engineer")
+    if meta.try_get(Workspace, ws) is None:
+        meta.put(Workspace(id=ws, workspace_id=ws, name="test workspace"))
+    meta.put(Member(id=mem, workspace_id=ws, kind="person", display_name="eng@example.com",
+                    login_subject="test-engineer"))
+    meta.put(Role(id=derived_id("role", mem, "engineer"), workspace_id=ws, member_id=mem, name="engineer",
+                  granted_by=mem))
+    return mem
+
+
+@pytest.mark.parametrize("allow", [True, False])
+def test_only_an_admin_decides_exports_in_a_workspace(home, allow):
+    world = World(home)
+    ids = world.add(pattern_specs(1), name="s0")  # a workspace of its own: the local owner decides nothing there
+    meta, ws = world.platform.meta, world.ws
+    admin = admin_of(meta, ws)
+    world.index.add_label(ids[0], "license", "internal", member_id=admin, meta=meta)
+    with pytest.raises(RightsRefused, match="holds \\['engineer'\\]"):
+        world.index.decide_export(ids, "lerobot", allow=allow, member_id=_engineer(meta, ws), meta=meta)
+    with pytest.raises(RightsRefused, match="not the plain local workspace"):
+        world.index.decide_export(ids, "lerobot", allow=allow)  # no member named, not the local workspace
+    assert export_rows(world, ids[0]) == []
+    assert world.index.decide_export(ids, "lerobot", allow=allow, member_id=admin, meta=meta) == admin
+    assert export_rows(world, ids[0])[0]["member_id"] == admin
+
+
+def test_the_cli_refuses_another_workspace_with_nobody_signed_in(home):
+    world = World(home)
+    ids = world.add(pattern_specs(1), name="s0")
+    code, out = run("data", "allow-export", ids[0], "lerobot")
+    assert code == 1 and "local owner decides only in" in out, out
+
+
+# ---------------------------------------------------------------- shown in audit and lineage
+
+
+def test_audit_and_lineage_show_the_grant_and_the_withdrawal(home):
+    world, (eid,) = captured(home)
+    assert run("data", "allow-export", eid, "lerobot")[0] == 0
+    assert run("data", "allow-export", "--withdraw", eid, "lerobot")[0] == 0
+    (owner,) = owners(world.platform.meta)
+    world.ds.refresh()
+    rid = world.revise([{"step": "curate"}]).revision.id
+    for cmd in ("audit", "lineage"):
+        code, out = run("--json", "data", cmd, rid, "--raw-dir", str(home))
+        assert code == 0, out
+        got = [(x["episode_id"], x["format"], x["action"], x["member_id"]) for x in json.loads(out)["exports"]]
+        assert got == [(eid, "lerobot", "allowed", owner.id), (eid, "lerobot", "withdrawn", owner.id)], (cmd, out)
+        code, out = run("data", cmd, rid, "--raw-dir", str(home))
+        assert "lerobot export allowed by" in out and "lerobot export withdrawn by" in out, (cmd, out)
+
+
+# ---------------------------------------------------------------- check then act
+
+
+def test_a_licence_that_turns_unknown_after_the_cli_checks_still_refuses_the_grant(home, monkeypatch):
+    """The licence is read again under the index writer lock, in the same step as the write."""
+    from export_helpers import side_door_license
+
+    import rplat.cli.data as cli
+
+    world, (eid,) = captured(home)
+    checked = cli._check_decider
+
+    def check_then_change(meta, eps, member):
+        checked(meta, eps, member)
+        side_door_license(world.index, eid, "unknown")  # lands between the CLI's checks and the write
+
+    monkeypatch.setattr(cli, "_check_decider", check_then_change)
+    code, out = run("data", "allow-export", eid, "lerobot")
+    assert code == 1 and "no clear licence" in out, out
+    assert export_rows(world, eid) == [] and world.platform.meta.find(Event, type=EXPORT_DECIDED) == []

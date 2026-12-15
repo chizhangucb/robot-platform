@@ -211,7 +211,8 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
             if reason is None and fmt not in e.allowed_exports:
                 who = who or _who(ds, episode_id)
                 reason = (f"{who}{where} does not allow a {fmt} export in the {store} "
-                          f"(allowed exports: {sorted(e.allowed_exports) or 'none'})")
+                          f"(allowed exports: {sorted(e.allowed_exports) or 'none'}; a workspace admin allows one "
+                          "with rplat data allow-export, then revises again)")
             if reason is None:
                 why = _rights_problem(e, fmt)
                 if why:
