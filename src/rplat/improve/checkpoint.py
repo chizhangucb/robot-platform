@@ -351,11 +351,11 @@ def _rights_again(ds: Any, episode_ids: Sequence[str], decided: Mapping[str, str
     return [f"{when}: {p}" for p in problems]
 
 
-def _rate_problem(ep: Any, role: str, track: Any, snapshot_hz: float, window: tuple[int, int]) -> str | None:
-    """The episode's rate by the rule every exporter uses (``rplat.data.timing``, CHI-1014): its control steps
-    state a rate, exactly the snapshot's control rate (the rate the checkpoint is labelled with), and every
-    control step in its window keeps it. None when it does."""
-    from rplat.data.timing import stated_hz, timing_problem
+def _rate_problem(ep: Any, role: str, track: Any, snapshot_hz: float) -> str | None:
+    """The episode's rate by the rule every exporter uses (CHI-1014): its control steps state a rate (``nominal_hz``,
+    exact, never measured), and it is exactly the snapshot's control rate, the rate the checkpoint is labelled with.
+    None when it is."""
+    from rplat.data.loader import stated_hz
 
     hz = stated_hz(track.nominal_hz)
     if hz is None:
@@ -364,9 +364,7 @@ def _rate_problem(ep: Any, role: str, track: Any, snapshot_hz: float, window: tu
     if hz != snapshot_hz:
         return (f"episode {ep.id}: arm {role}'s control steps state {hz:g} Hz, its station snapshot says "
                 f"{snapshot_hz:g} Hz: the checkpoint's rate would not be the rate its frames were recorded at")
-    lo, hi = track.window(*window)
-    why = timing_problem(track.t[lo:hi], track.step[lo:hi], hz)
-    return f"episode {ep.id}: arm {role}: {why}" if why else None
+    return None
 
 
 def export_view(ds: Any, revision: Any, ns: Any, stats_art: Mapping[str, Any], dest: Path) -> ExportedView:
@@ -404,7 +402,7 @@ def export_view(ds: Any, revision: Any, ns: Any, stats_art: Mapping[str, Any], d
         role = roles.pop()
         track = view.source.tracks(ep.session_id).arms[role]
         hz, binding, snap = _arm_binding(ds.meta, ds, ep.session_id, role)
-        problem = _rate_problem(ep, role, track, hz, view.source.window(ep))
+        problem = _rate_problem(ep, role, track, hz)
         if problem:
             raise TrainingRefused([problem])
         names = tuple(binding.joint_names)

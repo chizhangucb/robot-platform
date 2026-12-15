@@ -227,7 +227,7 @@ def test_an_export_that_never_became_visible_is_still_cancelled_at_once(world, t
 def _at(world, step_ns, frames, hz):
     """A station that states ``hz`` and whose clock runs at 1e9 / ``step_ns`` (CHI-979: slightly off a whole rate).
     Since CHI-1014 the stated rate is exact (a stated 29.97 Hz has no whole export rate), so the drift is the clock's,
-    judged by the export's drift check (the station-grid rule of ``rplat.data.timing`` allows two periods)."""
+    judged by the export's drift check."""
     ids = world.add([EpSpec(lead=4, move=frames - 8, trail=4)], step_ns=step_ns, hz=hz)
     allow(world, ids)
     return world.revise([{"step": "curate"}]).revision, ids

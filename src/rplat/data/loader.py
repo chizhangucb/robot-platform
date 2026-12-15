@@ -19,6 +19,7 @@ given) stats that are fresh. It is the gate between a revision and a trainer.
 """
 from __future__ import annotations
 
+import math
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -57,6 +58,15 @@ class TrainFrame:
     takeover_phase: str
     weight: float = 1.0  # from the revision's mix
     applied: tuple[float, ...] | None = None  # the action System 0 passed on; None when the step has none
+
+
+def stated_hz(value: Any) -> float | None:
+    """A control-step stream's stated rate (``nominal_hz``) as a float, exact, or None when it is missing, not a
+    number, not finite or not above 0 (CHI-1014: an episode's rate is what it states, never measured)."""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        return None
+    hz = float(value)
+    return hz if math.isfinite(hz) and hz > 0 else None
 
 
 @dataclass(frozen=True)

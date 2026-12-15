@@ -1,8 +1,8 @@
 """CHI-1014: an export has one rate. A revision that mixes recording rates (50 Hz demos plus 30 Hz captures) was cut
 into one-frame episodes (every 33 ms step of a 30 Hz episode is a "gap" at 50 Hz), so 2 + 2 episodes exported as
-1204. Now every episode whose recorded rate (stated by its control-step streams, and kept by their stamps step by
-step, ``rplat.data.timing``) is not the export rate is refused by name with both rates, for every format, before
-anything is written. Each test here failed on 5a3ce57."""
+1204. Now every episode whose recorded rate (stated by its control-step streams, exact, never measured) is not the
+export rate is refused by name with both rates, for every format, before anything is written. Each test here failed
+on 5a3ce57."""
 import pytest
 from dataset_helpers import ARM, JOINTS, EpSpec, World
 from export_helpers import ALL, allow
@@ -65,7 +65,8 @@ def test_an_explicit_rate_refuses_every_episode_not_at_it(world, tmp_path, fps, 
 
 
 def test_an_episode_whose_stamps_are_not_its_stated_rate_is_refused(world, tmp_path):
-    """Stated 30 Hz, stamped at 50 Hz: the export would call it 50 Hz data recorded at 30, so it is refused."""
+    """Stated 30 Hz, stamped at 50 Hz: main measured 50 Hz and exported it so. The export rate is now the stated 30 Hz,
+    and main's own drift check refuses stamps that leave it."""
     ids = world.add([EpSpec(lead=4, move=40, trail=4)], step_ns=HZ50, hz=30.0)
     allow(world, ids)
     rev = world.revise([{"step": "curate"}]).revision
@@ -73,8 +74,8 @@ def test_an_episode_whose_stamps_are_not_its_stated_rate_is_refused(world, tmp_p
     with pytest.raises(ExportRefused) as e:
         export_revision(world.ds, rev, "lerobot", out)
     msg = str(e.value)
-    assert f"episode {ids[0]}: arm {ARM}: step 6 is -80.0 ms off the stated grid kept since step 0" in msg
-    assert "the stamps run at a 20.00 ms period per step there, about 50.00 Hz" in msg
+    assert f"episode {ids[0]}: step 47 (frame 47 of segment 0) drifts -626.7 ms" in msg
+    assert "recorded at 50.000 Hz, exported at 30 Hz (its stated rate)" in msg
     nothing_written(world, tmp_path, out)
 
 

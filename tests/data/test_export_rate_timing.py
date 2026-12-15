@@ -1,15 +1,13 @@
-"""CHI-1014 round 1: an episode's rate is the rate its control steps state (``nominal_hz``), an exact value, and the
-export rate must be exactly that. Its stamps are then checked against the station's schedule grid at the stated
-period, the recorded step numbers as the slots (``rplat.data.timing``): a skipped step number is a dropped tick (a
-gap, split as before), stamps stay within two periods of lateness of each other on the grid, and two or more gaps
-in a row that the step numbers do not count are a run at another period. One rule for every place that frames episodes by rate: the exporters and BC ``export_view``.
+"""CHI-1014: an episode's rate is the rate its control steps state (``nominal_hz``), an exact value, never measured
+from its stamps, and the export rate (``--fps``, else the revision's stated rate) must be exactly that. BC
+``export_view`` refuses a stream whose stated rate is not its snapshot's control rate.
 
-The four review probes (round 1) are here as tests: nearby stated rates at an export rate between them, a short
-episode with one dropped tick, a sustained rate change inside an episode, and BC trusting the snapshot rate."""
+Stamps are judged only as main judges them (gap split, drift check), unchanged. Whether a stated-rate episode's
+stamps keep that rate is a ticket of its own: the grid rule tried in rounds 1 and 2 was removed, and the probes
+here (a sustained rate change, alternating 31 / 29 ms steps, honest catch-ups) pin that they behave as on main."""
 import json
 
 import dataset_helpers
-import numpy as np
 import pytest
 from dataset_helpers import ARM, JOINTS, EpSpec, World
 from export_helpers import ALL, allow
@@ -109,96 +107,34 @@ def test_late_ticks_and_dropped_ticks_on_the_loop_grid_still_export(world, tmp_p
     assert (done.fps, done.frames, done.episodes) == (50, 48, 3)  # 1.95 periods is a gap, as on main
 
 
-# ---------------------------------------------------------------- finding 3: a run at another period
+# ---------------------------------------------------------------- finding 3: stamps are judged as on main
 
 
 @pytest.mark.parametrize("fmt", ALL)
-def test_a_sustained_rate_change_inside_an_episode_is_refused_by_step(world, tmp_path, monkeypatch, fmt):
-    """Stated 50 Hz, 20 ticks at 50 Hz then 10 at 30 Hz: the median hid it and it exported as 12 fragments."""
+def test_a_sustained_rate_change_inside_a_stated_episode_exports_as_main_does(world, tmp_path, monkeypatch, fmt):
+    """Stated 50 Hz, 20 ticks at 50 Hz then 10 at 30 Hz: the stamps are not judged against the stated rate here
+    (parked with the grid rule, see the module docstring), so it exports as main does, cut at every gap."""
     ids = world.add([EpSpec(lead=0, move=20, trail=0)], step_ns=HZ50)
     clock_with(monkeypatch, lambda call, ns: HZ30 if 21 <= call <= 30 else ns)
     ids += world.add([EpSpec(lead=0, move=30, trail=0)], step_ns=HZ50)
     monkeypatch.undo()
-    with pytest.raises(ExportRefused) as e:
-        export_revision(world.ds, rev_of(world, ids), fmt, tmp_path / "out", fps=50)
-    msg = str(e.value)
-    assert f"episode {ids[1]}: arm {ARM}: steps 20 to 29 are 33.33 ms apart" in msg
-    assert "the stated period is 20.00 ms (50 Hz)" in msg
-    assert ids[0] not in msg
-    assert not (tmp_path / "out").exists()
+    done = export_revision(world.ds, rev_of(world, ids), fmt, tmp_path / "out", fps=50)
+    assert (done.fps, done.frames, done.episodes) == (50, 50, 12)
 
 
-def test_stamps_running_slightly_off_the_stated_period_are_refused_once_they_slip_a_period(world, tmp_path):
-    """Stated 30 Hz, stamped at 32 Hz: every step is within a few ms, but the stamps leave the stated grid."""
+def test_stamps_off_the_stated_period_are_judged_at_the_stated_rate_by_the_drift_check(world, tmp_path):
+    """Stated 30 Hz, stamped at 32 Hz. Main measured 32 Hz and exported at 32. The export rate is now the stated
+    30 Hz, and main's own drift check refuses the stamps at that rate."""
     ids = world.add([EpSpec(lead=4, move=40, trail=4)], step_ns=31_250_000, hz=30.0)
     with pytest.raises(ExportRefused) as e:
         export_revision(world.ds, rev_of(world, ids), "lerobot", tmp_path / "out")
     msg = str(e.value)
-    assert f"episode {ids[0]}: arm {ARM}: step " in msg
-    assert "the stamps run at a 31.25 ms period" in msg and "the stated period is 33.33 ms (30 Hz)" in msg
+    assert f"episode {ids[0]}: step 47 (frame 47 of segment 0) drifts -97.9 ms" in msg
+    assert "recorded at 32.000 Hz, exported at 30 Hz (its stated rate)" in msg
+    assert not (tmp_path / "out").exists()
 
 
-def test_dropped_ticks_in_a_row_are_a_run_at_another_period(world, tmp_path, monkeypatch):
-    """Three steps in a row two periods long: one frame alone between each, which the export would cut into
-    one-frame episodes. (A whole episode at half its stated rate never gets this far: the integrity gate's
-    stream_rate check refuses it at revise time.)"""
-    clock_with(monkeypatch, lambda call, ns: 2 * ns if call in (20, 21, 22) else ns)
-    ids = world.add([EpSpec(lead=4, move=40, trail=4)], step_ns=HZ50)
-    monkeypatch.undo()
-    with pytest.raises(ExportRefused, match=f"episode {ids[0]}: arm {ARM}: steps 19 to 21 are 40.00 ms apart "
-                                            r"\(3 steps in a row over 1.5 periods"):
-        export_revision(world.ds, rev_of(world, ids), "lerobot", tmp_path / "out")
-
-
-# ---------------------------------------------------------------- the rule itself
-
-
-def grid(n, period, **moves):
-    t = np.arange(n, dtype=np.int64) * period
-    for i, d in moves.items():
-        t[int(i[1:]):] += d
-    return t, np.arange(n, dtype=np.int64)
-
-
-def test_the_timing_rule_in_numbers():
-    from rplat.data.timing import GAP_PERIODS, GAP_RUN, LATE_PERIODS, timing_problem
-
-    p = HZ50
-    assert (GAP_PERIODS, LATE_PERIODS, GAP_RUN) == (1.5, 2.0, 2)
-    assert timing_problem(*grid(50, p), 50.0) is None
-    assert timing_problem(*grid(2, p), 50.0) is None and timing_problem(*grid(1, p), 50.0) is None
-    t, s = grid(50, p)
-    t[10] += round(1.9 * p)  # a tick issued almost two periods late, the next right after it, then on time
-    t[11] += round(0.95 * p)
-    assert timing_problem(t, s, 50.0) is None
-    t, s = grid(50, p)
-    t[10:14] += np.rint(np.array([1.2, 0.8, 0.4, 0.0]) * p).astype(np.int64)  # late, then catching up over three ticks
-    assert timing_problem(t, s, 50.0) is None
-    t, s = grid(50, p, i10=p)  # one dropped tick the step numbers do not count
-    assert timing_problem(t, s, 50.0) is None
-    t, s = grid(50, p, i10=p, i11=p)  # two in a row
-    assert "steps 10 to 11 are 40.00 ms apart" in timing_problem(t, s, 50.0)
-    t, s = grid(50, p, i10=p, i12=p)  # two apart
-    assert timing_problem(t, s, 50.0) is None
-    s = np.arange(50) + np.repeat(np.arange(25), 2)  # the loop skipped ticks and counted them: dropped ticks
-    t = s * p
-    assert timing_problem(t, s, 50.0) is None
-    t = np.arange(50, dtype=np.int64) * 25_000_000  # 40 Hz stamps stated 50
-    assert "the stamps run at a 25.00 ms period" in timing_problem(t, np.arange(50), 50.0)
-    t = np.arange(50, dtype=np.int64) * 15_000_000  # faster than stated
-    assert "the stamps run at a 15.00 ms period" in timing_problem(t, np.arange(50), 50.0)
-    t, s = grid(50, p)
-    s[20:] += 3  # step numbers that skip three ticks the clock never lost
-    assert "step 23 is -60.0 ms off the stated grid kept since step 0" in timing_problem(t, s, 50.0)
-    t, s = grid(5, p)
-    t[3] = t[2]
-    assert "step 3 is not stamped after step 2" in timing_problem(t, s, 50.0)
-    t, s = grid(5, p)
-    s[3] = s[2]
-    assert "step 2 is not numbered after step 2" in timing_problem(t, s, 50.0)
-
-
-# ---------------------------------------------------------------- finding 4: BC export_view, same rule
+# ---------------------------------------------------------------- finding 4: BC export_view, stated rate vs snapshot
 
 
 def bc_world(tmp_path, monkeypatch, snapshot_hz=30, joints=JOINTS):
@@ -239,18 +175,6 @@ def test_bc_refuses_an_episode_whose_streams_state_another_rate_than_its_snapsho
     msg = str(e.value)
     assert f"episode {fifty[0]}: arm {ARM}'s control steps state 50 Hz, its station snapshot says 30 Hz" in msg
     assert thirty[0] not in msg
-    assert not (tmp_path / "export").exists()
-
-
-def test_bc_refuses_an_episode_whose_stamps_leave_the_stated_rate(tmp_path, monkeypatch):
-    from rplat.improve.checkpoint import TrainingRefused
-
-    w = bc_world(tmp_path, monkeypatch, snapshot_hz=50)
-    ok = w.add([EpSpec(lead=4, move=40, trail=4)], step_ns=HZ50, hz=50)
-    clock_with(monkeypatch, lambda call, ns: HZ30 if 21 <= call <= 30 else ns)
-    bad = w.add([EpSpec(lead=0, move=30, trail=0)], step_ns=HZ50, hz=50)
-    with pytest.raises(TrainingRefused, match=f"episode {bad[0]}: arm {ARM}: steps 20 to 29 are 33.33 ms apart"):
-        bc_export(w, ok + bad, tmp_path)
     assert not (tmp_path / "export").exists()
 
 
@@ -333,3 +257,57 @@ def test_bc_refuses_generated_50_hz_data_recorded_under_a_30_hz_snapshot(tmp_pat
         assert not (tmp_path / "export").exists()
     else:
         assert bc_export(w, ids, tmp_path).info["rate_hz"] == 50.0
+
+
+# ---------------------------------------------------------------- round 2: stamps are handled as main handles them
+
+
+def record_shaped(world, monkeypatch, step_at, *, shift=None, specs=None):
+    """A stated 50 Hz session whose n-th clock tick moves by ``step_at(n, ns)`` and whose recorded step numbers are
+    ``shift(step)``."""
+    clock_with(monkeypatch, step_at)
+    if shift:
+        from rplat.data.session import SessionWriter
+
+        real = SessionWriter.control_step
+        monkeypatch.setattr(SessionWriter, "control_step",
+                            lambda self, role, t, step, **kw: real(self, role, t, shift(step), **kw))
+    ids = world.add(specs or [EpSpec(lead=0, move=100, trail=0)], step_ns=HZ50, hz=50.0)
+    monkeypatch.undo()
+    return ids
+
+
+AS_MAIN = {  # (frames, exported episodes) main exports at --fps 50, measured on origin/main
+    "alternating": (100, 11),
+    "catch_up": (60, 3),
+    "skip_catch_up": (100, 2),
+}
+
+
+@pytest.mark.parametrize("fmt", ALL)
+@pytest.mark.parametrize("case", sorted(AS_MAIN))
+def test_stamps_of_a_stated_rate_episode_export_exactly_as_main(world, tmp_path, monkeypatch, fmt, case):
+    """Codex round 2 probes. Whether stamps keep the stated rate is not judged here (a ticket of its own): a stated
+    50 Hz episode exports at 50 fps through main's own gap split and drift check, refused or exported as on main.
+    alternating: 20 steps of 31 / 29 ms. catch_up: stamps 0, 32, 64, 68, 88 ms (two late ticks, then back on time).
+    skip_catch_up: step 20 is 60 ms late, the loop skips two ticks (step numbers +2) and catches up 1 ns later."""
+    ids = {
+        "alternating": lambda: record_shaped(
+            world, monkeypatch, lambda c, ns: (31_000_000 if c % 2 else 29_000_000) if 41 <= c <= 60 else ns),
+        "catch_up": lambda: record_shaped(
+            world, monkeypatch, lambda c, ns: {2: 32_000_000, 3: 32_000_000, 4: 4_000_000}.get(c, ns),
+            specs=[EpSpec(lead=0, move=60, trail=0)]),
+        "skip_catch_up": lambda: record_shaped(
+            world, monkeypatch, lambda c, ns: {21: ns + 60_000_000, 22: 1, 23: ns - 1}.get(c, ns),
+            shift=lambda s: s + (2 if s >= 21 else 0)),
+    }[case]()
+    done = export_revision(world.ds, rev_of(world, ids), fmt, tmp_path / "out", fps=50)
+    assert (done.fps, done.frames, done.episodes) == (50, *AS_MAIN[case])
+
+
+def test_bc_trains_an_honest_catch_up_recording_as_main_does(tmp_path, monkeypatch):
+    w = bc_world(tmp_path, monkeypatch, snapshot_hz=50)
+    ids = record_shaped(w, monkeypatch, lambda c, ns: {2: 32_000_000, 3: 32_000_000, 4: 4_000_000}.get(c, ns),
+                        specs=[EpSpec(lead=0, move=60, trail=0)])
+    out = bc_export(w, ids, tmp_path)
+    assert out.info["rate_hz"] == 50.0 and out.frames == 60

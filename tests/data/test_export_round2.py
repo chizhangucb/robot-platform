@@ -140,13 +140,12 @@ def _drifting_session(world, steps):
 
 
 def test_slow_steps_then_fast_ones_are_refused_though_the_ends_agree(world, tmp_path):
-    """Probe: interior drift of 126.7 ms with 10 ms at the end exported anyway. Since CHI-1014 the station-grid rule
-    (``rplat.data.timing``) refuses it first, on the raw control steps, once it is two periods off its grid."""
+    """Probe: interior drift of 126.7 ms with 10 ms at the end exported anyway."""
     ep, rev = _drifting_session(world, [33_000_000] + [46_000_000] * 10 + [20_000_000] * 10 + [33_000_000] * 10)
     with pytest.raises(ExportRefused) as e:
         export_revision(world.ds, rev, "lerobot", tmp_path / "out")
     msg = str(e.value)
-    assert f"episode {ep}: arm follower: step 6 is +76.0 ms off the stated grid kept since step 0" in msg
+    assert ep in msg and "step 10 " in msg and "+126.7 ms" in msg and "drifts +" in msg and "ms from t0" in msg
     assert not (tmp_path / "out").exists()
 
 
