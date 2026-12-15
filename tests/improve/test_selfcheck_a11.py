@@ -1,7 +1,6 @@
 """A11 self-check findings (Grok pass and checklist), each red before its fix."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
 
 import pytest
 from a11_kit import estimate, people, policy
@@ -11,7 +10,7 @@ from rplat.improve.checkpoint import CheckpointRefused
 from rplat.improve.ladder import RUNGS
 from rplat.improve.ledger import Ledger, SignedInApprover, SpendRefused, approve, request_approval
 from rplat.improve.preflight import Preflight
-from rplat.improve.promote import (CHECK_EVENT, PointerStale, PromotionRefused, RegressionRule, check_regression,
+from rplat.improve.promote import (PointerStale, PromotionRefused, RegressionRule, append_check, check_regression,
                                    history, promote, promotion_id, station_default)
 from rplat.improve.queue import JobRefused, submit
 from rplat.improve.recipe import RecipeConfig
@@ -47,9 +46,9 @@ def _rows(meta, ws, cks):
 
 
 def _check(meta, ws, sta, pid, regressed, seconds):
-    return meta.put(Event(workspace_id=ws, station_id=sta.id, type=CHECK_EVENT, severity="warn",
-                          created_at=datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=seconds),
-                          data={"promotion_id": pid, "regressed": regressed, "reasons": ["x"]}))
+    """A check verdict appended as the station's next check (``seconds`` only orders the calls in the tests)."""
+    return append_check(meta, workspace_id=ws, station_id=sta.id,
+                        data={"promotion_id": pid, "regressed": regressed, "reasons": ["x"]})
 
 
 # ---------------------------------------------------------------- spend

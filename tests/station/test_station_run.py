@@ -26,6 +26,8 @@ def _stations():
 
 def go(platform, wiring=None, **kw):
     kw = {"episodes": 2, "episode_s": 0.5, "sim_time": True, "threaded": False, **kw}
+    if "checkpoint_id" not in kw:
+        kw.setdefault("policy_name", "scripted")
     return run_sim_session(platform, wiring or SimWiring(control_hz=50.0), workspace_id=snap.LOCAL_WORKSPACE_ID,
                            allow_fakes=True, **kw)
 

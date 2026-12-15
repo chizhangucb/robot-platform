@@ -81,7 +81,7 @@ def test_a11_live_proof(tmp_path, monkeypatch):
     while True:
         reset_stations()
         r = run_sim_session(p, SimWiring(control_hz=RATE), episodes=10 if seed < EXPERT else 1, workspace_id=WS,
-                            allow_fakes=True, sim_time=True, threaded=False, seed=seed, episode_s=12.0)
+                            allow_fakes=True, sim_time=True, threaded=False, seed=seed, episode_s=12.0, policy_name="scripted")
         assert r.stopped is None
         sessions.append(r.session_id)
         seed += len(r.episodes)

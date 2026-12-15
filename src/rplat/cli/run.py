@@ -2,10 +2,12 @@
 
   rplat run --station sim6 --policy scripted --episodes 3
   rplat run --station sim6 --checkpoint ck_... --episodes 10
+  rplat run --station sim6 --episodes 10        # the station's promoted checkpoint (rplat promotion)
 
-Only simulated stations exist today (real arms come later). The policy is the scripted baseline or a trained
-checkpoint (A10), which starts only after its artifact, norm stats, execution settings and a latency result on
-this host are verified (exit 2 naming why). A station never enrolled is enrolled on first use; a station that fails
+Only simulated stations exist today (real arms come later). The policy is the scripted baseline, a trained
+checkpoint (A10), or with neither given the station's promoted checkpoint (A11), never a fallback: a station with
+no runnable promoted checkpoint refuses the start (exit 2 naming why). A trained checkpoint starts only after its
+artifact, norm stats, execution settings and a latency result on this host are verified (exit 2 naming why). A station never enrolled is enrolled on first use; a station that fails
 its check does not move (exit 1). The loop rate is the station's ``control_hz`` (set it in the station config).
 """
 from __future__ import annotations
@@ -20,11 +22,15 @@ STATIONS = ("sim6",)
 POLICIES = ("scripted",)
 
 
+def _source(r) -> str:
+    return f"promoted, {r.promotion_id}" if r.selected_by == "promotion" else "given"
+
+
 def _text(r) -> str:
     j = r.jitter.get("lateness_ms", {})
     lines = [f"session {r.session_id}  station {r.station_id}  snapshot {r.snapshot_id}",
              f"  file {r.path}",
-             f"  checkpoint {r.checkpoint_id}  {r.rate_hz:g} Hz  lateness p50 {j.get('p50', 0):.3f} ms  "
+             f"  checkpoint {r.checkpoint_id} ({_source(r)})  {r.rate_hz:g} Hz  lateness p50 {j.get('p50', 0):.3f} ms  "
              f"p99 {j.get('p99', 0):.3f} ms  max {j.get('max', 0):.3f} ms"]
     if r.enrolled:
         lines.append("  station enrolled on first use")
@@ -41,7 +47,8 @@ def register(app: typer.Typer) -> None:
     @app.command("run")
     def run(ctx: typer.Context,
             station: str = typer.Option(..., "--station", help=f"Which station: {', '.join(STATIONS)}."),
-            policy: str = typer.Option(None, "--policy", help=f"Which policy: {', '.join(POLICIES)} (or give --checkpoint)."),
+            policy: str = typer.Option(None, "--policy", help=f"Which policy: {', '.join(POLICIES)} (or give "
+                                       "--checkpoint; neither runs the station's promoted checkpoint)."),
             checkpoint: str = typer.Option(None, "--checkpoint", help="A trained checkpoint id (ck_...) to run."),
             episodes: int = typer.Option(1, "--episodes", "-n", min=1, help="How many episodes."),
             config: Path = typer.Option(None, "--config", "-c", help="Station config (YAML), as for `rplat station`."),
@@ -65,9 +72,7 @@ def register(app: typer.Typer) -> None:
         if station not in STATIONS:
             raise typer.BadParameter(f"unknown station {station!r}; known: {', '.join(STATIONS)}",
                                      param_hint="--station")
-        if checkpoint is None and policy is None:
-            raise typer.BadParameter("give --policy scripted or --checkpoint <id>", param_hint="--policy")
-        if checkpoint is None and policy not in POLICIES:
+        if checkpoint is None and policy is not None and policy not in POLICIES:
             raise typer.BadParameter(f"unknown policy {policy!r}; known: {', '.join(POLICIES)} (a trained policy, A10, "
                                      "runs from --checkpoint)", param_hint="--policy")
         try:

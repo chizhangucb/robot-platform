@@ -339,7 +339,7 @@ def register(app: typer.Typer) -> None:
                  f"  plan {res.plan_id}  comparison {d['comparison_id']}  check event {res.event.id}",
                  f"  {secs:.1f} s ({load_before} before, {load_after} after)"]
         if res.restored is not None:
-            lines.append(f"  RESTORED {res.baseline_id} as {res.restored.id} (logged {res.restore_event.id})")
+            lines.append(f"  RESTORED {res.restored.checkpoint_id} as {res.restored.id} (logged {res.restore_event.id})")
         elif res.restore_event is not None:
             lines.append(f"  RESTORE REFUSED (logged {res.restore_event.id})")
         emit(d, wants_json(ctx, as_json), "\n".join(lines))

@@ -1,0 +1,345 @@
+"""A11 round 1 review findings, each red before its fix.
+
+1. The promoted checkpoint is what runs: a session started with no explicit policy runs the station's promoted
+   checkpoint through A10's start verification, records that it came from the promotion, and is refused by name when
+   there is none that can run. Never a fallback to the scripted policy or another checkpoint.
+2. A checkpoint with any recorded regression is never a baseline or a restore target: the baseline, the verdicts it
+   depends on and the commit are read and written under one lock.
+"""
+from __future__ import annotations
+
+import json
+
+import pytest
+from a10_kit import WS, recipe_dict
+from a11_kit import _measure
+from typer.testing import CliRunner
+
+from rplat.adapters.meta.fake import FakeMetaStore
+from rplat.cli import build_app
+from rplat.data.session import SessionReader
+from rplat.improve.checkpoint import CheckpointRefused, TrainRecipe, train_checkpoint
+from rplat.improve.promote import (CHECK_EVENT, RESTORE_REFUSED_EVENT, CheckRefused, PromotionRefused,
+                                   RegressionRule, append_check, check_regression, history, promote, promotion_id,
+                                   station_default)
+from rplat.schema import Checkpoint, Event, Promotion, Station, Trial, new_id
+from rplat.station.discovery import SimWiring
+from rplat.station.executor import LoadRefused
+from rplat.station.loop import run_sim_session
+
+RULE = RegressionRule.from_dict({"metric": "success_rate", "max_drop": 0.1, "pairs": 1})
+
+
+def kw(pr):
+    return dict(member_id=pr.member, workspace_id=WS, allow_fakes=True)
+
+
+def station_of(p):
+    return next(s for s in p.meta.find(Station, name="sim6") if s.workspace_id == WS)
+
+
+def tamper(p, ck_id):
+    ck = p.meta.get(Checkpoint, ck_id)
+    p.blob.put(ck.artifact_key, p.blob.get(ck.artifact_key)[:-1] + b"\x01")
+
+
+def outcomes(baseline_only: bool, during=None):
+    """Seeded trials: only the baseline succeeds (a regression), or every trial succeeds (a pass). ``during`` runs
+    while the trials run, before the verdict is recorded."""
+    def run(platform, plan, **k):
+        base = min(plan.trials, key=lambda s: s.index).checkpoint_id
+        out = [platform.meta.put(Trial(
+            workspace_id=plan.workspace_id, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
+            station_id=s.station_id, initial_condition=s.initial_condition,
+            success=(s.checkpoint_id == base) if baseline_only else True)) for s in plan.trials]
+        if during is not None:
+            during()
+        return out
+    return run
+
+
+def start(p, **k):
+    return run_sim_session(p, SimWiring(), episodes=1, workspace_id=WS, sim_time=True, threaded=False,
+                           allow_fakes=True, episode_s=0.1, **k)
+
+
+def loads(r):
+    return [e["data"]["checkpoint_id"] for e in SessionReader(r.path).events() if e["type"] == "policy_load"]
+
+
+def selected(p, session_id):
+    return [e.data for e in p.meta.find(Event, type="policy_selected") if e.data.get("session_id") == session_id]
+
+
+def sessions(p):
+    d = p.home / "sessions"
+    return sorted(d.iterdir()) if d.exists() else []
+
+
+def third(p, pr):
+    ck = train_checkpoint(p, revision_id=pr.revision, recipe=TrainRecipe.from_dict(recipe_dict(name="third", steps=7)),
+                          member_id=pr.member).checkpoint.id
+    _measure(p, ck)
+    return ck
+
+
+# ---------------------------------------------------------------- 1. the promoted checkpoint is what runs
+
+
+def test_a_start_with_no_policy_runs_the_promoted_checkpoint(pair):
+    p, pr = pair
+    rec = promote(p, pr.good, **kw(pr))
+    r = start(p)
+    assert r.stopped is None and r.episodes[0].ticks > 0
+    assert r.checkpoint_id == pr.good and loads(r) == [pr.good]
+    assert (r.selected_by, r.promotion_id) == ("promotion", rec.id)
+    assert selected(p, r.session_id) == [{"session_id": r.session_id, "checkpoint_id": pr.good,
+                                          "policy_adapter": p.meta.get(Checkpoint, pr.good).policy_adapter,
+                                          "selected_by": "promotion", "promotion_id": rec.id}]
+
+
+def test_a_start_after_a_restore_runs_the_restored_checkpoint(pair):
+    p, pr = pair
+    promote(p, pr.good, **kw(pr))
+    promote(p, pr.worse, **kw(pr))
+    assert start(p).checkpoint_id == pr.worse
+    res = check_regression(p, rule=RULE, runner=outcomes(baseline_only=True), **kw(pr))
+    assert res.status == "regressed" and res.restored.checkpoint_id == pr.good
+    r = start(p)
+    assert r.checkpoint_id == pr.good and loads(r) == [pr.good]
+    assert (r.selected_by, r.promotion_id) == ("promotion", res.restored.id)
+
+
+def test_an_explicit_policy_still_wins_and_is_recorded_as_given(pair):
+    p, pr = pair
+    promote(p, pr.good, **kw(pr))
+    r = start(p, checkpoint_id=pr.worse)
+    assert r.checkpoint_id == pr.worse and (r.selected_by, r.promotion_id) == ("explicit", None)
+    assert selected(p, r.session_id)[0]["selected_by"] == "explicit"
+    r = start(p, policy_name="scripted")
+    assert r.checkpoint_id not in (pr.good, pr.worse) and r.selected_by == "explicit"
+    assert p.meta.get(Checkpoint, r.checkpoint_id).policy_adapter == "scripted"
+
+
+def test_a_start_with_nothing_promoted_is_refused_and_never_falls_back(pair):
+    p, pr = pair
+    before, picked = sessions(p), len(p.meta.find(Event, type="policy_selected"))
+    with pytest.raises(LoadRefused, match="no promoted checkpoint"):
+        start(p)
+    assert sessions(p) == before and len(p.meta.find(Event, type="policy_selected")) == picked
+
+
+def test_a_start_on_a_station_never_enrolled_is_refused_and_creates_nothing(tmp_path):
+    from rplat.platform import Platform
+
+    p = Platform.ephemeral(tmp_path / "home")
+    with pytest.raises(LoadRefused, match="no promoted checkpoint"):
+        start(p)
+    assert p.meta.find(Station) == [] and sessions(p) == []
+
+
+def test_a_promoted_checkpoint_that_fails_verification_refuses_the_start_by_name(pair):
+    p, pr = pair
+    rec = promote(p, pr.good, **kw(pr))
+    tamper(p, pr.good)
+    before, picked = sessions(p), len(p.meta.find(Event, type="policy_selected"))
+    with pytest.raises(CheckpointRefused, match=f"promoted checkpoint {pr.good} \\(promotion {rec.id}\\)"):
+        start(p)
+    assert sessions(p) == before and len(p.meta.find(Event, type="policy_selected")) == picked
+
+
+def test_a_regressed_default_whose_restore_was_refused_refuses_the_start_and_clears_the_pointer(pair):
+    p, pr = pair
+    promote(p, pr.good, **kw(pr))
+    promote(p, pr.worse, **kw(pr))
+    res = check_regression(p, rule=RULE, runner=outcomes(True, during=lambda: tamper(p, pr.good)), **kw(pr))
+    assert res.status == "regressed" and res.restored is None
+    assert station_of(p).live_checkpoint_id is None
+    with pytest.raises(LoadRefused, match="regressed and the last good one could not be restored"):
+        start(p)
+
+
+def test_a_stale_pointer_is_brought_in_line_or_the_start_is_refused(pair, monkeypatch):
+    import rplat.improve.promote as mod
+
+    p, pr = pair
+    promote(p, pr.good, **kw(pr))
+    promote(p, pr.worse, **kw(pr))
+
+    def point_at(ck):
+        st, v = p.meta.get_versioned(Station, station_of(p).id)
+        p.meta.put_expecting(st.model_copy(update={"live_checkpoint_id": ck}), v)
+
+    point_at(pr.good)  # a pointer left behind (PointerStale): the history says worse
+    assert start(p).checkpoint_id == pr.worse and station_of(p).live_checkpoint_id == pr.worse
+    point_at(pr.good)
+    monkeypatch.setattr(mod, "_point_station", lambda *a, **k: False)
+    with pytest.raises(LoadRefused, match=f"pointer names {pr.good} but its promotion history names {pr.worse}"):
+        start(p)
+
+
+def test_rplat_run_with_no_policy_runs_the_promoted_checkpoint(pair, monkeypatch):
+    p, pr = pair
+    monkeypatch.setenv("RPLAT_HOME", str(pr.home))
+    monkeypatch.setenv("RPLAT_ALLOW_FAKES", "1")
+    args = ["run", "--station", "sim6", "--episode-s", "0.2", "--json"]
+    r = CliRunner().invoke(build_app(), args)
+    assert r.exit_code == 2 and "no promoted checkpoint" in r.output
+    rec = promote(p, pr.good, **kw(pr))
+    r = CliRunner().invoke(build_app(), args)
+    assert r.exit_code == 0, r.output
+    out = json.loads(r.stdout)
+    assert (out["checkpoint_id"], out["selected_by"], out["promotion_id"]) == (pr.good, "promotion", rec.id)
+
+
+# ---------------------------------------------------------------- 2. no known-bad baseline or restore target
+
+
+def test_concurrent_regression_cannot_leave_a_bad_baseline(pair):
+    """A good; B passes; C is being promoted with B as its baseline when B's recheck regresses (and restoring A is
+    refused, A tampered). C's append must see the verdict: its baseline is never B, so no later restore brings B
+    back."""
+    p, pr = pair
+    c = third(p, pr)
+    promote(p, pr.good, **kw(pr))
+    promote(p, pr.worse, **kw(pr))
+    assert check_regression(p, rule=RULE, runner=outcomes(False), **kw(pr)).status == "passed"
+    real = p.meta.put_if_unmoved
+    fired = []
+
+    def put_if_unmoved(rec, expect):
+        if isinstance(rec, Promotion) and rec.checkpoint_id == c and not fired:
+            fired.append(check_regression(p, rule=RULE, runner=outcomes(True, during=lambda: tamper(p, pr.good)),
+                                          **kw(pr)))
+        return real(rec, expect)
+
+    p.meta.put_if_unmoved = put_if_unmoved
+    rec = promote(p, c, **kw(pr))
+    assert fired[0].status == "regressed" and fired[0].restored is None
+    assert rec.previous_checkpoint_id == pr.good != pr.worse
+    res = check_regression(p, rule=RULE, runner=outcomes(True), **kw(pr))
+    assert res.restored is None or res.restored.checkpoint_id != pr.worse
+    rows = history(p.meta, WS, station_of(p).id).rows
+    assert all(r.checkpoint_id != pr.worse for r in rows if r.action == "rollback")
+
+
+def test_a_regression_recorded_after_a_promotion_is_never_restored_to(pair):
+    """The other order: B's check is still running when C lands with B as its baseline; B's verdict (regressed)
+    lands after. C's check then compares against A, and its restore brings back A, never B."""
+    p, pr = pair
+    c = third(p, pr)
+    promote(p, pr.good, **kw(pr))
+    promote(p, pr.worse, **kw(pr))
+    assert check_regression(p, rule=RULE, runner=outcomes(False), **kw(pr)).status == "passed"
+    landed = []
+    late = check_regression(p, rule=RULE, runner=outcomes(True, during=lambda: landed.append(promote(p, c, **kw(pr)))),
+                            **kw(pr))
+    assert landed[0].previous_checkpoint_id == pr.worse  # B was clean when C landed
+    assert late.status == "regressed" and late.restored is None  # C landed meanwhile: nothing restored over it
+    assert late.restore_event.type == RESTORE_REFUSED_EVENT
+    res = check_regression(p, rule=RULE, runner=outcomes(True), **kw(pr))
+    assert res.baseline_id == pr.good and res.event.data["recorded_baseline_id"] == pr.worse
+    assert res.status == "regressed" and res.restored.checkpoint_id == pr.good
+    assert res.restore_event.data["to_checkpoint_id"] == pr.good
+    assert start(p).checkpoint_id == pr.good
+
+
+class _Platform:
+    def __init__(self, meta):
+        self.meta, self.home = meta, "/nonexistent-a11-home"
+
+
+class _Wiring:
+    station, role = "sim6", "follower"
+
+
+def _rows(meta, ws, cks):
+    sta = meta.put(Station(workspace_id=ws, name="sim6"))
+    prev, out = None, []
+    for i, ck in enumerate(cks):
+        out.append(meta.put(Promotion(id=promotion_id(ws, sta.id, i), workspace_id=ws, station_id=sta.id,
+                                      checkpoint_id=ck, previous_checkpoint_id=prev, approved_by=new_id("mem"),
+                                      action="promote")))
+        prev = ck
+    return sta, out
+
+
+def _verdict(meta, ws, sta, row, regressed):
+    return append_check(meta, workspace_id=ws, station_id=sta.id, data={
+        "promotion_id": row.id, "checkpoint_id": row.checkpoint_id, "regressed": regressed, "reasons": ["x"]})
+
+
+@pytest.fixture
+def unit(monkeypatch):
+    """A fake store with promotions A, B, C (each the next one's baseline), B passed; verification and the
+    station's start pose stubbed (the trials are seeded)."""
+    import rplat.improve.promote as mod
+
+    monkeypatch.setattr(mod, "verify_for_station", lambda *a, **k: None)
+    monkeypatch.setattr(mod, "_start_pose", lambda *a, **k: [0.0] * 6)
+    monkeypatch.setattr("rplat.station.snapshot.current_snapshot", lambda *a, **k: object())
+    from rplat.station.loop import ensure_task
+
+    meta = FakeMetaStore()
+    ws = new_id("ws")
+    task = ensure_task(meta, ws)
+    sta, rows = _rows(meta, ws, [new_id("ck") for _ in range(3)])
+    _verdict(meta, ws, sta, rows[1], False)
+    return meta, ws, sta, rows, task
+
+
+def test_no_clean_restore_target_leaves_no_runnable_default(unit, monkeypatch):
+    """A has a recorded regression; B is found regressed while C's check runs. C regresses: there is nothing clean
+    to restore, so the restore is refused and the station has no runnable default (never a known-bad one)."""
+    meta, ws, sta, (ra, rb, rc), task = unit
+    _verdict(meta, ws, sta, ra, True)
+    res = _check_c(meta, ws, sta, task, monkeypatch, during=lambda: _verdict(meta, ws, sta, rb, True),
+                   baseline_only=True)
+    assert res.status == "regressed" and res.restored is None
+    assert "no clean checkpoint to restore" in res.restore_event.data["reasons"][0]
+    assert [r.action for r in history(meta, ws, sta.id).rows] == ["promote"] * 3
+    with pytest.raises(PromotionRefused, match="could not be restored"):
+        station_default(meta, ws, sta.id)
+    assert meta.get(Station, sta.id).live_checkpoint_id is None
+
+
+def test_a_pass_against_a_baseline_found_regressed_meanwhile_decides_nothing(unit, monkeypatch):
+    meta, ws, sta, (ra, rb, rc), task = unit
+    res = _check_c(meta, ws, sta, task, monkeypatch, during=lambda: _verdict(meta, ws, sta, rb, True),
+                   baseline_only=False)
+    assert res.status == "incomplete" and res.event.data["regressed"] is None
+    assert any("found regressed while this check ran" in r for r in res.reasons)
+
+
+def test_a_check_with_no_clean_baseline_is_refused(unit, monkeypatch):
+    meta, ws, sta, (ra, rb, rc), task = unit
+    _verdict(meta, ws, sta, ra, True)
+    _verdict(meta, ws, sta, rb, True)
+    with pytest.raises(CheckRefused, match="no earlier checkpoint on the station is clean"):
+        _check_c(meta, ws, sta, task, monkeypatch, during=None, baseline_only=True)
+
+
+def test_a_check_written_outside_its_sequence_refuses_the_history(unit):
+    meta, ws, sta, rows, task = unit
+    meta.put(Event(workspace_id=ws, station_id=sta.id, type=CHECK_EVENT,
+                   data={"promotion_id": rows[1].id, "regressed": False, "reasons": ["x"]}))
+    with pytest.raises(PromotionRefused, match="not in its regression check sequence"):
+        history(meta, ws, sta.id)
+
+
+def _check_c(meta, ws, sta, task, monkeypatch, *, during, baseline_only):
+    """Run the regression check on C with seeded trials; the candidate's checkpoint record is stubbed to name
+    ``task`` (no trained artifact in a fake store)."""
+    real_get = meta.get
+
+    class _Ck:
+        task_id = task.id
+
+    def get(cls, id_):
+        if cls is Checkpoint:
+            return _Ck
+        return real_get(cls, id_)
+
+    monkeypatch.setattr(meta, "get", get)
+    return check_regression(_Platform(meta), member_id=new_id("mem"), workspace_id=ws, rule=RULE, wiring=_Wiring(),
+                            allow_fakes=True, runner=outcomes(baseline_only, during=during))
