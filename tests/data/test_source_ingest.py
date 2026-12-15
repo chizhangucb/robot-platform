@@ -8,7 +8,7 @@ from rplat.adapters.data_source.fake import FakeDataSource
 from rplat.data.gate import gate_session
 from rplat.data.index import Index
 from rplat.data.session import SessionReader
-from rplat.data.source_ingest import SinkRefused, Target, index_and_gate, write_sessions
+from rplat.data.source_ingest import SinkRefused, Target, abandon, index_and_gate, write_sessions
 from rplat.schema import new_id
 from rplat.slots import SourceEpisode, SourceFrame
 
@@ -43,6 +43,7 @@ def test_an_honest_episode_is_written_sealed_and_passes_the_gate(tmp_path):
     r = SessionReader(w.path)
     assert r.sealed and r.meta.mode == "teleop" and w.frames == 10
     assert gate_session(w.path).passed
+    abandon([w])
 
 
 def test_a_sim_episode_makes_a_sim_session_unless_the_mode_is_given(tmp_path):
@@ -50,6 +51,7 @@ def test_a_sim_episode_makes_a_sim_session_unless_the_mode_is_given(tmp_path):
     assert SessionReader(w.path).meta.mode == "sim"
     (w2,) = write_sessions([ep()], target(tmp_path, "watch"), PROV, nominal_hz=HZ)
     assert SessionReader(w2.path).meta.mode == "watch"
+    abandon([w, w2])
 
 
 @pytest.mark.parametrize("what,mutate", [
@@ -134,11 +136,13 @@ def test_the_last_sample_falls_at_the_import_time_and_write_time_equals_capture_
     assert all(m.write_time_ns == m.log_time_ns for m in r.messages(["/arm/arm/joint_states"]))
     (ev,) = [e for e in r.events() if e["type"] == "source_import"]
     assert ev["data"]["imported_at_ns"] == now and ev["data"]["provenance"] == "test:sink@1"
+    abandon([w])
 
 
 def test_the_fake_source_goes_through_the_same_sink(tmp_path):
     ws = run(tmp_path, FakeDataSource(count=3).episodes(9))
     assert len(ws) == 3 and all(gate_session(w.path).passed for w in ws)
+    abandon(ws)
 
 
 def test_the_dataset_group_keeps_episodes_apart_in_time(tmp_path):
@@ -148,6 +152,7 @@ def test_the_dataset_group_keeps_episodes_apart_in_time(tmp_path):
     spans = sorted((e["log_time_ns"], e["type"]) for e in r.events() if e["type"] in ("episode_start", "episode_end"))
     assert [t for _, t in spans] == ["episode_start", "episode_end", "episode_start", "episode_end"]
     assert spans[1][0] < spans[2][0]
+    abandon([w])
 
 
 def test_index_and_gate_flags_a_failing_episode_and_leaves_the_file_alone(tmp_path):

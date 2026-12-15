@@ -9,7 +9,7 @@ from rplat.adapters.data_source.watch import WatchSource
 from rplat.data.gate import gate_session
 from rplat.data.index import Index
 from rplat.data.session import SessionReader, SessionWriter
-from rplat.data.source_ingest import Target, write_sessions
+from rplat.data.source_ingest import Target, abandon, write_sessions
 from rplat.schema import new_id
 
 JOINTS = ("shoulder_pan", "elbow_flex", "gripper")
@@ -84,6 +84,7 @@ def test_a_round_trip_through_the_sink_passes_the_gate(tmp_path, kind):
     ws = write_sessions(eps, t, {"provenance": "session:copy"}, nominal_hz=30.0)
     assert len(ws) == 2 and all(gate_session(w.path).passed for w in ws)
     assert SessionReader(ws[0].path).meta.mode == mode
+    abandon(ws)
 
 
 @pytest.mark.parametrize("why,kw,note", [

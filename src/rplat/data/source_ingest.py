@@ -33,9 +33,12 @@ from __future__ import annotations
 import math
 import os
 import shutil
+import signal
+import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -278,6 +281,12 @@ def _drop(raw: Path, import_id: str, lock: ImportLock, files: Mapping[str, str],
     Never a file a published index row references (it is not published: nothing of it is switched in yet), and never
     a file this import did not write that sits at one of its names (CHI-1013): a file it moved into the raw folder is
     known by its identity, one whose move a stop cut short by its own content (``remove_own``)."""
+    with ctrl_c_held():
+        _drop_held(raw, import_id, lock, files, moved)
+
+
+def _drop_held(raw: Path, import_id: str, lock: ImportLock, files: Mapping[str, str],
+               moved: Mapping[str, Identity]) -> None:
     _OPEN.pop(import_id, None)
     try:
         doubt = False  # a file at one of its names that may be its own cannot be read: the journal stays for a sweep
@@ -289,6 +298,33 @@ def _drop(raw: Path, import_id: str, lock: ImportLock, files: Mapping[str, str],
     finally:
         lock.release(remove=True)
         _tidy(raw)
+
+
+@contextmanager
+def ctrl_c_held() -> Iterator[None]:
+    """A Ctrl-C (SIGINT) that comes during the block waits until the block is done, then is raised as usual. The
+    import's cleanup runs inside one, so a second Ctrl-C while an interrupted import cleans up neither stops the
+    cleanup part way nor escapes the command's own interrupt line as a bare traceback (CHI-994). Only the main thread
+    runs Python's signal handlers, so elsewhere this does nothing. Nested blocks hand a held Ctrl-C outwards."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    held: list[int] = []
+    previous = signal.getsignal(signal.SIGINT)
+    swapped = False
+
+    def hold(signum: int, frame: Any) -> None:
+        held.append(signum)
+
+    try:
+        signal.signal(signal.SIGINT, hold)
+        swapped = True
+        yield
+    finally:
+        if swapped:
+            signal.signal(signal.SIGINT, previous if previous is not None else signal.SIG_DFL)
+        if held:
+            signal.raise_signal(signal.SIGINT)
 
 
 def _tidy(raw: Path) -> None:
@@ -427,24 +463,25 @@ def index_and_gate_all(written: Sequence[Written], index: Any, *, meta: Any = No
     except Exception as e:  # noqa: BLE001 - re-raised below unless the switch had landed
         err = e
     finally:
-        if state is not True:  # did the switch land before whatever stopped us? the index says, not a flag
-            state = _published(index, files)
-        _OPEN.pop(import_id, None)
-        if outcome is not None:
-            outcome.update(committed=state, sessions=sorted(files) if state else [])
-        if state is False:
-            _drop(raw, import_id, lock, files, moved)
-        elif state is None:
-            lock.release()  # cannot tell: keep everything; the next sweep decides with the index readable
-        else:
-            try:
-                if set(sha) == set(files):
-                    write_journal(raw, Journal(import_id, COMMITTED, files, sha))
-            except Exception as e:  # noqa: BLE001 - the journal only lags the index; a pending one is rolled forward
-                after.append(f"marking its journal committed failed ({type(e).__name__}: {e}); the next import or "
-                             "rebuild does it")
-            finally:
-                lock.release(remove=True)
+        with ctrl_c_held():  # a second Ctrl-C waits for the cleanup, then is raised (CHI-994)
+            if state is not True:  # did the switch land before whatever stopped us? the index says, not a flag
+                state = _published(index, files)
+            _OPEN.pop(import_id, None)
+            if outcome is not None:
+                outcome.update(committed=state, sessions=sorted(files) if state else [])
+            if state is False:
+                _drop(raw, import_id, lock, files, moved)
+            elif state is None:
+                lock.release()  # cannot tell: keep everything; the next sweep decides with the index readable
+            else:
+                try:
+                    if set(sha) == set(files):
+                        write_journal(raw, Journal(import_id, COMMITTED, files, sha))
+                except Exception as e:  # noqa: BLE001 - the journal only lags the index; a pending one is rolled
+                    after.append(f"marking its journal committed failed ({type(e).__name__}: {e}); the next import "
+                                 "or rebuild does it")
+                finally:
+                    lock.release(remove=True)
     if state is True and err is not None:  # the import is in: what failed after the switch is said, not raised
         after.insert(0, f"{type(err).__name__}: {err}")
     elif err is not None:
