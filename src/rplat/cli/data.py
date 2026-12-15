@@ -127,8 +127,111 @@ def register(app: typer.Typer) -> None:
              wants_json(ctx, as_json), f"recorded exception {exc.id}: {check} skipped for "
              + (f"episode {episode}" if episode else f"session {head.session_id}"))
 
+    @grp.command("license")
+    def license_cmd(ctx: typer.Context,
+                    targets: list[str] = typer.Argument(..., help="Session ids (ses_...) for all their episodes, "
+                                                        "or episode ids (ep_...)."),
+                    licence: str = typer.Argument(..., help="The licence, as named: mit, apache-2.0, cc-by-4.0, "
+                                                  "internal and so on. Not 'unknown' or 'other'."),
+                    as_json: bool = JsonOption,
+                    index: Path | None = typer.Option(None, "--index", help="Index directory (default: "
+                                                      "<home>/index).")) -> None:
+        """Record a licence decision (ADR 0016). Only an Admin of the episode's workspace decides: signed in, the
+        signed-in member; with nobody signed in on a plain local home, its local owner, in the local workspace
+        only. Exit 1 when refused (the reason is named), 2 on a bad input."""
+        from rplat.data.index import RightsRefused, clean_license
+
+        if clean_license(licence) is None:
+            raise typer.BadParameter(f"{licence!r} is not a clear licence: name one (not 'unknown' or 'other')",
+                                     param_hint="LICENCE")
+        try:
+            idx, meta, eps, member = _decision_target(targets, index)
+        except _Refused as e:
+            typer.echo(f"refused: {e}", err=True)
+            raise typer.Exit(1) from None
+        done = []
+        for ep in eps:
+            try:
+                idx.add_label(ep.id, "license", licence, member_id=member, meta=meta)
+            except RightsRefused as e:
+                typer.echo(f"refused: {e}" + (f" ({len(done)} episode(s) before it were recorded)" if done else ""),
+                           err=True)
+                raise typer.Exit(1) from None
+            done.append(ep.id)
+        by = idx.license_row(done[-1])["member_id"]
+        from rplat.api.local_owner import LOCAL_SUBJECT_PREFIX
+        from rplat.schema import Member
+
+        rec = meta.try_get(Member, by)
+        local = rec is not None and (rec.login_subject or "").startswith(LOCAL_SUBJECT_PREFIX)
+        emit({"license": licence.strip(), "member_id": by, "local_owner": local, "episodes": done},
+             wants_json(ctx, as_json),
+             f"licence {licence.strip()} recorded for {len(done)} episode(s) by {by}"
+             + (" (the local owner)" if local else ""))
+
     _register_datasets(grp)
     app.add_typer(grp, name="data")
+
+
+class _Refused(Exception):
+    pass
+
+
+def _decision_target(targets: list[str], index: Path | None):
+    """``(index, meta, episodes, member id or None)`` for ``rplat data license``. The member is the signed-in one's in
+    the episodes' workspace; None with nobody signed in, so ``add_label`` takes the local owner (or refuses)."""
+    from rplat.api.local_owner import signed_in, upgrade_older_licence_rows
+    from rplat.data.index import Index
+    from rplat.platform import Platform
+
+    platform = Platform()
+    idx = Index(index or platform.home / "index")
+    upgrade_older_licence_rows(idx, platform.meta)
+    eps = []
+    for target in dict.fromkeys(targets):  # every target is found before anything is recorded
+        if target.startswith("ses_"):
+            found = idx.episodes(target)
+        elif target.startswith("ep_"):
+            try:
+                found = [idx.episode(target)]
+            except KeyError:
+                found = []
+        else:
+            raise typer.BadParameter(f"{target!r} is neither a session id (ses_...) nor an episode id (ep_...)",
+                                     param_hint="TARGETS")
+        if not found:
+            typer.echo(f"no session or episode {target} in the index {idx.root}", err=True)
+            raise typer.Exit(2)
+        eps += [e for e in found if e.id not in {x.id for x in eps}]
+    spaces = sorted({e.workspace_id for e in eps})
+    how = signed_in(platform.home)
+    if not how:
+        return idx, platform.meta, eps, None
+    return idx, platform.meta, eps, _signed_in_member(spaces, how, platform.meta)
+
+
+def _signed_in_member(spaces: list[str], how: str, meta) -> str:
+    """The signed-in caller's member id in the one workspace ``spaces`` names, read fresh, or ``_Refused``."""
+    from rplat.api.auth import Access, Forbidden, NotFound
+    from rplat.cli import login as login_cli
+    from rplat.slots import AuthError
+
+    token = login_cli.saved_token()
+    if not token:
+        raise _Refused(f"signed in ({how}) but no token can be read from it: run `rplat login` again or "
+                       "`rplat logout`")
+    if len(spaces) != 1:
+        raise _Refused(f"the episodes are in several workspaces {spaces}: decide each workspace's on its own")
+    try:
+        access = Access(meta, login_cli._login(), cache_s=0)
+        return access.authorize(token, spaces[0], "workspace:read", fresh=True).member_id
+    except RuntimeError as e:
+        raise _Refused(f"signed in ({how}) but who you are cannot be checked: {e}") from None
+    except AuthError:
+        raise _Refused("your sign-in is not valid any more: run `rplat login`") from None
+    except (NotFound, Forbidden):
+        raise _Refused(f"you are not a member of workspace {spaces[0]}: only its Admin decides a licence "
+                       "there") from None
 
 
 # ---------------------------------------------------------------- dataset revisions (A03)

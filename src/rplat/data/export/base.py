@@ -130,31 +130,10 @@ def _versions(ds: Datasets, episode_id: str) -> list[tuple[str, Episode]]:
     return found
 
 
-def _marks_problem(e: Episode) -> str | None:
-    """B12's marks (ADR 0016): a licence nobody has decided. They refuse whatever licence value sits beside them."""
-    from rplat.data.index import LICENSE_CONFLICT, LICENSE_UNKNOWN
-
-    marks = [m for m in (LICENSE_UNKNOWN, LICENSE_CONFLICT) if m in e.rights.restrictions]
-    if marks:
-        return (f"rights are unknown ({', '.join(marks)}: no workspace admin has decided the licence, "
-                f"license is {e.rights.license!r})")
-    return None
-
-
-def _decision_problem(ds: Datasets, e: Episode) -> str | None:
-    """The index copy's licence, when a label row set it, must be a decision ``Index.add_label`` checked: the meta
-    store holds its record (ADR 0016). A row written past it, naming any member, is no decision."""
-    from rplat.data.index import license_row_recorded
-
-    row = ds.index.license_row(e.id) if ds.index is not None else None
-    if row is None or license_row_recorded(ds.meta, e.workspace_id, row):
-        return None
-    return (f"rights are unknown (licence {row['value']!r} by {row['member_id']!r} has no recorded decision in "
-            "the member store: a workspace admin decides it with add_label)")
-
-
 def _rights_problem(e: Episode, fmt: str) -> str | None:
-    marked = _marks_problem(e)
+    from rplat.data.rights import marks_problem
+
+    marked = marks_problem(e)
     if marked:
         return marked
     r = e.rights
@@ -194,7 +173,10 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
     restrictions, allowed exports; ``allowed_exports`` repeats the last). Every version, in the index and in the
     meta store, must allow the format and have known rights: the most restrictive wins. Missing or unknown rights
     (a license that is None, empty or blank included) mean not allowed. A refusal names the captured episode a
-    person labels, and the derived id too when it is not that one."""
+    person labels, and the derived id too when it is not that one. The licence check is ``rplat.data.rights``,
+    the one training runs too."""
+    from rplat.data.rights import version_problem
+
     chain: list[dict[str, Any]] = []
     reason: str | None = None
     who: str | None = None
@@ -219,12 +201,10 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
         # the captured episode is named by ``who`` already: say "its source" only for one in between
         where = "" if cur == episode_id or cur == root else f" (its source {cur})"
         for store, e in versions:
-            if reason is None and _marks_problem(e):  # named before allowed exports, which B12 empties for it
+            undecided = version_problem(ds, store, e) if reason is None else None
+            if undecided:  # the same check training runs (rplat.data.rights), named before allowed exports
                 who = who or _who(ds, episode_id)
-                reason = f"{who}{where}: {_marks_problem(e)} in the {store}"
-            if reason is None and store == "index" and _decision_problem(ds, e):
-                who = who or _who(ds, episode_id)
-                reason = f"{who}{where}: {_decision_problem(ds, e)} in the {store}"
+                reason = f"{who}{where}: {undecided} in the {store}"
             if reason is None and fmt not in e.allowed_exports:
                 who = who or _who(ds, episode_id)
                 reason = (f"{who}{where} does not allow a {fmt} export in the {store} "

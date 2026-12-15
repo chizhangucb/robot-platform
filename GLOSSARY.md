@@ -30,6 +30,10 @@ _Avoid_: Developer, researcher
 A member who adds members, sets roles and assigns stations.
 _Avoid_: Owner, superuser
 
+**Local owner**:
+Whoever owns a plain local home (default local config, nobody signed in). Counts as the Admin of its local workspace, `ws_000000000000000a`, and of no other workspace, so it can decide a licence there. Signed in, the signed-in member decides instead.
+_Avoid_: Local user, root, default member
+
 ### Places and hardware
 
 **Site**:

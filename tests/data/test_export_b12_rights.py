@@ -51,7 +51,7 @@ def test_the_admin_fixture_is_checked_for_real(world):
     from rplat.data.index import RightsRefused
 
     ids = world.add(pattern_specs(1), name="s0")
-    with pytest.raises(RightsRefused, match="member_id is required"):
+    with pytest.raises(RightsRefused, match="no member was named"):
         world.index.add_label(ids[0], "license", "internal")
     with pytest.raises(RightsRefused, match="no workspace member store"):
         world.index.add_label(ids[0], "license", "internal", member_id=admin_of(world.platform.meta, world.ws))

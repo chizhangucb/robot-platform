@@ -663,17 +663,16 @@ class Index:
         label, validity_flag, allowed_export (each adds). ``license`` is a person's decision about the rights of an
         episode with no clear licence: the latest one wins and clears ``license_unknown``. It needs ``member_id``, a
         live person member of the episode's workspace holding a role in ``RIGHTS_ROLES``, checked in ``meta`` (the
-        workspace member and role store, A13). The raw file keeps what the import claimed, the index holds what was
-        decided, who decided it and when (ADR 0016). The raw file is never touched."""
+        workspace member and role store, A13). With no ``member_id`` it is the current member's: with nobody signed
+        in, the local owner of a plain local home, for an episode in its local workspace only
+        (``rplat.api.local_owner``); anything else is refused by name. The raw file keeps what the import claimed,
+        the index holds what was decided, who decided it and when (ADR 0016). The raw file is never touched."""
         if key not in (*SINGLE_LABELS, *MULTI_LABELS, *RIGHTS_LABELS):
             raise ValueError(f"unknown label key {key!r}, expected one of "
                              f"{[*SINGLE_LABELS, *MULTI_LABELS, *RIGHTS_LABELS]}")
-        if key == "license":
-            if clean_license(value) is None:
-                raise RightsRefused(f"{value!r} is not a clear licence: a rights decision names one (not 'other' or "
-                                    "'unknown')")
-            if not member_id:
-                raise RightsRefused("a rights decision records who made it: member_id is required")
+        if key == "license" and clean_license(value) is None:
+            raise RightsRefused(f"{value!r} is not a clear licence: a rights decision names one (not 'other' or "
+                                "'unknown')")
         if key == "outcome" and value not in OUTCOMES:
             raise ValueError(f"unknown outcome {value!r}, expected one of {sorted(OUTCOMES)}")
         if key == "validity_flag" and value not in VALIDITY_FLAGS:
@@ -685,6 +684,8 @@ class Index:
                 raise KeyError(f"no episode {episode_id} in the index")
             t = time.time_ns() if time_ns is None else time_ns
             if key == "license":
+                if not member_id:  # the current member: with nobody signed in, the plain local home's local owner
+                    member_id, meta = _local_decider(self.root, row["workspace_id"], meta)
                 check_rights_decider(meta, row["workspace_id"], member_id)
                 # the decision is recorded in the member store too, before the row: a reader trusts a licence row
                 # only with this record behind it (a row written past this check has none)
@@ -741,6 +742,16 @@ class RightsRefused(ValueError):
 RIGHTS_ROLES = frozenset({"admin"})
 
 
+def _local_decider(index_root: Path, workspace_id: str, meta: Any) -> tuple[str, Any]:
+    """The local owner as the deciding member (``rplat.api.local_owner.current_decider``), or ``RightsRefused``."""
+    from rplat.api.local_owner import LocalOwnerRefused, current_decider
+
+    try:
+        return current_decider(index_root, workspace_id, meta)
+    except LocalOwnerRefused as e:
+        raise RightsRefused(f"a rights decision records who made it and no member was named: {e}") from None
+
+
 def check_rights_decider(meta: Any, workspace_id: str, member_id: str | None) -> None:
     """Refuse (``RightsRefused``) unless ``member_id`` is a live person member of ``workspace_id`` whose person holds a
     role in ``RIGHTS_ROLES``, read through A13's member and role store at one settled version of the workspace's
@@ -766,9 +777,23 @@ def check_rights_decider(meta: Any, workspace_id: str, member_id: str | None) ->
             from None
     if member.kind != "person":
         raise RightsRefused(f"member {member_id} is an agent: a person decides rights")
+    if _is_local_owner(member):
+        from rplat.api.local_owner import signed_in
+        from rplat.config import Config
+
+        how = signed_in(Config.load(create_home=False).home)
+        if how:
+            raise RightsRefused(f"member {member_id} is the local owner, and someone is signed in ({how}): the "
+                                "signed-in member decides")
     if not roles & RIGHTS_ROLES:
         raise RightsRefused(f"member {member_id} holds {sorted(roles) or 'no role'}; deciding rights needs "
                             f"{' or '.join(sorted(RIGHTS_ROLES))}")
+
+
+def _is_local_owner(member: Any) -> bool:
+    from rplat.api.local_owner import is_local_owner
+
+    return is_local_owner(member)
 
 
 def _invalid_row(e: Episode) -> dict[str, Any]:
