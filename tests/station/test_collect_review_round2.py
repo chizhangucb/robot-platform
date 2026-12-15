@@ -442,19 +442,26 @@ def test_ctrl_c_while_the_loop_closes_still_marks_a_whole_recording_and_indexes_
     assert WHOLE in {e["type"] for e in SessionReader(out.path).events()}
 
 
-def test_a_failure_after_the_marker_is_never_indexed_by_the_run(tmp_path, monkeypatch):
+def test_a_ctrl_c_right_after_the_marker_still_indexes_the_whole_file(tmp_path, monkeypatch):
+    # Round 3 ruling: nothing is written after the marker (a later write is refused, see
+    # test_collect_review_round3.py), so the run and a catch-up judge the file the same way. A Ctrl-C held until
+    # the marker was written leaves the loop's mark_whole without a result; the writer knows the marker is there.
     from rplat.station.loop import ControlLoop
 
     p = Platform.ephemeral(tmp_path / "home")
     real = ControlLoop.mark_whole
 
-    def mark_whole(self, interrupted=False):  # the marker reached the file, then a write failed on another thread
+    def mark_whole(self, interrupted=False):
         real(self, interrupted) if interrupted else real(self)
-        return False
+        raise KeyboardInterrupt()
 
     monkeypatch.setattr(ControlLoop, "mark_whole", mark_whole)
-    out = collect(p)
-    assert out.file_state == FILE_FAILED and not Index(p.home / "index").sessions()
+    with pytest.raises(SessionInterrupted) as got:
+        collect(p)
+    out = got.value.result
+    assert out.file_state == FILE_INDEXED
+    assert [s.id for s in Index(p.home / "index").sessions()] == [out.session_id]
+    assert index_pending(p) == []  # catch-up agrees: nothing left to index
 
 
 def test_a_session_row_whose_episode_rows_are_gone_is_not_done(tmp_path):

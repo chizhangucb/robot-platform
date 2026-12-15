@@ -16,8 +16,9 @@ Labels come after the episode. ``attach_label`` writes a label row into the inde
 record that never touches the raw session. It refuses an episode whose recording is unsealed, failed or has no
 commit, checked and written in one locked step.
 
-A run ends the same way on every path, Ctrl-C included (``rplat.station.loop.end_session``): close the loop, seal the
-file, disconnect the device, close the simulator, then index the sealed file. A Ctrl-C is raised after that as
+A run ends the same way on every path, Ctrl-C included (``rplat.station.loop.end_session``): close the loop, mark the
+recording whole (only when no write failed or was interrupted), seal the file, disconnect the device, close the
+simulator, then index the sealed file. A Ctrl-C is raised after that as
 ``SessionInterrupted``, carrying where the session is and what state it is in.
 """
 from __future__ import annotations

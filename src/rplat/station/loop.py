@@ -64,7 +64,7 @@ from typing import Any
 
 import numpy as np
 
-from rplat.data.session import SealedError, SessionReader, joint_topic
+from rplat.data.session import WHOLE, MarkedWhole, SealedError, SessionReader, joint_topic
 from rplat.safety import SafetyError, StopLatched
 from rplat.station.executor import ActionMap, ChunkExecutor, LoadRefused, ObservationSource, PolicyError, Sample
 from rplat.station.startpose import StartPose, StartPoseBlocked
@@ -217,15 +217,19 @@ class CloseResult:
 _WRITES = frozenset({
     "add_arm", "add_camera", "add_policy", "add_stream", "begin_episode", "end_episode", "event", "chunk",
     "predicted_states", "predicted_frame", "joint_states", "image", "action_commanded", "action_applied",
-    "control_step", "poll",
+    "control_step", "poll", "mark_whole",
 })
 
 
 class _GuardedWriter:
     """The loop's session writer. No retries: the first write that fails (any part: chunk, futures, state, frame,
-    event) marks the recording failed, writes one best-effort ``record_failed`` event, and raises
-    ``RecordingFailed``; every write after it is a no-op. Nothing is ever written twice, so the file's order is the
-    write order. A write to a sealed file raises ``SealedError`` as before.
+    event) marks the recording failed, in the writer itself too (``mark_problem``), writes one best-effort
+    ``record_failed`` event, and raises ``RecordingFailed``; every write after it is a no-op. A Ctrl-C (or any
+    ``BaseException``) that interrupted a write is a failure the same way and is raised as itself; one the writer held
+    until its write was done is no failure. Once the recording is marked whole every write is refused here, before
+    the writer is called: not written, no failure, listed by the writer (``refused``) so the run reports it. Nothing
+    is ever written twice, so the file's order is the write order. A write to a sealed file raises ``SealedError`` as
+    before.
 
     The check and the write run under one lock, for every thread (the loop, a System 0 callback from the watchdog
     thread): once the recording is marked failed, nothing else reaches the file."""
@@ -251,13 +255,26 @@ class _GuardedWriter:
         with self._lock:
             if self.failure is not None:
                 return False, None  # the recording already failed: nothing further is written
+            if getattr(self.raw, "whole", False) is True:  # marked whole: closed before the marker was written
+                refuse = getattr(self.raw, "refuse", None)
+                if refuse is not None:
+                    refuse(f"{name} {a[0]}" if name == "event" and a else name)
+                return False, None
             try:
                 return True, getattr(self.raw, name)(*a, **kw)
+            except MarkedWhole:
+                return False, None  # after the marker: refused and listed by the writer, the file stays whole
             except SealedError:
                 raise
             except Exception as e:  # noqa: BLE001
                 self.fail(name, e, kw.get("policy_call_id"))
                 raise RecordingFailed(f"writing {name} failed: {type(e).__name__}: {e}") from e
+            except BaseException as e:
+                # Ctrl-C: the writer holds it until its write is done, so with no problem in the writer nothing was
+                # cut short. A writer that cannot say (no ``problem``) is taken as interrupted mid write.
+                if getattr(self.raw, "problem", "interrupted") is not None:
+                    self.fail(name, e, kw.get("policy_call_id"))
+                raise
 
     def fail(self, part: str, e: BaseException, call_id: str | None = None) -> None:
         """Mark the recording failed (once) and write the one ``record_failed`` event, best effort."""
@@ -270,6 +287,9 @@ class _GuardedWriter:
         self.failure = {"part": part, "error": f"{type(e).__name__}: {e}"}
         if call_id is not None:
             self.failure["policy_call_id"] = call_id
+        mark = getattr(self.raw, "mark_problem", None)
+        if mark is not None:  # in the writer itself: it never marks the recording whole, whatever reaches the file
+            mark(f"{part}: {self.failure['error']}")
         try:  # best effort, once: the file may not take it
             self.raw.event("record_failed", dict(self.failure), t_ns=self._now())
         except Exception:  # noqa: BLE001
@@ -826,8 +846,8 @@ class ControlLoop:
         """Write ``recording_complete`` (``WHOLE``), the last thing the loop writes, when no write failed: the
         file's own positive word that the recording is whole. ``close`` must have returned, or been stopped by a
         Ctrl-C (``interrupted``: nothing failed, a reply still out is simply not recorded). It goes through the
-        guarded writer, so after any failure it is never written, and a failure writing it leaves it out. True if
-        written."""
+        guarded writer to ``SessionWriter.mark_whole``, which refuses it after any failed or interrupted write and
+        refuses every data write after it. True if written."""
         closed = getattr(self, "_closed_with", None)
         if closed is None and not interrupted:
             return False
@@ -881,9 +901,9 @@ FILE_NOT_INDEXED = "sealed, not indexed: the next collect, run or index rebuild 
 FILE_FAILED = "sealed, recording failed: never indexed"
 FILE_UNSEALED = "unsealed: a crash left it; it is recovered when it is indexed"
 FILE_STATES = (FILE_NOT_ENDED, FILE_INDEXED, FILE_NOT_INDEXED, FILE_FAILED, FILE_UNSEALED)
-#: the event a run writes last, before sealing, when its recording is whole (``ControlLoop.mark_whole``). Only a
-#: sealed file that has it, and no ``record_failed``, is ever indexed by a run or a catch-up.
-WHOLE = "recording_complete"
+#: ``WHOLE`` (``recording_complete``, from ``rplat.data.session``) is the event a run writes last, before sealing,
+#: when its recording is whole (``ControlLoop.mark_whole``). Only a sealed file that has it, no ``record_failed`` and
+#: a commit for every episode it started is ever indexed by a run or a catch-up.
 
 
 class SessionInterrupted(KeyboardInterrupt):
@@ -941,29 +961,38 @@ def file_sealed(path: Any) -> bool:
 
 def recording_problem(path: Any) -> str | None:
     """Why the session file at ``path`` may not be indexed, or None when it may: it is sealed, says positively that
-    its recording is whole (``WHOLE``) and has no ``record_failed``. Read from the file alone, never from what a
-    failure event might have said: a file without the positive word is never indexed."""
+    its recording is whole (``WHOLE``), has no ``record_failed``, and every episode it started has its
+    ``episode_commit``. Read from the file alone, never from what a failure event might have said: a file without
+    the positive word is never indexed."""
     from rplat.data.session import SessionReader
 
     try:
         rd = SessionReader(path)
         if not rd.sealed:
             return "not sealed (a run may still be writing it, or a crash left it)"
-        types = {e["type"] for e in rd.events()}
+        evs = rd.events()
     except Exception as e:  # noqa: BLE001 - an unreadable file is never indexed
         return f"cannot be read: {type(e).__name__}: {e}"
+    types = {e["type"] for e in evs}
     if "record_failed" in types:
         return "its recording failed (record_failed)"
     if WHOLE not in types:
         return f"no {WHOLE} event: the run that wrote it never said its recording was whole"
+    starts = [e["episode_id"] for e in evs if e["type"] == "episode_start"]
+    commits = [e["episode_id"] for e in evs if e["type"] == "episode_commit"]
+    if len(starts) != len(commits) or set(starts) != set(commits):
+        missing = sorted(set(starts) - set(commits))
+        return (f"{len(commits)} episode_commit records for {len(starts)} episode_start events"
+                + (f" (no commit: {', '.join(missing)})" if missing else ""))
     return None
 
 
 def end_session(loop: Any, writer: Any, path: Any, release: Sequence[tuple[str, Callable[[], Any]]]) -> Ended:
     """Close the loop, mark the recording whole (only when nothing failed), seal the file, then every ``release``
     step (device disconnect, sim close). Each runs whatever the one before raised, Ctrl-C included. A Ctrl-C while
-    sealing gets one more try (``close`` is safe to retry) and is raised later. The file is indexable only if it is
-    sealed and says it is whole (``recording_problem``)."""
+    sealing gets one more try (``close`` is safe to retry, and adds nothing to a recording with a problem) and is
+    raised later. The file is indexable only if it is sealed, says it is whole (``recording_problem``), and the writer
+    saw no failed or interrupted write (``SessionWriter.problem``). A write refused after the marker is reported."""
     problems: list[str] = []
     caught: list[BaseException] = []
 
@@ -986,8 +1015,15 @@ def end_session(loop: Any, writer: Any, path: Any, release: Sequence[tuple[str, 
     closed = got[0]
     sealed = file_sealed(path)
     why = recording_problem(path) if sealed else "not sealed"
-    if why is None and got[1] is not True:
-        why = "the loop did not mark it whole"  # a failure landed after the marker: the run never indexes it
+    problem = getattr(writer, "problem", None)
+    if why is None and problem is not None:
+        why = f"a write failed or was interrupted: {problem}"
+    marked = getattr(writer, "whole", None)  # the writer knows; a Ctrl-C right after the marker leaves got[1] None
+    if why is None and not (got[1] is True if marked is None else marked):
+        why = "the loop did not mark it whole"
+    refused = list(getattr(writer, "refused", ()))
+    if refused:
+        problems.append(f"refused after the recording was marked whole (not in the file): {', '.join(refused)}")
     if sealed and why is not None and not (closed is not None and closed.record_failure is not None):
         problems.append(f"not indexed: {why}")
     interrupt = next((e for e in caught if not isinstance(e, Exception)), None)
