@@ -499,16 +499,13 @@ class ChunkExecutor:
         self.policy.reset()  # only the loop thread starts calls, and it is here: none runs during the reset
 
     def warm_up(self, inp: PolicyInput) -> float:
-        """One call whose result is thrown away (lazy loads, compilation), then a reset. Returns its seconds. The
-        policy is reset before the call too: the warm-up is an episode's first call, so it meets the policy as the
-        episode will, never the episode before (a teleop driver would check the reading against the last take)."""
+        """One call whose result is thrown away (lazy loads, compilation), then a reset. Returns its seconds."""
         if not self.wait(self._reset_timeout):
             with self._lock:
                 self._abandon()
             raise PolicyError(f"a policy call did not finish within {self._reset_timeout} s: no warm-up")
         t0 = time.perf_counter()
         try:
-            self.policy.reset()  # no call in flight (waited above), and only the loop thread starts calls
             self.policy.infer(inp)
         except Exception as e:  # noqa: BLE001
             raise PolicyError(f"policy warm-up failed: {type(e).__name__}: {e}") from e

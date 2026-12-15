@@ -24,6 +24,7 @@ simulator, then index the sealed file. A Ctrl-C is raised after that as
 from __future__ import annotations
 
 import math
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -168,6 +169,7 @@ class TeleopDriver(Policy):
         self._last_time_ns: int | None = None
         self.reads = 0
         self.reads_engaged = 0  # engaged readings accepted this take
+        self._take = threading.Lock()  # a reset never lands inside a call (the worker thread's) and splits its take
 
     @property
     def state_key(self) -> str:
@@ -186,11 +188,19 @@ class TeleopDriver(Policy):
             raise ValueError("a teleop driver has no artifact")
 
     def reset(self) -> None:
-        """Every episode starts a new take: nothing carries over."""
-        self._begun, self._target, self._last_read_ns, self._last_time_ns = False, np.zeros(0), None, None
-        self.reads_engaged = 0
+        """Every episode starts a new take: nothing carries over. A collection run resets before each episode, so
+        the episode's warm-up call (its first, before the loop's own reset) starts the take too and is never checked
+        against the last episode's target, however far the device went in between (the scripted expert keeps
+        moving)."""
+        with self._take:
+            self._begun, self._target, self._last_read_ns, self._last_time_ns = False, np.zeros(0), None, None
+            self.reads_engaged = 0
 
     def infer(self, inp: PolicyInput):
+        with self._take:
+            return self._infer(inp)
+
+    def _infer(self, inp: PolicyInput):
         from rplat.schema import ActionChunk
 
         check_input(self.observation_spec(), inp)
@@ -421,6 +431,7 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
         for i in range(episodes):
             objects = {"ball": plan[i]} if plan else {}
             ic = InitialCondition(seed=seed + i, arm_start={role: start}, objects=objects)
+            driver.reset()  # a new take, from the episode's warm-up call on (the loop resets after the warm-up)
             res = loop.run_episode(ic, source="sim", task_id=task.id, task_version=task.version)
             out.episodes.append(res)
             if on_episode is not None:
