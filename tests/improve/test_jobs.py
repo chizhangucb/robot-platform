@@ -333,3 +333,14 @@ def test_a_claim_whose_runner_died_is_closed_by_a_sweep(tmp_path):
     assert j.attempt_end(2)["state"] == "failed" and j.end["state"] == "failed"
     again = run(p, fc, resume_run=r.run_id)
     assert again.state == "succeeded" and again.attempts[0].number == 3
+
+
+def test_a_provider_whose_list_cannot_be_read_takes_no_new_paid_run(tmp_path):
+    class Dark(FakeCloud):
+        def resources(self):
+            raise ConnectionError("provider unreachable")
+
+    p = home(tmp_path)
+    with pytest.raises(jobs.JobsRefused, match="could not be read"):
+        run(p, Dark(root=tmp_path / "dark", usd_per_hour=36.0), cmd=["true"])
+    assert ledger_rows(p) == []

@@ -584,6 +584,8 @@ def run_job(platform: Any, *, target: str, name: str, command: Sequence[str], ma
     paid = adapter.has("paid")
     if paid:
         rep = sweep(platform, target, adapter=adapter, workspace_id=workspace_id)
+        if rep.problems:  # what the provider bills cannot be checked: no new spend on top of it
+            raise JobsRefused("leftover", rep.problems)
         if rep.billing_leftovers:
             raise JobsRefused("leftover", [f"target {target} has resources still billing that no running job uses: "
                                            f"{rep.billing_leftovers}; stop them first (rplat jobs sweep "
