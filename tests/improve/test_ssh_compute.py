@@ -139,3 +139,36 @@ def test_refusals_before_anything_runs(tmp_path):
         with pytest.raises(ValueError):
             c.submit(bad)
     assert not (tmp_path / "box").exists()
+
+
+def test_a_command_whose_supervisor_was_killed_is_running_and_terminate_stops_it(tmp_path):
+    """A supervisor killed from outside leaves its command running in its own session. That command still uses the
+    box: it is running, not stopped and not dropped (a resume beside it would run two copies), and terminate
+    stops it."""
+    c = box(tmp_path)
+    jid = c.submit(job(["sleep", "30"]))
+    d = tmp_path / "box" / jid
+    sup = int((d / "sup.pid").read_text())
+    pgid = int((d / "child.pid").read_text())
+    try:
+        os.kill(sup, signal.SIGKILL)
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            try:
+                os.kill(sup, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        st = c.status(jid)
+        assert st.state == "running" and "still runs" in st.detail and not c.dropped(jid)
+        assert [(r.id, r.state) for r in c.resources()] == [(jid, "running")]
+        c.terminate(jid)
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pgid, 0)
+        assert [(r.id, r.state) for r in c.resources()] == [(jid, "stopped")]
+        assert c.status(jid).state == "failed" and c.dropped(jid)
+    finally:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass

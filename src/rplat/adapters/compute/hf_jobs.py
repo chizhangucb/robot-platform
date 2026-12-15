@@ -543,7 +543,8 @@ class HFJobs(Compute):
                 note += "; price unknown"
             out.append(Resource(id=jid, job_id=jid, state="stopped" if done else "running", usd_per_hour=per_hour,
                                 cost_usd=usd, started_at=max(0.0, start), stopped_at=(end or self._clock()) if done
-                                else None, detail=self._scrub(f"{note}; {basis}")))
+                                else None, detail=self._scrub(f"{note}; {basis}"),
+                                cost_known=not basis.startswith("cost not computed")))
         return tuple(sorted(out, key=lambda r: (r.started_at, r.id)))
 
     def terminate(self, resource_id: str) -> None:

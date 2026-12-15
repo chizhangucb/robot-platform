@@ -344,3 +344,101 @@ def test_a_provider_whose_list_cannot_be_read_takes_no_new_paid_run(tmp_path):
     with pytest.raises(jobs.JobsRefused, match="could not be read"):
         run(p, Dark(root=tmp_path / "dark", usd_per_hour=36.0), cmd=["true"])
     assert ledger_rows(p) == []
+
+
+def test_a_sweep_while_an_attempt_is_inside_submit_leaves_its_resource_alone(tmp_path):
+    import threading
+
+    class Slow(FakeCloud):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.inside, self.release = threading.Event(), threading.Event()
+
+        def submit_resumable(self, job, resume_from):
+            jid = super().submit_resumable(job, resume_from)
+            self.inside.set()
+            assert self.release.wait(30)
+            return jid
+
+    p = home(tmp_path)
+    fc = Slow(root=tmp_path / "slow", usd_per_hour=36.0)
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault("r", run(p, fc, cmd=["true"])))
+    t.start()
+    try:
+        assert fc.inside.wait(20)
+        rep = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, terminate=True, teardown_s=0.2)
+        assert rep.billing_leftovers == [] and rep.terminated == [] and len(rep.in_flight) == 1
+        assert [r.id for r in fc.resources() if r.billing] == rep.in_flight
+    finally:
+        fc.release.set()
+        t.join(30)
+    assert out["r"].state == "succeeded"
+    import time
+
+    late = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, now=time.time() + 60 + jobs.STALE_S + 1)
+    assert late.in_flight == [] and late.billing_leftovers == []
+
+
+# ---------------------------------------------------------------- a charge no one can tell
+
+
+class Unpriced(FakeCloud):
+    """Stops its resources but cannot say what they charged (as hf_jobs, for a job with no price or start time)."""
+
+    def resources(self):
+        from dataclasses import replace
+
+        return tuple(replace(r, cost_usd=0.0, cost_known=False) for r in super().resources())
+
+
+def _outstanding(p):
+    from rplat.improve.ledger import Ledger
+
+    return Decimal(Ledger(p.meta, WS, policy()).summary()["outstanding"])
+
+
+def test_an_attempt_whose_charge_is_unknown_keeps_its_estimate_outstanding(tmp_path):
+    p = home(tmp_path)
+    r = run(p, Unpriced(root=tmp_path / "u", usd_per_hour=36.0), cmd=["true"])
+    assert [x["kind"] for x in ledger_rows(p)] == ["estimate"] and _outstanding(p) > 0
+    assert any("cannot say what" in a.data["why"] for a in jobs.leftover_alerts(p.meta, WS))
+    assert jobs.journal(p.meta, WS, r.run_id).actual(1) is None
+
+
+def test_a_sweep_never_settles_an_unknown_charge_at_zero(tmp_path):
+    """The hf_jobs case: a fresh process sees a finished labelled job with no created_at and no price."""
+    from types import SimpleNamespace
+
+    from rplat.adapters.compute.hf_jobs import HFJobs
+
+    class Hub:
+        def list_jobs_hardware(self):
+            return [SimpleNamespace(name="t4-small", unit_cost_usd=0.01, unit_label="minute",
+                                    availability="available")]
+
+        def list_jobs(self):
+            return [SimpleNamespace(id="job-1", labels={"rplat": "1"}, flavor="t4-small",
+                                    status=SimpleNamespace(stage="COMPLETED", message=None))]
+
+        def inspect_job(self, job_id):
+            return self.list_jobs()[0]
+
+    hf = HFJobs(Hub(), token="hf_canary_token_0123456789")
+    (res,) = hf.resources()
+    assert res.cost_known is False and res.state == "stopped"
+    p = home(tmp_path)
+    fc = cloud(tmp_path)
+    r = run(p, fc, cmd=["true"])
+    j = jobs.journal(p.meta, WS, r.run_id)
+    row = jobs.Ledger(p.meta, WS, policy()).admit(
+        jobs.Estimate(amount=Decimal("1.00"), currency="USD", provider="hf_jobs", resource="attempt",
+                      basis="estimate: at most 1.00"), requested_by=MEM)
+    rid = "job_0000000000000009"
+    jobs.append(p.meta, WS, rid, "run", **{k: v for k, v in j.head.items() if k not in ("run_id", "seq", "entry", "at")})
+    jobs.append(p.meta, WS, rid, "claim", attempt=1)
+    jobs.append(p.meta, WS, rid, "attempt", attempt=1, job_id="job-1", estimate_id=row.id, max_cost_usd="1.00",
+                max_seconds=60.0, started_at=0.0, resumed_from={})
+    rep = jobs.sweep(p, "gpu", adapter=hf, workspace_id=WS)
+    assert rep.actuals == [] and any("cannot say what job-1 charged" in x for x in rep.problems)
+    assert jobs.journal(p.meta, WS, rid).actual(1) is None

@@ -24,7 +24,8 @@ Data shape
   is written with ``put_if_unmoved`` into a free slot, so two writers never both write entry ``n``: the loser reads
   again. A journal with a gap, a foreign id or an entry it cannot read is shown as broken, never guessed at.
   Entries: ``run`` (target, adapter, name, command and its digest, cap, attempts allowed, mirror on or off),
-  ``attempt`` (number, adapter job id, ledger estimate id, the mirror files it resumed from, start time), ``mirror``
+  ``claim`` (an attempt number taken by one runner before any money is admitted for it; a second claim of the
+  same number is refused), ``attempt`` (number, adapter job id, ledger estimate id, the mirror files it resumed from, start time), ``mirror``
   (files mirrored: name, sha256, size, blob key), ``attempt_end`` (state, detail, dropped, cost, seconds),
   ``stopped`` (the attempt's resources the provider says stopped), ``leftover`` (those it says still bill),
   ``actual`` (the ledger actual), ``end`` (the run's state and why).
@@ -33,7 +34,9 @@ Data shape
   first: one that does not match refuses the resume, by name.
 - **Leftovers.** ``sweep`` reads the provider's own list (``resources()``) and compares it with every journal. A
   resource that still bills is a leftover when no attempt names it, when its attempt ended, or when its attempt is
-  past its cap plus ``STALE_S`` with no end (the process that ran it died). Each leftover raises one
+  past its cap plus ``STALE_S`` with no end (the process that ran it died). While an attempt on the target is
+  claimed and not yet named (its runner is inside ``submit``), a resource no attempt names that started after the
+  claim is in flight, not a leftover. A claim past its cap plus ``STALE_S`` is closed as failed. Each leftover raises one
   ``compute_leftover`` alert (severity error, a derived id per resource, so it is raised once). Once the provider
   says an attempt's resources stopped, its actual is recorded at what the provider charged.
 
@@ -71,6 +74,8 @@ LEFTOVER = "compute_leftover"
 DEFAULT_ATTEMPTS = 3
 MAX_ATTEMPTS = 10
 MAX_SECONDS = 7 * 24 * 3600.0
+#: A resource that started this long before an attempt was claimed is not that attempt's (clocks differ a little).
+CLOCK_SLACK_S = 5.0
 STALE_S = 120.0  # an attempt this long past its cap with no end: the process that ran it is gone
 TEARDOWN_S = 30.0  # how long teardown waits for the provider to say a resource stopped
 STATUS_FAILURES = 20  # status reads that may fail in a row before the attempt is stopped
@@ -584,7 +589,7 @@ def run_job(platform: Any, *, target: str, name: str, command: Sequence[str], ma
     paid = adapter.has("paid")
     if paid:
         rep = sweep(platform, target, adapter=adapter, workspace_id=workspace_id)
-        if rep.problems:  # what the provider bills cannot be checked: no new spend on top of it
+        if rep.unchecked:  # what the provider bills cannot be checked: no new spend on top of it
             raise JobsRefused("leftover", rep.problems)
         if rep.billing_leftovers:
             raise JobsRefused("leftover", [f"target {target} has resources still billing that no running job uses: "
@@ -915,6 +920,12 @@ def _settle(platform: Any, adapter: Any, a: Attempt, reported_usd: float, *, wor
         if problem and not billing:
             _alert_problem(meta, workspace_id, run_id, a.number, problem)
         return
+    unknown = [r.id for r in stopped if not r.cost_known]
+    if unknown:  # stopped, but what it charged cannot be told: the estimate stays outstanding
+        problem = f"the provider cannot say what {', '.join(unknown)} charged; its estimate stays outstanding"
+        append(meta, workspace_id, run_id, "leftover", attempt=a.number, resources=[], problem=problem)
+        _alert_problem(meta, workspace_id, run_id, a.number, problem, lead="its charge cannot be told")
+        return
     cost = max([float(reported_usd)] + [sum(r.cost_usd for r in stopped)])
     a.cost_usd = cost
     a.actual_id = _record_actual(ledger, meta, workspace_id, run_id, a.number, a.estimate_id, cost, member_id,
@@ -972,12 +983,13 @@ def _alert(meta: Any, workspace_id: str, target: str, r: Any, run_id: str | None
         return meta.try_get(Event, eid)
 
 
-def _alert_problem(meta: Any, workspace_id: str, run_id: str, attempt: int, problem: str) -> Any:
+def _alert_problem(meta: Any, workspace_id: str, run_id: str, attempt: int, problem: str,
+                   lead: str = "teardown could not be confirmed") -> Any:
     from rplat.schema import Event
 
     return meta.put(Event(workspace_id=workspace_id, type=LEFTOVER, severity="error", data={
         "target": target_of(meta, workspace_id, run_id), "resource": None, "run_id": run_id, "attempt": attempt,
-        "why": f"teardown could not be confirmed: {problem}"}))
+        "why": f"{lead}: {problem}"}))
 
 
 # ---------------------------------------------------------------- sweep and list
@@ -991,6 +1003,8 @@ class SweepReport:
     actuals: list[str] = field(default_factory=list)
     in_flight: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+    #: The provider's list could not be read (or the adapter cannot list): nothing above says nothing bills.
+    unchecked: bool = False
 
     @property
     def billing_leftovers(self) -> list[str]:
@@ -998,7 +1012,8 @@ class SweepReport:
 
     def to_dict(self) -> dict[str, Any]:
         return {"target": self.target, "leftovers": self.leftovers, "terminated": self.terminated,
-                "actuals": self.actuals, "in_flight": self.in_flight, "problems": self.problems}
+                "actuals": self.actuals, "in_flight": self.in_flight, "problems": self.problems,
+                "unchecked": self.unchecked}
 
 
 def _attempts_by_job(meta: Any, target: str) -> dict[str, tuple[Journal, dict[str, Any]]]:
@@ -1010,6 +1025,24 @@ def _attempts_by_job(meta: Any, target: str) -> dict[str, tuple[Journal, dict[st
         for a in j.attempts():
             if isinstance(a.get("job_id"), str):
                 out[a["job_id"]] = (j, a)
+    return out
+
+
+def _submits_in_progress(meta: Any, target: str, now: float) -> list[float]:
+    """When each claimed attempt on ``target`` that has no attempt entry yet was claimed, if its runner may still be
+    inside ``submit`` (within its cap plus ``STALE_S``): a resource it starts is not named by any journal yet."""
+    out = []
+    for j in journals(meta):
+        h = j.head
+        if j.problems or h is None or h.get("target") != target:
+            continue
+        numbered = {a.get("attempt") for a in j.attempts()}
+        for c in j.of("claim"):
+            n, at = c.get("attempt"), float(c.get("at") or 0.0)
+            if n in numbered or j.attempt_end(n) is not None:
+                continue
+            if now <= at + float(h.get("max_seconds") or 0.0) + STALE_S:
+                out.append(at)
     return out
 
 
@@ -1031,21 +1064,28 @@ def sweep(platform: Any, target: str, *, adapter: Any = None, workspace_id: str 
         adapter, _, problems = _tracked(platform, open_target(platform, targets[target]), target)
         if problems:
             rep.problems += problems
+            rep.unchecked = True
             return rep
     if not callable(getattr(adapter, "resources", None)):
         rep.problems.append(f"target {target}: its adapter cannot list its resources")
+        rep.unchecked = True
         return rep
     try:
         resources = list(adapter.resources())
     except Exception as e:  # noqa: BLE001
         rep.problems.append(f"target {target}: the provider's resources could not be read: {type(e).__name__}: {e}")
+        rep.unchecked = True
         return rep
     now = time.time() if now is None else now
     linked = _attempts_by_job(meta, target)
+    submitting = _submits_in_progress(meta, target, now)
     for r in resources:
         if not r.billing:
             continue
         hit = linked.get(r.job_id) if r.job_id else None
+        if hit is None and submitting and (not r.started_at or r.started_at >= min(submitting) - CLOCK_SLACK_S):
+            rep.in_flight.append(r.id)  # may be an attempt's still inside submit: a later sweep can tell
+            continue
         if hit is not None:
             j, a = hit
             ended = j.attempt_end(a["attempt"]) is not None
@@ -1126,6 +1166,11 @@ def _settle_open(platform: Any, adapter: Any, target: str, rep: SweepReport, now
                 continue
             mine = by_job.get(a.get("job_id"), [])
             if any(r.billing for r in mine):
+                continue
+            if any(not r.cost_known for r in mine):
+                rep.problems.append(f"run {j.run_id} attempt {n}: the provider cannot say what "
+                                    f"{', '.join(r.id for r in mine if not r.cost_known)} charged, so its estimate "
+                                    "stays outstanding")
                 continue
             if not mine and h.get("paid"):
                 rep.problems.append(f"run {j.run_id} attempt {n}: the provider lists no resource for job "

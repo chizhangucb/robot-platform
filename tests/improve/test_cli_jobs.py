@@ -66,3 +66,16 @@ def test_above_the_threshold_it_waits(cli, tmp_path):
     (tmp_path / "home" / "improve.yaml").write_text('spend:\n  total_cap: "5.00"\n  ask_above: "0.10"\n')
     r = cli(*train("--json"), code=3)
     assert json.loads(r.stdout)["status"] == "waiting_approval"
+
+
+def test_a_provider_that_cannot_be_read_is_not_reported_as_nothing_running(cli, monkeypatch):
+    from rplat.adapters.compute.fake_cloud import FakeCloud
+
+    def unreadable(self):
+        raise RuntimeError("provider list failed")
+
+    monkeypatch.setattr(FakeCloud, "resources", unreadable)
+    out = cli("jobs", "list", code=1).output
+    assert "could not be checked" in out and "nothing" not in out.split("still running:")[-1]
+    assert "provider list failed" in cli("jobs", "sweep", code=1).output
+    assert "could not be read" in cli(*train(), code=2).output

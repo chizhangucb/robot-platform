@@ -56,6 +56,9 @@ env["RPLAT_CHECKPOINT_DIR"] = os.path.join(d, "checkpoints")
 with open(os.path.join(d, "log"), "ab") as out:
     child = subprocess.Popen(cmd, cwd=d, env=env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                              start_new_session=True)
+with open(os.path.join(d, ".child.pid"), "w") as f:
+    f.write(str(child.pid))
+os.replace(os.path.join(d, ".child.pid"), os.path.join(d, "child.pid"))
 with open(os.path.join(d, ".sup.pid"), "w") as f:
     f.write(str(os.getpid()))
 os.replace(os.path.join(d, ".sup.pid"), os.path.join(d, "sup.pid"))
@@ -96,6 +99,18 @@ with open(tmp, "w") as f:
     json.dump({"rc": rc, "why": why}, f)
 os.replace(tmp, os.path.join(d, "exit.json"))
 """.replace("GRACE", repr(GRACE_S))
+
+
+#: Shell lines, run in a job dir: ``alive`` is 1 while the supervisor runs, 2 while only the command's own process
+#: group does (a supervisor killed from outside leaves its command running), else 0.
+_ALIVE = ('alive=0\nif [ -f sup.pid ] && kill -0 "$(cat sup.pid)" 2>/dev/null; then alive=1\n'
+          'elif [ -f child.pid ] && kill -0 -- "-$(cat child.pid)" 2>/dev/null; then alive=2; fi\n')
+#: Shell lines, run in a job dir: ask the supervisor to stop; a command whose supervisor is gone is stopped here
+#: (TERM to its process group, then KILL after the grace period).
+_STOP = (': > cancel\n' + _ALIVE +
+         'if [ $alive = 2 ]; then g="$(cat child.pid)"; kill -TERM -- "-$g" 2>/dev/null; i=0\n'
+         'while kill -0 -- "-$g" 2>/dev/null && [ $i -lt GRACE_TICKS ]; do sleep 0.1; i=$((i+1)); done\n'
+         'kill -KILL -- "-$g" 2>/dev/null || true; fi\n').replace("GRACE_TICKS", str(int(GRACE_S * 10)))
 
 
 def _ssh_runner(host: str) -> Runner:
@@ -194,14 +209,14 @@ class SSHCompute(Compute):
                 raise KeyError(f"no job {job_id!r}")
 
     def _probe(self, job_id: str) -> dict:
-        """exit.json if written, else whether the supervisor still runs. The supervisor is checked first and
-        exit.json after: it writes exit.json before it exits, so a supervisor found gone has either written it
-        (read next) or lost the job."""
+        """exit.json if written, else whether the supervisor, or failing that the command, still runs. Liveness is
+        checked first and exit.json after: the supervisor writes exit.json before it exits, so a supervisor found
+        gone has either written it (read next) or lost the job. A command still running without its supervisor is
+        running (it still uses the box), never dropped: a resume beside it would run two copies."""
         d = self._dir(job_id)
-        out = self._call(f"cd {d}\nalive=0\nif [ -f sup.pid ] && kill -0 \"$(cat sup.pid)\" 2>/dev/null; then "
-                         "alive=1; fi\nif [ -f exit.json ]; then echo EXIT; cat exit.json; "
-                         "elif [ $alive = 1 ]; then echo RUNNING; else echo GONE; fi\n",
-                         what="status").decode(errors="replace")
+        out = self._call(f"cd {d}\n{_ALIVE}if [ -f exit.json ]; then echo EXIT; cat exit.json; "
+                         "elif [ $alive = 1 ]; then echo RUNNING; elif [ $alive = 2 ]; then echo ORPHAN; "
+                         "else echo GONE; fi\n", what="status").decode(errors="replace")
         head, _, rest = out.partition("\n")
         if head == "EXIT":
             try:
@@ -221,6 +236,9 @@ class SSHCompute(Compute):
                     "dropped": False}
         if head == "RUNNING":
             return {"state": "running", "detail": f"running on {self.host}", "dropped": False}
+        if head == "ORPHAN":
+            return {"state": "running", "detail": f"its supervisor on {self.host} is gone but the command still "
+                                                  "runs; cancel or terminate stops it", "dropped": False}
         if head == "GONE":
             return {"state": "failed", "detail": f"dropped: the supervisor on {self.host} is gone and wrote no exit",
                     "dropped": True}
@@ -237,7 +255,7 @@ class SSHCompute(Compute):
         st = self.status(job_id)
         if st.done:
             return st
-        self._call(f"cd {self._dir(job_id)}\n: > cancel\n", what="cancel")
+        self._call(f"cd {self._dir(job_id)}\n{_STOP}", what="cancel")
         try:
             return self.wait(job_id, timeout=GRACE_S + 15.0, poll=0.1)
         except TimeoutError:
@@ -258,9 +276,9 @@ class SSHCompute(Compute):
     def resources(self) -> tuple[Resource, ...]:
         base = f'"{self.base}"' if self.base == DEFAULT_BASE else shlex.quote(self.base)
         out = self._call(f"[ -d {base} ] || exit 0\ncd {base}\nfor j in ssh-*; do [ -d \"$j\" ] || continue; "
-                         "if [ -f \"$j/exit.json\" ]; then echo \"$j stopped\"; "
-                         "elif [ -f \"$j/sup.pid\" ] && kill -0 \"$(cat \"$j/sup.pid\")\" 2>/dev/null; then "
-                         "echo \"$j running\"; else echo \"$j stopped\"; fi; done\n", what="resources")
+                         f"(cd \"$j\" && {_ALIVE.replace(chr(10), '; ')}"
+                         "if [ $alive != 0 ]; then echo \"$j running\"; else echo \"$j stopped\"; fi); done\n",
+                         what="resources")
         res = []
         for line in out.decode(errors="replace").splitlines():
             parts = line.split()
@@ -273,7 +291,7 @@ class SSHCompute(Compute):
 
     def terminate(self, resource_id: str) -> None:
         d = self._dir(resource_id)
-        self._call(f"[ -d {d} ] || exit 0\ncd {d}\n: > cancel\n", what="terminate")
+        self._call(f"[ -d {d} ] || exit 0\ncd {d}\n{_STOP}", what="terminate")
 
     def dropped(self, job_id: str) -> bool:
         self._known(job_id)

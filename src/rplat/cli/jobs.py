@@ -8,7 +8,7 @@
 
 Every attempt goes through the cost ledger (``rplat ledger``): its maximum is admitted against the cap before it
 starts, and its actual is recorded once the provider says it stopped. Exit codes: 0 done, 1 failed (or something
-still bills), 2 refused before anything started, 3 waiting for a person's yes.
+still bills, or a provider could not be checked), 2 refused before anything started, 3 waiting for a person's yes.
 """
 from __future__ import annotations
 
@@ -234,7 +234,7 @@ def register(app: typer.Typer) -> None:
     def list_cmd(ctx: typer.Context, workspace: str = WorkspaceOption, compute_settings: Path = ComputeOption,
                  as_json: bool = JsonOption) -> None:
         """Every run: state, attempts and cost so far; then anything still running or billing, from each provider's
-        own list. Exit 1 if a leftover still bills."""
+        own list. Exit 1 if a leftover still bills or a target could not be checked."""
         from rplat.improve.jobs import leftover_alerts, list_runs
 
         p = _platform()
@@ -270,10 +270,13 @@ def register(app: typer.Typer) -> None:
                 any_running = True
             for prob in rep.problems:
                 lines.append(f"  {rep.target}: cannot check: {prob}")
-        if not any_running:
+        unchecked = [rep.target for rep in reps if rep.unchecked]
+        if unchecked:
+            lines.append(f"  unknown: {', '.join(unchecked)} could not be checked")
+        elif not any_running:
             lines.append("  nothing")
         emit(data, wants_json(ctx, as_json), "\n".join(lines))
-        if any(rep.billing_leftovers for rep in reps):
+        if unchecked or any(rep.billing_leftovers for rep in reps):
             raise typer.Exit(1)
 
     @grp.command("sweep")
@@ -282,7 +285,8 @@ def register(app: typer.Typer) -> None:
                   workspace: str = WorkspaceOption, compute_settings: Path = ComputeOption,
                   teardown_s: float = TeardownOption, as_json: bool = JsonOption) -> None:
         """Find resources that bill with no running job (an alert each); with --terminate, stop them and record
-        their actuals once the provider says they stopped. Exit 1 if anything still bills."""
+        their actuals once the provider says they stopped. Exit 1 if anything still bills or a target could not be
+        checked."""
         p = _platform()
         reps = _sweep_all(p, _ws(workspace), on, terminate, compute_settings, teardown_s)
         lines = []
@@ -293,7 +297,7 @@ def register(app: typer.Typer) -> None:
             lines += [f"  problem: {x}" for x in rep.problems]
         emit([r.to_dict() for r in reps], wants_json(ctx, as_json), "\n".join(lines) or "no targets")
         still = _sweep_all(p, _ws(workspace), on, False, compute_settings) if terminate else reps
-        if any(r.billing_leftovers for r in still):
+        if any(r.billing_leftovers or r.unchecked for r in still):
             raise typer.Exit(1)
 
     app.add_typer(grp, name="jobs")

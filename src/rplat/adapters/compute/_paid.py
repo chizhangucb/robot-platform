@@ -36,7 +36,9 @@ RESOURCE_STATES = ("running", "stopped")  # running: billing until the provider 
 
 @dataclass(frozen=True)
 class Resource:
-    """One paid thing as the provider reports it. ``cost_usd`` is what it has charged so far (final once stopped)."""
+    """One paid thing as the provider reports it. ``cost_usd`` is what it has charged so far (final once stopped).
+    ``cost_known`` is False when the adapter cannot tell (no price or start time): ``cost_usd`` is then not a charge
+    and no actual is recorded from it."""
 
     id: str
     job_id: str | None
@@ -46,8 +48,11 @@ class Resource:
     started_at: float  # unix seconds
     stopped_at: float | None = None
     detail: str = ""
+    cost_known: bool = True
 
     def __post_init__(self) -> None:
+        if not isinstance(self.cost_known, bool):
+            raise ValueError(f"resource {self.id!r}: cost_known must be True or False, got {self.cost_known!r}")
         if not isinstance(self.id, str) or not self.id:
             raise ValueError(f"a resource needs an id, got {self.id!r}")
         if self.state not in RESOURCE_STATES:
@@ -64,7 +69,7 @@ class Resource:
     def to_dict(self) -> dict:
         return {"id": self.id, "job_id": self.job_id, "state": self.state, "usd_per_hour": self.usd_per_hour,
                 "cost_usd": self.cost_usd, "started_at": self.started_at, "stopped_at": self.stopped_at,
-                "detail": self.detail}
+                "detail": self.detail, "cost_known": self.cost_known}
 
 
 def tracking_problems(adapter: object) -> list[str]:

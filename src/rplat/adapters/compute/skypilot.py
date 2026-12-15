@@ -5,7 +5,8 @@ How a job is kept inside its cap:
 - ``estimate`` prices the machine named by ``job.gpu`` (``A100:1``, or ``A100`` for one) from SkyPilot's catalog, the
   cheapest priced offering (on the configured ``infra`` cloud, when set), or from the operator's own ``prices`` table.
   The cluster is billed from submit to teardown, so the duration is ``max_seconds`` rounded up to whole
-  ``billing_seconds`` (default 60, conservative). No price, no offering, or a non-finite price is refused.
+  ``billing_seconds`` (default 60, conservative), plus one more unit for the teardown that follows the time limit
+  (the deadline is only seen at the next poll, and ``down`` takes a moment). No price, no offering, or a non-finite price is refused.
 - ``submit`` refuses an estimate above the cap (``OverBudget``, nothing started). Otherwise the cluster is launched
   with ``down=True``, ``idle_minutes_to_autostop`` and ``max_hourly_cost`` set to the price used (SkyPilot cannot pick a
   dearer machine), and the job's command runs under ``timeout`` for the time limit minus the idle window, so even
@@ -66,6 +67,8 @@ from rplat.adapters.compute.hf_jobs import affordable_units, validate
 from rplat.slots import Compute, CostEstimate, JobSpec, JobStatus, OverBudget, register
 
 PREFIX = "rplat-"
+#: Billing units the estimate keeps past the time limit, for the teardown that follows it.
+TEARDOWN_UNITS = 1
 CKPT_DIR = "/tmp/rplat-checkpoints"
 CPU_KEY = "cpu"
 TERMINAL_STATES = ("succeeded", "failed", "cancelled")
@@ -237,7 +240,7 @@ class SkyPilot(Compute):
         """(USD per hour, machine, USD per billing unit, whole units, estimated USD)."""
         hourly, machine = self._price(job.gpu)
         unit_usd = hourly * self.billing_seconds / 3600.0
-        units = max(1, math.ceil(float(job.max_seconds) / self.billing_seconds))
+        units = max(1, math.ceil(float(job.max_seconds) / self.billing_seconds)) + TEARDOWN_UNITS
         return hourly, machine, unit_usd, units, unit_usd * units
 
     # ------------------------------------------------------------ the slot
@@ -246,7 +249,8 @@ class SkyPilot(Compute):
         validate(job)
         hourly, machine, _, units, usd = self._quote(job)
         return CostEstimate(usd, "estimate", f"{machine}: {hourly:g} USD per hour, {units} x "
-                            f"{self.billing_seconds:g} s for at most {job.max_seconds:g} s, rounded up")
+                            f"{self.billing_seconds:g} s for at most {job.max_seconds:g} s, rounded up, and "
+                            f"{TEARDOWN_UNITS} for its teardown")
 
     def submit(self, job: JobSpec) -> str:
         return self.submit_resumable(job, None)
@@ -260,8 +264,8 @@ class SkyPilot(Compute):
         if usd > cap:
             raise OverBudget(f"job {job.name!r} is estimated at {usd:g} USD ({machine}, {hourly:g} USD per hour), "
                              f"above its cap {cap:g}")
-        n_max = affordable_units(unit_usd, cap, units)
-        limit_s = min(float(job.max_seconds), n_max * self.billing_seconds)
+        n_max = affordable_units(unit_usd, cap, units) - TEARDOWN_UNITS  # the cap keeps a unit for the teardown
+        limit_s = min(float(job.max_seconds), max(0, n_max) * self.billing_seconds)
         remote_s = math.floor(limit_s - self.idle_minutes * 60.0)
         if remote_s < 1:
             raise ValueError(f"job {job.name!r}: its time limit {limit_s:g} s leaves nothing after the "
@@ -475,7 +479,8 @@ class SkyPilot(Compute):
                                                         ", unknown state, counted as billing")
             if rec is None:
                 out[name] = Resource(id=name, job_id=name, state="running", usd_per_hour=0.0, cost_usd=0.0,
-                                     started_at=now, detail=f"{note}; price unknown: not started by this adapter")
+                                     started_at=now, detail=f"{note}; price unknown: not started by this adapter",
+                                     cost_known=False)
             else:
                 out[name] = Resource(id=name, job_id=name, state="running", usd_per_hour=rec.price_hr,
                                      cost_usd=self._cost(rec, now), started_at=rec.submitted_at,

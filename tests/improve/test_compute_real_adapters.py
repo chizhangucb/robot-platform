@@ -568,13 +568,13 @@ def a100(cmd=("python", "train.py"), **kw):
 
 
 def test_sky_estimate_is_the_cheapest_priced_offering_times_the_duration(sky, clock):
-    est = sk(sky, clock).estimate(a100(seconds=90))  # RunPod 1.2 USD/h; 90 s is 2 whole minutes
-    assert est.basis == "estimate" and est.usd == pytest.approx(1.2 * 120 / 3600)
+    est = sk(sky, clock).estimate(a100(seconds=90))  # RunPod 1.2 USD/h; 90 s is 2 whole minutes, 1 for teardown
+    assert est.basis == "estimate" and est.usd == pytest.approx(1.2 * 180 / 3600)
     assert "A100:1" in est.detail and "1.2" in est.detail
-    assert sk(sky, clock, infra=None).estimate(a100()).usd == pytest.approx(1.2 * 600 / 3600)  # AWS 3.0 is dearer
-    assert sk(sky, clock).estimate(job(gpu="A100", seconds=60)).usd == pytest.approx(0.02)  # one GPU by default
-    assert sk(sky, clock, prices={"cpu": 0.3}).estimate(job(seconds=3600)).usd == pytest.approx(0.3)
-    assert sk(sky, clock, prices={"A100:8": 7.0}).estimate(job(gpu="a100:8", seconds=3600)).usd == pytest.approx(7.0)
+    assert sk(sky, clock, infra=None).estimate(a100()).usd == pytest.approx(1.2 * 660 / 3600)  # AWS 3.0 is dearer
+    assert sk(sky, clock).estimate(job(gpu="A100", seconds=60)).usd == pytest.approx(0.04)  # one GPU by default
+    assert sk(sky, clock, prices={"cpu": 0.3}).estimate(job(seconds=3600)).usd == pytest.approx(0.3 * 61 / 60)
+    assert sk(sky, clock, prices={"A100:8": 7.0}).estimate(job(gpu="a100:8", seconds=3600)).usd == pytest.approx(7.0 * 61 / 60)
 
 
 @pytest.mark.parametrize("gpu, why", [("B200:1", "no priced offering"), ("A100:2", "no priced offering"),
@@ -835,3 +835,13 @@ def test_sky_manifest_and_tracking(sky, clock):
         assert isinstance(c, SkyPilot)
     with HFJobs.for_conformance(Path("/nonexistent")) as c:
         assert isinstance(c, HFJobs)
+
+
+def test_sky_a_deadline_seen_late_still_charges_inside_the_cap(sky, clock):
+    """The runner sees the time limit at its next poll, a little after it: the teardown unit in the estimate pays
+    for that, so the charge stays within what was admitted."""
+    s = sk(sky, clock)
+    cap = s.estimate(a100(seconds=3600)).usd
+    name = s.submit(a100(seconds=3600, cap=cap))
+    clock.t += 3600 + 1
+    assert s.status(name).cost_usd <= cap + 1e-9
