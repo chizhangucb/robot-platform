@@ -202,8 +202,9 @@ def _check_decider(meta, eps, member) -> None:
 
 def _decision_target(targets: list[str], index: Path | None):
     """``(index, meta, episodes, member id or None)`` for ``rplat data license``. The member is the signed-in one's in
-    the episodes' workspace; None with nobody signed in, so ``add_label`` takes the local owner (or refuses)."""
-    from rplat.api.local_owner import signed_in, upgrade_older_licence_rows
+    the episodes' workspace; None with no login state at all, so ``add_label`` lets the system pick the local owner
+    (or refuses). Login state that cannot be used is refused, never read as signed out."""
+    from rplat.api.local_owner import SIGNED_IN, login_state, upgrade_older_licence_rows
     from rplat.data.index import Index
     from rplat.platform import Platform
 
@@ -227,9 +228,12 @@ def _decision_target(targets: list[str], index: Path | None):
             raise typer.Exit(2)
         eps += [e for e in found if e.id not in {x.id for x in eps}]
     spaces = sorted({e.workspace_id for e in eps})
-    how = signed_in(platform.home)
+    how = login_state(platform.home)  # any login state at all: never the local owner
     if not how:
         return idx, platform.meta, eps, None
+    if how not in SIGNED_IN:
+        raise _Refused(f"login state is unclear ({how}): it never means nobody is signed in; run `rplat login` "
+                       "again or `rplat logout`")
     return idx, platform.meta, eps, _signed_in_member(spaces, how, platform.meta)
 
 

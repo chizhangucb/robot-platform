@@ -663,9 +663,10 @@ class Index:
         label, validity_flag, allowed_export (each adds). ``license`` is a person's decision about the rights of an
         episode with no clear licence: the latest one wins and clears ``license_unknown``. It needs ``member_id``, a
         live person member of the episode's workspace holding a role in ``RIGHTS_ROLES``, checked in ``meta`` (the
-        workspace member and role store, A13). With no ``member_id`` it is the current member's: with nobody signed
-        in, the local owner of a plain local home, for an episode in its local workspace only
-        (``rplat.api.local_owner``); anything else is refused by name. The raw file keeps what the import claimed,
+        workspace member and role store, A13). With no ``member_id`` the system picks the decider: the local owner
+        of a plain local home, for an episode in its local workspace only, with no login state at all
+        (``rplat.api.local_owner``); anything else is refused by name. A ``member_id`` naming a local owner is
+        refused: only the system picks it (``rights_decider``). The raw file keeps what the import claimed,
         the index holds what was decided, who decided it and when (ADR 0016). The raw file is never touched."""
         if key not in (*SINGLE_LABELS, *MULTI_LABELS, *RIGHTS_LABELS):
             raise ValueError(f"unknown label key {key!r}, expected one of "
@@ -684,9 +685,7 @@ class Index:
                 raise KeyError(f"no episode {episode_id} in the index")
             t = time.time_ns() if time_ns is None else time_ns
             if key == "license":
-                if not member_id:  # the current member: with nobody signed in, the plain local home's local owner
-                    member_id, meta = _local_decider(self.root, row["workspace_id"], meta)
-                check_rights_decider(meta, row["workspace_id"], member_id)
+                member_id, meta = rights_decider(self.root, row["workspace_id"], member_id, meta)
                 # the decision is recorded in the member store too, before the row: a reader trusts a licence row
                 # only with this record behind it (a row written past this check has none)
                 meta.put(license_decision_event(row["workspace_id"], episode_id, value, member_id, t))
@@ -742,20 +741,51 @@ class RightsRefused(ValueError):
 RIGHTS_ROLES = frozenset({"admin"})
 
 
-def _local_decider(index_root: Path, workspace_id: str, meta: Any) -> tuple[str, Any]:
-    """The local owner as the deciding member (``rplat.api.local_owner.current_decider``), or ``RightsRefused``."""
-    from rplat.api.local_owner import LocalOwnerRefused, current_decider
+def rights_decider(index_root: Path, workspace_id: str, member_id: str | None, meta: Any) -> tuple[str, Any]:
+    """``(member id, meta store)`` of who decides a licence in ``workspace_id``: the one place that picks the decider.
+    The system decides who is deciding, the caller never does:
 
-    try:
-        return current_decider(index_root, workspace_id, meta)
-    except LocalOwnerRefused as e:
-        raise RightsRefused(f"a rights decision records who made it and no member was named: {e}") from None
+    - ``member_id`` None: the system picks the local owner, when every condition holds for the home that holds the
+      data (``rplat.api.local_owner.current_decider``), and checks it holds the Admin role there;
+    - a named member: a live person member holding a role in ``RIGHTS_ROLES`` (``check_rights_decider``), and never
+      a local owner;
+    - a blank or non-string ``member_id``: refused, never read as None.
+
+    Anything else is ``RightsRefused``, by name. The caller holds the index writer lock."""
+    if member_id is None:
+        from rplat.api.local_owner import LocalOwnerRefused, current_decider
+
+        try:
+            member_id, meta = current_decider(index_root, workspace_id, meta)
+        except LocalOwnerRefused as e:
+            raise RightsRefused(f"a rights decision records who made it and no member was named: {e}") from None
+        member, roles = _rights_member(meta, workspace_id, member_id)
+        if not _is_local_owner(member):  # pragma: no cover - current_decider returns the local owner only
+            raise RightsRefused(f"member {member_id} picked as the local owner is not one: nothing was recorded")
+        _needs_rights_role(member_id, roles)
+        return member_id, meta
+    if not isinstance(member_id, str) or not member_id.strip():
+        raise RightsRefused(f"member id {member_id!r} is blank: name a member, or none for the local owner of a plain "
+                            "local home")
+    check_rights_decider(meta, workspace_id, member_id)
+    return member_id, meta
 
 
 def check_rights_decider(meta: Any, workspace_id: str, member_id: str | None) -> None:
-    """Refuse (``RightsRefused``) unless ``member_id`` is a live person member of ``workspace_id`` whose person holds a
-    role in ``RIGHTS_ROLES``, read through A13's member and role store at one settled version of the workspace's
-    membership. No store, no such workspace, an unknown, removed or agent member, or too little role: refused."""
+    """Refuse (``RightsRefused``) unless ``member_id``, named by a caller, is a live person member of ``workspace_id``
+    whose person holds a role in ``RIGHTS_ROLES``, read through A13's member and role store at one settled version of
+    the workspace's membership. No store, no such workspace, an unknown, removed or agent member, too little role, or
+    a local owner (only the system picks it, ``rights_decider``): refused."""
+    member, roles = _rights_member(meta, workspace_id, member_id)
+    if _is_local_owner(member):
+        raise RightsRefused(f"member {member_id} is the local owner: the system chooses the local owner (a plain local "
+                            "home, its local workspace, nobody signed in), a caller never names it; name no member")
+    _needs_rights_role(member_id, roles)
+
+
+def _rights_member(meta: Any, workspace_id: str, member_id: str | None) -> tuple[Any, set[str]]:
+    """``(member, role names)`` of a live person member of ``workspace_id``, read at one settled version of the
+    workspace's membership, or ``RightsRefused``."""
     if meta is None:
         raise RightsRefused(f"no workspace member store to check {member_id!r} against: a rights decision needs one")
     from rplat.api.auth import Access, NotFound
@@ -777,14 +807,10 @@ def check_rights_decider(meta: Any, workspace_id: str, member_id: str | None) ->
             from None
     if member.kind != "person":
         raise RightsRefused(f"member {member_id} is an agent: a person decides rights")
-    if _is_local_owner(member):
-        from rplat.api.local_owner import signed_in
-        from rplat.config import Config
+    return member, roles
 
-        how = signed_in(Config.load(create_home=False).home)
-        if how:
-            raise RightsRefused(f"member {member_id} is the local owner, and someone is signed in ({how}): the "
-                                "signed-in member decides")
+
+def _needs_rights_role(member_id: str, roles: set[str]) -> None:
     if not roles & RIGHTS_ROLES:
         raise RightsRefused(f"member {member_id} holds {sorted(roles) or 'no role'}; deciding rights needs "
                             f"{' or '.join(sorted(RIGHTS_ROLES))}")

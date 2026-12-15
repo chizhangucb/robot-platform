@@ -142,7 +142,7 @@ def test_a_signed_in_non_admin_cannot_decide_even_where_a_local_owner_exists(hom
     assert code == 1 and "not a member of workspace ws_000000000000000a" in out
     with pytest.raises(RightsRefused, match=r"signed in \(RPLAT_TOKEN\)"):
         world.index.add_label(local_ids[0], "license", "apache-2.0")  # no member named: never the local owner
-    with pytest.raises(RightsRefused, match="local owner, and someone is signed in"):
+    with pytest.raises(RightsRefused, match="is the local owner: the system chooses"):
         world.index.add_label(local_ids[0], "license", "apache-2.0", member_id=owner.id, meta=people["meta"])
     assert len(world.index.rows("label")) == before
 
@@ -157,10 +157,10 @@ def test_a_login_file_that_cannot_be_read_is_not_signed_out(home, tmp_path):
     world = World(home)
     ids = local_import(world, tmp_path)
     (home / "login.json").write_text("{not json")
-    with pytest.raises(RightsRefused, match=r"signed in \(login.json\)"):
+    with pytest.raises(RightsRefused, match=r"unclear \(login.json, malformed\)"):
         world.index.add_label(ids[0], "license", "mit")
     code, out = run("data", "license", ids[0], "mit")
-    assert code == 1 and "no token can be read" in out
+    assert code == 1 and "login state is unclear (login.json, malformed)" in out
     assert owners(world.platform.meta) == []
 
 
@@ -199,7 +199,7 @@ def test_not_a_plain_local_home_means_no_local_owner(home, tmp_path, monkeypatch
     world = World(home)
     ids = local_import(world, tmp_path)
     monkeypatch.setenv("RPLAT_HOME", str(tmp_path / "elsewhere"))  # this index is not the configured home's
-    with pytest.raises(RightsRefused, match="is not the local home's index"):
+    with pytest.raises(RightsRefused, match="config is for home"):
         world.index.add_label(ids[0], "license", "mit")
     monkeypatch.setenv("RPLAT_HOME", str(home))
     from rplat.adapters.meta.fake import FakeMetaStore

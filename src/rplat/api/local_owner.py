@@ -8,17 +8,22 @@ else. It uses A13's own records (``Workspace``, ``Member``, ``Role``); there is 
 - **Who.** The member id is ``derived_id("mem", "local", <home id>)``. The home id is random, minted once and kept in
   the meta store (a ``local_home`` event at a fixed id), so it is stable across runs and index rebuilds and holds no
   user name, path or address. The member's login subject is ``local:<home id>``, which no login service issues.
-- **When.** Only with nobody signed in (no ``RPLAT_TOKEN``, no ``<home>/login.json``), only for an episode in
-  ``ws_000000000000000a``, only through the home's own index and its own sqlite meta store, with no sync configured.
-  Signed in, the signed-in member and their roles decide, as before. Anything unclear (a ``login.json`` that cannot
-  be read, an index or store that is not the home's) is refused by name.
+- **When.** Judged against the home that holds the data (the parent of the episode's index), never the process's
+  ``RPLAT_HOME`` or cwd alone: only for an episode in ``ws_000000000000000a``, only through that home's own index and
+  its own sqlite meta store, with no sync and a config that describes that home, and only with no login state of any
+  kind (``login_state``: ``RPLAT_TOKEN`` set at all, or a ``login.json`` in any form). Signed in, the signed-in
+  member and their roles decide, as before. Anything unclear (login state that cannot be used, a config for another
+  home, an index or store that is not the home's) is refused by name.
+- **Who picks.** Only the system. A caller that names the local owner is refused (``rplat.data.index``).
 - **How it is made.** On first use, under the index writer lock, like ``Access.ensure_home``: only records that do
   not exist yet are created, so two first uses make one member.
 """
 from __future__ import annotations
 
+import json
 import os
 import secrets
+import stat
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -50,27 +55,71 @@ def is_local_owner(member: Any) -> bool:
     return isinstance(subject, str) and subject.startswith(LOCAL_SUBJECT_PREFIX)
 
 
-def signed_in(home: Path, env: Mapping[str, str] | None = None) -> str | None:
-    """How the caller is signed in, or None. ``RPLAT_TOKEN`` counts when it is not blank; ``<home>/login.json``
-    counts whenever it exists, readable or not (a file that cannot be read is not proof of being signed out)."""
+LOGIN_FILE = "login.json"  # rplat.cli.login.TOKEN_FILE
+SIGNED_IN = ("RPLAT_TOKEN", LOGIN_FILE)  # login state that is a usable sign-in; anything else login_state names is unclear
+
+
+def login_state(home: Path, env: Mapping[str, str] | None = None) -> str | None:
+    """Every login state there is for ``home``, named, or None when there is none at all. The one reader of login
+    state for the local owner (deciding and the upgrade alike).
+
+    ``RPLAT_TOKEN`` counts when it is set at all, even blank. ``<home>/login.json`` counts in any form, checked with
+    lstat: a file, a symlink (dangling, looping or not), a directory, unreadable, empty or malformed. A path that
+    cannot be checked counts too. ``"RPLAT_TOKEN"`` and ``"login.json"`` (a regular file holding a token) are a
+    usable sign-in; every other value names login state that is unclear, which never means signed out."""
     env = os.environ if env is None else env
-    if (env.get("RPLAT_TOKEN") or "").strip():
-        return "RPLAT_TOKEN"
-    if (Path(home) / "login.json").exists():
-        return "login.json"
-    return None
+    if "RPLAT_TOKEN" in env:
+        return "RPLAT_TOKEN" if (env["RPLAT_TOKEN"] or "").strip() else "RPLAT_TOKEN, set but blank"
+    p = Path(home) / LOGIN_FILE
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f"{LOGIN_FILE}, cannot be checked ({type(e).__name__})"
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            os.stat(p)
+        except OSError:
+            return f"{LOGIN_FILE}, a dangling symlink"
+        return f"{LOGIN_FILE}, a symlink"
+    if not stat.S_ISREG(st.st_mode):
+        return f"{LOGIN_FILE}, not a regular file"
+    try:
+        text = p.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as e:
+        return f"{LOGIN_FILE}, cannot be read ({type(e).__name__})"
+    if not text.strip():
+        return f"{LOGIN_FILE}, empty"
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return f"{LOGIN_FILE}, malformed"
+    token = doc.get("token") if isinstance(doc, dict) else None
+    if not isinstance(token, str) or not token.strip():
+        return f"{LOGIN_FILE}, holds no token"
+    return LOGIN_FILE
 
 
 def plain_local_home(index_root: Path, meta: Any) -> tuple[Path, Any]:
-    """``(home, meta store)`` when ``index_root`` is the index of a plain local home and ``meta`` (None: the home's
-    own) is its store. Raises ``LocalOwnerRefused`` naming what is not plain or not the home's."""
+    """``(home, meta store)`` of the home that holds the data, when it is a plain local home: ``index_root`` is
+    ``<home>/index``, the config (the only source of sync and store settings) describes that same home, has no sync
+    and keeps meta in ``<home>/meta.db``, and ``meta`` (None: the home's own) is that store. Raises
+    ``LocalOwnerRefused`` naming what is not plain or not the home's."""
     from rplat.config import Config, ConfigError
 
+    index_root = Path(index_root)
+    if index_root.name != "index":
+        raise LocalOwnerRefused(f"index {index_root} is not a home's index (<home>/index): the local owner covers only "
+                                "a plain local home's own index")
+    home = index_root.parent  # the home that holds the data
     try:
         cfg = Config.load(create_home=False)
     except ConfigError as e:
         raise LocalOwnerRefused(f"the local owner needs a readable config: {e}") from None
-    home = Path(cfg.home)
+    if Path(cfg.home).resolve() != home.resolve():
+        raise LocalOwnerRefused(f"the data is in home {home}, but the config is for home {cfg.home}: the local owner "
+                                "is judged by the home that holds the data, and this config does not describe it")
     if cfg.sync is not None:
         raise LocalOwnerRefused(f"this home syncs to {cfg.sync.adapter}: a shared or hosted store is never the "
                                 "local owner's")
@@ -80,8 +129,6 @@ def plain_local_home(index_root: Path, meta: Any) -> tuple[Path, Any]:
     want_db = Path(cfg.resolve(cfg.meta, "meta").config.get("path", "")).expanduser()
     if want_db.resolve() != (home / "meta.db").resolve():
         raise LocalOwnerRefused(f"meta store {want_db} is not the home's own {home / 'meta.db'}")
-    if Path(index_root).resolve() != (home / "index").resolve():
-        raise LocalOwnerRefused(f"index {index_root} is not the local home's index ({home / 'index'})")
     if meta is None:
         from rplat.platform import Platform
 
@@ -90,6 +137,22 @@ def plain_local_home(index_root: Path, meta: Any) -> tuple[Path, Any]:
         got = getattr(meta, "path", None)
         if not isinstance(got, str) or got == ":memory:" or Path(got).resolve() != want_db.resolve():
             raise LocalOwnerRefused("the member store given is not the local home's own sqlite store")
+    return home, meta
+
+
+def local_owner_home(index_root: Path, meta: Any) -> tuple[Path, Any]:
+    """``(home, meta store)`` when every condition for the local owner holds for the home that holds the data,
+    except the workspace (``current_decider`` checks it): a plain local home (``plain_local_home``) with no login
+    state at all (``login_state``). Raises ``LocalOwnerRefused`` naming the first that does not hold."""
+    home, meta = plain_local_home(index_root, meta)
+    how = login_state(home)
+    if how in SIGNED_IN:
+        raise LocalOwnerRefused(f"signed in ({how}): the signed-in member decides, not the local owner, who decides "
+                                "only when nobody is signed in; name the member (rplat data license does)")
+    if how:
+        raise LocalOwnerRefused(f"login state at {home} is unclear ({how}): it never means nobody is signed in, so "
+                                "the local owner does not decide; fix it with rplat login, or remove it with rplat "
+                                "logout")
     return home, meta
 
 
@@ -129,11 +192,7 @@ def current_decider(index_root: Path, workspace_id: str, meta: Any) -> tuple[str
     if workspace_id != LOCAL_WORKSPACE_ID:
         raise LocalOwnerRefused(f"workspace {workspace_id} is not the plain local workspace {LOCAL_WORKSPACE_ID}: the "
                                 "local owner decides nothing there; name the deciding member")
-    home, meta = plain_local_home(index_root, meta)
-    how = signed_in(home)
-    if how:
-        raise LocalOwnerRefused(f"signed in ({how}): the signed-in member decides, not the local owner; name the "
-                                "member (rplat data license does)")
+    _, meta = local_owner_home(index_root, meta)
     return ensure_local_owner(meta), meta
 
 
@@ -156,8 +215,8 @@ def upgrade_older_licence_rows(index: Any, meta: Any = None) -> str | None:
     Runs under the index writer lock and records that it ran (a ``local_licence_upgrade`` event at a fixed id, with
     the member each covered row named before), so it covers only rows written before it first ran: a row written
     past ``add_label`` later is still no decision. Idempotent: a run that dies part way is finished by the next
-    (the records it wrote have ids derived from their content). Does nothing on a home that is not plain local, or
-    while someone is signed in. Returns the one line it printed, None when it did nothing."""
+    (the records it wrote have ids derived from their content). Does nothing unless every local-owner condition holds
+    (``local_owner_home``), checked before and again under the lock. Returns the one line it printed, None when it did nothing."""
     import sys
 
     from rplat.data.index import LICENSE_CONFLICT, LICENSE_UNKNOWN, clean_license, license_decision_event, \
@@ -165,12 +224,16 @@ def upgrade_older_licence_rows(index: Any, meta: Any = None) -> str | None:
     from rplat.schema import Episode, Event
 
     try:
-        home, meta = plain_local_home(index.root, meta)
+        _, meta = local_owner_home(index.root, meta)
     except LocalOwnerRefused:
         return None
-    if signed_in(home) or meta.try_get(Event, upgrade_event_id()) is not None:
+    if meta.try_get(Event, upgrade_event_id()) is not None:
         return None
     with index._locked():
+        try:  # checked again under the lock: login state that appeared since stops it
+            _, meta = local_owner_home(index.root, meta)
+        except LocalOwnerRefused:
+            return None
         if meta.try_get(Event, upgrade_event_id()) is not None:
             return None
         snap = index.snapshot(("episode", "label"))
