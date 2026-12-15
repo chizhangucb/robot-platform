@@ -63,8 +63,18 @@ def write_rights(trained: Any, eid: str, source: str, value: str) -> None:
         other = trained.platform.meta.reopen()
         ep = other.get(Episode, eid)
         other.update(Episode, eid, rights=ep.rights.model_copy(update={"restrictions": (value,) if value else ()}))
-    else:
-        Index(trained.platform.home / "index").add_label(eid, "license", value)
+    else:  # the index copy is a person's decision (B12): here the local owner of this plain local home decides it
+        import os
+
+        was = os.environ.get("RPLAT_HOME")
+        os.environ["RPLAT_HOME"] = str(trained.platform.home)
+        try:
+            Index(trained.platform.home / "index").add_label(eid, "license", value)
+        finally:
+            if was is None:
+                os.environ.pop("RPLAT_HOME", None)
+            else:
+                os.environ["RPLAT_HOME"] = was
 
 
 def train(trained: Any, compute: Compute, **over: Any) -> Any:
