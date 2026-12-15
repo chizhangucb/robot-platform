@@ -193,16 +193,20 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
         if cur in seen:
             continue
         seen.add(cur)
+        # the captured episode is named by ``who`` already: say "its source" only for one in between
+        where = "" if cur == episode_id or cur == root else f" (its source {cur})"
+        if reason is None and ds.index is not None and fmt in ds.index.withdrawn_formats(cur):
+            # read from the label rows alone: a withdrawal holds even when the index lost the episode's own row
+            who = who or _who(ds, episode_id)
+            reason = f"{who}{where}: its {fmt} export was withdrawn in the index (rplat data allow-export --withdraw)"
         try:
             versions = _versions(ds, cur)
         except KeyError as e:
-            return {"episode_id": episode_id, "format": fmt, "allowed": False, "reason": str(e.args[0]),
+            return {"episode_id": episode_id, "format": fmt, "allowed": False, "reason": reason or str(e.args[0]),
                     "chain": chain}
         chain.append({"episode_id": cur,
                       "allowed_exports": {store: sorted(e.allowed_exports) for store, e in versions},
                       "permissions": {store: _rights_of(e) for store, e in versions}})
-        # the captured episode is named by ``who`` already: say "its source" only for one in between
-        where = "" if cur == episode_id or cur == root else f" (its source {cur})"
         for store, e in versions:
             undecided = version_problem(ds, store, e) if reason is None else None
             if undecided:  # the same check training runs (rplat.data.rights), named before allowed exports

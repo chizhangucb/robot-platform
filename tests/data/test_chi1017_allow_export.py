@@ -69,6 +69,7 @@ def test_the_cli_alone_allows_an_export_and_records_who_and_when(home, tmp_path)
     world, (eid,) = captured(home)
     code, out = export(world, tmp_path, "before")
     assert code == 1 and "does not allow a lerobot export" in out, out
+    assert "allows one with rplat data allow-export)" in out, out  # the index copy: no revise needed
     code, out = run("--json", "data", "allow-export", eid, "lerobot")
     assert code == 0, out
     (owner,) = owners(world.platform.meta)
@@ -123,8 +124,7 @@ def test_a_withdrawal_is_recorded_and_refuses_the_next_export(home, tmp_path):
     assert world.index.episode(eid).allowed_exports == ("gr00t",)  # only the withdrawn format goes
     code, out = run("export", "lerobot", world.revise([{"step": "curate"}]).revision.id, "--out",
                     str(tmp_path / "no"), "--raw-dir", str(home))
-    assert code == 1 and "does not allow a lerobot export in the index" in out and not (tmp_path / "no").exists()
-    assert "allows one with rplat data allow-export)" in out, out  # the index copy: no revise needed
+    assert code == 1 and "lerobot export was withdrawn in the index" in out and not (tmp_path / "no").exists()
     assert export(world, tmp_path, "g", fmt="gr00t")[0] == 0  # the other format still exports
 
 
@@ -137,7 +137,7 @@ def test_a_withdrawal_refuses_an_export_of_a_revision_made_before_it(home, tmp_p
     assert run("export", "lerobot", rev.id, "--out", str(tmp_path / "ok"), "--raw-dir", str(home))[0] == 0
     assert run("data", "allow-export", "--withdraw", eid, "lerobot")[0] == 0
     code, out = run("export", "lerobot", rev.id, "--out", str(tmp_path / "no"), "--raw-dir", str(home))
-    assert code == 1 and eid in out and "does not allow" in out, out
+    assert code == 1 and eid in out and "export was withdrawn" in out, out
 
 
 def test_allowing_again_after_a_withdrawal_exports_again(home, tmp_path):
@@ -149,14 +149,125 @@ def test_allowing_again_after_a_withdrawal_exports_again(home, tmp_path):
     assert export(world, tmp_path, "again")[0] == 0
 
 
+def _row(world, eid, key, fmt, t):
+    """A label row written straight into the index, past ``decide_export``: what another writer could leave."""
+    with world.index._locked():
+        snap = world.index.snapshot(("episode", "label"))
+        row = next(r for r in snap["episode"] if r["episode_id"] == eid)
+        world.index._commit({"label": [*snap["label"], {
+            "workspace_id": row["workspace_id"], "session_id": row["session_id"], "episode_id": eid, "key": key,
+            "value": fmt, "member_id": None, "time_ns": t}]})
+
+
 def test_a_grant_and_a_withdrawal_at_the_same_time_read_as_withdrawn(home):
     """Two decisions with nothing to order them: fail closed."""
     world, (eid,) = captured(home)
-    world.index.decide_export([eid], "lerobot", allow=True, time_ns=5)
-    world.index.decide_export([eid], "lerobot", allow=False, time_ns=5)
-    world.index.decide_export([eid], "rlds", allow=False, time_ns=6)
-    world.index.decide_export([eid], "rlds", allow=True, time_ns=6)
+    for first, second, fmt in (("allowed_export", EXPORT_WITHDRAWN, "lerobot"),
+                               (EXPORT_WITHDRAWN, "allowed_export", "rlds")):
+        _row(world, eid, first, fmt, 5)
+        _row(world, eid, second, fmt, 5)
     assert world.index.episode(eid).allowed_exports == ()
+
+
+# ---------------------------------------------------------------- Grok self-check findings
+
+
+def test_grok_1_a_withdrawal_holds_when_the_index_lost_the_episode_row(home, tmp_path):
+    """A rebuild from a directory without the raw file drops the episode row and keeps the labels. The meta copy
+    a revision mirrored still lists the format; the withdrawal row in the index must still refuse."""
+    world, (eid,) = captured(home)
+    assert run("data", "allow-export", eid, "lerobot")[0] == 0
+    world.ds.refresh()
+    rev = world.revise([{"step": "curate"}]).revision
+    assert run("data", "allow-export", "--withdraw", eid, "lerobot")[0] == 0
+    (tmp_path / "empty").mkdir()
+    world.index.rebuild(tmp_path / "empty", meta=world.platform.meta)
+    assert world.index.rows("episode") == []
+    world.ds.refresh()
+    d = export_decision(world.ds, eid, "lerobot")
+    assert not d["allowed"] and "withdrawn" in d["reason"], d
+    code, out = run("export", "lerobot", rev.id, "--out", str(tmp_path / "out"), "--raw-dir", str(home))
+    assert code == 1 and "withdrawn" in out and not (tmp_path / "out").exists(), out
+
+
+def test_grok_2_a_session_is_expanded_under_the_writer_lock(home, monkeypatch):
+    """An episode that joins the session after the CLI listed it is withdrawn too."""
+    import rplat.cli.data as cli
+    from dataset_helpers import record_session
+
+    world, (eid,) = captured(home)
+    sid = world.index.episode(eid).session_id
+    assert run("data", "allow-export", sid, "lerobot")[0] == 0
+    checked = cli._check_decider
+    late: list[str] = []
+
+    def check_then_add(meta, eps, member):
+        checked(meta, eps, member)
+        path, ids = record_session(home / "late.mcap", pattern_specs(1), ws=LOCAL)
+        world.index.ingest(path)
+        with world.index._locked():  # the late episode joins the session being withdrawn, allowed
+            snap = world.index.snapshot(("episode", "label"))
+            ep = next(r for r in snap["episode"] if r["episode_id"] == ids[0])
+            ep["session_id"] = sid
+            world.index._commit({"episode": snap["episode"], "label": [*snap["label"], {
+                "workspace_id": LOCAL, "session_id": sid, "episode_id": ids[0], "key": "allowed_export",
+                "value": "lerobot", "member_id": None, "time_ns": 1}]})
+        late.append(ids[0])
+
+    monkeypatch.setattr(cli, "_check_decider", check_then_add)
+    code, out = run("--json", "data", "allow-export", "--withdraw", sid, "lerobot")
+    assert code == 0, out
+    assert sorted(json.loads(out)["episodes"]) == sorted([eid, *late])
+    assert all("lerobot" not in world.index.episode(i).allowed_exports for i in (eid, *late))
+
+
+def test_grok_3_a_grant_after_a_later_withdrawal_still_takes_effect(home, monkeypatch):
+    """The clock read earlier than the latest decision: the new one is still recorded as the latest."""
+    import time as clock
+
+    world, (eid,) = captured(home)
+    world.index.decide_export([eid], "lerobot", allow=True, time_ns=100)
+    world.index.decide_export([eid], "lerobot", allow=False, time_ns=200)
+    monkeypatch.setattr(clock, "time_ns", lambda: 150)
+    code, out = run("data", "allow-export", eid, "lerobot")
+    assert code == 0 and "allowed" in out, out
+    assert "lerobot" in world.index.episode(eid).allowed_exports
+    assert run("data", "allow-export", "--withdraw", eid, "lerobot")[0] == 0  # and again, the clock still at 150
+    assert run("data", "allow-export", eid, "lerobot")[0] == 0
+    assert "lerobot" in world.index.episode(eid).allowed_exports
+    times = [r["time_ns"] for r in export_rows(world, eid)]
+    assert times == sorted(times) and len(set(times)) == len(times), times
+
+
+def test_grok_3_an_explicit_time_that_is_not_the_latest_is_refused(home):
+    world, (eid,) = captured(home)
+    world.index.decide_export([eid], "lerobot", allow=False, time_ns=200)
+    for t in (150, 200):
+        with pytest.raises(ValueError, match="not later than"):
+            world.index.decide_export([eid], "lerobot", allow=True, time_ns=t)
+    assert len(export_rows(world, eid)) == 1
+
+
+def test_grok_4_a_batch_stopped_after_some_records_can_be_run_again(home, monkeypatch):
+    world, ids = captured(home, n=2)
+    meta = world.platform.meta
+    put, calls = meta.put, []
+
+    def fail_second(record):
+        if isinstance(record, Event) and record.type == EXPORT_DECIDED:
+            calls.append(record.id)
+            if len(calls) == 2:
+                raise OSError("disk full on second export_decided")
+        return put(record)
+
+    monkeypatch.setattr(meta, "put", fail_second)
+    with pytest.raises(OSError, match="disk full"):
+        world.index.decide_export(ids, "lerobot", allow=True, meta=meta, time_ns=9)
+    assert all(export_rows(world, i) == [] for i in ids)  # no row: nothing allowed
+    monkeypatch.setattr(meta, "put", put)
+    world.index.decide_export(ids, "lerobot", allow=True, meta=meta, time_ns=9)  # the same decision, run again
+    assert all("lerobot" in world.index.episode(i).allowed_exports for i in ids)
+    assert len(meta.find(Event, type=EXPORT_DECIDED)) == 2
 
 
 def test_a_withdrawal_takes_back_a_grant_made_through_add_label_too(home):
@@ -245,7 +356,7 @@ def test_only_an_admin_decides_exports_in_a_workspace(home, allow):
     with pytest.raises(RightsRefused, match="not the plain local workspace"):
         world.index.decide_export(ids, "lerobot", allow=allow)  # no member named, not the local workspace
     assert export_rows(world, ids[0]) == []
-    assert world.index.decide_export(ids, "lerobot", allow=allow, member_id=admin, meta=meta) == admin
+    assert world.index.decide_export(ids, "lerobot", allow=allow, member_id=admin, meta=meta) == (admin, ids)
     assert export_rows(world, ids[0])[0]["member_id"] == admin
 
 

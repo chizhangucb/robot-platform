@@ -200,7 +200,9 @@ def register(app: typer.Typer) -> None:
         try:
             idx, meta, eps, member = _decision_target(targets, index)
             _check_decider(meta, eps, member)  # who decides is checked for every workspace before anything else
-            by = idx.decide_export([e.id for e in eps], fmt, allow=not withdraw, member_id=member, meta=meta)
+            by, done = idx.decide_export([t for t in dict.fromkeys(targets) if t.startswith("ep_")], fmt,
+                                         allow=not withdraw, member_id=member, meta=meta,
+                                         session_ids=[t for t in dict.fromkeys(targets) if t.startswith("ses_")])
         except (_Refused, RightsRefused) as e:
             typer.echo(f"refused: {e}", err=True)
             raise typer.Exit(1) from None
@@ -213,7 +215,6 @@ def register(app: typer.Typer) -> None:
         rec = meta.try_get(Member, by)
         local = rec is not None and (rec.login_subject or "").startswith(LOCAL_SUBJECT_PREFIX)
         action = "withdrawn" if withdraw else "allowed"
-        done = [e.id for e in eps]
         # a revision mirrored its own copy of each episode into the meta store, and every copy must allow the format
         stale = [] if withdraw else [i for i in done if (c := meta.try_get(Episode, i)) is not None
                                      and fmt not in c.allowed_exports]
