@@ -5,6 +5,7 @@ without its meta records is completed (2); two first collects make one station a
 that fails validation is skipped by name (ride-along); an interrupted seal is retried (ride-along); a writer that
 cannot start removes its file even when the close fails (ride-along).
 """
+import json
 import os
 import signal
 import threading
@@ -14,7 +15,7 @@ import pytest
 
 from rplat.adapters import mcap_io
 from rplat.adapters.mcap_io import FileWriter
-from rplat.data.index import Index
+from rplat.data.index import MANIFEST, Index
 from rplat.data.session import META_END, SessionMeta, SessionReader, SessionWriter
 from rplat.platform import Platform
 from rplat.safety import reset_stations
@@ -468,6 +469,9 @@ def test_a_ctrl_c_right_after_the_marker_still_indexes_the_whole_file(tmp_path, 
 def test_a_session_row_whose_episode_rows_are_gone_is_not_done(tmp_path):
     p = Platform.ephemeral(tmp_path / "home")
     out = collect(p)
-    (p.home / "index" / "episode.parquet").unlink()  # a table replace that stopped after the session table
+    man = p.home / "index" / MANIFEST  # an index whose session row is there and whose episode rows are gone
+    doc = json.loads(man.read_text())
+    doc["tables"].pop("episode")
+    man.write_text(json.dumps(doc))
     assert index_pending(p) == [out.session_id]
     assert [r["session_id"] for r in Index(p.home / "index").rows("episode")] == [out.session_id]
