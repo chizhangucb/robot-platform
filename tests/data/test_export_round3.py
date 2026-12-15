@@ -227,26 +227,27 @@ def test_an_export_that_never_became_visible_is_still_cancelled_at_once(world, t
 def _at(world, step_ns, frames, hz):
     """A station that states ``hz`` and whose clock runs at 1e9 / ``step_ns`` (CHI-979: slightly off a whole rate).
     Since CHI-1014 the stated rate is exact (a stated 29.97 Hz has no whole export rate), so the drift is the clock's,
-    judged step by step by ``rplat.data.timing``."""
+    judged by the export's drift check (the station-grid rule of ``rplat.data.timing`` allows two periods)."""
     ids = world.add([EpSpec(lead=4, move=frames - 8, trail=4)], step_ns=step_ns, hz=hz)
     allow(world, ids)
     return world.revise([{"step": "curate"}]).revision, ids
 
 
 def test_a_29_97_hz_recording_is_refused_with_its_rate_and_a_way_out(world, tmp_path):
-    rev, ids = _at(world, round(1e9 / 29.97), 1100, 30.0)
-    for fps in (None, 30):
-        with pytest.raises(ExportRefused) as e:
-            export_revision(world.ds, rev, "lerobot", tmp_path / "out", fps=fps)
-        msg = str(e.value)
-        assert f"episode {ids[0]}: arm follower: step 1000 is +33.4 ms off the stated grid kept since step 0" in msg
-        assert "about 29.97 Hz, it slips a period every 999 steps" in msg and "the stated period is 33.33 ms (30 Hz)" in msg
-        assert "trim_idle" in msg and "frames are not resampled on export" in msg
+    rev, _ = _at(world, round(1e9 / 29.97), 1100, 30.0)
+    with pytest.raises(ExportRefused) as e:
+        export_revision(world.ds, rev, "lerobot", tmp_path / "out")
+    msg = str(e.value)
+    assert "recorded at 29.970 Hz" in msg and "exported at 30 Hz (its stated rate)" in msg
+    assert "drifts one period after 999 frames" in msg
+    assert "shorter than 999 frames" in msg and "trim_idle" in msg and "Resampling on export is not built" in msg
+    with pytest.raises(ExportRefused, match="declared 30 Hz"):
+        export_revision(world.ds, rev, "lerobot", tmp_path / "out", fps=30)
 
 
 def test_a_49_9_hz_recording_names_its_rate_too(world, tmp_path):
     rev, _ = _at(world, round(1e9 / 49.9), 600, 50.0)
-    with pytest.raises(ExportRefused, match=r"about 49\.90 Hz, it slips a period every 499 steps"):
+    with pytest.raises(ExportRefused, match=r"recorded at 49\.900 Hz.*after 499 frames"):
         export_revision(world.ds, rev, "lerobot", tmp_path / "out")
 
 

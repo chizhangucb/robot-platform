@@ -73,8 +73,8 @@ def test_an_episode_whose_stamps_are_not_its_stated_rate_is_refused(world, tmp_p
     with pytest.raises(ExportRefused) as e:
         export_revision(world.ds, rev, "lerobot", out)
     msg = str(e.value)
-    assert f"episode {ids[0]}: arm {ARM}: step 3 is -40.0 ms off the stated grid kept since step 0" in msg
-    assert "the stamps run at a 20.00 ms period there, about 50.00 Hz" in msg
+    assert f"episode {ids[0]}: arm {ARM}: step 6 is -80.0 ms off the stated grid kept since step 0" in msg
+    assert "the stamps run at a 20.00 ms period per step there, about 50.00 Hz" in msg
     nothing_written(world, tmp_path, out)
 
 

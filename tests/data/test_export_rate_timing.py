@@ -1,8 +1,8 @@
 """CHI-1014 round 1: an episode's rate is the rate its control steps state (``nominal_hz``), an exact value, and the
-export rate must be exactly that. Its stamps are then judged step by step against the stated period, the way the
-control loop keeps time: a step over 1.5 periods is a gap (dropped ticks, split as before), inside a gap-free stretch
-the stamps stay within one period of lateness of each other, and two or more gaps in a row are a run at another
-period. One rule for every place that frames episodes by rate: the exporters and BC ``export_view``.
+export rate must be exactly that. Its stamps are then checked against the station's schedule grid at the stated
+period, the recorded step numbers as the slots (``rplat.data.timing``): a skipped step number is a dropped tick (a
+gap, split as before), stamps stay within two periods of lateness of each other on the grid, and two or more gaps
+in a row that the step numbers do not count are a run at another period. One rule for every place that frames episodes by rate: the exporters and BC ``export_view``.
 
 The four review probes (round 1) are here as tests: nearby stated rates at an export rate between them, a short
 episode with one dropped tick, a sustained rate change inside an episode, and BC trusting the snapshot rate."""
@@ -164,25 +164,38 @@ def test_the_timing_rule_in_numbers():
     from rplat.data.timing import GAP_PERIODS, GAP_RUN, LATE_PERIODS, timing_problem
 
     p = HZ50
-    assert (GAP_PERIODS, LATE_PERIODS, GAP_RUN) == (1.5, 1.0, 2)
+    assert (GAP_PERIODS, LATE_PERIODS, GAP_RUN) == (1.5, 2.0, 2)
     assert timing_problem(*grid(50, p), 50.0) is None
     assert timing_problem(*grid(2, p), 50.0) is None and timing_problem(*grid(1, p), 50.0) is None
     t, s = grid(50, p)
-    t[10] += round(0.99 * p)  # a tick issued just under a period late, the next on time
+    t[10] += round(1.9 * p)  # a tick issued almost two periods late, the next right after it, then on time
+    t[11] += round(0.95 * p)
     assert timing_problem(t, s, 50.0) is None
-    t, s = grid(50, p, i10=p)  # one dropped tick
+    t, s = grid(50, p)
+    t[10:14] += np.rint(np.array([1.2, 0.8, 0.4, 0.0]) * p).astype(np.int64)  # late, then catching up over three ticks
+    assert timing_problem(t, s, 50.0) is None
+    t, s = grid(50, p, i10=p)  # one dropped tick the step numbers do not count
     assert timing_problem(t, s, 50.0) is None
     t, s = grid(50, p, i10=p, i11=p)  # two in a row
     assert "steps 10 to 11 are 40.00 ms apart" in timing_problem(t, s, 50.0)
     t, s = grid(50, p, i10=p, i12=p)  # two apart
     assert timing_problem(t, s, 50.0) is None
+    s = np.arange(50) + np.repeat(np.arange(25), 2)  # the loop skipped ticks and counted them: dropped ticks
+    t = s * p
+    assert timing_problem(t, s, 50.0) is None
     t = np.arange(50, dtype=np.int64) * 25_000_000  # 40 Hz stamps stated 50
     assert "the stamps run at a 25.00 ms period" in timing_problem(t, np.arange(50), 50.0)
     t = np.arange(50, dtype=np.int64) * 15_000_000  # faster than stated
     assert "the stamps run at a 15.00 ms period" in timing_problem(t, np.arange(50), 50.0)
+    t, s = grid(50, p)
+    s[20:] += 3  # step numbers that skip three ticks the clock never lost
+    assert "step 23 is -60.0 ms off the stated grid kept since step 0" in timing_problem(t, s, 50.0)
     t, s = grid(5, p)
     t[3] = t[2]
     assert "step 3 is not stamped after step 2" in timing_problem(t, s, 50.0)
+    t, s = grid(5, p)
+    s[3] = s[2]
+    assert "step 2 is not numbered after step 2" in timing_problem(t, s, 50.0)
 
 
 # ---------------------------------------------------------------- finding 4: BC export_view, same rule

@@ -43,9 +43,10 @@ Rules, all fail closed:
   resampled. An episode's rate is what its control-step streams state (``nominal_hz``, every arm states one and they
   agree; none means refused), an exact value: before anything is written, every episode not stated at exactly the
   export rate is refused by name with both rates, and a revision that mixes rates says so. Its stamps are then judged
-  step by step against the stated period (``rplat.data.timing``): a step over 1.5 periods is a gap (dropped ticks,
-  split below), two or more gaps in a row, or stamps that leave the stated grid by more than a period, are a run at
-  another period and refuse the episode with the step and both periods. Without this, a 30 Hz episode in a 50 Hz
+  against the station's schedule grid at the stated period, its recorded step numbers as the slots
+  (``rplat.data.timing``): a skipped step number is a dropped tick (a gap, split below); uncounted gaps two in a row,
+  or stamps that leave the grid by more than two periods, are a run at another period and refuse the episode with
+  the step and both periods. Without this, a 30 Hz episode in a 50 Hz
   export had a "gap" at every step and came out as one-frame episodes.
 - Time is never squashed. Frames the view drops (pause, sync, blend, rewind) leave real gaps. An episode is
   **split at every gap longer than 1.5 periods into separate exported episodes**, each starting at frame 0, and the
@@ -438,7 +439,7 @@ def _drift_cause(piece: EpisodeData, fps: int, declared: bool) -> str:
     mean = float(piece.time_ns[-1] - piece.time_ns[0]) / n
     rate = 1e9 / mean
     slip = abs(mean - period)  # ns gained or lost per frame
-    said = f"declared {fps} Hz" if declared else f"exported at {fps} Hz (the nearest whole rate)"
+    said = f"declared {fps} Hz" if declared else f"exported at {fps} Hz (its stated rate)"
     if slip * n > period / 2:  # the rate alone accounts for most of a period over the piece
         after = max(1, int(period // slip))
         return (f"recorded at {rate:.3f} Hz, {said}, it drifts one period after {after} frames. Way out: derive a "
