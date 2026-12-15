@@ -52,8 +52,10 @@ from rplat.schema.vocab import OUTCOMES, VALIDITY_FLAGS
 
 TABLES = ("session", "episode", "stream", "event", "label")
 RAW_TABLES = ("session", "episode", "stream", "event")  # rebuilt from the raw files
-# The generator's draft names. A leading dot is not a rule: Path.glob("*.mcap") matches those on Python 3.12.
+# The generator's draft file prefix. Drafts are written outside the publish directory. A sealed session in the
+# publish directory is indexed whatever its name is.
 STAGING_MCAP_PREFIX = "twin-generate-"
+STAGING_DIR_NAME = "twin-generate-staging"
 SINGLE_LABELS = ("outcome", "failure_label", "judge_id", "license")  # the latest one wins; license is Rights.license
 MULTI_LABELS = ("label", "validity_flag", "allowed_export")  # each one adds
 
@@ -85,14 +87,19 @@ def _dt(ns: int) -> datetime:
 
 
 def indexable_raw_mcap(path: Path) -> bool:
-    """A file ``rebuild`` may read. Recovered copies are reached through their original. A twin-generate draft
-    (``twin-generate-*.mcap``) is not a session, wherever it sits."""
+    """A file ``rebuild`` may read. Recovered copies are reached through their original.
+
+    A sealed session is not skipped because of its name. A file that cannot be read is reported by
+    ``RebuildError``, not dropped.
+    """
     name = path.name
-    if not name.endswith(".mcap") or name.endswith(".recovered.mcap"):
-        return False
-    if name.startswith(STAGING_MCAP_PREFIX):
-        return False
-    return True
+    return name.endswith(".mcap") and not name.endswith(".recovered.mcap")
+
+
+def _refuse_staging_pointer(key: str) -> None:
+    """An index row names the published file. It never names the generator's staging directory."""
+    if STAGING_DIR_NAME in Path(key).parts:
+        raise SessionError(f"raw_log_key {key} points into the staging folder; an index row never does")
 
 
 class RebuildError(SessionError):
@@ -309,7 +316,10 @@ class Index:
     def ingest(self, raw_path: str | Path, *, raw_log_key: str | None = None, meta: Any = None) -> Built:
         """Index one raw file. A file a crash left unsealed is recovered first (the original stays untouched),
         and the index lists the recovered copy, flagged. ``meta`` is an optional meta store that gets the
-        recovery's derivation record."""
+        recovery's derivation record. ``raw_log_key`` is the published path: a key inside the staging directory
+        is refused."""
+        if raw_log_key is not None:
+            _refuse_staging_pointer(raw_log_key)
         built = self._prepare(Path(raw_path), raw_log_key)
         if built.recovery is not None and meta is not None:
             meta.put(built.recovery.derivation)
@@ -355,8 +365,8 @@ class Index:
         }
 
     def _commit(self, staged: dict[str, Path]) -> None:
-        """Rename staged tables into place. A failed rename puts the previous tables back, so one table cannot
-        move ahead of the others."""
+        """Rename staged tables into place. A failed rename puts the previous tables back, and removes a table
+        this commit created where none existed, so one table cannot move ahead of the others."""
         backups: dict[str, Path] = {}
         installed: list[str] = []
         try:
@@ -371,8 +381,11 @@ class Index:
         except BaseException:
             for table in reversed(installed):
                 bak = backups.get(table)
+                dest = self._path(table)
                 if bak is not None and bak.exists():
-                    os.replace(bak, self._path(table))
+                    os.replace(bak, dest)
+                elif bak is None:
+                    dest.unlink(missing_ok=True)
             for bak in backups.values():
                 bak.unlink(missing_ok=True)
             for tmp in staged.values():
@@ -404,7 +417,8 @@ class Index:
     def rebuild(self, raw_dir: str | Path, *, meta: Any = None) -> list[str]:
         """Replace the four rebuilt tables with what every raw file in ``raw_dir`` gives. Labels are kept. Returns
         the session ids. A recovered copy (``*.recovered.mcap``) is never indexed on its own: its original is.
-        A ``twin-generate-*.mcap`` draft is not a session and is skipped by that name.
+        A sealed session is indexed whatever its file is named. A file that cannot be read is named in
+        ``RebuildError`` and is not skipped.
 
         All or nothing: every file is read first, and one that cannot be read fails the whole rebuild with
         ``RebuildError`` naming each bad file, leaving the old index exactly as it was."""

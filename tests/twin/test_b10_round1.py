@@ -1,5 +1,6 @@
 """Round 1: recorded timing, station, initial conditions, geometry, and an atomic generate."""
 import signal
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -8,7 +9,7 @@ from test_b10 import _gen, rig  # noqa: F401  fixture for this module
 
 from rplat.adapters.data_source.sim_generator import JOINTS
 from rplat.adapters.robot.sim6 import HOME
-from rplat.data.index import STAGING_MCAP_PREFIX, Index
+from rplat.data.index import STAGING_MCAP_PREFIX, Index, RebuildError
 from rplat.data.session import SessionMeta, SessionWriter
 from rplat.schema import Derivation, InitialCondition, new_id
 from rplat.twin.gates import TwinState
@@ -196,8 +197,11 @@ def test_failed_index_publish_leaves_no_generated_rows_or_files(rig, monkeypatch
         _gen(rig)
     added = [s for s in rig.ds.index.sessions() if s.mode == "sim"]
     files = list((rig.home / "sessions").glob("*.mcap")) + list((rig.home / "sessions").glob(".*.mcap"))
+    staging = rig.home / "twin-generate-staging"
     assert not added
     assert not files
+    assert staging.is_dir()
+    assert list(staging.glob("*.mcap")) == []
     assert rig.ds.meta.find(Derivation, operation="twin_generate") == []
 
 
@@ -237,24 +241,17 @@ def test_failed_refresh_leaves_no_generated_rows_or_files(rig, monkeypatch):  # 
 
 
 def test_interrupt_then_rebuild_indexes_nothing(rig):  # noqa: F811
-    """SIGINT and SIGTERM at four points. A rebuild of the publish directory indexes no generated session."""
-    import rplat.adapters.data_source.sim_generator as sg
+    """SIGINT and SIGTERM after the staging file exists. The live index and the staging directory end empty.
+
+    A rebuild of the publish directory is not the check: a file left in staging is not in that directory.
+    """
+    import os
+
     import rplat.twin.generate as gen
 
     def run(where: str, signum: int) -> None:
         raised = KeyboardInterrupt if signum == signal.SIGINT else SystemExit
-        if where == "rollout":
-            holder = sg.iter_rollouts
-
-            def boom(*args, **kwargs):
-                signal.raise_signal(signum)
-                return holder(*args, **kwargs)
-
-            sg.iter_rollouts = boom
-
-            def restore():
-                sg.iter_rollouts = holder
-        elif where == "write":
+        if where == "sealed":
             holder = gen._write_with_seeds
 
             def boom(*args, **kwargs):
@@ -266,18 +263,19 @@ def test_interrupt_then_rebuild_indexes_nothing(rig):  # noqa: F811
 
             def restore():
                 gen._write_with_seeds = holder
-        elif where == "ingest":
+        elif where == "indexed":
             holder = rig.ds.index.ingest
 
             def boom(*args, **kwargs):
+                out = holder(*args, **kwargs)
                 signal.raise_signal(signum)
-                return holder(*args, **kwargs)
+                return out
 
             rig.ds.index.ingest = boom
 
             def restore():
                 rig.ds.index.ingest = holder
-        else:
+        elif where == "refreshed":
             holder = rig.ds.refresh
 
             def boom():
@@ -289,29 +287,46 @@ def test_interrupt_then_rebuild_indexes_nothing(rig):  # noqa: F811
 
             def restore():
                 rig.ds.refresh = holder
+        else:
+            holder = os.replace
+
+            def boom(src, dst, *args, **kwargs):
+                out = holder(src, dst, *args, **kwargs)
+                if STAGING_MCAP_PREFIX in Path(src).name and str(dst).endswith(".mcap"):
+                    signal.raise_signal(signum)
+                return out
+
+            os.replace = boom
+
+            def restore():
+                os.replace = holder
         try:
             with pytest.raises(raised):
                 _gen(rig, count=1)
         finally:
             restore()
-        (rig.home / "sessions").mkdir(exist_ok=True)
-        fresh = Index(rig.home / "rebuilt-interrupt")
-        assert fresh.rebuild(rig.home / "sessions") == []
-        assert [e for e in rig.ds.index.episodes() if e.source == "generated"] == []
+        generated = [e for e in rig.ds.index.episodes() if e.source == "generated"]
+        assert generated == []
+        for session in rig.ds.index.sessions():
+            assert "twin-generate-staging" not in (session.raw_log_key or "")
         staging = rig.home / "twin-generate-staging"
-        if staging.exists():
-            assert list(staging.glob(f"{STAGING_MCAP_PREFIX}*.mcap")) == []
+        assert list(staging.glob("*.mcap")) == []
+        assert list((rig.home / "sessions").glob("*.mcap")) == []
+        assert (rig.home / "real.mcap").exists()
 
     for signum in (signal.SIGINT, signal.SIGTERM):
-        for where in ("rollout", "write", "ingest", "refresh"):
+        for where in ("sealed", "indexed", "refreshed", "moved"):
             run(where, signum)
 
 
-def test_rebuild_skips_twin_generate_drafts_by_name(tmp_path):
+def test_rebuild_reports_an_unreadable_session_instead_of_skipping_it(tmp_path):
     raw = tmp_path / "sessions"
     raw.mkdir()
     (raw / f"{STAGING_MCAP_PREFIX}abort.mcap").write_bytes(b"not a session")
-    assert Index(tmp_path / "index").rebuild(raw) == []
+    index = Index(tmp_path / "index")
+    with pytest.raises(RebuildError, match=f"{STAGING_MCAP_PREFIX}abort.mcap"):
+        index.rebuild(raw)
+    assert index.sessions() == []
 
 
 def test_actions_of_reads_a_jittered_recording(tmp_path):

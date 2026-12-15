@@ -111,8 +111,11 @@ def provenance(twin_id: str, scene_digest: str, settings_digest: str) -> str:
 
 
 # Cameras and visual values do not move the arm or the ball. Every other scene value is written and read
-# back, or the scene is refused by name. Provenance may name the scene only after that succeeds.
+# back, or the scene is refused by name. A physics key with no place in the model is refused, never skipped.
+# Provenance may name the scene only after that succeeds.
 _ROLLOUT_SKIP = ("cameras", "visual")
+# Friction the push-trial key list does not name, but which still changes how the ball rolls.
+_EXTRA_FRICTION_GEOM = {"physics.table.friction": "table"}
 SCENE_ATOL = 1e-6
 # The integrator step stays this close to physics.timestep_s while a control gap is matched exactly.
 TIMESTEP_FIT_ATOL_S = 2e-4
@@ -266,12 +269,17 @@ def _honour_scene(robot: Any, scene: Any) -> None:
     values = _scene_map(scene)
     model = robot.model
     written: dict[str, Any] = {}
+    known_physics = set(physics_keys())
     for key in values:
         section = key.split(".", 1)[0] if isinstance(key, str) else ""
         if section in _ROLLOUT_SKIP:
             continue
-        if section not in ("physics", "geometry"):
+        if section == "geometry":
+            continue
+        if section != "physics":
             raise SimGenError(f"scene key {key}: the rollout does not know this value, so it cannot run the scene")
+        if key not in known_physics and key not in _EXTRA_FRICTION_GEOM:
+            raise SimGenError(f"{key}: the rollout has no place for this physics value")
     for key in physics_keys():
         if key not in values:
             raise SimGenError(f"the scene has no {key}, so the twin's physics cannot be run")
@@ -283,7 +291,11 @@ def _honour_scene(robot: Any, scene: Any) -> None:
         except SceneNotHonoured as e:
             raise SimGenError(str(e)) from None
     for key in values:
-        if isinstance(key, str) and key.startswith("geometry."):
+        if isinstance(key, str) and key in _EXTRA_FRICTION_GEOM:
+            want = _scene_value(values, key)
+            _write_friction_geom(model, key, want)
+            written[key] = want
+        elif isinstance(key, str) and key.startswith("geometry."):
             want = _scene_value(values, key)
             _write_geometry(model, key, want)
             written[key] = want
@@ -296,9 +308,30 @@ def _honour_scene(robot: Any, scene: Any) -> None:
     got = _read(model)
     for key, want in written.items():
         atol = TIMESTEP_FIT_ATOL_S if key == "physics.timestep_s" else SCENE_ATOL
-        have = got[key] if key.startswith("physics.") else _read_geometry(model, key)
+        if key in _EXTRA_FRICTION_GEOM:
+            geom = _EXTRA_FRICTION_GEOM[key]
+            have = [float(x) for x in model.geom_friction[model.geom(geom).id]]
+        elif key.startswith("physics."):
+            have = got[key]
+        else:
+            have = _read_geometry(model, key)
         _close_enough(key, have, want, atol)
     _refresh_arm(robot)
+
+
+def _write_friction_geom(model: Any, key: str, value: Any) -> None:
+    """Write ``key`` onto the geom ``_EXTRA_FRICTION_GEOM`` names, or refuse the key."""
+    from rplat.adapters.robot._sim6_trials import SceneNotHonoured, _numbers
+
+    geom = _EXTRA_FRICTION_GEOM.get(key)
+    if geom is None:
+        raise SimGenError(f"{key}: the rollout has no place for this physics value")
+    try:
+        model.geom_friction[model.geom(geom).id] = _numbers(key, value, 3)
+    except SceneNotHonoured as e:
+        raise SimGenError(str(e)) from None
+    except KeyError as e:
+        raise SimGenError(f"{key}: the rollout has no place for this physics value ({e})") from None
 
 
 def _read_back_ic(robot: Any, ic: dict) -> None:
@@ -431,6 +464,82 @@ def iter_rollouts(seeds: Sequence[int], *, steps: int, hz: float = HZ, shift_joi
             s0.stop()
         finally:
             robot.disconnect()
+
+
+def _explicit_pose(value: Any, length: int) -> bool:
+    """True when ``value`` is ``length`` finite numbers. A bool is not a number."""
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)) or len(value) != length:
+        return False
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(float(item)):
+            return False
+    return True
+
+
+def _system0_on_asset():
+    """System 0 on the pinned asset, so a seed is drawn where the station ran it.
+
+    This is not ``_open``: the replay opens the twin separately, and the asset draw must not be that open.
+    """
+    from rplat.adapters.robot.sim6 import Sim6Arm
+    from rplat.safety.system0 import System0
+    from rplat.slots import is_fake
+    from rplat.station.limits import limits_from_profile, safety_profile
+
+    clock = NsClock(START_NS)
+    robot = Sim6Arm(role=ROLE, control_hz=HZ, clock=lambda: clock.ns / 1e9)
+    if not is_fake(type(robot)):
+        raise SimGenError("sim6 is not a fake: refusing to move it")
+    robot.connect()
+    limits = limits_from_profile(safety_profile(robot.equipment()), robot.equipment())
+    s0 = System0(robot, limits, clock_ns=clock)
+    s0.start()
+    return robot, s0
+
+
+def recorded_start(ic: dict) -> dict:
+    """The episode's own ball, tray and arm, with nothing filled in by the twin.
+
+    A pose the episode already records is kept. A seed with no pose is drawn on the pinned sim6 asset, which is
+    the station a recorded episode ran on. The twin's model is never consulted, so its tray or ball radius cannot
+    become the start. A pose the asset cannot apply is refused by name.
+    """
+    if not isinstance(ic, dict):
+        raise SimGenError(f"an initial condition is a mapping, got {type(ic).__name__}")
+    objects = dict(ic.get("objects") or {})
+    arm = dict(ic.get("arm_start") or {})
+    ball = objects.get("ball")
+    need_ball = not (_explicit_pose(ball, 3) or _explicit_pose(ball, 7))
+    need_tray = not _explicit_pose(objects.get("tray"), 3)
+    need_arm = not _explicit_pose(arm.get(ROLE), len(JOINTS))
+    if not (need_ball or need_tray or need_arm):
+        return ic
+    robot, s0 = _system0_on_asset()
+    try:
+        try:
+            s0.scene_reset(ic)
+        except Exception as e:
+            raise SimGenError(f"the recorded start could not be established: {e}") from None
+        truth = robot.truth()
+        drawn_ball = [float(x) for x in truth["ball_pos"]]
+        drawn_tray = [float(x) for x in truth["tray_pos"]]
+        drawn_arm = [float(x) for x in robot.data.qpos[robot._qadr]]
+    finally:
+        try:
+            s0.stop()
+        finally:
+            robot.disconnect()
+    if need_ball:
+        objects["ball"] = drawn_ball
+    if need_tray:
+        objects["tray"] = drawn_tray
+    if need_arm:
+        arm = dict(arm)
+        arm[ROLE] = drawn_arm
+    out = dict(ic)
+    out["objects"] = objects
+    out["arm_start"] = arm
+    return out
 
 
 def replay_actions(initial_condition: dict, actions: Sequence[Sequence[float]], *, hz: float = HZ,

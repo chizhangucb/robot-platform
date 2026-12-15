@@ -267,7 +267,9 @@ def _on_sigterm(signum: int, frame: Any) -> None:
 
 def _staging_dir(out_dir: Path) -> Path:
     """Next to the publish directory, never inside it. ``rebuild`` scans the publish directory."""
-    return Path(out_dir).parent / "twin-generate-staging"
+    from rplat.data.index import STAGING_DIR_NAME
+
+    return Path(out_dir).parent / STAGING_DIR_NAME
 
 
 def _index_names(index: Any, path: Path) -> bool:
@@ -300,20 +302,28 @@ def _drop_own_derivation(meta: Any, derivation_id: str) -> None:
 
 def _cleanup_failed_generate(ds: Any, session_id: str | None, paths: Sequence[Path],
                              derivation_id: str | None = None) -> None:
-    """Drop this run's index rows and its derivation, then delete only files the index does not name."""
-    if derivation_id is not None:
-        _drop_own_derivation(ds.meta, derivation_id)
-    if session_id is not None:
-        try:
-            ds.index.drop_session(session_id)
-        except Exception:
-            if any(_index_names(ds.index, p) for p in paths):
-                raise
-        ds.paths.pop(session_id, None)
-        ds._captured = None
-    for path in paths:
-        if path.is_file() and not _index_names(ds.index, path):
-            path.unlink()
+    """Drop this run's index rows and its derivation, then delete only files the index does not name.
+
+    SIGINT and SIGTERM are held until this returns, so a second interrupt cannot stop the cleanup halfway.
+    A signal that arrives while it runs is delivered afterwards, which raises that interrupt again.
+    """
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT, signal.SIGTERM])
+    try:
+        if derivation_id is not None:
+            _drop_own_derivation(ds.meta, derivation_id)
+        if session_id is not None:
+            try:
+                ds.index.drop_session(session_id)
+            except Exception:
+                if any(_index_names(ds.index, p) for p in paths):
+                    raise
+            ds.paths.pop(session_id, None)
+            ds._captured = None
+        for path in paths:
+            if path.is_file() and not _index_names(ds.index, path):
+                path.unlink()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
 def _demo_stations(ds: Any, view: Any, station_id: str) -> None:

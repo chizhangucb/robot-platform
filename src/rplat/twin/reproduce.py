@@ -190,10 +190,14 @@ def reproduce(scene: Any, state: Any, episode: Any, actions: Sequence[Sequence[f
     """Replay ``actions`` from the episode's initial condition. Refuses before any motion when the twin, the
     station, the outcome or the initial condition cannot support a failure reproduction.
 
+    The start is the episode's own. Recorded object poses are kept. A seed with no pose is drawn on the pinned
+    asset the episode ran on, never on the twin's scene. That start is applied to the twin and read back. If it
+    cannot be established, or it does not read back, the replay is refused by name.
+
     ``times_ns`` are the recorded action times. Each action is replayed at that time. ``hz`` is the nominal rate
     the integrator is opened at.
     """
-    from rplat.adapters.data_source.sim_generator import SimGenError, replay_actions
+    from rplat.adapters.data_source.sim_generator import SimGenError, recorded_start, replay_actions
 
     assessment = require_decision(scene, state, DECISION)
     if not isinstance(twin_id, str) or not twin_id.strip():
@@ -209,7 +213,8 @@ def reproduce(scene: Any, state: Any, episode: Any, actions: Sequence[Sequence[f
     if hz is None:
         raise ReproduceRefused(f"episode {episode.id} has no replay rate")
     try:
-        rolled = replay_actions(ic, actions, hz=hz, scene=scene, times_ns=times_ns)
+        start = recorded_start(ic)
+        rolled = replay_actions(start, actions, hz=hz, scene=scene, times_ns=times_ns)
     except SimGenError as e:
         raise ReproduceRefused(str(e)) from None
     reproduced = not rolled.success
