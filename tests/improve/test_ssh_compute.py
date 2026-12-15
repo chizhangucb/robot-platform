@@ -1,0 +1,141 @@
+"""ssh: the remote scripts run for real through a loopback runner (sh on this machine instead of ssh to a box)."""
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from rplat.adapters.compute._paid import CHECKPOINT_ENV, tracking_problems
+from rplat.adapters.compute.ssh import SUPERVISOR, SSHCompute
+from rplat.slots import JobSpec
+
+
+def loop(script: str, stdin: bytes = b"") -> tuple[int, bytes, bytes]:
+    p = subprocess.run(["sh", "-c", script], input=stdin, capture_output=True, timeout=60)
+    return p.returncode, p.stdout, p.stderr
+
+
+def box(tmp_path: Path) -> SSHCompute:
+    return SSHCompute(host="box", base=str(tmp_path / "box"), run=loop)
+
+
+def job(cmd, seconds=20.0, **kw):
+    return JobSpec(name="t", command=tuple(cmd), max_cost_usd=0.0, max_seconds=seconds, **kw)
+
+
+def test_it_is_tracked_and_free(tmp_path):
+    c = box(tmp_path)
+    assert tracking_problems(c) == [] and c.estimate(job(["true"])).usd == 0 and not c.has("paid")
+    assert CHECKPOINT_ENV in SUPERVISOR
+
+
+@pytest.mark.parametrize("host", ["-oProxyCommand=sh", "", "a b", "a;b", None])
+def test_a_host_that_could_be_an_option_or_a_command_is_refused(host, monkeypatch):
+    monkeypatch.delenv("RPLAT_SSH_HOST", raising=False)
+    with pytest.raises(ValueError, match="plain host name"):
+        SSHCompute(host=host)
+
+
+def test_a_relative_or_quoted_base_is_refused():
+    for base in ("rel/dir", "/a'b"):
+        with pytest.raises(ValueError, match="absolute path"):
+            SSHCompute(host="box", base=base)
+
+
+def test_a_job_runs_resumes_and_mirrors(tmp_path):
+    c = box(tmp_path)
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "step-1.ckpt").write_text("one")
+    code = ("import os\nd=os.environ['RPLAT_CHECKPOINT_DIR']\nprint('seed', sorted(os.listdir(d)))\n"
+            "open(os.path.join(d,'.t'),'w').write('two')\n"
+            "os.replace(os.path.join(d,'.t'), os.path.join(d,'step-2.ckpt'))\n"
+            "print('k', os.environ['K'])\n")
+    jid = c.submit_resumable(job([sys.executable, "-c", code], env={"K": "v"}), seed)
+    st = c.wait(jid, timeout=20)
+    assert st.state == "succeeded" and st.cost_usd == 0
+    assert "seed ['step-1.ckpt']" in c.logs(jid) and "k v" in c.logs(jid)
+    assert c.pull_checkpoints(jid, tmp_path / "out") == ["step-1.ckpt", "step-2.ckpt"]
+    assert (tmp_path / "out" / "step-2.ckpt").read_text() == "two"
+    assert [r.state for r in c.resources()] == ["stopped"] and jid not in c.active()
+
+
+def test_cancel_and_the_cap_stop_the_whole_group(tmp_path):
+    c = box(tmp_path)
+    jid = c.submit(job(["sh", "-c", "sleep 30 & sleep 30"]))
+    assert jid in c.active() and [r.billing for r in c.resources()] == [True]
+    st = c.cancel(jid)
+    assert st.state == "cancelled" and jid not in c.active()
+    capped = c.wait(c.submit(job(["sleep", "30"], seconds=0.5)), timeout=20)
+    assert capped.state == "failed" and "timed out" in capped.detail
+
+
+def test_a_failing_command_is_failed_not_dropped(tmp_path):
+    c = box(tmp_path)
+    jid = c.submit(job(["false"]))
+    assert c.wait(jid, timeout=20).detail == "exit status 1" and not c.dropped(jid)
+
+
+def test_a_supervisor_that_ends_between_two_checks_is_not_called_lost(tmp_path):
+    """The supervisor writes exit.json and exits right after the probe looked for exit.json and before it checked
+    the supervisor: the job ended, it was not lost. ``kill`` is replaced by a shell function that plays it."""
+    c = box(tmp_path)
+    jid = c.submit(job(["sleep", "0.2"]))
+    c.wait(jid, timeout=20)
+    d = tmp_path / "box" / jid
+    (d / "exit.json").unlink()
+
+    def racing(script, stdin=b""):
+        shim = "kill() { echo '{\"rc\": 1, \"why\": \"exited\"}' > exit.json; return 1; }\n"
+        return loop(shim + script, stdin)
+
+    late = SSHCompute(host="box", base=str(tmp_path / "box"), run=racing)
+    late._jobs[jid] = job(["true"])
+    st = late.status(jid)
+    assert st.state == "failed" and st.detail == "exit status 1" and not late.dropped(jid)
+
+
+def test_a_box_that_lost_the_job_says_dropped(tmp_path):
+    c = box(tmp_path)
+    jid = c.submit(job(["sleep", "3"]))
+    d = tmp_path / "box" / jid
+    pid = int((d / "sup.pid").read_text())
+    os.kill(pid, signal.SIGKILL)  # the supervisor dies without writing exit.json: a reboot, a kill
+    end = time.monotonic() + 10
+    while c.status(jid).state == "running" and time.monotonic() < end:
+        time.sleep(0.05)
+    st = c.status(jid)
+    assert st.state == "failed" and c.dropped(jid) and st.detail.startswith("dropped")
+
+
+def test_an_unknown_answer_keeps_the_job_tracked(tmp_path):
+    c = box(tmp_path)
+    jid = c.submit(job(["true"]))
+    c.wait(jid, timeout=20)
+    weird = SSHCompute(host="box", base=str(tmp_path / "box"), run=lambda s, i=b"": (0, b"MAYBE\n", b""))
+    weird._jobs[jid] = job(["true"])
+    st = weird.status(jid)
+    assert st.state == "running" and "unknown answer" in st.detail
+
+
+def test_a_failing_ssh_call_is_an_error_not_a_state(tmp_path):
+    c = SSHCompute(host="box", base=str(tmp_path), run=lambda s, i=b"": (255, b"", b"Connection refused"))
+    with pytest.raises(RuntimeError, match="Connection refused"):
+        c.submit(job(["true"]))
+    with pytest.raises(KeyError):
+        c.status("ssh-000000000000")
+    with pytest.raises(KeyError):
+        c.status("../etc")
+
+
+def test_refusals_before_anything_runs(tmp_path):
+    c = box(tmp_path)
+    for bad in (job([]), job(["true"], seconds=float("nan")), job(["true"], workdir="/tmp")):
+        with pytest.raises(ValueError):
+            c.submit(bad)
+    assert not (tmp_path / "box").exists()

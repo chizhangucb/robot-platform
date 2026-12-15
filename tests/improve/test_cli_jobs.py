@@ -1,0 +1,68 @@
+"""``rplat jobs``: run by config, resume, list (state, cost so far, anything still running), sweep; exit codes."""
+from __future__ import annotations
+
+import json
+
+import pytest
+from b14_kit import MEM, SCRIPT
+from typer.testing import CliRunner
+
+from rplat.cli import build_app
+
+
+@pytest.fixture
+def cli(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "compute.yaml").write_text("targets:\n  gpu:\n    adapter: fake_cloud\n    options: {usd_per_hour: 36}\n")
+    (home / "improve.yaml").write_text('spend:\n  total_cap: "5.00"\n  ask_above: "5.00"\n')
+    monkeypatch.setenv("RPLAT_HOME", str(home))
+    monkeypatch.setenv("RPLAT_ALLOW_FAKES", "1")
+
+    def run(*args, code=0):
+        r = CliRunner().invoke(build_app(), [str(a) for a in args])
+        assert r.exit_code == code, r.output
+        return r
+    return run
+
+
+def train(*extra, steps=40):
+    return ["jobs", "run", "--on", "gpu", "--name", "fit", "--max-seconds", "60", "--member", MEM, *extra, "--",
+            "python", SCRIPT, str(steps), "10", "0.02"]
+
+
+def test_a_dropped_run_resumes_and_list_shows_both_attempts_and_nothing_running(cli):
+    r = cli(*train("--inject-drop-after-checkpoints", "2", "--json"))
+    d = json.loads(r.stdout)
+    assert d["state"] == "succeeded" and [a["dropped"] for a in d["attempts"]] == [True, False]
+    assert d["attempts"][1]["resumed_from"]
+    out = cli("jobs", "list").stdout
+    assert "succeeded" in out and "attempt 1 failed (dropped)" in out and "attempt 2 succeeded" in out
+    assert out.rstrip().endswith("still running:\n  nothing")
+    led = cli("ledger", "--json").stdout
+    assert [x["kind"] for x in json.loads(led)["rows"]] == ["estimate", "actual", "estimate", "actual"]
+
+
+def test_a_leftover_is_shown_and_blocks_until_swept(cli):
+    cli("jobs", "run", "--on", "gpu", "--name", "leak", "--max-seconds", "10", "--member", MEM, "--inject-leak",
+        "--teardown-s", "1", "--", "true", code=1)
+    out = cli("jobs", "list", code=1).stdout
+    assert "LEFTOVER" in out
+    cli(*train(), code=2)  # a new paid run is refused while it bills
+    # the provider ignores the terminate: still billing, exit 1
+    cli("jobs", "sweep", "--terminate", "--teardown-s", "1", code=1)
+
+
+def test_targets_and_refusals(cli):
+    out = cli("jobs", "targets").stdout
+    assert "gpu: fake_cloud (paid) (fake)  ready" in out
+    cli("jobs", "run", "--on", "nope", "--name", "x", "--max-seconds", "5", "--member", MEM, "--", "true", code=2)
+    cli("jobs", "run", "--on", "gpu", "--name", "x", "--max-seconds", "5", "--member", MEM, "--env", "bad", "--",
+        "true", code=2)
+    cli("jobs", "resume", "job_0000000000000000", "--member", MEM, code=2)
+
+
+def test_above_the_threshold_it_waits(cli, tmp_path):
+    (tmp_path / "home" / "improve.yaml").write_text('spend:\n  total_cap: "5.00"\n  ask_above: "0.10"\n')
+    r = cli(*train("--json"), code=3)
+    assert json.loads(r.stdout)["status"] == "waiting_approval"
