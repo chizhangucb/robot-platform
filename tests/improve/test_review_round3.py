@@ -109,6 +109,32 @@ def test_a_rights_write_after_the_last_read_fails_the_job(trained, monkeypatch, 
     assert_failed_with_no_record(trained, e, eid, before_jobs, before_cks)
 
 
+@pytest.mark.parametrize("run", sorted(RUNS))
+def test_a_rights_write_during_the_existing_checkpoint_lookup_fails_the_job(trained, monkeypatch, tmp_path, run):
+    """Grok's probe: ``no_train`` set through the same store, in the same thread, inside ``try_get(Checkpoint)``
+    (the reuse lookup, after every earlier read). The lookup is inside the record step, so the version check made
+    with the insert finds the write."""
+    meta = trained.platform.meta
+    before_jobs, before_cks = {j.id for j in meta.find(TrainingJob)}, {c.id for c in meta.find(Checkpoint)}
+    eid = first_episode(trained)
+    real = meta.try_get
+    wrote = []
+
+    def try_get(cls, id):
+        if cls is Checkpoint and not wrote:
+            cur = meta.get(Episode, eid)
+            meta.update(Episode, eid, rights=cur.rights.model_copy(update={"restrictions": ("no_train",)}))
+            wrote.append(id)
+        return real(cls, id)
+
+    monkeypatch.setattr(meta, "try_get", try_get)
+    with pytest.raises(cp.TrainingFailed, match="when the checkpoint was recorded") as e:
+        train(trained, Compute(tmp_path / "jobs"), **RUNS[run])
+    assert wrote
+    monkeypatch.undo()
+    assert_failed_with_no_record(trained, e, eid, before_jobs, before_cks)
+
+
 @pytest.mark.parametrize("source", SOURCES)
 def test_rights_revoked_for_the_whole_job_then_put_back_fail_the_job(trained, monkeypatch, tmp_path, source):
     """Codex's second case: restricted from submit to the end of the job, then put back exactly as it was, so every

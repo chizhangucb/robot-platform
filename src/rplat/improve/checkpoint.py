@@ -500,15 +500,20 @@ def _commit_artifact(blob: Any, key: str, data: bytes, sha: str) -> None:
 
 
 def _record_checkpoint(ds: Any, ck: Any, exported: ExportedView, cid: str, job_id: str) -> Any:
-    """Store the checkpoint record (``ck``; ``None`` when an equal training already stored it) only if no rights
-    record of any trained episode or source, in either copy, was written since training was decided on it. One
-    step under the locks rights writes take: the index's lock file around a full rights read and the meta store's
-    write, whose transaction checks every episode's row version against the one read before the first frame and
-    stores the record under the database's write lock. A write found refuses (``TrainingFailed``, the episode
-    named), with no record. Held for reads and one insert, never while the job runs."""
+    """Store the checkpoint record ``ck`` only if no rights record of any trained episode or source, in either copy,
+    was written since training was decided on it. Returns the checkpoint already stored under ``ck``'s id (an equal
+    training made it: nothing new is stored, the same check still decides the job), else ``None``.
+
+    One step under the locks rights writes take. The index's lock file is held around all of it: a full rights read,
+    the lookup of an existing checkpoint, and the meta store's write. That write is one transaction under the
+    database's write lock: it checks every episode's meta row version against the one read before the first frame,
+    then inserts the record. So a meta write landing anywhere after the first read, the lookup included, is found
+    by the version check, and none can land between that check and the insert. A write found refuses
+    (``TrainingFailed``, the episode named), with no record. Held for reads and one insert, never while the job
+    runs."""
     import contextlib
 
-    from rplat.schema import Episode
+    from rplat.schema import Checkpoint, Episode
     from rplat.store.integrity import StaleVersion
 
     when = "when the checkpoint was recorded"
@@ -516,9 +521,11 @@ def _record_checkpoint(ds: Any, ck: Any, exported: ExportedView, cid: str, job_i
         problems = _rights_again(ds, exported.episodes, exported.rights, when)
         if problems:
             raise TrainingFailed(f"training job {cid}: " + "; ".join(problems), job_id)
+        existing = ds.meta.try_get(Checkpoint, ck.id)
         expect = {(Episode.record_kind(), e): v for e, v in exported.versions.items()}
         try:
-            return ds.meta.put_if_unmoved(ck, expect)
+            ds.meta.put_if_unmoved(ck if existing is None else None, expect)
+            return existing
         except StaleVersion as e:
             raise TrainingFailed(f"training job {cid}: {when}: the rights records of episodes were {e}", job_id) \
                 from None
@@ -667,21 +674,16 @@ def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, me
         problems = _rights_again(ds, exported.episodes, exported.rights, "after the job finished")
         if problems:
             raise TrainingFailed(f"training job {cid}: " + "; ".join(problems), job_id)
-        existing = meta.try_get(Checkpoint, ck_id)
+        ck = Checkpoint(id=ck_id, workspace_id=rev.workspace_id, task_id=rev.task_id, policy_adapter=POLICY,
+                        execution=ex, dataset_revision_id=rev.id, training_job_id=job_id, artifact_key=key,
+                        metrics={f"train/{k}": v for k, v in metrics.items()})
+        try:
+            existing = _record_checkpoint(ds, ck, exported, cid, job_id)
+        except ValueError:
+            existing = meta.try_get(Checkpoint, ck_id)  # made by a twin job at the same moment
+            if existing is None:
+                raise
         reused = existing is not None
-        if existing is not None:  # nothing new is stored, but the job succeeds only on the same rights check
-            _record_checkpoint(ds, None, exported, cid, job_id)
-        else:
-            ck = Checkpoint(id=ck_id, workspace_id=rev.workspace_id, task_id=rev.task_id, policy_adapter=POLICY,
-                            execution=ex, dataset_revision_id=rev.id, training_job_id=job_id, artifact_key=key,
-                            metrics={f"train/{k}": v for k, v in metrics.items()})
-            try:
-                ck = _record_checkpoint(ds, ck, exported, cid, job_id)
-            except ValueError:
-                existing = meta.try_get(Checkpoint, ck_id)  # made by a twin job at the same moment
-                if existing is None:
-                    raise
-                reused = True
         if reused:
             ck = existing
             if ck.execution != ex or ck.dataset_revision_id != rev.id or ck.artifact_key != key:
