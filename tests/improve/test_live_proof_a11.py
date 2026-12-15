@@ -13,8 +13,8 @@ On one fresh home, through the ``rplat`` commands (in process, so the fake login
    the restore.
 4. Spend: cap 20.00, ask above 5.00. A job quoted at 7.50 (a labelled test price: the job runs on this machine for
    free) is blocked; an agent key's ``rplat ledger approve`` is refused; a signed-in person's is recorded; the job
-   then runs; a second yes to the same request does not run it again. A job quoted at 20.01 is refused before anyone
-   is asked: it would pass the cap.
+   then runs; a second yes to the same request is refused (``request_used``) and the job does not run again. A job
+   quoted at 20.01 is refused before anyone is asked: it would pass the cap.
 5. ``rplat advise`` on three canned A08 comparisons: continue, climb, stop. ``rplat ledger`` at the end.
 
 Every timing has the load average next to it."""
@@ -182,8 +182,9 @@ def test_a11_live_proof(tmp_path, monkeypatch):
         submit(p, cfg, revision_id=revision, member_id=member, workspace_id=WS, policy=policy,
                quote=quote("20.01"))
     log.append(f"queue: 20.01 USD job -> refused before any request: {e.value}\n")
-    approved_again = cli("ledger", "approve", req)  # a second yes to a used request
-    with pytest.raises(JobRefused, match="already used by a job") as e:
+    approved_again = cli("ledger", "approve", req, code=2)  # a second yes to a used request: refused (CHI-1024)
+    assert "request_used" in approved_again.output
+    with pytest.raises(JobRefused, match="already used by another job") as e:
         submit(p, cfg, revision_id=revision, member_id=member, workspace_id=WS, policy=policy, quote=quote("7.50"),
                request_id=req)
     log.append(f"queue: 7.50 USD job again on the used request after a second yes ({approved_again.exit_code}) "

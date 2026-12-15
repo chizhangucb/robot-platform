@@ -1,5 +1,6 @@
 """Workspace scoping and lineage/impact queries (A09), on SQLite and the fake."""
 import json
+import os
 import time
 
 import pytest
@@ -297,4 +298,7 @@ def test_lineage_and_impact_over_a_linked_graph_of_9000_records_are_fast(tmp_pat
     took = time.perf_counter() - t
     print(f"lineage + impact over {total} linked records: {took * 1000:.1f} ms ({len(deps)} dependents)")
     assert total > 9000 and len(deps) > 5000 and len(chain) > 5
-    assert took < 0.2
+    # 0.2 s on a developer machine. GitHub's 2-vCPU runners measured 0.28 to 0.34 s on main,
+    # so CI gets 0.6 s: about 2x the worst seen, still far below a real regression (quadratic walk).
+    budget = 0.6 if os.environ.get("CI") else 0.2
+    assert took < budget, f"{took:.3f}s over the {budget}s budget"
