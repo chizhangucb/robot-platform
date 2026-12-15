@@ -15,7 +15,8 @@ from rplat import slots
 from rplat.safety import NotStarted, StopLatched
 from rplat.slots import Identity
 
-SYNC = "sync_to"  # the leader's write, named as a string: only System 0 calls it (tests/rules)
+SYNC = "sync_to"  # the leader's writes, named as strings: only System 0 calls them (tests/rules)
+TORQUE = "torque_leader"
 
 
 @pytest.fixture
@@ -28,9 +29,9 @@ def leader():
 def record(leader):
     """Every leader write from here on: (what, value)."""
     writes = []
-    real_sync, real_torque = getattr(leader, SYNC), leader.torque_leader
+    real_sync, real_torque = getattr(leader, SYNC), getattr(leader, TORQUE)
     setattr(leader, SYNC, lambda v: (writes.append(("sync", tuple(v))), real_sync(v))[1])
-    leader.torque_leader = lambda on: (writes.append(("torque", bool(on))), real_torque(on))[1]
+    setattr(leader, TORQUE, lambda on: (writes.append(("torque", bool(on))), real_torque(on))[1])
     return writes
 
 
