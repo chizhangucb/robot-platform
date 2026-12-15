@@ -442,3 +442,209 @@ def test_a_sweep_never_settles_an_unknown_charge_at_zero(tmp_path):
     rep = jobs.sweep(p, "gpu", adapter=hf, workspace_id=WS)
     assert rep.actuals == [] and any("cannot say what job-1 charged" in x for x in rep.problems)
     assert jobs.journal(p.meta, WS, rid).actual(1) is None
+
+
+# ---------------------------------------------------------------- round 1 fixes (PR 77)
+
+
+def test_a_sweep_beside_the_runner_never_strands_the_run(tmp_path, monkeypatch):
+    """Live lane p1_settle_race: a sweep (another process) recorded the actual between the runner's teardown and its
+    own record_actual; the runner raised SpendRefused and the run never got its end."""
+    from rplat.adapters.compute.fake_cloud import FakeCloud
+
+    p, fc = home(tmp_path), cloud(tmp_path)
+    other = FakeCloud(root=fc.root, usd_per_hour=fc.usd_per_hour)  # another process: the same books
+    real = jobs._teardown
+    seen = []
+
+    def with_a_sweep_beside_it(adapter, job_id, s, **kw):
+        out = real(adapter, job_id, s, **kw)
+        seen.append(jobs.sweep(p, "gpu", adapter=other, workspace_id=WS).actuals)
+        return out
+
+    monkeypatch.setattr(jobs, "_teardown", with_a_sweep_beside_it)
+    r = run(p, fc, before_attempt=drop_first(2))
+    assert r.state == "succeeded" and all(seen), "the sweep got there first each time"
+    j = jobs.journal(p.meta, WS, r.run_id)
+    assert j.end["state"] == "succeeded" and [a.actual_id for a in r.attempts] == [x for (x,) in seen]
+    assert [x["kind"] for x in ledger_rows(p)] == ["estimate", "actual", "estimate", "actual"]
+    assert len(j.of("actual")) == 2, "each actual journaled once"
+    assert [x["state"] for x in jobs.list_runs(p, WS)] == ["succeeded"]
+
+
+class _Killed(BaseException):
+    """kill -9 of the runner, at a chosen step."""
+
+
+def _dead_pid() -> int:
+    import subprocess
+    import sys
+
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    return p.pid
+
+
+def test_a_run_whose_runner_died_after_its_last_attempt_ended_gets_its_end_from_a_sweep(tmp_path, monkeypatch):
+    """Live lane f_reconcile kill-attempt_end: the runner died right after attempt_end; a sweep settled the attempt
+    but never ended the run, so jobs list said running forever and resume was refused forever."""
+    import socket
+
+    p, fc = home(tmp_path), cloud(tmp_path)
+    monkeypatch.setattr(jobs, "_runner", lambda: {"host": socket.gethostname(), "pid": _dead_pid()})
+
+    def killed(*a, **k):
+        raise _Killed()
+
+    monkeypatch.setattr(jobs, "_settle", killed)
+    with pytest.raises(_Killed):
+        run(p, fc, cmd=["true"])
+    monkeypatch.undo()
+    (j,) = jobs.journals(p.meta, WS)
+    assert j.end is None and j.attempt_end(1)["state"] == "succeeded"
+    rep = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, terminate=True, teardown_s=1.0)
+    j = jobs.journal(p.meta, WS, j.run_id)
+    assert rep.ended == [j.run_id] and j.end["state"] == "succeeded" and j.actual(1) is not None
+    assert [x["state"] for x in jobs.list_runs(p, WS)] == ["succeeded"]
+    assert jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS).ended == [], "ended once"
+
+
+def test_a_failed_run_whose_runner_died_before_its_end_resumes_after_a_sweep(tmp_path, monkeypatch):
+    """The runner died between its last actual and the end entry: the next sweep ends it, then resume works."""
+    import socket
+
+    p, fc = home(tmp_path), cloud(tmp_path)
+    monkeypatch.setattr(jobs, "_runner", lambda: {"host": socket.gethostname(), "pid": _dead_pid()})
+    real = jobs.append
+
+    def dies_at_the_end(meta, ws, rid, entry, **kw):
+        if entry == "end":
+            raise _Killed()
+        return real(meta, ws, rid, entry, **kw)
+
+    monkeypatch.setattr(jobs, "append", dies_at_the_end)
+    with pytest.raises(_Killed):
+        run(p, fc, before_attempt=drop_first(2), max_attempts=1)
+    monkeypatch.undo()
+    (j,) = jobs.journals(p.meta, WS)
+    assert j.end is None and j.actual(1) is not None
+    assert [x["state"] for x in jobs.list_runs(p, WS)] == ["running"]
+    rep = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS)
+    assert rep.ended == [j.run_id] and jobs.journal(p.meta, WS, j.run_id).end["state"] == "failed"
+    again = run(p, fc, resume_run=j.run_id)
+    assert again.state == "succeeded" and again.attempts[0].number == 2 and again.attempts[0].resumed_from
+
+
+def test_a_live_runner_is_never_ended_under_it(tmp_path, monkeypatch):
+    """Every attempt settled and no end yet, but the runner still runs (this process): a sweep leaves the run alone,
+    and a runner whose run was ended by someone else claims nothing more."""
+    p, fc = home(tmp_path), cloud(tmp_path)
+    real = jobs.append
+    ended = []
+
+    def sweep_before_each_claim(meta, ws, rid, entry, **kw):
+        if entry == "claim" and kw.get("attempt") == 2:
+            ended.append(jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS).ended)
+        return real(meta, ws, rid, entry, **kw)
+
+    monkeypatch.setattr(jobs, "append", sweep_before_each_claim)
+    r = run(p, fc, before_attempt=drop_first(2))
+    assert r.state == "succeeded" and ended == [[]]
+    monkeypatch.undo()
+    r2 = run(p, fc, before_attempt=drop_first(2), max_attempts=1)
+    real_append = jobs.append
+
+    def someone_ends_it_first(meta, ws, rid, entry, **kw):
+        if entry == "claim" and kw.get("unless") is not None:
+            real_append(meta, ws, rid, "end", state="failed", reason="ended by a sweep", request_id=None)
+        return real_append(meta, ws, rid, entry, **kw)
+
+    monkeypatch.setattr(jobs, "append", someone_ends_it_first)
+    with pytest.raises(jobs.JobsRefused, match="ended by someone else"):
+        run(p, fc, resume_run=r2.run_id)
+
+
+def test_a_resource_another_target_owns_is_never_swept_here(tmp_path):
+    """Codex probe cross_target: two targets on one provider account; sweeping gpu-b --terminate cancelled gpu-a's
+    live paid job, because ownership was looked up in gpu-b's journals only."""
+    import time
+
+    p = home(tmp_path)
+    fc = cloud(tmp_path)
+    shared = FakeCloud(root=fc.root, usd_per_hour=fc.usd_per_hour)  # gpu-b: the same account
+    from rplat.slots import JobSpec
+
+    spec = JobSpec("live fit", ("sleep", "30"), 1.0, 60.0)
+    rid = "job_00000000000000a1"
+    est = jobs.attempt_estimate(fc, spec, target="gpu-a", run_id=rid, attempt=1, currency="USD", expected=None)
+    row = jobs.Ledger(p.meta, WS, policy()).admit(est, requested_by=MEM)
+    jobs.append(p.meta, WS, rid, "run", target="gpu-a", adapter="fake_cloud", name="live fit", paid=True,
+                max_seconds=60.0, member_id=MEM)
+    jobs.append(p.meta, WS, rid, "claim", attempt=1)
+    jid = fc.submit(spec)
+    try:
+        jobs.append(p.meta, WS, rid, "attempt", attempt=1, job_id=jid, estimate_id=row.id, max_seconds=60.0,
+                    started_at=time.time())
+        assert jobs.sweep(p, "gpu-a", adapter=fc, workspace_id=WS).in_flight != []
+        other = jobs.sweep(p, "gpu-b", adapter=shared, workspace_id=WS, terminate=True, teardown_s=0.2)
+        assert other.terminated == [] and other.leftovers == [] and other.billing_leftovers == []
+        assert [x["target"] for x in other.elsewhere] == ["gpu-a"]
+        assert fc.status(jid).state == "running"
+        # its attempt ended: still gpu-a's to judge, never gpu-b's
+        jobs.append(p.meta, WS, rid, "attempt_end", attempt=1, state="succeeded", detail="", dropped=False,
+                    cost_usd=0.0, seconds=1.0)
+        late = jobs.sweep(p, "gpu-b", adapter=shared, workspace_id=WS, terminate=True, teardown_s=0.2,
+                          now=time.time() + 60 + jobs.STALE_S + 1)
+        assert late.terminated == [] and late.leftovers == [] and fc.status(jid).state == "running"
+    finally:
+        fc.cancel(jid)
+
+
+def test_a_claim_on_another_target_keeps_an_unnamed_resource_in_flight(tmp_path):
+    """The same defect one step earlier: while gpu-a's runner is inside submit (claimed, not yet named), gpu-b's
+    sweep --terminate must not stop the resource it is starting."""
+    p = home(tmp_path)
+    fc = cloud(tmp_path)
+    shared = FakeCloud(root=fc.root, usd_per_hour=fc.usd_per_hour)
+    from rplat.slots import JobSpec
+
+    rid = "job_00000000000000a2"
+    jobs.append(p.meta, WS, rid, "run", target="gpu-a", adapter="fake_cloud", name="fit", paid=True,
+                max_seconds=60.0, member_id=MEM)
+    jobs.append(p.meta, WS, rid, "claim", attempt=1)
+    jid = fc.submit(JobSpec("fit", ("sleep", "30"), 1.0, 60.0))
+    try:
+        rep = jobs.sweep(p, "gpu-b", adapter=shared, workspace_id=WS, terminate=True, teardown_s=0.2)
+        assert rep.terminated == [] and rep.billing_leftovers == [] and len(rep.in_flight) == 1
+        assert fc.status(jid).state == "running"
+    finally:
+        fc.cancel(jid)
+
+
+def test_checkpoints_the_last_pull_could_not_mirror_keep_their_machine(tmp_path, monkeypatch):
+    """Codex probe checkpoint_loss, at the runner: a last mirror that failed after the job ended no longer leads to
+    a terminate. The machine is kept (a leftover, alerted, its estimate outstanding) until a sweep stops it."""
+    from rplat.adapters.compute.fake_cloud import FakeCloud
+
+    class Unpullable(FakeCloud):
+        def pull_checkpoints(self, job_id, dest):
+            if self.status(job_id).done:
+                raise RuntimeError("rsync could not read the checkpoint directory")
+            return super().pull_checkpoints(job_id, dest)
+
+    p = home(tmp_path)
+    fc = Unpullable(root=tmp_path / "u", usd_per_hour=36.0, poll_s=0.01)
+    r = run(p, fc, cmd=["true"])  # fake_cloud stops billing when its job ends; terminate would delete its disk
+    (a,) = r.attempts
+    assert "could not read" in a.unmirrored and a.leftovers == [] and a.actual_id is not None
+    (iid,) = [x.id for x in fc.resources() if x.job_id == a.job_id]
+    assert (fc.root / "instances" / iid / "disk").is_dir(), "not terminated: its disk is kept"
+    assert any("not lost" in x.data["why"] for x in jobs.leftover_alerts(p.meta, WS))
+    assert "not mirrored" in r.reason
+    fc.leak_next()  # a machine that bills until it is terminated (a SkyPilot cluster): kept, billing, a leftover
+    r = run(p, fc, cmd=["true"])
+    (a,) = r.attempts
+    assert a.unmirrored and a.leftovers and a.actual_id is None
+    assert [x.id for x in fc.resources() if x.billing] == a.leftovers, "kept, not terminated"
+    rep = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, terminate=True, teardown_s=2.0)
+    assert rep.terminated == a.leftovers and len(rep.actuals) == 1

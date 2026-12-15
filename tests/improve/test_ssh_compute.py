@@ -153,6 +153,9 @@ def test_a_command_whose_supervisor_was_killed_is_running_and_terminate_stops_it
     jid = c.submit(job(["sleep", "30"]))
     d = tmp_path / "box" / jid
     sup = int((d / "sup.pid").read_text())
+    end = time.monotonic() + 10
+    while not (d / "child.pid").exists() and time.monotonic() < end:  # sup.pid comes first, then the command
+        time.sleep(0.01)
     pgid = int((d / "child.pid").read_text())
     try:
         os.kill(sup, signal.SIGKILL)
@@ -176,3 +179,109 @@ def test_a_command_whose_supervisor_was_killed_is_running_and_terminate_stops_it
             os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+def _pause_supervisor(after: str, hook: str) -> str:
+    """SUPERVISOR with ``hook`` (which writes ``probe-ready`` and sleeps) right after the statement that starts with
+    ``after``, at its indent (or first in the block it opens)."""
+    lines = SUPERVISOR.split("\n")
+    i = next(k for k, line in enumerate(lines) if line.lstrip().startswith(after))
+    indent = lines[i][: len(lines[i]) - len(lines[i].lstrip())]
+    j = i
+    while lines[j].count("(") - lines[j].count(")") + sum(x.count("(") - x.count(")") for x in lines[i:j]) > 0:
+        j += 1
+    if lines[j].rstrip().endswith(":"):  # it opens a block: the hook is the block's first statement
+        indent = lines[j + 1][: len(lines[j + 1]) - len(lines[j + 1].lstrip())]
+    return "\n".join(lines[: j + 1] + [indent + x for x in hook.split("\n")] + lines[j + 1:])
+
+
+def _killed_at(tmp_path, monkeypatch, after, hook):
+    """Submit a ``sleep 30`` whose supervisor pauses at ``hook``, SIGKILL the supervisor there, return
+    (adapter, job id, the pid of the command's process)."""
+    import threading
+
+    from rplat.adapters.compute import ssh
+
+    monkeypatch.setattr(ssh, "SUPERVISOR", _pause_supervisor(after, hook))
+    c = box(tmp_path)
+    t = threading.Thread(target=lambda: c.submit(job(["sleep", "30"])), daemon=True)
+    t.start()
+    end = time.monotonic() + 20
+    while not list((tmp_path / "box").glob("ssh-*/probe-ready")) and time.monotonic() < end:
+        time.sleep(0.01)
+    (marker,) = (tmp_path / "box").glob("ssh-*/probe-ready")
+    sup, child = map(int, marker.read_text().split())
+    os.kill(sup, signal.SIGKILL)
+    end = time.monotonic() + 5
+    while time.monotonic() < end:
+        try:
+            os.kill(sup, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.01)
+    jid = marker.parent.name
+    c._jobs.setdefault(jid, job(["sleep", "30"]))  # what submit returned, had the box answered in time
+    t.join(20)
+    return c, jid, child
+
+
+def _gone(pid):
+    end = time.monotonic() + 10
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_a_supervisor_killed_right_after_it_started_the_command_leaves_it_findable(tmp_path, monkeypatch):
+    """Codex probe ssh_startup_gap: killed between creating the command and writing the pid files, the supervisor
+    left the command running, reported stopped and dropped, and terminate could not find its process group."""
+    hook = ('open(os.path.join(d, "probe-ready"), "w").write("%d %d" % (os.getpid(), child.pid))\n'
+            "time.sleep(30)")
+    c, jid, child = _killed_at(tmp_path, monkeypatch, "child = subprocess.Popen(", hook)
+    try:
+        os.kill(child, 0)  # the command runs on
+        assert [(r.id, r.state) for r in c.resources()] == [(jid, "running")]
+        st = c.status(jid)
+        assert st.state == "running" and not c.dropped(jid)
+        c.terminate(jid)
+        assert _gone(child), "terminate found the command's process group and stopped it"
+    finally:
+        try:
+            os.killpg(child, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def test_a_supervisor_killed_while_the_command_starts_is_never_called_lost(tmp_path, monkeypatch):
+    """The narrowest gap: the command's process exists (forked) and has not yet written child.pid. It is starting,
+    not lost; a stop waits for child.pid, and a command that sees the cancel never runs."""
+    from rplat.adapters.compute import ssh
+
+    hook = ('open(os.path.join(d, "probe-ready"), "w").write("%d %d" % (os.getppid(), os.getpid()))\n'
+            "time.sleep(2)")
+    c, jid, child = _killed_at(tmp_path, monkeypatch, "def named():", hook)
+    try:
+        assert ssh.STARTING_S > 2
+        st = c.status(jid)
+        assert st.state == "running" and "starting" in st.detail and not c.dropped(jid)
+        assert [(r.id, r.state) for r in c.resources()] == [(jid, "running")]
+        c.terminate(jid)
+        assert _gone(child)
+        assert "sleep" not in (tmp_path / "box" / jid / "log").read_text(), "the command never ran"
+    finally:
+        try:
+            os.killpg(child, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def test_a_command_that_cannot_start_is_failed_not_dropped(tmp_path):
+    c = box(tmp_path)
+    jid = c.submit(job(["/no/such/command"]))
+    st = c.wait(jid, timeout=20)
+    assert st.state == "failed" and st.detail == "exit status 127" and not c.dropped(jid)
+    assert "cannot start the command" in c.logs(jid)

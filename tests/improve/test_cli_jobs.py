@@ -82,3 +82,37 @@ def test_a_provider_that_cannot_be_read_is_not_reported_as_nothing_running(cli, 
     assert "could not be checked" in out and "nothing" not in out.split("still running:")[-1]
     assert "provider list failed" in cli("jobs", "sweep", code=1).output
     assert "could not be read" in cli(*train(), code=2).output
+
+
+def test_a_teardown_the_provider_cannot_confirm_exits_1_and_says_so(cli, monkeypatch):
+    """Live lane g_provider (list fails only at teardown): jobs run printed succeeded, exit 0, actual None, no
+    alert."""
+    from rplat.adapters.compute.fake_cloud import FakeCloud
+
+    real_res, real_status = FakeCloud.resources, FakeCloud.status
+    ended = {"yes": False}
+
+    def resources(self):
+        if ended["yes"]:
+            raise RuntimeError("provider list failed (injected)")
+        return real_res(self)
+
+    def status(self, jid):
+        st = real_status(self, jid)
+        ended["yes"] = ended["yes"] or st.done
+        return st
+
+    monkeypatch.setattr(FakeCloud, "resources", resources)
+    monkeypatch.setattr(FakeCloud, "status", status)
+    r = cli("jobs", "run", "--on", "gpu", "--name", "fit", "--max-seconds", "10", "--member", MEM, "--teardown-s", "1",
+            "--json", "--", "true", code=1)
+    d = json.loads(r.stdout)
+    (a,) = d["attempts"]
+    assert a["actual_id"] is None and "could not be read" in a["teardown_unconfirmed"]
+    assert "teardown is unconfirmed" in d["reason"]
+    monkeypatch.setattr(FakeCloud, "resources", real_res)
+    alerts = json.loads(cli("jobs", "list", "--json").stdout)["alerts"]
+    assert any("teardown could not be confirmed" in x["data"]["why"] for x in alerts)
+    text = cli("jobs", "run", "--on", "gpu", "--name", "fit", "--max-seconds", "10", "--member", MEM,
+               "--teardown-s", "1", "--", "true").stdout
+    assert "TEARDOWN UNCONFIRMED" not in text

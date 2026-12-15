@@ -8,7 +8,8 @@
 
 Every attempt goes through the cost ledger (``rplat ledger``): its maximum is admitted against the cap before it
 starts, and its actual is recorded once the provider says it stopped. Exit codes: 0 done, 1 failed (or something
-still bills, or a provider could not be checked), 2 refused before anything started, 3 waiting for a person's yes.
+still bills, or a provider could not be checked, or a teardown could not be confirmed, or the last checkpoints
+could not be mirrored), 2 refused before anything started, 3 waiting for a person's yes.
 """
 from __future__ import annotations
 
@@ -69,7 +70,11 @@ def _run_text(r: Any) -> str:
         lines.append(f"  attempt {a.number} {a.state}{' (dropped)' if a.dropped else ''}  job {a.job_id}  "
                      f"cost {a.cost_usd:.6f} USD  estimate {a.estimate_id}  actual {a.actual_id}"
                      + (f"  resumed from {len(a.resumed_from)} mirrored files" if a.resumed_from else "")
-                     + (f"  LEFTOVER still billing: {a.leftovers}" if a.leftovers else ""))
+                     + (f"  LEFTOVER still billing: {a.leftovers}" if a.leftovers else "")
+                     + (f"  TEARDOWN UNCONFIRMED: {a.teardown_unconfirmed}; estimate outstanding, alert raised"
+                        if a.teardown_unconfirmed else "")
+                     + (f"  CHECKPOINTS NOT MIRRORED: {a.unmirrored}; machine kept, alert raised"
+                        if a.unmirrored else ""))
         if a.detail:
             lines.append(f"    {a.detail}")
     lines.append(f"  mirrored: {', '.join(r.mirrored) or 'nothing'}")
@@ -86,7 +91,8 @@ def _finish(ctx: typer.Context, as_json: bool, res: Any) -> None:
     emit(res.to_dict() | {"load": _load()}, wants_json(ctx, as_json), _run_text(res))
     if res.state == "waiting_approval":
         raise typer.Exit(3)
-    if res.state != "succeeded" or any(a.leftovers for a in res.attempts):
+    if res.state != "succeeded" or any(a.leftovers or a.teardown_unconfirmed or a.unmirrored
+                                       for a in res.attempts):
         raise typer.Exit(1)
 
 
@@ -263,6 +269,9 @@ def register(app: typer.Typer) -> None:
             for rid in rep.in_flight:
                 lines.append(f"  {rep.target}: {rid} (a running job)")
                 any_running = True
+            for x in rep.elsewhere:
+                lines.append(f"  {rep.target}: {x['resource']} belongs to target {x['target']} (run {x['run_id']})")
+                any_running = True
             for x in rep.leftovers:
                 res = x["resource"]
                 lines.append(f"  {rep.target}: LEFTOVER {res['id']} {res['state']} at {res['usd_per_hour']} USD/h, "
@@ -292,7 +301,10 @@ def register(app: typer.Typer) -> None:
         lines = []
         for rep in reps:
             lines.append(f"{rep.target}: {len(rep.leftovers)} leftover(s), {len(rep.in_flight)} running, "
-                         f"terminated {rep.terminated or 'none'}, actuals recorded {rep.actuals or 'none'}")
+                         f"terminated {rep.terminated or 'none'}, actuals recorded {rep.actuals or 'none'}"
+                         + (f", runs ended {rep.ended}" if rep.ended else ""))
+            lines += [f"  {x['resource']}: belongs to target {x['target']} (run {x['run_id']}), left alone"
+                      for x in rep.elsewhere]
             lines += [f"  {x['resource']['id']}: {x['why']} (run {x['run_id']})" for x in rep.leftovers]
             lines += [f"  problem: {x}" for x in rep.problems]
         emit([r.to_dict() for r in reps], wants_json(ctx, as_json), "\n".join(lines) or "no targets")

@@ -12,14 +12,19 @@ How a job is kept inside its cap:
   dearer machine), and the job's command runs under ``timeout`` for the time limit minus the idle window, so even
   with nobody polling the cluster ends by itself. A client-side deadline (the time limit counted from submit,
   provisioning included) is enforced in ``status``, ``active`` and ``resources``: past it the adapter calls ``down``.
-  A cluster whose adapter is never polled can run until its idle autostop; the runner's heartbeat is what makes the
-  deadline hold.
+  Reading the log and copying the checkpoints before a teardown only get the time left before that deadline, and the
+  cost counts to the moment ``down`` returned. A cluster whose adapter is never polled can run until its idle
+  autostop; the runner's heartbeat is what makes the deadline hold.
 - Every cluster is named ``rplat-<random>``. ``resources()`` lists exactly those from ``sky.status``, so a cluster
-  this process forgot is still found. A cluster state this adapter does not know is reported as ``running``.
+  this process forgot is still found. A cluster state this adapter does not know is reported as ``running``. A
+  cluster not listed yet while its launch is still in progress is in flight (``queued``), never gone.
 
 When a job's state is first seen as ended, the adapter reads its log, copies the checkpoint files to a local cache
-(``rsync``), and takes the cluster down. The job's id is the cluster name. ``pull_checkpoints`` rsyncs from the live
-cluster, or serves the cache once it is gone. A cluster that vanished before its result was read is reported
+(``rsync -d``), checks the copy against the cluster's own listing (``rsync --list-only``: every finished file there,
+at its size), and only then takes the cluster down. A copy that cannot be checked keeps the cluster up, said in the
+status, and is tried again at each look until the deadline, where the cap comes first. The job's id is the cluster
+name. ``pull_checkpoints`` rsyncs from the live cluster (checked the same way), or serves the cache once it is gone
+(refused if the cache was never checked whole). A cluster that vanished before its result was read is reported
 ``failed`` (success cannot be told from failure), never ``succeeded``.
 
 Checkpoints live in ``/tmp/rplat-checkpoints`` on the cluster (``CHECKPOINT_ENV``), pulled with ``rsync`` over the ssh
@@ -44,12 +49,14 @@ Unverified (written from docs/research/05-skypilot-hf-jobs.md, never run against
   ``sky.StatusRefreshMode`` exists);
 - that ``max_hourly_cost`` is enforced by the optimizer, that the cluster host has ``timeout``, and that ``sky logs
   <cluster> <job> --no-follow`` prints the job's log;
-- that the ssh alias ``<cluster>`` exists on this machine after a launch;
+- that the ssh alias ``<cluster>`` exists on this machine after a launch, and that the cluster's rsync prints a
+  ``--list-only`` line as ``mode size date time name`` (checked here with macOS openrsync only);
 - RunPod is community maintained: its prices and teardown are unconfirmed.
 """
 from __future__ import annotations
 
 import math
+import re
 import secrets as _secrets
 import shlex
 import shutil
@@ -100,6 +107,22 @@ def _number(v: Any) -> float | None:
     return float(v)
 
 
+def _listed_files(text: str) -> dict[str, int | None]:
+    """The finished checkpoint files in an ``rsync --list-only`` listing (``-rw-r--r--  1,234 2026/01/01 00:00:00
+    name``): regular files whose names do not start with ``.``, with their sizes (None if the size does not read)."""
+    out: dict[str, int | None] = {}
+    for line in text.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) != 5 or not parts[0].startswith("-"):
+            continue  # directories, links, anything else: never a finished checkpoint file
+        name = parts[4]
+        if not name or name.startswith(".") or "/" in name:
+            continue
+        digits = re.sub(r"[^0-9]", "", parts[1])
+        out[name] = int(digits) if digits else None
+    return out
+
+
 def _subprocess_run(argv: Sequence[str], timeout: float | None = None) -> Any:
     return subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout, check=False)
 
@@ -118,13 +141,16 @@ class _Rec:
     lost: bool = False
     final: tuple[str, str] | None = None  # (state, detail) once the job's end is known
     alive_at_final: bool = False
-    wrapped: bool = False
     gone_at: float | None = None
     log: str = ""
+    log_read: bool = False
     cache: Path | None = None
     problems: str = ""
+    copied: bool = False  # the checkpoint copy holds every file the cluster lists
+    copy_problem: str = ""
     down_error: str = ""
     live: tuple[str, str] = ("running", "")
+    launching: bool = False  # inside launch: a cluster not listed yet is in flight, not gone
 
 
 @register("compute", "skypilot")
@@ -288,6 +314,7 @@ class SkyPilot(Compute):
         try:
             if resume_from is not None and copy_checkpoints(Path(resume_from), stage):
                 task.set_file_mounts({CKPT_DIR: str(stage)})
+            rec.launching = True
             with self._lock:
                 self._jobs[name] = rec  # tracked before the launch: a launch that fails midway still leaves a name
             try:
@@ -301,6 +328,9 @@ class SkyPilot(Compute):
                 with self._lock:
                     self._jobs.pop(name, None)
                 raise
+            finally:
+                with self._lock:  # under the lock: a status read during the launch judges it as launching
+                    rec.launching = False
             if isinstance(out, (tuple, list)) and out and isinstance(out[0], int) and not isinstance(out[0], bool):
                 rec.sky_job_id = out[0]
         finally:
@@ -340,8 +370,11 @@ class SkyPilot(Compute):
 
     def _observe(self, rec: _Rec, now: float) -> None:
         cluster = self._cluster(rec.name)
+        if cluster is None and rec.launching:
+            rec.live = ("queued", "launching: the cluster is not listed yet")
+            return
         if cluster is None:
-            rec.gone_at = now
+            rec.gone_at = self._clock()
             if rec.cancelled:
                 rec.final = ("cancelled", "cancelled: the cluster is down")
             elif rec.deadline_down:
@@ -364,43 +397,82 @@ class SkyPilot(Compute):
         else:
             rec.live = (state, f"cluster {cstate or 'UNKNOWN'}; {detail}")
 
-    def _snapshot(self, rec: _Rec) -> None:
-        """Keep the log and the finished checkpoint files of a cluster about to go. Failures are recorded, not
-        hidden."""
-        try:
-            argv = ["sky", "logs", rec.name] + ([str(rec.sky_job_id)] if rec.sky_job_id is not None else []) + \
-                   ["--no-follow"]
-            r = self._run(argv, timeout=self.rsync_timeout_s)
-            rec.log = str(getattr(r, "stdout", "") or "")
-            if getattr(r, "returncode", 1) != 0:
-                rec.problems += f"; log read exited {r.returncode}"
-        except Exception as e:
-            rec.problems += f"; log read failed ({type(e).__name__}: {e})"
+    def _left(self, rec: _Rec) -> float:
+        """Seconds before the deadline: the last moment ``down`` keeps the bill inside the cap (the estimate's
+        teardown unit pays for ``down`` itself). Provisioning counts: the deadline runs from submit."""
+        return rec.deadline - self._clock()
+
+    def _snapshot(self, rec: _Rec) -> bool:
+        """Keep the log and the finished checkpoint files of a cluster about to go, in the time left before the
+        deadline (never past it). True when the copy holds every finished file the cluster lists. Failures are
+        recorded, not hidden."""
+        if not rec.log_read:
+            left = self._left(rec)
+            if left >= 1:
+                rec.log_read = True
+                try:
+                    argv = ["sky", "logs", rec.name] + ([str(rec.sky_job_id)] if rec.sky_job_id is not None else []) \
+                        + ["--no-follow"]
+                    r = self._run(argv, timeout=min(self.rsync_timeout_s, left))
+                    rec.log = str(getattr(r, "stdout", "") or "")
+                    if getattr(r, "returncode", 1) != 0:
+                        rec.problems += f"; log read exited {r.returncode}"
+                except Exception as e:
+                    rec.problems += f"; log read failed ({type(e).__name__}: {e})"
         try:
             if rec.cache is None:
                 rec.cache = Path(tempfile.mkdtemp(prefix="rplat-sky-cache-"))
-            self._rsync(rec.name, rec.cache)
+            self._rsync(rec.name, rec.cache, self._left(rec))
+            rec.copy_problem = ""
+            return True
         except Exception as e:
-            rec.problems += f"; checkpoint copy failed ({type(e).__name__}: {e})"
+            rec.copy_problem = f"; checkpoints NOT copied ({type(e).__name__}: {e})"
+            return False
 
-    def _rsync(self, name: str, dest: Path) -> None:
+    def _rsync(self, name: str, dest: Path, within_s: float | None = None) -> list[str]:
+        """Copy the finished checkpoint files of the cluster into ``dest`` and check the copy against the cluster's
+        own listing, read first: every finished file it lists must be in ``dest`` at its size. Anything less raises.
+        ``within_s`` bounds the time both calls may take."""
         dest.mkdir(parents=True, exist_ok=True)
-        argv = ["rsync", "-t", "--no-recursive", "--exclude=.*", f"{name}:{CKPT_DIR}/", f"{dest}/"]
-        try:
-            r = self._run(argv, timeout=self.rsync_timeout_s)
-        except Exception as e:
-            raise RuntimeError(f"rsync from {name} failed: {type(e).__name__}: {e}") from None
-        if getattr(r, "returncode", 1) not in (0, 24):  # 24: a file vanished while copying
-            raise RuntimeError(f"rsync from {name} exited {r.returncode}: {str(getattr(r, 'stderr', ''))[:300]}")
+        t_end = None if within_s is None else self._clock() + within_s
+        src = f"{name}:{CKPT_DIR}/"
+
+        def call(argv: list[str], what: str) -> Any:
+            budget = self.rsync_timeout_s if t_end is None else min(self.rsync_timeout_s, t_end - self._clock())
+            if budget < 1:
+                raise RuntimeError(f"no time left inside the cap to {what}")
+            try:
+                r = self._run(argv, timeout=budget)
+            except Exception as e:
+                raise RuntimeError(f"rsync from {name} ({what}) failed: {type(e).__name__}: {e}") from None
+            if getattr(r, "returncode", 1) not in (0, 24):  # 24: a file vanished while copying
+                raise RuntimeError(f"rsync from {name} ({what}) exited {r.returncode}: "
+                                   f"{str(getattr(r, 'stderr', ''))[:300]}")
+            return r
+
+        # -d: the directory's files, without recursing (--no-recursive alone skips a directory source)
+        listing = call(["rsync", "-d", "--list-only", "--exclude=.*", src, f"{dest}/"], "list the checkpoints")
+        want = _listed_files(str(getattr(listing, "stdout", "") or ""))
+        call(["rsync", "-t", "-d", "--exclude=.*", src, f"{dest}/"], "copy the checkpoints")
+        missing = [n for n, size in sorted(want.items())
+                   if not (dest / n).is_file() or (size is not None and (dest / n).stat().st_size != size)]
+        if missing:
+            raise RuntimeError(f"the copy from {name} lacks {missing[:5]} (or holds them at another size), which "
+                               "the cluster lists")
+        return sorted(want)
 
     def _take_down(self, rec: _Rec, now: float) -> None:
-        if rec.alive_at_final and not rec.wrapped:
-            rec.wrapped = True
-            self._snapshot(rec)
+        """Take the cluster of an ended job down, once its checkpoints are copied. A copy that cannot be checked
+        keeps the cluster up (said in the status) and is tried again at each look, until the deadline: there the cap
+        wins and the cluster goes down, the missing copy said in the status."""
+        if rec.alive_at_final and not rec.copied:
+            rec.copied = self._snapshot(rec)
+            if not rec.copied and not rec.deadline_down and not rec.cancelled and self._left(rec) > 0:
+                return
         try:
             self._down(rec.name)
             if self._cluster(rec.name) is None:
-                rec.gone_at = now
+                rec.gone_at = self._clock()  # read after down returned: the bill runs until then
             rec.down_error = ""
         except Exception as e:
             rec.down_error = f"; down failed ({type(e).__name__}: {e}), will retry"
@@ -421,6 +493,10 @@ class SkyPilot(Compute):
             state, detail = rec.final if rec.final is not None else rec.live
             if rec.final is not None and rec.gone_at is None:
                 detail += "; the cluster is still up"
+            if rec.copy_problem:
+                detail += rec.copy_problem + ("; taken down at its deadline without them (the cap comes first)"
+                                              if rec.gone_at is not None else
+                                              "; the cluster is kept up so they are not lost, until its deadline")
             basis = (f"cost is an upper bound: {rec.price_hr:g} USD per hour from submit to "
                      f"{'teardown' if rec.gone_at is not None else 'now'}, whole {rec.granularity_s:g} s units")
             return JobStatus(job_id, state, cost, f"{detail}{rec.problems}{rec.down_error}; {basis}")
@@ -433,8 +509,7 @@ class SkyPilot(Compute):
             if rec.final is None:
                 rec.cancelled = True
                 if self._cluster(rec.name) is not None:
-                    self._snapshot(rec)
-                    rec.wrapped = True
+                    rec.copied = self._snapshot(rec)  # a cancel stops it either way; a missing copy is said
                     self._resolve(self._client().down(rec.name))
         return self.status(job_id)
 
@@ -516,10 +591,13 @@ class SkyPilot(Compute):
                     self._rsync(rec.name, stage)
                     return copy_checkpoints(stage, Path(dest))
                 except RuntimeError:
-                    if rec.cache is None:
+                    if rec.cache is None or not rec.copied:
                         raise
             if rec.cache is None:
                 raise RuntimeError(f"the cluster {rec.name} is gone and no checkpoint copy was saved")
+            if not rec.copied:  # a partial copy would read as all there is
+                raise RuntimeError(f"the cluster {rec.name} is gone and its checkpoint copy is not known to be "
+                                   f"whole{rec.copy_problem}")
             return copy_checkpoints(rec.cache, Path(dest))
         finally:
             shutil.rmtree(stage, ignore_errors=True)

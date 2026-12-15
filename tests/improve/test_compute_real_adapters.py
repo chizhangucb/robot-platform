@@ -531,6 +531,7 @@ class FakeRun:
         self.sky = sky
         self.calls = []
         self.rsync_rc = None
+        self.lose_copies = False  # the copy says 0 and writes nothing (as --no-recursive did with a directory)
 
     def __call__(self, argv, timeout=None):
         self.calls.append(list(argv))
@@ -541,9 +542,14 @@ class FakeRun:
             cluster = self.sky.clusters.get(name)
             if cluster is None:
                 return SimpleNamespace(returncode=255, stdout="", stderr="ssh: could not resolve hostname")
-            assert path == skypilot.CKPT_DIR + "/" and "--exclude=.*" in argv
-            for k, v in cluster["files"].items():
-                if not k.startswith("."):
+            assert path == skypilot.CKPT_DIR + "/" and "--exclude=.*" in argv and "-d" in argv
+            files = {k: v for k, v in cluster["files"].items() if not k.startswith(".")}
+            if "--list-only" in argv:
+                lines = ["drwxr-xr-x          4,096 2026/12/15 00:00:00 ."]
+                lines += [f"-rw-r--r--  {len(v):>13,} 2026/12/15 00:00:00 {k}" for k, v in files.items()]
+                return SimpleNamespace(returncode=0, stdout="\n".join(lines) + "\n", stderr="")
+            if not self.lose_copies:
+                for k, v in files.items():
                     Path(argv[-1], k).write_bytes(v)
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         assert argv[:2] == ["sky", "logs"]
@@ -769,8 +775,9 @@ def test_sky_pull_rsyncs_the_cluster_over_its_ssh_alias(tmp_path, sky, clock):
     name = a.submit(a100())
     sky.clusters[name]["files"] = {"ck1": b"1", ".tmp": b"x"}
     assert a.pull_checkpoints(name, tmp_path / "out") == ["ck1"]
-    (argv,) = run.rsyncs()
-    assert argv[-2] == f"{name}:{skypilot.CKPT_DIR}/" and argv[0] == "rsync"
+    listing, copy = run.rsyncs()  # the cluster's own list first, then the copy checked against it
+    assert "--list-only" in listing and "--list-only" not in copy
+    assert all(argv[-2] == f"{name}:{skypilot.CKPT_DIR}/" and argv[0] == "rsync" for argv in (listing, copy))
     run.rsync_rc = 255
     with pytest.raises(RuntimeError, match="exited 255"):
         a.pull_checkpoints(name, tmp_path / "out2")
@@ -845,3 +852,154 @@ def test_sky_a_deadline_seen_late_still_charges_inside_the_cap(sky, clock):
     name = s.submit(a100(seconds=3600, cap=cap))
     clock.t += 3600 + 1
     assert s.status(name).cost_usd <= cap + 1e-9
+
+
+# ---------------------------------------------------------------- round 1 fixes (PR 77)
+
+
+def _real_rsync_transport(remote: Path, calls: list):
+    """rsync as the adapter runs it, for real, with a local directory standing in for ``<cluster>:<path>``."""
+    def run(argv, timeout=None):
+        if argv[0] == "sky":
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        local = list(argv)
+        local[-2] = str(remote) + "/"
+        r = subprocess.run(local, capture_output=True, text=True, timeout=timeout)
+        calls.append((local, r.returncode, r.stdout))
+        return r
+    return run
+
+
+@pytest.mark.skipif(not __import__("shutil").which("rsync"), reason="needs rsync on this machine")
+def test_sky_the_checkpoint_copy_is_real_and_checked_before_the_cluster_goes(tmp_path, sky, clock):
+    """Codex probe checkpoint_loss: rsync --no-recursive on a directory skipped it and said 0; the cluster went and
+    the checkpoints with it."""
+    remote = write(tmp_path / "remote", **{"step-10.ckpt": b"irreplaceable final weights", ".half.part": b"x"})
+    (remote / "sub").mkdir()
+    calls: list = []
+    a = SkyPilot(sky, run=_real_rsync_transport(remote, calls), clock=clock, infra="runpod")
+    name = a.submit(a100(seconds=600))
+    sky.clusters[name]["jobs"][0]["status"] = "SUCCEEDED"
+    assert a.status(name).state == "succeeded" and name not in sky.clusters
+    assert a.pull_checkpoints(name, tmp_path / "restored") == ["step-10.ckpt"]
+    assert (tmp_path / "restored" / "step-10.ckpt").read_bytes() == b"irreplaceable final weights"
+
+
+def test_sky_a_copy_that_lacks_what_the_cluster_lists_keeps_the_cluster_until_its_deadline(tmp_path, sky, clock):
+    run = FakeRun(sky)
+    a = sk(sky, clock, run)
+    cap = a.estimate(a100(seconds=600)).usd
+    name = a.submit(a100(seconds=600, cap=cap))
+    sky.clusters[name]["files"] = {"step-10.ckpt": b"weights"}
+    sky.clusters[name]["jobs"][0]["status"] = "SUCCEEDED"
+    run.lose_copies = True
+    st = a.status(name)
+    assert st.state == "succeeded" and "NOT copied" in st.detail and "kept up" in st.detail
+    assert name in sky.clusters and sky.of("down") == [], "an unchecked copy never takes the cluster down"
+    assert {r.id: r.state for r in a.resources()} == {name: "running"}
+    with pytest.raises(RuntimeError, match="lacks"):
+        a.pull_checkpoints(name, tmp_path / "half")
+    run.lose_copies = False  # the next look copies it whole: then it goes
+    clock.t += 30
+    assert a.status(name).state == "succeeded" and name not in sky.clusters
+    assert a.pull_checkpoints(name, tmp_path / "whole") == ["step-10.ckpt"]
+    other = a.submit(a100(seconds=600, cap=cap))  # never copied: at its deadline the cap comes first, said aloud
+    sky.clusters[other]["files"] = {"a.ckpt": b"a"}
+    sky.clusters[other]["jobs"][0]["status"] = "SUCCEEDED"
+    run.lose_copies = True
+    assert other in sky.clusters and "kept up" in a.status(other).detail
+    clock.t += 600
+    st = a.status(other)
+    assert other not in sky.clusters and "NOT copied" in st.detail and "without them" in st.detail
+    assert st.cost_usd <= cap + 1e-9
+    with pytest.raises(RuntimeError, match="not known to be whole"):
+        a.pull_checkpoints(other, tmp_path / "never")
+
+
+def test_sky_provisioning_and_the_teardown_copy_stay_inside_the_cap(sky, clock):
+    """Codex probe cap_overrun: 300 s provisioning, then two 120 s reads after the deadline, charged 0.28 against
+    0.22 admitted, and recorded at 0.20 from a timestamp taken before the reads."""
+    t0 = clock()
+    charged, timeouts = [], []
+    real_down, real_launch = sky.down, sky.launch
+
+    def down(name):
+        charged.append(1.2 * math.ceil((clock() - t0) / 60) / 60)
+        return real_down(name)
+
+    def provisioning(*args, **kw):
+        clock.t += 300
+        return real_launch(*args, **kw)
+
+    def slow(argv, timeout=None):
+        timeouts.append(timeout)
+        clock.t += min(120, timeout)  # each read is slow, and stops at its timeout as subprocess.run does
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    sky.down, sky.launch = down, provisioning
+    a = SkyPilot(sky, run=slow, clock=clock, infra="runpod")
+    cap = a.estimate(a100(seconds=600)).usd
+    name = a.submit(a100(seconds=600, cap=cap))
+    clock.t = t0 + 600
+    st = a.status(name)
+    (r,) = a.resources()
+    assert charged and charged[-1] <= cap + 1e-9, f"charged {charged} against {cap}"
+    assert r.cost_usd == pytest.approx(charged[-1]) and st.cost_usd == pytest.approx(charged[-1])
+    assert "no time left" in st.detail
+    # a job that ends with time to spare: each read only gets what is left before the deadline
+    timeouts.clear()
+    name = a.submit(a100(seconds=600, cap=cap))
+    t1 = clock() - 300
+    clock.t = t1 + 450
+    sky.clusters[name]["jobs"][0]["status"] = "SUCCEEDED"
+    a.status(name)
+    assert timeouts and all(t <= 150 + 1e-9 for t in timeouts), timeouts
+    (r,) = [x for x in a.resources() if x.id == name]
+    assert r.cost_usd <= cap + 1e-9
+
+
+def test_sky_a_launch_in_progress_is_in_flight_not_gone(sky, clock):
+    """Codex probe sky_inflight: a resources() read during the launch set gone_at, so the live cluster read failed
+    and cost 0.00."""
+    a = sk(sky, clock)
+    seen, real = [], sky.launch
+
+    def slow_launch(*args, **kw):
+        seen.append(a.resources())
+        seen.append(a.active())
+        clock.t += 60
+        return real(*args, **kw)
+
+    sky.launch = slow_launch
+    name = a.submit(a100(seconds=600))
+    assert seen[0] == () and seen[1] == (name,)
+    st = a.status(name)
+    clock.t += 60
+    (r,) = a.resources()
+    assert st.state == "running" and r.state == "running" and r.cost_usd == pytest.approx(1.2 * 120 / 3600)
+    assert a._jobs[name].gone_at is None
+
+
+def test_sky_a_sweep_during_a_launch_never_settles_it_at_zero(tmp_path):
+    """Codex probe sky_inflight, end to end: the early gone_at became a settled 0.00 actual for 0.04 spent."""
+    import time as _time
+
+    from b14_kit import home, ledger_rows
+    from b14_kit import run as run_job
+
+    p = home(tmp_path)
+    sky, clock = FakeSky(), Clock(_time.time())
+    a = SkyPilot(sky, run=FakeRun(sky), clock=clock, infra="runpod")
+    real = sky.launch
+
+    def slow_launch(*args, **kw):
+        a.resources()  # a sweep beside it, while the launch is only a pending request
+        clock.t += 120
+        out = real(*args, **kw)
+        sky.clusters[kw["cluster_name"]]["jobs"][0]["status"] = "SUCCEEDED"
+        return out
+
+    sky.launch = slow_launch
+    res = run_job(p, a, cmd=["true"], max_seconds=600, gpu="A100:1")
+    assert res.state == "succeeded", res.reason
+    assert [(r["kind"], r["amount"]) for r in ledger_rows(p)] == [("estimate", "0.22"), ("actual", "0.04")]

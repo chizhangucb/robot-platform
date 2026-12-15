@@ -1,14 +1,22 @@
 """ssh: jobs on an on-prem box reached over ssh. Free to run (the box is ours), tracked like any other job.
 
 Each job gets a directory on the box, ``<base>/<job id>/``, holding ``checkpoints/`` (``CHECKPOINT_ENV``), ``log``,
-``env.json`` (mode 600), ``sup.pid`` and, once it is over, ``exit.json``. A small supervisor (``SUPERVISOR``,
-``python3`` on the box) runs the command in its own session with the job's time cap, stops the command's whole
-process group on a cancel (a ``cancel`` file) or at the cap (SIGTERM, ``GRACE_S``, SIGKILL), and writes
-``exit.json`` once, atomically, after the group is gone.
+``env.json`` (mode 600), ``sup.pid``, ``child.pid`` and, once it is over, ``exit.json``. A small supervisor
+(``SUPERVISOR``, ``python3`` on the box) runs the command in its own session with the job's time cap, stops the
+command's whole process group on a cancel (a ``cancel`` file) or at the cap (SIGTERM, ``GRACE_S``, SIGKILL), and
+writes ``exit.json`` once, atomically, after the group is gone.
 
-- ``status`` reads ``exit.json``. With no ``exit.json`` and the supervisor gone (the box rebooted, someone killed
-  it), the job is failed and ``dropped``: the box lost it, the command did not fail.
-- ``resources`` lists every job directory on the box whose supervisor still runs (cost 0: the box is not rented).
+There is no moment where the command runs and nothing on the box names it: the supervisor writes ``sup.pid`` before
+the command exists, then ``starting``; the command's own process writes ``child.pid`` (its process group) after its
+new session and before it execs the command, and execs nothing if a ``cancel`` file is already there. A supervisor
+killed between the two leaves ``starting`` with no ``child.pid``: that reads as a command starting (running) for
+``STARTING_S``, never as lost, and a stop waits that long for ``child.pid`` before it signals the group.
+
+- ``status`` reads ``exit.json``. With no ``exit.json`` and nothing running (the box rebooted, someone killed the
+  supervisor before it started the command), the job is failed and ``dropped``: the box lost it, the command did
+  not fail. A command still running without its supervisor is running, never dropped.
+- ``resources`` lists every job directory on the box whose supervisor or command still runs (cost 0: the box is
+  not rented).
 - Files move with ``tar`` over the same ssh connection; pulled archives are unpacked with the ``data`` filter, so no
   link, device or path outside the destination comes back.
 
@@ -35,6 +43,9 @@ from rplat.adapters.compute._paid import Resource, checkpoint_names
 from rplat.slots import Compute, CostEstimate, JobSpec, JobStatus, OverBudget, register
 
 GRACE_S = 2.0
+#: How long ``starting`` with no ``child.pid`` reads as a command starting: the command's own process writes
+#: ``child.pid`` a few system calls after its fork.
+STARTING_S = 10.0
 DEFAULT_BASE = "$HOME/.rplat-jobs"
 _HOST = re.compile(r"^[A-Za-z0-9_.@:\[\]-]+$")
 _JOB_ID = re.compile(r"^ssh-[0-9a-f]{12}$")
@@ -49,19 +60,37 @@ try:
     os.setsid()
 except OSError:
     pass
+def record(name, pid):
+    with open(os.path.join(d, "." + name), "w") as f:
+        f.write(str(pid))
+    os.replace(os.path.join(d, "." + name), os.path.join(d, name))
+record("sup.pid", os.getpid())  # before the command exists: a supervisor killed now leaves nothing running
 with open(os.path.join(d, "env.json")) as f:
     extra = json.load(f)
 env = dict(os.environ, **extra)
 env["RPLAT_CHECKPOINT_DIR"] = os.path.join(d, "checkpoints")
-with open(os.path.join(d, "log"), "ab") as out:
-    child = subprocess.Popen(cmd, cwd=d, env=env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                             start_new_session=True)
-with open(os.path.join(d, ".child.pid"), "w") as f:
-    f.write(str(child.pid))
-os.replace(os.path.join(d, ".child.pid"), os.path.join(d, "child.pid"))
-with open(os.path.join(d, ".sup.pid"), "w") as f:
-    f.write(str(os.getpid()))
-os.replace(os.path.join(d, ".sup.pid"), os.path.join(d, "sup.pid"))
+def named():
+    # In the command's process, after its new session and before it execs: no moment exists where the command
+    # runs and child.pid does not name its process group, whenever the supervisor is killed.
+    record("child.pid", os.getpid())
+    if os.path.exists(os.path.join(d, "cancel")):
+        raise RuntimeError("cancelled before the command started")
+def finish(rc, why):
+    tmp = os.path.join(d, ".exit.json")
+    with open(tmp, "w") as f:
+        json.dump({"rc": rc, "why": why}, f)
+    os.replace(tmp, os.path.join(d, "exit.json"))
+record("starting", os.getpid())
+try:
+    with open(os.path.join(d, "log"), "ab") as out:
+        child = subprocess.Popen(cmd, cwd=d, env=env, stdout=out, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=named)
+except (OSError, subprocess.SubprocessError) as e:  # never started: a failed command, not a lost one
+    with open(os.path.join(d, "log"), "ab") as out:
+        out.write(("cannot start the command: %s\n" % e).encode())
+    finish(127, "exited")
+    sys.exit(0)
+# the command runs and child.pid names its process group
 deadline, why = time.monotonic() + max_s, "exited"
 while child.poll() is None:
     if os.path.exists(os.path.join(d, "cancel")):
@@ -93,11 +122,7 @@ if why != "exited" or not gone():
         except OSError:
             pass
         child.poll(); time.sleep(0.05)
-rc = child.wait()
-tmp = os.path.join(d, ".exit.json")
-with open(tmp, "w") as f:
-    json.dump({"rc": rc, "why": why}, f)
-os.replace(tmp, os.path.join(d, "exit.json"))
+finish(child.wait(), why)
 """.replace("GRACE", repr(GRACE_S))
 
 
@@ -105,16 +130,27 @@ os.replace(tmp, os.path.join(d, "exit.json"))
 #: python3 (the box has it for the supervisor) and not ``kill -- -pgid``: dash, the usual Linux ``sh``, does not
 #: take that form.
 _KILLPG = """python3 -c 'import os,sys; os.killpg(int(open("child.pid").read()), int(sys.argv[1]))'"""
+#: Exit 0 while ``starting`` is younger than ``STARTING_S`` by the box's own clock.
+_YOUNG = ("""python3 -c 'import os,sys,time; sys.exit(time.time() - os.path.getmtime("starting") >= """
+          f"""{STARTING_S!r})'""")
 #: Shell lines, run in a job dir: ``alive`` is 1 while the supervisor runs, 2 while only the command's own process
-#: group does (a supervisor killed from outside leaves its command running), else 0.
+#: group does (a supervisor killed from outside leaves its command running), 3 while a command may be starting
+#: (``starting`` young, no ``child.pid`` yet, no ``exit.json``), else 0.
 _ALIVE = ('alive=0\nif [ -f sup.pid ] && kill -0 "$(cat sup.pid)" 2>/dev/null; then alive=1\n'
-          f'elif [ -f child.pid ] && {_KILLPG} 0 2>/dev/null; then alive=2; fi\n')
+          f'elif [ -f child.pid ] && {_KILLPG} 0 2>/dev/null; then alive=2\n'
+          f'elif [ -f starting ] && [ ! -f child.pid ] && [ ! -f exit.json ] && {_YOUNG} 2>/dev/null; then alive=3\n'
+          'fi\n')
 #: Shell lines, run in a job dir: ask the supervisor to stop; a command whose supervisor is gone is stopped here
-#: (TERM to its process group, then KILL after the grace period).
+#: (TERM to its process group, then KILL after the grace period). A command still starting either sees ``cancel``
+#: and never execs, or wrote ``child.pid`` first: the stop waits for that, then stops its group.
 _STOP = (': > cancel\n' + _ALIVE +
+         'if [ $alive = 3 ]; then i=0\n'
+         f'while [ ! -f child.pid ] && {_YOUNG} 2>/dev/null && [ $i -lt STARTING_TICKS ]; do sleep 0.1; '
+         'i=$((i+1)); done\n' + _ALIVE + 'fi\n'
          f'if [ $alive = 2 ]; then {_KILLPG} 15 2>/dev/null; i=0\n'
          f'while {_KILLPG} 0 2>/dev/null && [ $i -lt GRACE_TICKS ]; do sleep 0.1; i=$((i+1)); done\n'
-         f'{_KILLPG} 9 2>/dev/null || true; fi\n').replace("GRACE_TICKS", str(int(GRACE_S * 10)))
+         f'{_KILLPG} 9 2>/dev/null || true; fi\n').replace("GRACE_TICKS", str(int(GRACE_S * 10))).replace(
+    "STARTING_TICKS", str(int(STARTING_S * 10)))
 
 
 def _ssh_runner(host: str) -> Runner:
@@ -220,6 +256,7 @@ class SSHCompute(Compute):
         d = self._dir(job_id)
         out = self._call(f"cd {d}\n{_ALIVE}if [ -f exit.json ]; then echo EXIT; cat exit.json; "
                          "elif [ $alive = 1 ]; then echo RUNNING; elif [ $alive = 2 ]; then echo ORPHAN; "
+                         "elif [ $alive = 3 ]; then echo STARTING; "
                          "else echo GONE; fi\n", what="status").decode(errors="replace")
         head, _, rest = out.partition("\n")
         if head == "EXIT":
@@ -243,6 +280,9 @@ class SSHCompute(Compute):
         if head == "ORPHAN":
             return {"state": "running", "detail": f"its supervisor on {self.host} is gone but the command still "
                                                   "runs; cancel or terminate stops it", "dropped": False}
+        if head == "STARTING":
+            return {"state": "running", "detail": f"its supervisor on {self.host} is gone while the command may be "
+                                                  "starting; cancel or terminate stops it", "dropped": False}
         if head == "GONE":
             return {"state": "failed", "detail": f"dropped: the supervisor on {self.host} is gone and wrote no exit",
                     "dropped": True}
