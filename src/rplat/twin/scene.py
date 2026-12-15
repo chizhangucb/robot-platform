@@ -42,6 +42,7 @@ from typing import Annotated, Any
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
 
+from rplat import yamlfile
 from rplat.twin._num import finite
 
 __all__ = ["SOURCE_TAGS", "SECTIONS", "NUMERIC_SECTIONS", "RANGES", "Scene", "SceneError", "SceneValue", "Source",
@@ -305,11 +306,11 @@ class Scene(BaseModel):
         return yaml.safe_dump(body, sort_keys=False)
 
     @classmethod
-    def from_yaml(cls, text: str) -> "Scene":
+    def from_yaml(cls, text: str, source: str = "scene.yaml") -> "Scene":
         try:
-            data = yaml.safe_load(text)
+            data = yamlfile.load(text)
         except yaml.YAMLError as e:
-            raise SceneError(f"scene.yaml is not valid YAML: {e}") from None
+            raise SceneError(f"{source} is not valid YAML: {e}") from None
         if not isinstance(data, dict) or not isinstance(data.get("values"), dict) or not data.get("twin_of"):
             raise SceneError("scene.yaml needs twin_of and values")
         if set(data) - {"twin_of", "values"}:
@@ -323,7 +324,7 @@ class Scene(BaseModel):
     @classmethod
     def load(cls, path: Path) -> "Scene":
         try:
-            return cls.from_yaml(Path(path).read_text(encoding="utf-8"))
+            return cls.from_yaml(Path(path).read_text(encoding="utf-8"), str(path))
         except OSError as e:
             raise SceneError(f"cannot read {path}: {e}") from None
 

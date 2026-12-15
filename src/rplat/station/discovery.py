@@ -17,6 +17,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 import yaml
 
+from rplat import yamlfile
 from rplat.config import ConfigError
 
 SIM_CAMERAS = ("overhead", "front", "wrist")
@@ -87,7 +88,7 @@ def load_wiring(path: str | Path | None) -> SimWiring:
     if path is None:
         return SimWiring()
     try:
-        d = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        d = yamlfile.load(Path(path).read_text(encoding="utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError) as e:
         raise ConfigError(f"{path}: cannot read the station config: {' '.join(str(e).split())}") from None
     d = {} if d is None else d

@@ -52,6 +52,7 @@ from typing import Any
 
 import yaml
 
+from rplat import yamlfile
 from rplat.station.executor import LoadRefused
 
 ARTIFACT_PREFIX = "checkpoints"
@@ -173,7 +174,7 @@ class TrainRecipe:
     @classmethod
     def load(cls, path: str | Path) -> "TrainRecipe":
         try:
-            d = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+            d = yamlfile.load(Path(path).read_text(encoding="utf-8"))
         except (OSError, UnicodeError, yaml.YAMLError) as e:
             raise ValueError(f"{path}: cannot read the recipe: {' '.join(str(e).split())}") from None
         return cls.from_dict(d)

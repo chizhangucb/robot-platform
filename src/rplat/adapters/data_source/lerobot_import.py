@@ -213,8 +213,12 @@ def _front_matter_license(raw: bytes | None) -> tuple[Any, str | None]:
         return None, "README.md front matter is not closed"
     import yaml
 
+    from rplat import yamlfile
+
     try:
-        card = yaml.safe_load(m.group(1))
+        card = yamlfile.load(m.group(1), line_offset=1)  # the opening --- is line 1
+    except yamlfile.DuplicateKey as e:
+        return None, f"README.md front matter: {e}"
     except yaml.YAMLError:
         return None, "README.md front matter is not YAML"
     if card is None:
