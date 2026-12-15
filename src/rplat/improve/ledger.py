@@ -85,7 +85,7 @@ class ApprovalRefused(PermissionError):
     """An approval that was not given. ``code`` names why: ``no_signed_in_member``, ``not_signed_in``,
     ``agent_cannot_approve``, ``missing_role``, ``not_a_member``, ``no_such_request``, ``request_used`` (a job
     already used the request), ``ledger_unreadable`` (the ledger does not check out, so whether it was used is
-    unknown)."""
+    unknown), ``ledger_busy`` (the ledger moved on every try, so the yes was not written)."""
 
     def __init__(self, code: str, message: str):
         self.code = code
@@ -353,7 +353,7 @@ def approve(meta: Any, approver: Any, request_id: str, workspace_id: str) -> Any
         raise ApprovalRefused("no_such_request", f"no spend approval request {request_id} in {workspace_id}")
     currency = req.data.get("currency")
     ledger = Ledger(meta, workspace_id, SpendPolicy(None, None, currency if isinstance(currency, str) else ""))
-    for _ in range(_TRIES):
+    def unused() -> Any:
         try:
             st = ledger.state()
         except SpendRefused as e:
@@ -363,13 +363,18 @@ def approve(meta: Any, approver: Any, request_id: str, workspace_id: str) -> Any
         if used is not None:
             raise ApprovalRefused("request_used", f"request {request_id} was already used by the job of ledger row "
                                   f"{used.seq} ({used.entry.id}): a yes is for one job, and a new job asks again")
+        return st
+
+    for _ in range(_TRIES):
+        st = unused()
         ev = approver.approval(meta, req)
         try:
             return meta.put_if_unmoved(ev, st.versions)
         except StaleVersion:
             continue
-    raise ApprovalRefused("ledger_unreadable", f"the ledger moved on every one of {_TRIES} tries: request "
-                          f"{request_id} is not approved")
+    unused()  # read once more, so the refusal says what is true now (used, unreadable, or only busy)
+    raise ApprovalRefused("ledger_busy", f"the ledger moved on every one of {_TRIES} tries: request {request_id} "
+                          "is not approved; try again")
 
 
 def approvals_of(meta: Any, request: Any) -> list[Any]:

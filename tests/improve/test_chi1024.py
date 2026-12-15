@@ -227,3 +227,56 @@ def test_an_unused_request_can_still_be_approved_again(meta):
     approve(meta, SignedInApprover(ppl.access, ppl.alice), req.id, ppl.ws)
     again = approve(meta, SignedInApprover(ppl.access, ppl.alice), req.id, ppl.ws)
     assert again.type == APPROVAL_EVENT
+
+
+# ---------------------------------------------------------------- self-check (Grok) findings, red before the fix
+
+
+def test_a_superseded_record_is_never_written_over_a_successor_found_regressed_meanwhile(abc, monkeypatch):
+    """Interleaving: the restore decides "superseded" (the newer A row runs), then A's row is found regressed before
+    the superseded event is written. The write is pinned to the history it decided on, so it reads again: the
+    station now has nothing that runs, and that is the critical restore_refused."""
+    meta, ws, sta, (ra, rb, rc), task = abc
+    _superseded_during_restore(meta, ws, monkeypatch, ra.checkpoint_id)
+    real, fired = meta.put_if_unmoved, []
+
+    def put_if_unmoved(rec, expect):
+        if getattr(rec, "type", None) == SUPERSEDED and not fired:
+            fired.append(_seed_regression(meta, ws, sta, history(meta, ws, sta.id).current))
+        return real(rec, expect)
+
+    monkeypatch.setattr(meta, "put_if_unmoved", put_if_unmoved)
+    res = _check_c(meta, ws, sta, task, monkeypatch, during=None, baseline_only=True)
+    assert fired and res.superseded_by is None and meta.find(Event, type=SUPERSEDED) == []
+    assert res.restore_event.type == RESTORE_REFUSED_EVENT and res.restore_event.severity == "critical"
+    with pytest.raises(PromotionRefused):
+        station_default(meta, ws, sta.id)
+
+
+@pytest.mark.parametrize("used_on_last_try", [False, True])
+def test_a_yes_that_loses_every_try_is_named_for_what_is_true(meta, used_on_last_try):
+    """Every write of the yes loses (the ledger keeps moving). The ledger still reads, so the refusal is not
+    ``ledger_unreadable``: ``request_used`` if the job took the request meanwhile, else ``ledger_busy``."""
+    from rplat.improve import ledger as mod
+    from rplat.store.integrity import StaleVersion
+
+    ppl = people(meta)
+    led = Ledger(meta, ppl.ws, policy(cap="50.00"))
+    req = request_approval(meta, ppl.ws, estimate("7.50"), requested_by=ppl.agent_member)
+    yes = approve(meta, SignedInApprover(ppl.access, ppl.alice), req.id, ppl.ws)
+    real, tries = meta.put_if_unmoved, []
+
+    def put_if_unmoved(rec, expect):
+        if getattr(rec, "type", None) == APPROVAL_EVENT:
+            tries.append(1)
+            if used_on_last_try and len(tries) == mod._TRIES:
+                led.admit(estimate("7.50"), requested_by=ppl.agent_member, request=req, approval=yes)
+            raise StaleVersion("moved")
+        return real(rec, expect)
+
+    meta.put_if_unmoved = put_if_unmoved
+    with pytest.raises(ApprovalRefused) as e:
+        approve(meta, SignedInApprover(ppl.access, ppl.alice), req.id, ppl.ws)
+    assert len(tries) == mod._TRIES
+    assert e.value.code == ("request_used" if used_on_last_try else "ledger_busy")
+    assert [a.id for a in meta.find(Event, type=APPROVAL_EVENT)] == [yes.id]

@@ -122,10 +122,10 @@ class _AlreadyRestored(Exception):
 
 class _Superseded(Exception):
     """The checked promotion is no longer the station's newest, and the newer ``row`` runs ``checkpoint_id`` (no
-    recorded regression): nothing is left to restore."""
+    recorded regression): nothing is left to restore. ``versions`` pins the history this was decided on."""
 
-    def __init__(self, row: Any, checkpoint_id: str):
-        self.row, self.checkpoint_id = row, checkpoint_id
+    def __init__(self, row: Any, checkpoint_id: str, versions: dict[tuple[str, str], int | None]):
+        self.row, self.checkpoint_id, self.versions = row, checkpoint_id, versions
         super().__init__(row.id)
 
 
@@ -831,7 +831,7 @@ def _restore(platform: Any, res: CheckResult, *, station: Any, workspace_id: str
         if h.current is None or h.current.id != res.promotion_id:
             now, _ = h.runnable(station.name)
             if h.current is not None and seq is not None and now is not None:  # the newer row runs: not an alarm
-                raise _Superseded(h.current, now)
+                raise _Superseded(h.current, now, h.versions)
             raise PromotionRefused(f"station {station.name} moved on since the check (now "
                                    f"{h.current.id if h.current else None}): nothing restored")
         if res.checkpoint_id not in h.regressed_checkpoints():  # a restore follows only from a decisive verdict
@@ -845,20 +845,7 @@ def _restore(platform: Any, res: CheckResult, *, station: Any, workspace_id: str
                                    "the station has no runnable default until a person promotes a verified one")
         return target, res.checkpoint_id
 
-    try:
-        rec = _commit(platform, station=station, workspace_id=workspace_id, action="rollback", member_id=member_id,
-                      comparison_id=res.comparison.id if res.comparison else None, wiring=wiring,
-                      allow_fakes=allow_fakes, decide=decide)
-    except PointerStale as e:  # the rollback row landed (station_default reads it); say the pointer is stale
-        rec = e.record
-        res.reasons.append(str(e))
-    except _AlreadyRestored as e:  # not a refusal: the station already runs the restored checkpoint
-        _already_restored(meta, res, e.row, station=station, workspace_id=workspace_id)
-        return
-    except _Superseded as e:  # not a refusal: the station moved on to a newer promotion that runs
-        _superseded(meta, res, e.row, e.checkpoint_id, station=station, workspace_id=workspace_id)
-        return
-    except PromotionRefused as e:
+    def refused(e: PromotionRefused) -> None:
         res.restore_event = meta.put(Event(workspace_id=workspace_id, station_id=station.id,
                                            type=RESTORE_REFUSED_EVENT, severity="critical", data={
             "promotion_id": res.promotion_id, "regressed_checkpoint_id": res.checkpoint_id,
@@ -867,6 +854,29 @@ def _restore(platform: Any, res: CheckResult, *, station: Any, workspace_id: str
         if not _point_station(meta, station.id, workspace_id):  # the pointer must not keep naming the regressed one
             res.reasons.append(f"station {station.name}: its live_checkpoint_id could not be cleared (the station "
                                "row moved on every try); starts read the history and refuse anyway")
+
+    for _ in range(_TRIES):
+        try:
+            rec = _commit(platform, station=station, workspace_id=workspace_id, action="rollback",
+                          member_id=member_id, comparison_id=res.comparison.id if res.comparison else None,
+                          wiring=wiring, allow_fakes=allow_fakes, decide=decide)
+        except PointerStale as e:  # the rollback row landed (station_default reads it); say the pointer is stale
+            rec = e.record
+            res.reasons.append(str(e))
+        except _AlreadyRestored as e:  # not a refusal: the station already runs the restored checkpoint
+            _already_restored(meta, res, e.row, station=station, workspace_id=workspace_id)
+            return
+        except _Superseded as e:  # not a refusal, if the history it was decided on still stands when recorded
+            if _superseded(meta, res, e, station=station, workspace_id=workspace_id):
+                return
+            continue  # the history moved after the decision: decide again
+        except PromotionRefused as e:
+            refused(e)
+            return
+        break
+    else:
+        refused(PromotionRefused(f"station {station.name}: the promotion history moved on every one of {_TRIES} "
+                                 "tries: nothing restored"))
         return
     res.restored = rec
     if rec.checkpoint_id != res.baseline_id:
@@ -879,15 +889,16 @@ def _restore(platform: Any, res: CheckResult, *, station: Any, workspace_id: str
         "comparison_id": res.comparison.id if res.comparison else None, "reason": reason, "recovered": False})
 
 
-def _superseded(meta: Any, res: CheckResult, row: Any, checkpoint_id: str, *, station: Any,
-                workspace_id: str) -> None:
+def _superseded(meta: Any, res: CheckResult, found: _Superseded, *, station: Any, workspace_id: str) -> bool:
     """Record (info, once per check) that the checked promotion was superseded: the station moved on to the newer
-    promotion ``row`` and runs ``checkpoint_id``, which has no recorded regression. The regressed checkpoint is
-    already off the station and stays bad (never a baseline, restore target or default again)."""
+    promotion ``found.row`` and runs ``found.checkpoint_id``, which has no recorded regression. The regressed
+    checkpoint is already off the station and stays bad (never a baseline, restore target or default again). The
+    write is pinned to the history the decision read: False (nothing written) if any row or check moved since, so
+    the caller decides again."""
     from rplat.schema import Event, derived_id
     from rplat.store.integrity import StaleVersion
 
-    res.superseded_by = row
+    row, checkpoint_id = found.row, found.checkpoint_id
     why = (f"station {station.name} moved on since the check to {row.action} {row.id}, which runs {checkpoint_id}: "
            f"{res.checkpoint_id} is no longer what the station runs, so nothing is restored")
     if row.action == "promote" and row.previous_checkpoint_id == res.checkpoint_id:
@@ -899,10 +910,15 @@ def _superseded(meta: Any, res: CheckResult, row: Any, checkpoint_id: str, *, st
                                       "check_event_id": res.event.id, "superseded_by_promotion_id": row.id,
                                       "station_checkpoint_id": checkpoint_id, "reason": why})
     try:
-        res.restore_event = meta.put_if_unmoved(ev, {(Event.record_kind(), eid): None})
+        res.restore_event = meta.put_if_unmoved(ev, {**found.versions, (Event.record_kind(), eid): None})
     except StaleVersion:
-        res.restore_event = meta.get(Event, eid)
+        done = meta.try_get(Event, eid)  # this check recorded it already, or the history moved: decide again
+        if done is None:
+            return False
+        res.restore_event = done
+    res.superseded_by = row
     res.reasons.append(f"nothing to restore: {why}")
+    return True
 
 
 def _already_restored(meta: Any, res: CheckResult, row: Any, *, station: Any, workspace_id: str) -> None:
