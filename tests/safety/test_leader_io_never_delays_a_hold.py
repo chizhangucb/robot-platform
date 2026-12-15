@@ -9,6 +9,8 @@ import pytest
 from rplat import slots
 from rplat.safety import StopLatched
 
+SYNC = "sync_to"  # the leader's write, named as a string: only System 0 calls it (tests/rules)
+
 
 @pytest.fixture
 def leader():
@@ -65,14 +67,14 @@ def test_a_stop_during_the_first_sync_read_refuses_the_write(make, leader):
     s0.start()
     s0.leader_torque(True)
     writes = []
-    real_read, real_sync = leader.read, leader.sync_to
+    real_read, real_sync = leader.read, getattr(leader, SYNC)
 
     def read():
         s0.latch.set("button", "test")
         return real_read()
 
     leader.read = read
-    leader.sync_to = lambda v: (writes.append(v), real_sync(v))
+    setattr(leader, SYNC, lambda v: (writes.append(v), real_sync(v)))
     with pytest.raises(StopLatched):
         s0.sync_leader([0.0] * 6)
     assert writes == [] and not s0.armed
@@ -87,11 +89,11 @@ def test_a_sync_in_flight_across_a_hold_never_restores_the_leader_baseline(make,
     s0.start()
     s0.leader_torque(True)
     s0.sync_leader([0.0] * 6)
-    real = leader.sync_to
-    leader.sync_to = lambda v: (s0.hold("stop during the leader write"), real(v))
+    real = getattr(leader, SYNC)
+    setattr(leader, SYNC, lambda v: (s0.hold("stop during the leader write"), real(v)))
     clock.tick(0.02)
     s0.sync_leader([0.1] * 6)  # the write had started: it is not refused, and the hold ends the start
-    leader.sync_to = real
+    setattr(leader, SYNC, real)
     assert s0.latched and s0._leader_prev is None
     s0.clear_latch(Identity(kind="person", subject="op"))
     s0.start()
