@@ -101,16 +101,20 @@ os.replace(tmp, os.path.join(d, "exit.json"))
 """.replace("GRACE", repr(GRACE_S))
 
 
+#: Signals the process group named in child.pid: ``_KILLPG <signal number>``, exit 0 only if the group exists.
+#: python3 (the box has it for the supervisor) and not ``kill -- -pgid``: dash, the usual Linux ``sh``, does not
+#: take that form.
+_KILLPG = """python3 -c 'import os,sys; os.killpg(int(open("child.pid").read()), int(sys.argv[1]))'"""
 #: Shell lines, run in a job dir: ``alive`` is 1 while the supervisor runs, 2 while only the command's own process
 #: group does (a supervisor killed from outside leaves its command running), else 0.
 _ALIVE = ('alive=0\nif [ -f sup.pid ] && kill -0 "$(cat sup.pid)" 2>/dev/null; then alive=1\n'
-          'elif [ -f child.pid ] && kill -0 -- "-$(cat child.pid)" 2>/dev/null; then alive=2; fi\n')
+          f'elif [ -f child.pid ] && {_KILLPG} 0 2>/dev/null; then alive=2; fi\n')
 #: Shell lines, run in a job dir: ask the supervisor to stop; a command whose supervisor is gone is stopped here
 #: (TERM to its process group, then KILL after the grace period).
 _STOP = (': > cancel\n' + _ALIVE +
-         'if [ $alive = 2 ]; then g="$(cat child.pid)"; kill -TERM -- "-$g" 2>/dev/null; i=0\n'
-         'while kill -0 -- "-$g" 2>/dev/null && [ $i -lt GRACE_TICKS ]; do sleep 0.1; i=$((i+1)); done\n'
-         'kill -KILL -- "-$g" 2>/dev/null || true; fi\n').replace("GRACE_TICKS", str(int(GRACE_S * 10)))
+         f'if [ $alive = 2 ]; then {_KILLPG} 15 2>/dev/null; i=0\n'
+         f'while {_KILLPG} 0 2>/dev/null && [ $i -lt GRACE_TICKS ]; do sleep 0.1; i=$((i+1)); done\n'
+         f'{_KILLPG} 9 2>/dev/null || true; fi\n').replace("GRACE_TICKS", str(int(GRACE_S * 10)))
 
 
 def _ssh_runner(host: str) -> Runner:

@@ -15,8 +15,12 @@ from rplat.adapters.compute.ssh import SUPERVISOR, SSHCompute
 from rplat.slots import JobSpec
 
 
+#: Boxes run Linux, where ``sh`` is usually dash: test with dash when this machine has it (macOS ships one).
+SH = "/bin/dash" if Path("/bin/dash").exists() else "sh"
+
+
 def loop(script: str, stdin: bytes = b"") -> tuple[int, bytes, bytes]:
-    p = subprocess.run(["sh", "-c", script], input=stdin, capture_output=True, timeout=60)
+    p = subprocess.run([SH, "-c", script], input=stdin, capture_output=True, timeout=60)
     return p.returncode, p.stdout, p.stderr
 
 
