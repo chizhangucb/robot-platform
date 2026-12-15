@@ -24,7 +24,7 @@ def _stations():
 def test_loop_jitter_at_50_hz_on_sim6(tmp_path):
     slack = 2.0 if os.environ.get("CI") else 1.0  # shared CI runners are noisier than a bench machine
     r = run_sim_session(Platform.ephemeral(tmp_path / "home"), SimWiring(control_hz=50.0), episodes=2, episode_s=3.0,
-                        workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True)
+                        workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, policy_name="scripted")
     j = r.jitter
     lat = j["lateness_ms"]
     print(f"\nperf loop jitter, sim6 50 Hz, 3 cameras: {j['ticks']} ticks, lateness p50 {lat['p50']:.3f} ms "

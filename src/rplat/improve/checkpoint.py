@@ -741,7 +741,9 @@ def is_trained(ck: Any, policy: Any = None) -> bool:
 
 
 def open_checkpoint(meta: Any, blob: Any, checkpoint_id: str) -> Opened:
-    """Load a trained checkpoint's policy, verified: artifact bytes, artifact against record, norm stats."""
+    """Load a trained checkpoint's policy, verified: artifact bytes, artifact against record, every execution
+    setting against the checkpoint's content-addressed id (an edited setting never starts), norm stats (the record
+    against its hashed artifact, the artifact against the checkpoint)."""
     from rplat import slots
     from rplat.schema import Checkpoint, NormStats
 
@@ -778,6 +780,10 @@ def open_checkpoint(meta: Any, blob: Any, checkpoint_id: str) -> Opened:
         raise CheckpointRefused([f"checkpoint {ck.id}: the artifact does not load: {e}"]) from None
     h = policy.header
     problems = []
+    if ck.dataset_revision_id is not None and checkpoint_id_for(ck.workspace_id, ck.task_id, ck.dataset_revision_id,
+                                                                ex) != ck.id:
+        problems.append("its execution settings are not the ones it was recorded with (its id is derived from "
+                        "every one of them, steps per call and horizon included): a changed setting never starts")
     if policy.action_spec().sha256() != ex.action_spec_sha256:
         problems.append("the artifact's action spec differs from the checkpoint's")
     if tuple(policy.observation_spec()) != tuple(ex.observation_spec):
@@ -803,6 +809,13 @@ def open_checkpoint(meta: Any, blob: Any, checkpoint_id: str) -> Opened:
             problems.append(f"norm stats {ns.id} do not have the digest the checkpoint was trained with")
         try:
             art = _stats_artifact(blob, ns)
+            stated = {"episode_ids": list(ns.episode_ids), "names": list(ns.names),
+                      "revision_id": ns.dataset_revision_id}
+            hashed = {k: art.get(k) for k in stated}
+            changed = sorted(k for k in stated if stated[k] != hashed[k])
+            if changed:
+                problems.append(f"norm stats {ns.id}: the record's {changed} differ from its hashed artifact (the "
+                                "record was changed after the stats were computed)")
             want = norm_from_stats(art, h["arm"], h["joints"])
             have = {k: list(h["norm"][k]) for k in want}
             if have != want:

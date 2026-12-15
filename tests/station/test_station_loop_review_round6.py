@@ -457,7 +457,8 @@ def test_the_runner_never_indexes_a_failed_recording(tmp_path, monkeypatch, part
     indexed = _watch_ingest(monkeypatch)
     p = Platform.ephemeral(tmp_path / "home")
     out = run_sim_session(p, SimWiring(control_hz=50), episodes=1, episode_s=0.1,
-                          workspace_id=snap.LOCAL_WORKSPACE_ID, sim_time=True, threaded=False, allow_fakes=True)
+                          workspace_id=snap.LOCAL_WORKSPACE_ID, sim_time=True, threaded=False, allow_fakes=True,
+                          policy_name="scripted")
     assert writes and out.stopped and indexed == []
     with pytest.raises(KeyError):
         p.meta.get(Session, out.session_id)
@@ -482,7 +483,8 @@ def test_the_runner_never_indexes_when_sealing_fails(tmp_path, monkeypatch):
     p = Platform.ephemeral(tmp_path / "home")
     try:
         out = run_sim_session(p, SimWiring(control_hz=50), episodes=1, episode_s=0.1,
-                              workspace_id=snap.LOCAL_WORKSPACE_ID, sim_time=True, threaded=False, allow_fakes=True)
+                              workspace_id=snap.LOCAL_WORKSPACE_ID, sim_time=True, threaded=False, allow_fakes=True,
+                          policy_name="scripted")
         assert "sealing the file failed" in out.stopped and indexed == []
         assert not SessionReader(out.path).sealed
         with pytest.raises(KeyError):
