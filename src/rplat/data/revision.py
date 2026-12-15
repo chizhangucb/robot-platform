@@ -583,7 +583,7 @@ def use_problem(ds: Datasets, rev: DatasetRevision, episode_id: str) -> str | No
 
     why = licence_problem(ds, episode_id)  # training is a use, like export (ADR 0016): the same check
     if why:
-        return f"{why}: it never trains until a workspace admin decides the licence"
+        return f"{why}: no training or export until a workspace admin decides the licence (rplat data license)"
     held = {e for h in held_out_sets(ds, rev.workspace_id) for e in h.episode_ids}
     if not held:
         return None
@@ -611,7 +611,7 @@ def training_licence_problems(ds: Datasets, rev: DatasetRevision) -> list[str]:
     for eid in train_episode_ids(rev):
         why = licence_problem(ds, eid)
         if why:
-            out.append(f"{why}: it never trains until a workspace admin decides the licence")
+            out.append(f"{why}: no training or export until a workspace admin decides the licence (rplat data license)")
     return out
 
 

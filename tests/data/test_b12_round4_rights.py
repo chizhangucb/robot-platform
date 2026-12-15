@@ -52,7 +52,7 @@ def test_training_refuses_an_undecided_licence_at_every_read(tmp_path, state):
     world, rev, eid = imported_world(tmp_path, state)
     with pytest.raises(RevisionRefused, match="rights are unknown") as e:
         list(training_view(world.ds, rev).frames())
-    assert eid in str(e.value) and "never trains" in str(e.value)
+    assert eid in str(e.value) and "no training or export until" in str(e.value)
     view = TrainingView(world.ds, rev, [world.ds.episode(i) for i in train_episode_ids(rev)])  # no view check
     for read in (lambda: list(view.frames()), lambda: view.episode_frames(eid), lambda: len(view)):
         with pytest.raises(RevisionRefused, match="rights are unknown"):
