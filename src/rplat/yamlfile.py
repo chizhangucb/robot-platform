@@ -32,6 +32,15 @@ def _key_text(key: Any) -> str:
     return key if isinstance(key, str) else repr(key)
 
 
+def _built_key(loader: yaml.SafeLoader, key_node: yaml.ScalarNode) -> Any:
+    """The key PyYAML itself builds from ``key_node`` in a mapping. Building a mapping, PyYAML first rewrites some
+    key tags (``flatten_mapping``: a bare ``=`` is YAML's value tag, built as the string '='). That same code runs
+    here, on a copy in a mapping of its own, so the document's nodes stay as composed until PyYAML builds them."""
+    copy = yaml.ScalarNode(key_node.tag, key_node.value, key_node.start_mark, key_node.end_mark, key_node.style)
+    loader.flatten_mapping(yaml.MappingNode("tag:yaml.org,2002:map", [(copy, yaml.ScalarNode("tag:yaml.org,2002:null", ""))]))
+    return loader.construct_object(copy, deep=True)
+
+
 def _check(loader: yaml.SafeLoader, node: yaml.Node, path: tuple[str, ...], line_offset: int,
            seen: set[int]) -> None:
     """Walk the composed node tree before anything is built: every mapping's keys, compared as YAML reads them."""
@@ -45,7 +54,7 @@ def _check(loader: yaml.SafeLoader, node: yaml.Node, path: tuple[str, ...], line
                 key: Any = ("<<",)  # a merge key: one per mapping, like any other key
                 name = "<<"
             elif isinstance(key_node, yaml.ScalarNode):
-                key = loader.construct_object(key_node, deep=True)
+                key = _built_key(loader, key_node)
                 name = _key_text(key)
             else:  # a sequence or mapping as a key: the safe loader refuses it when it builds the mapping
                 _check(loader, value_node, (*path, "?"), line_offset, seen)

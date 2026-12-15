@@ -31,6 +31,7 @@ def _w(tmp_path: Path, name: str, text: str) -> Path:
     ("x:\n  1: a\n  0x1: b\n", "x.1", (2, 3)),  # both read as 1
     ("l:\n  - {k: 1, k: 2}\n", "l.[0].k", (2, 2)),
     ("x: &x {a: 1}\ny: &y {b: 2}\nz:\n  <<: *x\n  <<: *y\n", "z.<<", (4, 5)),  # two merge keys in one mapping
+    ("=: 1\n'=': 2\n", "=", (1, 2)),  # a bare = (YAML's value tag) is built as the string '=', like '='
 ])
 def test_a_key_stated_twice_is_refused_by_path_and_both_lines(text, path, lines):
     with pytest.raises(yamlfile.DuplicateKey) as e:
@@ -50,6 +51,9 @@ FORMS = [
     "k: &k [1, 2]\nl: *k\n",
     "a: !!str 017\nb: 017\nc: 0x14\nd: 20:00\ne: .nan\nf: ~\n",
     'a: |\n  20.00\nb: >-\n  x\n  y\nc: "20\\\n  .00"\n',
+    # a bare = as a key is YAML's value tag; PyYAML builds it as the string '=' while building the mapping
+    "=: 1\n", "config: {=: literal}\n", "l:\n  - {=: x}\n", "x: &x {=: 1}\ny:\n  <<: *x\n  b: 2\n",
+    "? &k =\n: 1\nb: *k\n",  # the same node as a key, then as a value: PyYAML reads both as '='
 ]
 
 
@@ -73,7 +77,12 @@ def test_a_self_referencing_alias_still_loads_and_never_hangs():
     assert got["a"][0] is got["a"]
 
 
-@pytest.mark.parametrize("text", ["a: 1\n---\na: 2\n", "a: [1\n", "\ta: 1\n", "? [1, 2]\n: x\n"])
+@pytest.mark.parametrize("text", [
+    "a: 1\n---\na: 2\n", "a: [1\n", "\ta: 1\n", "? [1, 2]\n: x\n",
+    "a: =\n",  # a bare = as a value: the safe loader has no constructor for it
+    "a: &k =\nc: {*k : 1}\n",  # the same, even when that node is used as a key later on
+    "o: !!omap [{=: 1}]\n",  # an ordered map builds its keys without PyYAML's mapping rewrite
+])
 def test_what_safe_load_refuses_is_still_refused(text):
     with pytest.raises(yaml.YAMLError):
         yaml.safe_load(text)
@@ -177,6 +186,23 @@ def test_a_dataset_card_stating_its_licence_twice_is_unreadable_not_the_last_one
     lic, why = _front_matter_license(b"---\nlicense: cc-by-nc-4.0\nlicense: apache-2.0\n---\n# card\n")
     assert lic is None and "duplicate key 'license' at line 2 and line 3" in why
     assert _front_matter_license(b"---\nlicense: apache-2.0\n---\n") == ("apache-2.0", None)
+
+
+def test_a_bare_equals_key_reads_as_main_read_it_in_every_kind_of_file(tmp_path):
+    """Review round 1: a unique ``=`` key was refused as "not YAML"; main and ``yaml.safe_load`` read it as '='."""
+    from rplat.adapters.data_source.lerobot_import import _front_matter_license
+    from rplat.config import Config
+    from rplat.improve.ledger import SpendPolicy
+
+    assert yamlfile.load("=: 1\n") == {"=": 1}
+    assert _front_matter_license(b"---\nlicense: apache-2.0\n=: x\n---\n# card\n") == ("apache-2.0", None)
+    assert _front_matter_license(b"---\nlicense: apache-2.0\nconfigs:\n  - {=: x}\n---\n") == ("apache-2.0", None)
+    _w(tmp_path, "improve.yaml", 'spend: {total_cap: "20.00", ask_above: "5.00"}\n_notes: {=: x}\n')
+    problems = SpendPolicy.load(tmp_path).paid_problems()  # refused as main refuses it: by section name, not as bad YAML
+    assert len(problems) == 1 and "unknown sections ['_notes']" in problems[0], problems
+    blob = Config.load(_w(tmp_path, "rplat.yaml", "blob:\n  adapter: local\n  config:\n    =: literal\n"),
+                       create_home=False).blob
+    assert blob.config == {"=": "literal"}
 
 
 def test_a_valid_recipe_and_station_config_load_as_before(tmp_path):
