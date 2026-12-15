@@ -37,6 +37,7 @@ def test_no_file_means_local_only(tmp_path):
     ("targets: {gpu: {options: {}}}", "must be a mapping with adapter"),
     ("targets: {gpu: {adapter: fake_cloud, options: [1]}}", "options must be a mapping"),
     ("targets: [", "cannot read"),
+    ("targets:\n  gpu: {adapter: fake_cloud}\n  gpu: {adapter: local}", "duplicate key 'targets.gpu'"),
 ])
 def test_a_malformed_target_file_is_refused_by_name(tmp_path, text, word):
     write(tmp_path, text)

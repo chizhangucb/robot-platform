@@ -152,7 +152,9 @@ def load_targets(home: str | Path, path: str | Path | None = None) -> dict[str, 
             raise JobsRefused("target", f"{p}: no such compute settings file")
         return {LOCAL_TARGET: Target(LOCAL_TARGET, "local")}
     try:
-        d = yaml.safe_load(p.read_text(encoding="utf-8"))
+        from rplat import yamlfile
+
+        d = yamlfile.load(p.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError) as e:
         raise JobsRefused("target", f"{p}: cannot read compute settings: {' '.join(str(e).split())}") from None
     if not isinstance(d, dict) or set(map(str, d)) != {"targets"} or not isinstance(d["targets"], dict) \

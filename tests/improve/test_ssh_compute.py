@@ -463,3 +463,32 @@ def test_a_run_whose_submit_answer_is_lost_follows_the_job_and_never_runs_a_seco
     launched = sorted(x.name for x in (tmp_path / "box").glob("ssh-*"))
     assert r.state == "succeeded" and [a.job_id for a in r.attempts] == launched, (r.reason, launched)
     assert "c.pt" in jobs.journal(p.meta, WS, r.run_id).mirror()
+
+
+def test_a_status_read_while_the_launch_is_under_way_never_marks_it_never_started(tmp_path):
+    """The other order of the never-started marker: the launch made its hidden directory first, so status (from
+    another process) says it is being launched, never that it never started, and the launch goes on to run."""
+    import re
+    import threading
+
+    def slow_launch(script, stdin=b""):
+        return loop(re.sub(r"\nmv (\S+) ", r"\nsleep 1.5\nmv \1 ", script, count=1), stdin)
+
+    c = SSHCompute(host="box", base=str(tmp_path / "box"), run=slow_launch)
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault("jid", c.submit(job(["true"]))), daemon=True)
+    t.start()
+    end = time.monotonic() + 10
+    while not list((tmp_path / "box").glob(".ssh-*")) and time.monotonic() < end:
+        time.sleep(0.01)
+    (hidden,) = (tmp_path / "box").glob(".ssh-*")
+    jid = hidden.name[1:]
+    reader = SSHCompute(host="box", base=str(tmp_path / "box"), run=loop)
+    reader._jobs[jid] = job(["true"])
+    seen = set()
+    while t.is_alive() and time.monotonic() < end:
+        seen.add(reader.status(jid).state)
+        time.sleep(0.05)
+    t.join(10)
+    assert out["jid"] == jid and seen == {"running"}, seen
+    assert reader.wait(jid, timeout=20).state == "succeeded"
