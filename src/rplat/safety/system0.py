@@ -354,8 +354,9 @@ class System0:
                     self.stop_scope = gen = stop_signals.cover()
                     self._armed = True
                     lost = gen is not None and not stop_signals.covered(gen)
-                if lost:
-                    self._set_latch("the stop scope ended as motion started: no stop signal could reach it")
+                if lost:  # the scope ended, or a stop signal came in under it (``stop_signals.covered``)
+                    self._set_latch("the stop scope ended, or a stop signal came in under it, as motion started: "
+                                    "nothing arms under it")
                 self._watchdog.arm(now)
                 self._event({"type": "motion_started", "token": getattr(token, "id", None), "t_ns": now})
             except BaseException as e:

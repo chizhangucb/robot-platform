@@ -32,6 +32,14 @@ arming meanwhile checks the number is still in place right after it arms, and la
 (``covered``): one of the two always sees the other, so there is no instant where a System 0 that armed under the
 handler is armed with no stop path. The latches' follow-ups (the stop events) run after, like a signal's.
 
+A stop that came in under a number ends arming under it. A stop signal latches only the System 0s that exist as its
+hooks are walked; one made after (an episode thread building its rig while the main thread waits with the signals
+blocked) would otherwise arm under the same handler. So the latch path first stores the handler's number as stopped
+(one store, no lock, no I/O), then walks the hooks; ``covered`` is False for a stopped number, so a System 0 arming
+under it latches itself (the same check as above: it armed before the store and the walk latches it, or after and it
+sees the store), and ``stop_path`` names why, so an episode off the main thread refuses before it arms. A new scope
+gets a new number and arms as before.
+
 - ``watching()``: the handler is in place for the whole scope. The loop wraps each episode in it, from before System
   0 arms until after it disarms, so there is no armed instant without it. Outside a held block a signal's follow-ups
   and effect run at once, right after the latch.
@@ -112,8 +120,9 @@ def cover() -> int | None:
 
 
 def covered(n: int) -> bool:
-    """Whether the handler numbered ``n`` is still in place."""
-    return _st.installed and _st.gen == n
+    """Whether the handler numbered ``n`` is still in place and no stop signal has come in under it: once one has,
+    nothing arms under ``n`` (a new scope, a new number, arms again)."""
+    return _st.installed and _st.gen == n and _st.stopped != n
 
 
 #: (thread id, token) of every latch running now. The stop thread and the main thread's handler may latch at the
@@ -127,6 +136,9 @@ FOLLOW_UPS_S = 1.0
 
 
 def _latch_all(name: str) -> None:
+    # one store, before the hooks are walked: a System 0 made after the walk sees it when it arms and latches itself
+    # (``covered``), and an episode off the main thread refuses before it arms (``stop_path``)
+    _st.stopped = _st.gen
     me = (threading.get_ident(), object())
     _latchers.append(me)  # one list call each: no lock before the latch
     later: list[Callable[[], None]] = []
@@ -175,6 +187,7 @@ class _State:
         self.wake: int | None = None  # the wakeup fd before the scope pointed it at the stop thread
         self.switch: tuple[float, float] | None = None  # (the switch interval before the scope, the one it set)
         self.gen = 0  # the handler's number: one more each time it is put in place (``cover``)
+        self.stopped = 0  # the number a stop signal last came in under: nothing arms under it (``covered``)
 
 
 _st = _State()
@@ -317,6 +330,9 @@ def stop_path() -> str | None:
     if not _st.installed:
         return ("no stop handler is in place: a stop signal would latch nothing. Off the main thread an episode arms "
                 "only inside stop_signals.watching() opened on the main thread")
+    if _st.stopped == _st.gen:
+        return (f"a stop signal came in under this stop handler (number {_st.gen}): nothing arms under it; a new "
+                "stop_signals.watching() scope arms again")
     t = _taker.thread
     if _st.mask is None or t is None or _taker.pid != os.getpid() or not t.is_alive():
         return "the stop thread is not taking the stop signals: a stop signal could wait on a busy main thread"
@@ -415,6 +431,9 @@ def _install() -> bool:
     if not _st.draining:  # a follow-up that writes puts it back in place mid drain: what came is still to run
         _st.blocks.clear()
         _st.came.clear()
+    # a new number before the first handler goes in: a signal on it from here counts against this number, and no
+    # System 0 arms under it until it is marked in place
+    _st.gen += 1
     try:  # until SIGINT's is in place the old handler may raise at any line: everything done is undone
         for s in STOP_SIGNALS:  # SIGINT first, so it is put back last
             prev = signal.getsignal(s)
@@ -422,7 +441,6 @@ def _install() -> bool:
                 continue
             _st.old[s] = prev  # before the install: whatever lands from here on, it is put back
             signal.signal(s, _handler)
-        _st.gen += 1  # a new number before it is marked in place: no System 0 arms under it until then
         _st.installed = True  # never marked in place while it is not
         if _st.old:
             _hand_to_taker()  # last: a signal before this is the main thread's, on our handler
