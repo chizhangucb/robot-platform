@@ -1,0 +1,12 @@
+name: PR ticket check
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-ticket:
+    uses: chizhangucb/agent-kit/.github/workflows/pr-ticket.yml@main
