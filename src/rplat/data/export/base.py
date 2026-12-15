@@ -352,50 +352,68 @@ def _off(rate: float, want: int) -> bool:
     return not (math.isfinite(rate) and abs(rate - want) / want <= FPS_TOLERANCE)
 
 
-def rate_problems(ds: Datasets, view: TrainingView, episodes: Sequence[Any], want: int, *,
-                  declared: bool) -> list[str]:
+@dataclass(frozen=True)
+class RecordedRate:
+    """What an episode says about its rate: the rates its arms' control-step streams state (``nominal_hz``), the
+    arms that state none, and the rate its control steps were stamped at (median step over all of them in its
+    window, trainable or not; None under two steps)."""
+
+    episode_id: str
+    stated: tuple[float, ...]
+    unstated: tuple[str, ...]
+    measured: float | None
+
+
+def recorded_rate(ep: Any, tracks: Any, start_ns: int, end_ns: int) -> RecordedRate:
+    """``ep``'s rate facts from its session's tracks (the arms the episode holds, as ``FrameSource.arrays`` reads
+    them), read while the pinned tracks are at hand."""
+    stated: set[float] = set()
+    unstated: list[str] = []
+    steps: list[np.ndarray] = []
+    for role, arm in sorted(tracks.arms.items()):
+        if ep.arms and role not in ep.arms:
+            continue
+        hz = arm.nominal_hz
+        if hz is None or not math.isfinite(hz) or hz <= 0:
+            unstated.append(role)
+        else:
+            stated.add(float(hz))
+        lo, hi = arm.window(start_ns, end_ns)
+        if hi - lo > 1:
+            steps.append(np.diff(arm.t[lo:hi]))
+    med = float(np.median(np.concatenate(steps))) if steps else 0.0
+    return RecordedRate(ep.id, tuple(sorted(stated)), tuple(unstated), 1e9 / med if med > 0 else None)
+
+
+def rate_problems(ds: Datasets, rates: Sequence[RecordedRate], want: int, *, declared: bool) -> list[str]:
     """Every episode not recorded at the export rate ``want``, by name with both rates. An episode's recorded rate
-    is what its control-step streams state (``nominal_hz``: every arm states one and they agree), and its control
-    steps must be stamped at that rate (median step over all its control steps, trainable or not). Frames are not
-    resampled, so an episode at another rate cannot be one of the export's: at a higher export rate every one of
-    its steps is a gap and it would be cut into one-frame episodes. ``declared``: ``want`` came from ``--fps``."""
+    is what its control-step streams state (every arm states one and they agree), and its control steps must be
+    stamped at that rate. Frames are not resampled, so an episode at another rate cannot be one of the export's:
+    at a higher export rate every one of its steps is a gap and it would be cut into one-frame episodes.
+    ``declared``: ``want`` came from ``--fps``."""
     out: list[str] = []
-    rates: dict[float, int] = {}
+    seen: dict[float, int] = {}
     how = "given by --fps" if declared else "the revision's main recorded rate"
-    for ep in episodes:
-        who = _who(ds, ep.id)
-        stated: set[float] = set()
-        steps: list[np.ndarray] = []
-        why: str | None = None
-        for role, (arm, lo, hi, _) in sorted(view.source.arrays(ep).items()):
-            hz = arm.nominal_hz
-            if hz is None or not math.isfinite(hz) or hz <= 0:
-                why = why or (f"{who}: arm {role} states no recording rate (its control steps have no nominal_hz), "
-                              "so whether it was recorded at the export rate cannot be told")
-            else:
-                stated.add(float(hz))
-            if hi - lo > 1:
-                steps.append(np.diff(arm.t[lo:hi]))
-        if why is None and len(stated) > 1:
-            why = f"{who}: its arms state different rates ({', '.join(f'{h:g} Hz' for h in sorted(stated))})"
-        if why is not None:
-            out.append(why)
+    for r in rates:
+        who = _who(ds, r.episode_id)
+        if r.unstated:
+            out.append(f"{who}: arm {r.unstated[0]} states no recording rate (its control steps have no nominal_hz), "
+                       "so whether it was recorded at the export rate cannot be told")
             continue
-        hz = stated.pop() if stated else None
-        if hz is None:
-            out.append(f"{who} has no arm to read a recording rate from")
+        if len(r.stated) != 1:
+            out.append(f"{who}: its arms state different rates ({', '.join(f'{h:g} Hz' for h in r.stated)})"
+                       if r.stated else f"{who} has no arm to read a recording rate from")
             continue
-        rates[round(hz, 3)] = rates.get(round(hz, 3), 0) + 1
-        med = float(np.median(np.concatenate(steps))) if steps else None
-        measured = 1e9 / med if med else None
+        hz, measured = r.stated[0], r.measured
+        seen[round(hz, 3)] = seen.get(round(hz, 3), 0) + 1
         if measured is not None and abs(measured - hz) / hz > FPS_TOLERANCE:
             out.append(f"{who} states {hz:g} Hz but its control steps are stamped at {measured:.2f} Hz, so its "
                        f"recorded rate is not known (the export rate is {want} Hz, {how})")
         elif _off(hz, want) or (measured is not None and _off(measured, want)):
-            seen = f" (stamped at {measured:.2f} Hz)" if measured is not None else ""
-            out.append(f"{who} was recorded at {hz:g} Hz{seen}, the export rate is {want} Hz ({how})")
-    if out and len(rates) > 1:
-        mix = "; ".join(f"{h:g} Hz: {n} episode{'s' if n != 1 else ''}" for h, n in sorted(rates.items()))
+            stamped = f" (stamped at {measured:.2f} Hz)" if measured is not None else ""
+            out.append(f"{who} was recorded at {hz:g} Hz{stamped}, the export rate is {want} Hz ({how})")
+    if out and len(seen) > 1:
+        mix = "; ".join(f"{h:g} Hz: {n} episode{'s' if n != 1 else ''}" for h, n in sorted(seen.items()))
         out.insert(0, f"revision mixes recording rates ({mix}) and an export has one rate")
     if out:
         out.append("frames are not resampled on export (a derivation of its own, ADR 0008): derive a revision whose "
@@ -481,8 +499,10 @@ def gather(ds: Datasets, revision: DatasetRevision, fmt: str, *, fps: int | None
     names: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
     spaces: dict[str, str] = {}
     arms: tuple[str, ...] | None = None
+    rates: list[RecordedRate] = []
     for ep in view.episodes:  # the column layout, from the pinned raw files the view already hashed
         tr = view.source.tracks(ep.session_id)
+        rates.append(recorded_rate(ep, tr, *view.source.window(ep)))
         these = tuple(sorted(r for r in tr.arms if not ep.arms or r in ep.arms))
         if not these:
             raise ExportRefused([f"episode {ep.id} has no arm to export"])
@@ -508,8 +528,7 @@ def gather(ds: Datasets, revision: DatasetRevision, fmt: str, *, fps: int | None
         if on_episode:
             on_episode(ep.id)
         whole.append(_episode_data(view, ep, task, arms, names))
-    problems = rate_problems(ds, view, view.episodes, fps or max(1, round(_pooled_rate(whole))),
-                             declared=fps is not None)
+    problems = rate_problems(ds, rates, fps or max(1, round(_pooled_rate(whole))), declared=fps is not None)
     if problems:  # one rate per export: an episode at another would be cut at every step (CHI-1014)
         raise ExportRefused(problems)
     rate = _infer_fps(whole, fps)
