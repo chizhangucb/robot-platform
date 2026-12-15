@@ -14,8 +14,7 @@ from typing import Any
 import pytest
 from a10_kit import datasets, recipe
 from sqlalchemy import event
-from test_review_round2 import Compute, new_jobs
-
+from rplat import slots
 from rplat.adapters.meta._base import SQLBackedStore
 from rplat.adapters.meta._sql import SQLRecords
 from rplat.adapters.meta.fake import FakeMetaStore
@@ -27,6 +26,30 @@ from rplat.schema import Checkpoint, Episode, TrainingJob, new_id
 from rplat.store.integrity import StaleVersion
 
 SOURCES = ["meta", "index"]
+
+
+class Compute:
+    """The local compute slot, with a hook on ``wait`` (the job is running by then). As in round 2's tests; not
+    imported from there, since ``tests/safety`` has a module of the same name."""
+
+    def __init__(self, root, on_wait=None):
+        self.real = slots.create("compute", "local", root=root)
+        self.on_wait = on_wait
+
+    def submit(self, spec):
+        return self.real.submit(spec)
+
+    def wait(self, cid, timeout=None):
+        if self.on_wait is not None:
+            self.on_wait()
+        return self.real.wait(cid, timeout=timeout)
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+def new_jobs(meta, before: set[str]) -> list[Any]:
+    return [j for j in meta.find(TrainingJob) if j.id not in before]
 
 
 def first_episode(trained: Any) -> str:
