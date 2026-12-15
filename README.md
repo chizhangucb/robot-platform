@@ -24,7 +24,7 @@ uv run rplat round --station sim6 --member mem_...
 ```
 
 - Needs a promoted checkpoint on the station (the baseline). `rplat promote` makes one, or run the demo.
-- Compares pair by pair and stops at the comparison's first decision, so the decision and the interval come from the same pairs. A trial whose recording fails the integrity gate is not counted.
+- Compares pair by pair and stops at the comparison's first decision, so the decision and the interval come from the same pairs.
 - Promotes the candidate only when the comparison says it is better, is not exploratory and its interval is above zero.
 - Exit 0 finished (promoted or not, the report says which), 1 stopped part way (recorded as stopped), 2 refused before anything ran, 130 interrupted. A stopped or interrupted round says how its end is recorded, or that it could not be recorded.
 

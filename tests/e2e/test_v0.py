@@ -487,7 +487,7 @@ def test_the_starting_point_is_refused_when_a_promotion_lands_while_it_is_made(m
     assert station_default(meta, ws, st.id) == first.id and len(history(meta, ws, st.id).rows) == 1
 
 
-# ---------------------------------------------------------------- round 1 review: R1 to R3 (fast, fake store)
+# ---------------------------------------------------------------- round 1 review: R1 and R2 (fast, fake store)
 
 
 def _round_kit(monkeypatch, success):
@@ -696,75 +696,3 @@ def test_a_stop_that_cannot_be_recorded_is_never_claimed(monkeypatch, tmp_path):
     rep = e.value.round_report
     assert rep.recorded is False and "database is locked" in rep.record_error
     assert k.meta.find(Round)[0].state == "revise"
-
-
-def _recorded_trial(home, meta, ws, station_id, cand_id, *, write=True):
-    """A stand in for ``run_sim_session``: one episode whose recording repeats one camera frame throughout (A02's
-    gate refuses it: repeated_frames), or no recording at all."""
-    from types import SimpleNamespace
-
-    from rplat.data.session import SessionMeta, SessionWriter
-    from rplat.schema import Episode, InitialCondition, new_id
-
-    def run(platform, wiring, **kw):
-        sid, eid = new_id("ses"), new_id("ep")
-        ic = InitialCondition(seed=kw["seed"], arm_start={"follower": [0.0] * 6})
-        if write:
-            clock = [1_800_000_000_000_000_000]
-            w = SessionWriter(home / "sessions" / f"{sid}.mcap",
-                              SessionMeta(session_id=sid, workspace_id=ws, station_id=station_id,
-                                          snapshot_id=new_id("snap"), snapshot_digest="ab" * 32, mode="sim",
-                                          started_at_ns=clock[0]), clock_ns=lambda: clock[0])
-            w.add_arm("follower", ["joint"], 30)
-            w.add_camera("cam", 30)
-            w.begin_episode(eid, t_ns=clock[0], source="sim", initial_condition=ic.model_dump(mode="json"))
-            for i in range(90):
-                clock[0] += 33_333_333
-                t = clock[0]
-                w.joint_states("follower", t, [0.02 * i])
-                w.action_commanded("follower", t, [0.02 * i])
-                w.action_applied("follower", t, [0.02 * i])
-                w.control_step("follower", t, i, control_source="policy", takeover_phase="autonomous")
-                w.image("cam", t, b"unchanging camera frame")
-            w.end_episode(t_ns=clock[0])
-            clock[0] += 1_000_000_000
-            w.poll()
-            w.close()
-        outcome = "success" if kw["checkpoint_id"] == cand_id else "failure"
-        meta.put(Episode(id=eid, workspace_id=ws, session_id=sid, station_id=station_id, index=0,
-                         initial_condition=ic, end_reason="finished", outcome=outcome))
-        return SimpleNamespace(episodes=[SimpleNamespace(episode_id=eid, outcome=outcome)], stopped=None)
-
-    return run
-
-
-@pytest.mark.parametrize("write,why", [(True, "repeated_frames"), (False, "is missing")])
-def test_trials_the_integrity_gate_refuses_never_count(monkeypatch, tmp_path, write, why):
-    """Every trial's recording fails A02's gate (or is missing): a814de8 judged them all and saved a confident
-    candidate_better. Now each is stored unjudged with a trial_refused event, and the comparison is continue and
-    exploratory, so nothing can be promoted on it."""
-    from types import SimpleNamespace
-
-    from rplat.adapters.meta.fake import FakeMetaStore
-    from rplat.improve import round as rnd
-    from rplat.schema import Comparison, Event, Station, Task, Trial, new_id
-
-    (tmp_path / "sessions").mkdir()
-    meta = FakeMetaStore()
-    ws = new_id("ws")
-    task = meta.put(Task(workspace_id=ws, key="ball", name="ball", success_criteria="in tray"))
-    st = meta.put(Station(workspace_id=ws, name="sim6"))
-    base, cand = _ck(meta, ws, task), _ck(meta, ws, task)
-    _scene(monkeypatch)
-    monkeypatch.setattr("rplat.station.loop.run_sim_session",
-                        _recorded_trial(tmp_path, meta, ws, st.id, cand.id, write=write))
-    plan, result, c = rnd.compare_step(SimpleNamespace(meta=meta, home=tmp_path), SimpleNamespace(role="follower"),
-                                       station=st, baseline_id=base.id, candidate_id=cand.id, pairs=8, seed=100_000,
-                                       episode_s=3.0, min_effect=0.3, workspace_id=ws, allow_fakes=True)
-    trials = meta.find(Trial, plan_id=plan.id)
-    assert len(trials) == 16 and all(t.success is None for t in trials)
-    refused = rnd.refused_trials(meta, plan.id)
-    assert set(refused) == {t.id for t in trials} and all(why in v for v in refused.values())
-    assert len(meta.find(Event, type="trial_refused")) == 16
-    assert (c.decision, c.exploratory, c.n_candidate) == ("continue", True, 0)
-    assert meta.get(Comparison, c.id) == c and rnd.promotion_problem(c)

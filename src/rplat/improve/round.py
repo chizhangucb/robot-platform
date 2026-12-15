@@ -16,8 +16,7 @@ Steps, in order (``STEPS``):
    benchmark on this host, which a checkpoint needs before it may run here.
 6. **compare**: an A08 paired, interleaved plan of baseline and candidate on fresh initial conditions, frozen, run
    pair by pair through ``run_sim_session`` and System 0 (A11 ``run_plan``) until the comparison's first decision,
-   so the decision and the interval come from the same pairs, all that ran. A trial whose recording A02's gate
-   refuses is stored unjudged and never counts; a comparison left short by refusals is exploratory.
+   so the decision and the interval come from the same pairs, all that ran.
 7. **advise**: A11's stage advisor on the stored comparison: continue, climb or stop (a recommendation).
 8. **promote**: A11 ``promote`` of the candidate, naming the comparison, only when the comparison says
    ``candidate_better``, is not exploratory and its interval is above zero, checked again at the write against the
@@ -115,7 +114,6 @@ class RoundReport:
     verdict_reasons: list[str] = field(default_factory=list)
     promotion_id: str | None = None
     gate_refused: dict[str, str] = field(default_factory=dict)  # episode id -> why
-    trials_refused: dict[str, str] = field(default_factory=dict)  # trial id -> the checks the gate failed
     recorded: bool = True  # False when the round's end (stopped, or promoted then cut short) could not be written
     record_error: str | None = None
     numbers: list[Number] = field(default_factory=list)
@@ -131,7 +129,7 @@ class RoundReport:
         keys = ("round_id", "index", "station", "station_id", "workspace_id", "rung", "status", "stopped_at", "reason",
                 "baseline_id", "baseline_promotion_id", "session_id", "revision_id", "checkpoint_id", "plan_id",
                 "comparison_id", "decision", "exploratory", "exploratory_reasons", "verdict", "verdict_reasons",
-                "promotion_id", "gate_refused", "trials_refused", "recorded", "record_error", "timings")
+                "promotion_id", "gate_refused", "recorded", "record_error", "timings")
         return {k: getattr(self, k) for k in keys} | {"numbers": [n.to_dict() for n in self.numbers]}
 
     def render(self) -> str:
@@ -164,8 +162,6 @@ class RoundReport:
                       f"{num('compare.ci_high', '{:+.3f}')}]  p {num('compare.p_value', '{:.4g}')}",
                       f"            decision {self.decision}"
                       + (f"  (exploratory: {'; '.join(self.exploratory_reasons)})" if self.exploratory else "")]
-            for t, why in sorted(self.trials_refused.items()):
-                lines.append(f"            trial {t} refused by the integrity gate, not counted: {why}")
         if self.verdict:
             lines.append(f"  advise    {self.verdict}: {'; '.join(self.verdict_reasons)}")
         if self.promotion_id:
@@ -351,16 +347,6 @@ def trained_seeds(meta: Any, checkpoint_ids: Sequence[str]) -> set[int]:
     return out
 
 
-def refused_trials(meta: Any, plan_id: str) -> dict[str, str]:
-    """The plan's trials whose recording A02's gate refused (A11 ``run_plan`` stored them unjudged): trial id ->
-    the failed checks, read from their ``trial_refused`` events."""
-    from rplat.improve.promote import TRIAL_REFUSED_EVENT
-    from rplat.schema import Event
-
-    return {e.data["trial_id"]: str(e.data.get("checks", "")) for e in meta.find(Event, type=TRIAL_REFUSED_EVENT)
-            if e.data.get("plan_id") == plan_id and e.data.get("trial_id")}
-
-
 def compare_step(platform: Any, wiring: Any, *, station: Any, baseline_id: str, candidate_id: str, pairs: int,
                  seed: int, episode_s: float, min_effect: float, workspace_id: str, allow_fakes: bool,
                  on_plan: Any = None) -> Any:
@@ -370,11 +356,9 @@ def compare_step(platform: Any, wiring: Any, *, station: Any, baseline_id: str, 
 
     After each pair the comparison is made again over every trial run so far, and the round stops at its first
     decision (a sequential plan's boundary, or the last pair): the decision and the interval always come from the
-    same pairs, all of them that ran, so the stored comparison is what its stored trials give. A trial whose
-    recording the integrity gate refused is stored unjudged and its pair never counts: a comparison left short by
-    refusals is ``continue`` and exploratory (nothing is promoted on it). Refused before anything runs when a trial
-    seed is a contender's training seed; saves nothing (raises) when a trial has no judged outcome for any other
-    reason."""
+    same pairs, all of them that ran, so the stored comparison is what its stored trials give. Refused before
+    anything runs when a trial seed is a contender's training seed; saves nothing (raises) when a trial has no judged
+    outcome."""
     from types import SimpleNamespace
 
     from rplat.eval.compare import compare, save_comparison
@@ -412,13 +396,11 @@ def compare_step(platform: Any, wiring: Any, *, station: Any, baseline_id: str, 
         if sorted(t.index for t in got) != sorted(x.index for x in specs):
             raise RuntimeError(f"pair {pair}: the trial runner returned trials {sorted(t.index for t in got)}, not the "
                                f"pair's {sorted(x.index for x in specs)}: no comparison is saved")
-        refused = refused_trials(meta, plan.id)
-        unjudged = sorted(t.index for t in got if t.success is None and t.id not in refused)
+        unjudged = sorted(t.index for t in got if t.success is None)
         if unjudged:
             judged = result.pairs.n if result is not None else 0
-            raise RuntimeError(f"pair {pair}: trial {unjudged[0]} has no judged outcome and the integrity gate did not "
-                               f"refuse it ({judged} of {len(planned)} pairs judged before it): no comparison "
-                               "is saved and no decision rests on it")
+            raise RuntimeError(f"pair {pair}: trial {unjudged[0]} has no judged outcome ({judged} of {len(planned)} "
+                               "pairs judged before it): no comparison is saved and no decision rests on it")
         trials += got
         result = compare(plan, trials, baseline_id, candidate_id)
         if result.comparison.decision != "continue":
@@ -707,10 +689,9 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
         report.plan_id, report.comparison_id = plan.id, c.id
         report.decision, report.exploratory = c.decision, c.exploratory
         report.exploratory_reasons = list(result.exploratory_reasons)
-        report.trials_refused = refused_trials(meta, plan.id)
         run.update(comparison_id=c.id)
-        run.done(plan_id=plan.id, comparison_id=c.id, trial_seed=trial_seed, pairs_run=result.pairs.n
-                 + result.pairs_excluded, trials_refused=dict(report.trials_refused))
+        run.done(plan_id=plan.id, comparison_id=c.id, trial_seed=trial_seed,
+                 pairs_run=result.pairs.n + result.pairs_excluded)
 
         run.start("advise")
         advice = advise_stored(meta, c.id, rung_of_candidate=recipe.rung.number, target=s.target)

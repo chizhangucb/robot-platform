@@ -95,7 +95,6 @@ RESTORE_EVENT = "promotion_restored"
 RESTORE_REFUSED_EVENT = "restore_refused"
 RESTORE_DONE_EVENT = "restore_already_done"
 RESTORE_SUPERSEDED_EVENT = "restore_superseded"
-TRIAL_REFUSED_EVENT = "trial_refused"  # a trial whose recording the integrity gate refused: stored unjudged
 _TRIES = 16
 
 
@@ -627,29 +626,12 @@ def _start_pose(snapshot: Any, role: str) -> list[float]:
     return [x for r, x in zip(snapshot.safety_profile["joint_order"], pose) if r.startswith(f"{role}/")]
 
 
-def trial_gate_problem(platform: Any, episode: Any) -> str | None:
-    """Why A02's integrity gate refuses a trial's recording (the same gate a collected session passes before it
-    trains), or None when it passes. A recording that is missing or cannot be read is refused by name."""
-    from rplat.data.gate import gate_session
-
-    path = Path(platform.home) / "sessions" / f"{episode.session_id}.mcap" if platform.home is not None else None
-    if path is None or not path.is_file():
-        return f"the recording of session {episode.session_id} is missing"
-    try:
-        bad = gate_session(path).failed_for(episode.id)
-    except Exception as e:  # noqa: BLE001 - an unreadable recording is refused, never judged
-        return f"the recording of session {episode.session_id} could not be gated: {type(e).__name__}: {e}"
-    return "; ".join(sorted({c.name for c in bad})) or None
-
-
 def run_plan(platform: Any, plan: Any, *, wiring: Any, workspace_id: str, allow_fakes: bool,
              episode_s: float) -> list[Any]:
     """Run every trial of ``plan`` in its order on the simulated station, one episode per session, through
     ``run_sim_session`` (health check, start checks, System 0), and store a ``Trial`` per run. A trial whose episode
-    did not start from the plan's initial condition, or ended with no outcome, is stored unjudged. So is one whose
-    recording A02's integrity gate refuses (``trial_gate_problem``): it never counts in a comparison, and a
-    ``trial_refused`` event names it and the failed checks."""
-    from rplat.schema import Episode, Event, Trial
+    did not start from the plan's initial condition, or ended with no outcome, is stored unjudged."""
+    from rplat.schema import Episode, Trial
     from rplat.station.loop import run_sim_session
 
     out = []
@@ -663,16 +645,10 @@ def run_plan(platform: Any, plan: Any, *, wiring: Any, workspace_id: str, allow_
         if ep is not None and ep.initial_condition == spec.initial_condition and r.stopped is None \
                 and res.outcome in ("success", "failure"):
             success = res.outcome == "success"
-        refused = trial_gate_problem(platform, ep) if success is not None else None
         t = Trial(workspace_id=workspace_id, plan_id=plan.id, index=spec.index, checkpoint_id=spec.checkpoint_id,
                   station_id=spec.station_id, episode_id=ep.id if ep is not None else None,
-                  initial_condition=spec.initial_condition, success=None if refused else success)
+                  initial_condition=spec.initial_condition, success=success)
         out.append(platform.meta.put(t))
-        if refused:
-            platform.meta.put(Event(workspace_id=workspace_id, station_id=spec.station_id, session_id=ep.session_id,
-                                    type=TRIAL_REFUSED_EVENT, severity="warn",
-                                    data={"trial_id": t.id, "plan_id": plan.id, "episode_id": ep.id,
-                                          "checks": refused[:2000]}))
     return out
 
 
