@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from export_helpers import decide_license
 from typer.testing import CliRunner
 
 from rplat.cli import build_app
@@ -53,7 +54,7 @@ def test_live_sim6_demo_revision_exported_and_loaded_with_lerobot(tmp_path, monk
         idx.ingest(p)
     ids = [e.id for e in idx.episodes()]
     for i in ids:  # rights are decided before the revision is made
-        idx.add_label(i, "license", "internal")
+        decide_license(idx, Platform().meta, i, "internal")
     for i in ids[:-1]:  # every episode but one is allowed to export as lerobot
         idx.add_label(i, "allowed_export", "lerobot")
     recipe = {"name": "sim20", "task": new_id("task"), "sessions": [str(p) for p in paths],

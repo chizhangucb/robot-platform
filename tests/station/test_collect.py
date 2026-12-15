@@ -403,7 +403,7 @@ def test_a_label_on_an_unsealed_failed_or_uncommitted_recording_is_refused(tmp_p
         evs = [e for e in evs if e.type != "episode_commit"]
     else:
         eps = [e.model_copy(update={"validity_flags": ("incomplete",)}) for e in eps]
-    idx._replace([Built(ses, eps, good.streams, evs)])
+    idx.publish([Built(ses, eps, good.streams, evs)])
     n = len(idx.rows("label"))
     with pytest.raises(LabelRefused, match=why):
         attach_label(idx, eps[0].id, "label", "x")

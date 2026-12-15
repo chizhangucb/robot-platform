@@ -99,6 +99,12 @@ class Datasets:
 
     @classmethod
     def from_platform(cls, platform: Any, *, index: Any = None, raw_dir: Path | None = None) -> "Datasets":
+        """The platform's stores with ``index``. On a plain local home, the first open runs the one upgrade of
+        licence rows older writers left (``rplat.api.local_owner.upgrade_older_licence_rows``)."""
+        if index is not None:
+            from rplat.api.local_owner import upgrade_older_licence_rows
+
+            upgrade_older_licence_rows(index, platform.meta)
         return cls(meta=platform.meta, blob=platform.blob, index=index, raw_dir=raw_dir, home=platform.home)
 
     def captured(self) -> dict[str, Episode]:
@@ -552,7 +558,8 @@ def _fresh_sources(ds: Datasets, episode_id: str) -> list[str]:
 
 def use_problem(ds: Datasets, rev: DatasetRevision, episode_id: str) -> str | None:
     """Why ``episode_id`` must not be read for training now, or None: a refusing flag on it or any source of it,
-    or a held-out lock on it, its origin or its session. Read fresh from the index and the meta store on every
+    a licence nobody has decided (``rplat.data.rights.licence_problem``, the check export runs too), or a held-out
+    lock on it, its origin or its session. Read fresh from the index and the meta store on every
     call (no cache), so a flag or a lock written anywhere binds the next call."""
     try:
         chain, todo, seen = [], [episode_id], set()
@@ -572,6 +579,11 @@ def use_problem(ds: Datasets, rev: DatasetRevision, episode_id: str) -> str | No
             return f"episode {episode_id}{where} is flagged {', '.join(bad)} now: it never trains"
     for sid in deleting_sessions(ds, {e.session_id for e in chain}):
         return f"episode {episode_id}: {_deleting_reason(sid)}"
+    from rplat.data.rights import licence_problem
+
+    why = licence_problem(ds, episode_id)  # training is a use, like export (ADR 0016): the same check
+    if why:
+        return f"{why}: no training or export until a workspace admin decides the licence (rplat data license)"
     held = {e for h in held_out_sets(ds, rev.workspace_id) for e in h.episode_ids}
     if not held:
         return None
@@ -588,6 +600,19 @@ def use_problem(ds: Datasets, rev: DatasetRevision, episode_id: str) -> str | No
         if sid in sessions:
             return f"episode {episode_id} is in a session held out now ({sid}, episode {h}): it never trains"
     return None
+
+
+def training_licence_problems(ds: Datasets, rev: DatasetRevision) -> list[str]:
+    """Every train episode of ``rev`` whose licence is not decided (ADR 0016), each named. Building a revision is
+    not refused for it (the decision may come later, and every read checks again); using it to train is."""
+    from rplat.data.rights import licence_problem
+
+    out = []
+    for eid in train_episode_ids(rev):
+        why = licence_problem(ds, eid)
+        if why:
+            out.append(f"{why}: no training or export until a workspace admin decides the licence (rplat data license)")
+    return out
 
 
 def _outside_source(eid: str, chain: Sequence[Episode]) -> list[str]:

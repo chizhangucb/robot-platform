@@ -413,12 +413,16 @@ class TrainingView:
 
 def training_view(ds: "Datasets", revision: "DatasetRevision", *, check: bool = True) -> TrainingView:
     """The training view of ``revision``. ``check`` (the default) runs the revision checks first and raises
-    ``RevisionRefused`` for a changed revision, a held-out episode or a flagged one."""
-    from rplat.data.revision import check_revision, train_episode_ids
+    ``RevisionRefused`` for a changed revision, a held-out episode, a flagged one or one whose licence nobody has
+    decided (ADR 0016). Every episode read checks again (``use_problem``), whatever ``check`` says."""
+    from rplat.data.revision import RevisionRefused, check_revision, train_episode_ids, training_licence_problems
 
     ds.refresh()  # flags and windows are read fresh, never from an earlier look
     if check:
         check_revision(ds, revision)
+        undecided = training_licence_problems(ds, revision)
+        if undecided:
+            raise RevisionRefused(undecided)
     return TrainingView(ds, revision, [ds.episode(i) for i in train_episode_ids(revision)])
 
 
@@ -470,6 +474,9 @@ def audit_view(ds: "Datasets", revision: "DatasetRevision", *, stats: "NormStats
     except RevisionRefused as e:
         rep.findings.extend(AuditFinding("revision", r) for r in e.reasons)
         return rep
+    from rplat.data.revision import training_licence_problems
+
+    rep.findings.extend(AuditFinding("rights", r) for r in training_licence_problems(ds, revision))
     eval_ids = set(revision.episodes_in("eval"))
     eval_sessions = {ds.episode(i).session_id for i in eval_ids}
     eval_roots = {root_of(ds, i) for i in eval_ids}

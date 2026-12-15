@@ -15,7 +15,7 @@ import pytest
 from data_helpers import JOINTS, STEP, Clock, jpeg, new_meta, new_writer, record_episode
 
 from rplat.adapters.data_source.teleop import TeleopDataSource
-from rplat.data.index import Built, Index, LabelRefused
+from rplat.data.index import MANIFEST, TABLES, Built, Index, LabelRefused
 from rplat.data.session import SessionReader, SessionWriter
 from rplat.schema import Event, new_id
 from rplat.station.collect import attach_label
@@ -46,32 +46,32 @@ def committed_at_write(idx: Index, ep: str) -> dict:
 def gap_hook(monkeypatch, other):
     """Run ``other`` in a thread when ``add_label`` reads the episode row, the last read before its write, and give
     it ``GIVE`` seconds. Returns the thread holder (joined by the caller)."""
-    real = Index.rows
+    real = Index.snapshot
     box = {"t": None}
 
-    def rows(self, table):
-        out = real(self, table)
-        if table == "episode" and box["t"] is None and sys._getframe(1).f_code.co_name == "add_label":
+    def snapshot(self, tables=TABLES):
+        out = real(self, tables)
+        if "episode" in tables and box["t"] is None and sys._getframe(1).f_code.co_name == "add_label":
             box["t"] = threading.Thread(target=other)
             box["t"].start()
             box["t"].join(GIVE)
         return out
 
-    monkeypatch.setattr(Index, "rows", rows)
+    monkeypatch.setattr(Index, "snapshot", snapshot)
     return box
 
 
 def spy_label_writes(monkeypatch, idx, ep):
     """Record what the index says about ``ep`` at the moment each label row is written."""
     seen = []
-    real = Index._write
+    real = Index._commit
 
-    def write(self, table, rows):
-        if table == "label":
+    def commit(self, changes, **kw):
+        if "label" in changes:
             seen.append(committed_at_write(Index(self.root), ep))
-        return real(self, table, rows)
+        return real(self, changes, **kw)
 
-    monkeypatch.setattr(Index, "_write", write)
+    monkeypatch.setattr(Index, "_commit", commit)
     return seen
 
 
@@ -93,7 +93,7 @@ def test_a_label_is_checked_and_written_in_one_locked_step(tmp_path, monkeypatch
                         log_time_ns=clock.t, data={"error": "disk full"})
         bad = Built(good.session, good.episodes, good.streams, [*good.events, failure])
     seen = spy_label_writes(monkeypatch, idx, ep)
-    box = gap_hook(monkeypatch, lambda: Index(tmp_path / "index")._replace([bad]))
+    box = gap_hook(monkeypatch, lambda: Index(tmp_path / "index").publish([bad]))
     attach_label(idx, ep, "outcome", "success")
     box["t"].join()
     assert seen == [{"sealed": True, "failed": False, "committed": True}]  # true at the write, not only at a check
@@ -114,7 +114,7 @@ def test_a_stale_ingest_cannot_land_between_the_label_check_and_its_write(tmp_pa
     idx = Index(tmp_path / "index")
     idx.ingest(path)
     seen = spy_label_writes(monkeypatch, idx, ep)
-    box = gap_hook(monkeypatch, lambda: Index(tmp_path / "index")._replace([stale]))
+    box = gap_hook(monkeypatch, lambda: Index(tmp_path / "index").publish([stale]))
     attach_label(idx, ep, "outcome", "success")
     box["t"].join()
     assert seen == [{"sealed": True, "failed": False, "committed": True}]
@@ -358,7 +358,7 @@ def test_a_rebuild_that_fails_to_publish_its_label_archive_loses_no_label(tmp_pa
     real = os.replace
 
     def replace(src, dst):
-        if str(dst).endswith("label_dropped.parquet"):
+        if str(dst).endswith(MANIFEST):  # the switch that would archive the label and shrink ``label``
             raise OSError(28, "No space left on device", str(dst))
         return real(src, dst)
 
@@ -367,30 +367,20 @@ def test_a_rebuild_that_fails_to_publish_its_label_archive_loses_no_label(tmp_pa
         idx.rebuild(tmp_path / "raw")  # the label's episode is not in raw: it would be archived
     monkeypatch.setattr(os, "replace", real)
     assert [r["value"] for r in idx.rows("label")] == ["keep-me"]  # nothing lost
-    assert list((tmp_path / "index").glob("*.tmp")) == []  # no staged file left behind
+    assert idx.rows("label_dropped") == [] and [r["episode_id"] for r in idx.rows("episode")] == [ep]
     idx.rebuild(tmp_path / "raw")
     assert idx.rows("label") == [] and [r["value"] for r in idx.rows("label_dropped")] == ["keep-me"]
     idx.rebuild(tmp_path / "raw")
     assert [r["value"] for r in idx.rows("label_dropped")] == ["keep-me"]  # archived once
 
 
-def test_a_label_both_archived_and_live_is_archived_once(tmp_path, monkeypatch):
+def test_a_label_both_archived_and_live_is_archived_once(tmp_path):
     path, ep, _, _ = one_session(tmp_path / "kept")
     idx = Index(tmp_path / "index")
     idx.ingest(path)
     attach_label(idx, ep, "label", "keep-me")
     (tmp_path / "raw").mkdir()
-    real = os.replace
-
-    def replace(src, dst):
-        if str(dst).endswith("label.parquet"):
-            raise OSError(28, "No space left on device", str(dst))
-        return real(src, dst)
-
-    monkeypatch.setattr(os, "replace", replace)
-    with pytest.raises(OSError):
-        idx.rebuild(tmp_path / "raw")
-    monkeypatch.setattr(os, "replace", real)
-    assert [r["value"] for r in idx.rows("label")] == ["keep-me"]
+    live = idx.rows("label")[0]
+    idx._write("label_dropped", [{**live, "dropped_ns": 1, "reason": "an earlier rebuild"}])  # an index left so
     idx.rebuild(tmp_path / "raw")
     assert idx.rows("label") == [] and [r["value"] for r in idx.rows("label_dropped")] == ["keep-me"]
