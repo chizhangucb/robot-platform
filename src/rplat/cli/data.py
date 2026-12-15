@@ -188,9 +188,12 @@ def register(app: typer.Typer) -> None:
         """Allow episodes to be exported as FORMAT, or with --withdraw take that back. Decided like a licence
         (ADR 0016): only an Admin of the episode's workspace, signed in, or with nobody signed in on a plain local
         home its local owner, in the local workspace only. Who and when is recorded and shows in `rplat data audit`
-        and `rplat data lineage`. A grant is refused for an episode with no clear licence. All or nothing. A
-        revision made before a grant keeps its own copy of the episodes: revise again to export it. Exit 1 when
-        refused (the reason is named), 2 on a bad input."""
+        and `rplat data lineage`. A grant is refused when the export would refuse the episode's rights (a missing
+        or unknown licence, no_export or no_export:FORMAT). All or nothing. A revision reads the meta store's one
+        copy of each episode, written by the latest `rplat data revise` that holds it: a revision whose copy was
+        written before a grant exports once `rplat data revise` runs again with those episodes (the command names
+        such revisions). A withdrawal refuses the next export of every revision. Exit 1 when refused (the reason
+        is named), 2 on a bad input."""
         from rplat.data.export import FORMATS
         from rplat.data.index import RightsRefused
 
@@ -210,19 +213,19 @@ def register(app: typer.Typer) -> None:
             typer.echo(f"error: {e.args[0]}", err=True)
             raise typer.Exit(2) from None
         from rplat.api.local_owner import LOCAL_SUBJECT_PREFIX
-        from rplat.schema import Episode, Member
+        from rplat.schema import Member
 
         rec = meta.try_get(Member, by)
         local = rec is not None and (rec.login_subject or "").startswith(LOCAL_SUBJECT_PREFIX)
         action = "withdrawn" if withdraw else "allowed"
-        # a revision mirrored its own copy of each episode into the meta store, and every copy must allow the format
-        stale = [] if withdraw else [i for i in done if (c := meta.try_get(Episode, i)) is not None
-                                     and fmt not in c.allowed_exports]
+        stale, revs = ([], []) if withdraw else _held_without(meta, {e.workspace_id for e in eps}, done, fmt)
         emit({"format": fmt, "action": action, "member_id": by, "local_owner": local, "episodes": done,
-              "revise_again": stale}, wants_json(ctx, as_json),
+              "revise_again": stale, "revisions": revs}, wants_json(ctx, as_json),
              f"{fmt} export {action} for {len(done)} episode(s) by {by}" + (" (the local owner)" if local else "")
-             + (f"\n{len(stale)} episode(s) are in a revision made before this, which keeps its own copy without "
-                f"{fmt}: run `rplat data revise` again and export the new revision" if stale else ""))
+             + (f"\n{len(stale)} episode(s) are in revision(s) {', '.join(revs)} through a meta store copy written "
+                f"before this grant, without {fmt}: exporting those stays refused until `rplat data revise` runs "
+                "again with these episodes. Revisions share one copy per episode, so once it is rewritten the "
+                "older revisions export too" if stale else ""))
 
     _register_datasets(grp)
     app.add_typer(grp, name="data")
@@ -230,6 +233,34 @@ def register(app: typer.Typer) -> None:
 
 class _Refused(Exception):
     pass
+
+
+def _held_without(meta, workspaces, granted, fmt) -> tuple[list[str], list[str]]:
+    """``(episodes, revisions)``: the granted episodes some revision holds through a meta store copy (the episode's
+    own or one derived from it) that does not list ``fmt``, and those revisions. The meta store keeps one copy per
+    episode, written by the latest revise that holds it; a copy no revision holds (a capture's) is no revision."""
+    from rplat.schema import DatasetRevision, Episode
+
+    want, eps, revs = set(granted), set(), []
+    for ws in sorted(workspaces):
+        for rev in sorted(meta.find(DatasetRevision, workspace_id=ws), key=lambda r: r.id):
+            hit = False
+            for eid in rev.episode_ids:
+                chain, cur, seen = [], eid, set()
+                while cur is not None and cur not in seen:  # down the copies to the captured episode
+                    seen.add(cur)
+                    c = meta.try_get(Episode, cur)
+                    if c is None:
+                        break
+                    chain.append(c)
+                    cur = c.derived_from
+                mine = want & {c.id for c in chain}
+                if mine and any(fmt not in c.allowed_exports for c in chain):
+                    eps |= mine
+                    hit = True
+            if hit:
+                revs.append(rev.id)
+    return [i for i in granted if i in eps], revs
 
 
 def _check_decider(meta, eps, member) -> None:

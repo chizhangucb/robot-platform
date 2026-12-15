@@ -75,7 +75,8 @@ def test_the_cli_alone_allows_an_export_and_records_who_and_when(home, tmp_path)
     (owner,) = owners(world.platform.meta)
     d = json.loads(out)
     assert d == {"format": "lerobot", "action": "allowed", "member_id": owner.id, "local_owner": True,
-                 "episodes": [eid], "revise_again": [eid]}  # the revision made before keeps its own copy
+                 "episodes": [eid], "revise_again": [eid], "revisions": d["revisions"]}  # the revisions made before
+    assert len(d["revisions"]) == 2  # the recipe's select revision and its curate step
     (row,) = export_rows(world, eid)
     assert row["key"] == "allowed_export" and row["value"] == "lerobot" and row["member_id"] == owner.id
     assert isinstance(row["time_ns"], int) and row["time_ns"] > 0
@@ -93,9 +94,9 @@ def test_the_grant_says_when_an_older_revision_must_be_revised_again(home, tmp_p
     assert code == 0 and "revise" not in out, out  # no revision yet: nothing to say
     old = world.revise([{"step": "curate"}]).revision
     code, out = run("data", "allow-export", eid, "lerobot")
-    assert code == 0 and "run `rplat data revise` again" in out, out
+    assert code == 0 and "until `rplat data revise` runs again" in out, out
     code, out = run("export", "lerobot", old.id, "--out", str(tmp_path / "old"), "--raw-dir", str(home))
-    assert code == 1 and "does not allow a lerobot export in the meta" in out and "then revise again" in out, out
+    assert code == 1 and "does not allow a lerobot export in the meta" in out and "then run rplat data revise again" in out, out
 
 
 def test_a_session_id_allows_every_episode_of_it(home):
@@ -308,7 +309,7 @@ def test_an_unknown_licence_refuses_the_grant_for_every_target(home, tmp_path):
     blocked = local_import(world, tmp_path)[0]
     before = len(world.index.rows("label"))
     code, out = run("data", "allow-export", clear, blocked, "lerobot")
-    assert code == 1 and "refused" in out and blocked in out and "no clear licence" in out, out
+    assert code == 1 and "refused" in out and blocked in out and "rights are unknown (license_unknown" in out, out
     assert len(world.index.rows("label")) == before
     assert world.platform.meta.find(Event, type=EXPORT_DECIDED) == []
 
@@ -404,5 +405,153 @@ def test_a_licence_that_turns_unknown_after_the_cli_checks_still_refuses_the_gra
 
     monkeypatch.setattr(cli, "_check_decider", check_then_change)
     code, out = run("data", "allow-export", eid, "lerobot")
-    assert code == 1 and "no clear licence" in out, out
+    assert code == 1 and "rights are unknown" in out, out
     assert export_rows(world, eid) == [] and world.platform.meta.find(Event, type=EXPORT_DECIDED) == []
+
+
+# ---------------------------------------------------------------- round 1 review findings
+
+
+def _grant_revise_withdraw(home):
+    world, (eid,) = captured(home)
+    assert run("data", "allow-export", eid, "lerobot")[0] == 0
+    world.ds.refresh()
+    rev = world.revise([{"step": "curate"}]).revision  # its meta copy lists lerobot
+    return world, eid, rev
+
+
+def test_r1_1_a_withdrawal_holds_when_the_export_reads_an_empty_index(home, tmp_path):
+    """Codex P1: the withdrawal was read from the index alone, and ``--index`` can point anywhere. The meta store's
+    ``export_decided`` record is the durable one, so it refuses whatever index the export reads."""
+    world, eid, rev = _grant_revise_withdraw(home)
+    assert run("data", "allow-export", "--withdraw", eid, "lerobot")[0] == 0
+    (tmp_path / "empty-index").mkdir()
+    code, out = run("export", "lerobot", rev.id, "--out", str(tmp_path / "out"), "--raw-dir", str(home),
+                    "--index", str(tmp_path / "empty-index"))
+    assert code == 1 and eid in out and "withdrawn" in out and "meta store" in out, out
+    assert not (tmp_path / "out").exists()
+
+
+def test_r1_1_a_withdrawal_holds_when_the_export_reads_an_index_copied_before_it(home, tmp_path):
+    import shutil
+
+    world, eid, rev = _grant_revise_withdraw(home)
+    shutil.copytree(world.index.root, tmp_path / "old-index")  # still says allowed
+    assert run("data", "allow-export", "--withdraw", eid, "lerobot")[0] == 0
+    code, out = run("export", "lerobot", rev.id, "--out", str(tmp_path / "out"), "--raw-dir", str(home),
+                    "--index", str(tmp_path / "old-index"))
+    assert code == 1 and "withdrawn" in out and not (tmp_path / "out").exists(), out
+
+
+def test_r1_1_a_grant_after_a_recorded_withdrawal_with_no_row_still_stands(home, monkeypatch):
+    """A withdrawal record left in the meta store with no row (a stopped run) now refuses exports, so a later grant
+    must be timed after it, or the command would report an allowed export that does not stand."""
+    import time as clock
+
+    from rplat.data.index import export_decision_event
+
+    world, (eid,) = captured(home)
+    (owner,) = owners(world.platform.meta)
+    world.platform.meta.put(export_decision_event(LOCAL, eid, "lerobot", False, owner.id, 500))  # no label row
+    world.ds.refresh()
+    assert not export_decision(world.ds, eid, "lerobot")["allowed"]
+    monkeypatch.setattr(clock, "time_ns", lambda: 400)  # the clock reads behind that record
+    code, out = run("data", "allow-export", eid, "lerobot")
+    assert code == 0, out
+    (row,) = export_rows(world, eid)
+    assert row["time_ns"] == 501
+    with pytest.raises(ValueError, match="not later than"):
+        world.index.decide_export([eid], "rlds", allow=True, time_ns=500)
+
+
+def test_r1_1_an_export_decision_record_that_does_not_check_out_refuses_by_name(home):
+    world, (eid,) = captured(home)
+    assert run("data", "allow-export", eid, "lerobot")[0] == 0
+    forged = derived_id("ev", "forged")  # an id its content does not derive: no record decide_export wrote
+    world.platform.meta.put(Event(id=forged, workspace_id=LOCAL, type=EXPORT_DECIDED, episode_id=eid,
+                                  data={"episode_id": eid, "format": "lerobot", "action": "allowed"}))
+    world.ds.refresh()
+    d = export_decision(world.ds, eid, "lerobot")
+    assert not d["allowed"] and forged in d["reason"], d
+
+
+def _set_rights(world, eid, **rights):
+    """Rights written straight onto the index's episode row, as an import or a rebuild could leave them."""
+    from rplat.schema import Episode
+
+    with world.index._locked():
+        snap = world.index.snapshot(("episode",))
+        for row in snap["episode"]:
+            if row["episode_id"] == eid:
+                ep = Episode.model_validate_json(row["record_json"])
+                row["record_json"] = ep.model_copy(update={"rights": ep.rights.model_copy(update=rights)}).model_dump_json()
+        world.index._commit({"episode": snap["episode"]})
+
+
+@pytest.mark.parametrize(("rights", "fmt", "why"), [
+    ({"restrictions": ("no_export",)}, "rlds", "rights restrict exports (no_export)"),
+    ({"restrictions": ("no_export:lerobot",)}, "lerobot", "rights restrict exports (no_export:lerobot)"),
+    ({"provenance": "unknown"}, "lerobot", "rights are unknown (provenance is 'unknown')"),
+])
+def test_r1_2_a_grant_is_refused_by_the_exporters_own_rights_rule(home, rights, fmt, why):
+    world, (eid,) = captured(home)
+    _set_rights(world, eid, **rights)
+    code, out = run("data", "allow-export", eid, fmt)
+    assert code == 1 and "refused" in out and eid in out and why in out, out
+    assert export_rows(world, eid) == [] and world.platform.meta.find(Event, type=EXPORT_DECIDED) == []
+    from rplat.data.rights import export_rights_problem
+
+    assert export_rights_problem(world.index.episode(eid), fmt) == why  # the export's own rule, word for word
+
+
+def test_r1_2_a_restriction_on_one_format_leaves_the_others(home):
+    world, (eid,) = captured(home)
+    _set_rights(world, eid, restrictions=("no_export:rlds",))
+    assert run("data", "allow-export", eid, "lerobot")[0] == 0
+    assert run("data", "allow-export", eid, "rlds")[0] == 1
+
+
+def test_r1_2_a_grant_on_a_capture_with_no_licence_is_refused_and_a_later_licence_turns_nothing_on(home, tmp_path):
+    """Live lane: every `rplat run` capture has no licence. The grant said allowed, the export refused, and a later
+    `rplat data license` switched the earlier grant on with no export decision."""
+    world = World(home)
+    world.ws = LOCAL
+    (eid,) = world.add(pattern_specs(1), name="s0")
+    assert world.index.episode(eid).rights.license is None
+    code, out = run("data", "allow-export", eid, "lerobot")
+    assert code == 1 and "rights are unknown (license is None)" in out and "rplat data license" in out, out
+    assert export_rows(world, eid) == [] and world.platform.meta.find(Event, type=EXPORT_DECIDED) == []
+    assert run("data", "license", eid, "internal")[0] == 0
+    world.ds.refresh()
+    assert "lerobot" not in world.index.episode(eid).allowed_exports
+    code, out = export(world, tmp_path, "o")
+    assert code == 1 and "does not allow a lerobot export" in out, out
+
+
+def test_r1_3_no_revise_hint_when_no_revision_holds_the_episodes(home):
+    """`rplat run` puts each captured episode into the meta store before any revision exists: that copy is no
+    revision, so there is nothing to revise again."""
+    world, (eid,) = captured(home)
+    world.ds.mirror([world.index.episode(eid)])  # what a capture leaves
+    code, out = run("--json", "data", "allow-export", eid, "lerobot")
+    assert code == 0 and json.loads(out)["revise_again"] == [], out
+    code, out = run("data", "allow-export", eid, "rlds")
+    assert code == 0 and "revise" not in out, out
+
+
+def test_r1_3_the_hint_says_a_new_revise_reaches_older_revisions_too(home, tmp_path):
+    """Revisions share the meta store's one copy of each episode, which the latest revise writes: after the grant,
+    one new revise lets the older revision export too. The hint says that, and names the revision."""
+    world, (eid,) = captured(home)
+    old = world.revise([{"step": "curate"}]).revision
+    code, out = run("--json", "data", "allow-export", eid, "lerobot")
+    assert code == 0 and json.loads(out)["revise_again"] == [eid] and old.id in json.loads(out)["revisions"], out
+    code, out = run("data", "allow-export", eid, "lerobot")
+    assert code == 0 and old.id in out and "keeps its own copy" not in out, out
+    assert "older revisions" in out, out
+    code, out = run("export", "lerobot", old.id, "--out", str(tmp_path / "o1"), "--raw-dir", str(home))
+    assert code == 1 and "then run rplat data revise" in out, out
+    world.ds.refresh()
+    world.revise([{"step": "curate"}])
+    code, out = run("export", "lerobot", old.id, "--out", str(tmp_path / "o2"), "--raw-dir", str(home))
+    assert code == 0, out  # what the hint said

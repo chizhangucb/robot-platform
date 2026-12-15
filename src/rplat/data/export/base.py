@@ -16,7 +16,8 @@ Rules, all fail closed:
   every version of it and of each source it was derived from lists the format in ``allowed_exports`` (empty means
   none), its rights are not unknown, and no restriction forbids exports (``no_export`` or ``no_export:<format>``).
   B12's ``license_unknown`` and ``license_conflict`` marks (ADR 0016) mean unknown, named, whatever licence sits
-  beside them.
+  beside them. A withdrawal (``rplat data allow-export --withdraw``) refuses too, read from the index's label rows
+  and from the meta store's ``export_decided`` records, so it holds whatever index the export reads (CHI-1017).
 - The allowed-exports decision is read again before each episode is read, and every refusal that lands while the
   job runs (a flag, a held-out lock, a rights change, a changed revision) discards the whole export.
 - The output appears in one rename: it is written beside its target and moved into place when complete, and its
@@ -71,6 +72,8 @@ from typing import Any
 import numpy as np
 
 from rplat.data.loader import TrainingView, stated_hz, training_view
+from rplat.data.index import export_withdrawal_problem
+from rplat.data.rights import export_rights_problem
 from rplat.data.revision import (
     Datasets,
     RevisionRefused,
@@ -91,8 +94,6 @@ CANCELLED_EVENT = "dataset_export_cancelled"
 #: An export that had to be retracted but is still readable at its path (the rename out of place failed).
 RETRACTION_FAILED = "dataset_export_retraction_failed"
 RETRACTING = ".retracting-"
-#: Rights values that mean nobody decided: not exportable.
-UNKNOWN = frozenset({"unknown", "unspecified", "undecided"})
 #: The takeover phases (glossary): a frame is an intervention only when it sits in one. Autonomous frames are not,
 #: whoever drove them, and pause, sync, blend and rewind frames never reach a view.
 TAKEOVER_PHASES = frozenset({"takeover_start", "correcting", "handback"})
@@ -131,26 +132,6 @@ def _versions(ds: Datasets, episode_id: str) -> list[tuple[str, Episode]]:
     if not found:
         raise KeyError(f"no episode {episode_id} in the index or the meta store")
     return found
-
-
-def _rights_problem(e: Episode, fmt: str) -> str | None:
-    from rplat.data.rights import marks_problem
-
-    marked = marks_problem(e)
-    if marked:
-        return marked
-    r = e.rights
-    lic = r.license
-    if lic is None or not lic.strip() or lic.strip().lower() in UNKNOWN:
-        return f"rights are unknown (license is {lic!r})"
-    for name in ("provenance", "owner", "consent"):
-        v = getattr(r, name)
-        if isinstance(v, str) and v.strip().lower() in UNKNOWN:
-            return f"rights are unknown ({name} is {v!r})"
-    for res in r.restrictions:
-        if res in ("no_export", f"no_export:{fmt}"):
-            return f"rights restrict exports ({res})"
-    return None
 
 
 def _rights_of(e: Episode) -> dict[str, Any]:
@@ -195,10 +176,12 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
         seen.add(cur)
         # the captured episode is named by ``who`` already: say "its source" only for one in between
         where = "" if cur == episode_id or cur == root else f" (its source {cur})"
-        if reason is None and ds.index is not None and fmt in ds.index.withdrawn_formats(cur):
-            # read from the label rows alone: a withdrawal holds even when the index lost the episode's own row
+        withdrawn = export_withdrawal_problem(ds.index, ds.meta, cur, fmt) if reason is None else None
+        if withdrawn:
+            # read from the label rows and the meta store's records alone: a withdrawal holds when the index lost the
+            # episode's own row, and whatever index the export was pointed at
             who = who or _who(ds, episode_id)
-            reason = f"{who}{where}: its {fmt} export was withdrawn in the index (rplat data allow-export --withdraw)"
+            reason = f"{who}{where}: {withdrawn}"
         try:
             versions = _versions(ds, cur)
         except KeyError as e:
@@ -215,12 +198,12 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
             if reason is None and fmt not in e.allowed_exports:
                 who = who or _who(ds, episode_id)
                 how = ("a workspace admin allows one with rplat data allow-export" if store == "index" else
-                       "this copy keeps what was allowed when the revision was made: allow it with rplat data "
-                       "allow-export, then revise again")
+                       "this copy keeps what was allowed when the latest rplat data revise that holds the episode "
+                       "ran: allow it with rplat data allow-export, then run rplat data revise again")
                 reason = (f"{who}{where} does not allow a {fmt} export in the {store} "
                           f"(allowed exports: {sorted(e.allowed_exports) or 'none'}; {how})")
             if reason is None:
-                why = _rights_problem(e, fmt)
+                why = export_rights_problem(e, fmt)
                 if why:
                     who = who or _who(ds, episode_id)
                     reason = f"{who}{where}: {why} in the {store}"
