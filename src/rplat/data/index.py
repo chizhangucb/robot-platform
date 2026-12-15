@@ -235,7 +235,8 @@ def _stated_text(value: Any, what: str, episode_id: str) -> str:
     (``unknown_word``: ``UNKNOWN``, ``Un specified``, a wide or look-alike ``unknown``), the same key the export reads
     with. Whether a licence is clear is the export's (``rights``)."""
     if not isinstance(value, str) or not value.strip() or unknown_word(value):
-        raise SessionError(f"episode {episode_id}: {what} must be non-blank text, got {value!r}")
+        raise SessionError(f"episode {episode_id}: {what} must be non-blank text that is not unknown, unspecified "
+                           f"or undecided in any spelling, got {value!r}")
     return value.strip()
 
 
