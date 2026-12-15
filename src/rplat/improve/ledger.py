@@ -241,8 +241,8 @@ class Estimate:
 
 class Approver(Protocol):
     """Who says yes to a job above the threshold. ``approve`` writes the ``spend_approved`` event or raises
-    ``ApprovalRefused``. ``SignedInApprover`` is the only one today; B12's local owner of a plain home plugs in
-    here."""
+    ``ApprovalRefused``. ``SignedInApprover`` is the only one today. B12's local owner of a plain home
+    (``rplat.api.local_owner``, merged for rights decisions) would plug in here, if it is to approve spend."""
 
     def approve(self, meta: Any, request: Any) -> Any: ...
 
@@ -256,7 +256,7 @@ class NoSignedInMember:
 
     def approve(self, meta: Any, request: Any) -> Any:
         raise ApprovalRefused("no_signed_in_member", f"{self.why}: a yes above the ask threshold needs a person "
-                              "signed in (rplat login). A local owner for a plain home is not built yet (B12)")
+                              "signed in (rplat login). B12's local owner decides rights, and is not a spend approver here yet")
 
 
 class SignedInApprover:
