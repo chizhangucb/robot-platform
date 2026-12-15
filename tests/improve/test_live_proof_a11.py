@@ -13,7 +13,8 @@ On one fresh home, through the ``rplat`` commands (in process, so the fake login
    the restore.
 4. Spend: cap 20.00, ask above 5.00. A job quoted at 7.50 (a labelled test price: the job runs on this machine for
    free) is blocked; an agent key's ``rplat ledger approve`` is refused; a signed-in person's is recorded; the job
-   then runs. A job quoted at 20.01 is approved by the person and still refused: it would pass the cap.
+   then runs; a second yes to the same request does not run it again. A job quoted at 20.01 is refused before anyone
+   is asked: it would pass the cap.
 5. ``rplat advise`` on three canned A08 comparisons: continue, climb, stop. ``rplat ledger`` at the end.
 
 Every timing has the load average next to it."""
@@ -177,12 +178,16 @@ def test_a11_live_proof(tmp_path, monkeypatch):
     log.append(f"queue: 7.50 USD job with the yes -> {res.status}, estimate {res.estimate.id} "
                f"{res.estimate.amount}, actual {res.actual.amount}\n")
     assert res.status == "succeeded"
-    req2 = blocked("20.01")
-    cli("ledger", "approve", req2)
-    with pytest.raises(JobRefused, match="would pass the cap") as e:
+    with pytest.raises(JobRefused, match="would pass the cap") as e:  # refused before anyone is asked
         submit(p, cfg, revision_id=revision, member_id=member, workspace_id=WS, policy=policy,
-               quote=quote("20.01"), request_id=req2)
-    log.append(f"queue: 20.01 USD job, approved -> refused: {e.value}\n")
+               quote=quote("20.01"))
+    log.append(f"queue: 20.01 USD job -> refused before any request: {e.value}\n")
+    approved_again = cli("ledger", "approve", req)  # a second yes to a used request
+    with pytest.raises(JobRefused, match="already used by a job") as e:
+        submit(p, cfg, revision_id=revision, member_id=member, workspace_id=WS, policy=policy, quote=quote("7.50"),
+               request_id=req)
+    log.append(f"queue: 7.50 USD job again on the used request after a second yes ({approved_again.exit_code}) "
+               f"-> refused: {e.value}\n")
     monkeypatch.delenv("RPLAT_TOKEN")
 
     # 5. the advisor on three canned comparisons, and the ledger
