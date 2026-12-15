@@ -12,7 +12,8 @@ What it stands in for, so the B14 job runner can be proven without an account or
 - **Failures on demand** (capability ``fault_injection``): ``fail_next`` (the next job fails before it starts),
   ``drop_next`` (the next job's instance is lost mid-run, after some seconds or some checkpoint files: its disk is
   gone and ``dropped`` says so), ``leak_next`` (the next job's instance keeps billing after its job ends; with
-  ``terminate_works=False`` a terminate does nothing either, as a provider that ignores the call).
+  ``terminate_works=False`` a terminate does nothing either, as a provider that ignores the call; with
+  ``ignored_terminates=n`` only the first ``n`` terminates do nothing).
 - **The owner.** Job processes are run by ``LocalCompute``, so they die with the process that submitted them. The
   instance does not: if that process dies mid-job, the books still say the instance bills. That is a leftover, and
   B14's sweep finds it.
@@ -92,7 +93,7 @@ class FakeCloud(Compute):
         self._lock = threading.RLock()
         self._fail_next: str | None = None
         self._drop_next: tuple[float | None, int | None, str] | None = None
-        self._leak_next: bool | None = None  # None: no leak; else whether terminate works on it
+        self._leak_next: tuple[bool, int] | None = None  # None: no leak; else (terminate works, terminates ignored)
 
     @classmethod
     @contextlib.contextmanager
@@ -189,7 +190,8 @@ class FakeCloud(Compute):
             books["instances"][iid] = {
                 "id": iid, "job_id": jid, "state": "running", "started_at": time.time(), "stopped_at": None,
                 "usd_per_hour": self.usd_per_hour, "cap_s": cap_s, "owner_pid": os.getpid(), "reason": "",
-                "clamp": leak is None, "terminate_works": True if leak is None else leak, "disk": True}
+                "clamp": leak is None, "terminate_works": True if leak is None else leak[0],
+                "ignored_terminates": 0 if leak is None else leak[1], "disk": True}
         try:
             if resume_from is not None:
                 copy_checkpoints(Path(resume_from), ckpt)
@@ -324,11 +326,13 @@ class FakeCloud(Compute):
         with self._lock:
             self._drop_next = (after_s, after_checkpoints, reason)
 
-    def leak_next(self, *, terminate_works: bool = True) -> None:
+    def leak_next(self, *, terminate_works: bool = True, ignored_terminates: int = 0) -> None:
         """The next job's instance keeps billing after its job ends. ``terminate_works=False``: terminating it does
-        nothing either."""
+        nothing either; ``ignored_terminates=n``: the first ``n`` terminates do nothing, later ones work."""
+        if isinstance(ignored_terminates, bool) or not isinstance(ignored_terminates, int) or ignored_terminates < 0:
+            raise ValueError(f"ignored_terminates must be a whole number >= 0, got {ignored_terminates!r}")
         with self._lock:
-            self._leak_next = bool(terminate_works)
+            self._leak_next = (bool(terminate_works), ignored_terminates)
 
     # ------------------------------------------------------------ tracking (rplat.adapters.compute._paid)
 
@@ -347,6 +351,9 @@ class FakeCloud(Compute):
             if inst is None:
                 raise KeyError(f"no instance {resource_id!r}")
             if not inst["terminate_works"]:
+                return
+            if inst.get("ignored_terminates", 0) > 0:
+                inst["ignored_terminates"] -= 1
                 return
             self._stop(books, resource_id, reason="terminated", wipe=True)
 

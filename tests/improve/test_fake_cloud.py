@@ -104,6 +104,21 @@ def test_a_provider_that_ignores_terminate(tmp_path):
         fc.terminate("i-nope")
 
 
+def test_a_provider_that_ignores_only_the_first_terminate(tmp_path):
+    fc = cloud(tmp_path)
+    fc.leak_next(ignored_terminates=1)
+    jid = fc.submit(job())
+    fc.wait(jid, timeout=10)
+    (r,) = fc.resources()
+    fc.terminate(r.id)
+    assert fc.resources()[0].billing
+    fc.terminate(r.id)
+    assert not fc.resources()[0].billing
+    for bad in (-1, 1.5, True, "1"):
+        with pytest.raises(ValueError, match="ignored_terminates"):
+            fc.leak_next(ignored_terminates=bad)
+
+
 def test_the_books_that_do_not_read_are_refused(tmp_path):
     fc = cloud(tmp_path)
     (fc.root / "provider.json").write_text("{not json")

@@ -103,7 +103,7 @@ def _injector(drop_after_checkpoints: int | None, drop_after_s: float | None, le
             adapter.drop_next(after_s=drop_after_s, after_checkpoints=drop_after_checkpoints,
                               reason="injected from the command line")
         if leak:
-            adapter.leak_next(terminate_works=False)
+            adapter.leak_next(ignored_terminates=1)
     return inject
 
 
@@ -149,7 +149,7 @@ def register(app: typer.Typer) -> None:
                 inject_drop_after_s: float = typer.Option(None, "--inject-drop-after-s",
                                                           help="Fault injection: lose attempt 1's machine after S s."),
                 inject_leak: bool = typer.Option(False, "--inject-leak", help="Fault injection: attempt 1's machine "
-                                                 "keeps billing and ignores terminate."),
+                                                 "keeps billing and ignores the runner's terminate; a sweep stops it."),
                 workspace: str = WorkspaceOption, settings: Path = SpendOption,
                 compute_settings: Path = ComputeOption, teardown_s: float = TeardownOption,
                 as_json: bool = JsonOption) -> None:

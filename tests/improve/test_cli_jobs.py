@@ -49,8 +49,11 @@ def test_a_leftover_is_shown_and_blocks_until_swept(cli):
     out = cli("jobs", "list", code=1).stdout
     assert "LEFTOVER" in out
     cli(*train(), code=2)  # a new paid run is refused while it bills
-    # the provider ignores the terminate: still billing, exit 1
-    cli("jobs", "sweep", "--terminate", "--teardown-s", "1", code=1)
+    # the provider ignored the runner's terminate; the sweep's works, and the actual is recorded
+    out = cli("jobs", "sweep", "--terminate", "--teardown-s", "2").stdout
+    assert "terminated ['i-" in out and "actuals recorded ['cost_" in out
+    assert "nothing" in cli("jobs", "list").stdout.split("still running:")[-1]
+    cli(*train())  # and paid runs go again
 
 
 def test_targets_and_refusals(cli):
