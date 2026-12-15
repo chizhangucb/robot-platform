@@ -30,6 +30,7 @@ from typing import Any
 
 import yaml
 
+from rplat import yamlfile
 from rplat.improve.ladder import Rung, UnknownRung, rung
 
 KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
@@ -75,7 +76,7 @@ class RecipeConfig:
     @classmethod
     def load(cls, path: str | Path) -> "RecipeConfig":
         try:
-            d = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+            d = yamlfile.load(Path(path).read_text(encoding="utf-8"))
         except (OSError, UnicodeError, yaml.YAMLError) as e:
             raise RecipeRefused(f"{path}: cannot read the recipe: {' '.join(str(e).split())}") from None
         try:

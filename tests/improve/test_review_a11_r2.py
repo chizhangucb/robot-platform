@@ -181,7 +181,7 @@ def test_any_recorded_regression_is_bad_whatever_a_later_verdict_says(abc, monke
     assert any("never clears" in r for r in lenient.reasons)
     h = history(meta, ws, sta.id)
     assert h.verdict(rc.id) is True and not h.is_good(2) and rc.checkpoint_id in h.regressed_checkpoints()
-    with pytest.raises(PromotionRefused, match="regressed and the last good one could not be restored"):
+    with pytest.raises(PromotionRefused, match="no restore of it is recorded"):
         station_default(meta, ws, sta.id)
     monkeypatch.setattr(mod, "_restore", real)
     res = check_regression(_Platform(meta), member_id=new_id("mem"), workspace_id=ws, rule=RULE, wiring=_Wiring(),
@@ -197,7 +197,7 @@ def test_a_pass_appended_after_a_regression_never_clears_it(abc):
     assert ev.data["regressed"] is None
     h = history(meta, ws, sta.id)
     assert h.verdict(rc.id) is True and not h.is_good(2)
-    with pytest.raises(PromotionRefused, match="could not be restored"):
+    with pytest.raises(PromotionRefused, match="no restore of it is recorded"):
         station_default(meta, ws, sta.id)
 
 

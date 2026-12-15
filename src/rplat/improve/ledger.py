@@ -29,7 +29,9 @@ Data shape:
   given by a signed-in person whose role holds ``train:run`` in the workspace (``rplat.api.auth.Access``, read fresh).
   An agent key never gives it; neither does a setting, a flag or an environment variable: the only way to write one
   is ``approve`` with a login token. The approval names the request and the exact amount, is checked again when the
-  job is admitted (the member still a live person holding the role), and is used once. With no login configured, or
+  job is admitted (the member still a live person holding the role), and is used once. A request a job already
+  used takes no further yes (``request_used``): the ledger is read and the approval written in one step, so a yes
+  racing the job that uses the request is refused, never recorded. With no login configured, or
   no one signed in, approval is refused by name (``no_signed_in_member``); a local owner for a plain home is the
   ``Approver`` seam (B12).
 """
@@ -44,6 +46,8 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import yaml
+
+from rplat import yamlfile
 
 CONFIG_FILE = "improve.yaml"
 CONFIG_SECTIONS = frozenset({"spend", "regression"})
@@ -79,7 +83,9 @@ class ApprovalNeeded(SpendRefused):
 
 class ApprovalRefused(PermissionError):
     """An approval that was not given. ``code`` names why: ``no_signed_in_member``, ``not_signed_in``,
-    ``agent_cannot_approve``, ``missing_role``, ``not_a_member``, ``no_such_request``."""
+    ``agent_cannot_approve``, ``missing_role``, ``not_a_member``, ``no_such_request``, ``request_used`` (a job
+    already used the request), ``ledger_unreadable`` (the ledger does not check out, so whether it was used is
+    unknown), ``ledger_busy`` (the ledger moved on every try, so the yes was not written)."""
 
     def __init__(self, code: str, message: str):
         self.code = code
@@ -141,7 +147,7 @@ def read_config(path: str | Path) -> dict[str, Any] | None:
     if not p.exists():
         return None
     try:
-        d = yaml.safe_load(p.read_text(encoding="utf-8"))
+        d = yamlfile.load(p.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError) as e:
         raise ValueError(f"{p}: cannot read the improve settings: {' '.join(str(e).split())}") from None
     d = {} if d is None else d
@@ -258,11 +264,12 @@ class Estimate:
 
 
 class Approver(Protocol):
-    """Who says yes to a job above the threshold. ``approve`` writes the ``spend_approved`` event or raises
-    ``ApprovalRefused``. ``SignedInApprover`` is the only one today. B12's local owner of a plain home
-    (``rplat.api.local_owner``, merged for rights decisions) would plug in here, if it is to approve spend."""
+    """Who says yes to a job above the threshold. ``approval`` gives the ``spend_approved`` event, unsaved, or raises
+    ``ApprovalRefused``; ``approve`` (the module function) writes it under the ledger's lock. ``SignedInApprover``
+    is the only one today. B12's local owner of a plain home (``rplat.api.local_owner``, merged for rights
+    decisions) would plug in here, if it is to approve spend."""
 
-    def approve(self, meta: Any, request: Any) -> Any: ...
+    def approval(self, meta: Any, request: Any) -> Any: ...
 
 
 class NoSignedInMember:
@@ -272,7 +279,7 @@ class NoSignedInMember:
     def __init__(self, why: str = "no login is configured and nobody is signed in"):
         self.why = why
 
-    def approve(self, meta: Any, request: Any) -> Any:
+    def approval(self, meta: Any, request: Any) -> Any:
         raise ApprovalRefused("no_signed_in_member", f"{self.why}: a yes above the ask threshold needs a person "
                               "signed in (rplat login). B12's local owner decides rights, and is not a spend approver here yet")
 
@@ -284,13 +291,13 @@ class SignedInApprover:
     def __init__(self, access: Any, token: str | None):
         self.access, self.token = access, token
 
-    def approve(self, meta: Any, request: Any) -> Any:
+    def approval(self, meta: Any, request: Any) -> Any:
         from rplat.api.auth import Forbidden, NotFound
         from rplat.schema import Event
         from rplat.slots.base import AuthError
 
         if self.access is None:
-            return NoSignedInMember().approve(meta, request)
+            return NoSignedInMember().approval(meta, request)
         if not isinstance(self.token, str) or not self.token.strip():
             raise ApprovalRefused("not_signed_in", "nobody is signed in: run rplat login")
         try:
@@ -310,10 +317,9 @@ class SignedInApprover:
         if p.kind != "person":
             raise ApprovalRefused("agent_cannot_approve", "an agent key never approves spend: a person says yes")
         d = request.data
-        ev = Event(workspace_id=request.workspace_id, type=APPROVAL_EVENT, data={
+        return Event(workspace_id=request.workspace_id, type=APPROVAL_EVENT, data={
             "request_id": request.id, "amount": d["amount"], "currency": d["currency"], "member_id": p.member_id,
             "subject": p.subject, "roles": list(p.roles)})
-        return meta.put(ev)
 
 
 def approver_for(access: Any, token: str | None) -> Any:
@@ -335,14 +341,40 @@ def request_approval(meta: Any, workspace_id: str, estimate: Estimate, *, reques
 
 
 def approve(meta: Any, approver: Any, request_id: str, workspace_id: str) -> Any:
-    """A person's yes to request ``request_id``, written by ``approver``. Refused (``ApprovalRefused``) for an
-    unknown request or one in another workspace."""
+    """A person's yes to request ``request_id``, given by ``approver`` and written only if no job has used the
+    request: the ledger is read, checked and pinned in the same ``put_if_unmoved`` that writes the approval, so a job
+    admitted meanwhile makes it read again and refuse. Refused (``ApprovalRefused``) for an unknown request, one in
+    another workspace, one a job already used (``request_used``), or a ledger that does not check out."""
     from rplat.schema import Event
+    from rplat.store.integrity import StaleVersion
 
     req = meta.try_get(Event, request_id)
     if req is None or req.type != REQUEST_EVENT or req.workspace_id != workspace_id:
         raise ApprovalRefused("no_such_request", f"no spend approval request {request_id} in {workspace_id}")
-    return approver.approve(meta, req)
+    currency = req.data.get("currency")
+    ledger = Ledger(meta, workspace_id, SpendPolicy(None, None, currency if isinstance(currency, str) else ""))
+    def unused() -> Any:
+        try:
+            st = ledger.state()
+        except SpendRefused as e:
+            raise ApprovalRefused("ledger_unreadable", f"whether request {request_id} was already used cannot be "
+                                  f"read: {e}") from None
+        used = next((r for r in st.rows if r.request_id == request_id), None)
+        if used is not None:
+            raise ApprovalRefused("request_used", f"request {request_id} was already used by the job of ledger row "
+                                  f"{used.seq} ({used.entry.id}): a yes is for one job, and a new job asks again")
+        return st
+
+    for _ in range(_TRIES):
+        st = unused()
+        ev = approver.approval(meta, req)
+        try:
+            return meta.put_if_unmoved(ev, st.versions)
+        except StaleVersion:
+            continue
+    unused()  # read once more, so the refusal says what is true now (used, unreadable, or only busy)
+    raise ApprovalRefused("ledger_busy", f"the ledger moved on every one of {_TRIES} tries: request {request_id} "
+                          "is not approved; try again")
 
 
 def approvals_of(meta: Any, request: Any) -> list[Any]:
