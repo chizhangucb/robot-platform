@@ -92,14 +92,15 @@ def test_catchup_never_indexes_a_failed_file_whose_failure_event_also_failed(tmp
         m.setattr(SessionWriter, "action_commanded", fail_action)
         m.setattr(SessionWriter, "event", fail_marker)
         first = collect(p)
-    assert first.file_state == FILE_FAILED and SessionReader(first.path).sealed
+    # round 4 (Grok): a recording with a failed write is never sealed; it is left for recover_unsealed
+    assert first.file_state == FILE_FAILED and not SessionReader(first.path).sealed
     types = {e["type"] for e in SessionReader(first.path).events()}
     assert "record_failed" not in types and WHOLE not in types  # neither word made it to the file
     report: list[str] = []
     assert index_pending(p, report) == []
     assert not Index(p.home / "index").sessions()
-    assert report == [f"not indexed: sessions/{first.session_id}.mcap: no {WHOLE} event: the run that wrote it "
-                      "never said its recording was whole"]
+    assert report == [f"not indexed: sessions/{first.session_id}.mcap: not sealed (a run may still be writing it, "
+                      "or a crash left it)"]
 
 
 def test_catchup_skips_a_sealed_file_that_never_said_it_was_whole(tmp_path):

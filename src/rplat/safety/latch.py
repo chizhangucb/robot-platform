@@ -50,12 +50,21 @@ class StopLatch:
                 self.listener_errors.append(f"{type(err).__name__}: {err}")
 
     def set(self, reason: str, by: str = "system0") -> None:
+        tell = self._trip(reason, by)
+        if tell is not None:
+            tell()
+
+    def _trip(self, reason: str, by: str) -> Callable[[], None] | None:
+        """Set the latch and return the call that tells the listeners (None if it was set already). A signal
+        handler sets the latch this way and tells the listeners only once the write it interrupted is done
+        (``rplat.stop_signals``): a listener may write to that same file."""
         if self._set:
-            return
+            return None
         self._reason = self.last_reason = reason or "stop"
         self.trips += 1  # before _set: System 0 checks trips alone on the write path
         self._set = True
-        self._emit({"type": "stop_latch_set", "reason": self._reason, "by": by, "t_ns": self._clock_ns()})
+        e = {"type": "stop_latch_set", "reason": self._reason, "by": by, "t_ns": self._clock_ns()}
+        return lambda: self._emit(e)
 
     def clear(self, by: Identity) -> None:
         """A person clears the latch. Motion still needs a new start through the motion gate afterwards."""

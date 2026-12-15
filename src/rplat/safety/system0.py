@@ -10,6 +10,7 @@ from typing import Any, Callable, Iterator, Sequence
 
 import numpy as np
 
+from rplat import stop_signals
 from rplat.safety.latch import StopLatch
 from rplat.safety.limits import SafetyLimits
 from rplat.safety.stations import station_parts
@@ -133,6 +134,7 @@ class System0:
             self.latch = StopLatch(clock_ns=clock_ns)
         self.ledger = SPENT  # spent tokens, process wide: no System 0, station or forget_station can drop one
         self.latch.subscribe(self._event)
+        stop_signals.on_stop_signal(self._stop_signal)  # a stop signal latches at once, even mid write
         self.robot, self.teleop, self.line = robot, teleop, line
         self.limits = limits
         self.station_id, self.workspace_id, self.session_id = station_id, workspace_id, session_id
@@ -183,6 +185,11 @@ class System0:
     def _event(self, e: dict[str, Any]) -> None:
         self.events.append(e)
         self._user_event(e)
+
+    def _stop_signal(self, name: str) -> Callable[[], None] | None:
+        """A stop signal (Ctrl-C, SIGTERM) came while a write was held: set the latch now, from the handler. Only
+        the flag: the listeners (the session file's ``stop_latch`` event) are told once that write is done."""
+        return self.latch._trip(f"operator stop: {name}", "signal")
 
     # ------------------------------------------------------------ motion gate
 

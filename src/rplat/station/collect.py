@@ -439,7 +439,7 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
         out.stopped = out.stopped or "; ".join(ended.problems)
     if closed is not None and (closed.record_failure is not None or closed.abandoned):
         out.stopped = out.stopped or f"recording failed: {closed.record_failure}; abandoned calls {closed.abandoned}"
-    out.file_state = FILE_NOT_INDEXED if ended.indexable else FILE_FAILED if ended.sealed else FILE_UNSEALED
+    out.file_state = FILE_NOT_INDEXED if ended.indexable else FILE_FAILED if ended.failed else FILE_UNSEALED
     try:
         if ended.indexable:  # a failed or unsealed recording is never indexed or labelled
             index_session(platform, path)

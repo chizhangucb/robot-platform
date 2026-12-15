@@ -7,7 +7,8 @@ owns chunk boundaries, so a chunk that reaches the disk always carries the write
 crash left without a footer; the original is never touched.
 
 The station drives the writer from several threads, so every call takes one lock. Each write call also holds a
-Ctrl-C (SIGINT) until it is done, so an interrupt lands between writes, never inside one. A write that fails or is
+stop signal (Ctrl-C, SIGTERM) until it is done (``rplat.stop_signals``): the stop latch is set at once, from the
+handler, and only the interrupt waits, so it lands between writes, never inside one. A write that fails or is
 interrupted anyway marks the recording's ``problem``; a recording with a problem is never marked whole
 (``recording_complete``), and once it is marked whole the writer takes no more data.
 """
@@ -30,7 +31,8 @@ from pathlib import Path
 from typing import Any
 
 import rplat
-from rplat.adapters.mcap_io import FileWriter, RawFile, sigint_held
+from rplat import stop_signals
+from rplat.adapters.mcap_io import FileWriter, RawFile
 from rplat.data import msgs
 from rplat.schema import Derivation, Frame, derived_id
 
@@ -200,6 +202,11 @@ class SessionWriter:
         #: the writes refused because the recording was already marked whole, in order
         self.refused: list[str] = []
         self.read_only = False  # set by close(): the sealed file was made read-only
+        #: a file step the library may have left half done (a chunk close, a sync, the footer) failed: nothing more
+        #: goes through the library, so it can never write a chunk twice or a footer over a half one
+        self._file_broken: str | None = None
+        #: why ``close`` left the file unsealed (a recording with a problem is never sealed), or None
+        self.left_unsealed: str | None = None
         self.meta = meta
         if not meta.started_at_ns:
             meta.started_at_ns = self._clock()
@@ -257,12 +264,14 @@ class SessionWriter:
     def _check_open(self) -> None:
         if self._closed:
             raise SealedError(f"{self.path} is sealed: a session file takes no more writes")
+        if self._file_broken is not None:  # the library may have half a chunk out: it is never asked again
+            raise SessionError(f"{self.path}: a file step failed ({self._file_broken}); no more writes")
 
     @contextlib.contextmanager
     def _writing(self, what: str) -> Iterator[None]:
         """One write call: under the lock, with a Ctrl-C held until it is done (so it lands between writes, never
         inside one), on an open file that is not yet marked whole. A write after the marker is refused and listed."""
-        with self._lock, sigint_held():
+        with self._lock, stop_signals.held():
             self._check_open()
             if self.whole:
                 self.refuse(what)
@@ -289,6 +298,15 @@ class SessionWriter:
         with self._lock:
             if self.problem is None:
                 self.problem = why
+
+    def _file_step(self, what: str, fn: Callable[[], None]) -> None:
+        """A library step that writes to the file (a chunk close, a sync). One that fails may have left part of
+        its bytes behind, so the library is never asked to write again (``close`` leaves the file unsealed)."""
+        try:
+            fn()
+        except BaseException as e:
+            self._file_broken = self._file_broken or f"{what}: {type(e).__name__}: {e}"
+            raise
 
     def _put(self, topic: str, log_time: int, msg: dict, publish: int | None = None) -> int:
         st = self._streams.get(topic)
@@ -319,8 +337,8 @@ class SessionWriter:
                    "log_time": [m[1] for m in self._chunk], "sequence": [m[2] for m in self._chunk],
                    "write_time": [m[3] for m in self._chunk]}
             self._put(WRITE_TIMES, now, rec)
-            self._fw.close_chunk()
-            self._chunk, self._chunk_size = [], 0
+            self._file_step("closing a chunk", self._fw.close_chunk)
+            self._chunk, self._chunk_size = [], 0  # only once the chunk is in the file
 
     def _after_write(self) -> None:
         self._poll()
@@ -330,8 +348,9 @@ class SessionWriter:
 
     def poll(self) -> None:
         """Let time pass: close an old chunk and commit an episode that waited long enough."""
-        with self._lock, sigint_held():
-            if not self._closed and not self.whole:  # once marked whole nothing is pending and no chunk is open
+        with self._lock, stop_signals.held():
+            # once marked whole nothing is pending and no chunk is open; once a file step failed nothing is written
+            if not self._closed and not self.whole and self._file_broken is None:
                 self._after_write()
 
     # ---------------------------------------------------------------- sensor streams
@@ -519,10 +538,12 @@ class SessionWriter:
             data["session_end"] = True  # the session closed: streams that had not caught up is no fault
         with self._io(f"committing episode {p.episode_id}"):
             self._write_commit_record("episode_commit", p.episode_id, data)
-            self._pending = None  # only once its commit record is written: a failed commit stays pending
-            self._committed.append((p.start, p.end, p.episode_id))
             self._flush_chunk()  # the commit is the last message before WriteTimes
-            self._fw.sync()
+            self._file_step("syncing a commit", self._fw.sync)
+            # done only once durable: the record written, its chunk closed and synced. A commit that fails at any
+            # step stays pending (and the recording has a problem, so nothing commits it again)
+            self._pending = None
+            self._committed.append((p.start, p.end, p.episode_id))
 
     def _write_commit_record(self, type_: str, episode_id: str, data: Mapping[str, Any]) -> int:
         return self._event(COMMITS, type_, data, episode_id, self._clock())
@@ -535,7 +556,7 @@ class SessionWriter:
         is committed first, then the writer closes to data, then the marker is written, its chunk closed and
         synced. From here every data write is refused (``MarkedWhole``) and listed in ``refused``. A failure while
         writing the marker is a problem too: such a file is never sealed (``close``)."""
-        with self._lock, sigint_held():
+        with self._lock, stop_signals.held():
             self._check_open()
             if self.whole:
                 raise MarkedWhole(f"{self.path}: the recording is already marked whole")
@@ -549,42 +570,73 @@ class SessionWriter:
             with self._io(f"writing {WHOLE}"):
                 seq = self._event(EVENTS, WHOLE, dict(data or {}), None, self._clock() if t_ns is None else t_ns)
                 self._flush_chunk()
-                self._fw.sync()
+                self._file_step("syncing the marker", self._fw.sync)
             return seq
 
     def close(self) -> None:
         """Commit what is pending, write the footer and fsync. The file is read-only from here on. Safe to call
-        again after one that was interrupted (Ctrl-C): each step that finished is not done twice, and a SIGINT
-        that comes while it runs is held until it is done. A recording with a problem gets no more data (no
-        episode end, no commit), only its seal; one whose problem came while its marker was being written is never
-        sealed, so nothing ever indexes it (``SessionError``)."""
-        with self._lock, sigint_held():
+        again after one that was interrupted: each step that finished is not done twice, and a stop signal that
+        comes while it runs latches at once and is raised once it is done.
+
+        A recording with a problem is never sealed: it gets no more data (no episode end, no commit), its chunk in
+        progress is closed so every sample written so far reaches the disk (unless a file step failed, when the
+        library is not asked again), and the file is closed with no footer, for ``recover_unsealed``.
+        ``left_unsealed`` says why. One whose problem came while its marker was being written raises
+        ``SessionError`` as well. A footer that fails part way is a problem too: the file is left unsealed the same
+        way. A seal that failed before the footer was started, or in its sync, is safe to retry."""
+        with self._lock, stop_signals.held():
             if self._closed:
                 return
-            if self.problem is not None and self.whole:
+            if self.problem is None:
+                try:
+                    if self._episode is not None:
+                        self.end_episode("aborted")
+                    if self._pending is not None:
+                        self._commit(self._pending, session_end=True)
+                    self._flush_chunk()
+                except BaseException:
+                    self._leave_unsealed()  # the step that failed set the problem: no footer
+                    raise
+            if self.problem is None and self._file_broken is None:
+                try:
+                    # the seal (session end record, footer) is no recording write: the data is whole and synced
+                    # before it. One that fails leaves the file unsealed and never indexed
+                    if not self._end_written:
+                        self._fw.metadata(META_END, {"ended_at_ns": str(self._clock())})
+                        self._end_written = True
+                    self._fw.finish()
+                except BaseException as e:
+                    if self._fw.footer_failed:  # half a footer may be in the file: never sealed, never retried
+                        self._file_broken = f"sealing: {type(e).__name__}: {e}"
+                        self.mark_problem(self._file_broken)
+                        self._leave_unsealed()
+                    raise  # otherwise nothing of the footer is written yet, or only its sync failed: a retry is safe
+                self._closed = True
+                try:
+                    os.chmod(self.path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+                except OSError as e:  # finish() sealed it: a file left writable is a warning, never a seal failure
+                    self.read_only = False
+                    warnings.warn(f"{self.path} is sealed but could not be made read-only: {type(e).__name__}: {e}",
+                                  stacklevel=2)
+                else:
+                    self.read_only = True
+                return
+            self._leave_unsealed()
+            if self.whole:
                 raise SessionError(f"{self.path}: not sealing, writing the recording_complete marker failed: "
                                    f"{self.problem}")
-            if self.problem is None:
-                if self._episode is not None:
-                    self.end_episode("aborted")
-                if self._pending is not None:
-                    self._commit(self._pending, session_end=True)
-            self._flush_chunk()
-            # the seal (session end record, footer) is no recording write: the data is whole and synced before it,
-            # so a seal that fails can be retried, and a file left unsealed is never indexed
-            if not self._end_written:
-                self._fw.metadata(META_END, {"ended_at_ns": str(self._clock())})
-                self._end_written = True
-            self._fw.finish()
+
+    def _leave_unsealed(self) -> None:
+        """Close the file with no footer, after its chunk in progress if the library can still write it."""
+        try:
+            if self._file_broken is None and self._chunk:
+                with contextlib.suppress(Exception):  # it failed: the problem is set, what reached the disk stays
+                    with self._io("closing the last chunk of an unsealed file"):
+                        self._flush_chunk()
+        finally:
+            self._fw.leave_unsealed()
             self._closed = True
-            try:
-                os.chmod(self.path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
-            except OSError as e:  # finish() sealed it: a file left writable is a warning, never a seal failure
-                self.read_only = False
-                warnings.warn(f"{self.path} is sealed but could not be made read-only: {type(e).__name__}: {e}",
-                              stacklevel=2)
-            else:
-                self.read_only = True
+            self.left_unsealed = f"a write failed, left unsealed for recover_unsealed: {self.problem}"
 
     def abandon(self) -> None:
         """Drop the file handle without a footer, as a crash would. The file stays unsealed."""

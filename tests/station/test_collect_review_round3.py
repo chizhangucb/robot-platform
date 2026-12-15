@@ -245,11 +245,12 @@ def test_a_failed_commit_under_a_held_ctrl_c_is_kept_and_never_marked_whole(tmp_
     ended = end_session(_Loop(w), w, path, [])
     monkeypatch.undo()
     assert len(calls) == 1  # the seal added nothing: no second commit
-    assert ended.sealed and not ended.indexable
+    # round 4 (Grok): never sealed with a problem; left unsealed, so recovery keeps every sample written
+    assert not ended.sealed and not ended.indexable and ended.left_unsealed and ended.failed
     types = [e["type"] for e in SessionReader(path).events()]
     assert WHOLE not in types and "episode_commit" not in types
     report = []
-    assert index_pending(p, report) == [] and WHOLE in report[0]
+    assert index_pending(p, report) == [] and "not sealed" in report[0]
 
 
 def test_a_failed_commit_in_the_seal_is_kept_and_the_retry_adds_nothing(tmp_path, monkeypatch):
