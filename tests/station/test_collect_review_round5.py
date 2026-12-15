@@ -22,6 +22,7 @@ import signal
 import sys
 import threading
 import time
+import traceback
 
 import pytest
 from collect_kit import teleop_rig
@@ -388,6 +389,20 @@ def _swept_run(home, monkeypatch, at=None, sig=signal.SIGINT):
         stop_signals.on_stop_signal(run.hook)  # after System 0's own: the latch is set when it runs
 
     monkeypatch.setattr(System0, "__init__", s0_init)
+    installs = []  # where the stop handler went in and out, so a run that leaves it in place says from where
+    install, uninstall = stop_signals._install, stop_signals._uninstall
+
+    def logged(fn, name):
+        def wrapper():
+            out = fn()
+            where = " < ".join(f"{f.filename.rsplit('/', 1)[-1]}:{f.lineno}:{f.name}"
+                               for f in reversed(traceback.extract_stack(limit=6)[:-1]))
+            installs.append(f"{name}->{out} {threading.current_thread().name} {where}")
+            return out
+        return wrapper
+
+    monkeypatch.setattr(stop_signals, "_install", logged(install, "install"))
+    monkeypatch.setattr(stop_signals, "_uninstall", logged(uninstall, "uninstall"))
     p = Platform.ephemeral(home)
     tr = _Sweep(run, at, sig)
     sys.settrace(tr)
@@ -402,10 +417,13 @@ def _swept_run(home, monkeypatch, at=None, sig=signal.SIGINT):
     finally:
         sys.settrace(None)
         monkeypatch.setattr(System0, "__init__", init)
+        monkeypatch.setattr(stop_signals, "_install", install)
+        monkeypatch.setattr(stop_signals, "_uninstall", uninstall)
     st = getattr(stop_signals, "_st", None)
     if st is not None and (st.installed or st.blocks or st.came or st.busy
                            or signal.getsignal(signal.SIGINT) is not signal.default_int_handler):
-        run.left = f"stop handler state left behind: {vars(st)}, SIGINT handler {signal.getsignal(signal.SIGINT)}"
+        run.left = (f"stop handler state left behind: {vars(st)}, SIGINT handler {signal.getsignal(signal.SIGINT)}; "
+                    f"last owning installs and uninstalls: {[x for x in installs if '->False' not in x][-4:]}, last: {installs[-2:]}")
         for s, h in list(st.old.items()) or [(signal.SIGINT, signal.default_int_handler)]:
             signal.signal(s, h)  # put it right, so the next point starts clean
         signal.signal(signal.SIGINT, signal.default_int_handler)
