@@ -144,7 +144,7 @@ def test_an_incomplete_recheck_never_clears_a_regression():
     sta, (_, rb) = _rows(meta, ws, [new_id("ck"), new_id("ck")])
     _check(meta, ws, sta, rb.id, True, 0)
     _check(meta, ws, sta, rb.id, None, 1)
-    with pytest.raises(PromotionRefused, match="could not be restored"):
+    with pytest.raises(PromotionRefused, match="no restore of it is recorded"):  # none tried (CHI-1024 wording)
         station_default(meta, ws, sta.id)
 
 

@@ -16,6 +16,8 @@ from typing import Any
 
 import yaml
 
+from rplat import yamlfile
+
 CHOOSABLE = ("meta", "blob", "metrics", "trainer", "planner")  # slots the platform builds from config today
 REQUIRED = ("meta", "blob")
 QUOTA_KEYS = frozenset({"cap_bytes", "warn_fraction"})  # the storage cap (rplat.store.quota); it has no off switch
@@ -128,7 +130,7 @@ class Config:
             raise ConfigError(f"{p}: cannot read it as UTF-8 text: {type(e).__name__}: {e}") from None
         if text is not None:
             try:
-                d = yaml.safe_load(text)
+                d = yamlfile.load(text)
             except yaml.YAMLError as e:
                 raise ConfigError(f"{p}: not valid YAML: {' '.join(str(e).split())}") from None
             d = {} if d is None else d

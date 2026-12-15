@@ -19,7 +19,7 @@ from rplat.adapters.meta.fake import FakeMetaStore
 from rplat.cli import build_app
 from rplat.data.session import SessionReader
 from rplat.improve.checkpoint import CheckpointRefused, TrainRecipe, train_checkpoint
-from rplat.improve.promote import (CHECK_EVENT, RESTORE_REFUSED_EVENT, CheckRefused, PromotionRefused,
+from rplat.improve.promote import (CHECK_EVENT, CheckRefused, PromotionRefused,
                                    RegressionRule, append_check, check_regression, history, promote, promotion_id,
                                    station_default)
 from rplat.schema import Checkpoint, Event, Promotion, Station, Trial, new_id
@@ -236,7 +236,7 @@ def test_a_regression_recorded_after_a_promotion_is_never_restored_to(pair):
                             **kw(pr))
     assert landed[0].previous_checkpoint_id == pr.worse  # B was clean when C landed
     assert late.status == "regressed" and late.restored is None  # C landed meanwhile: nothing restored over it
-    assert late.restore_event.type == RESTORE_REFUSED_EVENT
+    assert late.restore_event.type == "restore_superseded"  # the station runs C correctly: no alarm (CHI-1024)
     res = check_regression(p, rule=RULE, runner=outcomes(True), **kw(pr))
     assert res.baseline_id == pr.good and res.event.data["recorded_baseline_id"] == pr.worse
     assert res.status == "regressed" and res.restored.checkpoint_id == pr.good
@@ -415,7 +415,7 @@ def test_a_run_stopped_after_its_verdict_refuses_starts_and_a_recheck_restores_w
         check_regression(p, rule=RULE, runner=outcomes(True), **kw(pr))
     monkeypatch.undo()
     assert station_of(p).live_checkpoint_id == pr.worse  # the state the kill leaves
-    with pytest.raises(LoadRefused, match="regressed and the last good one could not be restored"):
+    with pytest.raises(LoadRefused, match="no restore of it is recorded"):  # never tried: not "could not be restored"
         start(p)
     assert station_of(p).live_checkpoint_id is None  # the start's reconcile cleared it
 
@@ -517,8 +517,11 @@ def test_a_second_yes_to_a_used_request_does_not_run_the_job_again(trained):
     approve(p.meta, SignedInApprover(ppl.access, ppl.alice), req, WS)
     assert submit(p, cfg, request_id=req, **k).status == "succeeded"
     jobs = len(p.meta.find(TrainingJob))
-    approve(p.meta, SignedInApprover(ppl.access, ppl.alice), req, WS)  # the same person says yes again
-    with pytest.raises(JobRefused, match=f"request {req} was already used by a job"):
+    from rplat.improve.ledger import ApprovalRefused
+
+    with pytest.raises(ApprovalRefused, match="request_used"):  # CHI-1024: a second yes is refused, not recorded
+        approve(p.meta, SignedInApprover(ppl.access, ppl.alice), req, WS)  # the same person says yes again
+    with pytest.raises(JobRefused, match="was already used by another job"):  # the one yes there is, used
         submit(p, cfg, request_id=req, **k)
     assert len(p.meta.find(TrainingJob)) == jobs
 
