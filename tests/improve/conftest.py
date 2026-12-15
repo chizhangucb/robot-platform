@@ -5,3 +5,4 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from a10_kit import clean_stations, golden, trained  # noqa: E402,F401
+from a11_kit import pair, pair_golden  # noqa: E402,F401
