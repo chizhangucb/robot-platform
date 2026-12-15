@@ -289,6 +289,23 @@ def test_each_episode_freezes_the_heap_whatever_an_earlier_one_left(tmp_path):
     assert frozen_after == 0
 
 
+def test_an_episodes_warm_up_starts_a_new_take_not_the_last_episodes(tmp_path):
+    """The warm-up call is the first call of an episode, so the teleop driver must meet it as a new take (its reset:
+    "nothing carries over"). Before, it met the warm-up with the take before: a device still moving between two
+    episodes (the scripted expert; a gap the per-episode garbage collection made longer on CI) was refused as a jump
+    from the last episode's last target, and the episode never started."""
+    leader = SimLeader(waypoints=[(0.6, 0.0, 1.4, 0.3, 0.0, 0.0)], speed=0.8)
+    rig = teleop_rig(tmp_path, leader, episode_s=0.2)
+    try:
+        first = rig.loop.run_episode(InitialCondition(seed=0, arm_start={"follower": list(HOME)}))
+        rig.clock.tick(2.0)  # between episodes the device goes on along its path, to the waypoint
+        second = rig.loop.run_episode(InitialCondition(seed=1, arm_start={"follower": list(HOME)}))
+    finally:
+        _close(rig)
+    assert first.end_reason == "finished"
+    assert second.end_reason == "finished"
+
+
 def test_the_main_thread_takes_stop_signals_again_once_the_scope_ends():
     """While a scope is open the main thread blocks the stop signals and the wakeup fd is the stop thread's; after,
     both are as they were, and a byte meant for an earlier wakeup fd is passed on to it."""
