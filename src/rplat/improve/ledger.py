@@ -36,9 +36,10 @@ Data shape:
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -56,6 +57,7 @@ APPROVE_PERMISSION = "train:run"  # the role that runs training says yes to its 
 REQUEST_EVENT = "spend_approval_requested"
 APPROVAL_EVENT = "spend_approved"
 _TRIES = 16
+_PLAIN_MONEY = re.compile(r"[0-9]{1,16}(\.[0-9]{1,2})?", re.ASCII)
 
 
 class SpendRefused(ValueError):
@@ -88,32 +90,42 @@ class ApprovalRefused(PermissionError):
 
 
 def money(v: Any, what: str) -> Decimal:
-    """``v`` as exact money in whole cents. A string or a whole number only: a float, bool, blank, NaN, infinity,
-    a negative amount, more than two decimals or more than ``MAX_MONEY`` is refused with ``what`` named."""
+    """``v`` as exact money in whole cents. A plain decimal string (ASCII digits, at most two decimals: ``"12.50"``,
+    ``"7"``) or a whole number only: a float, bool, blank, sign, exponent, underscore, non-ASCII digit, NaN,
+    infinity, a negative amount, more than two decimals or more than ``MAX_MONEY`` is refused with ``what`` named.
+    Every refusal is a ``ValueError``, never an arithmetic error."""
     if isinstance(v, bool) or v is None or isinstance(v, float):
         raise ValueError(f"{what} must be money written as a string such as \"12.50\" or a whole number, got {v!r}")
     if isinstance(v, Decimal):
         d = v
     elif isinstance(v, int):
+        if v < 0:
+            raise ValueError(f"{what} {v!r} is negative")
+        if v > MAX_MONEY:
+            raise ValueError(f"{what} {v!r} is above {MAX_MONEY}")
         d = Decimal(v)
     elif isinstance(v, str):
         s = v.strip()
         if not s:
             raise ValueError(f"{what} is blank")
-        try:
-            d = Decimal(s)
-        except InvalidOperation:
-            raise ValueError(f"{what} {v!r} is not an amount of money") from None
+        if s.lstrip("+-").lower() in ("nan", "snan", "inf", "infinity"):
+            raise ValueError(f"{what} {v!r} is not a finite amount")
+        if s.startswith("-"):
+            raise ValueError(f"{what} {v!r} is negative")
+        if not _PLAIN_MONEY.fullmatch(s):
+            raise ValueError(f"{what} {v!r} is not an amount of money written as plain digits with at most two "
+                             "decimals, such as \"12.50\"")
+        d = Decimal(s)
     else:
         raise ValueError(f"{what} must be money written as a string or a whole number, got {type(v).__name__}")
     if not d.is_finite():
         raise ValueError(f"{what} {v!r} is not a finite amount")
-    if d < 0:
+    if d.is_signed():
         raise ValueError(f"{what} {v!r} is negative")
+    if d > MAX_MONEY:  # before any arithmetic: a huge exponent must not reach quantize
+        raise ValueError(f"{what} {v!r} is above {MAX_MONEY}")
     if d != d.quantize(CENT):
         raise ValueError(f"{what} {v!r} has more than two decimals (whole cents only)")
-    if d > MAX_MONEY:
-        raise ValueError(f"{what} {v!r} is above {MAX_MONEY}")
     return d.quantize(CENT)
 
 
@@ -581,6 +593,8 @@ class Ledger:
             return [f"{above}: {request.id} is not a spend approval request of this workspace"]
         if any(r.approval_id == approval.id for r in st.rows):
             return [f"{above}: approval {approval.id} was already used by another job"]
+        if any(r.request_id == request.id for r in st.rows):  # one request, one job: a second yes is no new budget
+            return [f"{above}: request {request.id} was already used by a job; a new job asks again"]
         return [f"{above}: {p}" for p in _approval_problems(self.meta, approval, request, estimate, pins)]
 
     def record_actual(self, estimate_id: str, amount: Any, *, recorded_by: str | None,

@@ -37,6 +37,10 @@ Data shape:
   refuses, so does every session start without an explicit policy) until a person promotes a verified checkpoint.
 - **What runs.** A session started with no explicit policy runs ``start_selection``: the station's promoted
   checkpoint, opened through A10's start verification in ``run_sim_session``, never a fallback.
+- **A run stopped part way** (kill -9 between a row and its pointer or log, or between a verdict and its
+  restore) is finished from the history by ``reconcile``, which every session start, promote and check runs first:
+  a missing ``promotion_restored`` event is written (``recovered`` true, derived id so never twice) and the pointer
+  set. A check on a promotion already decided regressed restores it without running the trials again.
 - **The station's pointer** ``Station.live_checkpoint_id`` follows the runnable default (``None`` when there is
   none), by compare-and-set on the station's row version, so a late writer never points it back. The history is the
   source; ``station_default`` reads it, and a session start refuses a pointer that disagrees with it.
@@ -384,6 +388,7 @@ def promote(platform: Any, checkpoint_id: str, *, station: str = "sim6", member_
         raise PromotionRefused(bad)
     wiring = wiring or SimWiring(station=station)
     st = _station(platform.meta, wiring.station, workspace_id)
+    reconcile(platform.meta, st, workspace_id)  # log a restore a stopped run left unlogged before stacking on it
 
     def decide(h: History) -> tuple[str, str | None]:
         if h.current is not None and h.current.checkpoint_id == checkpoint_id:
@@ -418,17 +423,67 @@ def start_selection(meta: Any, workspace_id: str, station_name: str) -> tuple[st
     if not found:
         raise PromotionRefused(f"station {station_name} has no promoted checkpoint (it was never enrolled here)")
     st = found[0]
+    reconcile(meta, st, workspace_id)  # a run killed between its row and its pointer or log: finish that first
     h = history(meta, workspace_id, st.id)
     ck, why = h.runnable(st.name)
     if ck is None:
         raise PromotionRefused(why or f"station {st.name} has no runnable default")
-    if st.live_checkpoint_id != ck:  # a pointer left stale (PointerStale): bring it in line, or refuse
-        _point_station(meta, st.id, workspace_id)
-        now = meta.get(Station, st.id).live_checkpoint_id
-        if now != ck:
-            raise PromotionRefused(f"station {st.name}: its pointer names {now} but its promotion history names {ck}; "
-                                   "not starting on either")
+    now = meta.get(Station, st.id).live_checkpoint_id
+    if now != ck:
+        raise PromotionRefused(f"station {st.name}: its pointer names {now} but its promotion history names {ck}, "
+                               "and the pointer could not be brought in line; not starting on either")
     return ck, h.current.id
+
+
+def restore_event_id(workspace_id: str, rollback_id: str) -> str:
+    """The one ``promotion_restored`` event of a rollback row: derived, so a run that logs it and a later repair
+    write the same record, never two."""
+    from rplat.schema import derived_id
+
+    return derived_id("ev", workspace_id, rollback_id, RESTORE_EVENT)
+
+
+def _log_restore(meta: Any, *, workspace_id: str, station_id: str, data: dict[str, Any]) -> Any:
+    """Write the rollback row's ``promotion_restored`` event if it is not there yet; the stored one either way."""
+    from rplat.schema import Event
+    from rplat.store.integrity import StaleVersion
+
+    eid = restore_event_id(workspace_id, data["restore_promotion_id"])
+    ev = Event(id=eid, workspace_id=workspace_id, station_id=station_id, type=RESTORE_EVENT, severity="warn",
+               data=data)
+    try:
+        return meta.put_if_unmoved(ev, {(Event.record_kind(), eid): None})
+    except StaleVersion:
+        return meta.get(Event, eid)
+
+
+def reconcile(meta: Any, station: Any, workspace_id: str) -> list[str]:
+    """Finish what a run killed part way left behind, from the history (the source): a newest rollback row with
+    no ``promotion_restored`` event gets it (``recovered`` true), and ``Station.live_checkpoint_id`` is set to the
+    runnable default (``None`` when there is none). Idempotent. Returns what it did, for the caller to say."""
+    from rplat.schema import Event
+
+    done = []
+    h = history(meta, workspace_id, station.id)
+    cur = h.current
+    if cur is not None and cur.action == "rollback" and \
+            meta.try_get(Event, restore_event_id(workspace_id, cur.id)) is None:
+        regressed = h.rows[-2] if len(h.rows) > 1 else None
+        checks = [e for e in h.checks_of(regressed.id) if e.data.get("regressed") is True] if regressed else []
+        check = checks[-1] if checks else None
+        _log_restore(meta, workspace_id=workspace_id, station_id=station.id, data={
+            "from_checkpoint_id": cur.previous_checkpoint_id, "to_checkpoint_id": cur.checkpoint_id,
+            "baseline_id": check.data.get("baseline_id") if check else None,
+            "regressed_promotion_id": regressed.id if regressed else None, "restore_promotion_id": cur.id,
+            "check_event_id": check.id if check else None, "comparison_id": cur.comparison_id,
+            "reason": "; ".join(check.data.get("reasons") or []) if check else "",
+            "recovered": True})
+        done.append(f"logged restore {cur.id} of {cur.checkpoint_id}, which a stopped run left unlogged")
+    want, _ = h.runnable(station.name)
+    if meta.get(type(station), station.id).live_checkpoint_id != want:
+        if _point_station(meta, station.id, workspace_id):
+            done.append(f"station {station.name}'s pointer set to {want}, as its promotion history says")
+    return done
 
 
 # ---------------------------------------------------------------- the regression check
@@ -458,6 +513,7 @@ class CheckResult:
                 "p_baseline": c.p_baseline if c else None, "p_candidate": c.p_candidate if c else None,
                 "ci_diff": list(c.ci_diff) if c else None, "drop": self.drop,
                 "restored_promotion_id": self.restored.id if self.restored else None,
+                "restored_checkpoint_id": self.restored.checkpoint_id if self.restored else None,
                 "restore_event_id": self.restore_event.id if self.restore_event else None,
                 "reasons": list(self.reasons)}
 
@@ -553,7 +609,7 @@ def check_regression(platform: Any, *, station: str = "sim6", member_id: str, wo
     from rplat.eval.compare import compare, save_comparison
     from rplat.eval.plan import build_plan, freeze
     from rplat.improve.checkpoint import CheckpointRefused
-    from rplat.schema import Checkpoint, InitialCondition, Task, is_id
+    from rplat.schema import Checkpoint, Comparison, InitialCondition, Task, is_id
     from rplat.station import snapshot as snap
     from rplat.station.discovery import SimWiring
 
@@ -564,13 +620,25 @@ def check_regression(platform: Any, *, station: str = "sim6", member_id: str, wo
     wiring = wiring or SimWiring(station=station)
     meta = platform.meta
     st = _station(meta, wiring.station, workspace_id)
+    repaired = reconcile(meta, st, workspace_id)
     h = history(meta, workspace_id, st.id)
     cur = h.current
     if cur is None:
         raise CheckRefused(f"nothing is promoted on station {st.name}")
     if cur.action == "rollback":
-        raise CheckRefused(f"station {st.name} runs restored checkpoint {cur.checkpoint_id}, its known good "
-                           "baseline: nothing to check")
+        raise CheckRefused([f"station {st.name} runs restored checkpoint {cur.checkpoint_id}, its known good "
+                            "baseline: nothing to check", *repaired])
+    if h.verdict(cur.id) is True:  # decided regressed and not restored (a run stopped after its verdict): restore
+        ev = [e for e in h.checks_of(cur.id) if e.data.get("regressed") is True][-1]
+        res = CheckResult("regressed", st.id, cur.id, cur.checkpoint_id, ev.data.get("baseline_id") or
+                          cur.previous_checkpoint_id, ev, reasons=[*ev.data.get("reasons", []),
+                                                                   f"verdict {ev.id} was already recorded: restoring "
+                                                                   "without running the trials again", *repaired])
+        c = meta.try_get(Comparison, ev.data["comparison_id"]) if ev.data.get("comparison_id") else None
+        res.comparison, res.plan_id, res.drop = c, ev.data.get("plan_id"), ev.data.get("drop")
+        _restore(platform, res, station=st, workspace_id=workspace_id, member_id=member_id, wiring=wiring,
+                 allow_fakes=allow_fakes)
+        return res
     recorded = cur.previous_checkpoint_id
     if recorded is None:
         raise CheckRefused(f"promotion {cur.id} has no recorded baseline: it is the station's starting point")
@@ -675,9 +743,8 @@ def _restore(platform: Any, res: CheckResult, *, station: Any, workspace_id: str
     if rec.checkpoint_id != res.baseline_id:
         reason += f"; restored {rec.checkpoint_id}, not the compared baseline {res.baseline_id}, which was found " \
                   "regressed before the restore"
-    res.restore_event = meta.put(Event(workspace_id=workspace_id, station_id=station.id, type=RESTORE_EVENT,
-                                       severity="warn", data={
+    res.restore_event = _log_restore(meta, workspace_id=workspace_id, station_id=station.id, data={
         "from_checkpoint_id": res.checkpoint_id, "to_checkpoint_id": rec.checkpoint_id,
         "baseline_id": res.baseline_id,
         "regressed_promotion_id": res.promotion_id, "restore_promotion_id": rec.id, "check_event_id": res.event.id,
-        "comparison_id": res.comparison.id if res.comparison else None, "reason": reason}))
+        "comparison_id": res.comparison.id if res.comparison else None, "reason": reason, "recovered": False})

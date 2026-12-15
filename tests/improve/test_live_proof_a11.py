@@ -8,7 +8,9 @@ On one fresh home, through the ``rplat`` commands (in process, so the fake login
    (good) and the same with 5 training steps (worse). Local, $0, each with an estimate and an actual.
 3. ``rplat checkpoint latency`` on both; ``rplat promote`` the good one, then the worse one, on sim6;
    ``rplat promotion check`` (rule in improve.yaml: success_rate, max_drop 0.1, 20 pairs, through
-   ``run_sim_session`` and System 0). Pass: it restored the good checkpoint and logged the restore.
+   ``run_sim_session`` and System 0). Pass: it restored the good checkpoint and logged the restore. ``rplat run``
+   with no policy is refused before any promotion, then runs the promoted checkpoint after each promote and after
+   the restore.
 4. Spend: cap 20.00, ask above 5.00. A job quoted at 7.50 (a labelled test price: the job runs on this machine for
    free) is blocked; an agent key's ``rplat ledger approve`` is refused; a signed-in person's is recorded; the job
    then runs. A job quoted at 20.01 is approved by the person and still refused: it would pass the cap.
@@ -117,8 +119,23 @@ def test_a11_live_proof(tmp_path, monkeypatch):
     settings = home / "improve.yaml"
     settings.write_text('spend: {total_cap: "20.00", ask_above: "5.00"}\n'
                         "regression: {metric: success_rate, max_drop: 0.1, pairs: 20, seed: 9000, episode_s: 12}\n")
+    def run_default(expect):
+        """``rplat run`` with no policy: the station's promoted checkpoint drives the arm (A11 round 1)."""
+        reset_stations()
+        r = cli("run", "--station", "sim6", "--episodes", "1", "--seed", "77", "--json", name=f"run_default_{expect}")
+        cli_out = json.loads(r.stdout)
+        assert cli_out["stopped"] is None and cli_out["checkpoint_id"] == cks[expect], cli_out
+        assert cli_out["selected_by"] == "promotion" and cli_out["promotion_id"]
+        report.setdefault("runs_with_no_policy", []).append(
+            {k: cli_out[k] for k in ("session_id", "checkpoint_id", "selected_by", "promotion_id")}
+            | {"expected": expect, "ticks": cli_out["episodes"][0]["ticks"]})
+
+    r = cli("run", "--station", "sim6", "--episodes", "1", code=2)
+    assert "no promoted checkpoint" in r.output
     cli("promote", cks["good"], "--station", "sim6", "--member", member, name="promote_good")
+    run_default("good")
     cli("promote", cks["worse"], "--station", "sim6", "--member", member, name="promote_worse")
+    run_default("worse")
     reset_stations()
     r = cli("promotion", "check", "--station", "sim6", "--member", member, "--json", code=3, name="regression_check")
     check = json.loads(r.stdout)
@@ -129,6 +146,7 @@ def test_a11_live_proof(tmp_path, monkeypatch):
     report["restore_event"] = restore.model_dump(mode="json")
     hist = cli("promotion", "history", "--station", "sim6")
     assert f"default {cks['good']}" in hist.output
+    run_default("good")  # after the restore
 
     # 4. a person's yes above the threshold; the cap
     ppl = people(p.meta, WS)

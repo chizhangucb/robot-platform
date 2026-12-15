@@ -240,7 +240,7 @@ def test_a_regression_recorded_after_a_promotion_is_never_restored_to(pair):
     res = check_regression(p, rule=RULE, runner=outcomes(True), **kw(pr))
     assert res.baseline_id == pr.good and res.event.data["recorded_baseline_id"] == pr.worse
     assert res.status == "regressed" and res.restored.checkpoint_id == pr.good
-    assert res.restore_event.data["to_checkpoint_id"] == pr.good
+    assert res.restore_event.data["to_checkpoint_id"] == pr.good == res.to_dict()["restored_checkpoint_id"]
     assert start(p).checkpoint_id == pr.good
 
 
@@ -343,3 +343,183 @@ def _check_c(meta, ws, sta, task, monkeypatch, *, during, baseline_only):
     monkeypatch.setattr(meta, "get", get)
     return check_regression(_Platform(meta), member_id=new_id("mem"), workspace_id=ws, rule=RULE, wiring=_Wiring(),
                             allow_fakes=True, runner=outcomes(baseline_only, during=during))
+
+
+# ---------------------------------------------------------------- live lane: a run stopped part way (kill -9)
+
+
+class Killed(BaseException):
+    """Stands in for kill -9: nothing after it runs, no handler catches it."""
+
+
+def test_a_run_stopped_after_its_rollback_row_never_leaves_the_regressed_checkpoint_running(pair, monkeypatch):
+    import rplat.improve.promote as mod
+
+    p, pr = pair
+    promote(p, pr.good, **kw(pr))
+    promote(p, pr.worse, **kw(pr))
+    real_commit = mod._commit
+
+    def commit(platform, **k):
+        if k["action"] == "rollback":
+            monkeypatch.setattr(mod, "_point_station", lambda *a, **kk: (_ for _ in ()).throw(Killed()))
+        return real_commit(platform, **k)
+
+    monkeypatch.setattr(mod, "_commit", commit)
+    with pytest.raises(Killed):
+        check_regression(p, rule=RULE, runner=outcomes(True), **kw(pr))
+    monkeypatch.undo()
+    st = station_of(p)
+    rows = history(p.meta, WS, st.id).rows
+    assert rows[-1].action == "rollback" and st.live_checkpoint_id == pr.worse  # the state the kill leaves
+    assert p.meta.find(Event, type="promotion_restored") == []
+    r = start(p)  # the history decides; the pointer and the log are brought in line first
+    assert r.checkpoint_id == pr.good and loads(r) == [pr.good] and r.promotion_id == rows[-1].id
+    assert station_of(p).live_checkpoint_id == pr.good
+    (logged,) = p.meta.find(Event, type="promotion_restored")
+    assert logged.data["to_checkpoint_id"] == pr.good and logged.data["recovered"] is True
+    assert logged.data["restore_promotion_id"] == rows[-1].id and logged.data["check_event_id"]
+
+
+def test_a_run_stopped_after_its_verdict_refuses_starts_and_a_recheck_restores_without_trials(pair, monkeypatch):
+    import rplat.improve.promote as mod
+
+    p, pr = pair
+    promote(p, pr.good, **kw(pr))
+    promote(p, pr.worse, **kw(pr))
+    monkeypatch.setattr(mod, "_restore", lambda *a, **k: (_ for _ in ()).throw(Killed()))
+    with pytest.raises(Killed):
+        check_regression(p, rule=RULE, runner=outcomes(True), **kw(pr))
+    monkeypatch.undo()
+    assert station_of(p).live_checkpoint_id == pr.worse  # the state the kill leaves
+    with pytest.raises(LoadRefused, match="regressed and the last good one could not be restored"):
+        start(p)
+    assert station_of(p).live_checkpoint_id is None  # the start's reconcile cleared it
+
+    def no_trials(*a, **k):
+        raise AssertionError("the verdict is recorded: no trials run again")
+
+    res = check_regression(p, rule=RULE, runner=no_trials, **kw(pr))
+    assert res.status == "regressed" and res.restored.checkpoint_id == pr.good
+    assert any("already recorded" in r for r in res.reasons)
+    assert start(p).checkpoint_id == pr.good and station_of(p).live_checkpoint_id == pr.good
+
+
+def test_a_run_stopped_after_its_promote_row_starts_the_promoted_checkpoint(pair, monkeypatch):
+    import rplat.improve.promote as mod
+
+    p, pr = pair
+    promote(p, pr.good, **kw(pr))
+    monkeypatch.setattr(mod, "_point_station", lambda *a, **k: (_ for _ in ()).throw(Killed()))
+    with pytest.raises(Killed):
+        promote(p, pr.worse, **kw(pr))
+    monkeypatch.undo()
+    assert station_of(p).live_checkpoint_id == pr.good
+    assert start(p).checkpoint_id == pr.worse and station_of(p).live_checkpoint_id == pr.worse
+
+
+# ---------------------------------------------------------------- live lane: A10 verification binds every setting
+
+
+def _edit_record(home, kind, rid, change):
+    import sqlite3
+
+    db = sqlite3.connect(home / "meta.db")
+    body = json.loads(db.execute("select body from records where kind=? and id=?", (kind, rid)).fetchone()[0])
+    change(body)
+    db.execute("update records set body=? where kind=? and id=?", (json.dumps(body), kind, rid))
+    db.commit()
+    db.close()
+
+
+@pytest.mark.parametrize("what", ["no_op", "steps_per_call", "horizon", "rate_hz", "recipe_sha256",
+                                  "norm_stats_episode_ids", "norm_stats_names"])
+def test_an_edited_checkpoint_or_norm_stats_record_is_refused_by_name(pair, what):
+    from rplat.platform import Platform
+
+    p, pr = pair
+    ck = p.meta.get(Checkpoint, pr.good)
+    ns_id = ck.execution.norm_stats_id
+
+    def ex(f):
+        return lambda b: f(b["execution"])
+
+    edits = {
+        "no_op": ("checkpoint", pr.good, ex(lambda e: e["extra"].update(seed=e["extra"]["seed"]))),
+        "steps_per_call": ("checkpoint", pr.good, ex(lambda e: e.update(steps_per_call=3))),
+        "horizon": ("checkpoint", pr.good, ex(lambda e: e.update(horizon=e["horizon"] + 1))),
+        "rate_hz": ("checkpoint", pr.good, ex(lambda e: e["extra"].update(rate_hz=60.0))),
+        "recipe_sha256": ("checkpoint", pr.good, ex(lambda e: e["extra"].update(recipe_sha256="0" * 64))),
+        "norm_stats_episode_ids": ("norm_stats", ns_id, lambda b: b.update(episode_ids=b["episode_ids"][:-1])),
+        "norm_stats_names": ("norm_stats", ns_id, lambda b: b.update(names=list(reversed(b["names"])))),
+    }
+    kind, rid, change = edits[what]
+    if what == "no_op":  # a record rewritten unchanged still opens: the binding is not a blanket refusal
+        _edit_record(pr.home, kind, rid, change)
+        assert start(Platform.ephemeral(pr.home), checkpoint_id=pr.good).checkpoint_id == pr.good
+        return
+    _edit_record(pr.home, kind, rid, change)
+    q = Platform.ephemeral(pr.home)
+    word = "norm stats" if kind == "norm_stats" else "execution settings are not the ones it was recorded with"
+    with pytest.raises(PromotionRefused, match=word):
+        promote(q, pr.good, **kw(pr))
+    with pytest.raises(CheckpointRefused, match=word):
+        start(q, checkpoint_id=pr.good)
+
+
+# ---------------------------------------------------------------- live lane: money
+
+
+def test_a_second_yes_to_a_used_request_does_not_run_the_job_again(trained):
+    from a11_kit import estimate, people, policy
+
+    from rplat.improve.ladder import RUNGS
+    from rplat.improve.ledger import SignedInApprover, approve
+    from rplat.improve.queue import JobRefused, submit
+    from rplat.improve.recipe import RecipeConfig
+    from rplat.schema import TrainingJob
+
+    p = trained.platform
+    ppl = people(p.meta, WS)
+    d = dict(RUNGS[0].default_recipe)
+    d["train"] = {**d["train"], "steps": 20}
+    cfg = RecipeConfig.from_dict(d)
+    k = dict(revision_id=trained.revised.revision.id, member_id=trained.member, workspace_id=WS,
+             policy=policy(cap="50.00", ask="5.00"), quote=estimate("7.50", provider="local"))
+    from rplat.improve.ledger import ApprovalNeeded
+
+    with pytest.raises(ApprovalNeeded) as e:
+        submit(p, cfg, **k)
+    req = e.value.request_id
+    approve(p.meta, SignedInApprover(ppl.access, ppl.alice), req, WS)
+    assert submit(p, cfg, request_id=req, **k).status == "succeeded"
+    jobs = len(p.meta.find(TrainingJob))
+    approve(p.meta, SignedInApprover(ppl.access, ppl.alice), req, WS)  # the same person says yes again
+    with pytest.raises(JobRefused, match=f"request {req} was already used by a job"):
+        submit(p, cfg, request_id=req, **k)
+    assert len(p.meta.find(TrainingJob)) == jobs
+
+
+@pytest.mark.parametrize("v", ["1E+30", "9" * 40, "1E+2", "1_000", "١٢", "-0", "+1", "1.", ".5", "0x10",
+                               "1,00", " 1 2 "])
+def test_money_is_plain_digits_only_and_never_crashes(v):
+    from rplat.improve.ledger import money
+
+    with pytest.raises(ValueError):
+        money(v, "x")
+
+
+@pytest.mark.parametrize("v", ["1E+30", "9" * 40])
+def test_a_huge_cap_is_a_named_problem_and_free_jobs_still_run(v):
+    from decimal import Decimal
+
+    from rplat.improve.ledger import Estimate, Ledger, SpendPolicy, SpendRefused, money
+
+    pol = SpendPolicy.from_dict({"total_cap": v}, "test")
+    assert pol.problems and "plain digits" in pol.problems[0]
+    led = Ledger(FakeMetaStore(), WS, pol)
+    assert led.admit(Estimate(Decimal("0"), "USD", "local", "local job", "free"), requested_by=new_id("mem"))
+    with pytest.raises(SpendRefused, match="paid job refused"):
+        led.admit(Estimate(money("1.00", "x"), "USD", "local", "local job", "test"), requested_by=new_id("mem"))
+    with pytest.raises(ValueError):
+        Estimate(Decimal(v), "USD", "local", "local job", "test")
