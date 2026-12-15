@@ -197,6 +197,18 @@ def current_decider(index_root: Path, workspace_id: str, meta: Any) -> tuple[str
 
 
 UPGRADE_EVENT = "local_licence_upgrade"  # meta event: the one upgrade of licence rows older writers left
+UPGRADE_PLAN_EVENT = "local_licence_upgrade_plan"  # meta event: what that upgrade covers, written before anything else
+SKIP_REASONS = {  # why a licence row with no decision record is left as it is, in the order they are checked
+    "other_workspace": "in another workspace",
+    "not_captured": "not captured here (imported or derived)",
+    "marked": "on an episode whose rights are unknown or in conflict",
+    "unclear": "naming no clear licence",
+    "no_episode": "on no episode in the index",
+}
+
+
+class UpgradeRefused(LocalOwnerRefused):
+    """The upgrade met a record of its own with different content: it never overwrites one."""
 
 
 def upgrade_event_id() -> str:
@@ -205,23 +217,88 @@ def upgrade_event_id() -> str:
     return derived_id("ev", UPGRADE_EVENT, LOCAL_WORKSPACE_ID)
 
 
-def upgrade_older_licence_rows(index: Any, meta: Any = None) -> str | None:
-    """Once per plain local home: the ``license`` rows an older writer (before ADR 0016's decision records) left in
-    ``ws_000000000000000a`` count as decided by the local owner, the only person there. Each such row that names a
-    clear licence, on an episode whose own rights carry neither ``license_unknown`` nor ``license_conflict``, gets
-    its ``license_decided`` record as the local owner and names the local owner as its member. Rows in any other
-    workspace, rows already recorded, and unclear values are left as they are.
+def upgrade_plan_id() -> str:
+    from rplat.schema.ids import derived_id
 
-    Runs under the index writer lock and records that it ran (a ``local_licence_upgrade`` event at a fixed id, with
-    the member each covered row named before), so it covers only rows written before it first ran: a row written
-    past ``add_label`` later is still no decision. Idempotent: a run that dies part way is finished by the next
-    (the records it wrote have ids derived from their content). Does nothing unless every local-owner condition holds
-    (``local_owner_home``), checked before and again under the lock. Returns the one line it printed, None when it did nothing."""
+    return derived_id("ev", UPGRADE_PLAN_EVENT, LOCAL_WORKSPACE_ID)
+
+
+def _same(a: Any, b: Any) -> bool:
+    return (a.type, a.workspace_id, getattr(a, "episode_id", None), _plain(a.data)) == \
+        (b.type, b.workspace_id, getattr(b, "episode_id", None), _plain(b.data))
+
+
+def _plain(x: Any) -> Any:
+    """Event data as plain dicts and lists (the store hands back frozen ones)."""
+    if isinstance(x, Mapping):
+        return {k: _plain(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_plain(v) for v in x]
+    return x
+
+
+def _put_same(meta: Any, record: Any) -> None:
+    """Put-once for the upgrade's own events: absent, written; present with the same content, done; present with
+    other content, ``UpgradeRefused`` by name. A rerun never rewrites one (a put cannot change ``created_at``)."""
+    got = meta.try_get(type(record), record.id)
+    if got is None:
+        meta.put(record)
+        got = meta.get(type(record), record.id)
+    if not _same(got, record):
+        raise UpgradeRefused(f"{got.type} record {record.id} already holds other content than this upgrade would "
+                             "write: refused, nothing is overwritten")
+
+
+def _plan(snap: Mapping[str, Any], meta: Any) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """``(covered, skipped)``: the licence rows the upgrade covers, and how many it leaves by reason. Only data
+    captured here (``provenance`` ``station_capture``) in ``ws_000000000000000a``, with its own rights unmarked and a
+    clear licence named, is covered; an imported, derived or any other episode never is."""
+    from rplat.data.index import LICENSE_CONFLICT, LICENSE_UNKNOWN, clean_license, license_row_recorded
+    from rplat.schema import Episode, Rights
+
+    capture = Rights().provenance  # "station_capture": the default for data captured here
+    base = {r["episode_id"]: Episode.model_validate_json(r["record_json"]) for r in snap["episode"]}
+    covered: list[dict[str, Any]] = []
+    skipped = dict.fromkeys(SKIP_REASONS, 0)
+    for row in snap["label"]:
+        if row["key"] != "license" or license_row_recorded(meta, row["workspace_id"], row):
+            continue
+        ep = base.get(row["episode_id"])
+        why = ("no_episode" if ep is None
+               else "other_workspace" if LOCAL_WORKSPACE_ID not in {row["workspace_id"], ep.workspace_id}
+               or row["workspace_id"] != ep.workspace_id
+               else "not_captured" if ep.rights.provenance != capture
+               else "marked" if {LICENSE_UNKNOWN, LICENSE_CONFLICT} & set(ep.rights.restrictions)
+               else "unclear" if clean_license(row["value"]) is None
+               else None)
+        if why:
+            skipped[why] += 1
+            continue
+        covered.append({"episode_id": ep.id, "time_ns": row["time_ns"], "license": row["value"],
+                        "was_member_id": row["member_id"]})
+    return covered, {k: v for k, v in skipped.items() if v}
+
+
+def upgrade_older_licence_rows(index: Any, meta: Any = None) -> str | None:
+    """Once per plain local home: the ``license`` rows an older writer (before ADR 0016's decision records) left on
+    data captured here in ``ws_000000000000000a`` count as decided by the local owner, the only person there. Each
+    such row that names a clear licence, on a captured episode (``provenance`` ``station_capture``) whose own rights
+    carry neither ``license_unknown`` nor ``license_conflict``, gets its ``license_decided`` record as the local owner
+    and names the local owner as its member. Imported, derived or any other data, rows in any other workspace, rows
+    already recorded and unclear values are left as they are, counted by reason.
+
+    Runs under the index writer lock. Resumable at any point: it first records its plan (a
+    ``local_licence_upgrade_plan`` event: the rows it covers, the member each named before, what it skipped), then
+    writes each decision record put-once, commits the index, and records that it ran (a ``local_licence_upgrade``
+    event with the plan's content). A run that stops anywhere is finished by the next from the plan, to the same
+    state as an uninterrupted run; a record already there with other content is refused by name (``UpgradeRefused``).
+    It covers only rows written before it first planned: a row written past ``add_label`` later is still no decision.
+    Does nothing unless every local-owner condition holds (``local_owner_home``), checked before and again under the
+    lock. Returns the one line it printed, None when it did nothing."""
     import sys
 
-    from rplat.data.index import LICENSE_CONFLICT, LICENSE_UNKNOWN, clean_license, license_decision_event, \
-        license_row_recorded
-    from rplat.schema import Episode, Event
+    from rplat.data.index import license_decision_event
+    from rplat.schema import Event
 
     try:
         _, meta = local_owner_home(index.root, meta)
@@ -237,29 +314,38 @@ def upgrade_older_licence_rows(index: Any, meta: Any = None) -> str | None:
         if meta.try_get(Event, upgrade_event_id()) is not None:
             return None
         snap = index.snapshot(("episode", "label"))
-        base = {r["episode_id"]: Episode.model_validate_json(r["record_json"]) for r in snap["episode"]}
-        owner: str | None = None
-        covered: list[dict[str, Any]] = []
-        labels = []
+        plan = meta.try_get(Event, upgrade_plan_id())
+        if plan is None:
+            covered, skipped = _plan(snap, meta)
+            owner = ensure_local_owner(meta) if covered else None
+            _put_same(meta, Event(id=upgrade_plan_id(), workspace_id=LOCAL_WORKSPACE_ID, type=UPGRADE_PLAN_EVENT,
+                                  data={"member_id": owner, "covered": covered, "skipped": skipped}))
+            plan = meta.get(Event, upgrade_plan_id())
+        data = _plain(plan.data)
+        covered, skipped, owner = data.get("covered"), data.get("skipped"), data.get("member_id")
+        if (plan.type != UPGRADE_PLAN_EVENT or not isinstance(covered, list) or not isinstance(skipped, dict)
+                or (covered and (not isinstance(owner, str) or owner != ensure_local_owner(meta)))):
+            raise UpgradeRefused(f"the upgrade plan {plan.id} is not one this upgrade can finish: refused")
+        for c in covered:
+            _put_same(meta, license_decision_event(LOCAL_WORKSPACE_ID, c["episode_id"], c["license"], owner,
+                                                   c["time_ns"]))
+        planned = {(c["episode_id"], c["time_ns"], c["license"]): c["was_member_id"] for c in covered}
+        labels, changed = [], False
         for row in snap["label"]:
-            ep = base.get(row["episode_id"])
-            if (row["key"] == "license" and row["workspace_id"] == LOCAL_WORKSPACE_ID and ep is not None
-                    and ep.workspace_id == LOCAL_WORKSPACE_ID and clean_license(row["value"]) is not None
-                    and not {LICENSE_UNKNOWN, LICENSE_CONFLICT} & set(ep.rights.restrictions)
-                    and not license_row_recorded(meta, LOCAL_WORKSPACE_ID, row)):
-                owner = owner or ensure_local_owner(meta)
-                meta.put(license_decision_event(LOCAL_WORKSPACE_ID, ep.id, row["value"], owner, row["time_ns"]))
-                covered.append({"episode_id": ep.id, "time_ns": row["time_ns"], "license": row["value"],
-                                "was_member_id": row["member_id"]})
-                row = {**row, "member_id": owner}
+            key = (row["episode_id"], row["time_ns"], row["value"])
+            if (row["key"] == "license" and row["workspace_id"] == LOCAL_WORKSPACE_ID and key in planned
+                    and row["member_id"] == planned[key]):
+                row, changed = {**row, "member_id": owner}, True
             labels.append(row)
-        if covered:
+        if changed:
             index._commit({"label": labels})
-        meta.put(Event(id=upgrade_event_id(), workspace_id=LOCAL_WORKSPACE_ID, type=UPGRADE_EVENT,
-                       data={"rows": len(covered), "member_id": owner, "covered": covered}))
-    if not covered:
+        _put_same(meta, Event(id=upgrade_event_id(), workspace_id=LOCAL_WORKSPACE_ID, type=UPGRADE_EVENT,
+                              data={"rows": len(covered), **data}))
+    if not covered and not skipped:
         return None
-    line = (f"local owner upgrade: {len(covered)} licence row(s) written before decision records were kept, in "
-            f"{LOCAL_WORKSPACE_ID}, now recorded as decided by the local owner {owner}")
+    left = sum(skipped.values())
+    line = (f"local owner upgrade: {len(covered)} licence row(s) written before decision records were kept, on data "
+            f"captured here in {LOCAL_WORKSPACE_ID}, now recorded as decided by the local owner {owner}; {left} "
+            "skipped" + (": " + ", ".join(f"{n} {SKIP_REASONS[k]}" for k, n in skipped.items()) if left else ""))
     print(line, file=sys.stderr)
     return line

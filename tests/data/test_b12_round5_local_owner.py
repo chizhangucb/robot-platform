@@ -9,6 +9,7 @@ Every site (``add_label``, ``rplat data license``, the upgrade of older rows) re
 decider through one function each.
 """
 import os
+from collections.abc import Mapping
 
 import pytest
 import yaml
@@ -276,3 +277,148 @@ def test_the_upgrade_checks_again_under_the_lock(home, tmp_path, monkeypatch):
     monkeypatch.setattr(idx, "_locked", sign_in_then_lock)
     assert upgrade_older_licence_rows(idx, plat.meta) is None
     assert owners(plat.meta) == [] and not plat.meta.find(Event, type="local_licence_upgrade")
+
+
+# ---------------------------------------------------------------- the upgrade: resumable, captured data only
+
+
+def _import(home, idx, tmp_path, name, **kw):
+    """One LeRobot episode imported into the local workspace, with the licence claim ``kw`` gives."""
+    from import_helpers import write_dataset
+
+    from rplat.adapters.data_source.lerobot_import import LeRobotImport
+    from rplat.data.source_ingest import Target, index_and_gate_all, write_sessions
+    from rplat.schema import new_id
+
+    src = LeRobotImport(write_dataset(tmp_path / name, episodes=1, video=False, **kw))
+    written = write_sessions(src.episodes(10**6), Target(LOCAL, new_id("sta"), new_id("snap"), "ab" * 32,
+                                                         home / "raw"), src.provenance(), nominal_hz=src.fps)
+    assert all(r.gate_passed for r in index_and_gate_all(written, idx))
+    return next(e.id for e in idx.episodes() if e.session_id == written[0].session_id)
+
+
+def _main_made_home(home, tmp_path):
+    """What main leaves: three captured local episodes and two imports, each with a licence row and no decision
+    record (main's add_label took no member). Roles name the episodes, so two homes compare."""
+    from dataset_helpers import record_session
+    from export_helpers import pattern_specs, side_door_license
+
+    from rplat.data.index import Index
+    from rplat.platform import Platform
+
+    plat = Platform.ephemeral(home)
+    idx = Index(home / "index")
+    p, caps = record_session(home / "cap.mcap", pattern_specs(3), ws=LOCAL)
+    idx.ingest(p)
+    roles = {f"cap{i}": e for i, e in enumerate(caps)}
+    roles["claims_nc"] = _import(home, idx, tmp_path, "nc", license="cc-by-nc-4.0")
+    roles["unknown"] = _import(home, idx, tmp_path, "unk", license=None)
+    for role, ep in roles.items():
+        side_door_license(idx, ep, "internal" if role.startswith("cap") else "mit", time_ns=10**18 + len(role))
+    return plat, idx, roles
+
+
+def _upgrade_state(plat, idx, roles):
+    """Everything the upgrade leaves, with episode ids replaced by their roles and the owner by "owner"."""
+    from rplat.api.local_owner import upgrade_event_id, upgrade_plan_id
+
+    (owner,) = owners(plat.meta) or [None]
+    oid = owner.id if owner else None
+    name = {v: k for k, v in roles.items()}
+
+    def norm(x):
+        if isinstance(x, Mapping):
+            return {k: norm(v) for k, v in x.items()}
+        if isinstance(x, (list, tuple)):
+            return [norm(v) for v in x]
+        return "owner" if x == oid and oid else name.get(x, x)
+
+    rows = {name[e]: (idx.license_row(e)["value"], norm(idx.license_row(e)["member_id"]),
+                      license_row_recorded(plat.meta, LOCAL, idx.license_row(e))) for e in roles.values()}
+    events = {k: norm(dict(e.data)) if (e := plat.meta.try_get(Event, i)) else None
+              for k, i in (("plan", upgrade_plan_id()), ("final", upgrade_event_id()))}
+    decided = sorted(norm(e.data["episode_id"]) for e in plat.meta.find(Event, type="license_decided"))
+    return {"rows": rows, "events": events, "decided": decided, "owners": len(owners(plat.meta))}
+
+
+INTERRUPTS = ["after_the_plan", "after_some_records", "records_but_no_index_commit", "committed_but_no_final_event"]
+
+
+@pytest.mark.parametrize("where", INTERRUPTS)
+def test_an_interrupted_upgrade_is_finished_by_the_next_run_to_the_same_state(home, tmp_path, monkeypatch, where):
+    from rplat.data.revision import Datasets
+    from rplat.platform import Platform
+
+    clean_plat, clean_idx, clean_roles = _main_made_home(tmp_path / "clean" / "home", tmp_path / "clean")
+    monkeypatch.setenv("RPLAT_HOME", str(tmp_path / "clean" / "home"))
+    assert upgrade_older_licence_rows(clean_idx, clean_plat.meta)
+    want = _upgrade_state(clean_plat, clean_idx, clean_roles)
+    assert want["rows"]["cap0"] == ("internal", "owner", True) and want["rows"]["claims_nc"][1:] == (None, False)
+    assert [c["was_member_id"] for c in want["events"]["final"]["covered"]] == [None, None, None]
+
+    monkeypatch.setenv("RPLAT_HOME", str(home))
+    plat, idx, roles = _main_made_home(home, tmp_path)
+    real_put, real_commit, seen = plat.meta.put, idx._commit, []
+
+    def put(rec):
+        kind = getattr(rec, "type", None)
+        seen.append(kind)
+        if ((where == "after_the_plan" and kind == "license_decided")
+                or (where == "after_some_records" and seen.count("license_decided") == 2)
+                or (where == "committed_but_no_final_event" and kind == "local_licence_upgrade")):
+            raise KeyboardInterrupt(where)
+        return real_put(rec)
+
+    def commit(tables):
+        if where == "records_but_no_index_commit":
+            raise KeyboardInterrupt(where)
+        return real_commit(tables)
+
+    monkeypatch.setattr(plat.meta, "put", put)
+    monkeypatch.setattr(idx, "_commit", commit)
+    with pytest.raises(KeyboardInterrupt):
+        upgrade_older_licence_rows(idx, plat.meta)
+    monkeypatch.setattr(plat.meta, "put", real_put)
+    monkeypatch.setattr(idx, "_commit", real_commit)
+
+    Datasets.from_platform(Platform(), index=idx)  # the next open finishes it (red on e02d1af: put refused)
+    assert _upgrade_state(plat, idx, roles) == want
+    assert upgrade_older_licence_rows(idx, plat.meta) is None  # and once only
+    code, out = run("data", "license", roles["unknown"], "apache-2.0")  # the home still works
+    assert code == 0, out
+
+
+def test_an_upgrade_record_with_other_content_is_refused_by_name(home, tmp_path):
+    from rplat.api.local_owner import UpgradeRefused, upgrade_plan_id
+
+    plat, idx, roles = _main_made_home(home, tmp_path)
+    plat.meta.put(Event(id=upgrade_plan_id(), workspace_id=LOCAL, type="local_licence_upgrade_plan",
+                        data={"member_id": "mem_000000000000000x", "covered": [{"episode_id": roles["cap0"]}],
+                              "skipped": {}}))
+    with pytest.raises(UpgradeRefused, match="not one this upgrade can finish"):
+        upgrade_older_licence_rows(idx, plat.meta)
+    assert not license_row_recorded(plat.meta, LOCAL, idx.license_row(roles["cap0"]))
+
+
+@pytest.mark.parametrize("claim", [dict(license=None), dict(license="mit"), dict(license="cc-by-nc-4.0"),
+                                   dict(license="internal"), dict(license="mit", info_license="apache-2.0")],
+                         ids=["none", "mit", "cc-by-nc-4.0", "internal", "conflict"])
+def test_the_upgrade_never_covers_an_imported_episode(home, tmp_path, claim):
+    from export_helpers import side_door_license
+
+    from rplat.data.index import Index
+    from rplat.platform import Platform
+
+    plat = Platform.ephemeral(home)
+    idx = Index(home / "index")
+    eid = _import(home, idx, tmp_path, "src", **claim)
+    side_door_license(idx, eid, "mit")  # a row written past add_label before the first open
+    line = upgrade_older_licence_rows(idx, plat.meta)
+    assert line and "0 licence row(s)" in line and "1 skipped" in line, line
+    assert "not captured here (imported or derived)" in line
+    assert not license_row_recorded(plat.meta, LOCAL, idx.license_row(eid)) and owners(plat.meta) == []
+    world = World.__new__(World)
+    from rplat.data.revision import Datasets
+
+    world.ds = Datasets.from_platform(plat, index=idx)
+    assert not export_decision(world.ds, eid, "lerobot")["allowed"]
