@@ -47,7 +47,8 @@ policy is coming back (``wait_policy``, ``blend_out``) starts a new one from whe
 
 No jump. Every target the machine gives the follower moves at most ``step_cap`` per joint from the last applied
 command (``rplat.station.blend.toward``): below System 0's step and speed limits, so nothing is clamped at a
-handover. System 0 still checks every command; nothing here writes to a motor except through it (``command`` by the
+handover. The speed part counts from the real gap since the last tick (``tick_cap``), as System 0's does: a tick that
+comes early after a late one moves less. The leader is read at most once per tick. System 0 still checks every command; nothing here writes to a motor except through it (``command`` by the
 loop, ``sync_leader`` and ``leader_torque`` here), and nothing here waits: a stop is never delayed by a takeover.
 
 Fail closed. A leader reading whose time does not move forward, of the wrong shape, not finite, or whose ``engaged``
@@ -74,7 +75,7 @@ from typing import Any
 
 import numpy as np
 
-from rplat.station.blend import Blend, step_cap, toward
+from rplat.station.blend import Blend, step_cap, tick_cap, toward
 from rplat.station.collect import TeleopRefused, reading_time_ns, teleop_joints
 from rplat.station.executor import LoadRefused, Pick, PolicyError
 from rplat.station.loop import ControlLoop
@@ -199,6 +200,7 @@ class Takeover:
         self._bound = False
         self.arm = ""
         self._episode_t0: int | None = None
+        self._prev_t: int | None = None  # the last tick's command time: this tick's cap counts from it
         self._last_time_ns: int | None = None  # the last leader reading's time: every reading must come after it
         self._clear_take()
 
@@ -229,6 +231,7 @@ class Takeover:
         self._max_step = np.asarray(lim.max_step, dtype=float)
         self.period_s = float(loop.period_s)
         self.cap = step_cap(lim.max_step, lim.max_speed, self.period_s, self.settings.step_margin)
+        self._max_speed = np.asarray(lim.max_speed, dtype=float)
         self.arm = arm.role
         self._s0 = s0
         self._emit_raw = lambda type_, data, t: loop.w.event(type_, data, t_ns=t)
@@ -267,7 +270,7 @@ class Takeover:
         torque = self._torque
         self._clear_take()
         self._torque = torque
-        self.state, self.tag, self._episode_t0 = AUTONOMOUS, None, None
+        self.state, self.tag, self._episode_t0, self._prev_t = AUTONOMOUS, None, None, None
         if self.operator is not None:
             self.operator.reset()
 
@@ -285,6 +288,9 @@ class Takeover:
         t = max(int(t_sched_ns), int(now_ns))  # when the command goes out
         if self._episode_t0 is None:
             self._episode_t0 = t
+        gap_s = self.period_s if self._prev_t is None else max(0, t - self._prev_t) / 1e9
+        self._prev_t = t
+        cap = tick_cap(self.cap, self._max_speed, gap_s, self.settings.step_margin)  # never above ``self.cap``
         want = self._take_request()
         if self.operator is not None and want is None:
             want = self.operator.poll(self.state, (t - self._episode_t0) / 1e9, (t - self._t_state) / 1e9)
@@ -323,14 +329,14 @@ class Takeover:
                 desired = prev.copy()
                 desired[self._idx] = r.values
                 if st == BLEND_IN:
-                    target = self._blend.next(t, desired, prev)
+                    target = self._blend.next(t, desired, prev, cap)
                     if self._blend.done:
                         self._go(TAKEOVER_START, t, "blended into the person's control")
                     elif self._blend.overdue(t, self.settings.settle_s):
                         self._timeout(BLEND_IN, self.settings.blend_s + self.settings.settle_s, t,
                                       self._gap("the follower stayed", target, desired, "behind the leader"))
                     return Pick(target, None, None)
-                target, _ = toward(prev, desired, self.cap, self._lo, self._hi)
+                target, _ = toward(prev, desired, cap, self._lo, self._hi)
                 if st == TAKEOVER_START:
                     self._go(CORRECTING, t, "the person drives")
                 elif (t - self._t_state) / 1e9 > self.settings.correct_s:
@@ -354,7 +360,7 @@ class Takeover:
                         self._timeout(BLEND_OUT, self.settings.blend_s + self.settings.settle_s, t,
                                       "the policy gave no row to blend into")
                     return p
-                target = self._blend.next(t, p.target, prev)
+                target = self._blend.next(t, p.target, prev, cap)
                 if self._blend.done:
                     self._go(AUTONOMOUS, t, "blended back into the policy")
                     self._emit("takeover_end", {"arm": self.arm}, t)
@@ -439,6 +445,8 @@ class Takeover:
     # ------------------------------------------------------------ helpers
 
     def _read(self, t: int, *, check_jump: bool) -> _Reading:
+        if self._last is not None and t == self._last_tick_ns:
+            return self._last  # one reading per tick: a second read in the same tick may repeat the first's time
         r = self.device.read()
         ns = reading_time_ns(getattr(r, "time_ns", None), self._last_time_ns)
         vals = getattr(r, "values", None)

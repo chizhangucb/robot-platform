@@ -90,3 +90,31 @@ def test_a_blend_refuses_a_bad_incoming_target():
         b.next(10, [0, math.nan, 0], np.zeros(3))
     with pytest.raises(ValueError):
         b.overdue(10, 0.0)
+
+
+def test_tick_cap_is_smaller_for_an_early_tick_and_never_above_the_cap():
+    from rplat.station.blend import tick_cap
+
+    cap = np.array([0.03, 0.03, 0.01])
+    assert np.allclose(tick_cap(cap, [3.0, 3.0, 3.0], 0.005, 0.5), [0.0075, 0.0075, 0.0075])
+    assert np.allclose(tick_cap(cap, [3.0, 3.0, 3.0], 0.5, 0.5), cap)  # a late tick moves no more than the cap
+    assert np.allclose(tick_cap(cap, [3.0, 3.0, 3.0], 0.0, 0.5), 0.0)  # no time between ticks: no motion
+    for bad in ((cap, [3.0] * 3, -0.01, 0.5), (cap, [3.0] * 3, math.nan, 0.5), (cap, [3.0] * 2, 0.02, 0.5),
+                (cap, [3.0] * 3, True, 0.5), (cap, [3.0] * 3, 0.02, 0.0)):
+        with pytest.raises(ValueError):
+            tick_cap(*bad)
+
+
+def test_toward_with_a_zero_cap_holds_and_a_negative_cap_is_refused():
+    t, held = toward([0, 0, 0], [0.1, 0, 0], np.zeros(3))
+    assert held and np.allclose(t, 0)
+    with pytest.raises(ValueError):
+        toward([0, 0, 0], [0.1, 0, 0], np.array([0.1, -0.1, 0.1]))
+
+
+def test_a_blend_takes_a_smaller_cap_for_one_tick_never_a_larger_one():
+    b = Blend([0, 0, 0], 0, 0.5, CAP)
+    t = b.next(10**9, [1.0, 0, 0], np.zeros(3), cap=np.full(3, 0.01))
+    assert np.allclose(t, [0.01, 0, 0])
+    t = b.next(10**9, [1.0, 0, 0], np.zeros(3), cap=np.full(3, 1.0))
+    assert np.allclose(t, [0.03, 0, 0])

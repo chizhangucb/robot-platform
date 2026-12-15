@@ -59,6 +59,18 @@ def step_cap(max_step: Sequence[float], max_speed: Sequence[float], period_s: fl
     return np.minimum(step, speed * period) * float(margin)
 
 
+def tick_cap(cap: np.ndarray, max_speed: Sequence[float], gap_s: float, margin: float = 0.5) -> np.ndarray:
+    """``cap`` for a tick that comes ``gap_s`` after the last one: System 0's speed limit counts from the real gap
+    between two writes, so a tick that comes early (after a late one) moves less. Never above ``cap``."""
+    c = _vec(cap, "cap")
+    speed = _vec(max_speed, "max_speed", len(c))
+    if isinstance(gap_s, bool) or not isinstance(gap_s, (int, float)) or not (math.isfinite(gap_s) and gap_s >= 0):
+        raise ValueError(f"gap_s must be a finite number of seconds >= 0, got {gap_s!r}")
+    if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not (0 < margin <= 1):
+        raise ValueError(f"margin must be a number in (0, 1], got {margin!r}")
+    return np.minimum(c, speed * float(gap_s) * float(margin))
+
+
 def toward(prev: Sequence[float] | np.ndarray, desired: Sequence[float] | np.ndarray, cap: np.ndarray,
            lo: Sequence[float] | None = None, hi: Sequence[float] | None = None) -> tuple[np.ndarray, bool]:
     """``desired`` kept inside ``[lo, hi]``, then reached from ``prev`` by at most ``cap`` per joint. Returns the
@@ -67,8 +79,8 @@ def toward(prev: Sequence[float] | np.ndarray, desired: Sequence[float] | np.nda
     n = len(p)
     d = _vec(desired, "desired", n)
     c = _vec(cap, "cap", n)
-    if (c <= 0).any():
-        raise ValueError("cap must be > 0 on every joint")
+    if (c < 0).any():
+        raise ValueError("cap must be >= 0 on every joint")
     if lo is not None or hi is not None:
         lo_ = _vec(lo, "lo", n) if lo is not None else np.full(n, -np.inf)
         hi_ = _vec(hi, "hi", n) if hi is not None else np.full(n, np.inf)
@@ -104,12 +116,14 @@ class Blend:
         return min(1.0, max(0.0, (int(t_ns) - self.t0_ns) / (self.blend_s * 1e9)))
 
     def next(self, t_ns: int, incoming: Sequence[float] | np.ndarray,
-             prev: Sequence[float] | np.ndarray) -> np.ndarray:
-        """The target for the tick at ``t_ns``, given the incoming target now and the last applied command."""
+             prev: Sequence[float] | np.ndarray, cap: np.ndarray | None = None) -> np.ndarray:
+        """The target for the tick at ``t_ns``, given the incoming target now and the last applied command.
+        ``cap``, if given, is this tick's cap (a tick that comes early may move less); never above the blend's."""
         w = self.weight(t_ns)
         inc = _vec(incoming, "incoming", len(self.start))
         desired = self.start + w * (inc - self.start)
-        target, held = toward(prev, desired, self.cap, self.lo, self.hi)
+        c = self.cap if cap is None else np.minimum(self.cap, _vec(cap, "cap", len(self.start)))
+        target, held = toward(prev, desired, c, self.lo, self.hi)
         self.done = w >= 1.0 and not held
         return target
 
