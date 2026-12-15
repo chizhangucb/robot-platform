@@ -2,7 +2,7 @@
 
 Status: **draft, waiting for Chi's go.** Nothing here is built, ticketed or spent yet.
 
-- Spec: GitHub issue 1. Terms: `GLOSSARY.md`. Decisions: `docs/adr/`. Background and lessons: `PLAN.md`.
+- Spec: Linear ticket CHI-978 (moved from GitHub issue 1). Terms: `GLOSSARY.md`. Decisions: `docs/adr/`. Background and lessons: `PLAN.md`.
 - This file wins over `PLAN.md` section 7 and 8 where they differ.
 - A builder reads "Rules for every PR" and its own section, nothing else from this file.
 
@@ -26,7 +26,7 @@ The scaffold at `528c7c5` (about 1,300 lines, 4 tests, broken `rplat` command) b
 - [ ] Each PR lands the lesson tests for its area under `tests/lessons/`, named after the lesson (`PLAN.md` section 6).
 - [ ] CI is offline: no network, no keys. Real adapters skip with the unmet requirement named.
 - [ ] Live proof with a real service (Supabase, R2, Hugging Face) runs from the builder's Mac with `.env`. Never print or commit a value.
-- [ ] PR body names the Linear ticket and issue 1, and pastes the unit, live and perf evidence.
+- [ ] PR body names its Linear ticket, and pastes the unit, live and perf evidence.
 - [ ] No em dashes. Commit style: short imperative subject.
 - [ ] Anything that costs money, makes an account, changes a repo setting or is public: stop and ask the coordinator, who asks Chi.
 
