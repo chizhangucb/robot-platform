@@ -342,6 +342,48 @@ class SQLRecords:
             raise ValueError(f"{row['kind']} {row['id']} is write-once and already stored") from None
         return record
 
+    def put_if_unmoved(self, record: Record | None, expect: dict[tuple[str, str], int | None]) -> Record | None:
+        """Insert ``record`` as a new row (``None``: insert nothing; never a merge: an existing row must be equal)
+        only if every ``(kind, id)`` row in ``expect`` is still at the version given (``None``: not stored). One
+        transaction that takes the database's write lock before it reads (SQLite ``BEGIN IMMEDIATE``, Postgres
+        ``SHARE ROW EXCLUSIVE`` on ``records``), so no write to those rows lands between the check and the insert.
+        ``StaleVersion`` names every row that moved, and nothing is written. Hold it briefly: every other writer of
+        this database waits for it."""
+        once = isinstance(record, WriteOnce)
+        if record is not None:
+            self._check_refs(record)
+            if once and (problem := chain_problem(record, self.try_get)):
+                raise ValueError(problem)
+        try:
+            with self._lock, self.Session.begin() as s:
+                s.execute(text("BEGIN IMMEDIATE") if self._sqlite
+                          else text("LOCK TABLE records IN SHARE ROW EXCLUSIVE MODE"))
+                by_kind: dict[str, list[str]] = {}
+                for kind, id_ in expect:
+                    by_kind.setdefault(kind, []).append(id_)
+                now: dict[tuple[str, str], int | None] = {}
+                for kind, ids in by_kind.items():
+                    for i in range(0, len(ids), 500):
+                        for id_, v in s.execute(select(Row.id, Row.version).where(Row.kind == kind,
+                                                                                    Row.id.in_(ids[i:i + 500]))):
+                            now[(kind, id_)] = int(v)
+                moved = sorted(k for k, v in expect.items() if now.get(k) != v)
+                if moved:
+                    raise StaleVersion("written since they were read: " + ", ".join(
+                        f"{k} {i} (version {now.get((k, i))}, expected {expect[(k, i)]})" for k, i in moved))
+                if record is not None:
+                    s.add(Row(**self._row(record), version=1, chain=chain_key(record) if once else None))
+                    s.flush()
+                    self._check_fence(s, record)
+                    self._set_links(s, record)
+        except IntegrityError:
+            with self.Session() as s:
+                old = s.get(Row, (record.record_kind(), record.id))
+            if old is not None and type(record).model_validate_json(old.body) == record:
+                return record
+            raise ValueError(f"{record.record_kind()} {record.id} is already stored, with other fields") from None
+        return record
+
     def get(self, cls: type[Record], id: str) -> Record:
         with self.Session() as s:
             row = s.get(Row, (cls.record_kind(), id))

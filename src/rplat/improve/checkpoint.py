@@ -4,9 +4,13 @@ Training (``train_checkpoint``, ``rplat train``):
 
 1. The revision's newest norm stats are verified for it (``verify_stats``, A03), the model-free audit passes
    (``audit_view``), and every training episode's rights are read from both copies (index and meta store): any
-   restriction training does not understand refuses the run. Rights are read again, from every copy, after the
-   frames are read, after the export is written and right before the job is submitted (any change refuses the
-   run), and after the job finishes, before the checkpoint record (any change fails the job, with no record).
+   restriction training does not understand refuses the run. Each read also takes every copy's write marker (the
+   meta row version, the count of index label rows), so a rights record written and put back is still seen.
+   Rights are read again, from every copy, after the frames are read, after the export is written and right
+   before the job is submitted (any change refuses the run), and after the job finishes. The checkpoint record is
+   stored in one step under the locks rights writes take (``_record_checkpoint``): a last full read, then a check
+   that no episode's meta row version moved since the first read, in the same transaction as the insert. Any
+   write found fails the job, with no record. No lock is held while the job runs.
 2. Frames are read only through the revision's ``TrainingView`` with its use checks, so held-out and eval
    episodes never reach training. The station facts the frames were recorded under (control rate, the arm's joints
    and command space) come from each session's snapshot record and must agree across sessions.
@@ -247,6 +251,9 @@ class ExportedView:
     #: Read again after the frames, before the job is submitted and before its checkpoint is recorded: any change
     #: refuses
     rights: dict[str, str] = field(default_factory=dict)
+    #: the meta row version of every episode and source in ``rights``, read with it (``None``: not in the meta
+    #: store). The checkpoint record is stored only if none moved (``_record_checkpoint``)
+    versions: dict[str, int | None] = field(default_factory=dict)
 
 
 def _arm_binding(meta: Any, ds: Any, session_id: str, arm: str) -> tuple[float, Any, Any]:
@@ -269,29 +276,43 @@ def _arm_binding(meta: Any, ds: Any, session_id: str, arm: str) -> tuple[float, 
     return float(snap.control_hz), arms[0], snap
 
 
-def _rights_problems(ds: Any, episode_id: str, read: dict[str, Any] | None = None) -> list[str]:
+def _rights_problems(ds: Any, episode_id: str, read: dict[str, Any] | None = None,
+                     labels: Sequence[Mapping[str, Any]] = (), versions: dict[str, int | None] | None = None
+                     ) -> list[str]:
     """Restrictions on an episode or any episode it was derived from, read from every copy (index and meta store).
     Training understands no restriction words yet, so any restriction refuses it. ``read`` collects the rights of
-    every copy as read, per episode, so a later read can tell whether any changed."""
+    every copy as read, per episode, with each copy's write marker: the meta row's version (every write bumps it)
+    and the number of index label rows (append-only), both read before the rights themselves. A later read that
+    finds any marker moved knows a rights record was written in between, even one put back as it was.
+    ``versions`` collects the meta row versions, for the check made with the checkpoint record
+    (``_record_checkpoint``). ``labels`` is the index's label table, read before any episode."""
     from rplat.schema import Episode
 
     out, cur, seen = [], episode_id, set()
     while cur is not None and cur not in seen:
         seen.add(cur)
         copies, stores = [], []
+        index_writes = None
         if ds.index is not None:
+            index_writes = sum(1 for r in labels if r["episode_id"] == cur)
             try:
                 copies.append(ds.index.episode(cur))
                 stores.append("index")
             except KeyError:
                 pass
-        got = ds.meta.try_get(Episode, cur)
+        try:
+            got, version = ds.meta.get_versioned(Episode, cur)
+        except KeyError:
+            got, version = None, None
         if got is not None:
             copies.append(got)
             stores.append("meta")
+        if versions is not None:
+            versions[cur] = version
         if read is not None:
-            read[cur] = canonical([[s, e.rights.model_dump(mode="json"), e.derived_from]
-                                   for s, e in zip(stores, copies)])
+            read[cur] = canonical({"copies": [[s, e.rights.model_dump(mode="json"), e.derived_from]
+                                              for s, e in zip(stores, copies)],
+                                   "writes": {"meta": version, "index": index_writes}})
         if not copies:
             out.append(f"episode {cur} is in no store: its rights cannot be read")
             break
@@ -307,10 +328,17 @@ def _rights_problems(ds: Any, episode_id: str, read: dict[str, Any] | None = Non
     return out
 
 
-def _rights_read(ds: Any, episode_ids: Sequence[str]) -> tuple[list[str], dict[str, str]]:
-    """(problems, what was read) for every episode and its sources, from every copy."""
+def _rights_read(ds: Any, episode_ids: Sequence[str], versions: dict[str, int | None] | None = None
+                 ) -> tuple[list[str], dict[str, str]]:
+    """(problems, what was read) for every episode and its sources, from every copy. A meta store that cannot tell
+    whether a record was written since it was read (no row versions) refuses: training could not tell either."""
+    missing = [m for m in ("get_versioned", "put_if_unmoved") if not callable(getattr(ds.meta, m, None))]
+    if missing:
+        raise TrainingRefused(f"meta store {type(ds.meta).__name__} has no {missing}: it cannot tell whether "
+                              "rights were written while training ran, so training does not start")
+    labels = ds.index.rows("label") if ds.index is not None else ()
     read: dict[str, str] = {}
-    return [p for e in episode_ids for p in _rights_problems(ds, e, read)], read
+    return [p for e in episode_ids for p in _rights_problems(ds, e, read, labels, versions)], read
 
 
 def _rights_again(ds: Any, episode_ids: Sequence[str], decided: Mapping[str, str], when: str) -> list[str]:
@@ -319,7 +347,7 @@ def _rights_again(ds: Any, episode_ids: Sequence[str], decided: Mapping[str, str
     problems, now = _rights_read(ds, episode_ids)
     changed = sorted(e for e in set(now) | set(decided) if now.get(e) != decided.get(e))
     if changed:
-        problems.append(f"the rights of episode {', '.join(changed)} changed since training was decided")
+        problems.append(f"the rights of episode {', '.join(changed)} were written since training was decided")
     return [f"{when}: {p}" for p in problems]
 
 
@@ -335,7 +363,8 @@ def export_view(ds: Any, revision: Any, ns: Any, stats_art: Mapping[str, Any], d
     eval_ids = set(revision.episodes_in("eval"))
     if not view.episodes:
         raise TrainingRefused(f"revision {revision.id} has no training episodes")
-    problems, rights = _rights_read(ds, [ep.id for ep in view.episodes])
+    versions: dict[str, int | None] = {}
+    problems, rights = _rights_read(ds, [ep.id for ep in view.episodes], versions)
     if problems:
         raise TrainingRefused(problems)
     states, actions, eps, steps, weights = [], [], [], [], []
@@ -404,7 +433,8 @@ def export_view(ds: Any, revision: Any, ns: Any, stats_art: Mapping[str, Any], d
                                "episode": np.asarray(eps, dtype=np.int64), "step": np.asarray(steps, dtype=np.int64),
                                "weight": np.asarray(weights, dtype=np.float64)})
     full = {**info, "joint_order": order, "command_space": command_space}
-    return ExportedView(full, [e.id for e in view.episodes], len(states), snaps, sorted(provenance), rights)
+    return ExportedView(full, [e.id for e in view.episodes], len(states), snaps, sorted(provenance), rights,
+                        versions)
 
 
 # ---------------------------------------------------------------- training
@@ -467,6 +497,31 @@ def _commit_artifact(blob: Any, key: str, data: bytes, sha: str) -> None:
     blob.put(key, data)
     if sha256_hex(blob.get(key)) != sha:
         raise TrainingFailed(f"blob {key} does not read back as written")
+
+
+def _record_checkpoint(ds: Any, ck: Any, exported: ExportedView, cid: str, job_id: str) -> Any:
+    """Store the checkpoint record (``ck``; ``None`` when an equal training already stored it) only if no rights
+    record of any trained episode or source, in either copy, was written since training was decided on it. One
+    step under the locks rights writes take: the index's lock file around a full rights read and the meta store's
+    write, whose transaction checks every episode's row version against the one read before the first frame and
+    stores the record under the database's write lock. A write found refuses (``TrainingFailed``, the episode
+    named), with no record. Held for reads and one insert, never while the job runs."""
+    import contextlib
+
+    from rplat.schema import Episode
+    from rplat.store.integrity import StaleVersion
+
+    when = "when the checkpoint was recorded"
+    with ds.index._locked() if ds.index is not None else contextlib.nullcontext():
+        problems = _rights_again(ds, exported.episodes, exported.rights, when)
+        if problems:
+            raise TrainingFailed(f"training job {cid}: " + "; ".join(problems), job_id)
+        expect = {(Episode.record_kind(), e): v for e, v in exported.versions.items()}
+        try:
+            return ds.meta.put_if_unmoved(ck, expect)
+        except StaleVersion as e:
+            raise TrainingFailed(f"training job {cid}: {when}: the rights records of episodes were {e}", job_id) \
+                from None
 
 
 def _record_success(meta: Any, job_id: str, ck_id: str, log: str, attempts: int = 3) -> Any:
@@ -606,19 +661,22 @@ def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, me
         ck_id = checkpoint_id_for(rev.workspace_id, rev.task_id, rev.id, ex)
         key = artifact_key(rev.workspace_id, sha)
         _commit_artifact(blob, key, data, sha)
-        # a restriction (or any rights change) that landed while the job ran: the job fails, no checkpoint record
-        # names the artifact (the blob stays unreferenced, see the module doc)
+        # a restriction (or any rights write) that landed while the job ran: the job fails, no checkpoint record
+        # names the artifact (the blob stays unreferenced, see the module doc). Read without a lock, to name it
+        # early; ``_record_checkpoint`` makes the check that decides, under the locks
         problems = _rights_again(ds, exported.episodes, exported.rights, "after the job finished")
         if problems:
             raise TrainingFailed(f"training job {cid}: " + "; ".join(problems), job_id)
         existing = meta.try_get(Checkpoint, ck_id)
         reused = existing is not None
-        if existing is None:
+        if existing is not None:  # nothing new is stored, but the job succeeds only on the same rights check
+            _record_checkpoint(ds, None, exported, cid, job_id)
+        else:
             ck = Checkpoint(id=ck_id, workspace_id=rev.workspace_id, task_id=rev.task_id, policy_adapter=POLICY,
                             execution=ex, dataset_revision_id=rev.id, training_job_id=job_id, artifact_key=key,
                             metrics={f"train/{k}": v for k, v in metrics.items()})
             try:
-                ck = meta.put(ck)
+                ck = _record_checkpoint(ds, ck, exported, cid, job_id)
             except ValueError:
                 existing = meta.try_get(Checkpoint, ck_id)  # made by a twin job at the same moment
                 if existing is None:
