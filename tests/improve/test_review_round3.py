@@ -8,8 +8,10 @@ written at any time since the first read. Each read takes every copy's write mar
 label rows), and the last check and the insert are one step under the locks rights writes take.
 """
 import fcntl
+import os
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 from a10_kit import datasets, recipe
@@ -63,8 +65,9 @@ def write_rights(trained: Any, eid: str, source: str, value: str) -> None:
         other = trained.platform.meta.reopen()
         ep = other.get(Episode, eid)
         other.update(Episode, eid, rights=ep.rights.model_copy(update={"restrictions": (value,) if value else ()}))
-    else:
-        Index(trained.platform.home / "index").add_label(eid, "license", value)
+    else:  # no member named: the system picks the local owner of the home that holds the data (ADR 0016)
+        with mock.patch.dict(os.environ, {"RPLAT_HOME": str(trained.platform.home)}):
+            Index(trained.platform.home / "index").add_label(eid, "license", value)
 
 
 def train(trained: Any, compute: Compute, **over: Any) -> Any:
