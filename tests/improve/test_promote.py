@@ -160,7 +160,7 @@ def test_nothing_to_check_without_a_baseline_or_after_a_restore(pair):
     with pytest.raises(CheckRefused, match="nothing is promoted"):
         check_regression(p, rule=RULE, runner=seeded(True), **kw(pr))
     promote(p, pr.good, **kw(pr))
-    with pytest.raises(CheckRefused, match="first promotion is its baseline"):
+    with pytest.raises(CheckRefused, match="no recorded baseline: it is the station's starting point"):
         check_regression(p, rule=RULE, runner=seeded(True), **kw(pr))
     promote(p, pr.worse, **kw(pr))
     check_regression(p, rule=RULE, runner=seeded(True), **kw(pr))
