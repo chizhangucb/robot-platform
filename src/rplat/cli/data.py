@@ -149,6 +149,11 @@ def register(app: typer.Typer) -> None:
         except _Refused as e:
             typer.echo(f"refused: {e}", err=True)
             raise typer.Exit(1) from None
+        try:  # all or nothing: who decides is checked for every workspace before anything is recorded
+            _check_decider(meta, eps, member)
+        except RightsRefused as e:
+            typer.echo(f"refused: {e}", err=True)
+            raise typer.Exit(1) from None
         done = []
         for ep in eps:
             try:
@@ -175,6 +180,24 @@ def register(app: typer.Typer) -> None:
 
 class _Refused(Exception):
     pass
+
+
+def _check_decider(meta, eps, member) -> None:
+    """``RightsRefused`` before anything is written when the decider could not decide for every episode: a named
+    member must be an Admin of each workspace; with none named (the local owner) every episode must be in the
+    plain local workspace."""
+    from rplat.data.index import RightsRefused, check_rights_decider
+    from rplat.station.snapshot import LOCAL_WORKSPACE_ID
+
+    spaces = sorted({e.workspace_id for e in eps})
+    if member is None:
+        other = [w for w in spaces if w != LOCAL_WORKSPACE_ID]
+        if other:
+            raise RightsRefused(f"nobody is signed in, and the local owner decides only in {LOCAL_WORKSPACE_ID}, "
+                                f"not in {other}: nothing was recorded")
+        return
+    for ws in spaces:
+        check_rights_decider(meta, ws, member)
 
 
 def _decision_target(targets: list[str], index: Path | None):

@@ -167,6 +167,17 @@ def test_a_login_file_that_cannot_be_read_is_not_signed_out(home, tmp_path):
 # ---------------------------------------------------------------- nowhere else
 
 
+def test_rplat_data_license_records_nothing_when_one_target_is_outside_the_local_workspace(home, tmp_path):
+    world = World(home)
+    local_ids = local_import(world, tmp_path)
+    other_ids = local_import(world, tmp_path, ws=new_id("ws"), name="other")
+    before = len(world.index.rows("label"))
+    code, out = run("data", "license", local_ids[0], other_ids[0], "mit")
+    assert code == 1 and "nothing was recorded" in out
+    assert len(world.index.rows("label")) == before and owners(world.platform.meta) == []
+
+
+
 def test_the_local_owner_has_no_power_outside_the_local_workspace(home, tmp_path):
     world = World(home)
     local_ids = local_import(world, tmp_path)
