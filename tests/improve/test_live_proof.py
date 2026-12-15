@@ -109,7 +109,7 @@ def test_a10_live_proof(tmp_path, monkeypatch):
         nonlocal seed
         reset_stations()
         r = run_sim_session(p, SimWiring(control_hz=RATE), episodes=n, workspace_id=WS, allow_fakes=True,
-                            sim_time=True, threaded=False, seed=seed, episode_s=12.0)
+                            sim_time=True, threaded=False, seed=seed, episode_s=12.0, policy_name="scripted")
         assert r.stopped is None, r.stopped
         sessions.append(r.session_id)
         recorded.extend(e.outcome for e in r.episodes)

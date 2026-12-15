@@ -44,7 +44,7 @@ def record(platform: Platform, *, sessions: int, per_session: int, episode_s: fl
     for k in range(sessions):
         r = run_sim_session(platform, SimWiring(control_hz=RATE), episodes=per_session, workspace_id=WS,
                             allow_fakes=True, sim_time=True, threaded=threaded, seed=seed0 + k * per_session,
-                            episode_s=episode_s)
+                            episode_s=episode_s, policy_name="scripted")
         assert r.stopped is None, r.stopped
         out.append(r)
     return out

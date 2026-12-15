@@ -1215,11 +1215,14 @@ class SessionResult:
     file_state: str = FILE_NOT_ENDED  # what the session file is now (``FILE_STATES``)
     caught_up: list[str] = field(default_factory=list)  # sealed sessions an earlier run left unindexed, indexed now
     catch_up_skipped: list[str] = field(default_factory=list)  # one line per file catch-up did not index, and why
+    selected_by: str = "explicit"  # "explicit" (a policy or checkpoint was given) or "promotion" (the station default)
+    promotion_id: str | None = None  # the promotion row that chose the checkpoint, when selected_by is "promotion"
 
     def to_dict(self) -> dict[str, Any]:
         return {"session_id": self.session_id, "path": self.path, "station_id": self.station_id,
                 "snapshot_id": self.snapshot_id, "snapshot_digest": self.snapshot_digest,
-                "checkpoint_id": self.checkpoint_id, "rate_hz": self.rate_hz, "stopped": self.stopped,
+                "checkpoint_id": self.checkpoint_id, "selected_by": self.selected_by,
+                "promotion_id": self.promotion_id, "rate_hz": self.rate_hz, "stopped": self.stopped,
                 "enrolled": self.enrolled, "jitter": self.jitter, "file_state": self.file_state,
                 "caught_up": self.caught_up, "catch_up_skipped": self.catch_up_skipped,
                 "episodes": [{"episode_id": e.episode_id, "index": e.index, "end_reason": e.end_reason,
@@ -1303,15 +1306,19 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
     index it and store its records. A station never enrolled is enrolled first (nominal wiring), which only a
     simulated station allows.
 
-    Without ``checkpoint_id`` the policy is the scripted baseline. With it, the trained checkpoint is opened and
-    verified for this station and host (``rplat.improve.checkpoint.open_for_station``: artifact, norm stats,
-    execution settings, latency), and runs with its own steps per call and horizon: a ``steps_per_call`` or
-    ``horizon`` given that differs is refused, never overridden. ``policy_name``, if given, must be its adapter.
+    What runs: ``checkpoint_id`` if given; else the scripted baseline if ``policy_name`` is ``"scripted"``; else
+    (no policy given at all) the station's promoted checkpoint (``rplat.improve.promote.start_selection``), refused
+    by name (``LoadRefused``) when the station has none it can run, never a fallback. A trained checkpoint, given or
+    promoted, is opened and verified for this station and host (``rplat.improve.checkpoint.open_for_station``:
+    artifact, norm stats, execution settings, latency), and runs with its own steps per call and horizon: a
+    ``steps_per_call`` or ``horizon`` given that differs is refused, never overridden. ``policy_name``, if given
+    with a checkpoint, must be its adapter. The result names the checkpoint, ``selected_by`` ("explicit" or
+    "promotion") and the promotion row, and a ``policy_selected`` event records the same before anything moves.
     The scripted baseline runs 5 steps per call of 10-row chunks unless told otherwise."""
     from rplat.data.index import Index
     from rplat.data.session import SessionMeta, SessionWriter
     from rplat.safety import System0
-    from rplat.schema import InitialCondition, new_id
+    from rplat.schema import Event, InitialCondition, new_id
     from rplat.station import calibration as cal
     from rplat.station import health
     from rplat.station import snapshot as snap
@@ -1325,6 +1332,17 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
                           "(trained checkpoints, A10, run by checkpoint id)")
     require_allowed("robot", "sim6", allow_fakes)
     meta, blob = platform.meta, platform.blob
+    selected_by, promotion_id = "explicit", None
+    if checkpoint_id is None and policy_name is None:  # no policy given: the station's promoted checkpoint runs
+        from rplat.improve.promote import PromotionRefused, start_selection
+
+        try:
+            checkpoint_id, promotion_id = start_selection(meta, workspace_id, wiring.station)
+        except PromotionRefused as e:
+            raise LoadRefused(f"no policy given, so station {wiring.station} would run its promoted checkpoint, and "
+                              f"it has none that can run: {e} (give --policy scripted or --checkpoint <id> to run "
+                              "something else)") from None
+        selected_by = "promotion"
     station = snap.ensure_station(meta, wiring.station, workspace_id, Index(platform.home / "index").locked())
     own_store(meta, station.id)
     folder = platform.workdir("stations", wiring.station)
@@ -1348,10 +1366,17 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
         raise StationBlocked(report)
     opened = None
     if checkpoint_id is not None:
-        from rplat.improve.checkpoint import open_for_station
+        from rplat.improve.checkpoint import CheckpointRefused, open_for_station
 
-        opened = open_for_station(meta, blob, checkpoint_id, equipment=eq, snapshot=expected,
-                                  workspace_id=workspace_id)
+        try:
+            opened = open_for_station(meta, blob, checkpoint_id, equipment=eq, snapshot=expected,
+                                      workspace_id=workspace_id)
+        except CheckpointRefused as e:
+            if selected_by != "promotion":
+                raise
+            raise CheckpointRefused([f"station {wiring.station}'s promoted checkpoint {checkpoint_id} (promotion "
+                                     f"{promotion_id}) does not pass its start verification, and nothing else runs "
+                                     f"in its place: {r}" for r in e.reasons]) from None
         if policy_name not in (None, opened.checkpoint.policy_adapter):
             raise LoadRefused(f"checkpoint {checkpoint_id} is a {opened.checkpoint.policy_adapter} policy, not "
                               f"{policy_name}")
@@ -1396,7 +1421,8 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
                             planner_adapter="none", started_at_ns=clock.mono_ns() + clock.offset_ns)
         writer = SessionWriter(path, smeta, clock_ns=lambda: clock.mono_ns() + clock.offset_ns)
         out = SessionResult(session_id, str(path), station.id, expected.id, expected.digest, ck.id, rate,
-                            enrolled=enrolled, caught_up=caught_up, catch_up_skipped=skipped)
+                            enrolled=enrolled, caught_up=caught_up, catch_up_skipped=skipped,
+                            selected_by=selected_by, promotion_id=promotion_id)
         holder: dict[str, ControlLoop] = {}
         kw: dict[str, Any] = {} if clock.real else {"clock_ns": clock.mono_ns}
         s0 = System0(robot, limits, station_id=station.id, workspace_id=workspace_id, session_id=session_id,
@@ -1412,6 +1438,9 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
         raise
     interrupt: BaseException | None = None
     try:
+        meta.put(Event(workspace_id=workspace_id, station_id=station.id, type="policy_selected", data={
+            "session_id": session_id, "checkpoint_id": ck.id, "policy_adapter": ck.policy_adapter,
+            "selected_by": selected_by, "promotion_id": promotion_id}))  # what drives the arm, before anything moves
         loop.setup()
         for i in range(episodes):
             ic = InitialCondition(seed=seed + i, arm_start={role: start})

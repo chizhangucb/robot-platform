@@ -351,6 +351,22 @@ def _rights_again(ds: Any, episode_ids: Sequence[str], decided: Mapping[str, str
     return [f"{when}: {p}" for p in problems]
 
 
+def _rate_problem(ep: Any, role: str, track: Any, snapshot_hz: float) -> str | None:
+    """The episode's rate by the rule every exporter uses (CHI-1014): its control steps state a rate (``nominal_hz``,
+    exact, never measured), and it is exactly the snapshot's control rate, the rate the checkpoint is labelled with.
+    None when it is."""
+    from rplat.data.loader import stated_hz
+
+    hz = stated_hz(track.nominal_hz)
+    if hz is None:
+        return (f"episode {ep.id}: arm {role}'s control steps state no recording rate (no nominal_hz), so whether "
+                f"it was recorded at its snapshot's {snapshot_hz:g} Hz cannot be told")
+    if hz != snapshot_hz:
+        return (f"episode {ep.id}: arm {role}'s control steps state {hz:g} Hz, its station snapshot says "
+                f"{snapshot_hz:g} Hz: the checkpoint's rate would not be the rate its frames were recorded at")
+    return None
+
+
 def export_view(ds: Any, revision: Any, ns: Any, stats_art: Mapping[str, Any], dest: Path) -> ExportedView:
     """Write the revision's training view as a dataset directory for the trainer. Everything is read through the
     ``TrainingView``, each episode checked for use as it is read."""
@@ -386,6 +402,9 @@ def export_view(ds: Any, revision: Any, ns: Any, stats_art: Mapping[str, Any], d
         role = roles.pop()
         track = view.source.tracks(ep.session_id).arms[role]
         hz, binding, snap = _arm_binding(ds.meta, ds, ep.session_id, role)
+        problem = _rate_problem(ep, role, track, hz)
+        if problem:
+            raise TrainingRefused([problem])
         names = tuple(binding.joint_names)
         if tuple(track.joint_names) != names or tuple(track.action_names) != names:
             raise TrainingRefused([f"episode {ep.id}: recorded joints {list(track.joint_names)} and actions "
@@ -741,7 +760,9 @@ def is_trained(ck: Any, policy: Any = None) -> bool:
 
 
 def open_checkpoint(meta: Any, blob: Any, checkpoint_id: str) -> Opened:
-    """Load a trained checkpoint's policy, verified: artifact bytes, artifact against record, norm stats."""
+    """Load a trained checkpoint's policy, verified: artifact bytes, artifact against record, every execution
+    setting against the checkpoint's content-addressed id (an edited setting never starts), norm stats (the record
+    against its hashed artifact, the artifact against the checkpoint)."""
     from rplat import slots
     from rplat.schema import Checkpoint, NormStats
 
@@ -778,6 +799,10 @@ def open_checkpoint(meta: Any, blob: Any, checkpoint_id: str) -> Opened:
         raise CheckpointRefused([f"checkpoint {ck.id}: the artifact does not load: {e}"]) from None
     h = policy.header
     problems = []
+    if ck.dataset_revision_id is not None and checkpoint_id_for(ck.workspace_id, ck.task_id, ck.dataset_revision_id,
+                                                                ex) != ck.id:
+        problems.append("its execution settings are not the ones it was recorded with (its id is derived from "
+                        "every one of them, steps per call and horizon included): a changed setting never starts")
     if policy.action_spec().sha256() != ex.action_spec_sha256:
         problems.append("the artifact's action spec differs from the checkpoint's")
     if tuple(policy.observation_spec()) != tuple(ex.observation_spec):
@@ -803,6 +828,13 @@ def open_checkpoint(meta: Any, blob: Any, checkpoint_id: str) -> Opened:
             problems.append(f"norm stats {ns.id} do not have the digest the checkpoint was trained with")
         try:
             art = _stats_artifact(blob, ns)
+            stated = {"episode_ids": list(ns.episode_ids), "names": list(ns.names),
+                      "revision_id": ns.dataset_revision_id}
+            hashed = {k: art.get(k) for k in stated}
+            changed = sorted(k for k in stated if stated[k] != hashed[k])
+            if changed:
+                problems.append(f"norm stats {ns.id}: the record's {changed} differ from its hashed artifact (the "
+                                "record was changed after the stats were computed)")
             want = norm_from_stats(art, h["arm"], h["joints"])
             have = {k: list(h["norm"][k]) for k in want}
             if have != want:
