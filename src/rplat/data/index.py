@@ -21,7 +21,7 @@ import re
 import secrets
 import threading
 import time
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -65,6 +65,9 @@ MANIFEST = "manifest.json"  # names the file of each table in the current genera
 _TABLE_FILE = re.compile(r"^(session|episode|stream|event|label)(-[0-9a-f]+)?\.parquet$")
 _READ_TRIES = 50  # a read that keeps meeting a switch starts again, this many times at most
 RIGHTS_LABELS = ("license",)  # a person's decision about the licence (ADR 0016): the latest wins, a member is required
+# The folder ``rplat twin generate`` writes its drafts in (next to the publish folder, never inside it). An index row
+# never names a file in it. Which files are generated is read from the file itself (``generate_journal.MARKER``).
+STAGING_DIR_NAME = "twin-generate-staging"
 
 _S, _I = pa.string(), pa.int64()
 _SCHEMAS: dict[str, pa.Schema] = {
@@ -181,6 +184,11 @@ def session_rights(events: Sequence[dict[str, Any]], episode_id: str | None = No
     event was captured here: the default. An import event that is unreadable or claims no clear licence gives unknown
     rights, which block every export until a person decides otherwise."""
     ev = next((e for e in events if e["type"] == IMPORT_EVENT), None)
+    generated = [e.get("episode_id") for e in events if e["type"] == "episode_start"
+                 and isinstance(e.get("data"), dict) and e["data"].get("source") == "generated"]
+    if generated:  # never the capture default, never an import claim: each generated episode states its own
+        raise SessionError(f"session holds generated episodes {generated}: their rights are each episode's own "
+                           "sim:twin record, never the station_capture default or an import claim")
     if ev is None:
         return Rights()
     return claimed_rights(ev["data"] if isinstance(ev.get("data"), dict) else {}, episode_id)
@@ -198,6 +206,77 @@ def _dt(ns: int) -> datetime:
 
 class IndexCorrupt(SessionError):
     """The index manifest cannot be read. Nothing is guessed: fix or rebuild the index."""
+
+
+def _refuse_staging_pointer(key: str) -> None:
+    """An index row names the published file. It never names the generator's staging directory."""
+    if STAGING_DIR_NAME in Path(key).parts:
+        raise SessionError(f"raw_log_key {key} points into the staging folder; an index row never does")
+
+
+_RIGHTS = ("provenance", "license", "owner", "consent")
+_BLANK_RIGHTS = frozenset({"unknown", "unspecified", "undecided"})
+
+
+def _stated_text(value: Any, what: str, episode_id: str) -> str:
+    if not isinstance(value, str) or not value.strip() or value.strip().lower() in _BLANK_RIGHTS:
+        raise SessionError(f"episode {episode_id}: {what} must be non-blank text, got {value!r}")
+    return value.strip()
+
+
+def _episode_source(sd: Mapping[str, Any], episode_id: str) -> str:
+    """The episode's source. A missing key stays ``real`` (files written before sources were recorded). A blank
+    or unknown word is refused, never read as real."""
+    from rplat.schema.vocab import EPISODE_SOURCES
+
+    if "source" not in sd or sd.get("source") is None:
+        return "real"
+    source = sd.get("source")
+    if not isinstance(source, str) or not source.strip() or source.strip() not in EPISODE_SOURCES:
+        raise SessionError(f"episode {episode_id}: source must be one of {sorted(EPISODE_SOURCES)}, got {source!r}")
+    return source.strip()
+
+
+def _restrictions(sd: Mapping[str, Any], episode_id: str) -> tuple[str, ...]:
+    restr = sd.get("restrictions")
+    if not isinstance(restr, (list, tuple)) or not all(isinstance(x, str) and x.strip() for x in restr):
+        raise SessionError(f"episode {episode_id}: restrictions must be a list of non-blank strings, got {restr!r}")
+    return tuple(x.strip() for x in restr)
+
+
+def _episode_rights(sd: Mapping[str, Any], source: str, mode: str, episode_id: str,
+                    events: Sequence[dict[str, Any]] = ()) -> Rights:
+    """Rights of one episode. Generated episodes must be a sim session and must name a sim provenance (the twin, the
+    scene and the generator) in their ``episode_start`` record. An episode that states no rights keys takes its
+    session's (``session_rights``: the import claim, or the station_capture default). A rights key that is present and
+    blank is refused, and so is an episode that states rights in a session that also carries an import claim (two
+    answers, none chosen)."""
+    stated = [k for k in (*_RIGHTS, "restrictions") if k in sd]
+    imported = any(e["type"] == IMPORT_EVENT for e in events)
+    if stated and imported:
+        raise SessionError(f"episode {episode_id} states its own rights in an imported session: refusing to pick "
+                           "between the episode and the import claim")
+    if source == "generated":
+        if mode != "sim":
+            raise SessionError(f"episode {episode_id}: generated episodes are sim data, session mode is {mode!r}")
+        missing = [k for k in _RIGHTS if k not in sd]
+        if missing:
+            raise SessionError(f"episode {episode_id}: generated data is missing {missing}; provenance must name "
+                               "the sim twin, the scene and the generator")
+        prov = _stated_text(sd.get("provenance"), "provenance", episode_id)
+        if not prov.startswith("sim:twin:") or ":scene:" not in prov or ":generator:" not in prov:
+            raise SessionError(f"episode {episode_id}: generated provenance must name the sim twin, the scene and "
+                               f"the generator, got {prov!r}")
+        return Rights(provenance=prov, license=_stated_text(sd.get("license"), "license", episode_id),
+                      owner=_stated_text(sd.get("owner"), "owner", episode_id),
+                      consent=_stated_text(sd.get("consent"), "consent", episode_id),
+                      restrictions=_restrictions(sd, episode_id) if "restrictions" in sd else ())
+    if not stated:
+        return session_rights(events, episode_id)
+    kw: dict[str, Any] = {key: _stated_text(sd.get(key), key, episode_id) for key in _RIGHTS if key in sd}
+    if "restrictions" in sd:
+        kw["restrictions"] = _restrictions(sd, episode_id)
+    return Rights(**kw)
 
 
 class RebuildError(SessionError):
@@ -218,6 +297,7 @@ class Built:
     streams: list[Stream]
     events: list[Event]
     recovery: Recovery | None = None
+    generate_run: str | None = None  # the run id a ``twin generate`` marker inside the file names
 
 
 def build_records(reader: SessionReader, *, raw_log_key: str | None = None, raw_sha256: str | None = None,
@@ -251,6 +331,7 @@ def build_records(reader: SessionReader, *, raw_log_key: str | None = None, raw_
                 frames[(ep, role)] = frames.get((ep, role), 0) + 1
 
     recovered = recovery is not None
+    copied = recovery is None and reader.recovery_record is not None  # the file says it is a recovered copy
     episodes = []
     for index, (ep_id, sp) in enumerate(sorted(spans.items(), key=lambda kv: kv[1]["start"])):
         sd = sp["start_data"]
@@ -262,16 +343,19 @@ def build_records(reader: SessionReader, *, raw_log_key: str | None = None, raw_
             flags.append("recovered")
         if sp["late"]:  # strict (schema vocab): a sample from inside the episode really arrived after its commit
             flags.append("late_sample_dropped")
+        if copied and "recovered" not in flags:  # a recovered copy read on its own (its original is not here)
+            flags.append("recovered")
         arms = tuple(r for r in roles if frames.get((ep_id, r)))
+        source = _episode_source(sd, ep_id)
         episodes.append(Episode(
             workspace_id=ws, id=ep_id, session_id=ses, station_id=meta.station_id, index=index,
             task_id=sd.get("task_id"), task_version=sd.get("task_version"), trial_plan_id=sd.get("trial_plan_id"),
             trial_index=sd.get("trial_index"), checkpoint_id=sd.get("checkpoint_id"),
-            planner_config_id=sd.get("planner_config_id"), source=sd.get("source", "real"),
+            planner_config_id=sd.get("planner_config_id"), source=source,
             initial_condition=InitialCondition.model_validate(sd.get("initial_condition") or {}),
             start_time_ns=sp["start"], end_time_ns=sp["end"], end_reason=sp["reason"], arms=arms,
             num_frames=max((frames.get((ep_id, r), 0) for r in roles), default=0), validity_flags=tuple(flags),
-            rights=session_rights(events, ep_id), created_at=_dt(sp["start"])))
+            rights=_episode_rights(sd, source, meta.mode, ep_id, events), created_at=_dt(sp["start"])))
 
     loads = []
     for e in events:
@@ -312,6 +396,18 @@ class Index:
         self.incomplete_imports: dict[str, str] = {}  # session id -> why the last rebuild left it out
         self.swept: list[str] = []  # what the last rebuild swept or rolled forward, one line per import
         self._held = threading.local()  # (pid, depth): how deep this thread holds the writer lock through this object
+        self.finished: list[str] = []  # what opening this index finished of generate runs that stopped
+        self.finish_generates()
+
+    def finish_generates(self, meta: Any = None) -> list[str]:
+        """Finish every ``twin generate`` run that stopped before it was done (``generate_journal``). With no meta
+        store its files go and its journal stays for the derivation, which the next open with one removes."""
+        from rplat.data.generate_journal import finish_all, run_ids
+
+        if not run_ids(self.root):
+            return []
+        with self._locked():
+            return finish_all(self, meta, lines=self.finished)
 
     # ---------------------------------------------------------------- tables
 
@@ -452,7 +548,10 @@ class Index:
     def ingest(self, raw_path: str | Path, *, raw_log_key: str | None = None, meta: Any = None) -> Built:
         """Index one raw file. A file a crash left unsealed is recovered first (the original stays untouched),
         and the index lists the recovered copy, flagged. ``meta`` is an optional meta store that gets the
-        recovery's derivation record."""
+        recovery's derivation record. ``raw_log_key`` is the published path: a key inside the staging directory
+        is refused."""
+        if raw_log_key is not None:
+            _refuse_staging_pointer(raw_log_key)
         built = self._prepare(Path(raw_path), raw_log_key)
         if built.recovery is not None and meta is not None:
             meta.put(built.recovery.derivation)
@@ -472,17 +571,27 @@ class Index:
         return builts
 
     def publish(self, builts: Sequence[Built], *, invalid: Iterable[str] = (),
-                check: Any = None) -> None:
+                check: Any = None, own_run: str | None = None) -> None:
         """Put the rows of ``builts`` (replacing those sessions) and an ``invalid`` validity label for each episode
         named in ``invalid`` in one new generation. ``check`` runs under the lock right before the switch; an
-        exception from it switches nothing."""
+        exception from it switches nothing. A session written by a ``twin generate`` run that has not finished is
+        published only by that run (``own_run``)."""
+        from rplat.data.generate_journal import has_journal
+
         invalid = set(invalid)
         bad = invalid - {e.id for b in builts for e in b.episodes}
         if bad:
             raise KeyError(f"no such episodes among the files: {sorted(bad)}")
+        for b in builts:
+            if b.session.raw_log_key:
+                _refuse_staging_pointer(b.session.raw_log_key)
         ids = {b.session.id for b in builts}
         new = [self._rows(b) for b in builts]
         with self._locked():
+            for b in builts:
+                if b.generate_run and b.generate_run != own_run and has_journal(self.root, b.generate_run):
+                    raise SessionError(f"session {b.session.id} was written by generate run {b.generate_run}, which "
+                                       "has not finished: only that run publishes it")
             if check is not None:
                 check()
             cur = self.snapshot()
@@ -498,14 +607,23 @@ class Index:
 
     def _prepare(self, raw_path: Path, raw_log_key: str | None = None) -> Built:
         """Read one raw file into records. Writes the recovered copy of an unsealed file, never the index."""
+        from rplat.data.generate_journal import MARKER
+
         key = raw_log_key or f"sessions/{raw_path.name}"
         digest = sha256_file(raw_path)
         reader = SessionReader(raw_path)
+        mark = reader.metadata_record(MARKER)
+        run = mark.get("run_id") if mark else None
+        if mark is not None and (not run or mark.get("session_id") != reader.meta.session_id):
+            raise SessionError(f"{raw_path.name}: its generate marker does not name this session's run")
         if reader.sealed:
-            return build_records(reader, raw_log_key=key, raw_sha256=digest)
-        recovery = recover_unsealed(raw_path)
-        return build_records(SessionReader(recovery.path), raw_log_key=key, raw_sha256=digest, original=reader,
-                             recovery=recovery, recovered_log_key=f"sessions/{recovered_path(raw_path).name}")
+            built = build_records(reader, raw_log_key=key, raw_sha256=digest)
+        else:
+            recovery = recover_unsealed(raw_path)
+            built = build_records(SessionReader(recovery.path), raw_log_key=key, raw_sha256=digest, original=reader,
+                                  recovery=recovery, recovered_log_key=f"sessions/{recovered_path(raw_path).name}")
+        built.generate_run = run
+        return built
 
     @staticmethod
     def _rows(built: Built) -> dict[str, list[dict[str, Any]]]:
@@ -536,7 +654,9 @@ class Index:
 
     def rebuild(self, raw_dir: str | Path, *, meta: Any = None) -> list[str]:
         """Replace the four rebuilt tables with what every raw file in ``raw_dir`` gives. Labels are kept. Returns
-        the session ids. A recovered copy (``*.recovered.mcap``) is never indexed on its own: its original is.
+        the session ids. No file is chosen or skipped by its name (``_read_raw``): a recovered copy is known by the
+        recovery record inside it and is reached through its original when that is here. A ``twin generate`` run
+        that stopped is finished first (``generate_journal``); the sessions of one still running are left to it.
 
         All or nothing: every file is read first, and one that cannot be read fails the whole rebuild with
         ``RebuildError`` naming each bad file, leaving the old index exactly as it was.
@@ -550,17 +670,13 @@ class Index:
 
         raw = Path(raw_dir)
         with self._locked():  # an import publishing meanwhile waits: what is published cannot move under the decision
-            files = sorted(p for p in raw.glob("*.mcap") if not p.name.endswith(".recovered.mcap"))
-            builts, bad = [], {}
-            for p in files:
-                try:
-                    builts.append(self._prepare(p))
-                except Exception as e:  # noqa: BLE001 - report every bad file, whatever is wrong with it
-                    bad[p.name] = f"{type(e).__name__}: {e}"
+            self.finish_generates(meta)  # a generate run that stopped is finished before anything is read
+            self.incomplete_imports = {}
+            pairs, bad = self._read_raw(raw)
             seen: dict[str, tuple[str, Built]] = {}
             unique = []
             paths: dict[str, Path] = {}
-            for p, b in zip((f for f in files if f.name not in bad), builts):
+            for p, b in pairs:
                 sid = b.session.id
                 if sid in seen:
                     other, first = seen[sid]
@@ -574,7 +690,9 @@ class Index:
             if bad:
                 raise RebuildError(bad)
             published = {r["session_id"] for r in self.rows("session")}
+            unique, in_flight = self._settled_generates(unique, published)
             builts, self.incomplete_imports, leftovers = _committed_imports(unique, raw, published)
+            self.incomplete_imports.update(in_flight)
             # before the switch, against the index as it is: a published import whose journal lags is rolled forward
             # while this generation still lists it, and only what is proven never published is deleted
             self.swept = []
@@ -595,6 +713,55 @@ class Index:
             unlisted = published - {b.session.id for b in builts}
             self._commit(changes, reborn=bool(unlisted))  # episodes and their invalid labels switch in together
         return [b.session.id for b in builts]
+
+    def _read_raw(self, raw: Path) -> tuple[list[tuple[Path, Built]], dict[str, str]]:
+        """Every ``*.mcap`` file of ``raw`` read into records, and each file that cannot be read with why. What a file
+        is comes from its own content, never its name: a recovered copy (it records ``rplat.recovery``) is reached
+        through its original when the original is here with the bytes the copy names, and is indexed on its own,
+        flagged ``recovered``, when it is not. Every other sealed session is indexed whatever it is called."""
+        files = sorted(p for p in raw.glob("*.mcap") if p.is_file())
+        copies: list[tuple[Path, dict[str, str]]] = []
+        pairs: list[tuple[Path, Built]] = []
+        bad: dict[str, str] = {}
+        for p in files:
+            try:
+                rec = SessionReader(p).recovery_record
+                if rec is not None:
+                    copies.append((p, rec))
+                    continue
+                pairs.append((p, self._prepare(p)))
+            except Exception as e:  # noqa: BLE001 - report every bad file, whatever is wrong with it
+                bad[p.name] = f"{type(e).__name__}: {e}"
+        originals = {(b.session.id, b.session.raw_sha256) for _, b in pairs}
+        for p, rec in copies:
+            if (rec.get("session_id"), rec.get("source_sha256")) in originals:
+                continue  # its original is here: the original's row lists this copy
+            try:
+                pairs.append((p, self._prepare(p)))
+            except Exception as e:  # noqa: BLE001
+                bad[p.name] = f"{type(e).__name__}: {e}"
+        return sorted(pairs, key=lambda x: x[0].name), bad
+
+    def _settled_generates(self, builts: list[Built], published: set[str]) -> tuple[list[Built], dict[str, str]]:
+        """Leave out the sessions of a ``twin generate`` run that is still running and has not switched yet (its
+        own switch publishes them). A run that stopped was finished before the scan; one whose journal is still here
+        (unreadable, or waiting for the meta store) cannot be decided, so the rebuild is refused naming it."""
+        from rplat.data.generate_journal import has_journal, in_flight
+
+        keep, left = [], {}
+        bad: dict[str, str] = {}
+        for b in builts:
+            run = b.generate_run
+            if run is None or not has_journal(self.root, run) or b.session.id in published:
+                keep.append(b)
+            elif in_flight(self.root, run):
+                left[b.session.id] = f"generate run {run} is still running and has not published this session"
+            else:
+                bad[Path(b.session.raw_log_key or b.session.id).name] = (
+                    f"generate run {run} stopped and is not finished (see Index.finished): not indexed")
+        if bad:
+            raise RebuildError(bad)
+        return keep, left
 
     def _gate_imports(self, builts: Sequence[Built], paths: dict[str, Path]) -> list[dict[str, Any]]:
         """Validity labels for the episodes of imported sessions that fail the integrity gate and are not yet
