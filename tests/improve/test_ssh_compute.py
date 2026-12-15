@@ -258,14 +258,11 @@ def test_a_supervisor_killed_right_after_it_started_the_command_leaves_it_findab
 
 def test_a_supervisor_killed_while_the_command_starts_is_never_called_lost(tmp_path, monkeypatch):
     """The narrowest gap: the command's process exists (forked) and has not yet written child.pid. It is starting,
-    not lost; a stop waits for child.pid, and a command that sees the cancel never runs."""
-    from rplat.adapters.compute import ssh
-
+    not lost; a stop finds it in the supervisor's process group, and a command that sees the cancel never runs."""
     hook = ('open(os.path.join(d, "probe-ready"), "w").write("%d %d" % (os.getppid(), os.getpid()))\n'
             "time.sleep(2)")
     c, jid, child = _killed_at(tmp_path, monkeypatch, "def named():", hook)
     try:
-        assert ssh.STARTING_S > 2
         st = c.status(jid)
         assert st.state == "running" and "starting" in st.detail and not c.dropped(jid)
         assert [(r.id, r.state) for r in c.resources()] == [(jid, "running")]
@@ -285,3 +282,63 @@ def test_a_command_that_cannot_start_is_failed_not_dropped(tmp_path):
     st = c.wait(jid, timeout=20)
     assert st.state == "failed" and st.detail == "exit status 127" and not c.dropped(jid)
     assert "cannot start the command" in c.logs(jid)
+
+
+# ---------------------------------------------------------------- round 2 fixes (PR 77)
+
+
+def test_a_command_slow_to_start_is_never_called_stopped_however_long_it_takes(tmp_path, monkeypatch):
+    """Codex probe ssh_slow_start: the supervisor killed while its command's process was descheduled before
+    child.pid for longer than the 10 s starting window; status said failed and dropped, then the command started
+    beside the retry. Time is no proof: the command's process is found in the supervisor's process group however
+    long it takes. (The old window is aged here instead of waited out.)"""
+    hook = ('open(os.path.join(d, "probe-ready"), "w").write("%d %d" % (os.getppid(), os.getpid()))\n'
+            "time.sleep(30)")
+    c, jid, child = _killed_at(tmp_path, monkeypatch, "def named():", hook)
+    d = tmp_path / "box" / jid
+    try:
+        if (d / "starting").exists():  # the old marker: as if the 10 s had passed
+            old = time.time() - 3600
+            os.utime(d / "starting", (old, old))
+        os.kill(child, 0)  # it is still there, about to write child.pid and exec
+        st = c.status(jid)
+        assert st.state == "running" and not c.dropped(jid), st.detail
+        assert [(r.id, r.state) for r in c.resources()] == [(jid, "running")]
+        c.terminate(jid)
+        assert _gone(child), "terminate found it in the supervisor's process group"
+        assert "sleep" not in (d / "log").read_text(), "the command never ran"
+        assert [(r.id, r.state) for r in c.resources()] == [(jid, "stopped")] and c.dropped(jid)
+    finally:
+        try:
+            os.killpg(child, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            os.kill(child, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def test_a_job_being_launched_is_never_listed_stopped(tmp_path):
+    """Between its directory appearing and its supervisor naming itself, a launching job was listed stopped. Now the
+    directory appears only once the launching shell is named in it, and the supervisor names itself before exec."""
+    import threading
+
+    def slow_launch(script, stdin=b""):
+        return loop(script.replace("nohup sh -c", "sleep 1.5; nohup sh -c"), stdin)
+
+    c = SSHCompute(host="box", base=str(tmp_path / "box"), run=slow_launch)
+    other = box(tmp_path)  # another process listing the box meanwhile
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault("jid", c.submit(job(["sleep", "5"]))), daemon=True)
+    t.start()
+    seen = []
+    end = time.monotonic() + 10
+    while t.is_alive() and time.monotonic() < end:
+        seen += [(r.id, r.state) for r in other.resources()]
+        time.sleep(0.05)
+    t.join(10)
+    try:
+        assert seen and all(state == "running" for _, state in seen), seen
+    finally:
+        c.cancel(out["jid"])

@@ -17,7 +17,12 @@ refused by the runner, never run untracked.
   None) placed in the job's checkpoint directory before the command starts. The command finds that directory in
   the environment variable ``CHECKPOINT_ENV``.
 - ``pull_checkpoints(job_id, dest) -> list[str]``: copy the checkpoint files the job has written so far into
-  ``dest`` (a local directory) and return their names. Called while the job runs (the mirror) and once after.
+  ``dest`` (a local directory) and return their names. Called while the job runs (the mirror) and once after. A
+  pull that cannot copy every finished file the job wrote raises (``CheckpointsUnmirrored`` when it can say which
+  files, or that the machine holding them is gone); it never returns less as if that were all.
+
+An adapter that cannot mirror at all (``mirrors`` is False, say hf_jobs with no repo to mirror to) is run with its
+mirror off: nothing is promised, so nothing is resumed.
 
 Checkpoint files: a job writes each one whole under a temporary name starting with ``.`` and renames it into
 place, so a pull never copies half a file. Names starting with ``.`` are never pulled.
@@ -70,6 +75,18 @@ class Resource:
         return {"id": self.id, "job_id": self.job_id, "state": self.state, "usd_per_hour": self.usd_per_hour,
                 "cost_usd": self.cost_usd, "started_at": self.started_at, "stopped_at": self.stopped_at,
                 "detail": self.detail, "cost_known": self.cost_known}
+
+
+class CheckpointsUnmirrored(RuntimeError):
+    """``pull_checkpoints`` could not copy every finished checkpoint file the job wrote.
+
+    ``names``: the files known not copied (None: which ones cannot be told). ``gone``: the machine that held them is
+    gone, so pulling again cannot help."""
+
+    def __init__(self, message: str, names: list[str] | None = None, gone: bool = False):
+        super().__init__(message)
+        self.names = None if names is None else sorted(names)
+        self.gone = bool(gone)
 
 
 def tracking_problems(adapter: object) -> list[str]:

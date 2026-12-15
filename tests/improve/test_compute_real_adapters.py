@@ -430,7 +430,8 @@ def test_hf_the_wrapper_and_its_helpers_are_valid_code():
     assert subprocess.run(["sh", "-n"], input=hf_jobs.WRAPPER, text=True, capture_output=True).returncode == 0
     compile(hf_jobs._PUSH_PY, "push", "exec")
     compile(hf_jobs._RESTORE_PY, "restore", "exec")
-    assert "'" not in hf_jobs._PUSH_PY + hf_jobs._RESTORE_PY
+    compile(hf_jobs._VERIFY_PY, "verify", "exec")
+    assert "'" not in hf_jobs._PUSH_PY + hf_jobs._RESTORE_PY + hf_jobs._VERIFY_PY
 
 
 def test_hf_is_listed_unavailable_naming_what_is_missing(monkeypatch):
@@ -1003,3 +1004,128 @@ def test_sky_a_sweep_during_a_launch_never_settles_it_at_zero(tmp_path):
     res = run_job(p, a, cmd=["true"], max_seconds=600, gpu="A100:1")
     assert res.state == "succeeded", res.reason
     assert [(r["kind"], r["amount"]) for r in ledger_rows(p)] == [("estimate", "0.22"), ("actual", "0.04")]
+
+
+# ---------------------------------------------------------------- round 2 fixes (PR 77)
+
+
+def _run_on(tmp_path, adapter, **kw):
+    sys.path.insert(0, str(Path(__file__).parent))
+    from b14_kit import home, run
+
+    p = home(tmp_path)
+    return p, run(p, adapter, **kw)
+
+
+def test_sky_periodic_pulls_stay_inside_the_cap(tmp_path):
+    """Codex probe sky_periodic_mirror_cap: each periodic pull was given 120 s whatever was left, so pulls ran past
+    the deadline: 0.26 USD charged against 0.22 admitted. Each pull now gets only the time left before the deadline
+    (a transport that honors its timeout here)."""
+    import math
+
+    clock, fs = Clock(), FakeSky()
+    t0, charges = clock(), []
+    launch, down = fs.launch, fs.down
+
+    def slow_launch(*a, **k):
+        out = launch(*a, **k)
+        clock.t += 300  # billed provisioning
+        return out
+
+    def charged_down(name):
+        charges.append(1.2 * math.ceil((clock() - t0) / 60) / 60)
+        return down(name)
+
+    fs.launch, fs.down = slow_launch, charged_down
+    transport = FakeRun(fs)
+
+    def honoring(argv, timeout=None):
+        if argv[0] == "rsync":
+            clock.t += min(120.0, timeout)  # a 120 s copy, cut at its timeout
+        return transport(argv, timeout=timeout)
+
+    p, r = _run_on(tmp_path, SkyPilot(fs, run=honoring, clock=clock, infra="runpod"), cmd=["true"], max_seconds=600,
+                   gpu="A100:1")
+    from b14_kit import ledger_rows
+
+    est = ledger_rows(p)[0]
+    assert est["kind"] == "estimate" and charges and charges[0] <= float(est["amount"]), (charges, est)
+
+
+def test_sky_checkpoints_lost_at_the_deadline_fail_the_run_loudly(tmp_path):
+    """Codex probe sky_unmirrored_deadline: final.ckpt never copied, the deadline came, the cluster was destroyed and
+    nothing said so. The cap still wins, and now the run fails, the journal and an alert name final.ckpt."""
+    from rplat.improve import jobs
+
+    clock, fs = Clock(), FakeSky()
+    launch = fs.launch
+
+    def done_launch(task, cluster_name, down, idle_minutes_to_autostop):
+        out = launch(task, cluster_name, down, idle_minutes_to_autostop)
+        c = fs.clusters[cluster_name]
+        c["files"], c["jobs"][0]["status"] = {"final.ckpt": b"irreplaceable weights"}, "SUCCEEDED"
+        return out
+
+    fs.launch = done_launch
+    transport = FakeRun(fs)
+    transport.lose_copies = True
+
+    def slow(argv, timeout=None):
+        if argv[0] == "rsync":
+            clock.t += min(120.0, timeout)
+        return transport(argv, timeout=timeout)
+
+    p, r = _run_on(tmp_path, SkyPilot(fs, run=slow, clock=clock, infra="runpod"), cmd=["true"], max_seconds=600,
+                   gpu="A100:1")
+    from b14_kit import WS
+
+    (a,) = r.attempts
+    assert r.state == "failed" and a.lost == ["final.ckpt"] and "final.ckpt" in r.reason, r.reason
+    assert not [n for n in fs.clusters if n.startswith("rplat-")], "the cap wins: the cluster is down"
+    assert any(e.data["why"].startswith("checkpoints lost") and "final.ckpt" in e.data["why"]
+               for e in jobs.leftover_alerts(p.meta, WS))
+    assert jobs.journal(p.meta, WS, r.run_id).attempt_end(1)["lost"] == ["final.ckpt"]
+
+
+def test_hf_a_final_upload_that_fails_is_never_success(tmp_path):
+    """Codex probe hf_final_mirror_failure: final.ckpt written, its upload failed, the wrapper exited 0 and the run
+    said succeeded with an empty mirror. Now the wrapper retries, checks the repo, exits 98 naming what is missing,
+    and the run fails with the loss journaled and alerted."""
+    from b14_kit import WS
+
+    from rplat.improve import jobs
+
+    root = tmp_path.resolve()
+    env = _stub_hub(root)
+    stub = root / "stub" / "huggingface_hub" / "__init__.py"
+    stub.write_text(stub.read_text().replace(
+        "        dst = self.root / path_in_repo; dst.parent.mkdir(parents=True, exist_ok=True)",
+        '        raise RuntimeError("upload unavailable")'))
+    ckpt, clock, seen = root / "remote-disk", Clock(), []
+    fh = FakeHf(clock)
+    submit = fh.run_job
+
+    def completed(**kw):
+        info = submit(**kw)
+        res = subprocess.run(kw["command"], env={**env, **kw["env"], "RPLAT_CHECKPOINT_DIR": str(ckpt)},
+                             capture_output=True, text=True, timeout=60)
+        seen.append(res)
+        fh.stage(info.id, "COMPLETED" if res.returncode == 0 else "ERROR", finished_at=clock() + 1)
+        fh.log_lines = [res.stderr]
+        return info
+
+    fh.run_job = completed
+    p, r = _run_on(tmp_path, HFJobs(fh, clock=clock, token=TOKEN, mirror_repo="me/ckpt"),
+                   cmd=["sh", "-c", 'echo final-weights > "$RPLAT_CHECKPOINT_DIR/final.ckpt"'], max_seconds=60,
+                   gpu="t4-small")
+    (a,) = r.attempts
+    assert r.state == "failed" and a.lost == ["final.ckpt"], r.reason
+    assert seen[0].returncode == hf_jobs.UNMIRRORED_EXIT and "try 3 of 3" in seen[0].stderr
+    assert any(e.data["why"].startswith("checkpoints lost") for e in jobs.leftover_alerts(p.meta, WS))
+
+
+def test_hf_the_wrapper_exits_0_only_when_every_finished_file_is_in_the_repo(tmp_path):
+    env = _stub_hub(tmp_path)
+    r = _wrapper(env, tmp_path / "c1", 0, "sh", "-c", 'echo w > "$RPLAT_CHECKPOINT_DIR/final.ckpt"')
+    assert r.returncode == 0 and '"lost": []' in r.stderr, r.stderr
+    assert (tmp_path / "repo" / "rplat" / "k1" / "final.ckpt").read_text() == "w\n"

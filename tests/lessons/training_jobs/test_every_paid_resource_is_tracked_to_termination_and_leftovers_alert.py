@@ -54,8 +54,9 @@ def test_an_interrupted_runner_still_tears_the_machine_down(tmp_path, monkeypatc
 
 
 def test_a_machine_left_by_a_dead_runner_is_found_stopped_and_settled(tmp_path):
-    """The runner died mid-attempt (its journal has the attempt and no end) and the machine still bills. Past the
-    attempt's cap a sweep calls it a leftover, stops it, and records the actual the provider charged."""
+    """The runner died mid-attempt (its journal has the attempt and no end) and the machine still bills. Its claim
+    names the runner, whose pid no longer runs: a sweep calls the machine a leftover at once, stops it, and records
+    the actual the provider charged. A runner that still runs is never ended under it, however late."""
     from rplat.improve.ledger import Ledger
     from rplat.schema import new_id
     from rplat.slots import JobSpec
@@ -69,11 +70,12 @@ def test_a_machine_left_by_a_dead_runner_is_found_stopped_and_settled(tmp_path):
     jobs.append(p.meta, WS, run_id, "run", target="gpu", adapter="fake_cloud", name="x", command=["sleep", "30"],
                 command_digest="d", gpu=None, max_seconds=5.0, max_attempts=1, mirror=True, paid=True, member_id=MEM,
                 env_keys=[])
+    from b14_kit import dead_runner
+
+    jobs.append(p.meta, WS, run_id, "claim", attempt=1, runner=dead_runner())
     jobs.append(p.meta, WS, run_id, "attempt", attempt=1, job_id=jid, estimate_id=est.id, max_cost_usd=str(est.amount),
                 max_seconds=5.0, started_at=time.time(), resumed_from={})
-    assert jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS).in_flight, "within its cap it is a running job"
-    later = time.time() + 5.0 + jobs.STALE_S + 1
-    rep = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, terminate=True, now=later, teardown_s=5)
+    rep = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, terminate=True, teardown_s=5)
     assert [x["resource"]["job_id"] for x in rep.leftovers] == [jid] and rep.terminated and not rep.problems
     assert not [x for x in fc.resources() if x.billing]
     assert len(rep.actuals) == 1

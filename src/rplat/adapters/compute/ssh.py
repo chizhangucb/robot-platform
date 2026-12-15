@@ -6,15 +6,21 @@ Each job gets a directory on the box, ``<base>/<job id>/``, holding ``checkpoint
 command's whole process group on a cancel (a ``cancel`` file) or at the cap (SIGTERM, ``GRACE_S``, SIGKILL), and
 writes ``exit.json`` once, atomically, after the group is gone.
 
-There is no moment where the command runs and nothing on the box names it: the supervisor writes ``sup.pid`` before
-the command exists, then ``starting``; the command's own process writes ``child.pid`` (its process group) after its
-new session and before it execs the command, and execs nothing if a ``cancel`` file is already there. A supervisor
-killed between the two leaves ``starting`` with no ``child.pid``: that reads as a command starting (running) for
-``STARTING_S``, never as lost, and a stop waits that long for ``child.pid`` before it signals the group.
+There is no moment where anything of the job runs and nothing on the box names it, and no clock decides it:
 
-- ``status`` reads ``exit.json``. With no ``exit.json`` and nothing running (the box rebooted, someone killed the
-  supervisor before it started the command), the job is failed and ``dropped``: the box lost it, the command did
-  not fail. A command still running without its supervisor is running, never dropped.
+- the job directory is filled under a hidden name holding ``launch.pid`` (the launching shell) and only then renamed
+  into place; the process that becomes the supervisor writes its own pid to ``sup.pid`` before it execs
+  ``python3``, and the supervisor makes itself the leader of its own process group (``sup.pid`` names it too);
+- the command's process is forked into that group and stays there until it has written ``child.pid`` (its own pid)
+  and made its own session (process group ``child.pid``); it execs nothing if a ``cancel`` file is already there.
+
+So the job could still run, start or write while ``launch.pid`` (before ``sup.pid`` exists) or ``sup.pid`` runs, or
+process group ``sup.pid`` or ``child.pid`` has a member; once none does, nothing of it runs. ``exit.json``, written by
+the supervisor after the command's group is gone, is the job's own final record.
+
+- ``status`` reads ``exit.json``. With no ``exit.json`` and nothing of the job running (the box rebooted, someone
+  killed the supervisor and the command is gone too), the job is failed and ``dropped``: the box lost it, the
+  command did not fail. A command still running or starting without its supervisor is running, never dropped.
 - ``resources`` lists every job directory on the box whose supervisor or command still runs (cost 0: the box is
   not rented).
 - Files move with ``tar`` over the same ssh connection; pulled archives are unpacked with the ``data`` filter, so no
@@ -43,9 +49,6 @@ from rplat.adapters.compute._paid import Resource, checkpoint_names
 from rplat.slots import Compute, CostEstimate, JobSpec, JobStatus, OverBudget, register
 
 GRACE_S = 2.0
-#: How long ``starting`` with no ``child.pid`` reads as a command starting: the command's own process writes
-#: ``child.pid`` a few system calls after its fork.
-STARTING_S = 10.0
 DEFAULT_BASE = "$HOME/.rplat-jobs"
 _HOST = re.compile(r"^[A-Za-z0-9_.@:\[\]-]+$")
 _JOB_ID = re.compile(r"^ssh-[0-9a-f]{12}$")
@@ -60,19 +63,22 @@ try:
     os.setsid()
 except OSError:
     pass
+if os.getpgid(0) != os.getpid():
+    os.setpgid(0, 0)  # the leader of its own group: process group sup.pid holds the command until it has its own
 def record(name, pid):
     with open(os.path.join(d, "." + name), "w") as f:
         f.write(str(pid))
     os.replace(os.path.join(d, "." + name), os.path.join(d, name))
-record("sup.pid", os.getpid())  # before the command exists: a supervisor killed now leaves nothing running
+record("sup.pid", os.getpid())  # the launcher wrote it before exec; again here, before the command exists
 with open(os.path.join(d, "env.json")) as f:
     extra = json.load(f)
 env = dict(os.environ, **extra)
 env["RPLAT_CHECKPOINT_DIR"] = os.path.join(d, "checkpoints")
 def named():
-    # In the command's process, after its new session and before it execs: no moment exists where the command
-    # runs and child.pid does not name its process group, whenever the supervisor is killed.
+    # In the command's process, before it execs. Until its setsid below it is in process group sup.pid; it writes
+    # child.pid first, so one of the two groups holds it at every moment, whenever the supervisor is killed.
     record("child.pid", os.getpid())
+    os.setsid()
     if os.path.exists(os.path.join(d, "cancel")):
         raise RuntimeError("cancelled before the command started")
 def finish(rc, why):
@@ -80,11 +86,10 @@ def finish(rc, why):
     with open(tmp, "w") as f:
         json.dump({"rc": rc, "why": why}, f)
     os.replace(tmp, os.path.join(d, "exit.json"))
-record("starting", os.getpid())
 try:
     with open(os.path.join(d, "log"), "ab") as out:
         child = subprocess.Popen(cmd, cwd=d, env=env, stdout=out, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=named)
+                                 stdin=subprocess.DEVNULL, preexec_fn=named)
 except (OSError, subprocess.SubprocessError) as e:  # never started: a failed command, not a lost one
     with open(os.path.join(d, "log"), "ab") as out:
         out.write(("cannot start the command: %s\n" % e).encode())
@@ -126,31 +131,42 @@ finish(child.wait(), why)
 """.replace("GRACE", repr(GRACE_S))
 
 
-#: Signals the process group named in child.pid: ``_KILLPG <signal number>``, exit 0 only if the group exists.
-#: python3 (the box has it for the supervisor) and not ``kill -- -pgid``: dash, the usual Linux ``sh``, does not
-#: take that form.
-_KILLPG = """python3 -c 'import os,sys; os.killpg(int(open("child.pid").read()), int(sys.argv[1]))'"""
-#: Exit 0 while ``starting`` is younger than ``STARTING_S`` by the box's own clock.
-_YOUNG = ("""python3 -c 'import os,sys,time; sys.exit(time.time() - os.path.getmtime("starting") >= """
-          f"""{STARTING_S!r})'""")
-#: Shell lines, run in a job dir: ``alive`` is 1 while the supervisor runs, 2 while only the command's own process
-#: group does (a supervisor killed from outside leaves its command running), 3 while a command may be starting
-#: (``starting`` young, no ``child.pid`` yet, no ``exit.json``), else 0.
-_ALIVE = ('alive=0\nif [ -f sup.pid ] && kill -0 "$(cat sup.pid)" 2>/dev/null; then alive=1\n'
-          f'elif [ -f child.pid ] && {_KILLPG} 0 2>/dev/null; then alive=2\n'
-          f'elif [ -f starting ] && [ ! -f child.pid ] && [ ! -f exit.json ] && {_YOUNG} 2>/dev/null; then alive=3\n'
+#: ``_GROUPS <signal number> <pid files...>``: signal each process group named in those files (0: only check).
+#: Exit 0 when one of them exists (a group whose members are another user's counts as existing). python3 (the box
+#: has it for the supervisor) and not ``kill -- -pgid``: dash, the usual Linux ``sh``, does not take that form.
+_GROUPS = ("python3 -c 'import os, sys\n"
+           "sig, hit = int(sys.argv[1]), False\n"
+           "for f in sys.argv[2:]:\n"
+           "    try:\n"
+           "        g = int(open(f).read())\n"
+           "    except (OSError, ValueError):\n"
+           "        continue\n"
+           "    if g <= 1:\n"
+           "        continue\n"
+           "    try:\n"
+           "        os.killpg(g, sig)\n"
+           "        hit = True\n"
+           "    except PermissionError:\n"
+           "        hit = hit or sig == 0\n"
+           "    except OSError:\n"
+           "        pass\n"
+           "sys.exit(0 if hit else 1)'")
+#: Shell lines, run in a job dir: ``alive`` is 1 while the supervisor runs (or, before ``sup.pid`` exists, its
+#: launcher), 2 while it is gone but process group ``sup.pid`` or ``child.pid`` still has a member (a command
+#: starting or running without its supervisor), else 0. ``exit.json`` (the supervisor's own final record, written
+#: once the command's group is gone) is 0.
+_ALIVE = ('alive=0\nif [ -f exit.json ]; then alive=0\n'
+          'elif [ -f sup.pid ] && kill -0 "$(cat sup.pid)" 2>/dev/null; then alive=1\n'
+          'elif [ ! -f sup.pid ] && [ -f launch.pid ] && kill -0 "$(cat launch.pid)" 2>/dev/null; then alive=1\n'
+          f'elif {_GROUPS} 0 sup.pid child.pid 2>/dev/null; then alive=2\n'
           'fi\n')
-#: Shell lines, run in a job dir: ask the supervisor to stop; a command whose supervisor is gone is stopped here
-#: (TERM to its process group, then KILL after the grace period). A command still starting either sees ``cancel``
-#: and never execs, or wrote ``child.pid`` first: the stop waits for that, then stops its group.
+#: Shell lines, run in a job dir: ask the supervisor to stop (``cancel``: a command not yet exec'd never runs). With
+#: the supervisor gone, its command's groups are stopped here: TERM, then KILL after the grace period.
 _STOP = (': > cancel\n' + _ALIVE +
-         'if [ $alive = 3 ]; then i=0\n'
-         f'while [ ! -f child.pid ] && {_YOUNG} 2>/dev/null && [ $i -lt STARTING_TICKS ]; do sleep 0.1; '
-         'i=$((i+1)); done\n' + _ALIVE + 'fi\n'
-         f'if [ $alive = 2 ]; then {_KILLPG} 15 2>/dev/null; i=0\n'
-         f'while {_KILLPG} 0 2>/dev/null && [ $i -lt GRACE_TICKS ]; do sleep 0.1; i=$((i+1)); done\n'
-         f'{_KILLPG} 9 2>/dev/null || true; fi\n').replace("GRACE_TICKS", str(int(GRACE_S * 10))).replace(
-    "STARTING_TICKS", str(int(STARTING_S * 10)))
+         f'if [ $alive = 2 ]; then {_GROUPS} 15 sup.pid child.pid 2>/dev/null || true; i=0\n'
+         f'while {_GROUPS} 0 sup.pid child.pid 2>/dev/null && [ $i -lt GRACE_TICKS ]; do sleep 0.1; i=$((i+1)); '
+         'done\n'
+         f'{_GROUPS} 9 sup.pid child.pid 2>/dev/null || true; fi\n').replace("GRACE_TICKS", str(int(GRACE_S * 10)))
 
 
 def _ssh_runner(host: str) -> Runner:
@@ -182,10 +198,13 @@ class SSHCompute(Compute):
         self._jobs: dict[str, JobSpec] = {}
         self._lock = threading.Lock()
 
+    def _base(self) -> str:
+        return f'"{self.base}"' if self.base == DEFAULT_BASE else shlex.quote(self.base)
+
     def _dir(self, job_id: str) -> str:
         if not _JOB_ID.fullmatch(job_id):
             raise KeyError(f"no job {job_id!r}")
-        return f'"{self.base}"/{job_id}' if self.base == DEFAULT_BASE else f"{shlex.quote(self.base)}/{job_id}"
+        return f"{self._base()}/{job_id}"
 
     def _call(self, script: str, stdin: bytes = b"", what: str = "") -> bytes:
         rc, out, err = self._run("set -e\n" + script, stdin)
@@ -232,10 +251,14 @@ class SSHCompute(Compute):
             if resume_from is not None:
                 for name in checkpoint_names(Path(resume_from)):
                     add(f"checkpoints/{name}", (Path(resume_from) / name).read_bytes())
-        rest = (shlex.quote(a) for a in (repr(float(ms)), "--", *job.command))
-        argv = " ".join(["python3", "sup.py", '"$PWD"', *rest])
-        script = (f"umask 077\nmkdir -p {d}/checkpoints\ncd {d}\ntar -xf -\n"
-                  f"nohup {argv} >/dev/null 2>&1 </dev/null &\n"
+        rest = " ".join(shlex.quote(a) for a in (repr(float(ms)), "--", *job.command))
+        hidden = f"{self._base()}/.{jid}"
+        # The launching shell names itself (launch.pid) before the directory is visible; the process that becomes the
+        # supervisor names itself (sup.pid) before it execs python3.
+        sup = "echo $$ > .sup.pid && mv -f .sup.pid sup.pid && exec python3 sup.py \"$@\""
+        script = (f"umask 077\nmkdir -p {hidden}/checkpoints\ncd {hidden}\necho $$ > launch.pid\ntar -xf -\n"
+                  f"mv {hidden} {d}\ncd {d}\n"
+                  f"nohup sh -c {shlex.quote(sup)} rplat-sup \"$PWD\" {rest} >/dev/null 2>&1 </dev/null &\n"
                   "i=0\nwhile [ ! -f sup.pid ] && [ ! -f exit.json ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); "
                   "done\n[ -f sup.pid ] || [ -f exit.json ]\n")
         self._call(script, buf.getvalue(), "submit")
@@ -256,7 +279,6 @@ class SSHCompute(Compute):
         d = self._dir(job_id)
         out = self._call(f"cd {d}\n{_ALIVE}if [ -f exit.json ]; then echo EXIT; cat exit.json; "
                          "elif [ $alive = 1 ]; then echo RUNNING; elif [ $alive = 2 ]; then echo ORPHAN; "
-                         "elif [ $alive = 3 ]; then echo STARTING; "
                          "else echo GONE; fi\n", what="status").decode(errors="replace")
         head, _, rest = out.partition("\n")
         if head == "EXIT":
@@ -279,10 +301,8 @@ class SSHCompute(Compute):
             return {"state": "running", "detail": f"running on {self.host}", "dropped": False}
         if head == "ORPHAN":
             return {"state": "running", "detail": f"its supervisor on {self.host} is gone but the command still "
-                                                  "runs; cancel or terminate stops it", "dropped": False}
-        if head == "STARTING":
-            return {"state": "running", "detail": f"its supervisor on {self.host} is gone while the command may be "
-                                                  "starting; cancel or terminate stops it", "dropped": False}
+                                                  "runs (or is starting); cancel or terminate stops it",
+                    "dropped": False}
         if head == "GONE":
             return {"state": "failed", "detail": f"dropped: the supervisor on {self.host} is gone and wrote no exit",
                     "dropped": True}
@@ -318,10 +338,10 @@ class SSHCompute(Compute):
     # ------------------------------------------------------------ tracking (rplat.adapters.compute._paid)
 
     def resources(self) -> tuple[Resource, ...]:
-        base = f'"{self.base}"' if self.base == DEFAULT_BASE else shlex.quote(self.base)
-        out = self._call(f"[ -d {base} ] || exit 0\ncd {base}\nfor j in ssh-*; do [ -d \"$j\" ] || continue; "
-                         f"(cd \"$j\" && {_ALIVE.replace(chr(10), '; ')}"
-                         "if [ $alive != 0 ]; then echo \"$j running\"; else echo \"$j stopped\"; fi); done\n",
+        base = self._base()
+        out = self._call(f"[ -d {base} ] || exit 0\ncd {base}\nfor j in ssh-*; do\n[ -d \"$j\" ] || continue\n"
+                         f"(cd \"$j\" && {{\n{_ALIVE}"
+                         "if [ $alive != 0 ]; then echo \"$j running\"; else echo \"$j stopped\"; fi\n})\ndone\n",
                          what="resources")
         res = []
         for line in out.decode(errors="replace").splitlines():

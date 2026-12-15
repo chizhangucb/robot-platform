@@ -48,6 +48,16 @@ def drop_first(after_checkpoints: int = 3):
     return inject
 
 
+def dead_runner() -> dict:
+    """A claim's runner that is proven gone: this machine, a pid that ran and was reaped."""
+    import socket
+    import subprocess
+
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    return {"host": socket.gethostname(), "pid": proc.pid}
+
+
 def ledger_rows(p: Platform, pol: SpendPolicy | None = None) -> list[dict]:
     return Ledger(p.meta, WS, pol or policy()).summary()["rows"]
 

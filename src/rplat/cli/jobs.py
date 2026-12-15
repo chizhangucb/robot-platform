@@ -8,8 +8,9 @@
 
 Every attempt goes through the cost ledger (``rplat ledger``): its maximum is admitted against the cap before it
 starts, and its actual is recorded once the provider says it stopped. Exit codes: 0 done, 1 failed (or something
-still bills, or a provider could not be checked, or a teardown could not be confirmed, or the last checkpoints
-could not be mirrored), 2 refused before anything started, 3 waiting for a person's yes.
+still bills, or a provider could not be checked, or a teardown could not be confirmed, or checkpoints were lost:
+not all mirrored before the machine was stopped at its cap), 2 refused before anything started, 3 waiting for a
+person's yes.
 """
 from __future__ import annotations
 
@@ -73,8 +74,8 @@ def _run_text(r: Any) -> str:
                      + (f"  LEFTOVER still billing: {a.leftovers}" if a.leftovers else "")
                      + (f"  TEARDOWN UNCONFIRMED: {a.teardown_unconfirmed}; estimate outstanding, alert raised"
                         if a.teardown_unconfirmed else "")
-                     + (f"  CHECKPOINTS NOT MIRRORED: {a.unmirrored}; machine kept, alert raised"
-                        if a.unmirrored else ""))
+                     + (f"  CHECKPOINTS LOST: {a.lost if a.lost is not None else 'which ones cannot be told'} "
+                        f"({a.unmirrored}); machine stopped, alert raised" if a.unmirrored else ""))
         if a.detail:
             lines.append(f"    {a.detail}")
     lines.append(f"  mirrored: {', '.join(r.mirrored) or 'nothing'}")
@@ -155,7 +156,8 @@ def register(app: typer.Typer) -> None:
                 inject_drop_after_s: float = typer.Option(None, "--inject-drop-after-s",
                                                           help="Fault injection: lose attempt 1's machine after S s."),
                 inject_leak: bool = typer.Option(False, "--inject-leak", help="Fault injection: attempt 1's machine "
-                                                 "keeps billing and ignores the runner's terminate; a sweep stops it."),
+                                                 "keeps billing after its job ends and ignores the first terminate "
+                                                 "(the teardown asks again)."),
                 workspace: str = WorkspaceOption, settings: Path = SpendOption,
                 compute_settings: Path = ComputeOption, teardown_s: float = TeardownOption,
                 as_json: bool = JsonOption) -> None:
@@ -258,7 +260,9 @@ def register(app: typer.Typer) -> None:
                 lines.append(f"    attempt {a['attempt']} {a['state']}{' (dropped)' if a['dropped'] else ''}  "
                              f"job {a['job_id']}  " + (f"actual {a['actual']}" if a["actual"] is not None else
                                                       f"estimate {a['estimate']} (no actual yet)")
-                             + ("  LEFTOVER" if a["leftover"] else ""))
+                             + ("  LEFTOVER" if a["leftover"] else "")
+                             + (f"  CHECKPOINTS LOST: {a['lost'] if a['lost'] is not None else 'which cannot be told'}"
+                                if a["unmirrored"] else ""))
             for prob in r["problems"]:
                 lines.append(f"    journal problem: {prob}")
         if not runs:

@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import pytest
 from a11_kit import people
-from b14_kit import MEM, WS, cloud, drop_first, home, ledger_rows, policy, run, train_cmd
+from b14_kit import MEM, WS, cloud, dead_runner, drop_first, home, ledger_rows, policy, run, train_cmd
 
 from rplat.adapters.compute.fake_cloud import FakeCloud
 from rplat.improve import jobs
@@ -325,14 +325,22 @@ def test_a_claim_whose_runner_died_is_closed_by_a_sweep(tmp_path):
 
     p, fc = home(tmp_path), cloud(tmp_path)
     r = run(p, fc, before_attempt=drop_first(2), max_attempts=1)
-    jobs.append(p.meta, WS, r.run_id, "claim", attempt=2)
-    jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS)
-    assert jobs.journal(p.meta, WS, r.run_id).attempt_end(2) is None, "within its cap it may still start"
-    jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, now=time.time() + 60 + jobs.STALE_S + 1)
+    jobs.append(p.meta, WS, r.run_id, "claim", attempt=2, runner=jobs._runner())  # this process: alive
+    late = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, now=time.time() + 60 + jobs.STALE_S + 1)
+    assert jobs.journal(p.meta, WS, r.run_id).attempt_end(2) is None, "its runner runs: time is no proof"
+    assert any("not closed here" in x for x in late.problems)
     j = jobs.journal(p.meta, WS, r.run_id)
+    jobs.append(p.meta, WS, r.run_id, "end", state="failed", reason="test: the claim above is withdrawn",
+                request_id=None)
+    jobs.append(p.meta, WS, r.run_id, "attempt_end", attempt=2, state="failed", detail="withdrawn", dropped=False,
+                cost_usd=0.0, seconds=0.0)
+    jobs.append(p.meta, WS, r.run_id, "claim", attempt=3, runner=dead_runner())
+    jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS)  # proven gone: closed at once, no window
+    j = jobs.journal(p.meta, WS, r.run_id)
+    assert j.attempt_end(3)["state"] == "failed" and "no longer runs" in j.attempt_end(3)["detail"]
     assert j.attempt_end(2)["state"] == "failed" and j.end["state"] == "failed"
     again = run(p, fc, resume_run=r.run_id)
-    assert again.state == "succeeded" and again.attempts[0].number == 3
+    assert again.state == "succeeded" and again.attempts[0].number == 4
 
 
 def test_a_provider_whose_list_cannot_be_read_takes_no_new_paid_run(tmp_path):
@@ -436,7 +444,7 @@ def test_a_sweep_never_settles_an_unknown_charge_at_zero(tmp_path):
                       basis="estimate: at most 1.00"), requested_by=MEM)
     rid = "job_0000000000000009"
     jobs.append(p.meta, WS, rid, "run", **{k: v for k, v in j.head.items() if k not in ("run_id", "seq", "entry", "at")})
-    jobs.append(p.meta, WS, rid, "claim", attempt=1)
+    jobs.append(p.meta, WS, rid, "claim", attempt=1, runner=dead_runner())
     jobs.append(p.meta, WS, rid, "attempt", attempt=1, job_id="job-1", estimate_id=row.id, max_cost_usd="1.00",
                 max_seconds=60.0, started_at=0.0, resumed_from={})
     rep = jobs.sweep(p, "gpu", adapter=hf, workspace_id=WS)
@@ -621,30 +629,186 @@ def test_a_claim_on_another_target_keeps_an_unnamed_resource_in_flight(tmp_path)
         fc.cancel(jid)
 
 
-def test_checkpoints_the_last_pull_could_not_mirror_keep_their_machine(tmp_path, monkeypatch):
-    """Codex probe checkpoint_loss, at the runner: a last mirror that failed after the job ended no longer leads to
-    a terminate. The machine is kept (a leftover, alerted, its estimate outstanding) until a sweep stops it."""
-    from rplat.adapters.compute.fake_cloud import FakeCloud
-
+def _unpullable(tmp_path, fails_after_done: int | None = None, names=None):
+    """A fake whose pulls fail once its job ended (all of them, or the first ``fails_after_done``)."""
     class Unpullable(FakeCloud):
+        failed = 0
+
         def pull_checkpoints(self, job_id, dest):
-            if self.status(job_id).done:
+            if self.status(job_id).done and (fails_after_done is None or self.failed < fails_after_done):
+                self.failed += 1
+                if names is not None:
+                    from rplat.adapters.compute._paid import CheckpointsUnmirrored
+
+                    raise CheckpointsUnmirrored("rsync could not read the checkpoint directory", names=names)
                 raise RuntimeError("rsync could not read the checkpoint directory")
             return super().pull_checkpoints(job_id, dest)
 
+    return Unpullable(root=tmp_path / "u", usd_per_hour=36.0, poll_s=0.01)
+
+
+def test_checkpoints_the_last_pull_could_not_mirror_keep_their_machine_only_inside_the_cap(tmp_path):
+    """R2: a last pull that failed after the job ended keeps the machine (alerted) and tries again, but only inside
+    the cap. At the cap the machine is stopped, the loss is journaled and alerted by name, the run ends failed
+    (round 1 terminated nothing and left the loss to a later sweep)."""
+    import time
+
     p = home(tmp_path)
-    fc = Unpullable(root=tmp_path / "u", usd_per_hour=36.0, poll_s=0.01)
-    r = run(p, fc, cmd=["true"])  # fake_cloud stops billing when its job ends; terminate would delete its disk
+    fc = _unpullable(tmp_path, names=["final.ckpt"])
+    t0 = time.time()
+    r = run(p, fc, cmd=["true"], max_seconds=3, mirror_every_s=0.2)
+    took = time.time() - t0
     (a,) = r.attempts
-    assert "could not read" in a.unmirrored and a.leftovers == [] and a.actual_id is not None
-    (iid,) = [x.id for x in fc.resources() if x.job_id == a.job_id]
-    assert (fc.root / "instances" / iid / "disk").is_dir(), "not terminated: its disk is kept"
-    assert any("not lost" in x.data["why"] for x in jobs.leftover_alerts(p.meta, WS))
-    assert "not mirrored" in r.reason
-    fc.leak_next()  # a machine that bills until it is terminated (a SkyPilot cluster): kept, billing, a leftover
+    assert r.state == "failed" and "lost ['final.ckpt']" in r.reason, r.reason
+    assert a.lost == ["final.ckpt"] and "kept no longer" in a.unmirrored and fc.failed > 1, "kept and pulled again"
+    assert took < 3 + 1.0 + 1.0, f"stopped inside its cap ({took:.2f} s)"
+    assert a.actual_id is not None and not [x for x in fc.resources() if x.billing]
+    whys = [x.data["why"] for x in jobs.leftover_alerts(p.meta, WS)]
+    assert any(w.startswith("its checkpoints are not mirrored yet") for w in whys), whys
+    assert any(w.startswith("checkpoints lost") and "final.ckpt" in w for w in whys), whys
+    j = jobs.journal(p.meta, WS, r.run_id)
+    assert j.attempt_end(1)["lost"] == ["final.ckpt"] and j.end["state"] == "failed"
+    assert [x["lost"] for x in jobs.list_runs(p, WS)[0]["attempts"]] == [["final.ckpt"]]
+
+
+def test_a_pull_that_recovers_inside_the_cap_loses_nothing(tmp_path):
+    p = home(tmp_path)
+    fc = _unpullable(tmp_path, fails_after_done=2)
+    r = run(p, fc, max_seconds=30, mirror_every_s=0.05)
+    (a,) = r.attempts
+    assert r.state == "succeeded" and not a.unmirrored and a.lost is None, r.reason
+    assert fc.failed == 2 and "final.json" in jobs.journal(p.meta, WS, r.run_id).mirror()
+
+
+def test_checkpoints_that_cannot_be_named_are_said_lost_not_hidden(tmp_path):
+    p = home(tmp_path)
+    fc = _unpullable(tmp_path)
+    r = run(p, fc, cmd=["true"], max_seconds=2, mirror_every_s=0.2)
+    assert r.state == "failed" and "which files were lost cannot be told" in r.reason, r.reason
+
+
+def test_a_kept_machine_that_bills_is_stopped_before_it_passes_what_was_admitted(tmp_path):
+    """Lane kept.sh: with a leak, a kept machine billed 0.31 against a 0.15 cap while the ledger said 0.10. Now it
+    is kept only while what it charged plus a teardown stays under its estimate, and the runner's teardown asks
+    again when the provider ignores the first terminate."""
+    p = home(tmp_path)
+    fc = _unpullable(tmp_path)
+    r = run(p, fc, cmd=["true"], max_seconds=8, mirror_every_s=0.2,
+            before_attempt=lambda a, n: a.leak_next(ignored_terminates=1))
+    (a,) = r.attempts
+    assert r.state == "failed" and a.unmirrored and a.leftovers == [], r.reason
+    (res,) = [x for x in fc.resources() if x.job_id == a.job_id]
+    assert not res.billing, "asked again: stopped"
+    rows = ledger_rows(p)
+    est = next(x for x in rows if x["kind"] == "estimate")
+    act = next(x for x in rows if x["kind"] == "actual")
+    assert res.cost_usd <= float(est["amount"]) and Decimal(act["amount"]) <= Decimal(est["amount"]), (res, est)
+
+
+# ---------------------------------------------------------------- round 2: never ended while it could run; one writer
+
+
+def test_a_slow_runner_is_never_ended_by_a_sweep(tmp_path):
+    """Lane slow4 / slow_s1: a sweep ended a live but slow runner's attempt (quiet 120 s, or its claim stale):
+    a succeeded attempt saved as failed, two attempt_end and two end entries. Time is no proof: its runner (this
+    process) runs, so a sweep, however late it thinks it is, writes no end for it."""
+    import threading
+    import time
+
+    p, fc = home(tmp_path), cloud(tmp_path)
+    gate, done = threading.Event(), threading.Event()
+
+    class Slow(FakeCloud):
+        def status(self, job_id):
+            st = super().status(job_id)
+            if st.done and threading.current_thread() is not threading.main_thread():
+                done.set()
+                gate.wait(20)  # the job succeeded; its runner is slow to notice
+            return st
+
+    sc = Slow(root=fc.root, usd_per_hour=36.0, poll_s=0.01)
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault("r", run(p, sc, cmd=["true"], max_seconds=60)), daemon=True)
+    t.start()
+    assert done.wait(20)
+    # past the old 120 s quiet window; past its cap plus STALE_S (there a billing machine would be stopped: R1)
+    for later, stop in ((130.0, True), (60 + jobs.STALE_S + 5, False)):
+        jobs.sweep(p, "gpu", adapter=sc, workspace_id=WS, terminate=stop, now=time.time() + later)
+        j = jobs.journals(p.meta)[0]
+        assert j.attempt_end(1) is None and j.end is None and j.actual(1) is None, "an end under a live runner"
+    gate.set()
+    t.join(30)
+    r = out["r"]
+    j = jobs.journal(p.meta, WS, r.run_id)
+    assert r.state == "succeeded" and j.attempt_end(1)["state"] == "succeeded", r.reason
+    assert len(j.of("attempt_end")) == 1 and len(j.of("end")) == 1 and len(j.of("actual")) == 1
+
+
+def test_each_ending_is_written_once(tmp_path):
+    """R4: attempt_end and end are each written once; a second writer sees the first and writes nothing, and a
+    runner whose run was ended under it reports that end, not its own."""
+    p, fc = home(tmp_path), cloud(tmp_path)
     r = run(p, fc, cmd=["true"])
-    (a,) = r.attempts
-    assert a.unmirrored and a.leftovers and a.actual_id is None
-    assert [x.id for x in fc.resources() if x.billing] == a.leftovers, "kept, not terminated"
-    rep = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, terminate=True, teardown_s=2.0)
-    assert rep.terminated == a.leftovers and len(rep.actuals) == 1
+    assert jobs._end_attempt(p.meta, WS, r.run_id, 1, state="failed", detail="late", dropped=False, cost_usd=0.0,
+                             seconds=0.0) is None
+    j = jobs.journal(p.meta, WS, r.run_id)
+    assert jobs._end_run(p.meta, WS, r.run_id, -1, state="failed", reason="late", request_id=None) is None
+    j = jobs.journal(p.meta, WS, r.run_id)
+    assert len(j.of("attempt_end")) == 1 and len(j.of("end")) == 1 and j.end["state"] == "succeeded"
+
+
+def _orphan(p, fc, cmd):
+    """An attempt whose runner died mid-attempt: journaled, its machine billing, its claim naming a dead pid."""
+    import time
+
+    from rplat.improve.ledger import Ledger
+    from rplat.schema import new_id
+    from rplat.slots import JobSpec
+
+    run_id = new_id("job")
+    est = Ledger(p.meta, WS, policy()).admit(jobs.attempt_estimate(
+        fc, JobSpec("x", tuple(cmd), 1.0, 30.0), target="gpu", run_id=run_id, attempt=1, currency="USD",
+        expected=None), requested_by=MEM)
+    jid = fc.submit_resumable(JobSpec("x", tuple(cmd), float(est.amount), 30.0), None)
+    jobs.append(p.meta, WS, run_id, "run", target="gpu", adapter="fake_cloud", name="x", command=list(cmd),
+                command_digest="d", gpu=None, max_seconds=30.0, max_attempts=1, mirror=True, paid=True, member_id=MEM,
+                env_keys=[])
+    jobs.append(p.meta, WS, run_id, "claim", attempt=1, runner=dead_runner())
+    jobs.append(p.meta, WS, run_id, "attempt", attempt=1, job_id=jid, estimate_id=est.id, max_cost_usd=str(est.amount),
+                max_seconds=30.0, started_at=time.time(), resumed_from={})
+    for _ in range(100):
+        if list(fc.root.rglob("a.ckpt")):
+            break
+        time.sleep(0.05)
+    return run_id
+
+
+WRITES = ["sh", "-c", 'echo w > "$RPLAT_CHECKPOINT_DIR/a.ckpt"; sleep 30']
+
+
+def test_a_sweep_mirrors_a_dead_runners_checkpoints_before_it_stops_the_machine(tmp_path):
+    p, fc = home(tmp_path), cloud(tmp_path)
+    run_id = _orphan(p, fc, WRITES)
+    rep = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, terminate=True, teardown_s=5)
+    j = jobs.journal(p.meta, WS, run_id)
+    assert rep.terminated and "a.ckpt" in j.mirror() and not j.of("mirror_failed"), rep.problems
+    assert j.attempt_end(1)["state"] == "failed" and not j.attempt_end(1).get("unmirrored")
+
+
+def test_a_sweep_that_cannot_mirror_before_it_stops_says_what_was_lost(tmp_path, monkeypatch):
+    p, fc = home(tmp_path), cloud(tmp_path)
+    run_id = _orphan(p, fc, WRITES)
+    from rplat.adapters.compute._paid import CheckpointsUnmirrored
+
+    def broken(job_id, dest):
+        raise CheckpointsUnmirrored("the copy failed", names=["a.ckpt"])
+
+    monkeypatch.setattr(fc, "pull_checkpoints", broken)
+    rep = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, terminate=True, teardown_s=5)
+    j = jobs.journal(p.meta, WS, run_id)
+    assert rep.terminated and any("lost ['a.ckpt']" in x for x in rep.problems), rep.problems
+    assert j.attempt_end(1)["lost"] == ["a.ckpt"] and j.end["state"] == "failed"
+    whys = [e.data["why"] for e in jobs.leftover_alerts(p.meta, WS)]
+    assert sum(w.startswith("checkpoints lost") for w in whys) == 1, whys
+    jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, terminate=True, teardown_s=5)
+    assert sum(e.data["why"].startswith("checkpoints lost") for e in jobs.leftover_alerts(p.meta, WS)) == 1

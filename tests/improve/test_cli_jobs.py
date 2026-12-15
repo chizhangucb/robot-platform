@@ -43,17 +43,29 @@ def test_a_dropped_run_resumes_and_list_shows_both_attempts_and_nothing_running(
     assert [x["kind"] for x in json.loads(led)["rows"]] == ["estimate", "actual", "estimate", "actual"]
 
 
-def test_a_leftover_is_shown_and_blocks_until_swept(cli):
-    cli("jobs", "run", "--on", "gpu", "--name", "leak", "--max-seconds", "10", "--member", MEM, "--inject-leak",
-        "--teardown-s", "1", "--", "true", code=1)
-    out = cli("jobs", "list", code=1).stdout
-    assert "LEFTOVER" in out
-    cli(*train(), code=2)  # a new paid run is refused while it bills
-    # the provider ignored the runner's terminate; the sweep's works, and the actual is recorded
-    out = cli("jobs", "sweep", "--terminate", "--teardown-s", "2").stdout
-    assert "terminated ['i-" in out and "actuals recorded ['cost_" in out
+def test_an_ignored_terminate_is_asked_again(cli):
+    """--inject-leak: the provider ignores the runner's first terminate; the teardown asks again and it stops."""
+    out = cli("jobs", "run", "--on", "gpu", "--name", "leak", "--max-seconds", "10", "--member", MEM,
+              "--inject-leak", "--teardown-s", "3", "--", "true").stdout
+    assert "succeeded" in out and "LEFTOVER" not in out
     assert "nothing" in cli("jobs", "list").stdout.split("still running:")[-1]
-    cli(*train())  # and paid runs go again
+
+
+def test_a_leftover_is_shown_and_blocks_until_swept(cli, tmp_path):
+    from rplat.adapters.compute.fake_cloud import FakeCloud
+    from rplat.slots import JobSpec
+
+    fc = FakeCloud(root=tmp_path / "home" / "work" / "compute" / "gpu", usd_per_hour=36)
+    jid = fc.submit(JobSpec(name="stray", command=("sleep", "60"), max_cost_usd=1.0, max_seconds=60))  # unnamed
+    try:
+        out = cli("jobs", "sweep", code=1).stdout
+        assert "no run's attempt names it" in out
+        cli(*train(), code=2)  # a new paid run is refused while it bills
+        out = cli("jobs", "sweep", "--terminate", "--teardown-s", "2").stdout
+        assert "terminated ['i-" in out
+        cli(*train())  # and paid runs go again
+    finally:
+        fc.cancel(jid)
 
 
 def test_targets_and_refusals(cli):

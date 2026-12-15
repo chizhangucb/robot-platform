@@ -18,10 +18,18 @@ Checkpoints (constructor option ``mirror_repo``, a dataset repo ``owner/name``):
   ``$RPLAT_CHECKPOINT_DIR`` before the command starts, uploads the finished files of that directory every
   ``mirror_interval_s`` seconds and once more when the command ends. Each job has its own path in the repo
   (``rplat/<random>``, recorded in the job's ``rplat_ckpt`` label). ``pull_checkpoints`` downloads that path.
+- The job's machine is gone when the job ends, so the final upload is the last chance. The wrapper tries it
+  ``FINAL_TRIES`` times, then checks it: every finished file in the directory uploaded at its current size and time
+  and listed in the repo. It logs the result as one ``RPLAT_MIRROR {"lost": [...]}`` line (``null``: the repo could
+  not be listed, so nothing is confirmed) and, when anything is not confirmed, exits ``UNMIRRORED_EXIT`` instead of 0:
+  the job never reads as succeeded with its final checkpoint lost. Once the job has ended, ``pull_checkpoints``
+  serves the repo only if that line says nothing was lost; otherwise it raises ``CheckpointsUnmirrored`` naming the
+  lost files (or saying they cannot be named, when the line is missing: the job was stopped at its time limit before
+  its final upload, or the log is incomplete).
 - The token reaches the job only as the HF job SECRET ``HF_TOKEN`` (encrypted by HF), never in the command line,
   ``env``, a label, a log line or an exception message: every text this adapter returns or raises is scrubbed of it.
-- Without ``mirror_repo`` the command runs as given, nothing is mirrored, ``pull_checkpoints`` returns nothing and
-  ``resume_from`` is refused.
+- Without ``mirror_repo`` the command runs as given, nothing is mirrored (``mirrors`` is False, so the runner runs
+  the job with its mirror off), ``pull_checkpoints`` returns nothing and ``resume_from`` is refused.
 
 ``dropped`` is always False: HF Jobs reports no provider-side loss this adapter can identify for certain.
 
@@ -41,6 +49,7 @@ Unverified (written from docs/research/05-skypilot-hf-jobs.md, never run against
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 import secrets as _secrets
@@ -54,7 +63,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from rplat.adapters.compute._paid import CHECKPOINT_ENV, Resource, checkpoint_names, copy_checkpoints
+from rplat.adapters.compute._paid import (CHECKPOINT_ENV, CheckpointsUnmirrored, Resource, checkpoint_names,
+                                          copy_checkpoints)
 from rplat.slots import AuthError, Compute, CostEstimate, JobSpec, JobStatus, OverBudget, register
 
 LABEL = "rplat"  # every job this adapter starts carries rplat=1
@@ -69,6 +79,9 @@ TERMINAL = {"COMPLETED": "succeeded", "ERROR": "failed", "CANCELED": "cancelled"
 LIVE = {"RUNNING": "running", "STARTING": "running", "PENDING": "queued", "QUEUED": "queued",
         "SCHEDULING": "queued"}
 END_FIELDS = ("finished_at", "completed_at", "ended_at", "end_time")
+FINAL_TRIES = 3  # the final upload, tried this many times before the files are called lost
+UNMIRRORED_EXIT = 98  # the wrapper's exit status for a command that succeeded but whose final upload is unconfirmed
+MARKER = "RPLAT_MIRROR "  # the wrapper's log line with the final upload's result
 
 # The job's own tools, run by python3 inside the job. No single quotes, so each fits in a shell '...' string.
 _RESTORE_PY = """
@@ -119,6 +132,38 @@ for p in sorted(d.iterdir()):
     state.write_text(json.dumps(seen))
 """
 
+# Checks the final upload: every finished file uploaded at its current size and time (the push's own record) and
+# listed in the repo. Logs one MARKER line; exit 0 only when nothing is lost.
+_VERIFY_PY = """
+import json, os, sys, time
+from pathlib import Path
+from huggingface_hub import HfApi
+d = Path(os.environ["RPLAT_CHECKPOINT_DIR"])
+try:
+    seen = json.loads(Path(str(d) + ".pushed.json").read_text())
+except Exception:
+    seen = {}
+base = os.environ["RPLAT_MIRROR_PATH"] + "/"
+there = None
+for i in range(3):
+    try:
+        listed = HfApi().list_repo_files(os.environ["RPLAT_MIRROR_REPO"], repo_type="dataset")
+        there = set(f[len(base):] for f in listed if f.startswith(base))
+        break
+    except Exception as e:
+        print("rplat: the mirror could not be listed: %s" % type(e).__name__, file=sys.stderr)
+        time.sleep(2)
+lost = []
+for p in (sorted(d.iterdir()) if d.is_dir() else []):
+    if p.name.startswith(".") or p.is_symlink() or not p.is_file():
+        continue
+    st = p.stat()
+    if seen.get(p.name) != [st.st_size, st.st_mtime_ns] or (there is not None and p.name not in there):
+        lost.append(p.name)
+print("@MARKER@" + json.dumps({"lost": lost if there is not None else None, "unpushed": lost}), file=sys.stderr)
+sys.exit(0 if there is not None and not lost else 1)
+""".replace("@MARKER@", MARKER)
+
 WRAPPER = """set -u
 mkdir -p "$RPLAT_CHECKPOINT_DIR"
 python3 -c "import huggingface_hub" 2>/dev/null || python3 -m pip install -q huggingface_hub || {
@@ -139,9 +184,16 @@ mirror=$!
 rc=$?
 kill "$mirror" 2>/dev/null
 wait "$mirror" 2>/dev/null
-python3 -c '@PUSH@' || echo "rplat: final checkpoint mirror failed" >&2
+n=1
+until python3 -c '@PUSH@'; do
+  echo "rplat: final checkpoint mirror failed (try $n of @TRIES@)" >&2
+  [ "$n" -ge @TRIES@ ] && break
+  n=$((n+1)); sleep 2
+done
+python3 -c '@VERIFY@' || { [ "$rc" = 0 ] && rc=@UNMIRRORED@; }
 exit "$rc"
-""".replace("@RESTORE@", _RESTORE_PY).replace("@PUSH@", _PUSH_PY)
+""".replace("@RESTORE@", _RESTORE_PY).replace("@PUSH@", _PUSH_PY).replace("@VERIFY@", _VERIFY_PY).replace(
+    "@TRIES@", str(FINAL_TRIES)).replace("@UNMIRRORED@", str(UNMIRRORED_EXIT))
 
 
 def _get(obj: Any, *names: str) -> Any:
@@ -273,6 +325,11 @@ class HFJobs(Compute):
         self._clock = clock
         self._jobs: dict[str, _Rec] = {}
         self._lock = threading.RLock()
+
+    @property
+    def mirrors(self) -> bool:
+        """Whether jobs here mirror their checkpoints (only with a repo to mirror to)."""
+        return self.mirror_repo is not None
 
     # ------------------------------------------------------------ the provider
 
@@ -556,13 +613,41 @@ class HFJobs(Compute):
         self._inspect(job_id)
         return False
 
+    def _final_upload(self, job_id: str) -> tuple[list[str] | None, str]:
+        """What the wrapper's final upload lost, from its MARKER line in the job's log: ([], "") when nothing,
+        (names, why) when it names them, (None, why) when it cannot be told."""
+        try:
+            text = self.logs(job_id)
+        except Exception as e:  # noqa: BLE001 - unreadable is unconfirmed, never confirmed
+            return None, self._scrub(f"its log could not be read ({type(e).__name__}: {e})")
+        for line in reversed(text.splitlines()):
+            if MARKER not in line:
+                continue
+            try:
+                lost = json.loads(line.split(MARKER, 1)[1]).get("lost")
+            except (ValueError, AttributeError):
+                return None, "its final upload record does not read"
+            if lost == []:
+                return [], ""
+            if isinstance(lost, list) and all(isinstance(x, str) for x in lost):
+                return lost, f"its final upload did not reach the repo after {FINAL_TRIES} tries"
+            return None, "its final upload could not be confirmed (the repo could not be listed from the job)"
+        return None, ("its log has no record of its final upload (the job was stopped at its time limit before it, "
+                      "or the log is incomplete)")
+
     def pull_checkpoints(self, job_id: str, dest: str | Path) -> list[str]:
+        """While the job runs: what it has uploaded so far. Once it ended (its machine is gone): the same, only if its
+        final upload is confirmed in its log; otherwise ``CheckpointsUnmirrored`` naming what was lost."""
         info = self._inspect(job_id)
         with self._lock:
             rec = self._jobs.get(job_id)
         key = rec.ckpt_key if rec is not None else dict(_get(info, "labels")).get(LABEL_CKPT)
         if not key or self.mirror_repo is None:
             return []  # this job was not mirrored
+        if self._stage(info)[0] in ("succeeded", "failed", "cancelled"):
+            lost, why = self._final_upload(job_id)
+            if lost != []:
+                raise CheckpointsUnmirrored(f"job {job_id} ended and {why}", names=lost, gone=True)
         path = f"rplat/{key}"
         api = self._client()
         files = self._call("list_repo_files", api.list_repo_files, self.mirror_repo, repo_type="dataset")

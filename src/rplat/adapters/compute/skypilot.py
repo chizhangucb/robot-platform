@@ -12,9 +12,10 @@ How a job is kept inside its cap:
   dearer machine), and the job's command runs under ``timeout`` for the time limit minus the idle window, so even
   with nobody polling the cluster ends by itself. A client-side deadline (the time limit counted from submit,
   provisioning included) is enforced in ``status``, ``active`` and ``resources``: past it the adapter calls ``down``.
-  Reading the log and copying the checkpoints before a teardown only get the time left before that deadline, and the
-  cost counts to the moment ``down`` returned. A cluster whose adapter is never polled can run until its idle
-  autostop; the runner's heartbeat is what makes the deadline hold.
+  Every step that bills checks the time left first: reading the log, the runner's periodic checkpoint pulls and the
+  copy before a teardown each get only the time left before that deadline (a pull with none left enforces the
+  deadline instead), and the cost counts to the moment ``down`` returned. A cluster whose adapter is never polled can
+  run until its idle autostop; the runner's heartbeat is what makes the deadline hold.
 - Every cluster is named ``rplat-<random>``. ``resources()`` lists exactly those from ``sky.status``, so a cluster
   this process forgot is still found. A cluster state this adapter does not know is reported as ``running``. A
   cluster not listed yet while its launch is still in progress is in flight (``queued``), never gone.
@@ -22,10 +23,12 @@ How a job is kept inside its cap:
 When a job's state is first seen as ended, the adapter reads its log, copies the checkpoint files to a local cache
 (``rsync -d``), checks the copy against the cluster's own listing (``rsync --list-only``: every finished file there,
 at its size), and only then takes the cluster down. A copy that cannot be checked keeps the cluster up, said in the
-status, and is tried again at each look until the deadline, where the cap comes first. The job's id is the cluster
-name. ``pull_checkpoints`` rsyncs from the live cluster (checked the same way), or serves the cache once it is gone
-(refused if the cache was never checked whole). A cluster that vanished before its result was read is reported
-``failed`` (success cannot be told from failure), never ``succeeded``.
+status, and is tried again at each look until the deadline, where the cap comes first: the cluster goes down and the
+files lost with it are named (the cluster's last listing less what the copy holds) in the status and by
+``pull_checkpoints``, which raises ``CheckpointsUnmirrored`` naming them. The job's id is the cluster name.
+``pull_checkpoints`` rsyncs from the live cluster (checked the same way), or serves the cache once it is gone
+(refused, naming what is missing, if the cache was never checked whole). A cluster that vanished before its result
+was read is reported ``failed`` (success cannot be told from failure), never ``succeeded``.
 
 Checkpoints live in ``/tmp/rplat-checkpoints`` on the cluster (``CHECKPOINT_ENV``), pulled with ``rsync`` over the ssh
 host alias SkyPilot sets up for the cluster (``<cluster>:<path>``). ``resume_from`` is uploaded as a ``file_mounts``
@@ -69,7 +72,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from rplat.adapters.compute._paid import CHECKPOINT_ENV, Resource, copy_checkpoints
+from rplat.adapters.compute._paid import CHECKPOINT_ENV, CheckpointsUnmirrored, Resource, copy_checkpoints
 from rplat.adapters.compute.hf_jobs import affordable_units, validate
 from rplat.slots import Compute, CostEstimate, JobSpec, JobStatus, OverBudget, register
 
@@ -147,6 +150,7 @@ class _Rec:
     cache: Path | None = None
     problems: str = ""
     copied: bool = False  # the checkpoint copy holds every file the cluster lists
+    listed: dict[str, int | None] | None = None  # the cluster's last listing of its finished checkpoint files
     copy_problem: str = ""
     down_error: str = ""
     live: tuple[str, str] = ("running", "")
@@ -422,17 +426,27 @@ class SkyPilot(Compute):
         try:
             if rec.cache is None:
                 rec.cache = Path(tempfile.mkdtemp(prefix="rplat-sky-cache-"))
-            self._rsync(rec.name, rec.cache, self._left(rec))
+            self._rsync(rec, rec.cache, self._left(rec))
             rec.copy_problem = ""
             return True
         except Exception as e:
             rec.copy_problem = f"; checkpoints NOT copied ({type(e).__name__}: {e})"
             return False
 
-    def _rsync(self, name: str, dest: Path, within_s: float | None = None) -> list[str]:
+    def _lost(self, rec: _Rec) -> list[str] | None:
+        """The files the cluster last listed that the cache does not hold at their size (None: never listed)."""
+        if rec.listed is None:
+            return None
+        have = rec.cache
+        return [n for n, size in sorted(rec.listed.items()) if have is None or not (have / n).is_file()
+                or (size is not None and (have / n).stat().st_size != size)]
+
+    def _rsync(self, rec: _Rec, dest: Path, within_s: float | None = None) -> list[str]:
         """Copy the finished checkpoint files of the cluster into ``dest`` and check the copy against the cluster's
-        own listing, read first: every finished file it lists must be in ``dest`` at its size. Anything less raises.
-        ``within_s`` bounds the time both calls may take."""
+        own listing, read first (kept on ``rec``): every finished file it lists must be in ``dest`` at its size.
+        Anything less raises (``CheckpointsUnmirrored`` naming what is missing). ``within_s`` bounds the time both
+        calls may take."""
+        name = rec.name
         dest.mkdir(parents=True, exist_ok=True)
         t_end = None if within_s is None else self._clock() + within_s
         src = f"{name}:{CKPT_DIR}/"
@@ -453,12 +467,13 @@ class SkyPilot(Compute):
         # -d: the directory's files, without recursing (--no-recursive alone skips a directory source)
         listing = call(["rsync", "-d", "--list-only", "--exclude=.*", src, f"{dest}/"], "list the checkpoints")
         want = _listed_files(str(getattr(listing, "stdout", "") or ""))
+        rec.listed = dict(want)
         call(["rsync", "-t", "-d", "--exclude=.*", src, f"{dest}/"], "copy the checkpoints")
         missing = [n for n, size in sorted(want.items())
                    if not (dest / n).is_file() or (size is not None and (dest / n).stat().st_size != size)]
         if missing:
-            raise RuntimeError(f"the copy from {name} lacks {missing[:5]} (or holds them at another size), which "
-                               "the cluster lists")
+            raise CheckpointsUnmirrored(f"the copy from {name} lacks {missing[:5]} (or holds them at another size), "
+                                        "which the cluster lists", names=missing)
         return sorted(want)
 
     def _take_down(self, rec: _Rec, now: float) -> None:
@@ -494,7 +509,9 @@ class SkyPilot(Compute):
             if rec.final is not None and rec.gone_at is None:
                 detail += "; the cluster is still up"
             if rec.copy_problem:
-                detail += rec.copy_problem + ("; taken down at its deadline without them (the cap comes first)"
+                lost = self._lost(rec)
+                which = f"lost {lost}" if lost is not None else "which files are lost cannot be told (never listed)"
+                detail += rec.copy_problem + (f"; taken down at its deadline without them (the cap comes first): {which}"
                                               if rec.gone_at is not None else
                                               "; the cluster is kept up so they are not lost, until its deadline")
             basis = (f"cost is an upper bound: {rec.price_hr:g} USD per hour from submit to "
@@ -533,9 +550,12 @@ class SkyPilot(Compute):
             return rec.log
         if self._cluster(rec.name) is None:
             return ""
+        left = self._left(rec)  # the cluster bills while the log is read: only the time left before the deadline
+        if left < 1:
+            return "(the log was not read: no time left inside the cap)"
         argv = ["sky", "logs", rec.name] + ([str(rec.sky_job_id)] if rec.sky_job_id is not None else []) + \
                ["--no-follow"]
-        r = self._run(argv, timeout=self.rsync_timeout_s)
+        r = self._run(argv, timeout=min(self.rsync_timeout_s, left))
         out = str(getattr(r, "stdout", "") or "")
         return out if getattr(r, "returncode", 1) == 0 else out + f"\n(could not read the log: exit {r.returncode})"
 
@@ -583,21 +603,30 @@ class SkyPilot(Compute):
         return rec.lost
 
     def pull_checkpoints(self, job_id: str, dest: str | Path) -> list[str]:
+        """While the cluster is up: rsync, within the time left before its deadline (none left: the deadline is
+        enforced first, as ``status`` would). Once it is gone: the checked copy, or ``CheckpointsUnmirrored`` naming
+        the files lost with it."""
         rec = self._rec(job_id)
+        if rec.gone_at is None and self._left(rec) < 1:
+            self.status(job_id)  # past the deadline: the cluster goes down (the cap comes first), then the copy
         stage = Path(tempfile.mkdtemp(prefix="rplat-sky-pull-"))
         try:
             if rec.gone_at is None:
                 try:
-                    self._rsync(rec.name, stage)
+                    self._rsync(rec, stage, self._left(rec))
                     return copy_checkpoints(stage, Path(dest))
-                except RuntimeError:
+                except RuntimeError as e:
                     if rec.cache is None or not rec.copied:
-                        raise
+                        if isinstance(e, CheckpointsUnmirrored):
+                            raise
+                        raise CheckpointsUnmirrored(str(e), names=None) from None
+            lost = self._lost(rec)
             if rec.cache is None:
-                raise RuntimeError(f"the cluster {rec.name} is gone and no checkpoint copy was saved")
+                raise CheckpointsUnmirrored(f"the cluster {rec.name} is gone and no checkpoint copy was saved"
+                                            f"{rec.copy_problem}", names=lost, gone=True)
             if not rec.copied:  # a partial copy would read as all there is
-                raise RuntimeError(f"the cluster {rec.name} is gone and its checkpoint copy is not known to be "
-                                   f"whole{rec.copy_problem}")
+                raise CheckpointsUnmirrored(f"the cluster {rec.name} is gone and its checkpoint copy is not known to "
+                                            f"be whole{rec.copy_problem}", names=lost, gone=True)
             return copy_checkpoints(rec.cache, Path(dest))
         finally:
             shutil.rmtree(stage, ignore_errors=True)
