@@ -18,7 +18,8 @@ from rplat.station.loop import ControlLoop, LoopSettings, SimClock
 #: proof is measured on the builder's Mac with the load average under 8. GitHub's shared runners (2 vCPUs, noisy
 #: neighbours) wake the stop thread late at times, so on CI (``CI`` or ``GITHUB_ACTIONS`` set) the bound is 50 ms
 #: (coordinator ruling, approved by Chi). Every behaviour check stays as strict on CI.
-LATCH_MS = 50.0 if (os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS")) else 10.0
+CI = bool(os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"))
+LATCH_MS = 50.0 if CI else 10.0
 
 
 def teleop_rig(tmp_path, device, *, episode_s: float = 1.0, stall_s: float = 0.5, steps_per_call: int = 2,

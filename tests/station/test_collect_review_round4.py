@@ -21,7 +21,7 @@ import threading
 import time
 
 import pytest
-from collect_kit import LATCH_MS, teleop_rig
+from collect_kit import CI, LATCH_MS, teleop_rig
 from mcap.exceptions import EndOfFile
 from mcap.stream_reader import StreamReader
 
@@ -179,9 +179,12 @@ def test_a_stop_signal_mid_stalled_write_latches_at_once_and_the_arm_gets_nothin
 
 
 def test_sigterm_with_its_default_action_ends_the_process_only_after_the_held_block(tmp_path):
+    """The hook latches once, within ``LATCH_MS`` of the signal and inside the held block; the follow-up runs after the
+    block, and only then does SIGTERM's default action end the process. On this Mac the hook also comes before the
+    block's next line (a file write, about 0.1 ms); on CI's shared runners the stop thread can be scheduled after it."""
     out = tmp_path / "trace.txt"
     script = textwrap.dedent(f"""
-        import os, signal
+        import os, signal, time
         from rplat import stop_signals
 
         def log(s):
@@ -189,23 +192,33 @@ def test_sigterm_with_its_default_action_ends_the_process_only_after_the_held_bl
                 f.write(s + "\\n")
 
         done = []
+        sent = []
 
         def hook(name):  # once, as a latch is set once: it may be called by the stop thread and the main thread
             if done:
                 return None
             done.append(name)
-            log("hook " + name)
+            log("hook " + name + " " + repr((time.perf_counter() - sent[0]) * 1000))
             return lambda: log("follow-up")
 
         stop_signals.on_stop_signal(hook)
         with stop_signals.held():
+            sent.append(time.perf_counter())
             os.kill(os.getpid(), signal.SIGTERM)
             log("block done")
         log("after")
     """)
     r = subprocess.run([sys.executable, "-c", script], timeout=60)
     assert r.returncode == -signal.SIGTERM
-    assert out.read_text().splitlines() == ["hook SIGTERM", "block done", "follow-up"]
+    lines = out.read_text().splitlines()
+    hooks = [i for i, line in enumerate(lines) if line.startswith("hook SIGTERM ")]
+    assert len(hooks) == 1, lines
+    latch_ms = float(lines[hooks[0]].split()[-1])
+    assert latch_ms < LATCH_MS, lines
+    assert [line for line in lines if not line.startswith("hook ")] == ["block done", "follow-up"], lines
+    assert hooks[0] < lines.index("follow-up"), lines  # latched inside the block, before its follow-up
+    if not CI:
+        assert hooks[0] == 0, lines
 
 
 def test_an_ignored_stop_signal_stays_ignored_and_does_not_latch():
