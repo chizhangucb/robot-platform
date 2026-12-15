@@ -145,6 +145,49 @@ def test_a_system0_made_after_a_stop_in_the_scope_latches_itself_as_it_arms(term
     assert "a stop signal came in under it" in sets[0]["reason"]
 
 
+def test_a_system0_made_while_the_stop_walks_its_hooks_latches_itself_as_it_arms(term_noted):
+    """The check then act between the latch path and ``start``: the stop thread is held inside its walk (after it read
+    the hooks); meanwhile another thread makes a System 0 (registered too late for this walk) and starts it. It sees
+    the stopped number as it arms and latches itself."""
+    in_walk, go = threading.Event(), threading.Event()
+
+    class _Held:
+        def hook(self, name):
+            if threading.current_thread().name == "rplat-stop-signals" and not in_walk.is_set():
+                in_walk.set()
+                go.wait(30)
+            return None
+
+    held = _Held()
+    stop_signals.on_stop_signal(held.hook)
+    out = {}
+
+    def maker():
+        try:
+            assert in_walk.wait(30)
+            s0, _ = round7._fake_s0(new_id("sta"))
+            out["s0"] = s0
+            s0.start()
+            out["start"] = "armed"
+        except StopLatched:
+            out["start"] = "StopLatched"
+        finally:
+            go.set()
+
+    th = threading.Thread(target=maker, name="maker")
+    try:
+        with stop_signals.watching():
+            th.start()
+            os.kill(os.getpid(), signal.SIGTERM)
+            th.join(30)
+    finally:
+        go.set()
+        if "s0" in out:
+            out["s0"].stop()
+    assert out["start"] == "StopLatched", out
+    assert out["s0"].latched and not out["s0"].armed and out["s0"].arm_writes == 0
+
+
 def test_a_stop_landing_as_the_handler_goes_in_counts_against_the_new_scope(term_noted, monkeypatch):
     """The same rule at the scope's start: SIGTERM lands on our handler right after it is put in place, before the
     scope is marked in place. It counts against the scope being entered, so nothing arms in that scope."""
