@@ -25,15 +25,16 @@ stored copy is never rewritten for it.
 
 A copy with no licence at all passes here (data captured here trains with none, as before B12); export refuses a
 missing licence separately. ``copy_export_checks`` is every rights check the export runs on one stored copy, and
-``export_problem`` runs it on every copy of an episode and of each source it derives from: the export calls the
-first on each copy it reads and ``rplat data allow-export`` (``Index.decide_export``) calls the second before it
-records a grant, so the grant and the export read the same copies with the same checks (CHI-1017, CHI-1030).
+``export_problem`` runs it on every copy of an episode and of each source it derives from that an export reads (the
+index copy, and the meta store copy a revision holds): the export calls the first on each copy it reads and
+``rplat data allow-export`` (``Index.decide_export``) calls the second before it records a grant, so the grant and
+the export read the same copies with the same checks (CHI-1017, CHI-1030).
 """
 from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from typing import Any
 
 from rplat.schema import Episode
@@ -315,8 +316,33 @@ def licence_problem(ds: Any, episode_id: str) -> str | None:
     return _chain_problem(ds, episode_id, lambda store, e: version_problem(ds, store, e))
 
 
-def export_problem(ds: Any, episode_id: str, fmt: str) -> str | None:
+def revision_copies(ds: Any) -> set[str]:
+    """Ids of the episodes some revision holds (any workspace): each revision's episodes and every source they derive
+    from, down the derivation links of the index and the meta store, as the export walks them. Their meta store
+    copies are the ones an export can read now: a copy no revision holds (the one a capture writes) is read by no
+    export, and the revise that makes a revision rewrites it first."""
+    from rplat.schema import DatasetRevision
+
+    index_links: dict[str, str | None] = {}
+    if ds.index is not None:
+        for r in ds.index.rows("episode"):
+            index_links[r["episode_id"]] = Episode.model_validate_json(r["record_json"]).derived_from
+    held: set[str] = set()
+    todo = [eid for rev in ds.meta.find(DatasetRevision) for eid in rev.episode_ids]
+    while todo:
+        cur = todo.pop()
+        if cur in held:
+            continue
+        held.add(cur)
+        c = ds.meta.try_get(Episode, cur)
+        todo += [x for x in (index_links.get(cur), c.derived_from if c is not None else None) if x is not None]
+    return held
+
+
+def export_problem(ds: Any, episode_id: str, fmt: str, held: Collection[str]) -> str | None:
     """Why the rights of ``episode_id`` forbid exporting it as ``fmt``, or None: ``copy_export_problem`` on every
-    copy of it and of every source it derives from, the copies and checks the export reads. What a grant checks
-    (``Index.decide_export``), so a grant never stands where the export would refuse the rights."""
-    return _chain_problem(ds, episode_id, lambda store, e: copy_export_problem(ds, store, e, fmt))
+    copy of it and of every source it derives from that an export reads, the index copy always and the meta store
+    copy when a revision holds it (``held``, from ``revision_copies``). What a grant checks (``Index.decide_export``),
+    so a grant never stands where the export would refuse the rights."""
+    return _chain_problem(ds, episode_id, lambda store, e: None if store == "meta" and e.id not in held
+                          else copy_export_problem(ds, store, e, fmt))

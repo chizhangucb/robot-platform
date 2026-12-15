@@ -880,8 +880,8 @@ class Index:
         licence (``rights_decider``, ADR 0016): a named member must be a live person Admin of each episode's
         workspace; with none named the system picks the local owner of a plain local home, in its local workspace
         only. A grant is refused when the export would refuse the episode's rights: the export's own checks on the
-        same copies, ``rplat.data.rights.export_problem`` (every copy of the episode and of each source, in the index
-        and the meta store: a missing or unknown licence, a licence with no recorded decision behind it, a
+        same copies, ``rplat.data.rights.export_problem`` (every copy of the episode and of each source an export reads:
+        the index copy, and the meta store copy a revision holds; a missing or unknown licence, a licence with no recorded decision behind it, a
         ``license_unknown`` mark, a ``no_export`` or ``no_export:<fmt>`` restriction), or when an
         ``export_decided`` record of it does not check out.
 
@@ -919,10 +919,11 @@ class Index:
                 who[ws], meta = rights_decider(self.root, ws, member_id, meta)
             if allow:  # the export's own rights checks on the copies it reads (index and meta store), read now
                 from rplat.data.revision import Datasets
-                from rplat.data.rights import export_problem
+                from rplat.data.rights import export_problem, revision_copies
 
                 ds = Datasets(meta=meta, index=self)
-                blocked = [why for i in ids if (why := export_problem(ds, i, fmt))]
+                held = revision_copies(ds)  # a meta copy no revision holds (a capture's) no export reads
+                blocked = [why for i in ids if (why := export_problem(ds, i, fmt, held))]
                 if blocked:
                     how = ("; a workspace admin decides a licence with rplat data license"
                            if any("licen" in why for why in blocked) else "")

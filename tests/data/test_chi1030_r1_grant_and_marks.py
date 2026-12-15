@@ -131,6 +131,49 @@ def test_the_grant_and_the_export_run_one_list_of_checks(home, tmp_path, monkeyp
     assert "index" in seen and "meta" in seen
 
 
+@pytest.mark.parametrize("stated", [None, "MIT"], ids=repr)
+def test_the_copy_a_capture_writes_does_not_block_the_grant(home, tmp_path, stated):
+    """Live grid: `rplat run` writes the episode to the meta store at capture, with the licence its raw file states
+    (none, or MIT). No revision holds that copy, so no export reads it (the revise that makes one rewrites it). A
+    licence decided by CLI must still grant, as on main, and then export."""
+    world = World(home)
+    world.ws = LOCAL
+    (eid,) = world.add(pattern_specs(1), name="s0")
+    _set_rights(world, eid, license=stated)
+    world.platform.meta.put(world.index.episode(eid))  # what the station loop writes at capture
+    assert run("data", "license", eid, "internal")[0] == 0
+    world.ds.refresh()
+    gcode, gout = run("data", "allow-export", eid, "lerobot")
+    assert gcode == 0, gout
+    world.ds.refresh()
+    rev = world.revise([{"step": "curate"}]).revision
+    code, out = _export(world, tmp_path, rev.id, "o")
+    assert code == 0 and (tmp_path / "o/meta/info.json").is_file(), out
+
+
+def test_a_held_source_copy_reached_only_through_the_index_link_is_read():
+    """``revision_copies`` follows the index's derivation links too, as the export does."""
+    from types import SimpleNamespace
+
+    from rplat.schema import DatasetRevision
+    from rplat.schema.ids import new_id
+
+    src, der = _ep_id(), _ep_id()
+    index_rows = [{"episode_id": der, "record_json": Episode(
+        id=der, workspace_id=LOCAL, session_id=new_id("ses"), station_id=new_id("sta"), index=0,
+        derived_from=src).model_dump_json()}]
+    rev = SimpleNamespace(episode_ids=(der,))
+    meta = SimpleNamespace(find=lambda cls: [rev] if cls is DatasetRevision else [], try_get=lambda cls, i: None)
+    ds = SimpleNamespace(meta=meta, index=SimpleNamespace(rows=lambda t: index_rows))
+    assert R.revision_copies(ds) == {der, src}
+
+
+def _ep_id():
+    from rplat.schema.ids import new_id
+
+    return new_id("ep")
+
+
 @pytest.mark.parametrize("changes", [{}, {"restrictions": ("NO_EXPORT:RLDS",)}, {"license": " internal "}], ids=repr)
 def test_a_clear_meta_copy_still_grants_and_exports(home, tmp_path, changes):
     world, (eid,) = captured(home)
@@ -199,7 +242,7 @@ def test_a_mark_with_no_decision_at_all_still_refuses(home, tmp_path):
     world.platform.meta.put(ep.model_copy(update={"allowed_exports": ("lerobot",)}))  # a grant written past it
     world.ds.refresh()
     assert R.licence_problem(world.ds, eid) is not None
-    assert R.export_problem(world.ds, eid, "lerobot") is not None
+    assert R.export_problem(world.ds, eid, "lerobot", R.revision_copies(world.ds)) is not None
     assert _export(world, tmp_path, rev.id, "o")[0] == 1
 
 
