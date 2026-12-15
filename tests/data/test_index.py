@@ -32,7 +32,7 @@ def test_ingest_makes_the_five_tables_and_rebuilds_the_records(tmp_path):
     idx = Index(tmp_path / "index")
     built = idx.ingest(tmp_path / "s.mcap")
     for t in RAW_TABLES:
-        assert (tmp_path / "index" / f"{t}.parquet").exists()
+        assert idx.table_path(t).exists()
     ses = idx.session(w.meta.session_id)
     assert (ses.id, ses.workspace_id, ses.station_id, ses.mode) == (w.meta.session_id, w.meta.workspace_id,
                                                                      w.meta.station_id, "sim")
@@ -67,7 +67,7 @@ def test_the_tables_are_real_parquet_you_can_query(tmp_path):
     w, ep1, ep2, *_ = two_episode_session(tmp_path / "s.mcap")
     idx = Index(tmp_path / "index")
     idx.ingest(tmp_path / "s.mcap")
-    t = pq.read_table(tmp_path / "index" / "episode.parquet")
+    t = pq.read_table(idx.table_path("episode"))
     assert t.column("episode_id").to_pylist() == [ep1, ep2] and t.column("num_frames").to_pylist() == [10, 6]
     assert t.column("complete").to_pylist() == [True, True]
     assert idx.table("label").num_rows == 0
@@ -84,8 +84,9 @@ def test_the_index_rebuilds_from_raw_to_the_same_rows(tmp_path):
     assert len(ids) == 3
     before = snapshot_tables(idx)
     assert all(len(rows) for rows in before.values())
-    for t in RAW_TABLES:  # lose the index completely
-        os.remove(tmp_path / "index" / f"{t}.parquet")
+    for p in (tmp_path / "index").iterdir():  # lose the index completely
+        if p.suffix in (".parquet", ".json"):
+            os.remove(p)
     again = Index(tmp_path / "index2")
     assert again.rebuild(raw) == ids
     assert snapshot_tables(again) == before
