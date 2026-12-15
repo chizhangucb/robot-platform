@@ -165,7 +165,7 @@ def test_a_lost_raw_file_is_refused_unless_asked(home):
     manifest = (home / "index" / "manifest.json").read_bytes()
     path.unlink()
     code, out = run("index", "rebuild")
-    assert code == 2 and sid in out and "Nothing changed" in out
+    assert code == 2 and sid in out and "The index was not rebuilt" in out
     assert (home / "index" / "manifest.json").read_bytes() == manifest
     code, out = run("index", "rebuild", "--unlist-missing")
     assert code == 0 and f"unlisted {sid}" in out, out

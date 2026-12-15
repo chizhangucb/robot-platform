@@ -34,6 +34,7 @@ import fcntl
 import json
 import os
 import re
+import secrets
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -260,7 +261,8 @@ def remove_own(raw: Path, import_id: str, name: str, ident: Identity | None, ses
     """Delete ``raw/name`` only when it is the file this import wrote: the file ``ident`` names, or (no identity
     known) one whose own content says so (``written_by``). Returns (removed, why it was kept). The file is moved
     aside under the quarantine folder first and checked there, so a stop part way leaves it in a folder the user is
-    told to review, never deleted unchecked."""
+    told to review, never deleted unchecked. It is held there under a name of its own that nobody else knows, and
+    checked once more right before the delete."""
     p = raw / name
     if not p.exists():
         return False, ""
@@ -273,10 +275,13 @@ def remove_own(raw: Path, import_id: str, name: str, ident: Identity | None, ses
     if ident is None:
         return False, why
     hold = raw / QUARANTINE / import_id
-    got = take(p, ident, hold / name)
+    held = hold / f"{name}.{secrets.token_hex(8)}.removing"
+    got = take(p, ident, held)
     if got is not None:
         return False, got
-    (hold / name).unlink()
+    if not _same(held, ident):
+        return False, f"it changed after it was checked, so it was left at {held}: review it"
+    held.unlink()
     _rmdir_empty(hold, raw / QUARANTINE)
     return True, ""
 

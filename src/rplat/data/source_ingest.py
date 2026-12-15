@@ -260,8 +260,9 @@ def write_sessions(episodes: Iterable[SourceEpisode], target: Target, provenance
         out = []
         for w in staged:  # same folder tree, so each move is one atomic rename
             final = raw / w.path.name
-            os.replace(w.path, final)
-            moved[final.name] = file_identity(final)
+            staged_as = file_identity(w.path)  # read before the move: a rename keeps it, and nothing that takes
+            os.replace(w.path, final)  # the name after the move can be mistaken for this file
+            moved[final.name] = staged_as
             out.append(Written(w.session_id, final, w.episode_ids, w.frames, w.data_seconds, import_id))
         os.rmdir(stage)
         _OPEN[import_id] = (lock, raw, files, moved)

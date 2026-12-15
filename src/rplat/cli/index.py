@@ -67,11 +67,13 @@ def _rebuild(cfg: Any, index_dir: Path, raw: Path, *, recover_unsealed: bool, un
         before = {r["session_id"]: r for r in idx.rows("session")}
         missing = {sid: r["raw_log_key"] or "" for sid, r in before.items() if not _here(raw, r["raw_log_key"])}
         if missing and not unlist_missing:
+            for line in idx.finished:  # opening the index finished stopped generate runs: said, never hidden
+                typer.echo(f"  {line}", err=True)
             for sid, key in sorted(missing.items()):
                 typer.echo(f"  {sid}: its raw file {key or '(none recorded)'} is not in {raw}", err=True)
             typer.echo(f"refused: the rebuild would unlist {len(missing)} indexed session(s) whose raw file is not in "
                        f"{raw}; put the files back, or pass --unlist-missing (their labels are archived, not "
-                       "deleted). Nothing changed.", err=True)
+                       "deleted). The index was not rebuilt.", err=True)
             raise typer.Exit(2)
         try:
             ids = idx.rebuild(raw, meta=platform.meta, recover_unsealed=recover_unsealed)
@@ -82,7 +84,7 @@ def _rebuild(cfg: Any, index_dir: Path, raw: Path, *, recover_unsealed: bool, un
             raise typer.Exit(2) from None
         caught = [sid for sid in ids if sid not in before]
         problems: list[str] = []
-        stored = _store_records(idx, platform.meta, raw, caught, problems)
+        stored = _store_records(idx, platform.meta, raw, problems)
     sessions = {r["session_id"]: r for r in idx.rows("session")}
     return {
         "index": str(index_dir), "raw_dir": str(raw), "sessions": len(ids),
@@ -91,6 +93,7 @@ def _rebuild(cfg: Any, index_dir: Path, raw: Path, *, recover_unsealed: bool, un
         "caught_up": [{"session_id": sid, "raw_log_key": sessions[sid]["raw_log_key"],
                        "episodes": sessions[sid]["num_episodes"], "meta_records": stored.get(sid, 0)}
                       for sid in caught],
+        "meta_completed": {sid: n for sid, n in sorted(stored.items()) if n and sid not in caught},
         "unlisted": [{"session_id": sid, "raw_log_key": before[sid]["raw_log_key"],
                       "why": idx.incomplete_imports.get(sid) or "its raw file is not in the folder"}
                      for sid in sorted(set(before) - set(ids))],
@@ -111,34 +114,39 @@ def _here(raw: Path, key: str | None) -> bool:
     return (raw / p.name).is_file()
 
 
-def _store_records(idx: Any, meta: Any, raw: Path, caught: list[str], problems: list[str]) -> dict[str, int]:
-    """The meta session and episode records a catch-up stores, for each captured session this rebuild caught up
-    (``rplat.station.loop.index_session``): only records the store does not hold, each inserted only while it is
-    still absent, so an outcome or label a run stored meanwhile is never replaced. An imported or generated session
-    has none (its import or run never stores them), so it gets none here. A record the store refuses is named in
-    ``problems``; the index stays rebuilt (the next catch-up completes the missing side)."""
+def _store_records(idx: Any, meta: Any, raw: Path, problems: list[str]) -> dict[str, int]:
+    """The meta session and episode records a catch-up stores (``rplat.station.loop.index_session``), for every
+    captured session the rebuilt index lists whose records the store does not hold: the ones this rebuild caught up,
+    and any an earlier rebuild could not store. Each is inserted only while it is still absent, so an outcome or
+    label a run stored meanwhile is never replaced. An imported or generated session has none (its import or run
+    never stores them), so it gets none here. A record the store refuses is named in ``problems`` and tried again
+    by the next rebuild; the index stays rebuilt."""
     from rplat.data.generate_journal import MARKER
     from rplat.data.index import IMPORT_EVENT
     from rplat.data.session import SessionReader
     from rplat.schema import Episode, Session
     from rplat.store.integrity import StaleVersion
 
-    if not caught:
-        return {}
     snap = idx.snapshot(("session", "episode", "event"))
     imported = {r["session_id"] for r in snap["event"] if r["type"] == IMPORT_EVENT}
+    have_ses = {s.id for s in meta.find(Session)}
+    have_eps = {e.id for e in meta.find(Episode)}
+    by_session: dict[str, list[dict[str, Any]]] = {}
+    for e in snap["episode"]:
+        by_session.setdefault(e["session_id"], []).append(e)
     out: dict[str, int] = {}
     for row in snap["session"]:
         sid = row["session_id"]
-        if sid not in caught or sid in imported:
+        eps = by_session.get(sid, [])
+        if sid in imported or (sid in have_ses and all(e["episode_id"] in have_eps for e in eps)):
             continue
         try:
             if SessionReader(raw / Path(row["raw_log_key"] or "").name).metadata_record(MARKER) is not None:
                 continue  # generated
         except Exception:  # noqa: BLE001 - the rebuild just read it; if it cannot be read now, store nothing
             continue
-        recs = [Session.model_validate_json(row["record_json"]),
-                *(Episode.model_validate_json(e["record_json"]) for e in snap["episode"] if e["session_id"] == sid)]
+        recs = [Session.model_validate_json(row["record_json"]), *(Episode.model_validate_json(e["record_json"])
+                                                                   for e in eps)]
         n = 0
         for rec in recs:
             if meta.try_get(type(rec), rec.id) is not None:
@@ -160,6 +168,8 @@ def _render(d: dict[str, Any]) -> str:
     for c in d["caught_up"]:
         lines.append(f"  caught up {c['raw_log_key']}: session {c['session_id']}, {c['episodes']} episode(s)"
                      + (f", {c['meta_records']} meta record(s) stored" if c["meta_records"] else ""))
+    for sid, n in d["meta_completed"].items():
+        lines.append(f"  session {sid}: {n} missing meta record(s) stored")
     for u in d["unlisted"]:
         lines.append(f"  unlisted {u['session_id']} ({u['raw_log_key'] or 'no raw file recorded'}): {u['why']}")
     for what, why in d["left_out"].items():
