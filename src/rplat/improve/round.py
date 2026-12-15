@@ -158,6 +158,8 @@ class RoundReport:
             lines.append(f"  advise    {self.verdict}: {'; '.join(self.verdict_reasons)}")
         if self.promotion_id:
             lines.append(f"  promote   {self.promotion_id}  {self.checkpoint_id} is now {self.station}'s default")
+            if self.reason:
+                lines.append(f"            note: {self.reason}")
         elif self.status == "not_promoted":
             lines.append(f"  promote   nothing promoted: {self.reason}")
         if self.status == "stopped":
@@ -317,7 +319,9 @@ def _start_pose(snapshot: Any, role: str) -> list[float]:
 
 
 def trained_seeds(meta: Any, checkpoint_ids: Sequence[str]) -> set[int]:
-    """The initial condition seeds of every episode the checkpoints were trained on (their revisions)."""
+    """The initial condition seeds of every episode the checkpoints were trained on (their revisions). A trial on
+    sim6 places the ball from its seed alone (A11's ``run_plan`` passes the seed only and its episodes record no
+    ball), so a trial seed that is also a training seed may repeat that training placement."""
     from rplat.schema import Checkpoint, DatasetRevision, Episode
 
     out: set[int] = set()
@@ -333,10 +337,12 @@ def trained_seeds(meta: Any, checkpoint_ids: Sequence[str]) -> set[int]:
 
 
 def compare_step(platform: Any, wiring: Any, *, station: Any, baseline_id: str, candidate_id: str, pairs: int,
-                 seed: int, episode_s: float, min_effect: float, workspace_id: str, allow_fakes: bool) -> Any:
+                 seed: int, episode_s: float, min_effect: float, workspace_id: str, allow_fakes: bool,
+                 on_plan: Any = None) -> Any:
     """A frozen A08 plan of ``pairs`` paired trials (baseline and candidate on the same initial condition, order
     alternating), run through ``run_sim_session`` and System 0, compared and saved. Returns ``(plan, result,
-    stored comparison)``."""
+    stored comparison)``. Refused before anything runs when a trial seed is a contender's training seed; saves
+    nothing (raises) when a pair is unjudged."""
     from rplat.eval.compare import compare, save_comparison
     from rplat.eval.plan import build_plan, freeze
     from rplat.improve.promote import run_plan
@@ -349,19 +355,24 @@ def compare_step(platform: Any, wiring: Any, *, station: Any, baseline_id: str, 
     expected = snap.current_snapshot(meta, station)
     start = _start_pose(expected, wiring.role)
     ics = [InitialCondition(seed=seed + i, arm_start={wiring.role: start}) for i in range(pairs)]
-    trained = trained_seeds(meta, (baseline_id, candidate_id))
-    clash = sorted(trained & {ic.seed for ic in ics})
-    if clash:
-        raise ValueError(f"trial seeds {clash[:5]}{' ...' if len(clash) > 5 else ''} place the ball where a "
-                         "training episode of a contender started: the comparison needs placements neither trained "
-                         "on (choose another trial seed)")
+    clash = sorted(trained_seeds(meta, (baseline_id, candidate_id)) & {ic.seed for ic in ics})
+    if clash:  # before anything runs; conservative: a shared seed may draw the same ball
+        raise ValueError(f"trial seeds {clash[:5]}{' ...' if len(clash) > 5 else ''} are also seeds of training "
+                         "episodes of a contender: refused so no trial can repeat a training placement (choose "
+                         "another trial seed)")
     plan = freeze(meta, build_plan(workspace_id=workspace_id, task_id=task.id, task_version=task.version,
                                    station_id=station.id, initial_conditions=ics,
                                    checkpoint_ids=[baseline_id, candidate_id], min_effect=min_effect))
+    if on_plan is not None:
+        on_plan(plan)
     reset_stations()
     trials = run_plan(platform, plan, wiring=wiring, workspace_id=workspace_id, allow_fakes=allow_fakes,
                       episode_s=episode_s)
     result = compare(plan, trials, baseline_id, candidate_id)
+    if result.pairs_pending or result.pairs.n + result.pairs_excluded != result.pairs_planned:
+        raise RuntimeError(f"{result.pairs.n} of {result.pairs_planned} pairs judged ({result.pairs_pending} "
+                           f"pending, {result.pairs_excluded} excluded): no comparison is saved and no decision "
+                           "rests on it")
     return plan, result, save_comparison(meta, result)
 
 
@@ -578,15 +589,13 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
         plan, result, c = compare_step(platform, wiring, station=station, baseline_id=baseline_id,
                                        candidate_id=ck.id, pairs=s.pairs, seed=trial_seed,
                                        episode_s=s.trial_episode_s, min_effect=s.min_effect,
-                                       workspace_id=workspace_id, allow_fakes=allow_fakes)
+                                       workspace_id=workspace_id, allow_fakes=allow_fakes,
+                                       on_plan=lambda p: setattr(report, "plan_id", p.id))
         report.plan_id, report.comparison_id = plan.id, c.id
         report.decision, report.exploratory = c.decision, c.exploratory
         report.exploratory_reasons = list(result.exploratory_reasons)
         run.update(comparison_id=c.id)
         run.done(plan_id=plan.id, comparison_id=c.id, trial_seed=trial_seed)
-        if result.pairs_pending or result.pairs.n + result.pairs_excluded != result.pairs_planned:
-            raise RuntimeError(f"{result.pairs.n} of {result.pairs_planned} pairs judged ({result.pairs_pending} "
-                               f"pending, {result.pairs_excluded} excluded): no decision rests on it")
 
         run.start("advise")
         advice = advise_stored(meta, c.id, rung_of_candidate=recipe.rung.number, target=s.target)
@@ -595,11 +604,14 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
 
         run.start("promote")
         if c.decision == "candidate_better" and not c.exploratory:
-            pro = promote_over(platform, ck.id, baseline_id=baseline_id, station=station, member_id=member_id,
-                               workspace_id=workspace_id, comparison_id=c.id, wiring=wiring,
-                               allow_fakes=allow_fakes)
+            pro, stale = landed(lambda: promote_over(platform, ck.id, baseline_id=baseline_id, station=station,
+                                                     member_id=member_id, workspace_id=workspace_id,
+                                                     comparison_id=c.id, wiring=wiring, allow_fakes=allow_fakes))
             report.promotion_id, report.status = pro.id, "promoted"
             why = f"promoted {ck.id} ({pro.id}) on comparison {c.id}"
+            if stale:
+                report.reason = stale
+                why = f"{why}; {stale}"
         else:
             report.status = "not_promoted"
             report.reason = (f"the comparison says {c.decision}" + (" and is exploratory" if c.exploratory else "")
@@ -616,6 +628,18 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
         _numbers_quietly(meta, report)
         run.stop(f"{type(e).__name__}: {e}".rstrip(": "))
         raise
+
+
+def landed(fn: Any) -> tuple[Any, str | None]:
+    """Run a promotion. A11's ``PointerStale`` means the promotion row is history (what ``station_default`` reads:
+    the station runs it) but ``Station.live_checkpoint_id`` lags: that is a promotion, with the lag said."""
+    from rplat.improve.promote import PointerStale
+
+    try:
+        return fn(), None
+    except PointerStale as e:
+        return e.record, (f"promotion {e.record.id} is recorded and is the station's default, but the station "
+                          f"row's live_checkpoint_id was not updated ({e})")
 
 
 def _numbers_quietly(meta: Any, report: RoundReport) -> None:
@@ -639,6 +663,10 @@ def promote_over(platform: Any, checkpoint_id: str, *, baseline_id: str, station
     if c is None or c.workspace_id != workspace_id or c.candidate_id != checkpoint_id or c.baseline_id != baseline_id:
         raise pm.PromotionRefused(f"comparison {comparison_id} is not {baseline_id} against {checkpoint_id} in "
                                   f"workspace {workspace_id}")
+    if c.decision != "candidate_better" or c.exploratory:
+        raise pm.PromotionRefused(f"comparison {comparison_id} says {c.decision}"
+                                  + (", exploratory" if c.exploratory else "")
+                                  + ": only a confirmed better candidate (candidate_better, not exploratory) is promoted")
     pm.reconcile(platform.meta, station, workspace_id)
 
     def decide(h: Any) -> tuple[str, str | None]:
@@ -667,11 +695,12 @@ class StartReport:
     promotion_id: str
     numbers: list[Number] = field(default_factory=list)
     timings: list[dict[str, Any]] = field(default_factory=list)
+    note: str | None = None  # a promotion that landed with a lagging station row says so
 
     def to_dict(self) -> dict[str, Any]:
         return {"station": self.station, "session_id": self.session_id, "revision_id": self.revision_id,
                 "checkpoint_id": self.checkpoint_id, "promotion_id": self.promotion_id,
-                "numbers": [n.to_dict() for n in self.numbers], "timings": self.timings}
+                "numbers": [n.to_dict() for n in self.numbers], "timings": self.timings, "note": self.note}
 
     def render(self) -> str:
         n = {x.name: x.value for x in self.numbers}
@@ -679,7 +708,8 @@ class StartReport:
             f"starting point on {self.station}: {self.checkpoint_id} promoted as {self.promotion_id}",
             f"  collect   {self.session_id}  {n.get('collect.episodes', '?'):g} episodes committed",
             f"  revise    {self.revision_id}  {n.get('revision.episodes', '?'):g} episodes",
-            f"  train     {self.checkpoint_id}  loss {n.get('train.loss', float('nan')):.6f}"])
+            f"  train     {self.checkpoint_id}  loss {n.get('train.loss', float('nan')):.6f}",
+            *([f"  note: {self.note}"] if self.note else [])])
 
 
 def start_station(platform: Any, *, member_id: str, workspace_id: str, recipe: Any, station: str = "sim6",
@@ -717,15 +747,36 @@ def start_station(platform: Any, *, member_id: str, workspace_id: str, recipe: A
                                                   workspace_id=workspace_id))
     ck, _bench, _job = timed("train", lambda: train_step(platform, recipe=recipe, revision_id=revised.revision.id,
                                                           member_id=member_id, workspace_id=workspace_id))
-    from rplat.improve.promote import promote
-
-    pro = timed("promote", lambda: promote(platform, ck.id, station=station, member_id=member_id,
-                                            workspace_id=workspace_id, wiring=wiring, allow_fakes=allow_fakes))
+    pro, stale = timed("promote", lambda: landed(lambda: promote_first(
+        platform, ck.id, station=station, member_id=member_id, workspace_id=workspace_id, wiring=wiring,
+        allow_fakes=allow_fakes)))
     rev = meta.get(DatasetRevision, revised.revision.id)
     eps = captured_episodes(meta, col.session_id, workspace_id)
     nums = [Number("collect.episodes", len(eps), col.session_id),
             Number("revision.episodes", len(rev.episode_ids), rev.id), *checkpoint_numbers(meta.get(Checkpoint, ck.id))]
-    return StartReport(station, col.session_id, rev.id, ck.id, pro.id, nums, timings)
+    return StartReport(station, col.session_id, rev.id, ck.id, pro.id, nums, timings, note=stale)
+
+
+def promote_first(platform: Any, checkpoint_id: str, *, station: str, member_id: str, workspace_id: str,
+                  wiring: Any, allow_fakes: bool) -> Any:
+    """The station's first promotion: refused (``RoundRefused``) when it already has any promotion row, checked
+    in the same atomic append that writes the row (A11's ``_commit``), so a promotion that landed while the starting
+    point collected and trained is never overwritten."""
+    from rplat.improve import promote as pm
+    from rplat.schema import Station
+
+    st = next((x for x in platform.meta.find(Station, name=station) if x.workspace_id == workspace_id), None)
+    if st is None:
+        raise RoundRefused(f"no station {station} in workspace {workspace_id}")
+
+    def decide(h: Any) -> tuple[str, str | None]:
+        if h.rows:
+            raise RoundRefused(f"station {station} got a promotion history while the starting point was made "
+                               f"({h.rows[-1].id}): run a round instead")
+        return checkpoint_id, None
+
+    return pm._commit(platform, station=st, workspace_id=workspace_id, action="promote", member_id=member_id,
+                      comparison_id=None, wiring=wiring, allow_fakes=allow_fakes, decide=decide)
 
 
 def numbers_by_source(numbers: Sequence[Number]) -> Mapping[str, list[str]]:
