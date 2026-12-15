@@ -93,6 +93,36 @@ SPIN_NS = 1_000_000  # spin at least the last millisecond before a tick
 MAX_SPIN_NS = 15_000_000  # and at most this long, however late the OS wakes us
 
 
+class _FastSwitch:
+    """While any episode runs in this process the interpreter switches threads every ``SWITCH_INTERVAL_S``; when the
+    last one ends the interval it found goes back. Counted across threads: an episode that saved and put back its own
+    copy would, started second, save the first one's lowered value and leave it for good. Put back only if nothing
+    else set its own in the meantime."""
+
+    _lock = threading.Lock()
+    _users = 0
+    _saved = 0.0
+    _set = 0.0
+
+    def __enter__(self) -> None:
+        with _FastSwitch._lock:
+            if _FastSwitch._users == 0:
+                _FastSwitch._saved = sys.getswitchinterval()
+                _FastSwitch._set = min(_FastSwitch._saved, SWITCH_INTERVAL_S)
+                sys.setswitchinterval(_FastSwitch._set)
+            _FastSwitch._users += 1
+
+    def __exit__(self, *exc: Any) -> bool:
+        with _FastSwitch._lock:
+            _FastSwitch._users -= 1
+            if _FastSwitch._users == 0 and sys.getswitchinterval() == _FastSwitch._set:
+                sys.setswitchinterval(_FastSwitch._saved)
+        return False
+
+
+stop_signals.wait_in(_FastSwitch.__enter__, _FastSwitch.__exit__)  # an interrupt there would leave the count wrong
+
+
 class _FrozenHeap:
     """For an episode, everything alive before it is left out of the garbage collector's walks (``gc.freeze``). A
     collection is one C call that holds the interpreter lock for its whole walk, so the stop thread cannot latch until
@@ -682,9 +712,7 @@ class ControlLoop:
                                      trial_plan_id=trial_plan_id, trial_index=trial_index)
 
     def _run_episode(self, initial_condition: Any, **kw: Any) -> EpisodeResult:
-        switch = sys.getswitchinterval()
-        sys.setswitchinterval(min(switch, SWITCH_INTERVAL_S))
-        try:
+        with _FastSwitch():  # whatever fails, from the warm-up to System 0's stop, the interval goes back
             try:
                 result = self._episode(initial_condition, **kw)
             except RecordingFailed as e:
@@ -694,8 +722,6 @@ class ControlLoop:
                 self._hold_for_recording(f"recording failed: {self.w.failure}")
                 raise RecordingFailed(f"recording failed: {self.w.failure}")
             return result
-        finally:
-            sys.setswitchinterval(switch)  # whatever failed, from the warm-up to System 0's stop
 
     def _episode(self, initial_condition: Any, *, source: str, task_id: str | None, task_version: int | None,
                  trial_plan_id: str | None, trial_index: int | None) -> EpisodeResult:

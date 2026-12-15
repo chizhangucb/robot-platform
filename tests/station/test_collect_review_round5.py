@@ -406,6 +406,7 @@ def _swept_run(home, monkeypatch, at=None, sig=signal.SIGINT):
     monkeypatch.setattr(stop_signals, "_uninstall", logged(uninstall, "uninstall"))
     p = Platform.ephemeral(home)
     tr = _Sweep(run, at, sig)
+    switch_before = sys.getswitchinterval()
     sys.settrace(tr)
     try:
         try:
@@ -436,6 +437,14 @@ def _swept_run(home, monkeypatch, at=None, sig=signal.SIGINT):
         if st.switch is not None:
             sys.setswitchinterval(st.switch[0])
         st.__init__()
+    from rplat.station.loop import _FastSwitch
+
+    if _FastSwitch._users or sys.getswitchinterval() != switch_before:
+        run.left = (run.left or "") + (f" episode switch interval left behind: {_FastSwitch._users} episode(s) "
+                                       f"counted, interval {sys.getswitchinterval()} (was {switch_before})")
+        print(f"\n{run.left}")
+        _FastSwitch._users = 0
+        sys.setswitchinterval(switch_before)
     index_pending(p, [])  # a catch-up must not index what the run refused either
     bad = []
     for r in Index(p.home / "index").rows("session"):

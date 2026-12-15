@@ -311,6 +311,46 @@ def test_an_episode_starts_without_walking_the_heap():
     assert took_ms < 5.0, took_ms
 
 
+def test_two_episodes_on_two_threads_put_the_switch_interval_back(tmp_path):
+    """CI found every test after round 2's two concurrent collects running at a 0.5 ms switch interval: each episode
+    saved the interval it found and put that back, so the one that started second saved the first one's 0.5 ms and,
+    ending last, left it for good. The interval is lowered while any episode runs and put back when the last ends."""
+    before = sys.getswitchinterval()
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+    rigs = [teleop_rig(tmp_path / name, SimLeader(waypoints=[(0.2,) * 6]), episode_s=s)
+            for name, s in (("a", 0.3), ("b", 0.8))]
+    errs = []
+
+    def run(rig):
+        try:
+            rig.loop.run_episode(InitialCondition(seed=0, arm_start={"follower": list(HOME)}))
+        except BaseException as e:  # noqa: BLE001
+            errs.append(f"{type(e).__name__}: {e}")
+
+    try:
+        a = threading.Thread(target=run, args=(rigs[0],))
+        a.start()
+        deadline = time.monotonic() + 10
+        while sys.getswitchinterval() == before and a.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.001)
+        lowered = sys.getswitchinterval()
+        b = threading.Thread(target=run, args=(rigs[1],))
+        b.start()
+        a.join(60)
+        during_b = sys.getswitchinterval() if b.is_alive() else None
+        b.join(60)
+        after = sys.getswitchinterval()
+    finally:
+        for rig in rigs:
+            _close(rig)
+        sys.setswitchinterval(before)
+    assert errs == []
+    assert lowered < before  # the first episode lowered it
+    assert during_b in (None, lowered)  # still lowered while the second runs
+    assert after == before
+
+
 def test_garbage_from_before_an_episode_is_freed_by_the_episodes_end(tmp_path):
     """CI ran out of memory (``fork``: ENOMEM) once episodes froze the heap without a collection: each one froze the
     last one's garbage again before any full collection ran, so cycles piled up over hundreds of runs. The heap is

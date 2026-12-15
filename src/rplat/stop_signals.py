@@ -470,8 +470,15 @@ class watching:
 #: a signal landing in these waits: raising there would leave the handler in place for good. An ``__exit__``
 #: drains what came before it returns; a signal on its very last line waits for the next drain (the next held
 #: block's end, the next signal, or the end of ``watching``)
-_WAIT_IN = frozenset({watching.__enter__.__code__, watching.__exit__.__code__, held.__enter__.__code__,
-                      held.__exit__.__code__})
+_WAIT_IN = {watching.__enter__.__code__, watching.__exit__.__code__, held.__enter__.__code__,
+            held.__exit__.__code__}
+
+
+def wait_in(*functions: Callable[..., Any]) -> None:
+    """A stop signal whose handler runs inside one of these functions (a context manager's ``__enter__`` or
+    ``__exit__`` that must not be cut in half) latches at once, as everywhere, and its interrupt waits for the next
+    drain, as in a scope's own entry and exit."""
+    _WAIT_IN.update(fn.__code__ for fn in functions)
 
 
 class Terminated(KeyboardInterrupt):
