@@ -26,15 +26,21 @@ def test_takeover_ticks_stay_inside_the_loop_budget(tmp_path):
     rd = SessionReader(s.path)
     (seg,) = [e["data"] for e in rd.events() if e["type"] == "control_loop"]
     late = {"all": [], "takeover": []}
+    rows = []
     for m in rd.messages([control_topic("follower")]):
         lat = (m.log_time_ns - (seg["t0_ns"] + (m.data["step"] - seg["first_step"]) * seg["period_ns"])) / 1e6
         if seg["first_step"] <= m.data["step"] < seg["first_step"] + seg["ticks"] + seg["skipped"]:
             late["all"].append(lat)
+            rows.append((round(lat, 3), m.data["step"], m.data["takeover_phase"], list(m.data["flags"])))
             if m.data["takeover_phase"] != "autonomous":
                 late["takeover"].append(lat)
+    moves = [(e["data"]["to"], e["log_time_ns"]) for e in rd.events() if e["type"] == "takeover_transition"]
     p99 = {k: float(np.percentile(v, 99)) for k, v in late.items()}
     print(f"\nperf takeover, sim6 50 Hz, 3 cameras, load {os.getloadavg()[0]:.2f}: {len(late['all'])} ticks, "
           f"{len(late['takeover'])} in the takeover; lateness p99 all {p99['all']:.3f} ms, takeover "
           f"{p99['takeover']:.3f} ms, max takeover {max(late['takeover']):.3f} ms; stored {s.jitter['lateness_ms']}")
+    print("latest ticks (ms late, step, phase, flags):", sorted(rows, reverse=True)[:6])
+    print("transitions (to, step):", [(to, round((t - seg["t0_ns"]) / seg["period_ns"]) + seg["first_step"])
+                                      for to, t in moves])
     assert len(late["takeover"]) > 100
     assert p99["all"] < LIMIT_MS * slack and p99["takeover"] < LIMIT_MS * slack, p99
