@@ -15,10 +15,13 @@ Steps, in order (``STEPS``):
 5. **train**: A11's queue (preflight, the ledger, A10 ``train_checkpoint``) with the recipe, then A10's latency
    benchmark on this host, which a checkpoint needs before it may run here.
 6. **compare**: an A08 paired, interleaved plan of baseline and candidate on fresh initial conditions, frozen, run
-   trial by trial through ``run_sim_session`` and System 0 (A11 ``run_plan``), compared and saved.
+   pair by pair through ``run_sim_session`` and System 0 (A11 ``run_plan``) until the comparison's first decision,
+   so the decision and the interval come from the same pairs, all that ran. A trial whose recording A02's gate
+   refuses is stored unjudged and never counts; a comparison left short by refusals is exploratory.
 7. **advise**: A11's stage advisor on the stored comparison: continue, climb or stop (a recommendation).
 8. **promote**: A11 ``promote`` of the candidate, naming the comparison, only when the comparison says
-   ``candidate_better`` and is not exploratory. Otherwise nothing is promoted and the report says why.
+   ``candidate_better``, is not exploratory and its interval is above zero, checked again at the write against the
+   stored trials. Otherwise nothing is promoted and the report says why.
 
 Data shape:
 
@@ -34,7 +37,9 @@ Data shape:
   kept apart (``timings``): they describe this run on this host and are not records.
 
 A round that stops part way keeps what it made (sessions, revisions, checkpoints and plans are write-once facts) and
-says where it stopped; it never reports a finished or promoted round.
+says where it stopped; it never reports a finished or promoted round it did not finish or promote. Its recorded end
+is read from the records: a round cut short after its promotion landed is recorded promoted, not stopped. When the
+end cannot be written the report says so (``recorded`` false) and the command never claims it was.
 """
 from __future__ import annotations
 
@@ -70,7 +75,9 @@ class RoundStopped(RuntimeError):
 
     def __init__(self, report: "RoundReport"):
         self.report = report
-        super().__init__(f"round {report.round_id} stopped at {report.stopped_at}: {report.reason}")
+        where = f"stopped at {report.stopped_at}" if report.status == "stopped" else report.status
+        super().__init__(f"round {report.round_id} {where}: {report.reason}"
+                         + ("" if report.recorded else f" (its end could not be recorded: {report.record_error})"))
 
 
 @dataclass(frozen=True)
@@ -108,6 +115,9 @@ class RoundReport:
     verdict_reasons: list[str] = field(default_factory=list)
     promotion_id: str | None = None
     gate_refused: dict[str, str] = field(default_factory=dict)  # episode id -> why
+    trials_refused: dict[str, str] = field(default_factory=dict)  # trial id -> the checks the gate failed
+    recorded: bool = True  # False when the round's end (stopped, or promoted then cut short) could not be written
+    record_error: str | None = None
     numbers: list[Number] = field(default_factory=list)
     timings: list[dict[str, Any]] = field(default_factory=list)  # per step: seconds, load average before and after
 
@@ -121,7 +131,7 @@ class RoundReport:
         keys = ("round_id", "index", "station", "station_id", "workspace_id", "rung", "status", "stopped_at", "reason",
                 "baseline_id", "baseline_promotion_id", "session_id", "revision_id", "checkpoint_id", "plan_id",
                 "comparison_id", "decision", "exploratory", "exploratory_reasons", "verdict", "verdict_reasons",
-                "promotion_id", "gate_refused", "timings")
+                "promotion_id", "gate_refused", "trials_refused", "recorded", "record_error", "timings")
         return {k: getattr(self, k) for k in keys} | {"numbers": [n.to_dict() for n in self.numbers]}
 
     def render(self) -> str:
@@ -154,6 +164,8 @@ class RoundReport:
                       f"{num('compare.ci_high', '{:+.3f}')}]  p {num('compare.p_value', '{:.4g}')}",
                       f"            decision {self.decision}"
                       + (f"  (exploratory: {'; '.join(self.exploratory_reasons)})" if self.exploratory else "")]
+            for t, why in sorted(self.trials_refused.items()):
+                lines.append(f"            trial {t} refused by the integrity gate, not counted: {why}")
         if self.verdict:
             lines.append(f"  advise    {self.verdict}: {'; '.join(self.verdict_reasons)}")
         if self.promotion_id:
@@ -164,6 +176,9 @@ class RoundReport:
             lines.append(f"  promote   nothing promoted: {self.reason}")
         if self.status == "stopped":
             lines.append(f"  STOPPED at {self.stopped_at}: {self.reason}")
+        if not self.recorded:
+            lines.append(f"  NOT RECORDED: the round's end could not be written ({self.record_error}); the Round "
+                         "record still shows the step it was at")
         if self.comparison_id:
             lines.append(f"  lineage of every compared number: rplat lineage {self.comparison_id}")
         return "\n".join(lines)
@@ -336,15 +351,34 @@ def trained_seeds(meta: Any, checkpoint_ids: Sequence[str]) -> set[int]:
     return out
 
 
+def refused_trials(meta: Any, plan_id: str) -> dict[str, str]:
+    """The plan's trials whose recording A02's gate refused (A11 ``run_plan`` stored them unjudged): trial id ->
+    the failed checks, read from their ``trial_refused`` events."""
+    from rplat.improve.promote import TRIAL_REFUSED_EVENT
+    from rplat.schema import Event
+
+    return {e.data["trial_id"]: str(e.data.get("checks", "")) for e in meta.find(Event, type=TRIAL_REFUSED_EVENT)
+            if e.data.get("plan_id") == plan_id and e.data.get("trial_id")}
+
+
 def compare_step(platform: Any, wiring: Any, *, station: Any, baseline_id: str, candidate_id: str, pairs: int,
                  seed: int, episode_s: float, min_effect: float, workspace_id: str, allow_fakes: bool,
                  on_plan: Any = None) -> Any:
     """A frozen A08 plan of ``pairs`` paired trials (baseline and candidate on the same initial condition, order
-    alternating), run through ``run_sim_session`` and System 0, compared and saved. Returns ``(plan, result,
-    stored comparison)``. Refused before anything runs when a trial seed is a contender's training seed; saves
-    nothing (raises) when a pair is unjudged."""
+    alternating), run pair by pair through ``run_sim_session`` and System 0 (A11 ``run_plan``), compared and saved.
+    Returns ``(plan, result, stored comparison)``.
+
+    After each pair the comparison is made again over every trial run so far, and the round stops at its first
+    decision (a sequential plan's boundary, or the last pair): the decision and the interval always come from the
+    same pairs, all of them that ran, so the stored comparison is what its stored trials give. A trial whose
+    recording the integrity gate refused is stored unjudged and its pair never counts: a comparison left short by
+    refusals is ``continue`` and exploratory (nothing is promoted on it). Refused before anything runs when a trial
+    seed is a contender's training seed; saves nothing (raises) when a trial has no judged outcome for any other
+    reason."""
+    from types import SimpleNamespace
+
     from rplat.eval.compare import compare, save_comparison
-    from rplat.eval.plan import build_plan, freeze
+    from rplat.eval.plan import build_plan, freeze, pairs_of
     from rplat.improve.promote import run_plan
     from rplat.safety import reset_stations
     from rplat.schema import Checkpoint, InitialCondition, Task
@@ -366,14 +400,46 @@ def compare_step(platform: Any, wiring: Any, *, station: Any, baseline_id: str, 
     if on_plan is not None:
         on_plan(plan)
     reset_stations()
-    trials = run_plan(platform, plan, wiring=wiring, workspace_id=workspace_id, allow_fakes=allow_fakes,
-                      episode_s=episode_s)
-    result = compare(plan, trials, baseline_id, candidate_id)
-    if result.pairs_pending or result.pairs.n + result.pairs_excluded != result.pairs_planned:
-        raise RuntimeError(f"{result.pairs.n} of {result.pairs_planned} pairs judged ({result.pairs_pending} "
-                           f"pending, {result.pairs_excluded} excluded): no comparison is saved and no decision "
-                           "rests on it")
+    trials: list[Any] = []
+    result = None
+    planned = pairs_of(plan)
+    for pair, specs in planned:
+        # run_plan reads a plan's id and trials: hand it this pair's specs of the frozen plan (a view, never stored;
+        # every Trial it stores names the frozen plan and is checked against it by compare)
+        view = SimpleNamespace(id=plan.id, workspace_id=plan.workspace_id, trials=tuple(specs))
+        got = run_plan(platform, view, wiring=wiring, workspace_id=workspace_id, allow_fakes=allow_fakes,
+                       episode_s=episode_s)
+        if sorted(t.index for t in got) != sorted(x.index for x in specs):
+            raise RuntimeError(f"pair {pair}: the trial runner returned trials {sorted(t.index for t in got)}, not the "
+                               f"pair's {sorted(x.index for x in specs)}: no comparison is saved")
+        refused = refused_trials(meta, plan.id)
+        unjudged = sorted(t.index for t in got if t.success is None and t.id not in refused)
+        if unjudged:
+            judged = result.pairs.n if result is not None else 0
+            raise RuntimeError(f"pair {pair}: trial {unjudged[0]} has no judged outcome and the integrity gate did not "
+                               f"refuse it ({judged} of {len(planned)} pairs judged before it): no comparison "
+                               "is saved and no decision rests on it")
+        trials += got
+        result = compare(plan, trials, baseline_id, candidate_id)
+        if result.comparison.decision != "continue":
+            break
+    if result is None:
+        raise RuntimeError(f"plan {plan.id} has no pair to run")
     return plan, result, save_comparison(meta, result)
+
+
+def promotion_problem(c: Any) -> str | None:
+    """Why a comparison does not confirm its candidate (None when it does): only ``candidate_better``, not
+    exploratory, with the gain's interval above zero (plan A12: the interval excludes zero) is a confirmed win."""
+    import math
+
+    rule = "only a confirmed better candidate (candidate_better, not exploratory, interval above zero) is promoted"
+    if c.decision != "candidate_better" or c.exploratory:
+        return f"the comparison says {c.decision}" + (" and is exploratory" if c.exploratory else "") + f": {rule}"
+    lo, hi = c.ci_diff
+    if isinstance(lo, bool) or not isinstance(lo, (int, float)) or not math.isfinite(lo) or lo <= 0:
+        return f"the gain's {c.ci_level:.0%} interval [{lo:+.3f}, {hi:+.3f}] does not exclude zero: {rule}"
+    return None
 
 
 # ---------------------------------------------------------------- the round
@@ -384,7 +450,8 @@ class _Run:
 
     def __init__(self, platform: Any, rec: Any, report: RoundReport, progress: Any = None):
         self.platform, self.rec, self.report, self.progress = platform, rec, report, progress
-        self.step: str | None = None
+        self.step: str | None = rec.state
+        self._done: set[str] = set()
         self._t0 = 0.0
         self._l0: list[float] = []
 
@@ -404,23 +471,64 @@ class _Run:
         self.platform.meta.put(Event(workspace_id=self.rec.workspace_id, station_id=self.rec.station_id,
                                      session_id=session_id, type=STEP_EVENT,
                                      data={"round_id": self.rec.id, "step": self.step, **ids}))
+        self._done.add(self.step)
 
     def update(self, **fields: Any) -> None:
         self.rec = self.platform.meta.put(self.rec.model_copy(update=fields))
 
-    def stop(self, reason: str) -> RoundStopped:
-        """Record the round as stopped at the running step, and the report as stopped: never finished."""
-        from rplat.schema import Event
+    def landed_promotion(self) -> tuple[Any, str | None]:
+        """``(the promotion row, None)`` when the history holds a promotion of this round's candidate on its
+        comparison (the promote step's write landed, whatever came after), else ``(None, why it could not be
+        read or None)``."""
+        from rplat.improve.promote import history
 
         r = self.report
-        r.status, r.stopped_at, r.reason = "stopped", self.step, reason
+        if not (r.comparison_id and r.checkpoint_id):
+            return None, None
         try:
-            self.update(state="stopped", decision="pause", decision_reason=f"stopped at {self.step}: {reason}"[:2000])
-            self.platform.meta.put(Event(workspace_id=self.rec.workspace_id, station_id=self.rec.station_id,
-                                         type=STOP_EVENT, severity="warn",
-                                         data={"round_id": self.rec.id, "step": self.step, "reason": reason[:2000]}))
+            rows = history(self.platform.meta, r.workspace_id, r.station_id).rows
+        except Exception as e:  # noqa: BLE001 - said in the stop reason
+            return None, f"the promotion history could not be read: {type(e).__name__}: {e}"
+        found = [x for x in rows if x.action == "promote" and x.comparison_id == r.comparison_id
+                 and x.checkpoint_id == r.checkpoint_id]
+        return (found[-1] if found else None), None
+
+    def stop(self, reason: str) -> RoundStopped:
+        """Record how the round ended, read from the records: when its promotion landed (the history holds it), the
+        round is recorded done and promoted, with what cut it short; otherwise stopped at the running step. The
+        writes run whole (``held``). When they fail the report says the end was not recorded."""
+        from rplat import stop_signals
+        from rplat.improve.promote import reconcile
+        from rplat.schema import Event, Station
+
+        r = self.report
+        row, unread = self.landed_promotion()
+        if unread:
+            reason = f"{reason}; {unread}"
+        try:
+            with stop_signals.held():
+                if row is not None:
+                    r.status, r.stopped_at, r.promotion_id = "promoted", None, row.id
+                    r.reason = (f"promotion {row.id} of {row.checkpoint_id} landed, then the round was cut short "
+                                f"at {self.step}: {reason}")
+                    reconcile(self.platform.meta, self.platform.meta.get(Station, r.station_id), r.workspace_id)
+                    if self.step == "promote" and "promote" not in self._done:
+                        self.done(comparison_id=r.comparison_id, promotion_id=row.id)
+                    self.update(state="done", decision=r.verdict or "pause", decision_reason=r.reason[:2000])
+                else:
+                    r.status, r.stopped_at, r.reason = "stopped", self.step, reason
+                    self.update(state="stopped", decision="pause",
+                                decision_reason=f"stopped at {self.step}: {reason}"[:2000])
+                    self.platform.meta.put(Event(workspace_id=self.rec.workspace_id, station_id=self.rec.station_id,
+                                                 type=STOP_EVENT, severity="warn",
+                                                 data={"round_id": self.rec.id, "step": self.step,
+                                                       "reason": reason[:2000]}))
+            r.recorded = True
         except Exception as e:  # noqa: BLE001 - the stop itself is what the caller must hear about
-            r.reason = f"{reason} (and recording the stop failed: {type(e).__name__}: {e})"
+            if row is None:
+                r.status, r.stopped_at, r.reason = "stopped", self.step, reason
+            r.recorded = False
+            r.record_error = f"{type(e).__name__}: {e}"
         return RoundStopped(r)
 
 
@@ -507,8 +615,10 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
 
     Raises ``RoundRefused`` before anything is recorded (bad settings, no promoted baseline, a baseline that does
     not pass its start verification here), ``RoundStopped`` when a step fails part way (the round is recorded as
-    stopped), and re-raises an interrupt (Ctrl-C) after recording the round as stopped. Otherwise returns the
-    report, ``promoted`` or ``not_promoted``."""
+    stopped, or as promoted when its promotion had landed), and re-raises an interrupt (Ctrl-C) after recording the
+    round's end the same way, with the report on it as ``round_report``. ``report.recorded`` is False when that
+    record could not be written. Otherwise returns the report, ``promoted`` or ``not_promoted``."""
+    from rplat import stop_signals
     from rplat.improve.advisor import AdviceRefused, advise_stored
     from rplat.improve.checkpoint import CheckpointRefused
     from rplat.improve.promote import PromotionRefused, start_selection, verify_for_station
@@ -542,13 +652,16 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
         raise RoundRefused([f"the baseline {baseline_id} does not pass its start verification here: {r}"
                             for r in e.reasons]) from None
     task_id = meta.get(Checkpoint, baseline_id).task_id
-    rec = _claim(meta, workspace_id=workspace_id, station=station, task_id=task_id, rung_name=recipe.rung.name)
-    report = RoundReport(rec.id, rec.index, s.station, station.id, workspace_id, recipe.rung.number,
-                         baseline_id=baseline_id, baseline_promotion_id=baseline_promotion)
-    run = _Run(platform, rec, report, progress)
-    seed = s.seed if s.seed is not None else COLLECT_SEED_STEP * (rec.index + 1)
-    trial_seed = s.trial_seed if s.trial_seed is not None else TRIAL_SEED_BASE + 1000 * rec.index
+    run: _Run | None = None
     try:
+        with stop_signals.held():  # the claim and its keeper together: an interrupt after the claim is recorded
+            rec = _claim(meta, workspace_id=workspace_id, station=station, task_id=task_id,
+                         rung_name=recipe.rung.name)
+            report = RoundReport(rec.id, rec.index, s.station, station.id, workspace_id, recipe.rung.number,
+                                 baseline_id=baseline_id, baseline_promotion_id=baseline_promotion)
+            run = _Run(platform, rec, report, progress)
+        seed = s.seed if s.seed is not None else COLLECT_SEED_STEP * (rec.index + 1)
+        trial_seed = s.trial_seed if s.trial_seed is not None else TRIAL_SEED_BASE + 1000 * rec.index
         run.start("baseline")
         run.done(baseline_id=baseline_id, promotion_id=baseline_promotion)
 
@@ -594,8 +707,10 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
         report.plan_id, report.comparison_id = plan.id, c.id
         report.decision, report.exploratory = c.decision, c.exploratory
         report.exploratory_reasons = list(result.exploratory_reasons)
+        report.trials_refused = refused_trials(meta, plan.id)
         run.update(comparison_id=c.id)
-        run.done(plan_id=plan.id, comparison_id=c.id, trial_seed=trial_seed)
+        run.done(plan_id=plan.id, comparison_id=c.id, trial_seed=trial_seed, pairs_run=result.pairs.n
+                 + result.pairs_excluded, trials_refused=dict(report.trials_refused))
 
         run.start("advise")
         advice = advise_stored(meta, c.id, rung_of_candidate=recipe.rung.number, target=s.target)
@@ -603,7 +718,8 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
         run.done(comparison_id=c.id, verdict=advice.verdict, reasons=list(advice.reasons))
 
         run.start("promote")
-        if c.decision == "candidate_better" and not c.exploratory:
+        not_confirmed = promotion_problem(c)
+        if not_confirmed is None:
             pro, stale = landed(lambda: promote_over(platform, ck.id, baseline_id=baseline_id, station=station,
                                                      member_id=member_id, workspace_id=workspace_id,
                                                      comparison_id=c.id, wiring=wiring, allow_fakes=allow_fakes))
@@ -614,20 +730,48 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
                 why = f"{why}; {stale}"
         else:
             report.status = "not_promoted"
-            report.reason = (f"the comparison says {c.decision}" + (" and is exploratory" if c.exploratory else "")
-                             + ": only a confirmed better candidate (candidate_better, not exploratory) is promoted")
-            why = report.reason
+            report.reason = why = not_confirmed
         run.done(comparison_id=c.id, promotion_id=report.promotion_id)
         _numbers_from_records(meta, report)
         run.update(state="done", decision=advice.verdict, decision_reason=f"{'; '.join(advice.reasons)}; {why}"[:2000])
         return report
     except (AdviceRefused, PromotionRefused, CheckpointRefused, RuntimeError, ValueError) as e:
-        _numbers_quietly(meta, report)
+        if run is None:  # the claim itself was refused: nothing recorded
+            raise
+        _numbers_quietly(meta, run.report)
         raise run.stop(f"{type(e).__name__}: {e}") from e
-    except BaseException as e:  # Ctrl-C, a stop signal or anything unexpected: recorded as stopped, then raised
-        _numbers_quietly(meta, report)
-        run.stop(f"{type(e).__name__}: {e}".rstrip(": "))
+    except BaseException as e:  # Ctrl-C, a stop signal or anything unexpected: its end recorded, then raised
+        if run is not None:
+            _numbers_quietly(meta, run.report)
+            run.stop(f"{type(e).__name__}: {e}".rstrip(": "))
+            e.round_report = run.report  # type: ignore[attr-defined]  # what the command says about it
         raise
+
+
+def rests_on_every_pair(meta: Any, c: Any) -> str | None:
+    """Why the stored comparison's decision does not rest on every pair its plan's stored trials judged (None when
+    it does): the comparison is made again from its stored plan and trials with the settings it was saved with
+    (A08 ``validate_comparison``) and must match, and a sequential decision must have used every judged pair. A08
+    keeps a sequential test's first boundary while its interval covers every pair, so trials run past the boundary
+    could leave a decision the interval contradicts."""
+    from rplat.eval.compare import compare, settings_of, validate_comparison
+    from rplat.schema import Trial, TrialPlan
+
+    plan = meta.try_get(TrialPlan, c.plan_id)
+    if plan is None or plan.workspace_id != c.workspace_id:
+        return f"its plan {c.plan_id} is not stored in workspace {c.workspace_id}"
+    trials = [t for t in meta.find(Trial, plan_id=plan.id) if t.workspace_id == c.workspace_id]
+    settings = settings_of(meta, c.id)
+    try:
+        validate_comparison(c, plan, trials, **settings)
+        again = compare(plan, trials, c.baseline_id, c.candidate_id, twin_id=c.twin_id, **settings)
+    except ValueError as e:  # ResultError too
+        return f"it does not reproduce from its stored plan and trials: {e}"
+    sq = again.sequential
+    if sq is not None and sq.decision != "continue" and sq.pairs_used != again.pairs.n:
+        return (f"its decision {sq.decision} rests on the first {sq.pairs_used} of the {again.pairs.n} pairs its "
+                "trials judged, not on all of them")
+    return None
 
 
 def landed(fn: Any) -> tuple[Any, str | None]:
@@ -655,7 +799,9 @@ def promote_over(platform: Any, checkpoint_id: str, *, baseline_id: str, station
     """A11's promotion of ``checkpoint_id`` on the comparison that beat ``baseline_id``, only while ``baseline_id``
     is still the station's default: the check and the promotion row are one atomic append (A11's ``_commit``,
     the one path that changes what a station runs, with ``promote``'s own rules). A station whose default moved
-    during the round is refused (``PromotionRefused``): the comparison was against what it ran before."""
+    during the round is refused (``PromotionRefused``): the comparison was against what it ran before. So is a
+    comparison that is not a confirmed win (``promotion_problem``) or whose decision does not rest on every pair its
+    stored trials judged (``rests_on_every_pair``), checked here at the write, whoever saved it."""
     from rplat.improve import promote as pm
     from rplat.schema import Comparison
 
@@ -663,10 +809,9 @@ def promote_over(platform: Any, checkpoint_id: str, *, baseline_id: str, station
     if c is None or c.workspace_id != workspace_id or c.candidate_id != checkpoint_id or c.baseline_id != baseline_id:
         raise pm.PromotionRefused(f"comparison {comparison_id} is not {baseline_id} against {checkpoint_id} in "
                                   f"workspace {workspace_id}")
-    if c.decision != "candidate_better" or c.exploratory:
-        raise pm.PromotionRefused(f"comparison {comparison_id} says {c.decision}"
-                                  + (", exploratory" if c.exploratory else "")
-                                  + ": only a confirmed better candidate (candidate_better, not exploratory) is promoted")
+    why = promotion_problem(c) or rests_on_every_pair(platform.meta, c)
+    if why:
+        raise pm.PromotionRefused(f"comparison {comparison_id}: {why}")
     pm.reconcile(platform.meta, station, workspace_id)
 
     def decide(h: Any) -> tuple[str, str | None]:

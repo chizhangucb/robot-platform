@@ -55,6 +55,7 @@ interrupt like Ctrl-C (``Terminated``) for a command that wants every stop to en
 from __future__ import annotations
 
 import contextlib
+import functools
 import itertools
 import os
 import select
@@ -540,6 +541,22 @@ class held:
         if not (_st.blocks or _st.draining) and (_st.later or _st.came):
             _drain()  # not from inside a drain (a follow-up that writes): that one picks them up
         return False
+
+
+def whole(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Run each call of ``fn`` to its end while a stop handler is in place on the main thread (``held``): a stop
+    signal latches at once and its interrupt lands after the call returns, never inside it. For a store call whose
+    transaction an interrupt cut part way could leave a database lock held for good. Off the main thread, or with
+    no handler in place (a Ctrl-C then ends the command), it runs as is."""
+
+    @functools.wraps(fn)
+    def run(*args: Any, **kwargs: Any) -> Any:
+        if _st.installed and _main():
+            with held():
+                return fn(*args, **kwargs)
+        return fn(*args, **kwargs)
+
+    return run
 
 
 class watching:

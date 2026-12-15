@@ -10,6 +10,7 @@ from typing import Any
 
 from sqlalchemy import BigInteger, Column, MetaData, String, Table, delete, func, insert, select
 from sqlalchemy.exc import IntegrityError
+from rplat.stop_signals import whole
 
 #: a token lives at most 120 s; rows are tiny, so keep them an hour past expiry
 PRUNE_MARGIN_NS = 3600 * 1_000_000_000
@@ -34,10 +35,12 @@ class SQLSpentTokens:
             return func.cast(func.strftime("%s", "now"), BigInteger) * 1_000_000_000
         return func.cast(func.extract("epoch", func.now()) * 1_000_000_000, BigInteger)
 
+    @whole
     def is_spent(self, token_id: str) -> bool:
         with self.engine.connect() as c:
             return c.execute(select(_spent.c.token_id).where(_spent.c.token_id == token_id)).first() is not None
 
+    @whole
     def spend(self, token_id: str, expires_at_ns: int, now_ns: int) -> bool:
         """Record the token as spent. False when it already was (in any process)."""
         with self.engine.begin() as c:

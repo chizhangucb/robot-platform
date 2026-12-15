@@ -77,7 +77,7 @@ def register(app: typer.Typer) -> None:
 def _demo(ctx, home, start_episodes, episodes, pairs, as_json) -> None:
     import os
 
-    from rplat.cli.round import timings_text
+    from rplat.cli.round import interrupted_text, timings_text
     from rplat.improve.round import RoundRefused, RoundSettings, RoundStopped, run_round, start_station
 
     js = wants_json(ctx, as_json)
@@ -100,9 +100,11 @@ def _demo(ctx, home, start_episodes, episodes, pairs, as_json) -> None:
         raise typer.Exit(2) from None
     except RoundStopped as e:
         emit({"home": str(where), "round": e.report.to_dict()}, js, e.report.render())
+        if not e.report.recorded:
+            typer.echo(f"the round's end could NOT be recorded: {e.report.record_error}", err=True)
         raise typer.Exit(1) from None
     except KeyboardInterrupt as e:
-        typer.echo(f"interrupted: {type(e).__name__}: {e}; what ran is kept in {where}", err=True)
+        typer.echo(f"{interrupted_text(e)}; what ran is kept in {where}", err=True)
         raise typer.Exit(stop_signals.exit_code(e)) from None
     wall, l1 = time.perf_counter() - t0, os.getloadavg()
     data = {"home": str(where), "member_id": member, "start": start.to_dict(), "round": report.to_dict(),

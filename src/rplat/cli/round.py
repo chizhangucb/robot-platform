@@ -8,7 +8,9 @@ home a starting point). The candidate is promoted only when the comparison says 
 exploratory. Every number in the report names the record it was read from: ``rplat lineage <id>`` opens it.
 
 Exit codes: 0 the round finished (promoted or not: the report says which), 1 it stopped part way (recorded as
-stopped, with the step and the reason), 2 refused before anything ran, 130 (or 128 + the signal) interrupted.
+stopped, with the step and the reason), 2 refused before anything ran, 130 (or 128 + the signal) interrupted. A
+stopped or interrupted round says how its end is recorded, read from the record it wrote; when that write failed it
+says the end could NOT be recorded (never that it was).
 """
 from __future__ import annotations
 
@@ -29,6 +31,20 @@ def timings_text(timings: list[dict]) -> str:
         lb, la = t.get("load_before") or [], t.get("load_after") or []
         lines.append(f"    {t['step']:<16} {t['seconds']:>8.2f} s  load average {lb[:1]} before, {la[:1]} after")
     return "\n".join(lines)
+
+
+def interrupted_text(e: BaseException) -> str:
+    """What an interrupted round says about its record: only what was written (``round_report.recorded``)."""
+    head = f"interrupted: {type(e).__name__}: {e}".rstrip(": ")
+    rep = getattr(e, "round_report", None)
+    if rep is None:
+        return f"{head}; no round was recorded"
+    if not rep.recorded:
+        return (f"{head}; round {rep.round_id}'s end could NOT be recorded ({rep.record_error}): its record still "
+                "shows the step it was at")
+    if rep.status == "promoted":
+        return f"{head}; round {rep.round_id} is recorded as promoted ({rep.promotion_id} had landed)"
+    return f"{head}; round {rep.round_id} is recorded as stopped at {rep.stopped_at}"
 
 
 def register(app: typer.Typer) -> None:
@@ -96,8 +112,13 @@ def _round(ctx, station, member, teleop, episodes, episode_s, seed, recipe, pair
         raise typer.Exit(2) from None
     except RoundStopped as e:
         emit(e.report.to_dict(), js, e.report.render() + "\n" + timings_text(e.report.timings))
+        if not e.report.recorded:
+            typer.echo(f"the round's end could NOT be recorded: {e.report.record_error}", err=True)
         raise typer.Exit(1) from None
     except KeyboardInterrupt as e:
-        typer.echo(f"interrupted: {type(e).__name__}: {e}; a round that had started is recorded as stopped", err=True)
+        typer.echo(interrupted_text(e), err=True)
+        rep = getattr(e, "round_report", None)
+        if rep is not None:
+            emit(rep.to_dict(), js, rep.render() + "\n" + timings_text(rep.timings))
         raise typer.Exit(stop_signals.exit_code(e)) from None
     emit(report.to_dict(), js, report.render() + "\n" + timings_text(report.timings))

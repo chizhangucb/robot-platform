@@ -27,6 +27,7 @@ from rplat.store.quota import (
     row_reserve,
     row_rollback,
 )
+from rplat.stop_signals import whole
 
 _md = MetaData()
 _stores = Table("blob_ledger_stores", _md, Column("store", String(1200), primary_key=True),
@@ -90,6 +91,7 @@ class SQLLedger(UsageLedger):
             return old.size or 0
 
     # ---- the ledger ----
+    @whole
     def reserve(self, key: str, size: int, cap: int | None) -> Reservation:
         with self.engine.begin() as c:
             used, gen = self._lock(c)
@@ -101,18 +103,23 @@ class SQLLedger(UsageLedger):
             after = self._write(c, key, old, new, used, gen)
         return Reservation(key, size, old.size if old else None, delta, used, after)
 
+    @whole
     def commit(self, r: Reservation) -> None:
         self._change(r.key, row_commit, r.size)
 
+    @whole
     def rollback(self, r: Reservation) -> None:
         self._change(r.key, row_rollback)
 
+    @whole
     def keep(self, r: Reservation) -> None:
         self._change(r.key, row_keep, r.size)
 
+    @whole
     def release(self, key: str) -> int:
         return self._change(key, row_release)
 
+    @whole
     def used(self) -> int:
         with self.engine.connect() as c:
             v = c.execute(select(_stores.c.used).where(_stores.c.store == self.store)).scalar()
@@ -120,18 +127,21 @@ class SQLLedger(UsageLedger):
             raise QuotaUnavailable("this store's usage total is missing from the meta store")
         return int(v)
 
+    @whole
     def by_prefix(self) -> dict[str, int]:
         with self.engine.connect() as c:
             rows = c.execute(select(_objects.c.prefix, func.sum(_objects.c.held))
                              .where(_objects.c.store == self.store).group_by(_objects.c.prefix)).all()
         return {p: int(n) for p, n in rows}
 
+    @whole
     def sizes(self) -> dict[str, int]:
         with self.engine.connect() as c:
             return {k: int(n) for k, n in c.execute(
                 select(_objects.c.key, _objects.c.size).where(_objects.c.store == self.store,
                                                               _objects.c.size.is_not(None)))}
 
+    @whole
     def generation(self) -> int:
         with self.engine.connect() as c:
             v = c.execute(select(_stores.c.gen).where(_stores.c.store == self.store)).scalar()
@@ -139,6 +149,7 @@ class SQLLedger(UsageLedger):
             raise QuotaUnavailable("this store's usage total is missing from the meta store")
         return int(v)
 
+    @whole
     def replace(self, sizes: dict[str, int], since: int, force: bool = False) -> None:
         with self.engine.begin() as c:
             _, gen = self._lock(c)
@@ -155,6 +166,7 @@ class SQLLedger(UsageLedger):
             c.execute(update(_stores).where(_stores.c.store == self.store)
                       .values(used=sum(r.held for r in new.values())))
 
+    @whole
     def audit(self) -> tuple[int, int]:
         with self.engine.connect() as c:
             total = c.execute(select(_stores.c.used).where(_stores.c.store == self.store)).scalar()

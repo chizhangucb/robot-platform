@@ -95,6 +95,7 @@ RESTORE_EVENT = "promotion_restored"
 RESTORE_REFUSED_EVENT = "restore_refused"
 RESTORE_DONE_EVENT = "restore_already_done"
 RESTORE_SUPERSEDED_EVENT = "restore_superseded"
+TRIAL_REFUSED_EVENT = "trial_refused"  # a trial whose recording the integrity gate refused: stored unjudged
 _TRIES = 16
 
 
@@ -408,7 +409,11 @@ def _commit(platform: Any, *, station: Any, workspace_id: str, action: str, memb
     """The one path that changes what a station runs, for promote and restore alike. Read the history, let
     ``decide(history)`` refuse or give ``(checkpoint, recorded baseline)``, verify that checkpoint for the station,
     then append the row only if neither the promotions nor the regression checks moved since the read. A writer
-    that lost reads again and decides again, so the choice always rests on the verdicts as they are at the commit."""
+    that lost reads again and decides again, so the choice always rests on the verdicts as they are at the commit.
+    The row and the station pointer are written in one ``held`` block: a stop signal's interrupt lands after both,
+    so no Ctrl-C leaves the history and the pointer disagreeing (a hard kill between them is what ``reconcile``
+    repairs at the next start)."""
+    from rplat import stop_signals
     from rplat.improve.checkpoint import CheckpointRefused
     from rplat.schema import Promotion
     from rplat.store.integrity import StaleVersion
@@ -429,11 +434,13 @@ def _commit(platform: Any, *, station: Any, workspace_id: str, action: str, memb
         rec = Promotion(id=promotion_id(workspace_id, station.id, len(h.rows)), workspace_id=workspace_id,
                         station_id=station.id, checkpoint_id=checkpoint_id, previous_checkpoint_id=previous,
                         comparison_id=comparison_id, approved_by=member_id, action=action)
-        try:
-            meta.put_if_unmoved(rec, h.versions)
-        except StaleVersion:
-            continue
-        if not _point_station(meta, station.id, workspace_id):
+        with stop_signals.held():  # the row and the pointer land together: an interrupt comes after both
+            try:
+                meta.put_if_unmoved(rec, h.versions)
+            except StaleVersion:
+                continue
+            pointed = _point_station(meta, station.id, workspace_id)
+        if not pointed:
             raise PointerStale(rec, f"{rec.action} {rec.id} of {checkpoint_id} on station {station.name} is recorded "
                                     "(the history is what station_default reads), but the station row moved on "
                                     f"every one of {_TRIES} tries and its live_checkpoint_id was not updated")
@@ -620,12 +627,29 @@ def _start_pose(snapshot: Any, role: str) -> list[float]:
     return [x for r, x in zip(snapshot.safety_profile["joint_order"], pose) if r.startswith(f"{role}/")]
 
 
+def trial_gate_problem(platform: Any, episode: Any) -> str | None:
+    """Why A02's integrity gate refuses a trial's recording (the same gate a collected session passes before it
+    trains), or None when it passes. A recording that is missing or cannot be read is refused by name."""
+    from rplat.data.gate import gate_session
+
+    path = Path(platform.home) / "sessions" / f"{episode.session_id}.mcap" if platform.home is not None else None
+    if path is None or not path.is_file():
+        return f"the recording of session {episode.session_id} is missing"
+    try:
+        bad = gate_session(path).failed_for(episode.id)
+    except Exception as e:  # noqa: BLE001 - an unreadable recording is refused, never judged
+        return f"the recording of session {episode.session_id} could not be gated: {type(e).__name__}: {e}"
+    return "; ".join(sorted({c.name for c in bad})) or None
+
+
 def run_plan(platform: Any, plan: Any, *, wiring: Any, workspace_id: str, allow_fakes: bool,
              episode_s: float) -> list[Any]:
     """Run every trial of ``plan`` in its order on the simulated station, one episode per session, through
     ``run_sim_session`` (health check, start checks, System 0), and store a ``Trial`` per run. A trial whose episode
-    did not start from the plan's initial condition, or ended with no outcome, is stored unjudged."""
-    from rplat.schema import Episode, Trial
+    did not start from the plan's initial condition, or ended with no outcome, is stored unjudged. So is one whose
+    recording A02's integrity gate refuses (``trial_gate_problem``): it never counts in a comparison, and a
+    ``trial_refused`` event names it and the failed checks."""
+    from rplat.schema import Episode, Event, Trial
     from rplat.station.loop import run_sim_session
 
     out = []
@@ -639,10 +663,16 @@ def run_plan(platform: Any, plan: Any, *, wiring: Any, workspace_id: str, allow_
         if ep is not None and ep.initial_condition == spec.initial_condition and r.stopped is None \
                 and res.outcome in ("success", "failure"):
             success = res.outcome == "success"
+        refused = trial_gate_problem(platform, ep) if success is not None else None
         t = Trial(workspace_id=workspace_id, plan_id=plan.id, index=spec.index, checkpoint_id=spec.checkpoint_id,
                   station_id=spec.station_id, episode_id=ep.id if ep is not None else None,
-                  initial_condition=spec.initial_condition, success=success)
+                  initial_condition=spec.initial_condition, success=None if refused else success)
         out.append(platform.meta.put(t))
+        if refused:
+            platform.meta.put(Event(workspace_id=workspace_id, station_id=spec.station_id, session_id=ep.session_id,
+                                    type=TRIAL_REFUSED_EVENT, severity="warn",
+                                    data={"trial_id": t.id, "plan_id": plan.id, "episode_id": ep.id,
+                                          "checks": refused[:2000]}))
     return out
 
 
