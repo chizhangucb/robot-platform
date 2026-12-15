@@ -30,9 +30,15 @@ Data shape:
   starting point and counts as good; so does a promotion whose regression check passed, and a restored checkpoint.
   A checkpoint with **any** recorded regression on this station is never a baseline or a restore target. The last
   good checkpoint is the newest good row whose checkpoint has no recorded regression.
+- **Eligible baseline** (``History.baseline_problem``, the one rule for every verdict, restore and baseline choice):
+  the checkpoint of a good promotion before the checked one, with no recorded regression. A verdict of either
+  outcome is decisive only if its baseline is eligible when it commits, read with the append (``append_check``, the
+  one writer of verdicts). Otherwise it is recorded incomplete (``regressed`` null, ``ineligible_baseline_id``
+  naming the baseline, the reason added): no restore or exclusion follows from it, and a later check compares the
+  checkpoint against an eligible baseline. A verdict that committed while its baseline was eligible stands.
 - **Restore** is its own ``rollback`` row (``comparison_id`` set) plus a ``promotion_restored`` event naming both
-  checkpoints, the check and the reason. The target is the compared baseline if it is still clean, else the last good
-  checkpoint before the regressed promotion, read under the lock. No clean target, or a target that cannot be
+  checkpoints, the check and the reason. It follows only from a decisive regression. The target is the compared
+  baseline if it is still eligible, else the last good checkpoint before the regressed promotion, read under the lock. No clean target, or a target that cannot be
   verified, writes ``restore_refused`` (critical): the station then has no runnable default (``station_default``
   refuses, so does every session start without an explicit policy) until a person promotes a verified checkpoint.
 - **What runs.** A session started with no explicit policy runs ``start_selection``: the station's promoted
@@ -218,6 +224,21 @@ class History:
         for seq in range(end - 1, -1, -1):
             if self.is_good(seq) and self.rows[seq].checkpoint_id not in bad:
                 return self.rows[seq].checkpoint_id
+        return None
+
+    def baseline_problem(self, baseline: str | None, promotion_id: str | None) -> str | None:
+        """Why ``baseline`` is not an eligible baseline for promotion ``promotion_id`` now, or None if it is: the
+        checkpoint of a good promotion before it, with no recorded regression. The one rule for every verdict, its
+        restore and every baseline choice."""
+        seq = next((i for i, r in enumerate(self.rows) if r.id == promotion_id), None)
+        if seq is None:
+            return f"promotion {promotion_id} is not in the station's history"
+        if not baseline:
+            return f"no baseline is named for promotion {promotion_id}"
+        if baseline in self.regressed_checkpoints():
+            return f"the baseline {baseline} has a recorded regression"
+        if not any(self.rows[i].checkpoint_id == baseline and self.is_good(i) for i in range(seq)):
+            return f"the baseline {baseline} is not the checkpoint of a good promotion before {promotion_id}"
         return None
 
     def runnable(self, station_name: str) -> tuple[str | None, str | None]:
@@ -551,17 +572,32 @@ def run_plan(platform: Any, plan: Any, *, wiring: Any, workspace_id: str, allow_
     return out
 
 
-def append_check(meta: Any, *, workspace_id: str, station_id: str, data: dict[str, Any],
-                 decide: Any = None) -> Any:
-    """Append a ``regression_check`` event as the station's next check, under the same lock as the promotions.
-    ``decide(history, data)``, if given, may change ``data`` from the history as read; it runs again whenever the
-    history moved before the append."""
+def _undecided(h: History, data: dict[str, Any]) -> dict[str, Any]:
+    """``data`` as it may be recorded on history ``h``: a verdict (either outcome) is decisive only if its baseline
+    is still eligible; otherwise it is incomplete, naming the baseline, and nothing follows from it."""
+    d = dict(data)
+    if d.get("regressed") is None:
+        return d
+    why = h.baseline_problem(d.get("baseline_id"), d.get("promotion_id"))
+    if why is not None:
+        found = "regressed" if d["regressed"] else "passed"
+        d.update(regressed=None, ineligible_baseline_id=d.get("baseline_id"), reasons=[
+            *(d.get("reasons") or []), f"{why} when this verdict was recorded: a verdict against it ({found}) "
+                                       "decides nothing; check again against an eligible baseline"])
+    return d
+
+
+def append_check(meta: Any, *, workspace_id: str, station_id: str, data: dict[str, Any]) -> Any:
+    """Append a ``regression_check`` event as the station's next check, under the same lock as the promotions. The
+    one writer of verdicts: the baseline's eligibility is read with the append (``put_if_unmoved`` pins every check
+    and row read), so a verdict whose baseline went bad before it committed is recorded as incomplete, and one that
+    lost the race reads again and is judged again."""
     from rplat.schema import Event
     from rplat.store.integrity import StaleVersion
 
     for _ in range(_TRIES):
         h = history(meta, workspace_id, station_id)
-        d = decide(h, dict(data)) if decide is not None else dict(data)
+        d = _undecided(h, data)
         regressed = d.get("regressed")
         ev = Event(id=check_id(workspace_id, station_id, len(h.checks)), workspace_id=workspace_id,
                    station_id=station_id, type=CHECK_EVENT,
@@ -579,15 +615,7 @@ def _record_check(meta: Any, *, workspace_id: str, station: Any, cur: Any, basel
                   regressed: bool | None, reasons: list[str], comparison: Any = None, plan_id: str | None = None,
                   drop: float | None = None, member_id: str, recorded_baseline: str | None = None) -> Any:
     c = comparison
-
-    def decide(h: History, d: dict[str, Any]) -> dict[str, Any]:
-        if d["regressed"] is False and baseline in h.regressed_checkpoints():  # read with the append, one lock
-            d["regressed"] = None
-            d["reasons"] = [*d["reasons"], f"the baseline {baseline} was found regressed while this check ran: a "
-                                           "pass against it decides nothing"]
-        return d
-
-    return append_check(meta, workspace_id=workspace_id, station_id=station.id, decide=decide, data={
+    return append_check(meta, workspace_id=workspace_id, station_id=station.id, data={
         "promotion_id": cur.id, "checkpoint_id": cur.checkpoint_id, "baseline_id": baseline,
         "recorded_baseline_id": recorded_baseline if recorded_baseline is not None else baseline,
         "metric": rule.metric, "max_drop": rule.max_drop, "pairs": rule.pairs, "seed": rule.seed,
@@ -642,15 +670,16 @@ def check_regression(platform: Any, *, station: str = "sim6", member_id: str, wo
     recorded = cur.previous_checkpoint_id
     if recorded is None:
         raise CheckRefused(f"promotion {cur.id} has no recorded baseline: it is the station's starting point")
-    baseline = recorded if recorded not in h.regressed_checkpoints() else h.last_good(before=len(h.rows) - 1)
+    why_not = h.baseline_problem(recorded, cur.id)
+    baseline = recorded if why_not is None else h.last_good(before=len(h.rows) - 1)
     if baseline is None:
-        raise CheckRefused(f"promotion {cur.id}: its recorded baseline {recorded} was found regressed since, and no "
+        raise CheckRefused(f"promotion {cur.id}: its recorded baseline is no longer eligible ({why_not}), and no "
                            "earlier checkpoint on the station is clean: nothing to compare against")
 
     def verdict(regressed: bool | None, reasons: list[str], **kw: Any) -> CheckResult:
         if baseline != recorded:
-            reasons = [*reasons, f"compared against {baseline}: the recorded baseline {recorded} was found regressed "
-                                 "after this promotion"]
+            reasons = [*reasons, f"compared against {baseline}: the recorded baseline {recorded} is no longer "
+                                 f"eligible ({why_not})"]
         ev = _record_check(meta, workspace_id=workspace_id, station=st, cur=cur, baseline=baseline, rule=rule,
                            regressed=regressed, reasons=reasons, member_id=member_id, recorded_baseline=recorded,
                            **kw)
@@ -714,9 +743,12 @@ def _restore(platform: Any, res: CheckResult, *, station: Any, workspace_id: str
         if h.current is None or h.current.id != res.promotion_id:
             raise PromotionRefused(f"station {station.name} moved on since the check (now "
                                    f"{h.current.id if h.current else None}): nothing restored")
-        bad = h.regressed_checkpoints()
-        target = res.baseline_id if res.baseline_id not in bad else h.last_good(before=len(h.rows) - 1)
-        if target is None or target in bad:
+        if res.checkpoint_id not in h.regressed_checkpoints():  # a restore follows only from a decisive verdict
+            raise PromotionRefused(f"station {station.name}: checkpoint {res.checkpoint_id} has no decisive "
+                                   "regression verdict: nothing restored")
+        eligible = h.baseline_problem(res.baseline_id, res.promotion_id) is None
+        target = res.baseline_id if eligible else h.last_good(before=len(h.rows) - 1)
+        if target is None or h.baseline_problem(target, res.promotion_id) is not None:
             raise PromotionRefused(f"station {station.name}: no clean checkpoint to restore (the baseline "
                                    f"{res.baseline_id} and every earlier one is regressed or was never good); "
                                    "the station has no runnable default until a person promotes a verified one")

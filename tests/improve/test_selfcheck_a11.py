@@ -46,9 +46,11 @@ def _rows(meta, ws, cks):
 
 
 def _check(meta, ws, sta, pid, regressed, seconds):
-    """A check verdict appended as the station's next check (``seconds`` only orders the calls in the tests)."""
+    """A check verdict against the promotion's recorded baseline, appended as the station's next check
+    (``seconds`` only orders the calls in the tests)."""
     return append_check(meta, workspace_id=ws, station_id=sta.id,
-                        data={"promotion_id": pid, "regressed": regressed, "reasons": ["x"]})
+                        data={"promotion_id": pid, "baseline_id": meta.get(Promotion, pid).previous_checkpoint_id,
+                              "regressed": regressed, "reasons": ["x"]})
 
 
 # ---------------------------------------------------------------- spend

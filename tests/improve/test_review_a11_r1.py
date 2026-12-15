@@ -265,8 +265,22 @@ def _rows(meta, ws, cks):
 
 
 def _verdict(meta, ws, sta, row, regressed):
+    """A verdict on ``row`` against its recorded baseline, written by the one verdict writer."""
     return append_check(meta, workspace_id=ws, station_id=sta.id, data={
-        "promotion_id": row.id, "checkpoint_id": row.checkpoint_id, "regressed": regressed, "reasons": ["x"]})
+        "promotion_id": row.id, "checkpoint_id": row.checkpoint_id, "baseline_id": row.previous_checkpoint_id,
+        "regressed": regressed, "reasons": ["x"]})
+
+
+def _seed_regression(meta, ws, sta, row):
+    """A recorded regression on ``row``, stored as given (a starting point has no baseline, so no check could judge
+    it): the state the no-clean-target paths must handle, however it arose."""
+    from rplat.improve.promote import check_id
+
+    h = history(meta, ws, sta.id)
+    return meta.put_if_unmoved(Event(id=check_id(ws, sta.id, len(h.checks)), workspace_id=ws, station_id=sta.id,
+                                     type=CHECK_EVENT, severity="warn", data={
+                                         "promotion_id": row.id, "checkpoint_id": row.checkpoint_id,
+                                         "regressed": True, "reasons": ["seeded"]}), h.versions)
 
 
 @pytest.fixture
@@ -289,12 +303,21 @@ def unit(monkeypatch):
 
 
 def test_no_clean_restore_target_leaves_no_runnable_default(unit, monkeypatch):
-    """A has a recorded regression; B is found regressed while C's check runs. C regresses: there is nothing clean
-    to restore, so the restore is refused and the station has no runnable default (never a known-bad one)."""
+    """A has a recorded regression; C's regression against clean B commits, and B is found regressed before C's
+    restore. There is nothing clean to restore, so the restore is refused and the station has no runnable default
+    (never a known-bad one)."""
+    import rplat.improve.promote as mod
+
     meta, ws, sta, (ra, rb, rc), task = unit
-    _verdict(meta, ws, sta, ra, True)
-    res = _check_c(meta, ws, sta, task, monkeypatch, during=lambda: _verdict(meta, ws, sta, rb, True),
-                   baseline_only=True)
+    _seed_regression(meta, ws, sta, ra)
+    real = mod._restore
+
+    def restore(platform, res, **k):
+        _seed_regression(meta, ws, sta, rb)
+        return real(platform, res, **k)
+
+    monkeypatch.setattr(mod, "_restore", restore)
+    res = _check_c(meta, ws, sta, task, monkeypatch, during=None, baseline_only=True)
     assert res.status == "regressed" and res.restored is None
     assert "no clean checkpoint to restore" in res.restore_event.data["reasons"][0]
     assert [r.action for r in history(meta, ws, sta.id).rows] == ["promote"] * 3
@@ -308,13 +331,13 @@ def test_a_pass_against_a_baseline_found_regressed_meanwhile_decides_nothing(uni
     res = _check_c(meta, ws, sta, task, monkeypatch, during=lambda: _verdict(meta, ws, sta, rb, True),
                    baseline_only=False)
     assert res.status == "incomplete" and res.event.data["regressed"] is None
-    assert any("found regressed while this check ran" in r for r in res.reasons)
+    assert any("decides nothing" in r for r in res.reasons)
 
 
 def test_a_check_with_no_clean_baseline_is_refused(unit, monkeypatch):
     meta, ws, sta, (ra, rb, rc), task = unit
-    _verdict(meta, ws, sta, ra, True)
-    _verdict(meta, ws, sta, rb, True)
+    _seed_regression(meta, ws, sta, ra)
+    _seed_regression(meta, ws, sta, rb)
     with pytest.raises(CheckRefused, match="no earlier checkpoint on the station is clean"):
         _check_c(meta, ws, sta, task, monkeypatch, during=None, baseline_only=True)
 
