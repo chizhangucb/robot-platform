@@ -46,9 +46,13 @@ from rplat.data.import_journal import (
     COMMITTED,
     PENDING,
     STAGING,
+    UNREADABLE,
+    Identity,
     ImportLock,
     Journal,
     _drop_journal,
+    file_identity,
+    remove_own,
     sweep,
     now_ns as journal_now_ns,
     write_journal,
@@ -105,8 +109,9 @@ class Written:
     import_id: str = ""  # the import this session belongs to; it is committed with the others or not at all
 
 
-#: imports this process wrote and has not committed or abandoned yet: import id -> its lock and its sessions
-_OPEN: dict[str, tuple[ImportLock, Path, dict[str, str]]] = {}
+#: imports this process wrote and has not committed or abandoned yet: import id -> its lock, its raw folder, its
+#: sessions (session id -> file name) and the identity of each file it moved into the raw folder (file name -> it)
+_OPEN: dict[str, tuple[ImportLock, Path, dict[str, str], dict[str, Identity]]] = {}
 
 
 @dataclass
@@ -239,6 +244,7 @@ def write_sessions(episodes: Iterable[SourceEpisode], target: Target, provenance
     raw.mkdir(parents=True, exist_ok=True)
     lock = ImportLock.acquire(raw, import_id)  # before anything of this import exists: it is in flight from here
     files: dict[str, str] = {}
+    moved: dict[str, Identity] = {}  # what this import put in the raw folder: only these are ever removed by it
     ok = False
     try:
         stage = raw / f"{STAGING}{import_id}"
@@ -252,28 +258,34 @@ def write_sessions(episodes: Iterable[SourceEpisode], target: Target, provenance
         for w in staged:  # same folder tree, so each move is one atomic rename
             final = raw / w.path.name
             os.replace(w.path, final)
+            moved[final.name] = file_identity(final)
             out.append(Written(w.session_id, final, w.episode_ids, w.frames, w.data_seconds, import_id))
         os.rmdir(stage)
-        _OPEN[import_id] = (lock, raw, files)
+        _OPEN[import_id] = (lock, raw, files, moved)
         ok = True
     finally:
         if not ok:
-            _drop(raw, import_id, lock, files)
+            _drop(raw, import_id, lock, files, moved)
     for w in out:
         if on_session:
             on_session(w)
     return out
 
 
-def _drop(raw: Path, import_id: str, lock: ImportLock, files: Mapping[str, str]) -> None:
+def _drop(raw: Path, import_id: str, lock: ImportLock, files: Mapping[str, str],
+          moved: Mapping[str, Identity]) -> None:
     """Remove an import this process holds and has not committed: its files, staging folder, journal and lock.
-    Never a file a published index row references (it is not published: nothing of it is switched in yet)."""
+    Never a file a published index row references (it is not published: nothing of it is switched in yet), and never
+    a file this import did not write that sits at one of its names (CHI-1013): a file it moved into the raw folder is
+    known by its identity, one whose move a stop cut short by its own content (``remove_own``)."""
     _OPEN.pop(import_id, None)
     try:
-        for name in files.values():
-            (raw / name).unlink(missing_ok=True)
+        doubt = False  # a file at one of its names that may be its own cannot be read: the journal stays for a sweep
+        for sid, name in files.items():
+            doubt = remove_own(raw, import_id, name, moved.get(name), sid)[1].startswith(UNREADABLE) or doubt
         shutil.rmtree(raw / f"{STAGING}{import_id}", ignore_errors=True)
-        _drop_journal(raw, import_id)
+        if not doubt:
+            _drop_journal(raw, import_id)
     finally:
         lock.release(remove=True)
         _tidy(raw)
@@ -292,7 +304,7 @@ def abandon(written: Sequence[Written]) -> None:
     for iid in {w.import_id for w in written}:
         held = _OPEN.get(iid)
         if held is not None:
-            _drop(held[1], iid, held[0], held[2])
+            _drop(held[1], iid, held[0], held[2], held[3])
 
 
 def _write(batch: Sequence[tuple[SourceEpisode, _Shape]], target: Target, folder: Path,
@@ -385,7 +397,7 @@ def index_and_gate_all(written: Sequence[Written], index: Any, *, meta: Any = No
         raise ValueError("index_and_gate_all commits one open import written by this process: "
                          f"got import ids {sorted(ids)}")
     (import_id,) = ids
-    lock, raw, files = _OPEN[import_id]
+    lock, raw, files, moved = _OPEN[import_id]
     if {w.session_id for w in written} != set(files) or len(written) != len(files):
         raise ValueError(f"import {import_id} has {len(files)} sessions; all of them are committed together, "
                          f"got {len(written)}")
@@ -421,7 +433,7 @@ def index_and_gate_all(written: Sequence[Written], index: Any, *, meta: Any = No
         if outcome is not None:
             outcome.update(committed=state, sessions=sorted(files) if state else [])
         if state is False:
-            _drop(raw, import_id, lock, files)
+            _drop(raw, import_id, lock, files, moved)
         elif state is None:
             lock.release()  # cannot tell: keep everything; the next sweep decides with the index readable
         else:

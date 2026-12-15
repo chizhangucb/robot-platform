@@ -21,6 +21,12 @@ instruction, without timing and without signal handling:
   Anything else that is not committed (the index was lost or is newer than the journal, or there is no journal) may
   have been published to an index that is gone, so it is moved whole to ``<raw>/.quarantine/<id>/`` with a line
   telling the user to review it, never deleted. A raw file that a published index row references is never touched.
+- **Only its own files** (CHI-1013). A file name in a journal says where the import wrote, not what is there now: a
+  capture restored from a backup may sit at that name. Before a sweep deletes or quarantines a file it reads the
+  file itself: its ``source_import`` event must name this import and its session id must be the one the journal names
+  for it. Anything else (another session, another import, a file that cannot be read) is kept with a named line. The
+  checked file is then moved by one rename and compared with what was checked (``take``), so a file that took the
+  name between the check and the move is put back, never deleted.
 """
 from __future__ import annotations
 
@@ -187,6 +193,109 @@ def import_ids_in(raw_dir: Path) -> set[str]:
     return out
 
 
+Identity = tuple[int, int, int, int]  # (device, inode, size, mtime ns) of one file
+UNREADABLE = "it cannot be read"  # how a reason starts when the file may be the import's own: its journal stays
+
+
+def file_identity(path: Path) -> Identity:
+    """What tells one file from another that later takes its name: a rename keeps it, a new file never has it."""
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _written_by(path: Path, import_id: str, session_id: str | None) -> tuple[Identity | None, str]:
+    """(the file's identity, "") when the file at ``path`` is a session import ``import_id`` wrote, read from the
+    file itself: its ``source_import`` event names the import and, when ``session_id`` is given (the journal names
+    one for this file), it holds that session. Else (None, why not). A file that cannot be read, or that changed while
+    it was read, is not proven the import's: unknown means keep."""
+    from rplat.data.index import IMPORT_EVENT
+    from rplat.data.session import SessionReader
+
+    try:
+        before = file_identity(path)
+        reader = SessionReader(path)
+        ses = reader.meta.session_id
+        events = reader.events()
+        after = file_identity(path)
+    except Exception as e:  # noqa: BLE001 - whatever is wrong with it, it is not proven to be the import's
+        return None, f"{UNREADABLE} ({type(e).__name__}), so it is not proven to be this import's"
+    if before != after:
+        return None, "it changed while it was read"
+    ev = next((e for e in events if e["type"] == IMPORT_EVENT), None)
+    data = ev["data"] if ev is not None and isinstance(ev["data"], dict) else {}
+    got = data.get("import_id") if isinstance(data.get("import_id"), str) else None
+    if got != import_id:
+        whose = f"its import event names import {got}" if got else "it has no import event"
+        return None, f"it holds session {ses}, not written by this import ({whose})"
+    if session_id is not None and ses != session_id:
+        return None, f"it holds session {ses}, not {session_id}: not written by this import"
+    return before, ""
+
+
+def take(path: Path, ident: Identity, held: Path) -> str | None:
+    """Move the file at ``path`` to ``held`` when it is still the file ``ident`` names. One rename moves whatever is
+    at the name now; then the moved file is compared with the one checked. A different file that took the name
+    between the check and the rename is put back with a link that never replaces anything (if the name was taken yet
+    again, it stays at ``held`` and the line says where). Returns None when the checked file is at ``held``, else
+    why nothing of it was moved."""
+    held.parent.mkdir(parents=True, exist_ok=True)
+    if held.exists():
+        return f"{held} is already taken"
+    try:
+        os.rename(path, held)
+    except FileNotFoundError:
+        return "it went away before it could be moved"
+    if file_identity(held) == ident:
+        return None
+    try:
+        os.link(held, path)
+    except FileExistsError:
+        return f"it changed after it was checked and its name was taken again, so it was left at {held}: review it"
+    os.unlink(held)
+    return "it changed after it was checked (another file took its name), so it was put back"
+
+
+def remove_own(raw: Path, import_id: str, name: str, ident: Identity | None, session_id: str | None
+               ) -> tuple[bool, str]:
+    """Delete ``raw/name`` only when it is the file this import wrote: the file ``ident`` names, or (no identity
+    known) one whose own content says so (``written_by``). Returns (removed, why it was kept). The file is moved
+    aside under the quarantine folder first and checked there, so a stop part way leaves it in a folder the user is
+    told to review, never deleted unchecked."""
+    p = raw / name
+    if not p.exists():
+        return False, ""
+    why = ""
+    if ident is None:
+        ident, why = _written_by(p, import_id, session_id)
+    elif not _same(p, ident):
+        why = "it is not the file this import wrote (another file took its name)"
+        ident = None
+    if ident is None:
+        return False, why
+    hold = raw / QUARANTINE / import_id
+    got = take(p, ident, hold / name)
+    if got is not None:
+        return False, got
+    (hold / name).unlink()
+    _rmdir_empty(hold, raw / QUARANTINE)
+    return True, ""
+
+
+def _same(p: Path, ident: Identity) -> bool:
+    try:
+        return file_identity(p) == ident
+    except FileNotFoundError:
+        return False
+
+
+def _rmdir_empty(*dirs: Path) -> None:
+    for d in dirs:
+        try:
+            d.rmdir()
+        except OSError:
+            return  # not empty, or gone
+
+
 def published_sessions(index: Any) -> dict[str, dict[str, Any]]:
     """Session id -> its published session row, read from the current generation of ``index``."""
     return {r["session_id"]: r for r in index.rows("session")}
@@ -257,21 +366,28 @@ def _sweep_one(raw: Path, index: Any, iid: str, extra: list[str], out: Swept) ->
     names = [n for n in names if n not in referenced and "/" not in n and not n.startswith(".")]  # never touched
     if j is None and not (raw / f"{STAGING}{iid}").exists() and not any((raw / n).exists() for n in names):
         return  # only a lock is left: nothing to decide
+    sid_of = {name: sid for sid, name in files.items()}
     if not _never_published(raw, index, iid, j):
-        _quarantine(raw, iid, names, out)
+        _quarantine(raw, iid, names, sid_of, out)
         return
-    gone = []
+    gone: list[str] = []
+    kept: list[str] = []
+    doubt = False  # a file at one of its names may be its own and cannot be read: its journal stays to say so
     for name in names:
-        p = raw / name
-        if p.exists():
-            p.unlink()
+        removed, why = remove_own(raw, iid, name, None, sid_of.get(name))
+        if removed:
             gone.append(name)
+        elif why:
+            kept.append(f"kept {name}: {why}")
+            doubt = doubt or why.startswith(UNREADABLE)
     staged = _drop_staging(raw, iid)
-    _drop_journal(raw, iid)
+    if not doubt:
+        _drop_journal(raw, iid)
     out.removed += gone
-    if gone or staged or j is not None:
+    if gone or staged or kept or j is not None:
         out.lines.append(f"swept uncommitted import {iid}: {len(gone)} raw file(s) removed"
-                         + (", staging folder removed" if staged else "") + ("" if j else ", no journal"))
+                         + (", staging folder removed" if staged else "") + ("" if j else ", no journal")
+                         + "".join(f"; {k}" for k in kept) + ("; its journal is kept" if doubt and j else ""))
 
 
 def _never_published(raw: Path, index: Any, iid: str, j: Journal | None) -> bool:
@@ -285,17 +401,25 @@ def _never_published(raw: Path, index: Any, iid: str, j: Journal | None) -> bool
     return j is not None and j.pending_ns is not None and born is not None and born < j.pending_ns
 
 
-def _quarantine(raw: Path, iid: str, names: list[str], out: Swept) -> None:
+def _quarantine(raw: Path, iid: str, names: list[str], sid_of: dict[str, str], out: Swept) -> None:
     """Move an import that is not committed but may have been published (to an index that is gone) out of the raw
     folder, whole: its raw files, staging folder and journal, under ``<raw>/.quarantine/<id>/``. Nothing is deleted.
-    The journal goes last, so a stop part way leaves the rest to the next sweep, which decides the same."""
+    A file at one of its names that it did not write stays where it is (``_written_by``). The journal goes last, so a
+    stop part way leaves the rest to the next sweep, which decides the same."""
     dest = raw / QUARANTINE / iid
     dest.mkdir(parents=True, exist_ok=True)
     moved = []
+    kept = []
     for name in names:
         p = raw / name
-        if p.exists():
-            os.replace(p, dest / name)
+        if not p.exists():
+            continue
+        ident, why = _written_by(p, iid, sid_of.get(name))
+        if ident is not None:
+            why = take(p, ident, dest / name) or ""
+        if why:
+            kept.append(f"kept {name}: {why}")
+        else:
             moved.append(name)
     stage = raw / f"{STAGING}{iid}"
     if stage.exists():
@@ -311,7 +435,8 @@ def _quarantine(raw: Path, iid: str, names: list[str], out: Swept) -> None:
     out.quarantined.append(iid)
     out.lines.append(f"quarantined import {iid}: {len(moved)} raw file(s) moved to {dest}; it is not committed but "
                      "may have been published to an index that is gone, so nothing was deleted: review them (run the "
-                     "import again if you need it) and delete the folder yourself when you are done")
+                     "import again if you need it) and delete the folder yourself when you are done"
+                     + "".join(f"; {k}" for k in kept))
 
 
 def _drop_journal(raw: Path, iid: str) -> None:
