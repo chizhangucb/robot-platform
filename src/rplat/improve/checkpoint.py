@@ -504,11 +504,12 @@ def _record_checkpoint(ds: Any, ck: Any, exported: ExportedView, cid: str, job_i
     was written since training was decided on it. Returns the checkpoint already stored under ``ck``'s id (an equal
     training made it: nothing new is stored, the same check still decides the job), else ``None``.
 
-    One step under the locks rights writes take. The index's lock file is held around all of it: a full rights read,
-    the lookup of an existing checkpoint, and the meta store's write. That write is one transaction under the
-    database's write lock: it checks every episode's meta row version against the one read before the first frame,
-    then inserts the record. So a meta write landing anywhere after the first read, the lookup included, is found
-    by the version check, and none can land between that check and the insert. A write found refuses
+    One step under the locks rights writes take. The index's lock file is held around all of it: the lookup of an
+    existing checkpoint, then a full rights read of both copies, then the meta store's write. That write is one
+    transaction under the database's write lock: it checks every episode's meta row version against the one read
+    before the first frame, then inserts the record. So a write landing anywhere after the first read, the lookup
+    included, is found by the full read or the version check, and none can land between that check and the
+    insert. A write found refuses
     (``TrainingFailed``, the episode named), with no record. Held for reads and one insert, never while the job
     runs."""
     import contextlib
@@ -518,10 +519,10 @@ def _record_checkpoint(ds: Any, ck: Any, exported: ExportedView, cid: str, job_i
 
     when = "when the checkpoint was recorded"
     with ds.index._locked() if ds.index is not None else contextlib.nullcontext():
+        existing = ds.meta.try_get(Checkpoint, ck.id)
         problems = _rights_again(ds, exported.episodes, exported.rights, when)
         if problems:
             raise TrainingFailed(f"training job {cid}: " + "; ".join(problems), job_id)
-        existing = ds.meta.try_get(Checkpoint, ck.id)
         expect = {(Episode.record_kind(), e): v for e, v in exported.versions.items()}
         try:
             ds.meta.put_if_unmoved(ck if existing is None else None, expect)

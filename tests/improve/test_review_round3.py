@@ -110,10 +110,13 @@ def test_a_rights_write_after_the_last_read_fails_the_job(trained, monkeypatch, 
 
 
 @pytest.mark.parametrize("run", sorted(RUNS))
-def test_a_rights_write_during_the_existing_checkpoint_lookup_fails_the_job(trained, monkeypatch, tmp_path, run):
+@pytest.mark.parametrize("source", ["meta", "index_read"])
+def test_a_rights_change_during_the_existing_checkpoint_lookup_fails_the_job(trained, monkeypatch, tmp_path, run,
+                                                                             source):
     """Grok's probe: ``no_train`` set through the same store, in the same thread, inside ``try_get(Checkpoint)``
-    (the reuse lookup, after every earlier read). The lookup is inside the record step, so the version check made
-    with the insert finds the write."""
+    (the reuse lookup, after every earlier read). ``index_read``: Codex's form, the index copy read as ``no_train``
+    from then on (no index write can run here: the record step holds the index lock). The lookup runs first in the
+    record step, so the full read after it sees the change."""
     meta = trained.platform.meta
     before_jobs, before_cks = {j.id for j in meta.find(TrainingJob)}, {c.id for c in meta.find(Checkpoint)}
     eid = first_episode(trained)
@@ -122,8 +125,18 @@ def test_a_rights_write_during_the_existing_checkpoint_lookup_fails_the_job(trai
 
     def try_get(cls, id):
         if cls is Checkpoint and not wrote:
-            cur = meta.get(Episode, eid)
-            meta.update(Episode, eid, rights=cur.rights.model_copy(update={"restrictions": ("no_train",)}))
+            if source == "meta":
+                cur = meta.get(Episode, eid)
+                meta.update(Episode, eid, rights=cur.rights.model_copy(update={"restrictions": ("no_train",)}))
+            else:
+                read = Index.episode
+
+                def episode(self, key):
+                    got = read(self, key)
+                    return got if key != eid else got.model_copy(update={"rights": got.rights.model_copy(
+                        update={"restrictions": ("no_train",)})})
+
+                monkeypatch.setattr(Index, "episode", episode)
             wrote.append(id)
         return real(cls, id)
 
