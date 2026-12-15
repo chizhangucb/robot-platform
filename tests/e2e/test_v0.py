@@ -606,7 +606,7 @@ def test_ctrl_c_between_the_promotion_row_and_the_station_pointer_leaves_them_ag
     pointer land together (the interrupt comes after both), and the round is recorded as promoted, not stopped."""
     import os
     import signal
-    import time
+    import threading
 
     from rplat import stop_signals
     from rplat.improve import promote as pm
@@ -618,7 +618,7 @@ def test_ctrl_c_between_the_promotion_row_and_the_station_pointer_leaves_them_ag
     def interrupt_at_pointer(meta, station_id, workspace_id):
         if pm.station_default(meta, workspace_id, station_id) == k.cand.id:  # the row is in, the pointer not yet
             os.kill(os.getpid(), signal.SIGINT)
-            time.sleep(0.1)
+            threading.Event().wait(0.1)  # let the signal reach its handler (no wall time is asserted)
         return real(meta, station_id, workspace_id)
 
     monkeypatch.setattr(pm, "_point_station", interrupt_at_pointer)

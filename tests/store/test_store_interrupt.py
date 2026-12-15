@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import signal
 import sqlite3
-import time
+import threading
 
 import pytest
 
@@ -45,7 +45,7 @@ def test_a_stop_signal_inside_a_store_write_lands_after_it(tmp_path, monkeypatch
         if not fired:
             fired.append(1)
             os.kill(os.getpid(), signal.SIGINT)
-            time.sleep(0.05)
+            threading.Event().wait(0.05)  # let the signal reach its handler (no wall time is asserted)
         return real(self, s, record)
 
     monkeypatch.setattr(_sql.SQLRecords, "_set_links", interrupt_mid_transaction)
