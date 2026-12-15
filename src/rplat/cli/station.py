@@ -25,6 +25,7 @@ class _Ctx:
         from rplat.platform import Platform
         from rplat.station import calibration as cal
         from rplat.station.discovery import load_wiring, require_allowed
+        from rplat.data.index import Index
         from rplat.station.snapshot import LOCAL_WORKSPACE_ID, ensure_station
 
         if target not in TARGETS:
@@ -42,7 +43,8 @@ class _Ctx:
         self.workspace = workspace or LOCAL_WORKSPACE_ID
         self.name = target
         self.dir = self.platform.workdir("stations", target)
-        self.station = ensure_station(self.platform.meta, target, self.workspace)
+        self.station = ensure_station(self.platform.meta, target, self.workspace,
+                                      Index(self.platform.home / "index").locked())
         self.files = cal.CalibrationFile(self.dir / "calibration", self.station.id, self.workspace)
         self.device = cal.SimCalibrationDevice(self.dir / "device")
 

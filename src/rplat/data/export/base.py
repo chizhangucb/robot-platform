@@ -14,9 +14,11 @@ Rules, all fail closed:
 - The whole job is refused if any episode may not be exported in this format. There is no partial export: no
   episode is silently dropped, and a refusal names each episode and the reason. An episode may be exported only if
   every version of it and of each source it was derived from lists the format in ``allowed_exports`` (empty means
-  none), its rights are not unknown, and no restriction forbids exports (``no_export`` or ``no_export:<format>``).
+  none), its rights are not unknown, and no restriction forbids exports (``no_export`` or ``no_export:<format>``, in
+  any case or spacing; ``rplat.data.rights.copy_export_checks``, which the grant runs on the same copies).
   B12's ``license_unknown`` and ``license_conflict`` marks (ADR 0016) mean unknown, named, whatever licence sits
-  beside them.
+  beside them, until a recorded licence decision names that licence (CHI-1030). A withdrawal (``rplat data allow-export --withdraw``) refuses too, read from the index's label rows
+  and from the meta store's ``export_decided`` records, so it holds whatever index the export reads (CHI-1017).
 - The allowed-exports decision is read again before each episode is read, and every refusal that lands while the
   job runs (a flag, a held-out lock, a rights change, a changed revision) discards the whole export.
 - The output appears in one rename: it is written beside its target and moved into place when complete, and its
@@ -39,6 +41,12 @@ Rules, all fail closed:
 - The action is the **applied** action (ADR 0008), read through the view. A step with no applied action refuses
   its episode (named, with the reason) and so the job. The applied-action spec (names, space, reference) is in
   the manifest.
+- An export has one rate (``--fps``, else the revision's stated rate), and frames are not resampled. An episode's
+  rate is what its control-step streams state (``nominal_hz``, every arm states one and they agree; none means
+  refused), an exact value, never measured from its stamps: before anything is written, every episode not stated at
+  exactly the export rate is refused by name with both rates, and a revision that mixes rates says so. Without this,
+  a 30 Hz episode in a 50 Hz export had a "gap" at every step and came out as one-frame episodes. Whether the stamps
+  keep the stated rate is judged only as below (gaps and drift), as before.
 - Time is never squashed. Frames the view drops (pause, sync, blend, rewind) leave real gaps. An episode is
   **split at every gap longer than 1.5 periods into separate exported episodes**, each starting at frame 0, and the
   mapping (source episode, segment, time range) is recorded in the manifest and in the side table. A recording
@@ -64,7 +72,9 @@ from typing import Any
 
 import numpy as np
 
-from rplat.data.loader import TrainingView, training_view
+from rplat.data.loader import TrainingView, stated_hz, training_view
+from rplat.data.index import export_withdrawal_problem
+from rplat.data import rights
 from rplat.data.revision import (
     Datasets,
     RevisionRefused,
@@ -85,11 +95,6 @@ CANCELLED_EVENT = "dataset_export_cancelled"
 #: An export that had to be retracted but is still readable at its path (the rename out of place failed).
 RETRACTION_FAILED = "dataset_export_retraction_failed"
 RETRACTING = ".retracting-"
-#: Rights values that mean nobody decided: not exportable.
-UNKNOWN = frozenset({"unknown", "unspecified", "undecided"})
-#: Frame rate tolerance: frames are not resampled, so a recording whose rate is further from the export fps than
-#: this is refused (resampling is a derivation of its own, ADR 0008).
-FPS_TOLERANCE = 0.05
 #: The takeover phases (glossary): a frame is an intervention only when it sits in one. Autonomous frames are not,
 #: whoever drove them, and pause, sync, blend and rewind frames never reach a view.
 TAKEOVER_PHASES = frozenset({"takeover_start", "correcting", "handback"})
@@ -130,26 +135,6 @@ def _versions(ds: Datasets, episode_id: str) -> list[tuple[str, Episode]]:
     return found
 
 
-def _rights_problem(e: Episode, fmt: str) -> str | None:
-    from rplat.data.rights import marks_problem
-
-    marked = marks_problem(e)
-    if marked:
-        return marked
-    r = e.rights
-    lic = r.license
-    if lic is None or not lic.strip() or lic.strip().lower() in UNKNOWN:
-        return f"rights are unknown (license is {lic!r})"
-    for name in ("provenance", "owner", "consent"):
-        v = getattr(r, name)
-        if isinstance(v, str) and v.strip().lower() in UNKNOWN:
-            return f"rights are unknown ({name} is {v!r})"
-    for res in r.restrictions:
-        if res in ("no_export", f"no_export:{fmt}"):
-            return f"rights restrict exports ({res})"
-    return None
-
-
 def _rights_of(e: Episode) -> dict[str, Any]:
     r = e.rights
     return {"license": r.license, "restrictions": sorted(r.restrictions), "allowed_exports": sorted(e.allowed_exports),
@@ -174,9 +159,8 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
     meta store, must allow the format and have known rights: the most restrictive wins. Missing or unknown rights
     (a license that is None, empty or blank included) mean not allowed. A refusal names the captured episode a
     person labels, and the derived id too when it is not that one. The licence check is ``rplat.data.rights``,
-    the one training runs too."""
-    from rplat.data.rights import version_problem
-
+    the one training runs too, and the grant runs the same rights checks on the same copies
+    (``rplat.data.rights.copy_export_checks``)."""
     chain: list[dict[str, Any]] = []
     reason: str | None = None
     who: str | None = None
@@ -190,30 +174,39 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
         if cur in seen:
             continue
         seen.add(cur)
+        # the captured episode is named by ``who`` already: say "its source" only for one in between
+        where = "" if cur == episode_id or cur == root else f" (its source {cur})"
+        withdrawn = export_withdrawal_problem(ds.index, ds.meta, cur, fmt) if reason is None else None
+        if withdrawn:
+            # read from the label rows and the meta store's records alone: a withdrawal holds when the index lost the
+            # episode's own row, and whatever index the export was pointed at
+            who = who or _who(ds, episode_id)
+            reason = f"{who}{where}: {withdrawn}"
         try:
             versions = _versions(ds, cur)
         except KeyError as e:
-            return {"episode_id": episode_id, "format": fmt, "allowed": False, "reason": str(e.args[0]),
+            return {"episode_id": episode_id, "format": fmt, "allowed": False, "reason": reason or str(e.args[0]),
                     "chain": chain}
         chain.append({"episode_id": cur,
                       "allowed_exports": {store: sorted(e.allowed_exports) for store, e in versions},
                       "permissions": {store: _rights_of(e) for store, e in versions}})
-        # the captured episode is named by ``who`` already: say "its source" only for one in between
-        where = "" if cur == episode_id or cur == root else f" (its source {cur})"
         for store, e in versions:
-            undecided = version_problem(ds, store, e) if reason is None else None
-            if undecided:  # the same check training runs (rplat.data.rights), named before allowed exports
+            # every rights check, the one list the grant runs too (rights.export_problem): whether the licence is
+            # decided (the check training runs) named before allowed exports, the copy's own rights after
+            undecided, own = rights.copy_export_checks(ds, store, e, fmt) if reason is None else (None, None)
+            if undecided:
                 who = who or _who(ds, episode_id)
                 reason = f"{who}{where}: {undecided} in the {store}"
             if reason is None and fmt not in e.allowed_exports:
                 who = who or _who(ds, episode_id)
+                how = ("a workspace admin allows one with rplat data allow-export" if store == "index" else
+                       "this copy keeps what was allowed when the latest rplat data revise that holds the episode "
+                       "ran: allow it with rplat data allow-export, then run rplat data revise again")
                 reason = (f"{who}{where} does not allow a {fmt} export in the {store} "
-                          f"(allowed exports: {sorted(e.allowed_exports) or 'none'})")
-            if reason is None:
-                why = _rights_problem(e, fmt)
-                if why:
-                    who = who or _who(ds, episode_id)
-                    reason = f"{who}{where}: {why} in the {store}"
+                          f"(allowed exports: {sorted(e.allowed_exports) or 'none'}; {how})")
+            if reason is None and own:
+                who = who or _who(ds, episode_id)
+                reason = f"{who}{where}: {own} in the {store}"
         todo += sorted({e.derived_from for _, e in versions if e.derived_from is not None})
     return {"episode_id": episode_id, "format": fmt, "allowed": reason is None, "reason": reason, "chain": chain}
 
@@ -328,18 +321,88 @@ def _episode_data(view: TrainingView, ep: Any, task: str, arms: tuple[str, ...],
                        phase, source, step)
 
 
-def _infer_fps(episodes: Sequence[EpisodeData], fps: int | None) -> int:
-    """The export rate: the recorded rate (median step over all episodes), or ``fps`` if it is that rate within
-    the tolerance. Frames are not resampled, so another rate is refused."""
-    dts = [np.diff(e.time_ns) for e in episodes if len(e) > 1]
-    if not dts:
-        raise ExportRefused(["no episode has two trainable frames, so there is no frame rate to export"])
-    rate = 1e9 / float(np.median(np.concatenate(dts)))
-    want = fps or max(1, round(rate))
-    if abs(rate - want) / want > FPS_TOLERANCE:
-        raise ExportRefused([f"the recordings run at {rate:.1f} Hz, not {want} Hz: frames are not resampled on "
-                             "export (that is a derivation of its own, ADR 0008), so pass the recorded rate"])
-    return int(want)
+def _check_fps(fps: Any) -> None:
+    """A rate given by the caller must be a whole number above 0 (``0`` never means "the recorded rate")."""
+    if fps is not None and (isinstance(fps, bool) or not isinstance(fps, (int, np.integer)) or fps < 1):
+        raise ExportRefused([f"export rate {fps!r} is not a whole number of frames per second above 0"])
+
+
+@dataclass(frozen=True)
+class RecordedRate:
+    """What an episode says about its rate: the rates its arms' control-step streams state (``nominal_hz``), the
+    arms that state none, and how many control steps its window holds."""
+
+    episode_id: str
+    stated: tuple[float, ...]
+    unstated: tuple[str, ...]
+    steps: int = 0
+
+
+def recorded_rate(ep: Any, tracks: Any, start_ns: int, end_ns: int) -> RecordedRate:
+    """``ep``'s rate facts from its session's tracks (the arms the episode holds, as ``FrameSource.arrays`` reads
+    them), read while the pinned tracks are at hand."""
+    stated: set[float] = set()
+    unstated: list[str] = []
+    steps = 0
+    for role, arm in sorted(tracks.arms.items()):
+        if ep.arms and role not in ep.arms:
+            continue
+        lo, hi = arm.window(start_ns, end_ns)
+        steps = max(steps, hi - lo)
+        hz = stated_hz(arm.nominal_hz)
+        if hz is None:
+            unstated.append(role)
+            continue
+        stated.add(hz)
+    return RecordedRate(ep.id, tuple(sorted(stated)), tuple(unstated), steps)
+
+
+def export_rate(rates: Sequence[RecordedRate], fps: int | None) -> float | None:
+    """The export rate: ``fps`` when given, else the rate the most control steps of the revision state (ties: the
+    higher). None when no episode states one rate. It is exact: an episode stated at any other rate is not the
+    export's, however near."""
+    if fps is not None:
+        return float(fps)
+    held: dict[float, int] = {}
+    for r in rates:
+        if not r.unstated and len(r.stated) == 1:
+            held[r.stated[0]] = held.get(r.stated[0], 0) + r.steps
+    return max(held, key=lambda h: (held[h], h)) if held else None
+
+
+def rate_problems(ds: Datasets, rates: Sequence[RecordedRate], want: float | None, *, declared: bool) -> list[str]:
+    """Every episode not recorded at exactly the export rate ``want``, by name with both rates. An episode's recorded
+    rate is what its control-step streams state (every arm states one and they agree). Frames are not resampled, so
+    an episode at another rate cannot be one of the export's: at a higher export rate every one of its steps is a gap
+    and it would be cut into one-frame episodes. An export rate is a whole number of frames per second. ``declared``:
+    ``want`` came from ``--fps``."""
+    out: list[str] = []
+    seen: dict[float, int] = {}
+    how = "given by --fps" if declared else "the rate most of the revision's control steps state"
+    whole = want is not None and float(want).is_integer()
+    for r in rates:
+        who = _who(ds, r.episode_id)
+        if r.unstated:
+            out.append(f"{who}: arm {r.unstated[0]} states no recording rate (its control steps have no nominal_hz), "
+                       "so whether it was recorded at the export rate cannot be told")
+            continue
+        if len(r.stated) != 1:
+            out.append(f"{who}: its arms state different rates ({', '.join(f'{h:g} Hz' for h in r.stated)})"
+                       if r.stated else f"{who} has no arm to read a recording rate from")
+            continue
+        hz = r.stated[0]
+        seen[hz] = seen.get(hz, 0) + 1
+        if not whole:
+            out.append(f"{who} was recorded at {hz:g} Hz, and an export rate is a whole number of frames per second")
+        elif hz != want:
+            out.append(f"{who} was recorded at {hz:g} Hz, the export rate is {int(want)} Hz ({how})")
+    if out and len(seen) > 1:
+        mix = "; ".join(f"{h:g} Hz: {n} episode{'s' if n != 1 else ''}" for h, n in sorted(seen.items()))
+        out.insert(0, f"revision mixes recording rates ({mix}) and an export has one rate")
+    if out:
+        out.append("frames are not resampled on export (a derivation of its own, ADR 0008): derive a revision whose "
+                   "episodes were all recorded at one rate, and export it at that rate")
+    return out
 
 
 def _drift_cause(piece: EpisodeData, fps: int, declared: bool) -> str:
@@ -349,7 +412,7 @@ def _drift_cause(piece: EpisodeData, fps: int, declared: bool) -> str:
     mean = float(piece.time_ns[-1] - piece.time_ns[0]) / n
     rate = 1e9 / mean
     slip = abs(mean - period)  # ns gained or lost per frame
-    said = f"declared {fps} Hz" if declared else f"exported at {fps} Hz (the nearest whole rate)"
+    said = f"declared {fps} Hz" if declared else f"exported at {fps} Hz (its stated rate)"
     if slip * n > period / 2:  # the rate alone accounts for most of a period over the piece
         after = max(1, int(period // slip))
         return (f"recorded at {rate:.3f} Hz, {said}, it drifts one period after {after} frames. Way out: derive a "
@@ -393,6 +456,7 @@ def gather(ds: Datasets, revision: DatasetRevision, fmt: str, *, fps: int | None
            on_episode: Callable[[str], None] | None = None) -> ExportData:
     """Read the revision's train view into arrays. Everything is checked first and again as it is read; any
     refusal is an ``ExportRefused`` for the whole job."""
+    _check_fps(fps)
     ds.refresh()
     try:
         view = training_view(ds, revision)  # check_revision runs here, always
@@ -408,8 +472,10 @@ def gather(ds: Datasets, revision: DatasetRevision, fmt: str, *, fps: int | None
     names: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
     spaces: dict[str, str] = {}
     arms: tuple[str, ...] | None = None
+    rates: list[RecordedRate] = []
     for ep in view.episodes:  # the column layout, from the pinned raw files the view already hashed
         tr = view.source.tracks(ep.session_id)
+        rates.append(recorded_rate(ep, tr, *view.source.window(ep)))
         these = tuple(sorted(r for r in tr.arms if not ep.arms or r in ep.arms))
         if not these:
             raise ExportRefused([f"episode {ep.id} has no arm to export"])
@@ -435,7 +501,14 @@ def gather(ds: Datasets, revision: DatasetRevision, fmt: str, *, fps: int | None
         if on_episode:
             on_episode(ep.id)
         whole.append(_episode_data(view, ep, task, arms, names))
-    rate = _infer_fps(whole, fps)
+    want = export_rate(rates, fps)
+    problems = rate_problems(ds, rates, want, declared=fps is not None)
+    if problems:  # one exact stated rate per export: else an episode is cut at every step (CHI-1014)
+        raise ExportRefused(problems)
+    if not any(len(e) > 1 for e in whole):
+        raise ExportRefused(["no episode has two trainable frames, so there is no frame rate to export"])
+    assert want is not None
+    rate = int(want)
     gaps: list[dict[str, Any]] = []
     data = [piece for e in whole for piece in split_at_gaps(e, rate, gaps, _who(ds, e.episode_id),
                                                             declared=fps is not None)]

@@ -6,11 +6,16 @@ owns chunk boundaries, so a chunk that reaches the disk always carries the write
 ``SessionReader`` reads a file back as dicts and schema records. ``recover_unsealed`` makes a sealed copy of a file a
 crash left without a footer; the original is never touched.
 
-The station drives the writer from several threads, so every call takes one lock.
+The station drives the writer from several threads, so every call takes one lock. Each write call also holds a
+stop signal (Ctrl-C, SIGTERM) until it is done (``rplat.stop_signals``): the stop latch is set at once, from the
+handler, and only the interrupt waits, so it lands between writes, never inside one. A write that fails or is
+interrupted anyway marks the recording's ``problem``; a recording with a problem is never marked whole
+(``recording_complete``), and once it is marked whole the writer takes no more data.
 """
 from __future__ import annotations
 
 import bisect
+import contextlib
 import hashlib
 import json
 import os
@@ -18,6 +23,7 @@ import secrets
 import stat
 import threading
 import time
+import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -25,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 import rplat
+from rplat import stop_signals
 from rplat.adapters.mcap_io import FileWriter, RawFile
 from rplat.data import msgs
 from rplat.schema import Derivation, Frame, derived_id
@@ -44,6 +51,8 @@ RESERVED_EVENTS = frozenset({"episode_commit", "late_sample_dropped"})  # writte
 META = "rplat.session"
 META_END = "rplat.session.end"
 META_RECOVERY = "rplat.recovery"  # in a recovered file: which session and which original bytes it came from
+#: the file's own word that its recording is whole: written last, by ``SessionWriter.mark_whole`` only
+WHOLE = "recording_complete"
 
 KIND_SCHEMA = {
     "joint_states": msgs.JOINT_STATE, "action_commanded": msgs.JOINT_STATE, "action_applied": msgs.JOINT_STATE,
@@ -88,6 +97,11 @@ class SealedError(SessionError):
 
 class EpisodeError(SessionError):
     """An episode call out of order: the station starts the next episode only after the last one is committed."""
+
+
+class MarkedWhole(SessionError):
+    """The recording was marked whole (``recording_complete``): it takes no more data. The write is refused and
+    listed in ``SessionWriter.refused``; the file stays whole."""
 
 
 def sha256_file(path: Path) -> str:
@@ -186,26 +200,46 @@ class SessionWriter:
         self._pending: _Pending | None = None
         self._committed: list[tuple[int, int, str]] = []  # start, end, id of committed episodes, in order
         self._closed = False
+        self._end_written = False  # the session end metadata is written once, even if close() runs twice
+        #: the first write that failed or was interrupted (any exception, Ctrl-C included), or None. Set by the
+        #: writer itself (and by ``mark_problem``): never only in an event that may not reach the file
+        self.problem: str | None = None
+        #: ``recording_complete`` is written: every write after it is refused (``MarkedWhole``)
+        self.whole = False
+        #: the writes refused because the recording was already marked whole, in order
+        self.refused: list[str] = []
+        self.read_only = False  # set by close(): the sealed file was made read-only
+        #: a file step the library may have left half done (a chunk close, a sync, the footer) failed: nothing more
+        #: goes through the library, so it can never write a chunk twice or a footer over a half one
+        self._file_broken: str | None = None
+        #: why ``close`` left the file unsealed (a recording with a problem is never sealed), or None
+        self.left_unsealed: str | None = None
         self.meta = meta
         if not meta.started_at_ns:
             meta.started_at_ns = self._clock()
         if self.path.exists():
             raise SessionError(f"{self.path} exists: a session file is written once, recover or read it instead")
         self._fw = FileWriter(self.path, profile="rplat")
-        self._fw.metadata(META, meta.to_record())  # outside chunks, right after the header: survives any crash
-        for name, rec in (markers or {}).items():
-            self._fw.metadata(name, dict(rec))
-        self._fw.sync()
-        for kind, topic in (("events", EVENTS), ("commits", COMMITS), ("write_times", WRITE_TIMES)):
-            self.add_stream(topic, kind=kind)
+        try:  # a constructor that fails removes the file it created (Ctrl-C included): no session half made
+            self._fw.metadata(META, meta.to_record())  # outside chunks, right after the header: survives any crash
+            for name, rec in (markers or {}).items():
+                self._fw.metadata(name, dict(rec))
+            self._fw.sync()
+            for kind, topic in (("events", EVENTS), ("commits", COMMITS), ("write_times", WRITE_TIMES)):
+                self.add_stream(topic, kind=kind)
+        except BaseException:
+            try:
+                self._fw.abandon()
+            finally:
+                self.path.unlink(missing_ok=True)
+            raise
 
     # ---------------------------------------------------------------- streams
 
     def add_stream(self, topic: str, *, kind: str, role: str | None = None, names: Sequence[str] = (),
                    nominal_hz: float | None = None, sensor: bool = False, frame_id: str = "") -> None:
         """Register a topic. ``sensor`` streams (joint states, cameras) gate episode commits."""
-        with self._lock:
-            self._check_open()
+        with self._writing(f"add_stream {topic}"):
             if topic in self._streams:
                 raise SessionError(f"topic {topic} is already registered")
             schema = msgs.schema(KIND_SCHEMA[kind])
@@ -239,36 +273,81 @@ class SessionWriter:
     def _check_open(self) -> None:
         if self._closed:
             raise SealedError(f"{self.path} is sealed: a session file takes no more writes")
+        if self._file_broken is not None:  # the library may have half a chunk out: it is never asked again
+            raise SessionError(f"{self.path}: a file step failed ({self._file_broken}); no more writes")
+
+    @contextlib.contextmanager
+    def _writing(self, what: str) -> Iterator[None]:
+        """One write call: under the lock, with a Ctrl-C held until it is done (so it lands between writes, never
+        inside one), on an open file that is not yet marked whole. A write after the marker is refused and listed."""
+        with self._lock, stop_signals.held():
+            self._check_open()
+            if self.whole:
+                self.refuse(what)
+                raise MarkedWhole(f"{self.path}: the recording is marked whole, {what} is refused")
+            yield
+
+    def refuse(self, what: str) -> None:
+        """List a write refused because the recording is already marked whole (the run reports the list)."""
+        with self._lock:
+            self.refused.append(what)
+
+    @contextlib.contextmanager
+    def _io(self, what: str) -> Iterator[None]:
+        """A step that touches the file: whatever it raises (any exception, Ctrl-C included) marks the problem."""
+        try:
+            yield
+        except BaseException as e:
+            self.mark_problem(f"{what}: {type(e).__name__}: {e}")
+            raise
+
+    def mark_problem(self, why: str) -> None:
+        """Mark the recording as having a problem (the first one is kept): it is never marked whole, and ``close``
+        adds no more data to it. The loop's guard calls it for a write that failed outside the writer."""
+        with self._lock:
+            if self.problem is None:
+                self.problem = why
+
+    def _file_step(self, what: str, fn: Callable[[], None]) -> None:
+        """A library step that writes to the file (a chunk close, a sync). One that fails may have left part of
+        its bytes behind, so the library is never asked to write again (``close`` leaves the file unsealed)."""
+        try:
+            fn()
+        except BaseException as e:
+            self._file_broken = self._file_broken or f"{what}: {type(e).__name__}: {e}"
+            raise
 
     def _put(self, topic: str, log_time: int, msg: dict, publish: int | None = None) -> int:
         st = self._streams.get(topic)
         if st is None:
             raise SessionError(f"topic {topic} is not registered")
         data = st.schema.encode(msg)
-        seq = st.seq
-        st.seq += 1
-        now = self._clock()
-        self._fw.add(st.channel, log_time, log_time if publish is None else publish, seq, data)
-        if topic != WRITE_TIMES:
-            if not self._chunk:
-                self._chunk_opened = now
-            self._chunk.append((topic, log_time, seq, now))
-            self._chunk_size += len(data) + 32
+        with self._io(f"writing {topic}"):
+            seq = st.seq
+            st.seq += 1
+            now = self._clock()
+            self._fw.add(st.channel, log_time, log_time if publish is None else publish, seq, data)
+            if topic != WRITE_TIMES:
+                if not self._chunk:
+                    self._chunk_opened = now
+                self._chunk.append((topic, log_time, seq, now))
+                self._chunk_size += len(data) + 32
         return seq
 
     def _flush_chunk(self) -> None:
         """Close the chunk: its ``WriteTimes`` record goes in first, so the chunk holds its own write times."""
         if not self._chunk:
             return
-        now = self._clock()
-        topics = sorted({t for t, *_ in self._chunk})
-        index = {t: i for i, t in enumerate(topics)}
-        rec = {"header": msgs.header(now), "topics": topics, "topic_index": [index[t] for t, *_ in self._chunk],
-               "log_time": [m[1] for m in self._chunk], "sequence": [m[2] for m in self._chunk],
-               "write_time": [m[3] for m in self._chunk]}
-        self._put(WRITE_TIMES, now, rec)
-        self._fw.close_chunk()
-        self._chunk, self._chunk_size = [], 0
+        with self._io("closing a chunk"):
+            now = self._clock()
+            topics = sorted({t for t, *_ in self._chunk})
+            index = {t: i for i, t in enumerate(topics)}
+            rec = {"header": msgs.header(now), "topics": topics, "topic_index": [index[t] for t, *_ in self._chunk],
+                   "log_time": [m[1] for m in self._chunk], "sequence": [m[2] for m in self._chunk],
+                   "write_time": [m[3] for m in self._chunk]}
+            self._put(WRITE_TIMES, now, rec)
+            self._file_step("closing a chunk", self._fw.close_chunk)
+            self._chunk, self._chunk_size = [], 0  # only once the chunk is in the file
 
     def _after_write(self) -> None:
         self._poll()
@@ -278,15 +357,15 @@ class SessionWriter:
 
     def poll(self) -> None:
         """Let time pass: close an old chunk and commit an episode that waited long enough."""
-        with self._lock:
-            if not self._closed:
+        with self._lock, stop_signals.held():
+            # once marked whole nothing is pending and no chunk is open; once a file step failed nothing is written
+            if not self._closed and not self.whole and self._file_broken is None:
                 self._after_write()
 
     # ---------------------------------------------------------------- sensor streams
 
     def _sensor(self, topic: str, t_ns: int, msg: dict, receive_ns: int | None) -> int:
-        with self._lock:
-            self._check_open()
+        with self._writing(topic):
             seq = self._put(topic, t_ns, msg, max(t_ns, self._clock() if receive_ns is None else receive_ns))
             st = self._streams[topic]
             st.latest = max(st.latest, t_ns)
@@ -335,8 +414,7 @@ class SessionWriter:
     def _action(self, topic: str, role: str, t_ns: int, values, space: str) -> int:
         if space not in ("joint_position", "joint_velocity"):
             raise SessionError("action topics take a joint_position or joint_velocity command")
-        with self._lock:
-            self._check_open()
+        with self._writing(topic):
             pos, vel = (values, ()) if space == "joint_position" else ((), values)
             seq = self._put(topic, t_ns, self._joint_msg(topic, t_ns, role, pos, vel))
             self._after_write()
@@ -349,8 +427,7 @@ class SessionWriter:
                "takeover_phase": takeover_phase, "policy_call_id": policy_call_id,
                "chunk_offset": -1 if chunk_offset is None else chunk_offset, "flags": list(flags),
                "applied_time": msgs.stamp(applied_time_ns or 0)}
-        with self._lock:
-            self._check_open()
+        with self._writing(control_topic(role)):
             seq = self._put(control_topic(role), t_ns, msg)
             self._after_write()
             return seq
@@ -365,8 +442,7 @@ class SessionWriter:
                "request_time": msgs.stamp(request_ns), "response_time": msgs.stamp(response_ns),
                "obs_topics": [o[0] for o in observations], "obs_log_time": [o[1] for o in observations],
                "obs_sequence": [o[2] for o in observations]}
-        with self._lock:
-            self._check_open()
+        with self._writing(CHUNK):
             seq = self._put(CHUNK, response_ns, msg)
             self._after_write()
             return seq
@@ -375,8 +451,7 @@ class SessionWriter:
                          dt: float, data: Sequence[float], obs_capture_ns: int) -> int:
         msg = {"header": msgs.header(obs_capture_ns), "policy_call_id": policy_call_id, "names": list(names),
                "horizon": horizon, "dt": dt, "data": [float(x) for x in data]}
-        with self._lock:
-            self._check_open()
+        with self._writing(PREDICTED_STATES):
             seq = self._put(PREDICTED_STATES, response_ns, msg)
             self._after_write()
             return seq
@@ -385,8 +460,7 @@ class SessionWriter:
                         image: bytes, obs_capture_ns: int, format: str = "jpeg") -> int:
         msg = {"header": msgs.header(obs_capture_ns, role), "policy_call_id": policy_call_id, "offset": offset,
                "dt": dt, "format": format, "data": image}
-        with self._lock:
-            self._check_open()
+        with self._writing(predicted_image_topic(role)):
             seq = self._put(predicted_image_topic(role), response_ns, msg)
             self._after_write()
             return seq
@@ -400,11 +474,13 @@ class SessionWriter:
 
     def event(self, type_: str, data: Mapping[str, Any] | None = None, *, episode_id: str | None = None,
               t_ns: int | None = None) -> int:
-        """A station event on ``/session/events`` (clock_sync, policy_load, takeover_start, stop_latch, ...)."""
+        """A station event on ``/session/events`` (clock_sync, policy_load, takeover_start, stop_latch, ...).
+        ``recording_complete`` (``WHOLE``) is written the one way it may be: ``mark_whole``."""
         if type_ in RESERVED_EVENTS or type_ in ("episode_start", "episode_end"):
             raise SessionError(f"{type_} is written by its own method, never as a plain event")
-        with self._lock:
-            self._check_open()
+        if type_ == WHOLE:
+            return self.mark_whole(data, t_ns=t_ns)
+        with self._writing(f"event {type_}"):
             seq = self._event(EVENTS, type_, data or {}, episode_id, self._clock() if t_ns is None else t_ns)
             self._after_write()
             return seq
@@ -415,8 +491,7 @@ class SessionWriter:
                       planner_config_id: str | None = None, initial_condition: Mapping[str, Any] | None = None,
                       provenance: str | None = None, license: str | None = None, owner: str | None = None,
                       consent: str | None = None, restrictions: Sequence[str] | None = None) -> int:
-        with self._lock:
-            self._check_open()
+        with self._writing("episode_start"):
             self._poll()
             if self._pending is not None:
                 raise EpisodeError(f"episode {self._pending.episode_id} is not committed yet: wait for it (poll) "
@@ -432,23 +507,28 @@ class SessionWriter:
             for key, val in (("provenance", provenance), ("license", license), ("owner", owner), ("consent", consent)):
                 if val is not None:
                     data[key] = val
-            if restrictions is not None:
-                data["restrictions"] = list(restrictions)
+            if restrictions is not None:  # in the form rplat writes them (CHI-1030); anything odd left for the index
+                from rplat.data.rights import normal_restriction
+
+                data["restrictions"] = [(normal_restriction(x) or x) if isinstance(x, str) else x for x in restrictions]
             seq = self._event(EVENTS, "episode_start", data, episode_id, t)
             self._episode = (episode_id, t)
             self._after_write()
             return seq
 
-    def end_episode(self, reason: str = "finished", *, t_ns: int | None = None) -> int:
+    def end_episode(self, reason: str = "finished", *, t_ns: int | None = None,
+                    extra: Mapping[str, Any] | None = None) -> int:
         """Write ``episode_end``. The episode is not complete until its commit: that follows once every sensor
-        stream delivers a sample captured after the end, or after ``commit_wait_s``."""
-        with self._lock:
-            self._check_open()
+        stream delivers a sample captured after the end, or after ``commit_wait_s``. ``extra`` adds fields to the
+        event's data (``outcome_evidence``), never replacing ``episode_id`` or ``reason``."""
+        with self._writing("episode_end"):
             if self._episode is None:
                 raise EpisodeError("no episode is open")
             ep, start = self._episode
             t = self._clock() if t_ns is None else t_ns
-            seq = self._event(EVENTS, "episode_end", {"episode_id": ep, "reason": reason}, ep, t)
+            if extra and {"episode_id", "reason"} & set(extra):
+                raise ValueError("extra may not replace episode_id or reason")
+            seq = self._event(EVENTS, "episode_end", {**(extra or {}), "episode_id": ep, "reason": reason}, ep, t)
             self._episode = None
             self._pending = _Pending(ep, start, t, self._clock())
             self._after_write()
@@ -475,31 +555,107 @@ class SessionWriter:
                                 "last_sequence": last, "late_streams": late}
         if session_end:
             data["session_end"] = True  # the session closed: streams that had not caught up is no fault
-        self._pending = None
-        self._write_commit_record("episode_commit", p.episode_id, data)
-        self._committed.append((p.start, p.end, p.episode_id))
-        self._flush_chunk()  # the commit is the last message before WriteTimes
-        self._fw.sync()
+        with self._io(f"committing episode {p.episode_id}"):
+            self._write_commit_record("episode_commit", p.episode_id, data)
+            self._flush_chunk()  # the commit is the last message before WriteTimes
+            self._file_step("syncing a commit", self._fw.sync)
+            # done only once durable: the record written, its chunk closed and synced. A commit that fails at any
+            # step stays pending (and the recording has a problem, so nothing commits it again)
+            self._pending = None
+            self._committed.append((p.start, p.end, p.episode_id))
 
     def _write_commit_record(self, type_: str, episode_id: str, data: Mapping[str, Any]) -> int:
         return self._event(COMMITS, type_, data, episode_id, self._clock())
 
-    # ---------------------------------------------------------------- seal
+    # ---------------------------------------------------------------- whole and seal
 
-    def close(self) -> None:
-        """Commit what is pending, write the footer and fsync. The file is read-only from here on."""
-        with self._lock:
-            if self._closed:
-                return
+    def mark_whole(self, data: Mapping[str, Any] | None = None, *, t_ns: int | None = None) -> int:
+        """Write ``recording_complete`` (``WHOLE``): the file's word that its recording is whole. Refused when any
+        write failed or was interrupted (``problem``). An episode still open is ended (aborted) and every episode
+        is committed first, then the writer closes to data, then the marker is written, its chunk closed and
+        synced. From here every data write is refused (``MarkedWhole``) and listed in ``refused``. A failure while
+        writing the marker is a problem too: such a file is never sealed (``close``)."""
+        with self._lock, stop_signals.held():
+            self._check_open()
+            if self.whole:
+                raise MarkedWhole(f"{self.path}: the recording is already marked whole")
+            if self.problem is not None:
+                raise SessionError(f"{self.path}: not marking the recording whole, a write failed: {self.problem}")
             if self._episode is not None:
                 self.end_episode("aborted")
             if self._pending is not None:
                 self._commit(self._pending, session_end=True)
-            self._flush_chunk()
-            self._fw.metadata(META_END, {"ended_at_ns": str(self._clock())})
-            self._fw.finish()
+            self.whole = True  # closed to data first, then the marker
+            with self._io(f"writing {WHOLE}"):
+                seq = self._event(EVENTS, WHOLE, dict(data or {}), None, self._clock() if t_ns is None else t_ns)
+                self._flush_chunk()
+                self._file_step("syncing the marker", self._fw.sync)
+            return seq
+
+    def close(self) -> None:
+        """Commit what is pending, write the footer and fsync. The file is read-only from here on. Safe to call
+        again after one that was interrupted: each step that finished is not done twice, and a stop signal that
+        comes while it runs latches at once and is raised once it is done.
+
+        A recording with a problem is never sealed: it gets no more data (no episode end, no commit), its chunk in
+        progress is closed so every sample written so far reaches the disk (unless a file step failed, when the
+        library is not asked again), and the file is closed with no footer, for ``recover_unsealed``.
+        ``left_unsealed`` says why. One whose problem came while its marker was being written raises
+        ``SessionError`` as well. A footer that fails part way is a problem too: the file is left unsealed the same
+        way. A seal that failed before the footer was started, or in its sync, is safe to retry."""
+        with self._lock, stop_signals.held():
+            if self._closed:
+                return
+            if self.problem is None:
+                try:
+                    if self._episode is not None:
+                        self.end_episode("aborted")
+                    if self._pending is not None:
+                        self._commit(self._pending, session_end=True)
+                    self._flush_chunk()
+                except BaseException:
+                    self._leave_unsealed()  # the step that failed set the problem: no footer
+                    raise
+            if self.problem is None and self._file_broken is None:
+                try:
+                    # the seal (session end record, footer) is no recording write: the data is whole and synced
+                    # before it. One that fails leaves the file unsealed and never indexed
+                    if not self._end_written:
+                        self._fw.metadata(META_END, {"ended_at_ns": str(self._clock())})
+                        self._end_written = True
+                    self._fw.finish()
+                except BaseException as e:
+                    if self._fw.footer_failed:  # half a footer may be in the file: never sealed, never retried
+                        self._file_broken = f"sealing: {type(e).__name__}: {e}"
+                        self.mark_problem(self._file_broken)
+                        self._leave_unsealed()
+                    raise  # otherwise nothing of the footer is written yet, or only its sync failed: a retry is safe
+                self._closed = True
+                try:
+                    os.chmod(self.path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+                except OSError as e:  # finish() sealed it: a file left writable is a warning, never a seal failure
+                    self.read_only = False
+                    warnings.warn(f"{self.path} is sealed but could not be made read-only: {type(e).__name__}: {e}",
+                                  stacklevel=2)
+                else:
+                    self.read_only = True
+                return
+            self._leave_unsealed()
+            if self.whole:
+                raise SessionError(f"{self.path}: not sealing, writing the recording_complete marker failed: "
+                                   f"{self.problem}")
+
+    def _leave_unsealed(self) -> None:
+        """Close the file with no footer, after its chunk in progress if the library can still write it."""
+        try:
+            if self._file_broken is None and self._chunk:
+                with contextlib.suppress(Exception):  # it failed: the problem is set, what reached the disk stays
+                    with self._io("closing the last chunk of an unsealed file"):
+                        self._flush_chunk()
+        finally:
+            self._fw.leave_unsealed()
             self._closed = True
-        os.chmod(self.path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+            self.left_unsealed = f"a write failed, left unsealed for recover_unsealed: {self.problem}"
 
     def abandon(self) -> None:
         """Drop the file handle without a footer, as a crash would. The file stays unsealed."""

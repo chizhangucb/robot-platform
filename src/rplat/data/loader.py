@@ -19,6 +19,7 @@ given) stats that are fresh. It is the gate between a revision and a trainer.
 """
 from __future__ import annotations
 
+import math
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -59,6 +60,15 @@ class TrainFrame:
     applied: tuple[float, ...] | None = None  # the action System 0 passed on; None when the step has none
 
 
+def stated_hz(value: Any) -> float | None:
+    """A control-step stream's stated rate (``nominal_hz``) as a float, exact, or None when it is missing, not a
+    number, not finite or not above 0 (CHI-1014: an episode's rate is what it states, never measured)."""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        return None
+    hz = float(value)
+    return hz if math.isfinite(hz) and hz > 0 else None
+
+
 @dataclass(frozen=True)
 class ArmTrack:
     """One arm of one session as arrays, one row per control step in time order."""
@@ -76,6 +86,7 @@ class ArmTrack:
     skipped: int = 0  # control steps with no commanded action at their stamp
     applied: np.ndarray | None = None  # float64 (n, a): the applied action, NaN where the step has none
     applied_space: str = "joint_position"  # what the applied action's values are (ADR 0008)
+    nominal_hz: float | None = None  # the rate the control-step stream states; None when it states none
 
     def window(self, start_ns: int, end_ns: int) -> tuple[int, int]:
         """Row range of the steps stamped inside [start, end]."""
@@ -99,7 +110,7 @@ class SessionTracks:
     arms: Mapping[str, ArmTrack]
 
 
-def _after_commit(reader: SessionReader) -> Callable[[str, int, int], bool]:
+def after_commit(reader: SessionReader) -> Callable[[str, int, int], bool]:
     """Whether a message is from inside a committed episode's time range but came after its commit (a ``sequence``
     above the commit's last one for its topic). ADR 0007 drops such a sample from the episode; it never trains,
     even when an exception lets the gate's timestamp check through."""
@@ -123,7 +134,8 @@ def read_tracks(path: str | Path) -> SessionTracks:
     infos = reader.streams()
     roles = sorted({s.role for s in infos if s.kind == "control_step" and s.role})
     names = {(s.kind, s.role): s.names for s in infos}
-    late = _after_commit(reader)
+    hz = {s.role: s.nominal_hz for s in infos if s.kind == "control_step"}
+    late = after_commit(reader)
     arms: dict[str, ArmTrack] = {}
     for r in roles:
         jt, jv = [], []
@@ -183,7 +195,7 @@ def read_tracks(path: str | Path) -> SessionTracks:
             action=np.array([x[2] for x in rows], dtype=np.float64).reshape(len(rows), n_a), state=state,
             phase=tuple(x[3] for x in rows), source=tuple(x[4] for x in rows),
             stop_latch=np.array([x[5] for x in rows], dtype=bool), skipped=skipped, applied=applied,
-            applied_space=app_space)
+            applied_space=app_space, nominal_hz=hz.get(r))
     return SessionTracks(reader.meta.session_id, arms)
 
 
@@ -443,6 +455,7 @@ class AuditReport:
     episodes: int = 0
     frames: int = 0
     dropped_frames: int = 0  # in the train windows but never trainable
+    exports: list[dict[str, Any]] = field(default_factory=list)  # export grants and withdrawals: a record, no finding
 
     @property
     def ok(self) -> bool:
@@ -452,13 +465,16 @@ class AuditReport:
         return {"revision_id": self.revision_id, "ok": self.ok, "episodes": self.episodes, "frames": self.frames,
                 "dropped_frames": self.dropped_frames,
                 "findings": [{"check": f.check, "message": f.message, "episode_id": f.episode_id}
-                             for f in self.findings]}
+                             for f in self.findings],
+                "exports": list(self.exports)}
 
     def render(self) -> str:
+        from rplat.data.revision import render_exports
+
         head = (f"revision {self.revision_id}: audit {'pass' if self.ok else 'FAIL'} "
                 f"({self.episodes} episodes, {self.frames} frames, {self.dropped_frames} never train)")
         return "\n".join([head, *(f"  {f.check}: {f.message}" + (f" [{f.episode_id}]" if f.episode_id else "")
-                                  for f in self.findings)])
+                                  for f in self.findings), *render_exports(self.exports)])
 
 
 def audit_view(ds: "Datasets", revision: "DatasetRevision", *, stats: "NormStats | None" = None,
@@ -468,7 +484,9 @@ def audit_view(ds: "Datasets", revision: "DatasetRevision", *, stats: "NormStats
     one ``revision`` finding."""
     from rplat.data.revision import RevisionRefused, check_revision, root_of, train_episode_ids
 
-    rep = AuditReport(revision.id)
+    from rplat.data.revision import export_permissions
+
+    rep = AuditReport(revision.id, exports=export_permissions(ds, revision))
     try:
         check_revision(ds, revision)
     except RevisionRefused as e:

@@ -174,12 +174,94 @@ def register(app: typer.Typer) -> None:
              f"licence {licence.strip()} recorded for {len(done)} episode(s) by {by}"
              + (" (the local owner)" if local else ""))
 
+    @grp.command("allow-export")
+    def allow_export_cmd(ctx: typer.Context,
+                         targets: list[str] = typer.Argument(..., help="Session ids (ses_...) for all their "
+                                                             "episodes, or episode ids (ep_...)."),
+                         fmt: str = typer.Argument(..., metavar="FORMAT", help="The export format: lerobot, gr00t "
+                                                   "or rlds."),
+                         withdraw: bool = typer.Option(False, "--withdraw", help="Take the permission back. The "
+                                                       "grant stays in the history; the next export is refused."),
+                         as_json: bool = JsonOption,
+                         index: Path | None = typer.Option(None, "--index", help="Index directory (default: "
+                                                           "<home>/index).")) -> None:
+        """Allow episodes to be exported as FORMAT, or with --withdraw take that back. Decided like a licence
+        (ADR 0016): only an Admin of the episode's workspace, signed in, or with nobody signed in on a plain local
+        home its local owner, in the local workspace only. Who and when is recorded and shows in `rplat data audit`
+        and `rplat data lineage`. A grant is refused when the export would refuse the episode's rights (a missing
+        or unknown licence, no_export or no_export:FORMAT) on any copy it reads, the meta store's copy included:
+        when that copy is older than a licence decision, run `rplat data revise` again first. All or nothing. A revision reads the meta store's one
+        copy of each episode, written by the latest `rplat data revise` that holds it: a revision whose copy was
+        written before a grant exports once `rplat data revise` runs again with those episodes (the command names
+        such revisions). A withdrawal refuses the next export of every revision. Exit 1 when refused (the reason
+        is named), 2 on a bad input."""
+        from rplat.data.export import FORMATS
+        from rplat.data.index import RightsRefused
+
+        if fmt not in FORMATS:
+            raise typer.BadParameter(f"unknown export format {fmt!r}, expected one of {list(FORMATS)}",
+                                     param_hint="FORMAT")
+        try:
+            idx, meta, eps, member = _decision_target(targets, index)
+            _check_decider(meta, eps, member)  # who decides is checked for every workspace before anything else
+            by, done = idx.decide_export([t for t in dict.fromkeys(targets) if t.startswith("ep_")], fmt,
+                                         allow=not withdraw, member_id=member, meta=meta,
+                                         session_ids=[t for t in dict.fromkeys(targets) if t.startswith("ses_")])
+        except (_Refused, RightsRefused) as e:
+            typer.echo(f"refused: {e}", err=True)
+            raise typer.Exit(1) from None
+        except KeyError as e:
+            typer.echo(f"error: {e.args[0]}", err=True)
+            raise typer.Exit(2) from None
+        from rplat.api.local_owner import LOCAL_SUBJECT_PREFIX
+        from rplat.schema import Member
+
+        rec = meta.try_get(Member, by)
+        local = rec is not None and (rec.login_subject or "").startswith(LOCAL_SUBJECT_PREFIX)
+        action = "withdrawn" if withdraw else "allowed"
+        stale, revs = ([], []) if withdraw else _held_without(meta, {e.workspace_id for e in eps}, done, fmt)
+        emit({"format": fmt, "action": action, "member_id": by, "local_owner": local, "episodes": done,
+              "revise_again": stale, "revisions": revs}, wants_json(ctx, as_json),
+             f"{fmt} export {action} for {len(done)} episode(s) by {by}" + (" (the local owner)" if local else "")
+             + (f"\n{len(stale)} episode(s) are in revision(s) {', '.join(revs)} through a meta store copy written "
+                f"before this grant, without {fmt}: exporting those stays refused until `rplat data revise` runs "
+                "again with these episodes. Revisions share one copy per episode, so once it is rewritten the "
+                "older revisions export too" if stale else ""))
+
     _register_datasets(grp)
     app.add_typer(grp, name="data")
 
 
 class _Refused(Exception):
     pass
+
+
+def _held_without(meta, workspaces, granted, fmt) -> tuple[list[str], list[str]]:
+    """``(episodes, revisions)``: the granted episodes some revision holds through a meta store copy (the episode's
+    own or one derived from it) that does not list ``fmt``, and those revisions. The meta store keeps one copy per
+    episode, written by the latest revise that holds it; a copy no revision holds (a capture's) is no revision."""
+    from rplat.schema import DatasetRevision, Episode
+
+    want, eps, revs = set(granted), set(), []
+    for ws in sorted(workspaces):
+        for rev in sorted(meta.find(DatasetRevision, workspace_id=ws), key=lambda r: r.id):
+            hit = False
+            for eid in rev.episode_ids:
+                chain, cur, seen = [], eid, set()
+                while cur is not None and cur not in seen:  # down the copies to the captured episode
+                    seen.add(cur)
+                    c = meta.try_get(Episode, cur)
+                    if c is None:
+                        break
+                    chain.append(c)
+                    cur = c.derived_from
+                mine = want & {c.id for c in chain}
+                if mine and any(fmt not in c.allowed_exports for c in chain):
+                    eps |= mine
+                    hit = True
+            if hit:
+                revs.append(rev.id)
+    return [i for i in granted if i in eps], revs
 
 
 def _check_decider(meta, eps, member) -> None:
@@ -201,7 +283,7 @@ def _check_decider(meta, eps, member) -> None:
 
 
 def _decision_target(targets: list[str], index: Path | None):
-    """``(index, meta, episodes, member id or None)`` for ``rplat data license``. The member is the signed-in one's in
+    """``(index, meta, episodes, member id or None)`` for ``rplat data license`` and ``allow-export``. The member is the signed-in one's in
     the episodes' workspace; None with no login state at all, so ``add_label`` lets the system pick the local owner
     (or refuses). Login state that cannot be used is refused, never read as signed out."""
     from rplat.api.local_owner import SIGNED_IN, login_state, upgrade_older_licence_rows

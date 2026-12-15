@@ -34,13 +34,15 @@ class EpSpec:
 
 
 def record_session(path: Path, specs: Sequence[EpSpec], *, ws: str | None = None, station: str | None = None,
-                   role: str = ARM, step_ns: int = STEP) -> tuple[Path, list[str]]:
-    """A sealed raw session of ``specs`` at 30 Hz (``step_ns`` apart; the default 33 ms is 30.3 Hz), no cameras.
-    Returns the path and the episode ids."""
+                   role: str = ARM, step_ns: int = STEP, hz: float | None = None) -> tuple[Path, list[str]]:
+    """A sealed raw session of ``specs`` with control steps ``step_ns`` apart, no cameras. The stated rate
+    (``nominal_hz``) is ``hz``, else 30 Hz for the default step (33 ms, 30.3 Hz) and the step's own rate for any
+    other, to the millihertz, as a station states its configured rate and stamps whole nanoseconds (33_333_333 ns
+    steps state 30 Hz). Returns the path and the episode ids."""
     clock = Clock()
     meta = new_meta(workspace_id=ws or new_id("ws"), station_id=station or new_id("sta"), started_at_ns=clock.t)
     w = SessionWriter(path, meta, clock_ns=clock)
-    w.add_arm(role, JOINTS, 30.0)
+    w.add_arm(role, JOINTS, hz if hz is not None else (30.0 if step_ns == STEP else round(1e9 / step_ns, 3)))
     ids, step = [], 0
     for k, s in enumerate(specs):
         ep = new_id("ep")
@@ -81,8 +83,10 @@ class World:
         self.member = new_id("mem")
         self.ws: str | None = None
 
-    def add(self, specs: Sequence[EpSpec], name: str | None = None, step_ns: int = STEP) -> list[str]:
-        path, ids = record_session(self.home / f"{name or new_id('ses')}.mcap", specs, ws=self.ws, step_ns=step_ns)
+    def add(self, specs: Sequence[EpSpec], name: str | None = None, step_ns: int = STEP,
+            hz: float | None = None) -> list[str]:
+        path, ids = record_session(self.home / f"{name or new_id('ses')}.mcap", specs, ws=self.ws, step_ns=step_ns,
+                                   hz=hz)
         from rplat.data.session import SessionReader
 
         meta = SessionReader(path).meta

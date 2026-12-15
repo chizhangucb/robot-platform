@@ -29,6 +29,7 @@ from typing import Any
 import numpy as np
 import yaml
 
+from rplat import yamlfile
 from rplat.twin._num import finite, is_whole, whole
 from rplat.twin.scene import Scene, check_value
 
@@ -128,11 +129,11 @@ class Randomization:
         return yaml.safe_dump(self.to_dict(), sort_keys=False)
 
     @classmethod
-    def from_yaml(cls, text: str) -> "Randomization":
+    def from_yaml(cls, text: str, source: str = "randomization config") -> "Randomization":
         try:
-            data = yaml.safe_load(text)
+            data = yamlfile.load(text)
         except yaml.YAMLError as e:
-            raise RandomizationError(f"randomization config is not valid YAML: {e}") from None
+            raise RandomizationError(f"{source} is not valid YAML: {e}") from None
         return cls.build(data)
 
     def save(self, path: Path) -> None:
@@ -142,7 +143,7 @@ class Randomization:
     @classmethod
     def load(cls, path: Path) -> "Randomization":
         try:
-            return cls.from_yaml(Path(path).read_text(encoding="utf-8"))
+            return cls.from_yaml(Path(path).read_text(encoding="utf-8"), str(path))
         except OSError as e:
             raise RandomizationError(f"cannot read {path}: {e}") from None
 

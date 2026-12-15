@@ -188,7 +188,9 @@ def test_an_unjudged_pair_gives_no_verdict_and_restores_nothing(pair):
 
 def test_a_restore_never_lands_over_a_promotion_made_meanwhile(pair):
     """Interleaving: a person promotes the good checkpoint again between the check and the restore's append. The
-    restore reads the moved history and is refused, logged; it never points the station back on its own."""
+    restore reads the moved history and restores nothing; it never points the station back on its own. The station
+    runs the newer promotion correctly, so that is logged as superseded (info), not a critical restore_refused
+    (CHI-1024)."""
     p, pr = pair
     promote(p, pr.good, **kw(pr))
     promote(p, pr.worse, **kw(pr))
@@ -206,7 +208,8 @@ def test_a_restore_never_lands_over_a_promotion_made_meanwhile(pair):
     meta.put_if_unmoved = put_if_unmoved
     res = check_regression(p, rule=RULE, runner=seeded(True), **kw(pr))
     assert res.status == "regressed" and res.restored is None and fired
-    assert res.restore_event.type == RESTORE_REFUSED_EVENT and "moved on" in res.restore_event.data["reasons"][0]
+    assert res.restore_event.type == "restore_superseded" and res.restore_event.severity == "info"
+    assert "moved on" in res.restore_event.data["reason"] and meta.find(Event, type=RESTORE_REFUSED_EVENT) == []
     rows = history(meta, WS, station_of(p).id).rows
     assert [(x.action, x.checkpoint_id) for x in rows] == [("promote", pr.good), ("promote", pr.worse),
                                                            ("promote", pr.good)]

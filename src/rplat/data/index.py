@@ -10,7 +10,9 @@ Each table row keeps a few columns to query by and ``record_json``, the whole sc
 lossless. The tables are published as generations: ``manifest.json`` names the file of each table, a change writes
 new files under new names and switches the manifest with one rename, so a reader sees one generation or the next,
 never a mix, and a crash at any point leaves the last one whole (rows and their labels go in together). A lock file
-keeps two writers apart.
+keeps two writers apart: a label's checks and its write are one locked step, and a rebuild reads and switches under
+the lock. A label whose episode a rebuild no longer finds is moved to a sixth table, ``label_dropped``, in the same
+generation, never deleted or left orphaned.
 """
 from __future__ import annotations
 
@@ -32,6 +34,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from rplat.data.import_journal import fsync_dir
+from rplat.data.rights import UNCLEAR_LICENSES as UNCLEAR_LICENSES  # CHI-1030: one definition, in rights
+from rplat.data.rights import UNKNOWN, has_restriction, normal_restriction, restriction_key
+from rplat.data.rights import clean_license as clean_license
 from rplat.data.session import (
     COMMITS,
     WRITE_TIMES,
@@ -61,8 +66,13 @@ TABLES = ("session", "episode", "stream", "event", "label")
 RAW_TABLES = ("session", "episode", "stream", "event")  # rebuilt from the raw files
 SINGLE_LABELS = ("outcome", "failure_label", "judge_id", "license")  # the latest one wins; license is Rights.license
 MULTI_LABELS = ("label", "validity_flag", "allowed_export")  # each one adds
+LABEL_DROPPED = "label_dropped"  # labels a rebuild took out because their episode is gone: kept, never deleted
+_ALL_TABLES = (*TABLES, LABEL_DROPPED)
+#: A recorded withdrawal of export permission for one format (its value): never a delete, the grant row stays. Per
+#: format the latest of ``allowed_export`` and this wins; at the same time the withdrawal wins (CHI-1017).
+EXPORT_WITHDRAWN = "allowed_export_withdrawn"
 MANIFEST = "manifest.json"  # names the file of each table in the current generation
-_TABLE_FILE = re.compile(r"^(session|episode|stream|event|label)(-[0-9a-f]+)?\.parquet$")
+_TABLE_FILE = re.compile(r"^(session|episode|stream|event|label|label_dropped)(-[0-9a-f]+)?\.parquet$")
 _READ_TRIES = 50  # a read that keeps meeting a switch starts again, this many times at most
 RIGHTS_LABELS = ("license",)  # a person's decision about the licence (ADR 0016): the latest wins, a member is required
 # The folder ``rplat twin generate`` writes its drafts in (next to the publish folder, never inside it). An index row
@@ -88,6 +98,9 @@ _SCHEMAS: dict[str, pa.Schema] = {
                         ("topic", _S), ("sequence", _I), ("type", _S), ("log_time_ns", _I), ("record_json", _S)]),
     "label": pa.schema([("workspace_id", _S), ("session_id", _S), ("episode_id", _S), ("key", _S), ("value", _S),
                         ("member_id", _S), ("time_ns", _I)]),
+    LABEL_DROPPED: pa.schema([("workspace_id", _S), ("session_id", _S), ("episode_id", _S), ("key", _S),
+                              ("value", _S), ("member_id", _S), ("time_ns", _I), ("dropped_ns", _I),
+                              ("reason", _S)]),
 }
 
 
@@ -95,14 +108,8 @@ IMPORT_EVENT = "source_import"  # written by ``rplat.data.source_ingest``: where
 LICENSE_UNKNOWN = "license_unknown"  # in ``Rights.restrictions``: no clear licence, so no export is ever allowed
 
 
-UNCLEAR_LICENSES = frozenset({"", "unknown", "other", "none", "unlicensed", "n/a", "na", "null"})
-
-
-def clean_license(value: object) -> str | None:
-    """The licence as stated, or None when it is missing or not a licence (``other``, ``unknown``)."""
-    if isinstance(value, str) and value.strip().lower() not in UNCLEAR_LICENSES:
-        return value.strip()
-    return None
+# ``UNCLEAR_LICENSES`` and ``clean_license`` live in ``rplat.data.rights`` (CHI-1030: one definition of an unclear
+# licence); they are imported above and stay readable from here for the callers that import them from the index.
 
 
 LICENSE_CONFLICT = "license_conflict"  # in ``Rights.restrictions``: the sources named different licences
@@ -110,14 +117,16 @@ BASIS_CAPTURE = "station_capture"  # a carried claim whose origin was captured h
 
 
 def _csv(v: object) -> tuple[tuple[str, ...], bool]:
-    """(the restrictions a claim names, whether any part of it is not a restriction name). Nothing unreadable is
-    dropped: it is kept as text and makes the licence unknown."""
+    """(the restrictions a claim names, in the form rplat writes them (``normal_restriction``), whether any part of
+    it is not a restriction name). Nothing unreadable is dropped: it is kept as text and makes the licence unknown.
+    An empty part is left out, as before; one of spaces or invisible characters only is kept as stated."""
     if v is None:
         return (), False
     if isinstance(v, str):
-        return tuple(x for x in v.split(",") if x), False
+        return tuple(normal_restriction(x) or x for x in v.split(",") if x), False
     if isinstance(v, (list, tuple)):
-        return tuple(x if isinstance(x, str) else repr(x) for x in v if x != ""), any(not isinstance(x, str) for x in v)
+        return (tuple((normal_restriction(x) or x) if isinstance(x, str) else repr(x) for x in v if x != ""),
+                any(not isinstance(x, str) for x in v))
     return (repr(v),), True
 
 
@@ -196,12 +205,16 @@ def session_rights(events: Sequence[dict[str, Any]], episode_id: str | None = No
 
 def exports_blocked(ep: Episode) -> bool:
     """True when the episode's licence is unknown or in conflict: no export is allowed until a person decides."""
-    return LICENSE_UNKNOWN in ep.rights.restrictions
+    return has_restriction(ep, LICENSE_UNKNOWN)
 
 
 def _dt(ns: int) -> datetime:
     """A time derived from the file, never from the clock, so a rebuild gives the same record."""
     return datetime.fromtimestamp(ns / 1e9, tz=timezone.utc)
+
+
+class LabelRefused(ValueError):
+    """A label that cannot be attached: the recording is unsealed, failed, or the episode is not committed."""
 
 
 class IndexCorrupt(SessionError):
@@ -215,7 +228,7 @@ def _refuse_staging_pointer(key: str) -> None:
 
 
 _RIGHTS = ("provenance", "license", "owner", "consent")
-_BLANK_RIGHTS = frozenset({"unknown", "unspecified", "undecided"})
+_BLANK_RIGHTS = UNKNOWN  # a stated rights key must not be blank or one of these; clarity is the export's (rights)
 
 
 def _stated_text(value: Any, what: str, episode_id: str) -> str:
@@ -241,7 +254,8 @@ def _restrictions(sd: Mapping[str, Any], episode_id: str) -> tuple[str, ...]:
     restr = sd.get("restrictions")
     if not isinstance(restr, (list, tuple)) or not all(isinstance(x, str) and x.strip() for x in restr):
         raise SessionError(f"episode {episode_id}: restrictions must be a list of non-blank strings, got {restr!r}")
-    return tuple(x.strip() for x in restr)
+    # the form rplat writes (CHI-1030); one made only of invisible characters is kept as stated, never dropped
+    return tuple(dict.fromkeys(normal_restriction(x) or x for x in restr))
 
 
 def _episode_rights(sd: Mapping[str, Any], source: str, mode: str, episode_id: str,
@@ -383,6 +397,11 @@ def build_records(reader: SessionReader, *, raw_log_key: str | None = None, raw_
     return Built(session, episodes, streams, ev_records, recovery)
 
 
+def _label_key(r: dict[str, Any]) -> tuple:
+    """A label row's identity, so one archived twice is kept once."""
+    return tuple(r.get(k) for k in ("workspace_id", "session_id", "episode_id", "key", "value", "member_id", "time_ns"))
+
+
 def _none(v: Any) -> Any:
     return None if v == "" else v
 
@@ -395,6 +414,7 @@ class Index:
         self.root.mkdir(parents=True, exist_ok=True)
         self.incomplete_imports: dict[str, str] = {}  # session id -> why the last rebuild left it out
         self.swept: list[str] = []  # what the last rebuild swept or rolled forward, one line per import
+        self.dropped_labels: list[dict[str, Any]] = []  # labels the last rebuild moved to ``label_dropped``
         self._held = threading.local()  # (pid, depth): how deep this thread holds the writer lock through this object
         self.finished: list[str] = []  # what opening this index finished of generate runs that stopped
         self.finish_generates()
@@ -417,11 +437,11 @@ class Index:
         try:
             doc = json.loads((self.root / MANIFEST).read_bytes())
         except FileNotFoundError:
-            return {t: f"{t}.parquet" for t in TABLES if (self.root / f"{t}.parquet").exists()}
+            return {t: f"{t}.parquet" for t in _ALL_TABLES if (self.root / f"{t}.parquet").exists()}
         except (OSError, ValueError) as e:
             raise IndexCorrupt(f"{self.root / MANIFEST} cannot be read ({type(e).__name__})") from None
         tables = doc.get("tables") if isinstance(doc, dict) else None
-        if not (isinstance(tables, dict) and set(tables) <= set(TABLES)
+        if not (isinstance(tables, dict) and set(tables) <= set(_ALL_TABLES)
                 and all(isinstance(v, str) and _TABLE_FILE.match(v) for v in tables.values())):
             raise IndexCorrupt(f"{self.root / MANIFEST} is not an index manifest")
         return dict(tables)
@@ -474,6 +494,11 @@ class Index:
             finally:
                 self._held.owner = None
                 fcntl.flock(f, fcntl.LOCK_UN)
+
+    def locked(self) -> Any:
+        """The index lock, for a check and a write outside the index that must not interleave with another run's
+        (a station or task made on first use)."""
+        return self._locked()
 
     def snapshot(self, tables: Sequence[str] = TABLES) -> dict[str, list[dict[str, Any]]]:
         """The rows of ``tables``, all from one generation: never one table from before a switch and one after."""
@@ -661,6 +686,11 @@ class Index:
         All or nothing: every file is read first, and one that cannot be read fails the whole rebuild with
         ``RebuildError`` naming each bad file, leaving the old index exactly as it was.
 
+        The whole rebuild, the reads included, holds the index lock: an ingest or a label that comes while it runs
+        waits and lands after it. A label whose episode is not in the rebuilt tables is moved to ``label_dropped``
+        (with the reason) in the same generation, never left pointing at nothing; ``dropped_labels`` lists the ones
+        this rebuild moved.
+
         Imports (ADR 0016). Only a committed import is indexed: its index switch landed (its sessions are in the
         current index) or its raw journal says committed, and every session it names is there with the bytes it
         committed. Its failing episodes get their ``invalid`` labels in the same generation as the episodes. An
@@ -706,12 +736,24 @@ class Index:
             for b in builts:
                 for t, rows in self._rows(b).items():
                     changes[t] += rows
-            if flags:
-                changes["label"] = [*self.rows("label"), *flags]
+            labels = [*self.rows("label"), *flags]
+            kept_eps = {e.id for b in builts for e in b.episodes}
+            gone = [r for r in labels if r["episode_id"] not in kept_eps]
+            if gone:  # never left pointing at nothing, never deleted: archived in the same generation
+                now = time.time_ns()
+                archived = self.rows(LABEL_DROPPED)
+                have = {_label_key(r) for r in archived}
+                changes[LABEL_DROPPED] = [*archived, *(
+                    {**r, "dropped_ns": now, "reason": "rebuild: the episode is not in any raw file"}
+                    for r in gone if _label_key(r) not in have)]
+                labels = [r for r in labels if r["episode_id"] in kept_eps]
+            if flags or gone:
+                changes["label"] = labels
             # a generation that unlists published sessions (another folder, a lost file) ends what this index can
             # vouch for: an import whose journal went pending before now may have been one of them
             unlisted = published - {b.session.id for b in builts}
             self._commit(changes, reborn=bool(unlisted))  # episodes and their invalid labels switch in together
+            self.dropped_labels = gone
         return [b.session.id for b in builts]
 
     def _read_raw(self, raw: Path) -> tuple[list[tuple[Path, Built]], dict[str, str]]:
@@ -825,7 +867,7 @@ class Index:
     # ---------------------------------------------------------------- what people decide
 
     def add_label(self, episode_id: str, key: str, value: str, *, member_id: str | None = None,
-                  time_ns: int | None = None, meta: Any = None) -> None:
+                  time_ns: int | None = None, meta: Any = None, committed_only: bool = False) -> None:
         """Record a decision about an episode. Keys: outcome, failure_label, judge_id (the latest wins) and
         label, validity_flag, allowed_export (each adds). ``license`` is a person's decision about the rights of an
         episode with no clear licence: the latest one wins and clears ``license_unknown``. It needs ``member_id``, a
@@ -834,8 +876,10 @@ class Index:
         of a plain local home, for an episode in its local workspace only, with no login state at all
         (``rplat.api.local_owner``); anything else is refused by name. A ``member_id`` naming a local owner is
         refused: only the system picks it (``rights_decider``). The raw file keeps what the import claimed,
-        the index holds what was decided, who decided it and when (ADR 0016). The raw file is never touched."""
-        if key not in (*SINGLE_LABELS, *MULTI_LABELS, *RIGHTS_LABELS):
+        the index holds what was decided, who decided it and when (ADR 0016). The raw file is never touched.
+        ``committed_only`` refuses (``LabelRefused``) an episode that is not committed in a sealed, unfailed
+        recording, checked under the same lock as the write."""
+        if key not in (*SINGLE_LABELS, *MULTI_LABELS, *RIGHTS_LABELS):  # a withdrawal goes through decide_export
             raise ValueError(f"unknown label key {key!r}, expected one of "
                              f"{[*SINGLE_LABELS, *MULTI_LABELS, *RIGHTS_LABELS]}")
         if key == "license" and clean_license(value) is None:
@@ -850,6 +894,8 @@ class Index:
             row = next((r for r in snap["episode"] if r["episode_id"] == episode_id), None)
             if row is None:
                 raise KeyError(f"no episode {episode_id} in the index")
+            if committed_only:
+                self._check_committed(row)
             t = time.time_ns() if time_ns is None else time_ns
             if key == "license":
                 member_id, meta = rights_decider(self.root, row["workspace_id"], member_id, meta)
@@ -863,9 +909,146 @@ class Index:
                    "key": key, "value": value, "member_id": member_id, "time_ns": t}
             self._commit({"label": [*snap["label"], new]})
 
+    def _check_committed(self, row: dict[str, Any]) -> None:
+        """Under the lock: the episode's recording is sealed and did not fail, and the episode has its commit."""
+        if not self._depth():
+            raise RuntimeError("the commit check needs the writer lock")
+        ep, sid = row["episode_id"], row["session_id"]
+        snap = self.snapshot(("session", "event"))
+        ses = next((r for r in snap["session"] if r["session_id"] == sid), None)
+        if ses is None or ses["sealed"] is not True:
+            raise LabelRefused(f"episode {ep}: its recording is not sealed, so it is not labelled")
+        events = [r for r in snap["event"] if r["session_id"] == sid]
+        if any(r["type"] == "record_failed" for r in events):
+            raise LabelRefused(f"episode {ep}: its recording failed, so it is not labelled")
+        if "incomplete" in (row["validity_flags"] or ()) or not any(
+                r["type"] == "episode_commit" and r["episode_id"] == ep for r in events):
+            raise LabelRefused(f"episode {ep}: it has no commit, so it is not labelled")
+
+    def label_committed(self, episode_id: str, key: str, value: str, *, member_id: str | None = None) -> None:
+        """``add_label`` for an episode that must be committed in a sealed, unfailed recording, checked and written
+        in one locked step (``LabelRefused`` otherwise; ``KeyError`` for an unknown episode)."""
+        self.add_label(episode_id, key, value, member_id=member_id, committed_only=True)
+
     def license_row(self, episode_id: str) -> dict[str, Any] | None:
         """The ``license`` label row that decides an episode's licence (``latest_license_row``), None when none."""
         return latest_license_row(self.rows("label"), episode_id)
+
+    def decide_export(self, episode_ids: Sequence[str], fmt: str, *, allow: bool, member_id: str | None = None,
+                      meta: Any = None, time_ns: int | None = None,
+                      session_ids: Sequence[str] = ()) -> tuple[str, list[str]]:
+        """Grant (``allow`` True) or withdraw (False) permission to export ``fmt`` for every episode in
+        ``episode_ids`` and every episode of ``session_ids``, all or nothing, and return ``(deciding member id,
+        episode ids decided)``. Sessions are expanded under the index writer lock, with every other check, so an
+        episode that joins a session meanwhile is never left out. The decider is picked and checked as for a
+        licence (``rights_decider``, ADR 0016): a named member must be a live person Admin of each episode's
+        workspace; with none named the system picks the local owner of a plain local home, in its local workspace
+        only. A grant is refused when the export would refuse the episode's rights: the export's own checks on the
+        same copies, ``rplat.data.rights.export_problem`` (every copy of the episode and of each source an export reads:
+        the index copy, and the meta store copy a revision holds; a missing or unknown licence, a licence with no recorded decision behind it, a
+        ``license_unknown`` mark, a ``no_export`` or ``no_export:<fmt>`` restriction), or when an
+        ``export_decided`` record of it does not check out.
+
+        The decision is the latest for each episode and format: with no ``time_ns`` its time is the clock, or one
+        past the latest export row of those episodes (for a grant, also past the latest withdrawal record in the
+        meta store) when the clock is behind it; an explicit ``time_ns`` that is not later is refused. Each
+        decision is recorded in the meta store (an ``export_decided`` event, written once: the same decision run
+        again finds it and goes on) before its label row, and the rows land in one commit. A grant record with no
+        row allows nothing. A withdrawal record refuses the export even with no row, whatever index the export
+        reads (``recorded_export_decisions``). A withdrawal is a row of its own (``EXPORT_WITHDRAWN``): the grant
+        stays as history and nothing is deleted. ``rplat data allow-export`` is this call."""
+        from rplat.data.export import FORMATS
+        from rplat.schema import Event
+
+        if not isinstance(allow, bool):
+            raise TypeError(f"allow must be True or False, not {allow!r}")
+        if fmt not in FORMATS:
+            raise ValueError(f"unknown export format {fmt!r}, expected one of {list(FORMATS)}")
+        named = [*episode_ids, *session_ids]
+        if not named or not all(isinstance(i, str) and i for i in named):
+            raise ValueError(f"episode ids {list(episode_ids)!r}, session ids {list(session_ids)!r}: name at least "
+                             "one, none blank")
+        with self._locked():  # check and write in one step: no switch lands between them
+            snap = self.snapshot(("episode", "label"))
+            rows = {r["episode_id"]: r for r in snap["episode"]}
+            missing = [i for i in episode_ids if i not in rows]
+            missing += [s for s in session_ids if not any(r["session_id"] == s for r in snap["episode"])]
+            if missing:
+                raise KeyError(f"no episode or session {', '.join(missing)} in the index: nothing was recorded")
+            want = set(session_ids)
+            ids = list(dict.fromkeys([*episode_ids, *(r["episode_id"] for r in snap["episode"]
+                                                      if r["session_id"] in want)]))
+            who: dict[str, str] = {}
+            for ws in sorted({rows[i]["workspace_id"] for i in ids}):
+                who[ws], meta = rights_decider(self.root, ws, member_id, meta)
+            if allow:  # the export's own rights checks on the copies it reads (index and meta store), read now
+                from rplat.data.revision import Datasets
+                from rplat.data.rights import export_problem, revision_copies
+
+                ds = Datasets(meta=meta, index=self)
+                held = revision_copies(ds)  # a meta copy no revision holds (a capture's) no export reads
+                blocked = [why for i in ids if (why := export_problem(ds, i, fmt, held))]
+                if blocked:
+                    how = ("; a workspace admin decides a licence with rplat data license"
+                           if any("licen" in why for why in blocked) else "")
+                    raise RightsRefused(f"no {fmt} export can be allowed: " + "; ".join(blocked)
+                                        + f"{how}; nothing was recorded")
+            recorded = {i: recorded_export_decisions(meta, i) for i in ids}
+            if allow:
+                bad = [b for i in ids for b in recorded[i][1]]
+                if bad:
+                    raise RightsRefused(f"export decision record {', '.join(bad)} in the meta store does not check "
+                                        "out: the export refuses its episode, so no grant would stand; nothing was "
+                                        "recorded")
+            # a withdrawal record counts even with no row: a grant must come after it to stand
+            withdrawals = {i: [r for r in recorded[i][0] if r["key"] == EXPORT_WITHDRAWN] if allow else []
+                           for i in ids}
+            latest = max([*(r["time_ns"] for r in snap["label"] if r["episode_id"] in set(ids)
+                            and r["key"] in ("allowed_export", EXPORT_WITHDRAWN)),
+                          *(r["time_ns"] for i in ids for r in withdrawals[i])], default=None)
+            if time_ns is None:
+                t = time.time_ns() if latest is None else max(time.time_ns(), latest + 1)
+            elif latest is not None and time_ns <= latest:
+                raise ValueError(f"time {time_ns} is not later than the latest export decision of these episodes "
+                                 f"({latest}): it would not be the one that stands; nothing was recorded")
+            else:
+                t = time_ns
+            key = "allowed_export" if allow else EXPORT_WITHDRAWN
+            new = [{"workspace_id": rows[i]["workspace_id"], "session_id": rows[i]["session_id"], "episode_id": i,
+                    "key": key, "value": fmt, "member_id": who[rows[i]["workspace_id"]], "time_ns": t} for i in ids]
+            labels = [*snap["label"], *new]
+            wrong = [i for i in ids if (fmt in _decided(Episode.model_validate_json(rows[i]["record_json"]),
+                                                        labels).allowed_exports
+                                        and fmt not in _withdrawn_formats(sorted(
+                                            [*(r for r in labels if r["episode_id"] == i), *withdrawals[i]],
+                                            key=lambda r: r["time_ns"]))) != allow]
+            if wrong:  # pragma: no cover - the checks above leave none; never report a decision that did not stand
+                raise RuntimeError(f"episode {', '.join(wrong)}: the {fmt} decision would not stand; nothing recorded")
+            for r in new:
+                ev = export_decision_event(r["workspace_id"], r["episode_id"], fmt, allow, r["member_id"], t)
+                have = meta.try_get(Event, ev.id)
+                if have is None:
+                    meta.put(ev)
+                elif (have.type, have.workspace_id, dict(have.data)) != (ev.type, ev.workspace_id, dict(ev.data)):
+                    raise ValueError(f"event {ev.id} already holds another decision: nothing was recorded")
+            self._commit({"label": labels})
+        return who[rows[ids[-1]]["workspace_id"]], ids
+
+    def withdrawn_formats(self, episode_id: str) -> set[str]:
+        """The formats whose latest export row for ``episode_id`` is a withdrawal, read from the label table alone,
+        so it holds even when the episode's own row is gone (a rebuild keeps labels)."""
+        return _withdrawn_formats(sorted((r for r in self.rows("label") if r["episode_id"] == episode_id),
+                                         key=lambda r: r["time_ns"]))
+
+    def export_history(self, episode_ids: Iterable[str]) -> list[dict[str, Any]]:
+        """Every export grant and withdrawal recorded for ``episode_ids``, oldest first: episode, format, action
+        (allowed or withdrawn), member (None for a row written with no member) and time."""
+        want = set(episode_ids)
+        rows = sorted((r for r in self.rows("label") if r["episode_id"] in want
+                       and r["key"] in ("allowed_export", EXPORT_WITHDRAWN)), key=lambda r: r["time_ns"])
+        return [{"episode_id": r["episode_id"], "format": r["value"],
+                 "action": "allowed" if r["key"] == "allowed_export" else "withdrawn", "member_id": r["member_id"],
+                 "time_ns": r["time_ns"]} for r in rows]
 
     def set_outcome(self, episode_id: str, outcome: str, *, member_id: str | None = None,
                     judge_id: str | None = None) -> None:
@@ -897,6 +1080,67 @@ def license_row_recorded(meta: Any, workspace_id: str, row: dict[str, Any]) -> b
 
     got = meta.try_get(Event, want.id)
     return got is not None and got.type == LICENSE_DECIDED and dict(got.data) == dict(want.data)
+
+
+EXPORT_DECIDED = "export_decided"  # meta store event: an export grant or withdrawal decide_export checked (CHI-1017)
+
+
+def export_decision_event(workspace_id: str, episode_id: str, fmt: str, allow: bool, member_id: str,
+                          time_ns: int) -> Any:
+    """The meta store's record of one export grant or withdrawal, its id derived from what it records."""
+    from rplat.schema import Event
+    from rplat.schema.ids import derived_id
+
+    action = "allowed" if allow else "withdrawn"
+    return Event(id=derived_id("ev", EXPORT_DECIDED, episode_id, fmt, action, member_id, str(time_ns)),
+                 workspace_id=workspace_id, type=EXPORT_DECIDED, episode_id=episode_id,
+                 data={"episode_id": episode_id, "format": fmt, "action": action, "member_id": member_id,
+                       "time_ns": time_ns})
+
+
+def recorded_export_decisions(meta: Any, episode_id: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """``(decisions, bad ids)``: every ``export_decided`` record in the meta store for ``episode_id`` whose id is the
+    one its own content derives (``export_decision_event``), as rows shaped like its label row (``key``, ``value``,
+    ``member_id``, ``time_ns``), oldest first; and the ids of records for it that do not check out (not written by
+    ``decide_export``). The meta store is the durable record of every decision, whatever index is read."""
+    from rplat.schema import Event
+
+    good: list[dict[str, Any]] = []
+    bad: list[str] = []
+    for ev in meta.find(Event, type=EXPORT_DECIDED, episode_id=episode_id):
+        d = dict(ev.data) if isinstance(ev.data, Mapping) else {}
+        fmt, action, member, t = d.get("format"), d.get("action"), d.get("member_id"), d.get("time_ns")
+        ok = (d.get("episode_id") == episode_id and isinstance(fmt, str) and action in ("allowed", "withdrawn")
+              and isinstance(member, str) and type(t) is int)
+        if ok:
+            want = export_decision_event(ev.workspace_id, episode_id, fmt, action == "allowed", member, t)
+            ok = want.id == ev.id and dict(want.data) == d
+        if not ok:
+            bad.append(ev.id)
+            continue
+        good.append({"episode_id": episode_id, "key": "allowed_export" if action == "allowed" else EXPORT_WITHDRAWN,
+                     "value": fmt, "member_id": member, "time_ns": t})
+    return sorted(good, key=lambda r: r["time_ns"]), sorted(bad)
+
+
+def export_withdrawal_problem(index: Any, meta: Any, episode_id: str, fmt: str) -> str | None:
+    """Why a withdrawal refuses exporting ``episode_id`` as ``fmt``, or None. Read from the index's label rows
+    (with no ``index``, none) and from the meta store's ``export_decided`` records, which the export reads whatever
+    index it was pointed at: per format the latest of every grant row and every withdrawal, row or record, wins,
+    and the same time reads as withdrawn. A record for the episode that does not check out refuses every format."""
+    rows = [r for r in index.rows("label") if r["episode_id"] == episode_id] if index is not None else []
+    rows.sort(key=lambda r: r["time_ns"])
+    recs, bad = recorded_export_decisions(meta, episode_id)
+    if bad:
+        return (f"export decision record {', '.join(bad)} in the meta store does not check out (not one rplat data "
+                "allow-export wrote): which export decision stands is unclear")
+    if fmt in _withdrawn_formats(rows):
+        return f"its {fmt} export was withdrawn in the index (rplat data allow-export --withdraw)"
+    gone = [r for r in recs if r["key"] == EXPORT_WITHDRAWN]
+    if fmt in _withdrawn_formats(sorted([*rows, *gone], key=lambda r: r["time_ns"])):
+        return (f"its {fmt} export was withdrawn, as the meta store records (rplat data allow-export --withdraw), "
+                "whatever the index read says")
+    return None
 
 
 class RightsRefused(ValueError):
@@ -1079,6 +1323,22 @@ def latest_license_row(labels: Sequence[dict[str, Any]], episode_id: str) -> dic
     return rows[-1] if rows else None
 
 
+def _withdrawn_formats(mine: Sequence[dict[str, Any]]) -> set[str]:
+    """The formats whose latest export row (of ``allowed_export`` and ``EXPORT_WITHDRAWN``, one episode's rows) is a
+    withdrawal. A grant and a withdrawal at the same latest time cannot be ordered: withdrawn (fail closed)."""
+    latest: dict[str, tuple[int, bool]] = {}  # format -> (time, a withdrawal at that time)
+    for x in mine:
+        if x["key"] not in ("allowed_export", EXPORT_WITHDRAWN):
+            continue
+        t, gone = x["time_ns"], x["key"] == EXPORT_WITHDRAWN
+        have = latest.get(x["value"])
+        if have is None or t > have[0]:
+            latest[x["value"]] = (t, gone)
+        elif t == have[0]:
+            latest[x["value"]] = (t, have[1] or gone)
+    return {f for f, (_, gone) in latest.items() if gone}
+
+
 def _decided(ep: Episode, labels: Sequence[dict[str, Any]]) -> Episode:
     """``ep`` with its label rows laid over it: the latest of each single label, every multi label added."""
     mine = sorted((x for x in labels if x["episode_id"] == ep.id), key=lambda x: x["time_ns"])
@@ -1093,12 +1353,17 @@ def _decided(ep: Episode, labels: Sequence[dict[str, Any]]) -> Episode:
         vals = [x["value"] for x in mine if x["key"] == key]
         if vals:
             update[field_] = tuple(dict.fromkeys([*getattr(ep, field_), *vals]))
+    withdrawn = _withdrawn_formats(mine)
+    if withdrawn:
+        update["allowed_exports"] = tuple(f for f in update.get("allowed_exports", ep.allowed_exports)
+                                          if f not in withdrawn)
     last = latest_license_row(labels, ep.id)
     if last is not None and clean_license(last["value"]) is not None and last.get("member_id"):
         # a person named the licence (the export checks add_label recorded it): it replaces the claim, marks go
         update["rights"] = ep.rights.model_copy(update={
             "license": last["value"].strip(),
-            "restrictions": tuple(r for r in ep.rights.restrictions if r not in (LICENSE_UNKNOWN, LICENSE_CONFLICT))})
+            "restrictions": tuple(r for r in ep.rights.restrictions
+                                  if restriction_key(r) not in (LICENSE_UNKNOWN, LICENSE_CONFLICT))})
     elif last is not None:  # the latest licence row is not a person's clear decision (written past add_label): unknown
         update["rights"] = ep.rights.model_copy(update={
             "license": None, "restrictions": tuple(dict.fromkeys([*ep.rights.restrictions, LICENSE_UNKNOWN]))})

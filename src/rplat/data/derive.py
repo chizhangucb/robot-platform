@@ -30,6 +30,7 @@ from typing import Any
 
 import yaml
 
+from rplat import yamlfile
 from rplat.data.revision import (
     REFUSED_FLAGS,
     Datasets,
@@ -118,7 +119,11 @@ class RevisionRecipe:
 
     @classmethod
     def load(cls, path: str | Path) -> "RevisionRecipe":
-        return cls.from_dict(yaml.safe_load(Path(path).read_text()))
+        try:
+            d = yamlfile.load(Path(path).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError) as e:
+            raise ValueError(f"{path}: cannot read the revision recipe: {' '.join(str(e).split())}") from None
+        return cls.from_dict(d)
 
 
 @dataclass

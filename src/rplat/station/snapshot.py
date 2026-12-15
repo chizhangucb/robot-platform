@@ -10,6 +10,7 @@ digest travel together under one version and one digest, and each camera binding
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
@@ -133,11 +134,15 @@ def new_bundle(blob: Any, station_id: str, references: dict[str, tuple[Found, by
     return bundle
 
 
-def ensure_station(meta: Any, name: str, workspace_id: str) -> Station:
-    found = [s for s in meta.find(Station, name=name) if s.workspace_id == workspace_id]
-    if found:
-        return found[0]
-    return meta.put(Station(workspace_id=workspace_id, name=name))
+def ensure_station(meta: Any, name: str, workspace_id: str, lock: Any = None) -> Station:
+    """The station named ``name`` in this workspace, made on first use. Where two runs can come at once, pass the
+    index lock (``Index.locked()``): the find and the put run under it, so the second run reuses the first's
+    station instead of making another."""
+    with lock if lock is not None else contextlib.nullcontext():
+        found = [s for s in meta.find(Station, name=name) if s.workspace_id == workspace_id]
+        if found:
+            return found[0]
+        return meta.put(Station(workspace_id=workspace_id, name=name))
 
 
 def build_snapshot(station: Station, version: int, found: Iterable[Found], bundle: CameraBundle | None,
