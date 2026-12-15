@@ -195,6 +195,42 @@ def test_a_new_scope_after_a_stopped_one_arms_and_runs_an_off_main_episode(tmp_p
     assert rig.s0.arm_writes > 0 and not rig.s0.latched
 
 
+def test_an_armed_off_main_episode_stopped_by_a_signal_ends_as_stopped_not_as_a_lost_stop_path(tmp_path, term_noted):
+    """Guard (failed on this round's first commit, c50ebbb: the round 7 timing test caught it): an episode off the main
+    thread armed under the scope, SIGTERM at an arm write. Its next tick finds the scope stopped; the episode ends as
+    ``Stopped`` with the signal's reason, as before, not ``NoStopPath``, and no write follows the latch."""
+    rig = round7._rig(tmp_path, "off", episode_s=1.0)
+    stuck, release = threading.Event(), threading.Event()
+    seen = {}
+
+    def before():
+        if rig.s0.armed and not stuck.is_set():
+            seen["writes"] = rig.s0.arm_writes
+            stuck.set()
+            assert release.wait(30)
+
+    round7._on_write(rig.robot, before)
+    box = {}
+    try:
+        with stop_signals.watching():
+            th = threading.Thread(target=round7._run, args=(rig, box, "off"), name="episode")
+            th.start()
+            assert stuck.wait(30)
+            os.kill(os.getpid(), signal.SIGTERM)
+            end = time.monotonic() + 5.0
+            while not rig.s0.latched and time.monotonic() < end:
+                time.sleep(0.001)
+            release.set()
+            th.join(60)
+    finally:
+        release.set()
+        round7._close(rig)
+    assert box["off"] == "Stopped", box
+    assert "operator stop: SIGTERM" in box["off_msg"]
+    assert rig.s0.arm_writes == seen["writes"]
+    assert term_noted == [signal.SIGTERM]
+
+
 def test_a_stop_during_a_main_thread_episode_still_latches_first_and_raises_its_interrupt(tmp_path):
     """Guard: the main thread path is unchanged. An episode on the main thread, SIGINT from another thread at an arm
     write: System 0 latched by the signal within the bound, no write after it, the interrupt raised on the main

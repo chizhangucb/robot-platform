@@ -339,6 +339,12 @@ def stop_path() -> str | None:
     return None
 
 
+def stopped() -> bool:
+    """True when a stop signal has come in under the handler in place now: it latched every System 0 armed under it,
+    and nothing more arms under it. Plain reads, from any thread."""
+    return _st.installed and _st.stopped == _st.gen
+
+
 def holding() -> bool:
     """True while a held block runs on the main thread."""
     return _main() and bool(_st.blocks)

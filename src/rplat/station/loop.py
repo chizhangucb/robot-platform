@@ -760,12 +760,15 @@ class ControlLoop:
         finally:
             _FrozenHeap.thaw_if_last()  # after the scope: System 0 disarmed, the stop handler put back
 
-    def _stop_path(self) -> None:
+    def _stop_path(self, armed: bool = False) -> None:
         """Off the main thread: refuse to go on unless a stop signal now latches this System 0 (before the episode,
-        right before it arms, and every tick)."""
+        right before it arms, and every tick). Armed, a stop signal that came in under its scope has latched it: the
+        episode ends as stopped, as it would on the main thread, not as a lost stop path."""
         if self._off_main:
             why = stop_signals.stop_path()
             if why is not None:
+                if armed and stop_signals.stopped() and self.s0.latched:
+                    raise StopLatched(self.s0.latch.reason)
                 raise NoStopPath(f"episode off the main thread: {why}")
 
     def _run_episode(self, initial_condition: Any, **kw: Any) -> EpisodeResult:
@@ -839,7 +842,7 @@ class ControlLoop:
                 t_sched = t0 + k * period
                 clock.sleep_until(t_sched)
                 self.executor.check()  # a dead policy worker stops the episode here (held), never goes unseen
-                self._stop_path()  # a backstop only: the main thread's scope ending has latched System 0 already
+                self._stop_path(armed=True)  # a backstop only: the scope's end or a stop has latched System 0 already
                 if episode_open and self._tick_guard is not None:
                     self._tick_guard(self._now())
                 if self.w.failure is not None:  # a write failed off this thread (a System 0 event)
