@@ -838,7 +838,36 @@ def lineage(ds: Datasets, revision_id: str) -> dict[str, Any]:
                 sessions.setdefault(e.session_id, {"session_id": s.id, "raw_log_key": s.raw_log_key,
                                                    "raw_sha256": s.raw_sha256, "sealed": s.sealed,
                                                    "episodes": []})["episodes"].append(e.id)
-    return {"revision_id": final.id, "name": final.name, "chain": chain, "sessions": list(sessions.values())}
+    return {"revision_id": final.id, "name": final.name, "chain": chain, "sessions": list(sessions.values()),
+            "exports": export_permissions(ds, final)}
+
+
+def export_permissions(ds: Datasets, rev: DatasetRevision) -> list[dict[str, Any]]:
+    """Every export grant and withdrawal recorded in the index for the captured episodes behind ``rev``, oldest
+    first, with who made it (``rplat data allow-export``). Empty with no index."""
+    if ds.index is None:
+        return []
+    roots: list[str] = []
+    for eid in rev.episode_ids:
+        try:
+            roots.append(root_of(ds, eid))
+        except (KeyError, ValueError):
+            continue  # an episode that cannot be traced is named by the revision's own checks
+    return ds.index.export_history(roots)
+
+
+def render_exports(rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    """``export permissions:`` and one line per grant or withdrawal, for lineage and audit."""
+    if not rows:
+        return ["export permissions: none recorded"]
+    from datetime import datetime, timezone
+
+    out = ["export permissions:"]
+    for r in rows:
+        when = datetime.fromtimestamp(r["time_ns"] / 1e9, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        out.append(f"  {r['episode_id']}  {r['format']} export {r['action']} by {r['member_id'] or 'no member'} "
+                   f"at {when}")
+    return out
 
 
 def _digests_ok(ds: Datasets, d: Derivation) -> bool:
@@ -876,4 +905,5 @@ def render_lineage(info: Mapping[str, Any]) -> str:
     for s in info["sessions"]:
         lines.append(f"  {s['session_id']}  {s['raw_log_key']}  sha256 {(s['raw_sha256'] or 'unknown')[:16]}  "
                      f"{len(s['episodes'])} episodes")
+    lines += render_exports(info.get("exports", []))
     return "\n".join(lines)
