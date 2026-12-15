@@ -289,36 +289,13 @@ def _index_names(index: Any, path: Path) -> bool:
 
 
 def _drop_own_derivation(meta: Any, derivation_id: str) -> None:
-    """Remove the derivation this run just stored, because the publish is being rolled back.
+    """Remove the derivation this run just stored, because the publish is being rolled back."""
+    from rplat.adapters.meta.rollback import forget_derivation
 
-    Write-once rows are not edited. This is the rollback of a row that never became a finished generate.
-    A missing row is left missing.
-    """
-    store = meta
-    while hasattr(store, "store"):
-        store = store.store
-    kind = "derivation"
-    db = getattr(store, "_db", None)
-    if db is not None and hasattr(db, "rows"):
-        with db.lock:
-            db.rows.pop((kind, derivation_id), None)
-            db.versions.pop((kind, derivation_id), None)
-            for srcs in db.links.values():
-                srcs.pop(derivation_id, None)
-            for srcs in getattr(db, "fences", {}).values():
-                srcs.pop(derivation_id, None)
-        return
-    sql = db if db is not None and hasattr(db, "Session") else store
-    if not hasattr(sql, "Session"):
-        raise GenerateRefused(f"cannot roll back derivation {derivation_id}: the meta store has no row table")
-    from sqlalchemy import delete
-
-    from rplat.adapters.meta._sql import Fence, Link, Row
-
-    with sql._lock, sql.Session.begin() as s:
-        s.execute(delete(Link).where(Link.src_id == derivation_id))
-        s.execute(delete(Fence).where(Fence.src_id == derivation_id))
-        s.execute(delete(Row).where(Row.kind == kind, Row.id == derivation_id))
+    try:
+        forget_derivation(meta, derivation_id)
+    except ValueError as e:
+        raise GenerateRefused(str(e)) from None
 
 
 def _cleanup_failed_generate(ds: Any, session_id: str | None, paths: Sequence[Path],

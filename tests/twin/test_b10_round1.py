@@ -96,13 +96,13 @@ def test_tray_height_is_applied_and_read_back():
 
     def opened(*args, **kwargs):
         robot, s0 = original(*args, **kwargs)
-        reset = robot.reset_scene
+        reset = s0.scene_reset
 
         def capture(ic):
             reset(ic)
             seen.append(robot.truth()["tray_pos"])
 
-        robot.reset_scene = capture
+        s0.scene_reset = capture
         return robot, s0
 
     import rplat.adapters.data_source.sim_generator as mod
@@ -120,20 +120,23 @@ def test_tray_height_is_applied_and_read_back():
 
 def test_a_raised_tray_settles_for_the_time_that_was_simulated():
     """A ball resting in a raised tray counts. The settle clock is the sim time just run, not one nominal tick."""
-    from rplat.adapters.robot.sim6 import SETTLE_S, TRAY_FLOOR_TOP, Sim6Arm
+    from rplat.adapters.data_source.sim_generator import NsClock, _open, _set_hold
+    from rplat.adapters.robot.sim6 import SETTLE_S, TRAY_FLOOR_TOP
 
-    robot = Sim6Arm(control_hz=50)
-    robot.connect()
-    tx, ty = (float(v) for v in robot.model.body_pos[robot._tray_body][:2])
-    radius = float(robot.model.geom("ball_geom").size[0])
-    z = 0.1
-    robot.reset_scene({"objects": {"tray": (tx, ty, z), "ball": (tx, ty, z + TRAY_FLOOR_TOP + radius)}})
-    dt = float(robot.model.opt.timestep)
-    robot._substeps = max(1, round(SETTLE_S / dt))
-    robot.act(list(HOME))
-    assert robot.truth()["tray_pos"][2] == pytest.approx(z)
-    assert robot.truth()["settled_s"] == pytest.approx(SETTLE_S, abs=1e-9)
-    assert robot.task_success()
+    robot, s0 = _open(50.0, NsClock(1_000_000_000_000), None)
+    try:
+        tx, ty = (float(v) for v in robot.model.body_pos[robot._tray_body][:2])
+        radius = float(robot.model.geom("ball_geom").size[0])
+        z = 0.1
+        s0.scene_reset({"objects": {"tray": (tx, ty, z), "ball": (tx, ty, z + TRAY_FLOOR_TOP + radius)}})
+        _set_hold(robot, int(SETTLE_S * 1e9))
+        s0.command(list(HOME))
+        assert robot.truth()["tray_pos"][2] == pytest.approx(z)
+        assert robot.truth()["settled_s"] == pytest.approx(SETTLE_S, abs=1e-9)
+        assert robot.task_success()
+    finally:
+        s0.stop()
+        robot.disconnect()
 
 
 def test_an_arm_start_sim6_cannot_apply_is_refused():
