@@ -290,3 +290,17 @@ def test_promotion_is_refused_when_the_station_moved_off_the_rounds_baseline(cop
                      member_id=data["member_id"], workspace_id=rnd["workspace_id"],
                      comparison_id=rnd["comparison_id"], wiring=SimWiring(), allow_fakes=True)
     assert len(history(p.meta, rnd["workspace_id"], st.id).rows) == rows
+
+
+def test_trials_on_placements_a_contender_trained_on_are_refused(copied):
+    """The demo's round collected from seed 1000: a comparison on those placements would score training data."""
+    from rplat.improve import round as rnd
+    from rplat.schema import TrialPlan
+
+    data, p = copied
+    plans = len(p.meta.find(TrialPlan))
+    with pytest.raises(rnd.RoundStopped) as e:
+        rnd.run_round(p, member_id=data["member_id"], workspace_id=data["round"]["workspace_id"], allow_fakes=True,
+                      settings=rnd.RoundSettings(episodes=1, pairs=2, trial_seed=1000))
+    assert e.value.report.stopped_at == "compare" and "training episode" in e.value.report.reason
+    assert len(p.meta.find(TrialPlan)) == plans  # refused before the plan was frozen

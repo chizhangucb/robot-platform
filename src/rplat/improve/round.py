@@ -316,6 +316,22 @@ def _start_pose(snapshot: Any, role: str) -> list[float]:
     return [x for r, x in zip(snapshot.safety_profile["joint_order"], pose) if r.startswith(f"{role}/")]
 
 
+def trained_seeds(meta: Any, checkpoint_ids: Sequence[str]) -> set[int]:
+    """The initial condition seeds of every episode the checkpoints were trained on (their revisions)."""
+    from rplat.schema import Checkpoint, DatasetRevision, Episode
+
+    out: set[int] = set()
+    for cid in checkpoint_ids:
+        ck = meta.get(Checkpoint, cid)
+        if ck.dataset_revision_id is None:
+            continue
+        for e in meta.get(DatasetRevision, ck.dataset_revision_id).episode_ids:
+            seed = meta.get(Episode, e).initial_condition.seed
+            if seed is not None:
+                out.add(int(seed))
+    return out
+
+
 def compare_step(platform: Any, wiring: Any, *, station: Any, baseline_id: str, candidate_id: str, pairs: int,
                  seed: int, episode_s: float, min_effect: float, workspace_id: str, allow_fakes: bool) -> Any:
     """A frozen A08 plan of ``pairs`` paired trials (baseline and candidate on the same initial condition, order
@@ -333,6 +349,12 @@ def compare_step(platform: Any, wiring: Any, *, station: Any, baseline_id: str, 
     expected = snap.current_snapshot(meta, station)
     start = _start_pose(expected, wiring.role)
     ics = [InitialCondition(seed=seed + i, arm_start={wiring.role: start}) for i in range(pairs)]
+    trained = trained_seeds(meta, (baseline_id, candidate_id))
+    clash = sorted(trained & {ic.seed for ic in ics})
+    if clash:
+        raise ValueError(f"trial seeds {clash[:5]}{' ...' if len(clash) > 5 else ''} place the ball where a "
+                         "training episode of a contender started: the comparison needs placements neither trained "
+                         "on (choose another trial seed)")
     plan = freeze(meta, build_plan(workspace_id=workspace_id, task_id=task.id, task_version=task.version,
                                    station_id=station.id, initial_conditions=ics,
                                    checkpoint_ids=[baseline_id, candidate_id], min_effect=min_effect))
