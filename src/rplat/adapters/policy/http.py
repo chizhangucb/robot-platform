@@ -29,8 +29,9 @@ Bounded replies. Every reply is read under a byte budget fixed before the read: 
 ``HEAD_LIMIT``, then a body limit per call (info ``INFO_LIMIT``, reset ``RESET_LIMIT``, any non-200 body
 ``ERROR_LIMIT``, infer the expected chunk: ``reply_limit`` of the action spec's names and the stated horizon). A
 stated length over the limit is refused unread, a body without one is cut one byte past it (``ReplyTooLarge``); no
-byte past a budget is parsed. ``MAX_REPLY_BYTES`` caps the infer limit, so the largest reply a client parses holds
-the interpreter for well under a millisecond or two, never long enough to delay a stop.
+byte past a budget is parsed. ``MAX_REPLY_BYTES`` caps the infer limit, and no step of an infer reply's decode
+does work that grows with what the reply holds, only with its size (``decode_infer_reply``, CHI-1121), so the worst
+reply under the cap holds the interpreter for a millisecond or two, never long enough to delay a stop.
 
 Every reply is the session's. The identity read at load (or pinned by the caller) is the only one accepted: an infer
 reply that echoes another call's id or states another identity raises ``WrongReply`` (a ``RemotePolicyError``, so
@@ -100,6 +101,14 @@ MAX_REPLY_BYTES = 128 * 1024  # no infer limit is larger: a server whose chunks 
 MAX_CALL_ID = 64
 _SHA = re.compile(r"^[0-9a-f]{64}\Z")  # \Z: "$" also matches before a final newline
 _IDENTITY = re.compile(r"^(artifact|settings):[0-9a-f]{64}\Z")
+# The keys an infer reply may hold, at each level (``rplat.schema`` ActionChunk, PredictedStates, PredictedFrame).
+_REPLY_KEYS = frozenset({"call_id", "identity", "chunk"})
+_ROWS_KEYS = frozenset({"names", "horizon", "dt", "data"})
+_CHUNK_KEYS = _ROWS_KEYS | {"predicted_states", "predicted_frames"}
+_FRAME_KEYS = frozenset({"role", "offset", "dt", "format", "data"})
+_FRAME_NEEDS = _FRAME_KEYS - {"dt"}
+_NUMBER = frozenset({int, float})  # a JSON number as parsed; never bool or text
+MAX_LISTED_ERRORS = 5  # a schema error lists its first few problems; past that, only their count
 
 
 class RemotePolicyError(RuntimeError):
@@ -121,6 +130,46 @@ class WrongReply(RemotePolicyError):
 
 class ServerRefused(ValueError):
     """The server is not the one this client may use: protocol, version, artifact, specs or capabilities differ."""
+
+
+def validation_line(e: Any, limit: int = 300) -> str:
+    """A pydantic ``ValidationError`` as one short line that never shows the input. ``str(e)`` renders every error
+    with a repr of its input: for an infer reply near the cap that is the whole chunk, built in one C call that holds
+    the interpreter lock a stop waits on (1.2 ms of a 3 ms parse on the builder's Mac, 50 ms for a reply of 43,000
+    bad values), then cut to a few hundred characters (CHI-1121). Listing the errors costs per error, so only a few
+    are listed, and only when there are few."""
+    n = e.error_count()
+    if n > MAX_LISTED_ERRORS:
+        return f"{n} validation errors for {e.title}"[:limit]
+    parts = [f"{'.'.join(str(x) for x in err['loc']) or e.title}: {err['msg']}"
+             for err in e.errors(include_url=False, include_input=False, include_context=False)]
+    return f"{n} validation error{'s' if n > 1 else ''} for {e.title}: {'; '.join(parts)}"[:limit]
+
+
+def _error_line(e: Exception) -> str:
+    """``validation_line`` for a ``ValidationError``, else the error's own text, cut short."""
+    if hasattr(e, "error_count"):
+        return validation_line(e)
+    return " ".join(str(e).split())[:300]
+
+
+def _head(x: Any) -> str:
+    """At most a few items of what a reply sent, for a message: never a repr of all of it."""
+    if isinstance(x, dict):
+        x = list(x)
+    if isinstance(x, list) and len(x) > 8:
+        return f"{x[:8]!r:.200}... ({len(x)} items)"
+    return f"{x!r:.200}"
+
+
+def _check_numbers(values: Any, n: int, what: str) -> None:
+    """``values`` is a list of exactly ``n`` JSON numbers. The length first: a reply of any length costs no more
+    than one of the right length."""
+    if not isinstance(values, list) or len(values) != n:
+        got = f"{len(values)} values" if isinstance(values, list) else _head(values)
+        raise RemotePolicyError(f"{what} holds {got}, its rows and names need {n}")
+    if not all(type(x) in _NUMBER for x in values):
+        raise RemotePolicyError(f"{what} holds a value that is not a number")
 
 
 # ---------------------------------------------------------------- wire format (shared with fake_remote)
@@ -617,7 +666,7 @@ class HttpPolicy(Policy):
             obs = tuple(ObservationPart.model_validate(p) for p in info.get("observation_spec") or ())
             act = ActionSpec.model_validate(info.get("action_spec"))
         except (ValidationError, TypeError) as e:
-            problems.append(f"its specs do not validate: {' '.join(str(e).split())[:300]}")
+            problems.append(f"its specs do not validate: {_error_line(e)}")
             obs, act = (), None
         if act is not None and not obs:
             problems.append("it states no observation spec")
@@ -641,6 +690,12 @@ class HttpPolicy(Policy):
         info = _json(status, data, "info")
         if status != 200 or not isinstance(info, dict):
             raise refuse(f"policy server {self.url}: info replied {status}: {str(info)[:200]}")
+        if loaded and any(info.get(k) != self._info.get(k) for k in ("observation_spec", "action_spec")):
+            # Before the schema reads them: a reconnect can come mid-episode, and specs of any size that are not
+            # the loaded ones need no validation to be refused (CHI-1121, as decode_infer_reply).
+            raise WrongReply(f"policy server {self.url}: on a new connection it serves another policy (specs differ; "
+                             f"identity {str(info.get('identity'))[:21]}, the session loaded "
+                             f"{str(self._info['identity'])[:21]}): no call sent")
         problems, got = self._info_problems(info)
         if problems:
             raise refuse(f"policy server {self.url}: " + "; ".join(problems))
@@ -687,33 +742,87 @@ class HttpPolicy(Policy):
 
     def decode_infer_reply(self, data: bytes, call_id: str):
         """The chunk in an infer reply to ``call_id``, checked: this call's id, the loaded identity, the action
-        spec's names, the loaded horizon, finite values, no undeclared futures. ``data`` is already bounded."""
+        spec's names, the loaded horizon, finite values, no undeclared futures. ``data`` is already bounded.
+
+        A stop waits for the interpreter lock, and a C call holds it from start to end (``rplat.stop_signals``). So
+        no C call here does work that grows with what a reply holds, only with its size (CHI-1121): one JSON parse,
+        then checks in Python, which hands the lock over, that stop at the first fault: the keys, this call's id and
+        identity, the futures, the names, the horizon and exactly ``horizon x names`` values, all numbers. Only a
+        reply that passes them goes to the schema, which then finds a few problems at most, reported without the
+        reply's input (``validation_line``)."""
+        import pydantic_core
         from pydantic import ValidationError
 
+        where = f"policy server {self.url}"
+        bad = f"{where}: the reply is not an action chunk"
         try:
-            reply = _reply_model().model_validate_json(data)
+            raw = pydantic_core.from_json(data, allow_inf_nan=False)
+        except ValueError as e:
+            raise RemotePolicyError(f"{bad}: {' '.join(str(e).split())[:200]}") from None
+        if not isinstance(raw, dict) or raw.keys() != _REPLY_KEYS:
+            raise RemotePolicyError(f"{bad}: it holds {_head(raw)}, not the keys {sorted(_REPLY_KEYS)}")
+        echo, ident, body = raw["call_id"], raw["identity"], raw["chunk"]
+        if not isinstance(echo, str) or not isinstance(ident, str):
+            raise RemotePolicyError(f"{bad}: its call_id and identity must be text")
+        if echo != call_id:
+            raise WrongReply(f"{where}: the reply answers call {echo[:MAX_CALL_ID]!r}, not this call {call_id!r}")
+        if ident != self.identity:
+            raise WrongReply(f"{where}: the reply comes from identity {ident[:21]!r}, the session loaded "
+                             f"{self.identity[:21]!r}")
+        self._check_chunk_shape(body, bad)
+        try:
+            chunk = _reply_model().model_validate_json(data).chunk
         except ValidationError as e:
-            raise RemotePolicyError(f"policy server {self.url}: the reply is not an action chunk: "
-                                    f"{' '.join(str(e).split())[:300]}") from None
-        if reply.call_id != call_id:
-            raise WrongReply(f"policy server {self.url}: the reply answers call {reply.call_id[:MAX_CALL_ID]!r}, not "
-                             f"this call {call_id!r}")
-        if reply.identity != self.identity:
-            raise WrongReply(f"policy server {self.url}: the reply comes from identity {reply.identity[:21]!r}, the "
-                             f"session loaded {self.identity[:21]!r}")
-        chunk = reply.chunk
-        if tuple(chunk.names) != self._names:
-            raise RemotePolicyError(f"policy server {self.url}: the chunk's columns {list(chunk.names)} are not the "
-                                    f"action spec's {list(self._names)}")
-        if chunk.horizon != self.horizon:
-            raise RemotePolicyError(f"policy server {self.url}: the chunk has {chunk.horizon} rows, the server "
-                                    f"stated {self.horizon}")
+            raise RemotePolicyError(f"{bad}: {validation_line(e)}") from None
+        if tuple(chunk.names) != self._names or chunk.horizon != self.horizon:  # checked above; kept as a backstop
+            raise RemotePolicyError(f"{where}: the chunk is not {self.horizon} rows of the action spec's names")
         if not all(math.isfinite(x) for x in chunk.data):
             raise RemotePolicyError(f"policy server {self.url}: the chunk holds NaN or infinity")
         if not self.has("predicted_futures") and (chunk.predicted_states is not None or chunk.predicted_frames):
             raise RemotePolicyError(f"policy server {self.url}: the chunk carries predicted futures the server did not "
                                     "declare")
         return chunk
+
+    def _check_chunk_shape(self, body: Any, bad: str) -> None:
+        """The parsed chunk has this session's shape, checked in Python and stopping at the first fault (see
+        ``decode_infer_reply``): every list the schema would walk has the expected length, every value is of its
+        JSON type. Lengths are compared before any item is looked at."""
+        where = f"policy server {self.url}"
+        if not isinstance(body, dict) or not (_ROWS_KEYS <= body.keys() <= _CHUNK_KEYS):
+            raise RemotePolicyError(f"{bad}: the chunk holds {_head(body)}, not the keys {sorted(_ROWS_KEYS)} and "
+                                    "optional predicted futures")
+        states, frames = body.get("predicted_states"), body.get("predicted_frames")
+        if not self.has("predicted_futures") and (states is not None or frames):
+            raise RemotePolicyError(f"{where}: the chunk carries predicted futures the server did not declare")
+        names, horizon = body["names"], body["horizon"]
+        if names != list(self._names):
+            raise RemotePolicyError(f"{where}: the chunk's columns {_head(names)} are not the action spec's "
+                                    f"{list(self._names)}")
+        if type(horizon) is not int or horizon != self.horizon:
+            raise RemotePolicyError(f"{where}: the chunk has {_head(horizon)} rows, the server stated {self.horizon}")
+        _check_numbers(body["data"], self.horizon * len(self._names), f"{where}: the chunk")
+        if states is not None:
+            if not isinstance(states, dict) or states.keys() != _ROWS_KEYS:
+                raise RemotePolicyError(f"{bad}: its predicted states hold {_head(states)}, not the keys "
+                                        f"{sorted(_ROWS_KEYS)}")
+            s_names, s_horizon = states["names"], states["horizon"]
+            if not (isinstance(s_names, list) and all(type(s) is str and s for s in s_names)):
+                raise RemotePolicyError(f"{bad}: its predicted states' names are not all text")
+            if type(s_horizon) is not int or s_horizon < 1:
+                raise RemotePolicyError(f"{bad}: its predicted states' horizon {_head(s_horizon)} is not a whole "
+                                        "number >= 1")
+            _check_numbers(states["data"], s_horizon * len(s_names), f"{where}: the predicted states")
+        if frames is not None:
+            if not isinstance(frames, list):
+                raise RemotePolicyError(f"{bad}: its predicted frames are {_head(frames)}, not a list")
+            for f in frames:
+                if not (isinstance(f, dict) and _FRAME_NEEDS <= f.keys() <= _FRAME_KEYS
+                        and all(type(f[k]) is str and f[k] for k in ("role", "format", "data"))
+                        and type(f["offset"]) is int and f["offset"] >= 0
+                        and (f.get("dt") is None or (type(f["dt"]) in _NUMBER and f["dt"] > 0))):
+                    raise RemotePolicyError(f"{bad}: a predicted frame is {_head(f)}, not role, offset >= 0, "
+                                            "format, data and an optional dt > 0")
+
 
     def close(self) -> None:
         self._wire.close()
