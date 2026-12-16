@@ -75,7 +75,8 @@ class OpcUaLine(LineIO):
     def _open_client(self) -> Any:
         from asyncua.sync import Client
 
-        return Client(self.endpoint, timeout=self.timeout_s)
+        self._made = Client(self.endpoint, timeout=self.timeout_s)
+        return self._made
 
     def connect(self) -> None:
         with self._io:
@@ -225,6 +226,14 @@ def _testserver_problem(dev: Any) -> str:
         return "its local test server is not running"
     if d.get("endpoint") != srv.endpoint:
         return f"its client points at {d.get('endpoint')}, not the test server at {srv.endpoint}"
+    client = d.get("_client")
+    if client is not d.get("_made"):
+        return "its client is not the one its test opener made"
+    from asyncua.sync import Client
+
+    url = getattr(getattr(client, "aio_obj", None), "server_url", None)
+    if type(client) is not Client or url is None or url.geturl() != srv.endpoint:
+        return f"its client does not reach the test server at {srv.endpoint}"
     return ""
 
 
@@ -241,6 +250,7 @@ class OpcUaTestServerLine(OpcUaLine):
         super().__init__(f"opc.tcp://{LOCAL_HOST}:1/rplat/", signals=TEST_SIGNALS if signals is None else signals,
                          timeout_s=timeout_s)
         self._server: Any = None
+        self._made: Any = None  # the client the test opener made: the backend check holds the writer to it
 
     def _open_client(self) -> Any:
         from asyncua.sync import Client
@@ -250,7 +260,8 @@ class OpcUaTestServerLine(OpcUaLine):
             self.endpoint = self._server.endpoint
             # the test server's node ids: the namespace index it gave, one string id per signal
             self._nodes = {n: f"ns={self._server.ns};s={n}" for n in self._specs}
-        return Client(self.endpoint, timeout=self.timeout_s)
+        self._made = Client(self.endpoint, timeout=self.timeout_s)
+        return self._made
 
     def disconnect(self) -> None:
         try:

@@ -255,6 +255,7 @@ class _Guarded:
     def __init__(self, meta, lock):
         self._meta, self._lock = meta, lock
         self.pause_thread: str | None = None
+        self.pause_unlocked: str | None = None
         self.paused, self.go = threading.Event(), threading.Event()
         self.puts_unlocked = 0
 
@@ -262,8 +263,13 @@ class _Guarded:
         return getattr(self._meta, name)
 
     def find(self, cls, **where):
+        me = threading.current_thread().name
+        if me == self.pause_unlocked and not self._lock.held:  # a read after the lock was let go: B acts first
+            self.pause_unlocked = None
+            self.paused.set()
+            assert self.go.wait(10)
         out = self._meta.find(cls, **where)
-        if threading.current_thread().name == self.pause_thread and self._lock.held:
+        if me == self.pause_thread and self._lock.held:
             self.pause_thread = None
             self.paused.set()
             assert self.go.wait(10)
@@ -314,3 +320,45 @@ def test_two_people_at_once_cannot_both_act_on_one_state(world, second):
         assert isinstance(results["B"], c.ChangeoverRefused) and "no open changeover" in str(results["B"])
     assert g.puts_unlocked == 0
     assert meta.all(CheckException) == []
+
+
+@pytest.mark.parametrize("first,second", [("finish", "start"), ("cancel", "start"), ("done", "cancel"),
+                                          ("skip", "cancel")])
+def test_the_result_is_the_changeover_this_call_changed(world, first, second):
+    """Deterministic interleaving: B acts right after A lets the lock go. A's result is still the changeover A changed
+    (read back under the lock), never B's new one, and A never reports a refusal for a write that landed."""
+    meta, sid, a, b = world
+    lock = _Held()
+    g = _Guarded(meta, lock)
+    co = c.start(g, WS, sid, b, BY, lock=lock)
+    if first == "finish":
+        walk(g, sid)
+    ops = {"finish": lambda: c.finish(g, WS, sid, BY, lock=lock),
+           "cancel": lambda: c.cancel(g, WS, sid, BY, "wrong part", lock=lock),
+           "done": lambda: c.mark_done(g, WS, sid, STEPS[0], BY, lock=lock),
+           "skip": lambda: c.skip(g, WS, sid, STEPS[0], BY, "jammed", lock=lock),
+           "start": lambda: c.start(g, WS, sid, a, OTHER, lock=lock)}
+    results: dict[str, object] = {}
+
+    def run():
+        try:
+            results["A"] = ops[first]()
+        except c.ChangeoverRefused as e:
+            results["A"] = e
+
+    g.pause_unlocked = "A"
+    ta = threading.Thread(target=run, name="A")
+    ta.start()
+    while not g.paused.is_set() and ta.is_alive():
+        ta.join(0.01)
+    results["B"] = ops[second]()  # in the window, if A has one
+    g.go.set()
+    ta.join(10)
+    got = results["A"]
+    assert isinstance(got, c.Changeover), got
+    assert got.id == co.id and got.to_task_id == b
+    want = {"finish": "finished", "cancel": "cancelled", "done": "cancelled", "skip": "cancelled"}[first]
+    assert c.history(meta, WS, sid)[0].state == want
+    assert got.state == {"finish": "finished", "cancel": "cancelled"}.get(first, "open")
+    if first in ("done", "skip"):
+        assert got.step_state[STEPS[0]] == ("done" if first == "done" else "skipped")

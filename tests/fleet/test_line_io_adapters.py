@@ -205,6 +205,23 @@ def test_the_test_server_line_is_a_fake_only_on_its_own_server(testline, server)
         slots.is_fake(testline)
 
 
+def test_a_replaced_client_is_not_the_test_servers(testline, server):
+    """The check looks at the client that writes, not only at the host and port fields."""
+    from pymodbus.client import ModbusTcpClient
+
+    old = testline._client
+    testline._client = ModbusTcpClient("127.0.0.1", port=server.port, timeout=1, retries=0)
+    try:
+        with pytest.raises(FakeDeviceRefused, match="not the one its test opener made"):
+            slots.is_fake(testline)
+        testline._made = testline._client  # even claimed as made: it reaches another server
+        with pytest.raises(FakeDeviceRefused, match="does not reach the test server"):
+            slots.is_fake(testline)
+    finally:
+        testline._client.close()
+        testline._client = testline._made = old
+
+
 def test_a_patched_opener_is_not_the_test_servers(testline):
     testline._open_client = lambda: None
     with pytest.raises(FakeDeviceRefused, match="opener"):
@@ -284,5 +301,13 @@ def test_opcua_test_server_line_is_a_fake_only_on_its_own_server():
         line.endpoint = "opc.tcp://127.0.0.1:1/rplat/"
         with pytest.raises(FakeDeviceRefused, match="not the test server"):
             slots.is_fake(line)
+        line.endpoint = line._server.endpoint
+        made, line._client = line._client, object()  # a client the opener did not make
+        try:
+            with pytest.raises(FakeDeviceRefused, match="not the one its test opener made"):
+                slots.is_fake(line)
+        finally:
+            line._client = made
+        assert slots.is_fake(line)
     finally:
         line.disconnect()

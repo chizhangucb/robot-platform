@@ -197,6 +197,19 @@ def _testserver_problem(dev: Any) -> str:
         return "its local test server is not running on its own store"
     if d.get("host") != LOCAL_HOST or d.get("port") != srv.port:
         return f"its client points at {d.get('host')}:{d.get('port')}, not the test server at {LOCAL_HOST}:{srv.port}"
+    return _client_problem(d.get("_client"), d.get("_made"), srv.port)
+
+
+def _client_problem(client: Any, made: Any, port: int) -> str:
+    """The client that writes is the one the test opener made, a pymodbus TCP client aimed at the test server."""
+    from pymodbus.client import ModbusTcpClient
+
+    if client is not made:
+        return "its client is not the one its test opener made"
+    params = getattr(client, "comm_params", None)
+    if type(client) is not ModbusTcpClient or getattr(params, "host", None) != LOCAL_HOST \
+            or getattr(params, "port", None) != port:
+        return f"its client does not reach the test server at {LOCAL_HOST}:{port}"
     return ""
 
 
@@ -219,6 +232,7 @@ class ModbusTestServerLine(ModbusLine):
             layout.setdefault(table, set()).add(address)
         self._store = ModbusStore(layout)
         self._server: Any = None
+        self._made: Any = None  # the client the test opener made: the backend check holds the writer to it
 
     def _open_client(self) -> Any:
         from pymodbus.client import ModbusTcpClient
@@ -228,7 +242,8 @@ class ModbusTestServerLine(ModbusLine):
         if self._server is None or not self._server.running:
             self._server = LocalModbusServer(self._store, unit_id=self.device_id).start()
             self.port = self._server.port
-        return ModbusTcpClient(LOCAL_HOST, port=self._server.port, timeout=self.timeout_s, retries=0)
+        self._made = ModbusTcpClient(LOCAL_HOST, port=self._server.port, timeout=self.timeout_s, retries=0)
+        return self._made
 
     def disconnect(self) -> None:
         try:

@@ -273,9 +273,16 @@ def start(meta: Any, workspace_id: str, station_id: str, task_id: str, by: str,
         e = _put(meta, workspace_id, station_id, n, STARTED, {
             "seq": 0, "to_task_id": task_id, "from_task_id": from_task, "by": by,
             "steps": [{"name": s.name, "asks": s.asks} for s in steps]})
-    co = current(meta, workspace_id, station_id)
-    assert co is not None and co.id == e.id
-    return co
+        return _this(meta, workspace_id, station_id, e.id)
+
+
+def _this(meta: Any, workspace_id: str, station_id: str, changeover_id: str) -> Changeover:
+    """The changeover just written, read back while the caller still holds the lock: the result is the one this
+    call changed, never one another caller started after the lock was let go."""
+    for co in history(meta, workspace_id, station_id):
+        if co.id == changeover_id:
+            return co
+    raise ChangeoverRefused(f"changeover {changeover_id} was written but does not read back: the record is broken")
 
 
 def mark_done(meta: Any, workspace_id: str, station_id: str, step: str, by: str, lock: Any = None) -> Changeover:
@@ -286,9 +293,9 @@ def mark_done(meta: Any, workspace_id: str, station_id: str, step: str, by: str,
         _check_step(co, step)
         if co.step_state[step] == DONE:
             raise ChangeoverRefused(f"step {step!r} is already done")
-        _put(meta, workspace_id, station_id, n, STEP, {"changeover_id": co.id, "seq": co.seq + 1, "step": step, "state": DONE,
-                                          "by": by})
-    return _open(meta, workspace_id, station_id)[0]
+        _put(meta, workspace_id, station_id, n, STEP, {"changeover_id": co.id, "seq": co.seq + 1, "step": step,
+                                                        "state": DONE, "by": by})
+        return _this(meta, workspace_id, station_id, co.id)
 
 
 def skip(meta: Any, workspace_id: str, station_id: str, step: str, by: str, reason: str,
@@ -308,9 +315,9 @@ def skip(meta: Any, workspace_id: str, station_id: str, step: str, by: str, reas
         exc = meta.put(CheckException(workspace_id=workspace_id, check=f"{KIND}:{step}", skipped_by=by,
                                       reason=reason.strip(), station_id=station_id))
         _put(meta, workspace_id, station_id, n, STEP, {"changeover_id": co.id, "seq": co.seq + 1, "step": step,
-                                                        "state": SKIPPED,
-                                          "by": by, "reason": reason.strip(), "exception_id": exc.id})
-    return _open(meta, workspace_id, station_id)[0]
+                                                        "state": SKIPPED, "by": by, "reason": reason.strip(),
+                                                        "exception_id": exc.id})
+        return _this(meta, workspace_id, station_id, co.id)
 
 
 def _check_step(co: Changeover, step: str) -> None:
@@ -331,9 +338,7 @@ def finish(meta: Any, workspace_id: str, station_id: str, by: str, lock: Any = N
         if why:
             raise ChangeoverRefused(f"changeover {co.id} cannot finish: {'; '.join(why)}")
         _put(meta, workspace_id, station_id, n, FINISHED, {"changeover_id": co.id, "seq": co.seq + 1, "by": by})
-    out = current(meta, workspace_id, station_id)
-    assert out is not None
-    return out
+        return _this(meta, workspace_id, station_id, co.id)
 
 
 def cancel(meta: Any, workspace_id: str, station_id: str, by: str, reason: str, lock: Any = None) -> Changeover:
@@ -344,10 +349,8 @@ def cancel(meta: Any, workspace_id: str, station_id: str, by: str, reason: str, 
     with _lock(lock):
         co, n = _open(meta, workspace_id, station_id)
         _put(meta, workspace_id, station_id, n, CANCELLED, {"changeover_id": co.id, "seq": co.seq + 1, "by": by,
-                                               "reason": reason.strip()})
-    out = current(meta, workspace_id, station_id)
-    assert out is not None
-    return out
+                                                             "reason": reason.strip()})
+        return _this(meta, workspace_id, station_id, co.id)
 
 
 def resolve_task(meta: Any, workspace_id: str, task: str) -> str:
