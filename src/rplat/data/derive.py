@@ -50,6 +50,10 @@ from rplat.data.revision import (
 )
 from rplat.schema import DatasetRevision, Episode, HeldOutSet, NormStats, Split, new_id
 
+#: what a recipe's ``task`` is, and where an importer finds one (CHI-1006)
+TASK_HELP = ("the id of the task the revision is for (task_ and 16 letters or digits). An episode with a task is "
+             "picked only by a recipe for it; one with none, such as a LeRobot import's, by a recipe for any task. "
+             "`rplat import lerobot` records a task for each dataset it imports and prints its id")
 #: parameters the runner supplies to steps; a recipe cannot set them
 INJECTED = frozenset({"sessions", "exceptions", "roots", "held_out", "held_sessions", "generated_sessions", "train"})
 RECIPE_KEYS = frozenset({"name", "task", "task_version", "sessions", "held_out", "steps"})
@@ -102,7 +106,11 @@ class RevisionRecipe:
             raise ValueError(f"unknown recipe key(s) {unknown}; expected {sorted(RECIPE_KEYS)}")
         for k in ("name", "task", "sessions"):
             if not d.get(k):
-                raise ValueError(f"the recipe needs {k!r}")
+                raise ValueError(f"the recipe needs {k!r}" + (f": {TASK_HELP}" if k == "task" else ""))
+        from rplat.schema.ids import is_id
+
+        if not is_id(d["task"], "task"):
+            raise ValueError(f"the recipe's task {d['task']!r} is not a task id: {TASK_HELP}")
         steps = []
         for i, s in enumerate(d.get("steps") or ()):
             if not isinstance(s, Mapping) or "step" not in s or set(s) - {"step", "params"}:

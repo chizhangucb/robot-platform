@@ -51,7 +51,7 @@ def settings(tmp_path, text):
 
 def test_ladder_and_recipes(cli, tmp_path):
     out = js(cli("ladder", "--json"))
-    assert [r["number"] for r in out["rungs"]] == [1, 2] and out["planned"]
+    assert [r["number"] for r in out["rungs"]] == [1, 2, 3, 4, 5, 6] and out["planned"]
     f = recipe_file(tmp_path)
     a = js(cli("recipe", "add", f, "--json"))
     assert a["made"] and a["version"] == 1
@@ -144,7 +144,7 @@ def test_advise_prints_a_recommendation_only(cli):
     out = js(cli("advise", b.c.id, "--rung", "1", "--json"))
     assert out["verdict"] == "continue" and out["recommendation_only"] is True
     assert "nothing was started" in cli("advise", b.c.id, "--rung", "2").output
-    assert "no rung" in cli("advise", b.c.id, "--rung", "5", code=2).output
+    assert "no rung" in cli("advise", b.c.id, "--rung", "7", code=2).output
 
 
 def test_promote_check_and_history(cli, tmp_path):

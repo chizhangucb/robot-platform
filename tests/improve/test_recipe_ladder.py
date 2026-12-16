@@ -1,5 +1,5 @@
-"""A11 recipes as config on rungs 1 and 2: a recipe file names its rung, fits its bounds, and is stored as
-write-once versions."""
+"""A11 recipes as config on rungs 1 to 6 (3 to 6 from C04): a recipe file names its rung, fits its bounds, and is
+stored as write-once versions."""
 from __future__ import annotations
 
 import copy
@@ -23,34 +23,38 @@ def rung1(**over):
     return d
 
 
-def test_the_ladder_has_rungs_one_and_two_cheapest_first():
-    assert [(r.number, r.name) for r in RUNGS] == [(1, "bc"), (2, "bc_large")]
+def test_the_ladder_has_rungs_one_to_six_cheapest_first():
+    assert [(r.number, r.name) for r in RUNGS] == [(1, "bc"), (2, "bc_large"), (3, "dagger_weighted"),
+                                                    (4, "recap_lite"), (5, "residual_rl"), (6, "distill")]
     assert RUNGS[0].max_hidden < RUNGS[1].max_hidden and RUNGS[0].max_steps < RUNGS[1].max_steps
-    assert next_rung(RUNGS[0]) is RUNGS[1] and next_rung(RUNGS[1]) is None
+    assert [next_rung(r) for r in RUNGS] == [*RUNGS[1:], None]
     assert rung(1) is rung("1") is rung("bc") is RUNGS[0]
+    assert rung("recap_lite") is rung(4) is RUNGS[3]
+    assert [r.number for r in RUNGS if r.needs_base] == [5, 6]
 
 
-@pytest.mark.parametrize("which", [0, 3, "dagger_weighted", "", None, True, 1.0, "BC"])
+@pytest.mark.parametrize("which", [0, 7, "dagger", "", None, True, 1.0, "BC", "lerobot policies (ACT first)"])
 def test_an_unbuilt_or_unknown_rung_is_refused_by_name(which):
     with pytest.raises(UnknownRung):
         rung(which)
 
 
 def test_a_planned_rung_names_the_pr_that_builds_it():
-    with pytest.raises(UnknownRung, match="C04"):
-        rung("dagger_weighted")
-    assert dict(PLANNED)["distill"] == "C04"
+    with pytest.raises(UnknownRung, match="B02"):
+        rung("lerobot policies (ACT first)")
+    assert dict(PLANNED) == {"lerobot policies (ACT first)": "B02"}
 
 
 def test_each_default_recipe_loads_on_its_rung():
     for r in RUNGS:
         cfg = RecipeConfig.from_dict(dict(r.default_recipe))
-        assert cfg.rung is r and cfg.train.trainer == "bc"
+        assert cfg.rung is r and cfg.train.trainer == r.trainer
 
 
 @pytest.mark.parametrize("over,word", [
     ({"hidden": [256, 256]}, "layers up to 128"), ({"steps": 6000}, "up to 5000 training steps"),
-    ({"max_seconds": 301}, "time cap up to 300"), ({"rung": 9}, "no rung"), ({"rung": "recap_lite"}, "planned"),
+    ({"max_seconds": 301}, "time cap up to 300"), ({"rung": 9}, "no rung"), ({"rung": "lerobot policies (ACT first)"}, "planned"),
+    ({"rung": "recap_lite"}, "runs trainer recap_lite"),
     ({"key": "Bad Key"}, "lowercase"), ({"compute": "skypilot"}, "compute"), ({"lr": 0.0}, "lr"),
 ])
 def test_a_recipe_that_does_not_fit_its_rung_or_a10_is_refused(over, word):

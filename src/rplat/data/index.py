@@ -45,6 +45,7 @@ from rplat.data.session import (
     SessionReader,
     control_topic,
     episode_spans,
+    gap_overlaps,
     recover_unsealed,
     recovered_path,
     FileState,
@@ -385,12 +386,13 @@ def build_records(reader: SessionReader, *, raw_log_key: str | None = None, raw_
 
     recovered = recovery is not None
     copied = recovery is None and reader.recovery_record is not None  # the file says it is a recovered copy
+    gaps = reader.recovery_gaps  # log times its recovery left out (messages with no channel record)
     episodes = []
     for index, (ep_id, sp) in enumerate(sorted(spans.items(), key=lambda kv: kv[1]["start"])):
         sd = sp["start_data"]
         commit = sp["commit"]
         flags = []
-        if commit is None:
+        if commit is None or gap_overlaps(sp, gaps):  # or a recovery left out part of it
             flags.append("incomplete")
         if recovered:
             flags.append("recovered")
