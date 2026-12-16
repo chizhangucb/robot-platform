@@ -533,8 +533,6 @@ def register(app: typer.Typer) -> None:
             sha = ds.expected_sha256(ep.session_id) or ""
             recorded = actions_of(ep, path, sha)
             rec = t.sync(require_level_assessment(scene, state))
-            if rec is None:
-                raise ReproduceRefused("the twin has no record: its scene does not reach a level")
             pins = asset_pins_of(ds.meta, ds.session(ep.session_id))
             result = reproduce(scene, state, ep, recorded.actions, twin_id=rec.id, hz=recorded.hz,
                                times_ns=recorded.times_ns, station_id=t.station.id, asset_pins=pins)
@@ -553,15 +551,17 @@ def register(app: typer.Typer) -> None:
                      demos: str = typer.Option(..., "--demos", help="Dataset revision id of the real demos."),
                      count: int = typer.Option(50, "--count", help="How many episodes to generate."),
                      seed: int = typer.Option(1, "--seed", help="First episode seed. Later episodes add 1."),
-                     steps: int = typer.Option(40, "--steps", help="Control steps per episode."),
+                     steps: int = typer.Option(None, "--steps", help="Control steps per episode (default: a full "
+                                               "episode, 14 s at the station's control rate)."),
                      shift_joint: str = typer.Option(None, "--shift-joint", help="Joint to add --shift-rad to."),
                      shift_rad: float = typer.Option(0.0, "--shift-rad", help="Radians added to --shift-joint."),
                      out: Path = typer.Option(None, "--out", help="Directory for the session file: the raw session folder a rebuild reads (<home>/sessions). Any other folder is refused."),
                      workspace: str = Workspace, as_json: bool = JsonOption) -> None:
         """Generate sim episodes and ingest them when their action distribution matches the real demos.
 
-        Needs cotraining_data (L3). Exit 1 when the twin is too low, there are no real demos, or a joint's mean
-        or standard deviation is past the limit. Nothing is written in that case.
+        Needs cotraining_data. Frames are stamped at the station snapshot's control rate, the rate the session
+        states. Exit 1 when the twin is too low, there are no real demos, or a joint's mean or standard deviation
+        is past the limit. Nothing is written in that case.
         """
         import os
 
@@ -589,9 +589,8 @@ def register(app: typer.Typer) -> None:
             raise typer.Exit(1)
         try:
             rec = t.sync(require_level_assessment(scene, state))
-            if rec is None:
-                raise GenerateRefused("the twin has no record: its scene does not reach a level")
-            settings = GeneratorSettings(seed=seed, count=count, steps=steps, shift_joint=shift_joint, shift_rad=shift_rad)
+            settings = GeneratorSettings(seed=seed, count=count, steps=steps, hz=snap.control_hz,
+                                         shift_joint=shift_joint, shift_rad=shift_rad)
             out_dir = out or (t.platform.home / "sessions")
             result = generate(ds, rev, scene, state, settings, twin_id=rec.id, out_dir=out_dir,
                               station_id=t.station.id, snapshot_id=snap.id, snapshot_digest=snap.digest)
@@ -604,7 +603,8 @@ def register(app: typer.Typer) -> None:
         emit(body, wants_json(ctx, as_json),
              f"generated {len(result.episode_ids)} episodes in {result.elapsed_s:.2f} s "
              f"({rate:.1f} episodes/min) loadavg {load[0]} {load[1]} {load[2]}\n"
-             f"session {result.session_id}\nprovenance {result.provenance}")
+             f"{result.steps} steps each at {result.hz:g} Hz, {result.succeeded} of {len(result.episode_ids)} "
+             f"succeeded\nsession {result.session_id}\nprovenance {result.provenance}")
 
     @grp.command("capture")
     def capture_cmd(ctx: typer.Context, target: str = Target,
@@ -722,7 +722,12 @@ def register(app: typer.Typer) -> None:
 
 
 def require_level_assessment(scene, state):
-    """The assessed twin, including one that has not reached a level. ``sync`` needs the assessment either way."""
+    """The twin's assessment, which must reach a level: a scene that reaches none (base values missing) is refused
+    by name here, before any record is looked up, so a stale record of an earlier level is never used."""
     from rplat.twin import fidelity as fid
 
-    return fid.assess(scene, state)
+    a = fid.assess(scene, state)
+    if a.level is None:
+        raise fid.VerdictRefused("the twin's scene reaches no fidelity level: "
+                                 + "; ".join(a.blockers.get("L1", ["base values are missing"])))
+    return a

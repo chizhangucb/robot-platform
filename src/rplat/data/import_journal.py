@@ -220,7 +220,7 @@ def import_ids_in(raw_dir: Path) -> set[str]:
                 out.add(stem)
     if raw.is_dir():
         for p in raw.iterdir():
-            if p.name.startswith(STAGING) and _ID.match(p.name[len(STAGING):]):
+            if p.name.startswith(STAGING) and _ID.match(p.name[len(STAGING):]) and _is_folder(p):
                 out.add(p.name[len(STAGING):])
     q = raw / QUARANTINE
     if q.is_dir():  # what a sweep left aside is settled by the next, journal or not
@@ -488,7 +488,7 @@ def _sweep_one(raw: Path, index: Any, iid: str, extra: list[str], out: Swept) ->
         return
     names = sorted({*files.values(), *extra})
     names = [n for n in names if n not in referenced and "/" not in n and not n.startswith(".")]  # never touched
-    if j is None and not (raw / f"{STAGING}{iid}").exists() and not any((raw / n).exists() for n in names):
+    if j is None and not _is_folder(raw / f"{STAGING}{iid}") and not any((raw / n).exists() for n in names):
         return  # only a lock is left: nothing to decide
     sid_of = {name: sid for sid, name in files.items()}
     if not _never_published(raw, index, iid, j):
@@ -520,7 +520,7 @@ def _never_published(raw: Path, index: Any, iid: str, j: Journal | None) -> bool
     removed before anything can publish), or the index was born before the journal went pending: every switch of
     this import would then be in the index's history, and the current generation lists none of its sessions (the
     caller checked). A lost index, an index newer than the journal, or no journal at all cannot vouch."""
-    if (raw / f"{STAGING}{iid}").is_dir():
+    if _is_folder(raw / f"{STAGING}{iid}"):
         return True
     born = index.born_ns()
     return j is not None and j.pending_ns is not None and born is not None and born < j.pending_ns
@@ -547,7 +547,7 @@ def _quarantine(raw: Path, iid: str, names: list[str], sid_of: dict[str, str], o
         else:
             moved.append(name)
     stage = raw / f"{STAGING}{iid}"
-    if stage.exists():
+    if _is_folder(stage):
         os.replace(stage, dest / "staging")
     jp = _journal_path(raw, iid)
     half = jp.with_name(jp.name + ".tmp")  # a journal write that never landed: it may be the committed mark, kept
@@ -571,9 +571,15 @@ def _drop_journal(raw: Path, iid: str) -> None:
     p.unlink(missing_ok=True)
 
 
+def _is_folder(p: Path) -> bool:
+    """A staging folder is a real directory. A file or a link that only has its name is not an import's: no sweep
+    moves, deletes or decides by it."""
+    return p.is_dir() and not p.is_symlink()
+
+
 def _drop_staging(raw: Path, iid: str) -> bool:
     stage = raw / f"{STAGING}{iid}"
-    if stage.exists():
+    if _is_folder(stage):
         shutil.rmtree(stage)
         return True
     return False

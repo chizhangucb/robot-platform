@@ -6,6 +6,11 @@ refusal, not a pass. Each generated episode is a sim session with source ``gener
 names the twin, the scene that ran (read back from the model) and the generator settings. The session is published
 only after the comparison passes, and only while the demo files still have the bytes that were read. Every episode
 records its own start (seed, ball, tray, arm), so a reproduction starts where it started.
+
+What a session holds: per frame the measured joints with the velocities the model had, the commanded and the
+applied action, stamped at the station snapshot's control rate (any other rate is refused before anything runs);
+per episode the outcome read from the model at its end (``outcome_evidence`` in the file, the outcome label in the
+index once the session is listed). No camera streams: the data is for state co-training.
 """
 from __future__ import annotations
 
@@ -23,7 +28,9 @@ from pathlib import Path
 from typing import Any
 
 from rplat.adapters.data_source.sim_generator import (
-    GEN_STEPS,
+    GEN_CONSENT,
+    GEN_LICENSE,
+    GEN_OWNER,
     HZ,
     JOINTS,
     MEAN_TOL_RAD,
@@ -31,14 +38,12 @@ from rplat.adapters.data_source.sim_generator import (
     STD_TOL_RAD,
     SimGenError,
     SimGenerator,
+    full_steps,
     provenance,
 )
 from rplat.twin.reproduce import require_decision
 
 DECISION = "cotraining_data"
-LICENSE = "internal"
-OWNER = "rplat"
-CONSENT = "sim-generated"
 
 
 class GenerateRefused(ValueError):
@@ -51,7 +56,7 @@ class GeneratorSettings:
 
     seed: int
     count: int
-    steps: int = GEN_STEPS
+    steps: int | None = None  # None: a full episode at ``hz`` (``sim_generator.full_steps``)
     hz: float = HZ
     shift_joint: str | None = None
     shift_rad: float = 0.0
@@ -65,8 +70,10 @@ class GeneratorSettings:
         try:
             _whole(self.seed, "seed", 0)
             _whole(self.count, "count", 1)
-            _whole(self.steps, "steps", 1)
             _hz(self.hz)
+            if self.steps is None:
+                object.__setattr__(self, "steps", full_steps(self.hz))
+            _whole(self.steps, "steps", 1)
             _shift(self.shift_joint, self.shift_rad)
         except SimGenError as e:
             raise GenerateRefused(str(e)) from None
@@ -200,6 +207,7 @@ class _Clock:
 
 
 def _check_times(episodes: Sequence[Any], period_ns: int) -> None:
+    """Every episode (anything with ``frames`` that have ``time_ns``) runs one period per frame, after the last."""
     last = -1
     for ep in episodes:
         if not ep.frames:
@@ -256,12 +264,16 @@ class Generated:
     episodes_per_min: float
     path: str
     derivation_id: str
+    steps: int = 0
+    hz: float = HZ
+    succeeded: int = 0  # episodes whose outcome read from the model is success
 
     def to_dict(self) -> dict[str, Any]:
         return {"session_id": self.session_id, "episode_ids": list(self.episode_ids), "provenance": self.provenance,
                 "settings_digest": self.settings_digest, "scene_digest": self.scene_digest, "twin_id": self.twin_id,
                 "elapsed_s": self.elapsed_s, "episodes_per_min": self.episodes_per_min, "path": self.path,
-                "derivation_id": self.derivation_id, "decision": DECISION, "count": len(self.episode_ids)}
+                "derivation_id": self.derivation_id, "decision": DECISION, "count": len(self.episode_ids),
+                "steps": self.steps, "hz": self.hz, "succeeded": self.succeeded}
 
 
 def _on_sigterm(signum: int, frame: Any) -> None:
@@ -324,6 +336,12 @@ def _raw_folder(ds: Any, out_dir: Any) -> Path:
                               f"{out_dir} is another folder, where a rebuild would lose the session while its "
                               "derivation stayed")
     return Path(raw)
+
+
+def raw_key(final: Path) -> str:
+    """The index key of a published session file: ``sessions/<name>``, the home-relative key ``rplat run`` and a
+    rebuild record, so a home that is moved or copied reads its own file (never an absolute path into another)."""
+    return f"sessions/{Path(final).name}"
 
 
 def _staging_dir(out_dir: Path) -> Path:
@@ -427,6 +445,7 @@ def _generate(ds: Any, revision: Any, scene: Any, state: Any, settings: Generato
         raise GenerateRefused(f"revision {revision.id} has no task")
     if assessment.scene_digest != scene.digest():
         raise GenerateRefused("the assessed scene digest does not match the scene")
+    _same_rate(ds, settings.hz, station_id=station_id, snapshot_id=snapshot_id, snapshot_digest=snapshot_digest)
     ds.index.finish_generates(ds.meta)  # a run that stopped earlier is finished before this one reads anything
     view = training_view(ds, revision)  # checks on: a refused revision never becomes a demo set
     _demo_stations(ds, view, station_id)
@@ -490,9 +509,41 @@ def _generate(ds: Any, revision: Any, scene: Any, state: Any, settings: Generato
     finally:
         lock.release()  # a no-op after _stop_run; else the journal stays and the next open finishes the run
     ds.paths[session_id] = final
+    _label_outcomes(ds, ids, rolls)
     rate = (len(ids) / elapsed * 60.0) if elapsed > 0 else float("inf")
     return Generated(session_id, ids, prov, digest, rolls[0].scene_digest, twin_id, elapsed, rate, str(final),
-                     drv.id)
+                     drv.id, settings.steps, settings.hz, sum(1 for r in rolls if r.success))
+
+
+def _same_rate(ds: Any, hz: float, *, station_id: str, snapshot_id: str, snapshot_digest: str) -> None:
+    """The rate the frames are stamped at is the rate the session's station snapshot states, or nothing runs: a
+    session that states one rate and is stamped at another trains at the wrong time step."""
+    from rplat.schema import StationSnapshot
+
+    snap = ds.meta.try_get(StationSnapshot, snapshot_id) if isinstance(snapshot_id, str) and snapshot_id else None
+    if snap is None:
+        raise GenerateRefused(f"station snapshot {snapshot_id!r} is not stored, so the rate it states cannot be "
+                              "checked against the rate the generator stamps")
+    if snap.digest != snapshot_digest:
+        raise GenerateRefused(f"station snapshot {snapshot_id} has digest {str(snap.digest)[:12]}, not the "
+                              f"{str(snapshot_digest)[:12]} given")
+    if snap.station_id != station_id:
+        raise GenerateRefused(f"station snapshot {snapshot_id} is of another station ({snap.station_id}), not "
+                              f"{station_id}")
+    stated = float(snap.control_hz)
+    if not (math.isfinite(stated) and stated > 0) or round(1e9 / stated) != round(1e9 / float(hz)):
+        raise GenerateRefused(f"the generator stamps frames at {float(hz):g} Hz, station snapshot {snapshot_id} "
+                              f"states {stated:g} Hz: the session would state one rate and be stamped at another")
+
+
+def _label_outcomes(ds: Any, ids: Sequence[str], rolls: Sequence[Any]) -> None:
+    """Each generated episode's outcome as read from the model at its end, recorded in the index after the session
+    is listed, as ``rplat run`` does. The facts it was read from are in the file (``outcome_evidence``). Signals
+    wait until every label is in; one that cannot be written leaves that episode's outcome unknown, never guessed."""
+    with _signals_deferred():
+        for eid, rolled in zip(ids, rolls):
+            ds.index.set_outcome(eid, "success" if rolled.success else "failure")
+    ds.refresh()
 
 
 def _publish(ds: Any, revision: Any, run: Any, lock: Any, episodes: Sequence[Any], rolls: Sequence[Any],
@@ -511,7 +562,8 @@ def _publish(ds: Any, revision: Any, run: Any, lock: Any, episodes: Sequence[Any
                          hz=hz, provenance_text=prov)
         # the demos can change while the session is being written; check again before anything is recorded
         _guard_demos(ds, revision, demo_episodes, token)
-        built = ds.index._prepare(draft, str(final))  # read back from the bytes that will be published
+        # read back from the bytes that will be published, under the home-relative key a run or a rebuild records
+        built = ds.index._prepare(draft, raw_key(final))
         _check_built(built, session_id, ids, prov, run_id)
         run = gj.mark_publishing(ds.index.root, run)
         os.replace(draft, final)
@@ -548,167 +600,83 @@ def _write_generated(path: Path, episodes: Sequence[Any], rolls: Sequence[Any], 
     back from the model after the reset (seed, ball pose, tray position, arm), tagged with the twin, the scene that
     ran and the generator. The file records the run that wrote it (``generate_journal.MARKER``).
 
-    ``SourceEpisode`` is frozen, so the start travels beside the episode in its rollout.
+    ``SourceEpisode`` is frozen, so the start travels beside the episode in its rollout; the frames written are the
+    rollout's, the same values the episode's were built from.
     """
     from rplat.data.generate_journal import MARKER
-    from rplat.data.session import SessionMeta, SessionWriter
+    from rplat.data.session import SessionMeta
 
     if not (len(rolls) == len(episodes) == len(ids)):
         raise GenerateRefused(f"{len(rolls)} rollouts and {len(ids)} ids for {len(episodes)} episodes")
-    hz = kw["hz"]
-    period = round(1e9 / hz)
-    _check_times(episodes, period)
-    first = episodes[0].frames[0].time_ns
-    clock = _Clock(first)
+    if not rolls or not rolls[0].frames:
+        raise GenerateRefused("a generated episode has no frames")
+    first = rolls[0].frames[0].time_ns
     meta = SessionMeta(session_id=session_id, workspace_id=kw["workspace_id"], station_id=kw["station_id"],
                        snapshot_id=kw["snapshot_id"], snapshot_digest=kw["snapshot_digest"], mode="sim",
                        started_at_ns=first)
+
+    def episode(rolled: Any) -> dict[str, Any]:
+        if not rolled.start or rolled.start.get("seed") != rolled.seed:
+            raise GenerateRefused(f"rollout of seed {rolled.seed} has no start read back from the model")
+        if not rolled.end or rolled.end.get("outcome") not in ("success", "failure"):
+            raise GenerateRefused(f"rollout of seed {rolled.seed} has no outcome read from the model")
+        ic = {**rolled.start, "tags": [f"twin:{kw['twin_id']}", f"scene:{rolled.scene_digest}",
+                                       f"generator:{kw['settings_digest']}"]}
+        return {"source": "generated", "task_id": kw["task_id"], "task_version": kw["task_version"],
+                "initial_condition": ic, "provenance": provenance_text, "license": GEN_LICENSE, "owner": GEN_OWNER,
+                "consent": GEN_CONSENT}
+
+    write_rollouts(path, meta, rolls, ids, hz=kw["hz"], episode=episode,
+                   markers={MARKER: {"run_id": run_id, "session_id": session_id}}, need_velocity=True)
+
+
+def write_rollouts(path: Path, meta: Any, rolls: Sequence[Any], ids: Sequence[str], *, hz: float,
+                   episode: Callable[[Any], Mapping[str, Any]], markers: Mapping[str, Any] | None = None,
+                   need_velocity: bool = False) -> None:
+    """Rollouts (``sim_generator.Rolled``) as one sealed session: the one writer loop for sessions built from
+    System 0 rollouts.
+
+    Per rollout: ``begin_episode`` with ``episode(rolled)`` (source, task, start, rights), then per frame the
+    measured joints with their velocities, the commanded and the applied action and the control step, then the end
+    with the outcome facts read from the model (``outcome_evidence``, as a sim6 collect records them), then one
+    sample after the end so the episode commits. Frames are one period of ``hz`` apart, or nothing is written. With
+    ``need_velocity`` a frame with no velocity for every joint is refused. A failure or a stop removes the file.
+    """
+    from rplat.data.session import SessionWriter
+
+    if len(rolls) != len(ids) or not rolls:
+        raise GenerateRefused(f"{len(rolls)} rollouts for {len(ids)} episode ids")
+    period = round(1e9 / hz)
+    _check_times(rolls, period)
+    if need_velocity and any(len(f.velocity) != len(JOINTS) for r in rolls for f in r.frames):
+        raise GenerateRefused(f"a rolled frame has no velocity for each of the {len(JOINTS)} joints")
+    clock = _Clock(rolls[0].frames[0].time_ns)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         raise GenerateRefused(f"{path} already exists")
-    w = SessionWriter(path, meta, clock_ns=clock, markers={MARKER: {"run_id": run_id, "session_id": session_id}})
+    w = SessionWriter(path, meta, clock_ns=clock, markers=dict(markers) if markers else None)
     try:
         w.add_arm(ROLE, JOINTS, hz)
-        for ep, rolled, eid in zip(episodes, rolls, ids):
-            start = ep.frames[0].time_ns
-            end = ep.frames[-1].time_ns
-            if not rolled.start or rolled.start.get("seed") != rolled.seed:
-                raise GenerateRefused(f"rollout of seed {rolled.seed} has no start read back from the model")
-            ic = {**rolled.start, "tags": [f"twin:{kw['twin_id']}", f"scene:{rolled.scene_digest}",
-                                           f"generator:{kw['settings_digest']}"]}
+        for rolled, eid in zip(rolls, ids):
+            start, end = rolled.frames[0].time_ns, rolled.frames[-1].time_ns
             clock.t = start
-            w.begin_episode(eid, source="generated", t_ns=start, task_id=kw["task_id"],
-                            task_version=kw["task_version"], initial_condition=ic, provenance=provenance_text,
-                            license=LICENSE, owner=OWNER, consent=CONSENT)
-            state = [0.0] * len(JOINTS)
-            for i, frame in enumerate(ep.frames):
-                clock.t = frame.time_ns
-                state = [float(x) for x in frame.observations[f"{ROLE}/joint_states"]]
-                applied = [float(x) for x in frame.observations[f"{ROLE}/applied"]]
-                w.joint_states(ROLE, frame.time_ns, state, [0.0] * len(JOINTS))
-                w.action_commanded(ROLE, frame.time_ns, list(frame.action))
-                w.action_applied(ROLE, frame.time_ns, applied)
-                w.control_step(ROLE, frame.time_ns, i, control_source="scripted_skill",
-                               takeover_phase="autonomous", applied_time_ns=frame.time_ns)
+            w.begin_episode(eid, t_ns=start, **episode(rolled))
+            for i, f in enumerate(rolled.frames):
+                clock.t = f.time_ns
+                w.joint_states(ROLE, f.time_ns, list(f.state), list(f.velocity))
+                w.action_commanded(ROLE, f.time_ns, list(f.commanded))
+                w.action_applied(ROLE, f.time_ns, list(f.applied))
+                w.control_step(ROLE, f.time_ns, i, control_source="scripted_skill",
+                               takeover_phase="autonomous", applied_time_ns=f.time_ns)
             clock.t = end
-            w.end_episode(t_ns=end)
+            w.end_episode(t_ns=end, extra={"outcome_evidence": dict(rolled.end)} if rolled.end else None)
             after = end + period
             clock.t = after
-            w.joint_states(ROLE, after, state, [0.0] * len(JOINTS))
+            last = rolled.frames[-1]
+            w.joint_states(ROLE, after, list(last.state), list(last.velocity))
             w.poll()
         w.close()
     except BaseException:
         w.abandon()
         path.unlink(missing_ok=True)
         raise
-
-
-def record_reference(path: Path, *, workspace_id: str, station_id: str, snapshot_id: str, snapshot_digest: str,
-                     task_id: str, seeds: Sequence[int], steps: int = GEN_STEPS, hz: float = HZ) -> tuple[str, list[str]]:
-    """A sealed session of scripted episodes stated as source ``real``, for the distribution comparison.
-
-    The rollout is the same System 0 path the generator uses, with no shift. The caller is who states that
-    these rows are the real demos. This function does not infer that from the path.
-    """
-    from rplat.adapters.data_source.sim_generator import iter_rollouts
-    from rplat.data.session import SessionMeta, SessionWriter
-    from rplat.schema import new_id
-
-    rolled = list(iter_rollouts(list(seeds), steps=steps, hz=hz))
-    if len(rolled) != len(seeds):
-        raise GenerateRefused(f"reference rollout returned {len(rolled)} episodes, not {len(seeds)}")
-    period = round(1e9 / hz)
-    first = rolled[0].frames[0].time_ns
-    clock = _Clock(first)
-    session_id = new_id("ses")
-    meta = SessionMeta(session_id=session_id, workspace_id=workspace_id, station_id=station_id,
-                       snapshot_id=snapshot_id, snapshot_digest=snapshot_digest, mode="teleop",
-                       started_at_ns=first)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    w = SessionWriter(path, meta, clock_ns=clock)
-    ids = []
-    try:
-        w.add_arm(ROLE, JOINTS, hz)
-        for ep in rolled:
-            start, end = ep.frames[0].time_ns, ep.frames[-1].time_ns
-            eid = new_id("ep")
-            ids.append(eid)
-            clock.t = start
-            w.begin_episode(eid, source="real", t_ns=start, task_id=task_id, task_version=1,
-                            initial_condition={"seed": ep.seed})
-            state = [0.0] * len(JOINTS)
-            for i, frame in enumerate(ep.frames):
-                clock.t = frame.time_ns
-                state = list(frame.state)
-                w.joint_states(ROLE, frame.time_ns, state, [0.0] * len(JOINTS))
-                w.action_commanded(ROLE, frame.time_ns, list(frame.commanded))
-                w.action_applied(ROLE, frame.time_ns, list(frame.applied))
-                w.control_step(ROLE, frame.time_ns, i, control_source="scripted_skill",
-                               takeover_phase="autonomous", applied_time_ns=frame.time_ns)
-            clock.t = end
-            w.end_episode(t_ns=end)
-            after = end + period
-            clock.t = after
-            w.joint_states(ROLE, after, state, [0.0] * len(JOINTS))
-            w.poll()
-        w.close()
-    except BaseException:
-        w.abandon()
-        path.unlink(missing_ok=True)
-        raise
-    return session_id, ids
-
-
-def record_failure(path: Path, *, workspace_id: str, station_id: str, snapshot_id: str, snapshot_digest: str,
-                   task_id: str, seed: int, steps: int, hz: float = HZ,
-                   record_start: bool = True) -> tuple[str, str, tuple[float, float, float], bool]:
-    """One scripted episode recorded as source ``sim``, for a later failure replay. Returns session id, episode
-    id, ball position and whether the task succeeded. The initial condition is the start read back after the reset;
-    with ``record_start`` False only the seed is recorded, as an episode of an older writer is."""
-    from rplat.adapters.data_source.sim_generator import iter_rollouts
-    from rplat.data.session import SessionMeta, SessionWriter
-    from rplat.schema import new_id
-
-    rolled = list(iter_rollouts([seed], steps=steps, hz=hz))
-    if len(rolled) != 1:
-        raise ReproduceError("the failure rollout did not return one episode")
-    ep = rolled[0]
-    period = round(1e9 / hz)
-    first = ep.frames[0].time_ns
-    clock = _Clock(first)
-    session_id, eid = new_id("ses"), new_id("ep")
-    meta = SessionMeta(session_id=session_id, workspace_id=workspace_id, station_id=station_id,
-                       snapshot_id=snapshot_id, snapshot_digest=snapshot_digest, mode="sim", started_at_ns=first)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    w = SessionWriter(path, meta, clock_ns=clock)
-    try:
-        w.add_arm(ROLE, JOINTS, hz)
-        clock.t = first
-        w.begin_episode(eid, source="sim", t_ns=first, task_id=task_id, task_version=1,
-                        initial_condition=ep.start if record_start else {"seed": seed})
-        state = list(ep.frames[0].state)
-        for i, frame in enumerate(ep.frames):
-            clock.t = frame.time_ns
-            state = list(frame.state)
-            w.joint_states(ROLE, frame.time_ns, state, [0.0] * len(JOINTS))
-            w.action_commanded(ROLE, frame.time_ns, list(frame.commanded))
-            w.action_applied(ROLE, frame.time_ns, list(frame.applied))
-            w.control_step(ROLE, frame.time_ns, i, control_source="scripted_skill", takeover_phase="autonomous",
-                           applied_time_ns=frame.time_ns)
-        end = ep.frames[-1].time_ns
-        clock.t = end
-        w.end_episode(t_ns=end)
-        after = end + period
-        clock.t = after
-        w.joint_states(ROLE, after, state, [0.0] * len(JOINTS))
-        w.poll()
-        w.close()
-    except BaseException:
-        w.abandon()
-        path.unlink(missing_ok=True)
-        raise
-    return session_id, eid, ep.ball, ep.success
-
-
-class ReproduceError(ValueError):
-    """record_failure could not roll the episode."""

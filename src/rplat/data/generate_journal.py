@@ -14,11 +14,19 @@ undone if the run stops, however it stops (an exception, Ctrl-C, SIGTERM from an
 - **Finishing.** ``finish_all`` runs on the next open (``Index()``, ``Datasets.from_platform``), every rebuild and
   every generate. A run whose session the index lists committed: its journal is closed. A run that is ``staged``, or
   ``publishing`` under an index that was born before it and does not list it, never published: its draft, its final
-  file (only when the file's own marker names this run) and its derivation are removed, the journal last. Anything
-  else may have been published to an index that is gone, so its files are moved to ``<staging>/quarantine/<run>/``
-  with a named line, never deleted. Each step can be stopped and run again: the journal goes last.
+  file and its derivation are removed, the journal last. Anything else may have been published to an index that is
+  gone, so its files are moved to ``<staging>/quarantine/<run>/`` with a named line, never deleted. Each step can be
+  stopped and run again: the journal goes last.
 
-Which file a run wrote is read from the file (``MARKER``, a metadata record), never from its name.
+Recovery touches only what the run made, whatever its journal says (a journal is a file anyone can write). A file
+is removed or moved only when it is the run's own (``_ours``): its marker (``MARKER``, a metadata record read from
+the file, never its name) names this run and its session, the file holds that session, and the index lists neither
+the session nor the file (by key or by bytes). A derivation is removed only when it is a ``twin_generate``
+derivation of the run's session. Anything else the journal names is left in place and named in the finish lines.
+Recovery never overwrites either: a move into quarantine takes a fresh name when its name is taken (a hard link,
+which fails rather than replace, then the old name is unlinked), and the quarantine folder is a fresh one when its
+name holds anything but a folder. The other writes and removals here touch only the run's own journal and lock under
+``<index>/twin-generate-runs/``.
 """
 from __future__ import annotations
 
@@ -237,33 +245,140 @@ def _never_published(index: Any, run: Run) -> bool:
     return born is not None and run.publishing_ns is not None and born < run.publishing_ns
 
 
-def _remove_files(run: Run) -> list[str]:
+def _indexed_as(index: Any, path: Path, session_id: str | None) -> str | None:
+    """How the index lists the file at ``path``, or None: a row for the session the file holds, a row whose raw key
+    is this file, or a row whose recorded sha256 is this file's bytes (a copy of a listed capture)."""
+    from rplat.data.session import sha256_file
+
+    rows = index.rows("session")
+    home = Path(index.root).parent
+    here = path.resolve()
+    sha: str | None = None
+    for r in rows:
+        if session_id is not None and r["session_id"] == session_id:
+            return f"the index lists its session {session_id}"
+        key = r.get("raw_log_key") or ""
+        if key and (Path(key) if Path(key).is_absolute() else home / key).resolve() == here:
+            return f"the index lists it as the raw file of session {r['session_id']}"
+        if r.get("raw_sha256"):
+            sha = sha or sha256_file(path)
+            if sha == r["raw_sha256"]:
+                return f"its bytes are the raw file of session {r['session_id']} the index lists"
+    return None
+
+
+def _ours(index: Any, run: Run, path: Path) -> str | None:
+    """None when ``path`` is a file this run wrote and nothing else uses, so recovery may remove or move it; else
+    why it is kept. The file must carry this run's marker naming the run's session, hold that session, and not be
+    listed by the index."""
+    from rplat.data.session import SessionReader
+
+    if path.is_symlink() or not path.is_file():
+        return "it is not a plain file"
+    mark = marker_of(path)
+    if mark is None or mark.get("run_id") != run.run_id or mark.get("session_id") != run.session_id:
+        return f"it carries no generate marker of run {run.run_id} and session {run.session_id}"
+    try:
+        held = SessionReader(path).meta.session_id
+    except Exception:  # noqa: BLE001 - a file whose session cannot be read is not known to be the run's
+        return "its session cannot be read"
+    if held != run.session_id:
+        return f"it holds session {held}, not the run's {run.session_id}"
+    return _indexed_as(index, path, held)
+
+
+def _keep_line(run: Run, path: Path, why: str) -> str:
+    return f"generate run {run.run_id}: kept {path} in place, it is not the run's own ({why})"
+
+
+def _remove_files(index: Any, run: Run, lines: list[str]) -> list[str]:
     gone = []
-    draft = Path(run.draft)
-    if draft.exists():
-        draft.unlink()
-        gone.append(str(draft))
-    final = Path(run.final)
-    if final.exists():
-        mark = marker_of(final)
-        if mark is not None and mark.get("run_id") == run.run_id:  # only the file this run wrote
-            final.unlink()
-            gone.append(str(final))
-    for d in {draft.parent, final.parent}:
+    for p in dict.fromkeys((Path(run.draft), Path(run.final))):
+        if not (p.exists() or p.is_symlink()):
+            continue
+        why = _ours(index, run, p)
+        if why:
+            lines.append(_keep_line(run, p, why))
+            continue
+        p.unlink()
+        gone.append(str(p))
+    for d in {Path(run.draft).parent, Path(run.final).parent}:
         if d.is_dir():
             _fsync_dir(d)
     return gone
 
 
-def _quarantine(index_root: Path, run: Run) -> Path:
-    dest = Path(run.draft).parent / QUARANTINE / run.run_id
-    dest.mkdir(parents=True, exist_ok=True)
-    for src in (Path(run.draft), Path(run.final)):
-        if src.exists() and (src == Path(run.draft) or (marker_of(src) or {}).get("run_id") == run.run_id):
-            os.replace(src, dest / src.name)
+def _fresh(base: Path) -> Path:
+    """``base`` or, when that name is taken, ``base`` with ``.1``, ``.2``, ... before its suffix: a name nothing
+    holds now. ``_move_fresh`` and ``_quarantine_dir`` take it without overwriting, so a race is a retry."""
+    if not (base.exists() or base.is_symlink()):
+        return base
+    k = 1
+    while True:
+        cand = base.with_name(f"{base.stem}.{k}{base.suffix}")
+        if not (cand.exists() or cand.is_symlink()):
+            return cand
+        k += 1
+
+
+def _move_fresh(src: Path, dest_dir: Path, name: str) -> Path | None:
+    """Move ``src`` into ``dest_dir`` under ``name``, or a fresh name when ``name`` is taken (``_fresh``). Never
+    overwrites: the new name is made with a hard link, which fails rather than replace what is there, and only then
+    is ``src`` unlinked. None when the folder cannot take a link (``src`` stays where it was)."""
+    for _ in range(100):
+        target = _fresh(dest_dir / name)
+        try:
+            os.link(src, target, follow_symlinks=False)
+        except FileExistsError:
+            continue  # taken since ``_fresh`` looked: another name
+        except OSError:
+            return None
+        os.unlink(src)
+        return target
+    return None
+
+
+def _quarantine_dir(base: Path) -> Path:
+    """A folder for the run's quarantined files: ``base`` when it is a plain folder (an earlier pass made it), else
+    a fresh name. A file, a link or anything else at ``base`` is left as it is."""
+    base.parent.mkdir(parents=True, exist_ok=True)
+    cand = base
+    while True:
+        try:
+            cand.mkdir()
+            return cand
+        except FileExistsError:
+            if cand.is_dir() and not cand.is_symlink():
+                return cand
+            cand = _fresh(base)
+
+
+def _quarantine(index: Any, run: Run, lines: list[str]) -> Path:
+    """Move the run's own files (``_ours``) and its journal into ``<staging>/quarantine/<run>/``. Nothing there is
+    overwritten: a name already taken gets a fresh one (``_move_fresh``), and a file that cannot be moved without
+    overwriting stays in place, named in ``lines``. The journal moves last, and only when every file of the run
+    left its place."""
+    index_root = Path(index.root)
+    dest = _quarantine_dir(Path(run.draft).parent / QUARANTINE / run.run_id)
+    stuck = False
+    for src in dict.fromkeys((Path(run.draft), Path(run.final))):
+        if not (src.exists() or src.is_symlink()):
+            continue
+        why = _ours(index, run, src)
+        if why:
+            lines.append(_keep_line(run, src, why))
+            continue
+        got = _move_fresh(src, dest, src.name)
+        if got is None:
+            stuck = True
+            lines.append(f"generate run {run.run_id}: kept {src} in place, it cannot be moved into {dest} without "
+                         "overwriting")
+        elif got.name != src.name:
+            lines.append(f"generate run {run.run_id}: {dest / src.name} was taken, so {src} went to {got}")
     p = _journal(index_root, run.run_id)
-    if p.exists():
-        os.replace(p, dest / "journal.json")
+    if p.exists() and not stuck and _move_fresh(p, dest, "journal.json") is None:
+        lines.append(f"generate run {run.run_id}: kept its journal {p} in place, it cannot be moved into {dest} "
+                     "without overwriting")
     _fsync_dir(dest)
     return dest
 
@@ -279,13 +394,13 @@ def finish(index: Any, meta: Any, run: Run, lines: list[str] | None = None) -> b
         out.append(f"generate run {run.run_id} was published (session {run.session_id}): its journal is closed")
         return True
     if not _never_published(index, run):
-        dest = _quarantine(root, run)
+        dest = _quarantine(index, run, out)
         out.append(f"quarantined generate run {run.run_id}: it said publishing but this index cannot vouch that it "
                    f"never published, so nothing was deleted; its files are in {dest} (derivation {run.derivation_id} "
                    "kept). Review them and delete the folder when you are done")
-        return True
+        return not _journal(root, run.run_id).exists()  # a file that could not move keeps the journal for a retry
     if not run.files_gone:
-        gone = _remove_files(run)
+        gone = _remove_files(index, run, out)
         if meta is None:
             write_run(root, replace(run, files_gone=True))
             out.append(f"rolled back generate run {run.run_id}: {len(gone)} file(s) removed; its derivation "
@@ -294,11 +409,20 @@ def finish(index: Any, meta: Any, run: Run, lines: list[str] | None = None) -> b
     elif meta is None:
         return False
     from rplat.adapters.meta.rollback import forget_derivation
+    from rplat.schema import Derivation
 
-    forget_derivation(meta, run.derivation_id)
+    drv = meta.try_get(Derivation, run.derivation_id)
+    if drv is None:
+        what = f"no derivation {run.derivation_id} was stored"
+    elif drv.operation != "twin_generate" or drv.output_id != run.session_id:
+        what = (f"kept derivation {run.derivation_id}, it is a {drv.operation} derivation of {drv.output_id}, not "
+                f"the twin_generate derivation of session {run.session_id}")
+    else:
+        forget_derivation(meta, run.derivation_id)
+        what = f"derivation {run.derivation_id} removed"
     _drop_journal(root, run.run_id)
-    out.append(f"rolled back generate run {run.run_id} (session {run.session_id} never published): files and "
-               f"derivation {run.derivation_id} removed")
+    out.append(f"rolled back generate run {run.run_id} (session {run.session_id} never published): its own files "
+               f"removed, {what}")
     return True
 
 
