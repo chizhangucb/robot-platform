@@ -112,6 +112,41 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+FileState = tuple[int, int, int, int, int]  # (device, inode, size, mtime ns, ctime ns) of the file at a path
+
+
+def _state(st: os.stat_result) -> FileState:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def file_state(path: Path) -> FileState:
+    """The state of the file at ``path`` now (``sha256_and_state``)."""
+    return _state(os.stat(path))
+
+
+def sha256_and_state(path: Path) -> tuple[str, FileState]:
+    """The sha256 of the file at ``path`` and the state of the file it read, from one open handle (the state is read
+    before the bytes). A parse of ``path`` after this parsed exactly these bytes when ``check_unchanged`` then finds
+    the same state: a replace, a rename (back) or a write of the file all change its inode or its ctime."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        state = _state(os.fstat(f.fileno()))
+        while block := f.read(1 << 20):
+            h.update(block)
+    return h.hexdigest(), state
+
+
+def check_unchanged(path: Path, state: FileState) -> None:
+    """Raise ``SessionError`` unless the file at ``path`` is still the one ``state`` was read from, unchanged."""
+    try:
+        now = file_state(path)
+    except FileNotFoundError:
+        now = None
+    if now != state:
+        raise SessionError(f"{Path(path).name} changed while it was read (another file took its name, or it was "
+                           "written): what was hashed is not what was parsed, so it is not used")
+
+
 def canonical_json(data: Any) -> str:
     return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
@@ -907,6 +942,7 @@ def recover_unsealed(src: str | Path, dst: str | Path | None = None) -> Recovery
     """
     src = Path(src)
     dst = Path(dst) if dst else recovered_path(src)
+    digest, state = sha256_and_state(src)  # the bytes parsed below are these, checked before anything is published
     raw = RawFile(src)
     if raw.sealed:
         raise SessionError(f"{src} is sealed: nothing to recover")
@@ -914,7 +950,6 @@ def recover_unsealed(src: str | Path, dst: str | Path | None = None) -> Recovery
     if meta_rec is None:
         raise SessionError(f"{src} has no {META} record: cannot tell which session it is")
     meta = SessionMeta.from_record(meta_rec)
-    digest = sha256_file(src)
     count = 0
     _clean_dead_parts(dst)
     part = dst.with_name(f"{dst.name}.{os.getpid()}.{secrets.token_hex(4)}.part")  # one per recovery
@@ -934,6 +969,7 @@ def recover_unsealed(src: str | Path, dst: str | Path | None = None) -> Recovery
                 fw.close_chunk()  # a chunk ends with its WriteTimes record, as the writer made it
         fw.close_chunk()
         fw.finish()
+        check_unchanged(src, state)
         os.chmod(part, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
         if not _is_recovery_of(part, meta.session_id, digest) or sum(RawFile(part).message_counts.values()) != count:
             raise SessionError(f"the recovery of {src} did not come out sealed and whole: not publishing it")

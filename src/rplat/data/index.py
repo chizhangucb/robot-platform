@@ -47,7 +47,9 @@ from rplat.data.session import (
     episode_spans,
     recover_unsealed,
     recovered_path,
-    sha256_file,
+    FileState,
+    check_unchanged,
+    sha256_and_state,
     episode_of,
 )
 from rplat.schema import (
@@ -294,12 +296,19 @@ def _episode_rights(sd: Mapping[str, Any], source: str, mode: str, episode_id: s
 
 
 class RebuildError(SessionError):
-    """A rebuild found raw files it could not read. The index was left as it was. ``bad`` maps file to reason."""
+    """A rebuild found raw files it could not index, or (``check_listed``) it would unlist indexed sessions. The index
+    was left as it was. ``bad`` maps file to reason, ``missing`` maps an indexed session it would unlist to why."""
 
-    def __init__(self, bad: dict[str, str]):
+    def __init__(self, bad: dict[str, str], missing: dict[str, str] | None = None):
         self.bad = bad
-        super().__init__("rebuild refused, the index is unchanged; unreadable raw files: "
-                         + "; ".join(f"{k} ({v})" for k, v in bad.items()))
+        self.missing = dict(missing or {})
+        parts = []
+        if bad:
+            parts.append("raw files it cannot index: " + "; ".join(f"{k} ({v})" for k, v in bad.items()))
+        if self.missing:
+            parts.append("indexed sessions it would unlist: " + "; ".join(f"{k} ({v})"
+                                                                         for k, v in self.missing.items()))
+        super().__init__("rebuild refused, the index is unchanged; " + "; ".join(parts))
 
 
 @dataclass
@@ -312,6 +321,7 @@ class Built:
     events: list[Event]
     recovery: Recovery | None = None
     generate_run: str | None = None  # the run id a ``twin generate`` marker inside the file names
+    read_as: FileState | None = None  # the state of the file whose bytes were hashed and parsed (``_prepare``)
 
 
 def build_records(reader: SessionReader, *, raw_log_key: str | None = None, raw_sha256: str | None = None,
@@ -415,6 +425,10 @@ class Index:
         self.incomplete_imports: dict[str, str] = {}  # session id -> why the last rebuild left it out
         self.swept: list[str] = []  # what the last rebuild swept or rolled forward, one line per import
         self.dropped_labels: list[dict[str, Any]] = []  # labels the last rebuild moved to ``label_dropped``
+        self.left_unsealed: dict[str, str] = {}  # file name -> why the last rebuild left it out (``recover_unsealed``)
+        self.switched = False  # whether the last rebuild switched a new generation in (False: nothing changed)
+        self.reread: dict[str, str] = {}  # listed file -> why the last rebuild read it again (``check_listed``)
+        self.unlisted_why: dict[str, str] = {}  # listed session -> why its file is not the one indexed (``check_listed``)
         self._held = threading.local()  # (pid, depth): how deep this thread holds the writer lock through this object
         self.finished: list[str] = []  # what opening this index finished of generate runs that stopped
         self.finish_generates()
@@ -635,7 +649,7 @@ class Index:
         from rplat.data.generate_journal import MARKER
 
         key = raw_log_key or f"sessions/{raw_path.name}"
-        digest = sha256_file(raw_path)
+        digest, state = sha256_and_state(raw_path)  # one handle; the parse below is checked to be of these bytes
         reader = SessionReader(raw_path)
         mark = reader.metadata_record(MARKER)
         run = mark.get("run_id") if mark else None
@@ -648,6 +662,8 @@ class Index:
             built = build_records(SessionReader(recovery.path), raw_log_key=key, raw_sha256=digest, original=reader,
                                   recovery=recovery, recovered_log_key=f"sessions/{recovered_path(raw_path).name}")
         built.generate_run = run
+        check_unchanged(raw_path, state)
+        built.read_as = state
         return built
 
     @staticmethod
@@ -677,7 +693,8 @@ class Index:
                        "log_time_ns": e.log_time_ns, "record_json": rec(e)} for e in built.events],
         }
 
-    def rebuild(self, raw_dir: str | Path, *, meta: Any = None) -> list[str]:
+    def rebuild(self, raw_dir: str | Path, *, meta: Any = None, recover_unsealed: bool = True,
+                check_listed: bool = False, unlist_missing: bool = False) -> list[str]:
         """Replace the four rebuilt tables with what every raw file in ``raw_dir`` gives. Labels are kept. Returns
         the session ids. No file is chosen or skipped by its name (``_read_raw``): a recovered copy is known by the
         recovery record inside it and is reached through its original when that is here. A ``twin generate`` run
@@ -695,14 +712,42 @@ class Index:
         current index) or its raw journal says committed, and every session it names is there with the bytes it
         committed. Its failing episodes get their ``invalid`` labels in the same generation as the episodes. An
         import that is not committed is never indexed; once nothing runs it any more, it is swept after the switch
-        (``swept`` has a line for each). Why each session was left out is in ``incomplete_imports``."""
+        (``swept`` has a line for each). Why each session was left out is in ``incomplete_imports``.
+
+        Unsealed files (CHI-988). A run that is still recording has an unsealed file that no index lists, exactly like
+        one a crash left, and nothing on disk tells them apart. With ``recover_unsealed=False`` (``rplat index
+        rebuild``, which may run next to a collect) such a file is left as it is: not read, not recovered, not
+        indexed, named in ``left_unsealed``; so is one that cannot be read and that no index lists (a run that has
+        just created it). An unsealed file the index already lists was recovered before, and is read as ever.
+
+        Listed files (``check_listed``, what ``rplat index rebuild`` uses). A file name says where a session was,
+        not what is there now, so every file the index lists is checked against its row by identity before anything
+        is read, recovered, swept or switched (``_check_listed``): the session id inside it and its sha256. A listed
+        session whose file is gone or now holds another session would be unlisted, so the rebuild is refused naming
+        it unless ``unlist_missing`` (then the file at its name is an unlisted file like any other). A listed file that
+        cannot be read refuses. One whose bytes changed, or that is unsealed and was never recovered, refuses unless
+        ``recover_unsealed`` (then it is read again, named in ``reread``). Whatever else would leave a listed session
+        out refuses too, before the sweep. A refusal raises ``RebuildError`` and changes nothing.
+
+        A rebuild that would switch in exactly the rows the index holds switches nothing (``switched`` is False), so
+        a second rebuild in a row changes nothing."""
         from rplat.data.import_journal import sweep
 
         raw = Path(raw_dir)
         with self._locked():  # an import publishing meanwhile waits: what is published cannot move under the decision
             self.finish_generates(meta)  # a generate run that stopped is finished before anything is read
             self.incomplete_imports = {}
-            pairs, bad = self._read_raw(raw)
+            self.left_unsealed = {}
+            self.reread = {}
+            self.unlisted_why = {}
+            self.switched = False
+            expect: dict[str, tuple[str, str]] = {}
+            if check_listed:  # before any read that writes (a recovered copy): a refusal changes nothing
+                ok, expect = self._check_listed(raw, recover_unsealed=recover_unsealed, unlist_missing=unlist_missing)
+                listed = None if recover_unsealed else ok
+            else:
+                listed = None if recover_unsealed else {Path(r["raw_log_key"] or "").name for r in self.rows("session")}
+            pairs, bad = self._read_raw(raw, listed, expect)
             seen: dict[str, tuple[str, Built]] = {}
             unique = []
             paths: dict[str, Path] = {}
@@ -723,11 +768,25 @@ class Index:
             unique, in_flight = self._settled_generates(unique, published)
             builts, self.incomplete_imports, leftovers = _committed_imports(unique, raw, published)
             self.incomplete_imports.update(in_flight)
+            if check_listed and not unlist_missing:  # whatever the reason, a listed session is never dropped unasked
+                lost = published - {b.session.id for b in builts}
+                if lost:
+                    raise RebuildError({}, missing={sid: self.incomplete_imports.get(sid)
+                                                    or "no raw file in the folder gives it" for sid in sorted(lost)})
+            flags = self._gate_imports(builts, paths)  # gated before the sweep, so a refusal below changes nothing
+            moved: dict[str, str] = {}
+            for b in builts:  # what is switched in and gated was parsed from the very bytes hashed: still there
+                try:
+                    check_unchanged(paths[b.session.id], b.read_as)
+                except SessionError as e:
+                    moved[paths[b.session.id].name] = str(e)
+            if moved:
+                raise RebuildError(moved)
             # before the switch, against the index as it is: a published import whose journal lags is rolled forward
-            # while this generation still lists it, and only what is proven never published is deleted
+            # while this generation still lists it, and only what is proven never published is deleted. A Ctrl-C
+            # waits for the sweep (``ctrl_c_held`` inside it), then is raised.
             self.swept = []
             sweep(raw, self, extra_files=leftovers, lines=self.swept)
-            flags = self._gate_imports(builts, paths)
             if meta is not None:
                 for b in builts:
                     if b.recovery is not None:
@@ -752,34 +811,115 @@ class Index:
             # a generation that unlists published sessions (another folder, a lost file) ends what this index can
             # vouch for: an import whose journal went pending before now may have been one of them
             unlisted = published - {b.session.id for b in builts}
-            self._commit(changes, reborn=bool(unlisted))  # episodes and their invalid labels switch in together
+            # no birth yet (a new index): the first generation is written, so the index vouches from now on
+            if unlisted or self.born_ns() is None or any(rows != self.rows(t) for t, rows in changes.items()):
+                self._commit(changes, reborn=bool(unlisted))  # episodes and their invalid labels switch in together
+                self.switched = True
             self.dropped_labels = gone
         return [b.session.id for b in builts]
 
-    def _read_raw(self, raw: Path) -> tuple[list[tuple[Path, Built]], dict[str, str]]:
+    def _check_listed(self, raw: Path, *, recover_unsealed: bool, unlist_missing: bool
+                      ) -> tuple[set[str], dict[str, tuple[str, str]]]:
+        """Check every file the index lists against its row, by identity, reading only (no recovered copy). Returns
+        the names that hold their listed session (to be read as listed) and, for each one whose bytes are the ones
+        indexed, (session id, sha256) for ``_read_raw`` to check again on the bytes it parses. Raises
+        ``RebuildError`` naming each file and session it refuses (see ``rebuild``)."""
+        bad: dict[str, str] = {}
+        missing: dict[str, str] = {}
+        ok: set[str] = set()
+        expect: dict[str, tuple[str, str]] = {}
+        for r in self.rows("session"):
+            sid, key = r["session_id"], r["raw_log_key"] or ""
+            p = _in_folder(raw, key)
+            if p is None:
+                missing[sid] = f"its raw file {key or '(none recorded)'} is not in {raw}"
+                continue
+            try:
+                want = json.loads(r["record_json"]).get("raw_sha256")
+                digest, st = sha256_and_state(p)
+                reader = SessionReader(p)
+                got, sealed = reader.meta.session_id, reader.sealed
+                check_unchanged(p, st)
+            except Exception as e:  # noqa: BLE001 - whatever is wrong with it, it is not the file indexed
+                bad[p.name] = f"session {sid} is indexed from it, and it cannot be read ({type(e).__name__}: {e})"
+                continue
+            if got != sid:
+                missing[sid] = (f"its raw file {key} now holds session {got}, not {sid}: another file took its name, "
+                                "so it is not the file indexed")
+                continue
+            if digest != want:
+                why = f"its bytes changed since it was indexed (sha256 {digest[:12]}, indexed {str(want)[:12]})"
+            elif not sealed and r.get("recovered_sha256") is None:
+                why = "it is unsealed and was never recovered"
+            else:
+                ok.add(p.name)
+                expect[p.name] = (sid, digest)
+                continue
+            if recover_unsealed:
+                ok.add(p.name)
+                self.reread[p.name] = f"session {sid}: {why}; read again (--recover-unsealed)"
+            else:
+                bad[p.name] = (f"session {sid} is indexed from it, and {why}: not recovered or indexed again "
+                               "(--recover-unsealed reads it again once nothing writes it)")
+        if bad or (missing and not unlist_missing):
+            raise RebuildError(bad, missing={} if unlist_missing else missing)
+        self.unlisted_why = missing
+        return ok, expect
+
+    def _read_raw(self, raw: Path, listed: set[str] | None = None, expect: Mapping[str, tuple[str, str]] | None = None
+                  ) -> tuple[list[tuple[Path, Built]], dict[str, str]]:
         """Every ``*.mcap`` file of ``raw`` read into records, and each file that cannot be read with why. What a file
         is comes from its own content, never its name: a recovered copy (it records ``rplat.recovery``) is reached
         through its original when the original is here with the bytes the copy names, and is indexed on its own,
-        flagged ``recovered``, when it is not. Every other sealed session is indexed whatever it is called."""
+        flagged ``recovered``, when it is not. Every other sealed session is indexed whatever it is called.
+
+        ``listed`` (the file names the current index lists) leaves out each unsealed or unreadable file it does not
+        name, and the recovered copies of those sessions, into ``left_unsealed``; None reads them all. ``expect``
+        (``_check_listed``) maps a listed file to the session and sha256 it was checked to hold: a file whose parsed
+        bytes are not those any more is refused."""
         files = sorted(p for p in raw.glob("*.mcap") if p.is_file())
         copies: list[tuple[Path, dict[str, str]]] = []
         pairs: list[tuple[Path, Built]] = []
         bad: dict[str, str] = {}
+        left: set[str] = set()  # sessions of unsealed files left out: their copies are left out too
+        expect = expect or {}
+
+        def checked(p: Path, b: Built) -> Built:
+            want = expect.get(p.name)
+            if want is not None and (b.session.id, b.session.raw_sha256) != want:
+                raise SessionError(f"it changed while the rebuild read it: it holds session {b.session.id}, sha256 "
+                                   f"{str(b.session.raw_sha256)[:12]}, not the listed session {want[0]}")
+            return b
+
         for p in files:
             try:
-                rec = SessionReader(p).recovery_record
+                reader = SessionReader(p)
+                rec = reader.recovery_record
                 if rec is not None:
                     copies.append((p, rec))
                     continue
-                pairs.append((p, self._prepare(p)))
+                if listed is not None and p.name not in listed and not reader.sealed:
+                    left.add(reader.meta.session_id)
+                    self.left_unsealed[p.name] = ("unsealed and no index lists it: a run may still be writing it, or a "
+                                                  "crash left it; left as it is (an index rebuild with "
+                                                  "--recover-unsealed recovers it once no run is writing)")
+                    continue
+                pairs.append((p, checked(p, self._prepare(p))))
             except Exception as e:  # noqa: BLE001 - report every bad file, whatever is wrong with it
+                if listed is not None and p.name not in listed:
+                    self.left_unsealed[p.name] = (f"cannot be read ({type(e).__name__}: {e}) and no index lists it: "
+                                                  "a run may have just created it; left as it is")
+                    continue
                 bad[p.name] = f"{type(e).__name__}: {e}"
         originals = {(b.session.id, b.session.raw_sha256) for _, b in pairs}
         for p, rec in copies:
             if (rec.get("session_id"), rec.get("source_sha256")) in originals:
                 continue  # its original is here: the original's row lists this copy
+            if rec.get("session_id") in left:
+                self.left_unsealed[p.name] = "the recovered copy of an unsealed file left out above: left as it is"
+                continue
             try:
-                pairs.append((p, self._prepare(p)))
+                pairs.append((p, checked(p, self._prepare(p))))
             except Exception as e:  # noqa: BLE001
                 bad[p.name] = f"{type(e).__name__}: {e}"
         return sorted(pairs, key=lambda x: x[0].name), bad
@@ -1247,6 +1387,17 @@ def import_of(built: Built) -> tuple[bool, str | None, int | None]:
     iid = d.get("import_id") if isinstance(d.get("import_id"), str) and d.get("import_id") else None
     n = d.get("import_sessions")
     return True, iid, n if isinstance(n, int) and not isinstance(n, bool) else None
+
+
+def _in_folder(raw: Path, key: str) -> Path | None:
+    """The file in ``raw`` an index row's raw_log_key points at, when it points into ``raw`` and the file is there."""
+    if not key:
+        return None
+    p = Path(key)
+    if p.is_absolute() and p.parent.resolve() != raw.resolve():
+        return None
+    p = raw / p.name
+    return p if p.is_file() else None
 
 
 def _committed_imports(builts: Sequence[Built], raw: Path, published: set[str]
