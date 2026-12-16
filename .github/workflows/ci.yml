@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
 
+# A new push cancels the run it supersedes: on a PR the newer head replaces it, on main the newer commit is tested
+# with everything before it (CHI-1138).
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
