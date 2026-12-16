@@ -202,3 +202,40 @@ def test_a_scale_range_on_a_zero_value_is_refused_by_name(trial_scene, key, inde
     assert cfg.sample(trial_scene, 0)  # the same range on a value that is not 0 still works
     absolute = Randomization.build({"seed": 1, "ranges": [{**rng, "mode": "absolute", "low": 0.0, "high": 0.01}]})
     assert absolute.sample(scene, 0)  # and so does the way the refusal points to
+
+
+# ---------------------------------------------------------------------------------- the gate holds the scene lock
+
+
+def _lock_held(lock_path):
+    """Whether someone else holds the twin's scene lock: a second, non-blocking try on a new descriptor."""
+    import fcntl
+
+    with open(lock_path, "a+") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(f, fcntl.LOCK_UN)
+        return False
+
+
+def test_the_gate_reads_the_scene_and_writes_gates_json_under_the_scene_lock(tmp_path, monkeypatch):
+    """B11's scene lock: calibrate, measure and promote change the scene under it, so the gate's check (scene and saved
+    fit read) and its act (gates.json written) must sit inside one hold of it, or a writer can land in between."""
+    from rplat.cli import twin as cli_twin
+
+    monkeypatch.setenv("RPLAT_HOME", str(tmp_path / "home"))
+    runner = CliRunner()
+    assert runner.invoke(build_app(), ["twin", "build", "sim6"]).exit_code == 0
+    stand = tmp_path / "stand"
+    assert runner.invoke(build_app(), ["twin", "standin", "sim6", "--out", str(stand)]).exit_code == 0
+    lock = next((tmp_path / "home").rglob("scene.yaml")).parent / ".scene.lock"
+    seen = []
+    load, save = cli_twin._Twin.load, TwinState.save
+    monkeypatch.setattr(cli_twin._Twin, "load", lambda self: (seen.append(("load", _lock_held(lock))), load(self))[1])
+    monkeypatch.setattr(TwinState, "save", lambda self, p: (seen.append(("save", _lock_held(lock))), save(self, p))[1])
+    r = runner.invoke(build_app(), ["twin", "gate", "sim6", "geometry", "-e", str(stand / "geometry.json")])
+    assert r.exit_code == 0 and "geometry: pass" in r.output, r.output
+    assert ("save", True) in seen and seen[0] == ("load", True), seen
+    assert not _lock_held(lock)  # and let go after
