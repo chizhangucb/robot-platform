@@ -527,3 +527,35 @@ def test_a_checkpoint_artifact_already_on_the_server_gets_a_fresh_age_from_a_rep
     gc = collect_artifacts(rig.server, apply=True)
     assert gc.refused is None, gc
     assert key not in gc.deleted and rig.server.blob.get(key) == data, gc
+
+
+def test_a_record_naming_an_artifact_the_server_holds_finds_it_there_after_landing(tmp_path, monkeypatch):
+    """J2 round 2: a record names a checkpoint artifact this station never queued, which the server holds as an old
+    unreferenced file. The check that the server holds it puts it again (artifact lock, fresh age), so a cleanup
+    that runs between that check and the record landing keeps it."""
+    from rplat.improve.checkpoint import collect_artifacts
+    from rplat.schema import Checkpoint
+    from rplat.store.sync import Syncer
+
+    rig = Rig(tmp_path)
+    rig.run(episodes=1)
+    assert rig.syncer.drain(0).exit_code == 0
+    data = b"an artifact only the server holds"
+    key = f"checkpoints/{WS}/{sha(data)}.bcmlp"
+    rig.server.blob.put(key, data)
+    old = os.stat(rig.server.blob.path(key)).st_mtime - 30 * 24 * 3600
+    os.utime(rig.server.blob.path(key), (old, old))
+    ck = rig.station.meta.find(Checkpoint)[0]
+    rig.station.meta.update(Checkpoint, ck.id, artifact_key=key)
+    real_holds, ran = Syncer._holds, []
+
+    def holds_then_cleanup(self, srv, rec, state):
+        real_holds(self, srv, rec, state)
+        if isinstance(rec, Checkpoint) and rec.artifact_key == key:
+            ran.append(collect_artifacts(srv, apply=True))  # between the check and the record landing
+
+    monkeypatch.setattr(Syncer, "_holds", holds_then_cleanup)
+    rep = rig.syncer.drain(0)
+    assert rep.exit_code == 0 and ran and ran[0].refused is None, (rep.to_dict(), ran)
+    assert rig.server.meta.get(Checkpoint, ck.id).artifact_key == key
+    assert key not in ran[0].deleted and rig.server.blob.get(key) == data, ran[0]
