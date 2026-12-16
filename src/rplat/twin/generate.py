@@ -528,7 +528,8 @@ def _same_rate(ds: Any, hz: float, *, station_id: str, snapshot_id: str, snapsho
         raise GenerateRefused(f"station snapshot {snapshot_id} has digest {str(snap.digest)[:12]}, not the "
                               f"{str(snapshot_digest)[:12]} given")
     if snap.station_id != station_id:
-        raise GenerateRefused(f"station snapshot {snapshot_id} is of station {snap.station_id}, not {station_id}")
+        raise GenerateRefused(f"station snapshot {snapshot_id} is of another station ({snap.station_id}), not "
+                              f"{station_id}")
     stated = float(snap.control_hz)
     if not (math.isfinite(stated) and stated > 0) or round(1e9 / stated) != round(1e9 / float(hz)):
         raise GenerateRefused(f"the generator stamps frames at {float(hz):g} Hz, station snapshot {snapshot_id} "
