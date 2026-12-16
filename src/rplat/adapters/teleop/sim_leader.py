@@ -10,7 +10,8 @@ from rplat.slots import Teleop, TeleopReading, register
 
 @register("teleop", "sim_leader")
 class SimLeader(Teleop):
-    """A simulated six-joint leader arm for ``arm``. Moves along ``waypoints`` once a take begins, else holds its pose.
+    """A simulated leader arm for ``arm`` with ``joints`` (default the six SO-101 joints). Moves along ``waypoints``
+    once a take begins, else holds its pose.
 
     Declares ``leader_sync``: with its torque on, ``sync_to`` puts it on a pose (a follower's) and the path starts
     again from there, as a real leader is brought to the follower before a person takes it. Only System 0 calls
@@ -22,18 +23,24 @@ class SimLeader(Teleop):
     FAKE = True  # moves no hardware: a stand-in for a leader arm
 
     def __init__(self, arm: str = "follower", waypoints: Sequence[Sequence[float]] = (), speed: float = 0.8,
-                 tremor: float = 0.002, seed: int = 0, clock_ns: Callable[[], int] | None = None):
+                 tremor: float = 0.002, seed: int = 0, clock_ns: Callable[[], int] | None = None,
+                 joints: Sequence[str] = JOINTS):
         if not (isinstance(tremor, (int, float)) and math.isfinite(tremor) and tremor >= 0):
             raise ValueError(f"tremor must be finite and >= 0, got {tremor!r}")
+        self.joints = tuple(str(j) for j in joints)
+        if not self.joints or len(set(self.joints)) != len(self.joints):
+            raise ValueError(f"joints must name each joint once, got {list(joints)!r}")
         self.arm = arm
         self.waypoints = tuple(tuple(float(x) for x in w) for w in waypoints)
+        if any(len(w) != len(self.joints) for w in self.waypoints):
+            raise ValueError(f"every waypoint needs one value per joint {list(self.joints)}")
         self.speed = speed
         self.tremor = float(tremor)
         self.seed = seed
         self.connected = False
         self.torque = False
         self._stamp = Stamper(clock_ns)
-        self._pose = (0.0,) * len(JOINTS)
+        self._pose = (0.0,) * len(self.joints)
         self._path: Trajectory | None = None
         self._t0 = 0
         self._rng = None
@@ -42,7 +49,7 @@ class SimLeader(Teleop):
         from rplat.schema import ActionPart, ActionSpec
 
         return ActionSpec(parts=[ActionPart(arm=self.arm, space="joint_position", reference="absolute", units="rad",
-                                            components=JOINTS)])
+                                            components=self.joints)])
 
     def connect(self) -> None:
         import random
@@ -61,8 +68,8 @@ class SimLeader(Teleop):
         """A take starts from ``pose`` (the follower's): the path runs from here. Not a motor write."""
         self._need()
         vals = tuple(float(v) for v in pose)
-        if len(vals) != len(JOINTS) or not all(math.isfinite(v) for v in vals):
-            raise ValueError(f"begin takes {len(JOINTS)} finite values")
+        if len(vals) != len(self.joints) or not all(math.isfinite(v) for v in vals):
+            raise ValueError(f"begin takes {len(self.joints)} finite values")
         self._pose = vals
         self._path = Trajectory(vals, self.waypoints, self.speed) if self.waypoints else None
         self._t0 = self._stamp.now()

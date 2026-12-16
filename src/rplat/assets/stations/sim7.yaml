@@ -1,0 +1,4 @@
+# Station config: the same cell with the sim7 arm (7 joints: sim6 plus a forearm roll).
+# `rplat demo --station sim7` reads this file. Moving the demo to another arm is this file, no code.
+station: sim7
+robot: sim7

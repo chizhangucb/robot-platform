@@ -305,7 +305,7 @@ def test_a_takeover_binds_once_and_only_to_a_one_arm_station(tmp_path):
 def test_a_device_for_another_arm_is_refused(tmp_path):
     r = rig(tmp_path, episode_s=1.0)
     other = Hand(r.clock.mono_ns)
-    other.action_spec = lambda: type(r.device).action_spec(SimpleNamespace(arm="left"))
+    other.action_spec = lambda: type(r.device).action_spec(SimpleNamespace(arm="left", joints=r.device.joints))
     with pytest.raises(LoadRefused, match="teleop joint_names"):
         Takeover(other, TakeoverSettings(leader_drive=False)).bind(r.loop)
 
