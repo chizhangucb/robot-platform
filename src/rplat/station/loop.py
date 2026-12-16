@@ -422,9 +422,16 @@ class ControlLoop:
                  record_checkpoint: bool = True,
                  placement: Callable[[], Mapping[str, Any]] | None = None,
                  tick_guard: Callable[[int], None] | None = None,
-                 judge: Callable[[], tuple[bool, Mapping[str, Any]]] | None = None):
-        if control_source not in ("policy", "human"):
-            raise ValueError(f"control_source is policy or human, got {control_source!r}")
+                 judge: Callable[[], tuple[bool, Mapping[str, Any]]] | None = None,
+                 planner_config_id: str | None = None):
+        if control_source not in ("policy", "human", "planner"):
+            raise ValueError(f"control_source is policy, human or planner, got {control_source!r}")
+        if (control_source == "planner") != (planner_config_id is not None) or (
+                planner_config_id is not None and record_checkpoint):
+            raise ValueError("a planner runs the episode exactly when a planner config is given, and then no "
+                             "checkpoint is recorded (ADR 0011: an episode names at most one)")
+        #: the planner config that runs the episode (C06): recorded in ``planner_load`` and ``episode_start``
+        self.planner_config_id = planner_config_id
         #: who the episode's rows come from: ``human`` when the "policy" is a teleop driver (``rplat.station.collect``)
         self.control_source = control_source
         #: False for a source that is not a trained or scripted policy: no checkpoint id in the episode, the chunks or
@@ -556,6 +563,15 @@ class ControlLoop:
         self._event("clock_sync", {"offset_ns": self.clock.offset_ns})
         ex = self.checkpoint.execution
         spec = self.policy.action_spec()
+        if self.planner_config_id is not None:
+            self._event("planner_load", {"planner_config_id": self.planner_config_id,
+                                         "planner_adapter": self.checkpoint.policy_adapter,
+                                         "action_spec": spec.canonical_json(), "action_spec_sha256": spec.sha256(),
+                                         "inference_config": {"steps_per_call": ex.steps_per_call,
+                                                              "horizon": ex.horizon, "dt": ex.dt,
+                                                              "rate_hz": self.settings.rate_hz}})
+            self._set_up = True
+            return
         if not self.record_checkpoint:
             self._event("teleop_load", {"adapter": self.checkpoint.policy_adapter, "action_spec": spec.canonical_json(),
                                         "action_spec_sha256": spec.sha256(),
@@ -869,6 +885,7 @@ class ControlLoop:
                                              t_ns=now + clock.offset_ns, task_id=task_id, task_version=task_version,
                                              trial_plan_id=trial_plan_id, trial_index=trial_index,
                                              checkpoint_id=self.checkpoint.id if self.record_checkpoint else None,
+                                             planner_config_id=self.planner_config_id,
                                              initial_condition=recorded_ic)
                         episode_open = True
                 if episode_open:
