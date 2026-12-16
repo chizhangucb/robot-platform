@@ -5,7 +5,9 @@ control steps. A ``shift_joint`` adds a constant to that joint's commanded targe
 shifted action distribution can be refused before the episodes are used. The applied action System 0 wrote is
 kept on the frame as ``<role>/applied`` next to ``<role>/joint_states``.
 
-This moves a fake arm only. A robot that is not a fake is refused before ``start``.
+This moves a fake arm only. A robot that is not a fake is refused before ``start``. System 0 is armed the control
+loop's way (``rplat.stop_signals.armed``): one episode at a time, under the stop handler, never across a ``yield``,
+and off the main thread only while a main thread scope has the stop path in place.
 """
 from __future__ import annotations
 
@@ -418,17 +420,34 @@ def asset_scene() -> Any:
     return scene_from_sim6()
 
 
+def _system0(robot: Any, clock: NsClock) -> Any:
+    """System 0 for a connected sim6, not armed: the caller arms it per episode (``_armed``). Every device on this
+    rig is a fake (the arm alone), so it gets the arm's stated joint limit slack, as a station of fakes does."""
+    from rplat.safety.system0 import System0, grant_sim_slack
+    from rplat.station.limits import limits_from_profile, safety_profile
+
+    limits = limits_from_profile(safety_profile(robot.equipment()), robot.equipment())
+    s0 = System0(robot, limits, clock_ns=clock)
+    grant_sim_slack(s0, ())
+    return s0
+
+
+def _armed(s0: Any) -> Any:
+    """Arm ``s0`` for one block under the stop handler (``rplat.stop_signals.armed``)."""
+    from rplat import stop_signals
+
+    return stop_signals.armed(s0, what="a sim rollout")
+
+
 def _open(hz: float, clock: NsClock, scene: Any = None):
-    """A connected sim6 and a System 0 that has passed its motion gate. The caller stops and disconnects.
+    """A connected sim6 and its System 0, not armed (``_armed``). The caller disconnects.
 
     The model runs ``scene`` (the pinned asset's own scene when it is None): every value is written and read back
     before anything moves (``_honour_scene``). ``robot.ran_scene_digest`` is that scene's digest, set after the read
     back, so a provenance built from it names what ran, never what a caller said.
     """
     from rplat.adapters.robot.sim6 import Sim6Arm
-    from rplat.safety.system0 import System0
     from rplat.slots import is_fake
-    from rplat.station.limits import limits_from_profile, safety_profile
 
     ran = asset_scene() if scene is None else scene
     _scene_digest(ran)
@@ -439,10 +458,11 @@ def _open(hz: float, clock: NsClock, scene: Any = None):
     if not is_fake(robot):
         raise SimGenError("sim6 is not a fake: refusing to move it")
     robot.connect()
-    limits = limits_from_profile(safety_profile(robot.equipment()), robot.equipment())
-    s0 = System0(robot, limits, clock_ns=clock)
-    s0.start()
-    return robot, s0
+    try:
+        return robot, _system0(robot, clock)
+    except BaseException:
+        robot.disconnect()
+        raise
 
 
 def _scene_digest(scene: Any) -> str:
@@ -536,8 +556,10 @@ def _finite(xs: Sequence[float], what: str) -> tuple[float, ...]:
 
 def iter_rollouts(seeds: Sequence[int], *, steps: int, hz: float = HZ, shift_joint: str | None = None,
                   shift_rad: float = 0.0, scene: Any = None, expect_scene: str | None = None) -> Iterator[Rolled]:
-    """One scripted episode per seed, through System 0. The arm is closed when the iterator finishes or is closed.
-    ``expect_scene``, when given, must be the digest of the scene read back from the model, or nothing moves."""
+    """One scripted episode per seed, through System 0, armed for that episode only (``_armed``): it is stopped
+    before the episode is yielded, so nothing is armed while the caller runs. The arm is closed when the iterator
+    finishes or is closed. ``expect_scene``, when given, must be the digest of the scene read back from the model, or
+    nothing moves."""
     from rplat.slots import PolicyInput
 
     steps = _whole(steps, "steps", 1)
@@ -558,37 +580,35 @@ def iter_rollouts(seeds: Sequence[int], *, steps: int, hz: float = HZ, shift_joi
     try:
         _expected(expect_scene, ran)
         for n, seed in enumerate(clean):
-            s0.scene_reset({"seed": seed})
-            _read_back_ic(robot, {"seed": seed})
-            physical_start(robot)
-            start = start_of(robot, seed)
-            policy.reset()
-            frames = []
-            for _ in range(steps):
-                clock.advance(period)
-                obs = robot.observe()
-                state = _finite(obs.joints, "joint state")
-                velocity = _joint_velocity(robot)  # read with the state, before this step moves the arm
-                chunk = policy.infer(PolicyInput({f"{ROLE}/joint_states": obs.joints}, time_ns=clock.ns))
-                target = list(chunk.row(0))
-                if index is not None:
-                    target[index] = target[index] + shift
-                commanded = _finite(target, "commanded action")
-                step = s0.command(commanded)
-                applied = _finite(step.applied, "applied action")
-                if len(commanded) != len(JOINTS) or len(applied) != len(JOINTS) or len(state) != len(JOINTS):
-                    raise SimGenError(f"sim6 has {len(JOINTS)} joints")
-                frames.append(RolledFrame(clock.ns, state, commanded, applied, velocity))
-            ball = _finite(robot.observe().extra["ball"][:3], "ball position")
-            ok, end = _judged(robot)
+            with _armed(s0):  # stopped before the yield: the caller's code never runs with System 0 armed
+                s0.scene_reset({"seed": seed})
+                _read_back_ic(robot, {"seed": seed})
+                physical_start(robot)
+                start = start_of(robot, seed)
+                policy.reset()
+                frames = []
+                for _ in range(steps):
+                    clock.advance(period)
+                    obs = robot.observe()
+                    state = _finite(obs.joints, "joint state")
+                    velocity = _joint_velocity(robot)  # read with the state, before this step moves the arm
+                    chunk = policy.infer(PolicyInput({f"{ROLE}/joint_states": obs.joints}, time_ns=clock.ns))
+                    target = list(chunk.row(0))
+                    if index is not None:
+                        target[index] = target[index] + shift
+                    commanded = _finite(target, "commanded action")
+                    step = s0.command(commanded)
+                    applied = _finite(step.applied, "applied action")
+                    if len(commanded) != len(JOINTS) or len(applied) != len(JOINTS) or len(state) != len(JOINTS):
+                        raise SimGenError(f"sim6 has {len(JOINTS)} joints")
+                    frames.append(RolledFrame(clock.ns, state, commanded, applied, velocity))
+                ball = _finite(robot.observe().extra["ball"][:3], "ball position")
+                ok, end = _judged(robot)
             yield Rolled(seed, tuple(frames), ok, ball, start, ran, ran, end)
             if n + 1 < len(clean):
                 clock.advance(period * 4)  # a gap, so the next episode's samples do not run into this one
     finally:
-        try:
-            s0.stop()
-        finally:
-            robot.disconnect()
+        robot.disconnect()
 
 
 def _explicit_pose(value: Any, length: int) -> bool:
@@ -602,20 +622,20 @@ def _explicit_pose(value: Any, length: int) -> bool:
 
 
 def _asset_robot(clock: NsClock):
-    """sim6 on its pinned asset, exactly as a station built it (no twin scene written into it)."""
+    """sim6 on its pinned asset, exactly as a station built it (no twin scene written into it), and its System 0,
+    not armed (``_armed``)."""
     from rplat.adapters.robot.sim6 import Sim6Arm
-    from rplat.safety.system0 import System0
     from rplat.slots import is_fake
-    from rplat.station.limits import limits_from_profile, safety_profile
 
     robot = Sim6Arm(role=ROLE, control_hz=HZ, clock=lambda: clock.ns / 1e9)
     if not is_fake(robot):
         raise SimGenError("sim6 is not a fake: refusing to move it")
     robot.connect()
-    limits = limits_from_profile(safety_profile(robot.equipment()), robot.equipment())
-    s0 = System0(robot, limits, clock_ns=clock)
-    s0.start()
-    return robot, s0
+    try:
+        return robot, _system0(robot, clock)
+    except BaseException:
+        robot.disconnect()
+        raise
 
 
 def _same_asset(asset_pins: Any) -> None:
@@ -670,28 +690,23 @@ def recorded_start(ic: dict, *, scene: Any = None, scene_digest: str | None = No
         robot, s0 = _open(HZ, clock, scene)
         ran = robot.ran_scene_digest
         if ran != scene_digest:
-            try:
-                s0.stop()
-            finally:
-                robot.disconnect()
+            robot.disconnect()
             raise SimGenError(f"the episode ran on scene {scene_digest[:12]}, the scene given is {ran[:12]}: its "
                               "seed cannot be drawn on the scene it ran on")
     else:
         _same_asset(asset_pins)
         robot, s0 = _asset_robot(clock)
     try:
-        try:
-            s0.scene_reset(ic)
-        except Exception as e:
-            raise SimGenError(f"the recorded start could not be established: {e}") from None
-        _read_back_ic(robot, ic)
-        physical_start(robot)
-        drawn = start_of(robot)
+        with _armed(s0):
+            try:
+                s0.scene_reset(ic)
+            except Exception as e:
+                raise SimGenError(f"the recorded start could not be established: {e}") from None
+            _read_back_ic(robot, ic)
+            physical_start(robot)
+            drawn = start_of(robot)
     finally:
-        try:
-            s0.stop()
-        finally:
-            robot.disconnect()
+        robot.disconnect()
     if need_ball:
         objects["ball"] = drawn["objects"]["ball"]
     if need_tray:
@@ -749,47 +764,46 @@ def replay_actions(initial_condition: dict, actions: Sequence[Sequence[float]], 
     robot, s0 = _open(hz, clock, scene)
     ran = robot.ran_scene_digest
     try:
-        try:
-            s0.scene_reset(initial_condition)
-        except Exception as e:
-            raise SimGenError(f"initial condition was not applied: {e}") from None
-        _read_back_ic(robot, initial_condition)
-        physical_start(robot)
-        start = start_of(robot, initial_condition.get("seed"))
-        ran_with_start = _scene_digest(scene_with_start(robot, start, start_ref))
-        frames = []
-        for i, (raw, hold) in enumerate(zip(actions, holds)):
-            # The hold is how long this command is simulated. The clock moves by the previous hold, so this
-            # command is issued at its recorded time and System 0's speed limit sees that same gap. The first
-            # command comes one nominal period after the reset, as a recording's first command did: issued at the
-            # reset time itself, System 0's speed limit would hold it at the start and the replay would lag the
-            # recording from its first step.
-            if times_ns is None:
-                clock.advance(int(hold))
-            elif i:
-                clock.advance(int(holds[i - 1]))
-            else:
-                clock.advance(period)
-            if times_ns is not None:
-                _set_hold(robot, int(hold))
-            obs = robot.observe()
-            state = _finite(obs.joints, "joint state")
-            velocity = _joint_velocity(robot)  # read with the state, before this step moves the arm
-            commanded = _finite(raw, "commanded action")
-            if len(commanded) != len(JOINTS):
-                raise SimGenError(f"an action has {len(commanded)} values, sim6 has {len(JOINTS)} joints")
-            step = s0.command(commanded)
-            frames.append(RolledFrame(clock.ns, state, commanded, _finite(step.applied, "applied action"), velocity))
-        ball = _finite(robot.observe().extra["ball"][:3], "ball position")
-        seed = initial_condition.get("seed")
-        ok, end = _judged(robot)
+        with _armed(s0):
+            try:
+                s0.scene_reset(initial_condition)
+            except Exception as e:
+                raise SimGenError(f"initial condition was not applied: {e}") from None
+            _read_back_ic(robot, initial_condition)
+            physical_start(robot)
+            start = start_of(robot, initial_condition.get("seed"))
+            ran_with_start = _scene_digest(scene_with_start(robot, start, start_ref))
+            frames = []
+            for i, (raw, hold) in enumerate(zip(actions, holds)):
+                # The hold is how long this command is simulated. The clock moves by the previous hold, so this
+                # command is issued at its recorded time and System 0's speed limit sees that same gap. The first
+                # command comes one nominal period after the reset, as a recording's first command did: issued at
+                # the reset time itself, System 0's speed limit would hold it at the start and the replay would lag
+                # the recording from its first step.
+                if times_ns is None:
+                    clock.advance(int(hold))
+                elif i:
+                    clock.advance(int(holds[i - 1]))
+                else:
+                    clock.advance(period)
+                if times_ns is not None:
+                    _set_hold(robot, int(hold))
+                obs = robot.observe()
+                state = _finite(obs.joints, "joint state")
+                velocity = _joint_velocity(robot)  # read with the state, before this step moves the arm
+                commanded = _finite(raw, "commanded action")
+                if len(commanded) != len(JOINTS):
+                    raise SimGenError(f"an action has {len(commanded)} values, sim6 has {len(JOINTS)} joints")
+                step = s0.command(commanded)
+                frames.append(RolledFrame(clock.ns, state, commanded, _finite(step.applied, "applied action"),
+                                          velocity))
+            ball = _finite(robot.observe().extra["ball"][:3], "ball position")
+            seed = initial_condition.get("seed")
+            ok, end = _judged(robot)
         return Rolled(seed if isinstance(seed, int) and not isinstance(seed, bool) else -1, tuple(frames),
                       ok, ball, start, ran_with_start, ran, end)
     finally:
-        try:
-            s0.stop()
-        finally:
-            robot.disconnect()
+        robot.disconnect()
 
 
 def _expected(expected: str | None, ran: str) -> None:

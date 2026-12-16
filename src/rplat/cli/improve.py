@@ -6,6 +6,7 @@
   rplat queue run --recipe rung1.yaml --revision ds_... --member mem_...
   rplat ledger                                                    # spend against the cap
   rplat ledger approve ev_...                                     # a signed-in person's yes
+  rplat ledger settle cost_... --amount 0 --reason "..." --member mem_...   # a stranded estimate, by hand
   rplat advise cmp_... --rung 1                                   # continue, climb or stop (a recommendation)
   rplat promote ck_... --station sim6 --member mem_...
   rplat promotion check --station sim6 --member mem_...           # regression check, restore on regression
@@ -78,11 +79,27 @@ def _ledger_text(s: dict[str, Any]) -> str:
         link = f"against {r['against']}" if r["against"] else (f"approved {r['approval_id']}" if r["approval_id"]
                                                                else "")
         job = f"  job {r['training_job_id']}" if r["training_job_id"] else ""
+        if r.get("settled"):
+            job += f"  settled by hand by {r['settled'].get('by')}: {r['settled'].get('reason')}"
         lines.append(f"  #{r['seq']} {r['kind']:8} {r['amount']:>9} {r['currency']}  {r['id']}  {r['provider']}: "
                      f"{r['resource']}  {link}{job}".rstrip())
     if not s["rows"]:
         lines.append("  no jobs yet")
     return "\n".join(lines)
+
+
+def spend_approver(p: Any) -> Any:
+    """Who is signed in, as a spend ``Approver``: nobody (refused by name) without a login or a token."""
+    from rplat.cli import login as login_cli
+    from rplat.improve.ledger import NoSignedInMember, approver_for
+
+    try:
+        login = login_cli._login()
+    except Exception as e:  # noqa: BLE001  no login (or a broken one): nobody can say yes
+        return NoSignedInMember(" ".join(str(e).split()) or type(e).__name__)
+    from rplat.api.auth import Access
+
+    return approver_for(Access(p.meta, login), login_cli.saved_token())
 
 
 def register(app: typer.Typer) -> None:
@@ -227,22 +244,14 @@ def register(app: typer.Typer) -> None:
                        as_json: bool = JsonOption) -> None:
         """Say yes to a job above the ask threshold. Needs a person signed in (rplat login) with the role that runs
         training in the request's workspace; an agent key is refused."""
-        from rplat.cli import login as login_cli
-        from rplat.improve.ledger import ApprovalRefused, NoSignedInMember, approve, approver_for
+        from rplat.improve.ledger import ApprovalRefused, approve
         from rplat.schema import Event
 
         p = _platform()
         req = p.meta.try_get(Event, request)
         if req is None:
             _refuse(f"no_such_request: no spend approval request {request}")
-        try:
-            login = login_cli._login()
-        except Exception as e:  # noqa: BLE001  no login (or a broken one): nobody can say yes
-            approver: Any = NoSignedInMember(" ".join(str(e).split()) or type(e).__name__)
-        else:
-            from rplat.api.auth import Access
-
-            approver = approver_for(Access(p.meta, login), login_cli.saved_token())
+        approver = spend_approver(p)
         try:
             ev = approve(p.meta, approver, request, req.workspace_id)
         except ApprovalRefused as e:
@@ -250,6 +259,29 @@ def register(app: typer.Typer) -> None:
         emit({"approval_id": ev.id, **ev.model_dump(mode="json")["data"]}, wants_json(ctx, as_json),
              f"approved {request}: {ev.data['amount']} {ev.data['currency']} by member {ev.data['member_id']} "
              f"({ev.id})")
+
+    @lgrp.command("settle")
+    def ledger_settle(ctx: typer.Context, estimate: str = typer.Argument(..., help="Estimate row id (cost_...)."),
+                      amount: str = typer.Option(..., "--amount", help="What the job cost, as plain money "
+                                                 "(\"0.40\"). Anything but the estimate needs a person "
+                                                 "signed in."),
+                      reason: str = typer.Option(..., "--reason", help="Why it is settled by hand (recorded)."),
+                      member: str = typer.Option(..., "--member", help="Member id of who settles it."),
+                      workspace: str = WorkspaceOption, settings: Path = SettingsOption,
+                      as_json: bool = JsonOption) -> None:
+        """Settle a stranded estimate by hand (its job was killed before it recorded its actual): record its actual,
+        named as settled by hand. An estimate of a compute run's attempt is closed with rplat jobs close."""
+        from rplat.improve.ledger import ApprovalRefused, Ledger, SpendPolicy, SpendRefused
+
+        p = _platform()
+        try:
+            row = Ledger(p.meta, _ws(workspace), SpendPolicy.load(p.home, settings)).settle(
+                estimate, amount, reason=reason, member_id=member, approver=spend_approver(p))
+        except (SpendRefused, ApprovalRefused) as e:
+            _refuse(str(e))
+        emit({"actual_id": row.id, "against": estimate, "amount": str(row.amount), "currency": row.currency,
+              "recorded_by": row.recorded_by}, wants_json(ctx, as_json),
+             f"settled {estimate} by hand: actual {row.amount} {row.currency} ({row.id}) by {row.recorded_by}")
 
     app.add_typer(lgrp, name="ledger")
 

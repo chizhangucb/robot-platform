@@ -69,14 +69,19 @@ from __future__ import annotations
 import contextlib
 import functools
 import gc
+import hashlib
 import io
+import json
 import math
+import os
 import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -97,6 +102,10 @@ SETTLE_S = 1.0  # after auto-home, how long the arm may take to come within the 
 SWITCH_INTERVAL_S = 0.0005
 SPIN_NS = 1_000_000  # spin at least the last millisecond before a tick
 MAX_SPIN_NS = 15_000_000  # and at most this long, however late the OS wakes us
+#: episodes that may freeze the heap (``_FrozenHeap``) before it is thawed and collected: the next one waits for the
+#: running ones to end first, at most ``THAW_WAIT_S``
+MAX_FROZEN_EPISODES = 8
+THAW_WAIT_S = 30.0
 
 
 class _FastSwitch:
@@ -143,26 +152,101 @@ class _FrozenHeap:
     last one's garbage again and cycles piled up: CI ran out of memory), only if no episode in the process is counted
     and no System 0 in the process is armed (``run_if_none_armed``, which keeps any from arming until it is done);
     else the heap stays frozen until a later episode's end. A stop that comes during that collection waits for it,
-    with nothing armed. An interrupt there leaves at worst the heap thawed and not yet collected."""
+    with nothing armed. An interrupt there leaves at worst the heap thawed and not yet collected.
+
+    Overlapping episodes (one starts on a thread before another ends) never bring the count to 0, so on their own they
+    would keep the heap frozen, and growing, for good. Once ``MAX_FROZEN_EPISODES`` episodes have been let through
+    or frozen since the last thaw, a new one first waits (``make_room``, in its scope before it arms;
+    the check and the count are one step, so episodes starting together cannot all pass) until every counted
+    episode has ended, so the last one's end thaws and collects; it waits at most ``THAW_WAIT_S`` and never for a
+    System 0 armed outside an episode (the heap then stays frozen, as before, and ``make_room`` says why)."""
 
     _lock = threading.Lock()
+    _ended = threading.Condition()  # told whenever an episode counts itself out or the heap is thawed
     _users = 0
+    _since_thaw = 0  # episodes let through (``make_room``) or frozen since the heap was last thawed and collected
+    _admitted = 0  # of those, the ones ``make_room`` let through that have not frozen yet
+    _waiting = 0  # episodes waiting in ``make_room`` now
+
+    def __init__(self) -> None:
+        self._ticket = False  # let through by ``make_room``: already counted toward the bound
 
     def __enter__(self) -> None:
         with _FrozenHeap._lock:
             gc.freeze()
             _FrozenHeap._users += 1
+            if self._ticket:
+                self._ticket = False
+                _FrozenHeap._admitted -= 1
+            else:
+                _FrozenHeap._since_thaw += 1
 
     def __exit__(self, *exc: Any) -> bool:
         with _FrozenHeap._lock:
             _FrozenHeap._users -= 1
+        with _FrozenHeap._ended:
+            _FrozenHeap._ended.notify_all()
         return False
+
+    def release(self) -> None:
+        """Let through and never frozen (the episode failed going in): its place under the bound goes back."""
+        with _FrozenHeap._lock:
+            if self._ticket:
+                self._ticket = False
+                _FrozenHeap._admitted -= 1
+                _FrozenHeap._since_thaw = max(0, _FrozenHeap._since_thaw - 1)
 
     @staticmethod
     def thaw_if_last() -> None:
         with _FrozenHeap._lock:  # an episode entering meanwhile waits here, before it arms
-            if _FrozenHeap._users == 0:
-                run_if_none_armed(_thaw_and_collect)
+            if _FrozenHeap._users == 0 and run_if_none_armed(_thaw_and_collect):
+                _FrozenHeap._since_thaw = _FrozenHeap._admitted  # let through, not frozen yet: they still count
+        with _FrozenHeap._ended:
+            _FrozenHeap._ended.notify_all()
+
+    def _admit(self) -> None:
+        """Count this episode toward the bound (the lock held). One step for an interrupt: inside the episode's
+        ``watching`` scope a stop signal here waits (``wait_in``), so the count and the ticket never part."""
+        self._ticket = True
+        _FrozenHeap._since_thaw += 1
+        _FrozenHeap._admitted += 1
+
+    def make_room(self, timeout_s: float | None = None) -> str | None:
+        """Inside an episode's scope, before it arms: once ``MAX_FROZEN_EPISODES`` episodes were let through or froze
+        the heap since its last thaw, wait until no episode is counted, then thaw and collect if no System 0 is armed.
+        The check and the count are one step under the lock, so episodes starting together never pass the bound
+        between them. Counts this episode (``release`` gives the place back if it never enters) and returns None, or
+        why the heap stays frozen. Interruptible while it waits: nothing of this episode is armed or counted."""
+        timeout_s = THAW_WAIT_S if timeout_s is None else timeout_s
+        end = time.monotonic() + timeout_s
+        left = timeout_s
+        with _FrozenHeap._ended:
+            _FrozenHeap._waiting += 1
+        try:
+            while True:
+                with _FrozenHeap._lock:
+                    why: str | None = None
+                    h = _FrozenHeap
+                    # thaw only what froze: one let through and not yet frozen holds nothing to collect
+                    if h._since_thaw >= MAX_FROZEN_EPISODES and h._users == 0 and h._since_thaw > h._admitted:
+                        if run_if_none_armed(_thaw_and_collect):
+                            h._since_thaw = h._admitted  # let through, not frozen yet: they still count
+                        else:
+                            why = (f"the heap stays frozen after {h._since_thaw} episodes: a System 0 is armed "
+                                   "outside any episode")
+                    if why is None and h._since_thaw >= MAX_FROZEN_EPISODES:
+                        left = end - time.monotonic()
+                        if left <= 0:
+                            why = (f"the heap stays frozen after {h._since_thaw} episodes: "
+                                   f"{h._users + h._admitted} other episode(s) still ran after {timeout_s} s")
+                    if why is not None or h._since_thaw < MAX_FROZEN_EPISODES:
+                        self._admit()
+                        return why
+                with _FrozenHeap._ended:  # woken by an episode's end; the short cap covers a wake before this wait
+                    _FrozenHeap._ended.wait(min(left, 0.05))
+        finally:
+            with _FrozenHeap._ended:
+                _FrozenHeap._waiting -= 1
 
 
 def _thaw_and_collect() -> None:
@@ -170,12 +254,12 @@ def _thaw_and_collect() -> None:
     gc.collect()
 
 
-stop_signals.wait_in(_FrozenHeap.__enter__, _FrozenHeap.__exit__)  # an interrupt there would leave the count wrong
+# an interrupt there would leave the count wrong
+stop_signals.wait_in(_FrozenHeap.__enter__, _FrozenHeap.__exit__, _FrozenHeap.release, _FrozenHeap._admit)
 
 
-class NoStopPath(RuntimeError):
-    """An episode off the main thread with no working stop path: a stop signal would not latch its System 0. It does
-    not arm, or holds before its first write if System 0 armed with no handler in place."""
+#: an episode off the main thread with no working stop path: it does not arm, or holds before its first write
+NoStopPath = stop_signals.NoStopPath
 
 
 class Stopped(RuntimeError):
@@ -412,6 +496,11 @@ class _GuardedWriter:
             pass
 
 
+#: System 0's events that mean it started, stopped or held motion for a loop (``System0.start``, ``stop``, the torque
+#: off of a stop). A latch alone is none: a latched System 0 refuses a start at its gate, before torque or any write
+MOTION_EVENTS = ("motion_started", "motion_stopped", "torque_off")
+
+
 class ControlLoop:
     """One robot, one session file, one policy. ``setup`` once, ``run_episode`` per episode, ``close`` at the end."""
 
@@ -494,6 +583,11 @@ class ControlLoop:
         #: applied means recorded: System 0's arm writes since this loop began, against the ticks whose applied
         #: action is in the file. ``mark_whole`` checks the two agree before the file may say it is whole
         self._writes_base: int | None = getattr(system0, "arm_writes", None)
+        #: set by the first System 0 event of motion this loop is given (``MOTION_EVENTS``), or by a start that failed
+        #: past its gate (torque may be on: ``System0.start`` holds), never cleared: from then on the file is a record
+        #: of a motion attempt and is always kept (``ran_nothing``). A start refused at its gate (latched by a Ctrl-C)
+        #: touched nothing and sets nothing
+        self._s0_moved = False
         self._applied_recorded = 0
         #: System 0's number for each recent arm write -> its control step, added before each command: a stop event
         #: that names a write in flight gets that write's step from here, however late it is recorded (an episode off
@@ -531,6 +625,8 @@ class ControlLoop:
         """System 0's own events (motion started or stopped, stop latch set or cleared) into the session file.
         Never raises: System 0 calls it from inside a start or a stop. One it cannot record as it was is listed
         (``_event_problems``), so the file is never marked whole without it."""
+        if e.get("type") in MOTION_EVENTS:
+            self._s0_moved = True  # first: whatever the write below does, the file is kept (``ran_nothing``)
         try:
             d = {k: v for k, v in e.items() if k not in ("type", "t_ns")}
             w = d.get("write_in_flight")
@@ -754,10 +850,19 @@ class ControlLoop:
         # thread no scope can put it in place: the episode arms only if the main thread's has (``_stop_path``)
         self._off_main = threading.current_thread() is not threading.main_thread()
         self._stop_path()
+        heap = _FrozenHeap()
         try:
-            with stop_signals.watching(), _FrozenHeap():
-                return self._run_episode(initial_condition, source=source, task_id=task_id, task_version=task_version,
-                                         trial_plan_id=trial_plan_id, trial_index=trial_index)
+            with stop_signals.watching():
+                try:  # counted (``make_room``) and given back (``release``) inside the scope: an interrupt waits there
+                    frozen = heap.make_room()  # before anything of this episode arms: others may end meanwhile
+                    if frozen is not None:
+                        self._event("heap_frozen", {"why": frozen})
+                    with heap:
+                        return self._run_episode(initial_condition, source=source, task_id=task_id,
+                                                 task_version=task_version, trial_plan_id=trial_plan_id,
+                                                 trial_index=trial_index)
+                finally:
+                    heap.release()  # counted and never entered: its place goes back
         finally:
             _FrozenHeap.thaw_if_last()  # after the scope: System 0 disarmed, the stop handler put back
 
@@ -809,7 +914,16 @@ class ControlLoop:
         started = False
         self._stop_path()  # nothing armed yet: a refusal here holds nothing
         try:  # before start: whatever fails once it armed (a stop landing as it returns too), the finally stops motion
-            self.s0.start(self._token_for(index))  # a start that fails raises as before: nothing armed, no hold
+            runs = getattr(self.s0, "_run", None)  # System 0's start count: moves only once a start is past its gate
+            try:
+                self.s0.start(self._token_for(index))  # a start that fails raises as before: nothing armed, no hold
+            except BaseException:
+                # refused at its gate (latched, a spent token, a bad pose before torque) or interrupted before it, the
+                # count is as it was: nothing touched. Past the gate (torque on, then a failure or a Ctrl-C) System 0
+                # ended the start, which moves the count: a motion attempt, its file kept. Unknown count: kept
+                if not isinstance(runs, int) or getattr(self.s0, "_run", None) != runs:
+                    self._s0_moved = True
+                raise
             started = True
             if self._off_main and getattr(self.s0, "stop_scope", None) is None:
                 # armed with no handler in place (the main thread's scope ended after the check above): held below,
@@ -1029,6 +1143,15 @@ class ControlLoop:
         self._closed_with = CloseResult([c.call_id for c in self.executor.abandoned()], self.w.failure)
         return self._closed_with
 
+    def ran_nothing(self) -> bool:
+        """True only when System 0 never started motion for this loop (no event of ``MOTION_EVENTS``), made no arm
+        write since the loop began, and is not armed: nothing moved, so the file holds no episode (``begin_episode``
+        comes after the arm). Setup, and a first episode's warm-up, may have run. Anything it cannot prove (System 0
+        does not count its writes) is False: the file is kept."""
+        writes = getattr(self.s0, "arm_writes", None)
+        return (not self._s0_moved and isinstance(writes, int) and isinstance(self._writes_base, int)
+                and writes == self._writes_base and getattr(self.s0, "armed", True) is False)
+
     def mark_whole(self, interrupted: bool = False) -> bool:
         """Write ``recording_complete`` (``WHOLE``), the last thing the loop writes, when no write failed: the
         file's own positive word that the recording is whole. ``close`` must have returned, or been stopped by a
@@ -1109,7 +1232,13 @@ FILE_INDEXED = "sealed and indexed"
 FILE_NOT_INDEXED = "sealed, not indexed: the next collect, run or index rebuild indexes it"
 FILE_FAILED = "recording failed: never indexed (a file with a failed write is left unsealed for recover_unsealed)"
 FILE_UNSEALED = "unsealed: a crash left it; it is recovered when it is indexed"
-FILE_STATES = (FILE_NOT_ENDED, FILE_INDEXED, FILE_NOT_INDEXED, FILE_FAILED, FILE_UNSEALED)
+FILE_NOT_WHOLE = ("sealed, never indexed: the run did not mark its recording whole (see stopped); a catch-up names it "
+                  "every time")
+FILE_DROPPED = "removed: the run stopped before System 0 started motion, nothing moved and no episode was recorded"
+FILE_UNCHECKED = ("not checked: interrupted while reading it back after the seal; the next collect, run or index "
+                  "rebuild checks it, and indexes it if it is sealed and whole")
+FILE_STATES = (FILE_NOT_ENDED, FILE_INDEXED, FILE_NOT_INDEXED, FILE_FAILED, FILE_UNSEALED, FILE_NOT_WHOLE,
+               FILE_DROPPED, FILE_UNCHECKED)
 #: ``WHOLE`` (``recording_complete``, from ``rplat.data.session``) is the event a run writes last, before sealing,
 #: when its recording is whole (``ControlLoop.mark_whole``). Only a sealed file that has it, no ``record_failed`` and
 #: a commit for every episode it started is ever indexed by a run or a catch-up.
@@ -1137,6 +1266,10 @@ class Ended:
     interrupt: BaseException | None
     #: why the writer left the file unsealed (a write failed: a recording with a problem is never sealed), or None
     left_unsealed: str | None = None
+    #: System 0 never started motion for the run and nothing moved: its file was removed (``end_session(drop_if_nothing_ran=True)``)
+    dropped: bool = False
+    #: a Ctrl-C cut the read-back after the seal short twice: whether the file is sealed and whole is not known
+    unchecked: bool = False
 
     @property
     def failed(self) -> bool:
@@ -1144,9 +1277,27 @@ class Ended:
         return not self.indexable and (self.sealed or self.left_unsealed is not None)
 
 
+def file_state_of(ended: Ended) -> str:
+    """What a run's session file is once ``end_session`` returned, before indexing (``FILE_STATES``). Read from what
+    ``end_session`` found in the file itself: a file is called sealed only when it was read back sealed."""
+    if ended.dropped:
+        return FILE_DROPPED
+    if ended.unchecked:
+        return FILE_UNCHECKED
+    if ended.indexable:
+        return FILE_NOT_INDEXED
+    if ended.left_unsealed is not None:
+        return FILE_FAILED
+    if ended.sealed:
+        return FILE_NOT_WHOLE
+    return FILE_UNSEALED
+
+
 def _steps(steps: Sequence[tuple[str, Callable[[], Any]]], problems: list[str],
            caught: list[BaseException]) -> list[Any]:
-    """Run every step, each one in a ``finally`` of the one before, whatever it raises (Ctrl-C included)."""
+    """Run every step, each one in a ``finally`` of the one before, whatever it raises (Ctrl-C included). A step
+    that raised an exception is a problem (``<what>: <error>``, then its notes); an interrupt (Ctrl-C, a stop signal) is no failure
+    of the step and is only kept in ``caught``, to raise once everything is done."""
     out: list[Any] = [None] * len(steps)
 
     def run(i: int) -> None:
@@ -1156,12 +1307,28 @@ def _steps(steps: Sequence[tuple[str, Callable[[], Any]]], problems: list[str],
         try:
             out[i] = fn()
         except BaseException as e:  # noqa: BLE001 - every step runs; the first interrupt is raised later
-            problems.append(f"{what}: {type(e).__name__}: {e}")
+            if isinstance(e, Exception):  # with its notes: a step that failed twice says both
+                problems.append("; ".join([f"{what}: {type(e).__name__}: {e}", *(getattr(e, "__notes__", None) or ())]))
             caught.append(e)
         finally:
             run(i + 1)
 
     run(0)
+    return out
+
+
+def _held(fn: Callable[[], Any], caught: list[BaseException]) -> Any:
+    """Run ``fn`` to its end with stop signals held (``stop_signals.held``): one that comes meanwhile latches at
+    once and its interrupt is raised only once ``fn`` returned; it is kept in ``caught`` here, to raise later, and
+    ``fn``'s result is returned. None when an interrupt that is no signal cut ``fn`` short. An exception is raised."""
+    out = None
+    try:
+        with stop_signals.held():
+            out = fn()
+    except BaseException as e:
+        if isinstance(e, Exception):
+            raise
+        caught.append(e)
     return out
 
 
@@ -1203,14 +1370,23 @@ def recording_problem(path: Any) -> str | None:
     return None
 
 
-def end_session(loop: Any, writer: Any, path: Any, release: Sequence[tuple[str, Callable[[], Any]]]) -> Ended:
+def end_session(loop: Any, writer: Any, path: Any, release: Sequence[tuple[str, Callable[[], Any]]], *,
+                drop_if_nothing_ran: bool = False) -> Ended:
     """Close the loop, mark the recording whole (only when nothing failed), seal the file, then every ``release``
     step (device disconnect, sim close). Each runs whatever the one before raised, Ctrl-C included. A Ctrl-C while
     sealing gets one more try (``close`` is safe to retry, and adds nothing to a recording with a problem) and is
     raised later. The file is indexable only if it is sealed, says it is whole (``recording_problem``), and the writer
-    saw no failed or interrupted write (``SessionWriter.problem``). A write refused after the marker is reported."""
+    saw no failed or interrupted write (``SessionWriter.problem``). A write refused after the marker is reported.
+
+    Reading the file back after the seal runs held: a Ctrl-C there is kept and raised later, like one in any step,
+    never in place of what was found. With ``drop_if_nothing_ran``, a run for which System 0 never started motion
+    and made no arm write (``ControlLoop.ran_nothing``: a Ctrl-C or a failure during setup) keeps no file: the loop is closed, the
+    file removed (as ``abandon_setup`` does), then every ``release`` step; never indexed, never half a session."""
     problems: list[str] = []
     caught: list[BaseException] = []
+    ran_nothing = getattr(loop, "ran_nothing", None)
+    if drop_if_nothing_ran and callable(ran_nothing) and _held(ran_nothing, caught) is True:
+        return _drop_session(loop, writer, path, release, problems, caught)
 
     def seal() -> None:
         try:
@@ -1229,22 +1405,55 @@ def end_session(loop: Any, writer: Any, path: Any, release: Sequence[tuple[str, 
     got = _steps([("closing the loop failed", loop.close), ("marking the recording whole failed", mark),
                   ("sealing the file failed", seal), *release], problems, caught)
     closed = got[0]
-    sealed = file_sealed(path)
     left = getattr(writer, "left_unsealed", None)
-    why = recording_problem(path) if sealed else left or "not sealed"
-    problem = getattr(writer, "problem", None)
-    if why is None and problem is not None:
-        why = f"a write failed or was interrupted: {problem}"
-    marked = getattr(writer, "whole", None)  # the writer knows; a Ctrl-C right after the marker leaves got[1] None
-    if why is None and not (got[1] is True if marked is None else marked):
-        why = "the loop did not mark it whole"
-    refused = list(getattr(writer, "refused", ()))
-    if refused:
-        problems.append(f"refused after the recording was marked whole (not in the file): {', '.join(refused)}")
-    if (sealed or left) and why is not None and not (closed is not None and closed.record_failure is not None):
-        problems.append(f"not indexed: {why}")
+
+    def read_back() -> tuple[bool, str | None, list[str]]:
+        """What the file is, read from the file itself, and the lines to report. No side effect: safe to rerun."""
+        lines: list[str] = []
+        sealed = file_sealed(path)
+        why = recording_problem(path) if sealed else left or "not sealed"
+        problem = getattr(writer, "problem", None)
+        if why is None and problem is not None:
+            why = f"a write failed or was interrupted: {problem}"
+        marked = getattr(writer, "whole", None)  # the writer knows; a Ctrl-C right after the marker leaves got[1] None
+        if why is None and not (got[1] is True if marked is None else marked):
+            why = "the loop did not mark it whole"
+        refused = list(getattr(writer, "refused", ()))
+        if refused:
+            lines.append(f"refused after the recording was marked whole (not in the file): {', '.join(refused)}")
+        if (sealed or left) and why is not None and not (closed is not None and closed.record_failure is not None):
+            lines.append(f"not indexed: {why}")
+        return sealed, why, lines
+
+    found = _held(read_back, caught) or _held(read_back, caught)  # one more try after an interrupt that is no signal
     interrupt = next((e for e in caught if not isinstance(e, Exception)), None)
-    return Ended(closed, sealed, why is None, problems, interrupt, left)
+    if found is None:  # cut short twice: nothing is claimed about the file, and it is not indexed now
+        problems.append("not indexed: interrupted while reading the file back after the seal; the next collect, run "
+                        "or index rebuild checks it")
+        return Ended(closed, False, False, problems, interrupt, left, unchecked=True)
+    sealed, why, lines = found
+    return Ended(closed, sealed, why is None, problems + lines, interrupt, left)
+
+
+def _drop_session(loop: Any, writer: Any, path: Any, release: Sequence[tuple[str, Callable[[], Any]]],
+                  problems: list[str], caught: list[BaseException]) -> Ended:
+    """``end_session`` for a run for which System 0 never started motion: close the loop (its policy worker),
+    remove the session file, then every ``release`` step, each whatever the one before raised. A file that could not
+    be removed is left unsealed (abandoned, as a crash leaves it) and said so; it is never indexed."""
+    def drop() -> None:
+        with stop_signals.held():  # the abandon and the unlink as one: a Ctrl-C waits for both
+            try:
+                writer.abandon()
+            finally:
+                Path(path).unlink(missing_ok=True)
+
+    got = _steps([("closing the loop failed", loop.close), ("removing the session file failed", drop), *release],
+                 problems, caught)
+    interrupt = next((e for e in caught if not isinstance(e, Exception)), None)
+    if Path(path).exists():
+        left = "System 0 never started motion for the run, and removing its file failed: left unsealed, never indexed"
+        return Ended(got[0], False, False, problems, interrupt, left)
+    return Ended(got[0], False, False, problems, interrupt, None, dropped=True)
 
 
 def index_session(platform: Any, path: Any) -> Any:
@@ -1260,12 +1469,136 @@ def index_session(platform: Any, path: Any) -> Any:
     return built
 
 
+def store_session(platform: Any, path: Any) -> tuple[str | None, str | None]:
+    """Put a sealed session file in the blob store under its index key, ``sessions/<file name>`` (the key retention
+    looks for and deletes, ``rplat.data.retention``): the bytes are read once, hashed, and those bytes are put.
+    Returns (the sha256 of the bytes the store holds, None), or (None, why not) for a store that refused or failed:
+    the file stays where it is, nothing is lost, and retention keeps it (``not_in_blob_store``). A key that already
+    holds these bytes is left as it is; one that holds other bytes is never overwritten. An interrupt (Ctrl-C) is
+    raised as itself: a put either lands whole or not at all (the blob store renames into place)."""
+    blob = getattr(platform, "blob", None)
+    key = f"sessions/{Path(path).name}"
+    if blob is None:
+        return None, f"no blob store to put {key} in"
+    try:
+        data = Path(path).read_bytes()
+        sha = hashlib.sha256(data).hexdigest()
+        if blob.exists(key):
+            have = hashlib.sha256(blob.get(key)).hexdigest()
+            if have != sha:
+                return None, (f"blob key {key} already holds other bytes (sha256 {have[:12]}, the file is "
+                              f"{sha[:12]}): left as it is")
+            return sha, None
+        blob.put(key, data)
+        return sha, None
+    except Exception as e:  # noqa: BLE001 - a store that fails never loses the session: it is named
+        return None, f"putting {key} in the blob store failed: {type(e).__name__}: {e}"
+
+
+def not_stored(stored: tuple[str | None, str | None], built: Any) -> str | None:
+    """Why a session ``store_session`` put (``stored``) is not in the blob store as the index recorded it, or None:
+    the put failed, or the bytes stored are not the bytes indexed (retention never deletes such a key)."""
+    sha, why = stored
+    if why is None and sha != built.session.raw_sha256:
+        why = (f"the blob store holds sha256 {str(sha)[:12]} for it, the index recorded "
+               f"{str(built.session.raw_sha256)[:12]}: retention will not delete it")
+    return why
+
+
+def restore_labels(index: Any, path: Any, built: Any, raw_sha256: str) -> list[str]:
+    """What a collect labels after indexing, rebuilt from the session file, for a file a catch-up indexed: each
+    finished episode's outcome from the ``outcome_evidence`` its run recorded in ``episode_end`` (``success`` or
+    ``failure``; nothing else, and nothing for an episode with no evidence), and for a teleop session (its
+    ``teleop_load`` names the adapter ``teleop_<device>``) the ``teleop:<device>`` label. Tags given to the command
+    (``--label``) are not in the file and are not rebuilt. An outcome already decided for an episode, or the same
+    label, is never added again. The check and every write run under the index lock (``Index.locked``). The file is
+    opened once: its bytes are hashed as they are copied through that handle to a private file, and only that copy
+    is parsed, so what is read is exactly what was hashed. Labels come from it only when its sha256 is ``raw_sha256``,
+    the bytes the index recorded for the session, and the file is unchanged since it was opened (``check_unchanged``):
+    a file replaced at the session's name, even for a moment, gives it no label of another session; nothing is
+    restored and the one line returned names it. Returns one line per label refused."""
+    import tempfile
+
+    from rplat.data.index import LabelRefused
+    from rplat.data.session import SessionError, SessionReader, check_unchanged
+
+    with tempfile.TemporaryDirectory(prefix="rplat-labels-") as tmp:
+        copy = Path(tmp) / "session.mcap"
+        h = hashlib.sha256()
+        with open(path, "rb") as f, open(copy, "wb") as w:
+            state = os.fstat(f.fileno())
+            while block := f.read(1 << 20):
+                h.update(block)
+                w.write(block)
+        got = h.hexdigest()
+        if got != raw_sha256:
+            return [f"not restored: the file holds sha256 {got[:12]}, the index recorded {str(raw_sha256)[:12]} for "
+                    "the session; nothing was read from it"]
+        try:
+            check_unchanged(Path(path), (state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns,
+                                         state.st_ctime_ns))
+        except SessionError as e:
+            return [f"not restored: {e}"]
+        evs = SessionReader(copy).events()
+    out: list[str] = []
+    with index.locked():  # the check and the writes as one: a label a person or another catch-up adds waits
+        labels = labels_by_episode(index.rows("label"))
+        finished = [ep.id for ep in built.episodes if ep.end_reason == "finished"]
+        for ep_id, want in labels_to_restore(evs, finished, labels).items():
+            for key, value in want:
+                try:
+                    index.label_committed(ep_id, key, value)
+                except (LabelRefused, KeyError) as e:
+                    out.append(f"episode {ep_id}: {key}={value} not restored: {e}")
+    return out
+
+
+def labels_by_episode(rows: Iterable[Mapping[str, Any]]) -> dict[str, list[tuple[str, str]]]:
+    """Label rows of the index as episode id -> [(key, value), ...]."""
+    out: dict[str, list[tuple[str, str]]] = {}
+    for r in rows:
+        out.setdefault(r["episode_id"], []).append((r["key"], r["value"]))
+    return out
+
+
+def labels_to_restore(evs: Iterable[Mapping[str, Any]], finished: Sequence[str],
+                      labels: Mapping[str, list[tuple[str, str]]]) -> dict[str, list[tuple[str, str]]]:
+    """What ``restore_labels`` adds, per finished episode, from a session's events (``type``, ``episode_id``,
+    ``data``, as the file or the index's event rows hold them) and the labels it has: the outcome its
+    ``outcome_evidence`` says (``success`` or ``failure``) when none is decided, and the ``teleop:<device>`` label its
+    ``teleop_load`` names when missing. Episodes with nothing to add are left out."""
+    evs = list(evs)
+    ends = {e["episode_id"]: e["data"] for e in evs if e["type"] == "episode_end" and e["episode_id"]}
+    adapter = next((e["data"].get("adapter") for e in evs if e["type"] == "teleop_load"), None)
+    device = adapter[len("teleop_"):] if isinstance(adapter, str) and adapter.startswith("teleop_") else ""
+    out: dict[str, list[tuple[str, str]]] = {}
+    for ep in finished:
+        mine = labels.get(ep, [])
+        want: list[tuple[str, str]] = []
+        evidence = (ends.get(ep) or {}).get("outcome_evidence")
+        outcome = evidence.get("outcome") if isinstance(evidence, dict) else None
+        if outcome in ("success", "failure") and not any(k == "outcome" for k, _ in mine):
+            want.append(("outcome", outcome))
+        if device and ("label", f"teleop:{device}") not in mine:
+            want.append(("label", f"teleop:{device}"))
+        if want:
+            out[ep] = want
+    return out
+
+
 def index_pending(platform: Any, report: list[str] | None = None) -> list[str]:
     """Index every session file under ``sessions/`` that a run left unindexed or half indexed (interrupted while
     indexing). A file is done only when its session row (by ``raw_log_key``), as many episode rows as that row
-    counts, and its meta session and episode records are all present; when only one side is, the missing side is completed. A file is indexed only if it says
-    positively that it is whole (``recording_problem``); every file skipped, or refused while indexing, gets one
-    line in ``report`` naming it and why, and never stops the files after it. Returns the session ids indexed."""
+    counts, and its meta session and episode records are all present; when only one side is, the missing side is
+    completed. A file is indexed only if it says positively that it is whole (``recording_problem``); every file
+    skipped, or refused while indexing, gets one line in ``report`` naming it and why, and never stops the files
+    after it. Returns the session ids indexed.
+
+    A file indexed here gets what its run would have given it after the seal: it is put in the blob store first
+    (``store_session``), then indexed, then its outcomes and teleop label are rebuilt from the file
+    (``restore_labels``). A put or a label that fails is a line in ``report``; it never stops the indexing. A sealed
+    file with no ``recording_complete`` (one written before rplat wrote that marker) is skipped with a line that
+    names ``rplat index rebuild``, which reads it."""
     from rplat.data.index import Index
     from rplat.schema import Episode, Session
 
@@ -1273,29 +1606,130 @@ def index_pending(platform: Any, report: list[str] | None = None) -> list[str]:
     if not folder.exists():
         return []
     idx = Index(platform.home / "index")
-    by_key = {r["raw_log_key"]: (r["session_id"], r["num_episodes"]) for r in idx.rows("session")}
+    sessions = idx.rows("session")
+    by_key = {r["raw_log_key"]: (r["session_id"], r["num_episodes"]) for r in sessions}
+    shas = {r["session_id"]: json.loads(r["record_json"]).get("raw_sha256") for r in sessions}
     eps: dict[str, list[str]] = {}
+    ends: dict[str, list[str]] = {}
     for r in idx.rows("episode"):
         eps.setdefault(r["session_id"], []).append(r["episode_id"])
+        if r["end_reason"] == "finished":
+            ends.setdefault(r["session_id"], []).append(r["episode_id"])
+    labels = labels_by_episode(idx.rows("label"))
+    evs: dict[str, list[dict[str, Any]]] = {}  # the indexed events a label is restored from, by session
+    for r in idx.rows("event"):
+        if r["type"] in ("episode_end", "teleop_load"):
+            evs.setdefault(r["session_id"], []).append(
+                {"type": r["type"], "episode_id": r["episode_id"], "data": json.loads(r["record_json"]).get("data") or {}})
     have_ses = {s.id for s in platform.meta.find(Session)}
     have_eps = {e.id for e in platform.meta.find(Episode)}
     done = []
     for p in sorted(folder.glob("*.mcap")):
         sid, n = by_key.get(f"sessions/{p.name}", (None, None))
         mine = eps.get(sid, []) if sid is not None else []
-        if p.name.endswith(".recovered.mcap") or (
-                sid is not None and sid in have_ses and len(mine) == n and all(e in have_eps for e in mine)):
-            continue  # done: the session row, its episode rows (as many as it says) and every meta record
+        if p.name.endswith(".recovered.mcap"):
+            continue
+        if sid is not None and sid in have_ses and len(mine) == n and all(e in have_eps for e in mine):
+            # done: the session row, its episode rows (as many as it says) and every meta record. A run cut short
+            # between its indexing and its labels left some missing, as the indexed events show: restored from the
+            # file, never over a decision. A session with nothing to restore is never read
+            if labels_to_restore(evs.get(sid, []), ends.get(sid, []), labels):
+                try:
+                    lines = restore_labels(Index(platform.home / "index"), p, SimpleNamespace(episodes=idx.episodes(sid)),
+                                           shas[sid])
+                except Exception as e:  # noqa: BLE001 - named, never stops the files after it
+                    lines = [f"outcomes and labels not restored: {type(e).__name__}: {e}"]
+                if report is not None:
+                    report += [f"labels of sessions/{p.name}: {line}" for line in lines]
+            continue
         why = recording_problem(p)
         if why is None:
+            stored = store_session(platform, p)  # first: a file this indexes is never left out of the blob store
             try:
-                done.append(index_session(platform, p).session.id)
-                continue
+                built = index_session(platform, p)
             except Exception as e:  # noqa: BLE001 - one bad file never stops the good ones after it
                 why = "refused while indexing: " + " ".join(f"{type(e).__name__}: {e}".split())
+            else:
+                done.append(built.session.id)
+                blob_why = not_stored(stored, built)
+                lines = [] if blob_why is None else [f"not in the blob store: {blob_why}"]
+                try:
+                    lines += restore_labels(Index(platform.home / "index"), p, built, built.session.raw_sha256)
+                except Exception as e:  # noqa: BLE001 - the session is indexed; its labels are named as missing
+                    lines.append(f"outcomes and labels not restored: {type(e).__name__}: {e}")
+                if report is not None:
+                    report += [f"indexed sessions/{p.name}, but {line}" for line in lines]
+                continue
+        elif why.startswith(f"no {WHOLE} event"):
+            why += ("; a file written before rplat wrote that marker is read by `rplat index rebuild`, catch-up "
+                    "never indexes it")
         if report is not None:
             report.append(f"not indexed: sessions/{p.name}: {why}")
     return done
+
+
+def fully_indexed(platform: Any, path: Any) -> bool:
+    """True when the session file at ``path`` is indexed whole: its session row (by ``raw_log_key``), as many
+    episode rows as that row says, and every meta record. False when anything is missing or cannot be read."""
+    from rplat.data.index import Index
+    from rplat.schema import Episode, Session
+
+    try:
+        idx = Index(platform.home / "index")
+        key = f"sessions/{Path(path).name}"
+        row = next((r for r in idx.rows("session") if r["raw_log_key"] == key), None)
+        if row is None or platform.meta.try_get(Session, row["session_id"]) is None:
+            return False
+        mine = [r["episode_id"] for r in idx.rows("episode") if r["session_id"] == row["session_id"]]
+        return len(mine) == row["num_episodes"] and all(platform.meta.try_get(Episode, e) is not None for e in mine)
+    except Exception:  # noqa: BLE001 - fail closed: not known to be indexed
+        return False
+
+
+def finish_run(platform: Any, out: Any, ended: Ended, interrupt: BaseException | None,
+               after_index: Callable[[Any], None]) -> None:
+    """The end of a recorded run once ``end_session`` returned, the same on every path (Ctrl-C included): say what
+    happened and what state the file is in (``file_state_of``), and for a sealed, whole file put it in the blob store
+    (``store_session``), index it, then ``after_index(built)`` (outcomes, labels, the coverage map). The put comes
+    first, so a file indexed by its run is in the blob store or names why not (``out.blob_problem``); a Ctrl-C during
+    the put leaves it sealed and not yet indexed, and the next catch-up puts and indexes it. Whatever interrupted the
+    run, or any step here, is raised once all of it is done (``raise_interrupt``); an exception here is raised as
+    itself when nothing interrupted the run."""
+    try:
+        interrupt = interrupt or ended.interrupt
+        closed = ended.closed
+        if ended.problems:
+            out.stopped = out.stopped or "; ".join(ended.problems)
+        if closed is not None and (closed.record_failure is not None or closed.abandoned):
+            out.stopped = out.stopped or f"recording failed: {closed.record_failure}; abandoned calls {closed.abandoned}"
+        if ended.interrupt is not None and out.stopped is None:  # after the episodes: what was done is kept
+            out.stopped = (f"interrupted while ending the run ({type(ended.interrupt).__name__}): the session was "
+                           "ended first, it is as its file state says")
+        out.file_state = file_state_of(ended)
+        if ended.indexable:
+            stored = store_session(platform, out.path)
+            if stored[1] is None:
+                out.blob_key = f"sessions/{Path(out.path).name}"  # stored: said even if the indexing is cut short
+            else:
+                out.blob_problem = stored[1]
+            built = index_session(platform, out.path)
+            out.file_state = FILE_INDEXED
+            out.blob_problem = not_stored(stored, built)
+            out.blob_key = f"sessions/{Path(out.path).name}" if out.blob_problem is None else None
+            with stop_signals.held():  # indexed: its labels land with it, a Ctrl-C waits
+                after_index(built)
+    except BaseException as e:
+        if isinstance(e, Exception) and interrupt is None:
+            raise
+        if ended.indexable and out.file_state != FILE_INDEXED and fully_indexed(platform, out.path):
+            out.file_state = FILE_INDEXED  # cut short after the index committed: it is indexed, the catch-up labels it
+        if not isinstance(e, Exception) and out.stopped is None:
+            out.stopped = (f"interrupted while storing, indexing or labelling the session ({type(e).__name__}): it "
+                           "is as its file state says; the next collect or run restores the outcomes and teleop labels it lacks "
+                           "from the file (tags given with --label are not in the file)")
+        interrupt = interrupt or e
+    if interrupt is not None:
+        raise_interrupt(interrupt, out)
 
 
 @dataclass
@@ -1316,6 +1750,8 @@ class SessionResult:
     catch_up_skipped: list[str] = field(default_factory=list)  # one line per file catch-up did not index, and why
     selected_by: str = "explicit"  # "explicit" (a policy or checkpoint was given) or "promotion" (the station default)
     promotion_id: str | None = None  # the promotion row that chose the checkpoint, when selected_by is "promotion"
+    blob_key: str | None = None  # the blob store key the session is stored under, as indexed (``store_session``)
+    blob_problem: str | None = None  # why an indexed session is not in the blob store as indexed
 
     def to_dict(self) -> dict[str, Any]:
         return {"session_id": self.session_id, "path": self.path, "station_id": self.station_id,
@@ -1323,6 +1759,7 @@ class SessionResult:
                 "checkpoint_id": self.checkpoint_id, "selected_by": self.selected_by,
                 "promotion_id": self.promotion_id, "rate_hz": self.rate_hz, "stopped": self.stopped,
                 "enrolled": self.enrolled, "jitter": self.jitter, "file_state": self.file_state,
+                "blob_key": self.blob_key, "blob_problem": self.blob_problem,
                 "caught_up": self.caught_up, "catch_up_skipped": self.catch_up_skipped,
                 "episodes": [{"episode_id": e.episode_id, "index": e.index, "end_reason": e.end_reason,
                               "outcome": e.outcome, "ticks": e.ticks, "home_ticks": e.home_ticks, "flags": e.flags,
@@ -1469,12 +1906,8 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
     folder = platform.workdir("stations", wiring.station)
     files = cal.CalibrationFile(folder / "calibration", station.id, workspace_id)
     device = cal.SimCalibrationDevice(folder / "device")
-    enrolled = False
-    if snap.current_snapshot(meta, station) is None:
-        with SimStation(wiring.nominal(), allow_fakes) as live:
-            snap.enroll(meta, blob, station, live.found(), live.sensors, files, device, wiring.control_hz,
-                        safety_profile=live.safety_profile())
-        enrolled = True
+    enrolled = snap.enroll_on_first_use(meta, blob, station, wiring, files, device, allow_fakes,
+                                        Index(platform.home / "index").locked())
     expected = snap.current_snapshot(meta, station)
     with SimStation(wiring, allow_fakes) as live:
         eq = live.robot.equipment()
@@ -1520,7 +1953,7 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
     caught_up = index_pending(platform, skipped)  # sealed sessions an interrupted run left unindexed
     clock: RealClock | SimClock = SimClock() if sim_time else RealClock()
     rate = float(expected.control_hz)
-    sim, writer, hosted = None, None, None
+    sim, writer, hosted, loop = None, None, None, None
 
     def close_hosted() -> None:
         if hosted is not None:
@@ -1560,11 +1993,11 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
         settings = LoopSettings(rate_hz=rate, steps_per_call=steps_per_call, episode_s=episode_s, auto_home=auto_home)
         loop = ControlLoop(robot=robot, system0=s0, policy=policy, writer=writer, profile=expected.safety_profile,
                            settings=settings, clock=clock, checkpoint=ck, sensors=sensors, instruction=task.instruction,
-                           threaded=threaded, sim_latency_s=sim_latency_s)
+                           threaded=threaded, sim_latency_s=sim_latency_s, judge=run_judge(robot))
         holder["loop"] = loop
         start = [x for r, x in zip(limits.joint_order, loop.start_pose.pose) if r.startswith(f"{role}/")]
     except BaseException:
-        abandon_setup(writer, sim, [("closing the policy server failed", close_hosted)])
+        abandon_setup(writer, sim, [("closing the policy server failed", close_hosted)], loop=loop)
         raise
     interrupt: BaseException | None = None
     try:
@@ -1586,37 +2019,54 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
         out.stopped = f"interrupted: {type(e).__name__}: {e}".rstrip(": ")
     finally:
         ended = end_session(loop, writer, path, [("closing the policy server failed", close_hosted),
-                                                 ("closing the simulator failed", sim.close)])
-    interrupt = interrupt or ended.interrupt
-    closed = ended.closed
-    if ended.problems:
-        out.stopped = out.stopped or "; ".join(ended.problems)
-    if closed is not None and (closed.record_failure is not None or closed.abandoned):
-        out.stopped = out.stopped or f"recording failed: {closed.record_failure}; abandoned calls {closed.abandoned}"
-    out.file_state = FILE_NOT_INDEXED if ended.indexable else FILE_FAILED if ended.failed else FILE_UNSEALED
-    try:
-        if ended.indexable:
-            idx = Index(platform.home / "index")
-            index_session(platform, path)
-            out.file_state = FILE_INDEXED
+                                                 ("closing the simulator failed", sim.close)], drop_if_nothing_ran=True)
+
+    def outcomes(built: Any) -> None:
+        idx = Index(platform.home / "index")
+        with idx.locked():  # one check and write: an outcome a catch-up already restored is never added twice
+            decided = {r["episode_id"] for r in idx.rows("label") if r["key"] == "outcome"}
             for res in out.episodes:
-                if res.episode_id and res.outcome != "unknown":
+                if res.episode_id and res.outcome != "unknown" and res.episode_id not in decided:
                     idx.set_outcome(res.episode_id, res.outcome)
-            out.jitter = jitter(path)
-    except BaseException as e:
-        if isinstance(e, Exception) and interrupt is None:
-            raise
-        interrupt = interrupt or e
-    if interrupt is not None:
-        raise_interrupt(interrupt, out)
+        out.jitter = jitter(path)
+
+    finish_run(platform, out, ended, interrupt, outcomes)
     return out
 
 
-def abandon_setup(writer: Any, sim: Any, release: Sequence[tuple[str, Callable[[], Any]]] = ()) -> None:
-    """A run whose setup failed (Ctrl-C included): no episode ran, so the session file is removed, then every
-    ``release`` step and the simulator close, each whatever the one before raised."""
+def run_judge(robot: Any) -> Callable[[], tuple[bool, Mapping[str, Any]]] | None:
+    """``rplat run``'s outcome, read as A06 reads it (``robot.task_success()``) but at the episode's end, so it is
+    recorded as ``outcome_evidence`` in ``episode_end`` and a catch-up can restore it after a cut. None for a robot
+    with no success signal (no outcome, as before)."""
+    if not robot.has("success_signal"):
+        return None
+
+    def judge() -> tuple[bool, Mapping[str, Any]]:
+        ok = robot.task_success()
+        if ok is None:  # the robot cannot know: unknown, no evidence recorded (the loop's way for a judge that raises)
+            raise LookupError("the robot cannot tell success")
+        return bool(ok), {}
+    return judge
+
+
+def with_notes(e: BaseException) -> str:
+    """An error as a command prints it: its message, then each note added to it (``abandon_setup`` adds one per
+    cleanup step that failed while abandoning the run), one per line."""
+    lines = [f"{e}" or type(e).__name__]
+    lines += [f"  {n}" for n in getattr(e, "__notes__", None) or ()]
+    return "\n".join(lines)
+
+
+def abandon_setup(writer: Any, sim: Any, release: Sequence[tuple[str, Callable[[], Any]]] = (), *,
+                  loop: Any = None) -> None:
+    """A run whose setup failed (Ctrl-C included): no episode ran, so the loop's policy worker is stopped (when the
+    loop was built), the session file is removed, then every ``release`` step and the simulator close, each whatever
+    the one before raised. Called while handling what ended the setup: each step that failed is added to that error
+    as a note (``while abandoning the run: ...``), so the caller sees the setup error and every cleanup failure, never
+    only the first. A Ctrl-C during the steps is raised once they are all done."""
     problems: list[str] = []
     caught: list[BaseException] = []
+    cause = sys.exc_info()[1]
 
     def drop() -> None:
         if writer is not None:
@@ -1626,9 +2076,13 @@ def abandon_setup(writer: Any, sim: Any, release: Sequence[tuple[str, Callable[[
             finally:
                 path.unlink(missing_ok=True)  # no episode was run: nothing to keep
 
-    _steps([("removing the session file failed", drop), *release,
+    _steps([("stopping the loop failed", loop.close if loop is not None else (lambda: None)),
+            ("removing the session file failed", drop), *release,
             ("closing the simulator failed", sim.close if sim is not None else (lambda: None))], problems, caught)
     first = next((e for e in caught if not isinstance(e, Exception)), None)
+    for err in {id(e): e for e in (cause, first) if e is not None}.values():  # what the caller will see, once each
+        for p in problems:
+            err.add_note(f"while abandoning the run: {p}")
     if first is not None:
         raise first
 

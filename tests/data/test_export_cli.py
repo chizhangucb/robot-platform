@@ -5,7 +5,7 @@ import re
 import pytest
 import yaml
 from dataset_helpers import EpSpec, record_session
-from export_helpers import decide_license
+from export_helpers import decide_license, grant_export
 from typer.testing import CliRunner
 
 from rplat.cli import build_app
@@ -42,9 +42,10 @@ def make(tmp_path, home):
         for p, _ in made:
             idx.ingest(p)
         for n, i in enumerate(ids):
-            decide_license(idx, Platform().meta, i, "internal")
+            meta = Platform().meta
+            decide_license(idx, meta, i, "internal")
             for fmt in (allowed[n] if allowed else ("lerobot", "gr00t", "rlds")):
-                idx.add_label(i, "allowed_export", fmt)
+                grant_export(idx, meta, i, fmt)
         f = tmp_path / "recipe.yaml"
         f.write_text(yaml.safe_dump({"name": "cli", "task": new_id("task"), "sessions": [str(p) for p, _ in made],
                                      "steps": [{"step": "curate"}]}))

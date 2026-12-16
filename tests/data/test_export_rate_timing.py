@@ -63,7 +63,7 @@ def test_nearby_stated_rates_never_share_an_export_rate_between_them(world, tmp_
         export_revision(world.ds, rev, fmt, tmp_path / "out2")
 
 
-@pytest.mark.parametrize("fps", [None, 30])
+@pytest.mark.parametrize("fps", [None, 29])  # --fps 30 takes it since CHI-1025 (test_e1_export_rates_imports.py)
 def test_a_stated_rate_that_is_not_a_whole_number_has_no_export_rate(world, tmp_path, fps):
     ids = world.add([EpSpec(lead=2, move=16, trail=2)], step_ns=33_366_700, hz=29.97)
     rev = rev_of(world, ids)
@@ -216,16 +216,17 @@ def test_the_default_export_rate_is_the_stated_rate_never_the_stamps(world, tmp_
 
 
 def test_29_97_and_30_hz_are_two_rates(world, tmp_path):
-    """They merged at 30 fps through the 5 percent tolerance. Stated rates are exact: refused by name."""
+    """They merged at 30 fps through the 5 percent tolerance. The rate chosen without --fps is exact: refused by
+    name. Asked for with --fps 30 they export together, each episode's stated rate recorded (CHI-1025, see
+    test_e1_export_rates_imports.py)."""
     a = world.add([EpSpec(lead=2, move=16, trail=2)], step_ns=33_366_700, hz=29.97)
     b = world.add([EpSpec(lead=2, move=16, trail=2)], step_ns=HZ30, hz=30.0)
     rev = rev_of(world, a + b)
-    for fps in (None, 30):
-        with pytest.raises(ExportRefused) as e:
-            export_revision(world.ds, rev, "lerobot", tmp_path / "out", fps=fps)
-        msg = str(e.value)
-        assert "revision mixes recording rates (29.97 Hz: 1 episode; 30 Hz: 1 episode)" in msg
-        assert f"episode {a[0]} was recorded at 29.97 Hz, the export rate is 30 Hz" in msg and b[0] not in msg
+    with pytest.raises(ExportRefused) as e:
+        export_revision(world.ds, rev, "lerobot", tmp_path / "out")
+    msg = str(e.value)
+    assert "revision mixes recording rates (29.97 Hz: 1 episode; 30 Hz: 1 episode)" in msg
+    assert f"episode {a[0]} was recorded at 29.97 Hz, the export rate is 30 Hz" in msg and b[0] not in msg
 
 
 @pytest.mark.parametrize(("snapshot_hz", "refused"), [(30, True), (50, False)])

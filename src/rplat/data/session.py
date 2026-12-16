@@ -51,6 +51,8 @@ RESERVED_EVENTS = frozenset({"episode_commit", "late_sample_dropped"})  # writte
 META = "rplat.session"
 META_END = "rplat.session.end"
 META_RECOVERY = "rplat.recovery"  # in a recovered file: which session and which original bytes it came from
+#: in a recovered file that left messages out (no channel record): what was skipped and the log times it covered
+META_GAPS = "rplat.recovery.gaps"
 #: the file's own word that its recording is whole: written last, by ``SessionWriter.mark_whole`` only
 WHOLE = "recording_complete"
 
@@ -218,7 +220,7 @@ class SessionWriter:
         They go right after ``rplat.session`` and may not reuse its name or the recovery record's."""
         self.path = Path(path)
         for name, rec in (markers or {}).items():
-            if name in (META, META_END, META_RECOVERY) or not isinstance(name, str) or not name.strip():
+            if name in (META, META_END, META_RECOVERY, META_GAPS) or not isinstance(name, str) or not name.strip():
                 raise SessionError(f"marker name {name!r} is reserved or blank")
             if not all(isinstance(k, str) and isinstance(v, str) for k, v in dict(rec).items()):
                 raise SessionError(f"marker {name} must map text to text")
@@ -767,6 +769,14 @@ class SessionReader:
         return self.metadata_record(META_RECOVERY)
 
     @property
+    def recovery_gaps(self) -> list[tuple[int, int]]:
+        """The log time spans a recovery left messages out of (``META_GAPS``); empty when it left none out."""
+        if self.recovery_record is None:
+            return []
+        rec = self.metadata_record(META_GAPS)
+        return [(int(a), int(b)) for a, b in json.loads(rec["gaps"])] if rec is not None else []
+
+    @property
     def torn(self) -> bool:
         """True when an unsealed file ended inside a chunk: the rest of that chunk is gone."""
         return self._raw.torn
@@ -894,6 +904,8 @@ class Recovery:
     derivation: Derivation
     messages: int
     torn: bool
+    skipped: tuple[str, ...] = ()  # messages left out (no channel record), by chunk, and episodes left empty
+    incomplete: tuple[str, ...] = ()  # episodes whose span overlaps something left out: indexed as incomplete
 
 
 def recovered_path(src: Path) -> Path:
@@ -938,7 +950,10 @@ def recover_unsealed(src: str | Path, dst: str | Path | None = None) -> Recovery
     The result is a recorded derivation (operation ``recover_unsealed``, the sha256 of the original bytes, and in
     its params ``recovered_sha256``, the sha256 of the recovered file: what every later read of the copy is checked
     against). It is repeatable: recovery is deterministic, the derivation id comes from the digest, and an existing
-    recovered file is reused only when it holds exactly the bytes a fresh recovery gives.
+    recovered file is reused only when it holds exactly the bytes a fresh recovery gives. A message with no channel
+    record is left out and named by chunk (``Recovery.skipped``, ``skipped_chunks`` in the params); the rest of its
+    chunk is kept. The log times left out are written into the copy (``META_GAPS``), every episode they overlap is
+    named (``Recovery.incomplete``, indexed as incomplete) and one left with no control step is named in ``skipped``.
     """
     src = Path(src)
     dst = Path(dst) if dst else recovered_path(src)
@@ -950,25 +965,21 @@ def recover_unsealed(src: str | Path, dst: str | Path | None = None) -> Recovery
     if meta_rec is None:
         raise SessionError(f"{src} has no {META} record: cannot tell which session it is")
     meta = SessionMeta.from_record(meta_rec)
-    count = 0
     _clean_dead_parts(dst)
     part = dst.with_name(f"{dst.name}.{os.getpid()}.{secrets.token_hex(4)}.part")  # one per recovery
+    incomplete: list[str] = []
     try:
-        fw = FileWriter(part, profile="rplat")
-        for name, data in raw.metadata:
-            fw.metadata(name, data)
-        fw.metadata(META_RECOVERY, {"session_id": meta.session_id, "source_sha256": digest,
-                                    "operation": "recover_unsealed"})
-        ids = {cid: fw.channel(c.topic, c.schema_name, c.schema_encoding, c.schema_data, c.message_encoding,
-                               c.metadata) for cid, c in sorted(raw.channels.items())}
-        by_channel = {c.topic: cid for cid, c in raw.channels.items()}
-        for m in raw.iter_messages():
-            fw.add(ids[by_channel[m.channel.topic]], m.log_time, m.publish_time, m.sequence, m.data)
-            count += 1
-            if m.channel.topic == WRITE_TIMES:
-                fw.close_chunk()  # a chunk ends with its WriteTimes record, as the writer made it
-        fw.close_chunk()
-        fw.finish()
+        count, skipped, gaps = _copy_recovered(raw, part, meta.session_id, digest)
+        if gaps:  # name what the gaps hit, then write the copy again with that record in it: file and derivation agree
+            for ep, left in _gap_episodes(SessionReader(part), gaps).items():
+                incomplete.append(ep)
+                if left == 0:
+                    skipped.append(f"episode {ep} has no control step left: everything it recorded was left out")
+            part.unlink()
+            again = _copy_recovered(raw, part, meta.session_id, digest,
+                                    {"gaps": json.dumps(gaps), "skipped": json.dumps(skipped)})
+            if again[0] != count or again[2] != gaps:
+                raise SessionError(f"the recovery of {src} came out different twice: not publishing it")
         check_unchanged(src, state)
         os.chmod(part, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
         if not _is_recovery_of(part, meta.session_id, digest) or sum(RawFile(part).message_counts.values()) != count:
@@ -983,7 +994,57 @@ def recover_unsealed(src: str | Path, dst: str | Path | None = None) -> Recovery
     deriv = Derivation(
         workspace_id=meta.workspace_id, id=derived_id("drv", "recover_unsealed", digest),
         created_at=datetime.fromtimestamp(meta.started_at_ns / 1e9, tz=timezone.utc), operation="recover_unsealed",
-        params={"messages": count, "torn_tail": raw.torn, "recovered_sha256": made},
+        params={"messages": count, "torn_tail": raw.torn, "recovered_sha256": made,
+                **({"skipped_chunks": list(skipped), "incomplete_episodes": incomplete} if skipped else {})},
         source_ids=[meta.session_id], source_digests={
             meta.session_id: digest}, output_id=meta.session_id, rplat_version=str(rplat.__version__))
-    return Recovery(dst, digest, deriv, count, raw.torn)
+    return Recovery(dst, digest, deriv, count, raw.torn, tuple(skipped), tuple(incomplete))
+
+
+def _copy_recovered(raw: RawFile, part: Path, session_id: str, digest: str,
+                    gaps_record: dict[str, str] | None = None) -> tuple[int, list[str], list[tuple[int, int]]]:
+    """Write ``raw``'s whole records into ``part``, sealed: every message under its own channel id's channel and
+    schema (two channels may share a topic). Returns the message count, what was left out and its log time spans."""
+    count, skipped, gaps = 0, [], []
+    fw = FileWriter(part, profile="rplat")
+    for name, data in raw.metadata:
+        fw.metadata(name, data)
+    fw.metadata(META_RECOVERY, {"session_id": session_id, "source_sha256": digest, "operation": "recover_unsealed"})
+    ids = {cid: fw.channel(c.topic, c.schema_name, c.schema_encoding, c.schema_data, c.message_encoding,
+                           c.metadata) for cid, c in sorted(raw.channels.items())}
+    for chunk in raw.iter_chunks():
+        if chunk.problem is not None and chunk.gap is not None:  # messages with no channel record: left out
+            skipped.append(chunk.problem)
+            gaps.append(chunk.gap)
+        for m in chunk.messages:
+            fw.add(ids[m.channel.id], m.log_time, m.publish_time, m.sequence, m.data)
+            count += 1
+            if m.channel.topic == WRITE_TIMES:
+                fw.close_chunk()  # a chunk ends with its WriteTimes record, as the writer made it
+    fw.close_chunk()
+    if gaps_record is not None:  # only when something was left out: a whole recovery's bytes stay as they were
+        fw.metadata(META_GAPS, gaps_record)
+    fw.finish()
+    return count, skipped, gaps
+
+
+def gap_overlaps(span: Mapping[str, Any], gaps: Sequence[tuple[int, int]]) -> bool:
+    """An episode span (``episode_spans``) overlaps a log time span a recovery left out. No end: open to the last."""
+    end = span["end"] if span["end"] is not None else float("inf")
+    return any(a <= end and b >= span["start"] for a, b in gaps)
+
+
+def _gap_episodes(reader: SessionReader, gaps: Sequence[tuple[int, int]]) -> dict[str, int]:
+    """Episode id -> control steps left, for each episode a gap overlaps."""
+    spans = episode_spans(reader.events())
+    hit = {ep: 0 for ep, sp in spans.items() if gap_overlaps(sp, gaps)}
+    if hit:
+        starts = sorted((v["start"], k) for k, v in spans.items())
+        for i in reader.streams():
+            if i.kind == "control_step":
+                topic = control_topic(i.role)
+                for m in reader.messages([topic], decode=False):
+                    ep = episode_of(spans, starts, m.log_time_ns, m.sequence, topic)
+                    if ep in hit:
+                        hit[ep] += 1
+    return hit

@@ -1,5 +1,7 @@
 """Compare: every stored comparison, and one comparison with its interval, its plan and its trials pair by pair, as
-A08 saved them (``rplat.eval.compare.save_comparison``). Needs ``data:read``.
+A08 saved them (``rplat.eval.compare.save_comparison``). A comparison a round set beside its result (C04, the
+simpler rung: ``rplat.improve.round.beside_mark``) says so, names its round and never shows as made by hand. Needs
+``data:read``.
 
 Next to each stored decision is its standing now (C09 round 2): whether it still recomputes from its plan and trials
 and every judge that scored them counts (``rplat.eval.compare.comparison_standing``), or the reason it lost standing.
@@ -52,11 +54,20 @@ def _standing(st: Any, idx: Any, c: Any) -> dict[str, Any]:
                 "judging": []}
 
 
+def _beside(st: Any, c: Any) -> dict[str, Any] | None:
+    """What marks ``c`` as a result set beside a round's (its round, the role), or None."""
+    from rplat.improve.round import beside_mark
+
+    ev = beside_mark(st, c)
+    return None if ev is None else {"round_id": ev.data.get("round_id"), "role": ev.data.get("role"),
+                                    "rung": ev.data.get("rung"), "event_id": ev.id}
+
+
 def comparison_list(request: Request, p: Principal) -> list[dict[str, Any]]:
     from rplat.schema import Comparison
 
     st, idx = store(request, p), _index(request)
-    return [{**_summary(c), "standing": _standing(st, idx, c)}
+    return [{**_summary(c), "standing": _standing(st, idx, c), "beside": _beside(st, c)}
             for c in sorted(st.find(Comparison), key=lambda c: c.created_at, reverse=True)]
 
 
@@ -69,6 +80,7 @@ def comparison_view(request: Request, p: Principal, comparison_id: str) -> dict[
     st = store(request, p)
     c = get(st, Comparison, comparison_id, "cmp")
     out = {**_summary(c), "standing": _standing(st, _index(request), c)}
+    out["beside"] = _beside(st, c)
     plan = st.try_get(TrialPlan, c.plan_id)
     trials = {t.index: t for t in st.find(Trial, plan_id=c.plan_id)} if plan is not None else {}
     excluded = set(c.excluded_trial_ids)
@@ -91,7 +103,9 @@ def comparison_view(request: Request, p: Principal, comparison_id: str) -> dict[
         "id": plan.id, "task_id": plan.task_id, "task_version": plan.task_version, "trials": len(plan.trials),
         "sequential": plan.sequential, "alpha": plan.alpha, "min_effect": plan.min_effect}
     out["pairs"] = pairs
-    out["rounds"] = [{"id": r.id, "index": r.index} for r in st.find(Round) if r.comparison_id == c.id]
+    beside_round = out["beside"]["round_id"] if out["beside"] else None
+    out["rounds"] = [{"id": r.id, "index": r.index, "beside": r.id == beside_round} for r in st.find(Round)
+                     if r.comparison_id == c.id or r.id == beside_round]
     out["promotions"] = [{"id": x.id, "checkpoint_id": x.checkpoint_id, "station": stations.get(x.station_id, "")}
                          for x in st.find(Promotion) if x.comparison_id == c.id]
     return out

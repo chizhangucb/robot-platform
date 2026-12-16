@@ -440,7 +440,7 @@ def test_a_promotion_that_landed_with_a_lagging_station_row_is_reported_promoted
         id=new_id("cmp"), decision="candidate_better", exploratory=False, ci_diff=(0.2, 0.9), ci_level=0.95)))
     monkeypatch.setattr("rplat.improve.advisor.advise_stored", lambda *a, **k: SimpleNamespace(
         verdict="continue", reasons=("the candidate is better",)))
-    monkeypatch.setattr(rnd, "_numbers_from_records", lambda meta, report: None)
+    monkeypatch.setattr(rnd, "_numbers_from_records", lambda *a: None)
 
     def commit(*a, **k):
         rec = meta.put(Promotion(id=promotion_id(ws, st.id, 1), workspace_id=ws, station_id=st.id,

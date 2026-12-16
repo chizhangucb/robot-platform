@@ -9,6 +9,8 @@ checkpoint (A10), or with neither given the station's promoted checkpoint (A11),
 no runnable promoted checkpoint refuses the start (exit 2 naming why). A trained checkpoint starts only after its
 artifact, norm stats, execution settings and a latency result on this host are verified (exit 2 naming why). A station never enrolled is enrolled on first use; a station that fails
 its check does not move (exit 1). The loop rate is the station's ``control_hz`` (set it in the station config).
+``--sim-time`` runs the loop in sim time, as fast as the simulator answers: the same seeds give the same episodes
+whatever the link's delay (a station on a remote Isaac server, ``--config .../sim6-isaac.yaml``).
 """
 from __future__ import annotations
 
@@ -38,6 +40,8 @@ def _text(r) -> str:
         flags = "  ".join(f"{k} {v}" for k, v in sorted(e.flags.items())) or "no flags"
         lines.append(f"  #{e.index} {e.episode_id}  {e.end_reason}  {e.outcome}  {e.ticks} ticks "
                      f"({e.home_ticks} home)  {flags}")
+    if r.blob_problem:
+        lines.append(f"  not in the blob store: {r.blob_problem}")
     if r.stopped:
         lines.append(f"  stopped: {r.stopped}")
     return "\n".join(lines)
@@ -60,13 +64,16 @@ def register(app: typer.Typer) -> None:
                                                     "runs its own)."),
             horizon: int = typer.Option(None, "--horizon", min=2,
                                         help="Rows per chunk (scripted default 10; a checkpoint has its own)."),
+            sim_time: bool = typer.Option(False, "--sim-time",
+                                          help="Run in sim time: each tick waits for the simulator, so a slow link "
+                                               "(a remote Isaac server) slows the run and never changes it."),
             as_json: bool = JsonOption) -> None:
         """Run POLICY on STATION for some episodes, recorded as one session (indexed, with the station snapshot)."""
         from rplat.config import Config, ConfigError
         from rplat.platform import Platform
         from rplat.station.discovery import load_wiring, require_allowed
         from rplat.station.executor import LoadRefused
-        from rplat.station.loop import SessionInterrupted, StationBlocked, run_sim_session
+        from rplat.station.loop import SessionInterrupted, StationBlocked, run_sim_session, with_notes
         from rplat.station.snapshot import LOCAL_WORKSPACE_ID
 
         if station not in STATIONS:
@@ -86,16 +93,17 @@ def register(app: typer.Typer) -> None:
         try:
             r = run_sim_session(platform, wiring, episodes=episodes, workspace_id=workspace or LOCAL_WORKSPACE_ID,
                                 policy_name=policy, seed=seed, episode_s=episode_s, steps_per_call=steps_per_call,
-                                horizon=horizon, allow_fakes=cfg.allow_fakes, checkpoint_id=checkpoint)
-        except SessionInterrupted as e:  # Ctrl-C: the session is sealed and indexed first; say where it is
+                                horizon=horizon, allow_fakes=cfg.allow_fakes, checkpoint_id=checkpoint,
+                                sim_time=sim_time, threaded=not sim_time)
+        except SessionInterrupted as e:  # Ctrl-C: the session is ended first; say what state its file is in
             emit(e.result.to_dict(), wants_json(ctx, as_json), _text(e.result))
             typer.echo(f"interrupted: session {e.result.path} is {e.result.file_state}", err=True)
             raise typer.Exit(130) from None
         except StationBlocked as e:
-            typer.echo(f"station check did not pass, nothing moved:\n{e}", err=True)
+            typer.echo(f"station check did not pass, nothing moved:\n{with_notes(e)}", err=True)
             raise typer.Exit(1) from None
         except (LoadRefused, ConfigError, ValueError) as e:
-            typer.echo(str(e), err=True)
+            typer.echo(with_notes(e), err=True)
             raise typer.Exit(2) from None
         emit(r.to_dict(), wants_json(ctx, as_json), _text(r))
         if r.stopped:

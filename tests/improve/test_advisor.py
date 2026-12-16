@@ -16,12 +16,19 @@ def test_three_canned_comparisons_give_continue_climb_and_stop():
     assert not (b.c.exploratory or s.c.exploratory or w.c.exploratory)
     got = [advise_stored(b.meta, b.c.id, rung_of_candidate=1),
            advise_stored(s.meta, s.c.id, rung_of_candidate=1),
-           advise_stored(w.meta, w.c.id, rung_of_candidate=2)]
+           advise_stored(w.meta, w.c.id, rung_of_candidate=6)]
     assert [a.verdict for a in got] == ["continue", "climb", "stop"]
     assert "still pays" in got[0].reasons[0]
     assert got[1].next_rung == 2 and "climb to rung 2 (bc_large)" in got[1].reasons[0]
-    assert "no rung above 2 is built yet" in got[2].reasons[0]
+    assert "no rung above 6 is built yet" in got[2].reasons[0]
     assert all(a.to_dict()["recommendation_only"] for a in got)
+
+
+def test_a_stall_on_rung_two_climbs_to_the_upper_rungs_c04():
+    w = worse()
+    a = advise_stored(w.meta, w.c.id, rung_of_candidate=2)
+    assert a.verdict == "climb" and a.next_rung == 3 and "climb to rung 3 (dagger_weighted)" in a.reasons[0]
+    assert advise_stored(w.meta, w.c.id, rung_of_candidate="residual_rl").next_rung == 6
 
 
 def test_a_loss_on_rung_one_climbs():
@@ -87,7 +94,7 @@ def test_guards():
         advise(odd, rung_of_candidate=1)
 
 
-@pytest.mark.parametrize("rung", [0, 3, "recap_lite", None])
+@pytest.mark.parametrize("rung", [0, 7, "lerobot policies (ACT first)", None])
 def test_an_unbuilt_rung_is_refused(rung):
     b = better()
     with pytest.raises(AdviceRefused):

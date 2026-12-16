@@ -3,10 +3,11 @@ import hashlib
 import math
 
 import pytest
+from export_helpers import admin_grant
 from import_helpers import do_import, edit_info, edit_rows, frames_of, write_dataset
 from rplat.adapters.data_source.lerobot_import import ImportRefused, LeRobotImport
 from rplat.adapters.data_source._lerobot_fixture import JOINTS
-from rplat.data.index import LICENSE_UNKNOWN, Index
+from rplat.data.index import LICENSE_UNKNOWN, Index, RightsRefused
 from rplat.data.session import SessionReader, sha256_file
 
 FPS = 30.0
@@ -131,8 +132,8 @@ def test_no_clear_licence_is_unknown_and_never_exportable(tmp_path, card):
     for e in idx.episodes():
         assert e.rights.license is None and LICENSE_UNKNOWN in e.rights.restrictions
     ep = idx.episodes()[0]
-    with pytest.raises(ValueError, match="no clear licence"):
-        idx.add_label(ep.id, "allowed_export", "lerobot_v3")
+    with pytest.raises(RightsRefused, match="license_unknown"):
+        admin_grant(idx, ep.id, "lerobot", tmp_path)
     assert idx.episode(ep.id).allowed_exports == ()
 
 
@@ -150,8 +151,8 @@ def test_an_export_label_written_around_the_guard_still_does_not_count(tmp_path)
 def test_a_clear_licence_may_be_labelled_for_export_by_a_person(tmp_path, root):
     _, idx, _ = do_import(root, tmp_path / "home")
     ep = idx.episodes()[0]
-    idx.add_label(ep.id, "allowed_export", "lerobot_v3")
-    assert idx.episode(ep.id).allowed_exports == ("lerobot_v3",)
+    admin_grant(idx, ep.id, "lerobot", tmp_path)
+    assert idx.episode(ep.id).allowed_exports == ("lerobot",)
 
 
 def test_several_licences_are_no_single_clear_one(tmp_path):
@@ -170,7 +171,7 @@ def test_a_captured_session_keeps_the_default_rights(tmp_path):
     idx.ingest(tmp_path / "s.mcap")
     ep = idx.episodes()[0]
     assert ep.rights.provenance == "station_capture" and LICENSE_UNKNOWN not in ep.rights.restrictions
-    idx.add_label(ep.id, "allowed_export", "lerobot_v3")  # captured data is ours to label
+    admin_grant(idx, ep.id, "lerobot", tmp_path, license="internal")  # captured data is ours to label
 
 
 # ---------------------------------------------------------------- units
@@ -431,7 +432,12 @@ def test_a_hole_in_the_timestamps_fails_the_stream_rate_check(tmp_path):
 
 def test_data_slower_than_its_declared_rate_fails_the_stream_rate_check(tmp_path):
     root = write_dataset(tmp_path / "ds", episodes=1, frames=60)
-    edit_info(root, lambda d: d.__setitem__("fps", 100))  # the file says 100 Hz, the rows are 30 Hz
+    def say_100(d):  # the file says 100 Hz, the rows are 30 Hz (no feature states its own fps: that is refused, E1)
+        d["fps"] = 100
+        for k in ("action", "observation.state"):
+            d["features"][k].pop("fps")
+
+    edit_info(root, say_100)
     _, _, (r,) = do_import(root, tmp_path / "home")
     assert not r.gate_passed and "stream_rate" in r.failed_checks
 

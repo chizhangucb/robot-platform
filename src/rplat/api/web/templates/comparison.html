@@ -5,6 +5,7 @@
 <div class="head"><div>
   <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/comparisons">Compare</a> / {{ c.id | short }}</div>
   <h1>Candidate against baseline {{ m.decision(c.decision, c.exploratory) }}</h1>
+  {% if c.beside %}<p class="small">Set beside a round's result (simpler rung {{ c.beside.rung }}): informational, it never decides or backs a promotion.</p>{% endif %}
   <div class="mono muted">{{ c.id }}</div>
   {% if c.standing.counts %}<p class="small">Standing: counts. {{ c.standing.reason }}</p>{% else %}<p class="small"><strong>Standing: does not count now.</strong> {{ c.standing.reason }}</p>{% endif %}
 </div>
@@ -38,7 +39,7 @@
       <dt>Baseline</dt><dd>{{ m.rid(c.baseline_id) }}</dd>
       <dt>Candidate</dt><dd>{{ m.rid(c.candidate_id) }}</dd>
       <dt>Trial plan</dt><dd>{% if c.plan %}{{ m.rid(c.plan.id) }} <span class="muted small">{{ c.plan.trials }} trials planned, {{ "sequential" if c.plan.sequential else "fixed" }}, alpha {{ c.plan.alpha }}, smallest gain {{ c.plan.min_effect }}</span>{% else %}<span class="muted">not stored</span>{% endif %}</dd>
-      <dt>Made by</dt><dd>{% for r in c.rounds %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/rounds/{{ r.id }}">round {{ r.index }}</a> {% else %}<span class="muted">no round</span>{% endfor %}</dd>
+      <dt>Made by</dt><dd>{% for r in c.rounds %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/rounds/{{ r.id }}">round {{ r.index }}</a>{% if r.beside %} <span class="muted small">beside its result</span>{% endif %} {% else %}<span class="muted">no round</span>{% endfor %}</dd>
       <dt>Promoted</dt><dd>{% for x in c.promotions %}{{ m.rid(x.checkpoint_id) }} on {{ x.station }} ({{ x.id | short }}) {% else %}<span class="muted">nothing promoted on it</span>{% endfor %}</dd>
     </dl>
   </div>

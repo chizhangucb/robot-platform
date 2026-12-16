@@ -6,6 +6,7 @@ import hashlib
 import os
 
 import pytest
+from timing_calibration import check_lateness  # tests/ is on sys.path
 
 from rplat.config import Config
 from rplat.platform import Platform
@@ -43,7 +44,6 @@ def _backlog(station, tag):
 
 
 def test_the_sync_worker_adds_no_loop_lateness(tmp_path, monkeypatch):
-    slack = 2.0 if os.environ.get("CI") else 1.0
     alone = _run(Platform.ephemeral(tmp_path / "alone")).jitter["lateness_ms"]
     reset_stations()
 
@@ -73,4 +73,6 @@ def test_the_sync_worker_adds_no_loop_lateness(tmp_path, monkeypatch):
           f"{sent['records_per_s']} records/s; load {os.getloadavg()[0]:.2f}")
     assert code == 0 and s["counts"]["pending"] == 0 and s["counts"]["refused"] == 0, (code, s)
     assert sent["bytes"] >= BACKLOG_FILES * FILE_BYTES
-    assert j["p99"] < LIMIT_MS * slack, (j, alone)
+    # the same runner's loop alone is the comparison: it goes in the line, the limit is the loop's own
+    check_lateness(f"loop with the sync worker, sim6 50 Hz (alone p99 {alone['p99']:.3f} ms)", j["p99"], LIMIT_MS,
+                   (j, alone))

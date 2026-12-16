@@ -98,7 +98,7 @@ def advise(comparison: Any, *, rung_of_candidate: Any, plan: Any = None, trials:
                                    f"[{lo:+.3f}, {hi:+.3f}]",), c.id, r.number, None, nums)
     stalled = ("no gain" if c.decision == "no_difference" else "a loss") + f" on rung {r.number} ({r.name})"
     if up is None:
-        return Advice("stop", (f"{stalled}, and no rung above {r.number} is built yet (B02, C04)",), c.id,
+        return Advice("stop", (f"{stalled}, and no rung above {r.number} is built yet",), c.id,
                       r.number, None, nums)
     return Advice("climb", (f"{stalled}: climb to rung {up.number} ({up.name})",), c.id, r.number, up.number, nums)
 

@@ -9,6 +9,9 @@ What is refused, all of it before one episode is yielded (``ImportRefused`` list
 
 - an unknown format, a missing ``action``, ``observation.state``, ``timestamp`` or ``episode_index`` column, no joint
   names (unless given), action and state names or widths that differ, a row whose width differs from the names;
+- an ``action`` or ``observation.state`` feature stating an ``fps`` that is not ``info.json``'s, and a
+  ``recorded_rates_hz``, ``recorded_hz`` or ``action_source`` (what an rplat export states) that cannot be read,
+  that disagree, or recorded rates other than ``fps`` with no capture times or no per-episode rate to state them by;
 - an episode with a NaN or infinite value, a missing value, a non-finite or non-increasing timestamp, fewer than two
   frames, rows that are not one run per episode, or an index that shows up in two files.
 
@@ -34,6 +37,27 @@ them says generated (a provenance starting ``sim:twin:`` is the generator's), th
 is never imported as real or sim. Markers that disagree with each other or with the caller are refused too, and so
 is a marker file that cannot be read, a per-episode file of another kind (it cannot be read for markers), and on the
 hub a per-episode file a fetch would not take. Only a dataset with no marker left takes the caller's word.
+
+Rate and action. A dataset's sessions state ``info.json``'s ``fps`` as their rate (``nominal_hz``), exactly as
+given, and keep every frame's ``timestamp``. An rplat export says more, and is read for it: each episode's
+``recorded_hz`` (its per-episode file: the v3 episodes table, or ``meta/episodes.jsonl``; and ``rplat_export.json``),
+``recorded_rates_hz`` (all of them, in ``info.json``; a near rate ``--fps`` took, CHI-1025), its real capture times
+(``capture_time_ns`` in the frame tables of a GR00T export, ``time_ns`` in the side table ``meta/rplat_frames.parquet``
+of a LeRobot one, where ``timestamp`` is only ``frame_index / fps``) and ``action_source`` (``applied``, or
+``commanded`` for a LeRobot import it carried on, CHI-1006). When it states ``recorded_hz``, each session states its
+episode's recorded rate and keeps the capture times, so a 29.97 Hz recording exported at ``--fps 30`` comes back
+29.97 Hz with its own times, and its next export needs ``--fps 30`` again. Timing is never invented: recorded rates
+other than ``fps`` with no capture times, or with no per-episode rate, refuse the import. The ``action`` column is
+always recorded as the commanded action: an export of these sessions labels it so.
+
+rplat timing data is used only when verified (round 2, coordinator decision). A dataset that carries any (the side
+table, a ``capture_time_ns`` column, ``recorded_hz`` or ``recorded_rates_hz`` anywhere) is imported only when
+``rplat_export.json`` is there and every file it lists that carries timing or rates matches its sha256, each episode
+index names the same rplat episode in the manifest, the per-episode file and every side-table row, every (episode,
+frame) of the data has exactly one capture time and nothing else is there, the times strictly rise, and each
+episode's ``recorded_hz`` is within ``RATE_TOLERANCE`` (the export's 0.2 percent) of its capture-time spacing.
+Anything else, recorded rates stripped while capture times remain and a missing manifest included, refuses the
+import by name: it is never imported as a plain dataset. A dataset with none of it is plain, as before.
 
 Units. The platform's joint unit is the radian and the integrity gate's motion tolerances are in radians. LeRobot
 does not say what its numbers are (SO-101 datasets use a -100..100 scale, others degrees or radians), so nothing is
@@ -72,6 +96,7 @@ REVISION_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 #: v2, the ``meta/episodes/`` tables of v3, and any other ``meta/episodes`` file, which the import then refuses as
 #: unsupported), so a hub import reads every source marker a local one does
 FETCHABLE = re.compile(r"^(README\.md|meta/info\.json|meta/tasks\.(parquet|jsonl)|rplat_export\.json|"
+                       r"meta/rplat_frames\.parquet|"
                        r"data/[A-Za-z0-9_.\-]+(/[A-Za-z0-9_.\-]+)*\.parquet|"
                        r"meta/episodes(\.[A-Za-z0-9_.\-]+|/[A-Za-z0-9_.\-]+(/[A-Za-z0-9_.\-]+)*))$")
 
@@ -108,6 +133,26 @@ class Fetched:
 
 #: an rplat export's manifest (``rplat.data.export.base.MANIFEST``)
 EXPORT_MANIFEST = "rplat_export.json"
+#: an rplat LeRobot export's side table (``rplat.data.export.lerobot_v3.FRAMES_TABLE``): each frame's real capture
+#: time (``time_ns``), where the data's ``timestamp`` is ``frame_index / fps``
+FRAMES_SIDE_TABLE = "meta/rplat_frames.parquet"
+#: the frame table column a GR00T export keeps each frame's real capture time in
+CAPTURE_COLUMN = "capture_time_ns"
+#: parquet is decoded on the calling thread. With Arrow's thread pool, a process that exits soon after a read (an
+#: import refused in the constructor) can hang for ever in the pool's shutdown at exit (``ThreadPool::Shutdown`` under
+#: ``Py_Exit``, pyarrow 26; 10 of 40 refused CLI imports on the E1 round 2 head before this)
+THREADS = False
+#: said after every refusal of rplat timing data that cannot be verified (round 2, coordinator decision)
+UNVERIFIED = ("rplat timing data is used only when it is verified against the export it came from, and is never "
+              "dropped for the plain timestamp")
+
+
+@dataclass(frozen=True)
+class _ExportTiming:
+    """What an rplat export's manifest says about each episode it wrote, once the files that carry its timing match
+    the manifest's sha256: episode index -> (rplat episode id, segment, frames), and the arms of every frame."""
+    episodes: dict[int, tuple[str, int, int]]
+    arms: tuple[str, ...]
 
 
 def _safe_target(root: Path, rel: str) -> Path:
@@ -397,6 +442,13 @@ class LeRobotImport(DataSource):
         missing = [k for k in ("action", "observation.state") if not isinstance(feats.get(k), dict)]
         if missing:
             problems.append(f"missing features: {missing}")
+        for k in ("action", "observation.state"):  # the sessions state info.json's rate: a feature never says another
+            own = feats.get(k).get("fps") if isinstance(feats.get(k), dict) else None
+            if own is not None and (isinstance(own, bool) or not isinstance(own, (int, float)) or own != fps):
+                problems.append(f"feature {k} states fps {own!r}, meta/info.json fps {fps!r}: the sessions would "
+                                "state one rate for frames recorded at the other")
+        self.recorded_rates = self._recorded_rates(info, problems)
+        self.action_stated = self._action_stated(info, problems)
         self.joints = self._joint_names(feats, joints, problems)
         self.files, links = _tree_files(self.root, "data")
         self.episode_tables, ep_links = _tree_files(self.root, EPISODES_DIR)
@@ -411,12 +463,16 @@ class LeRobotImport(DataSource):
             problems.append("no data/**/*.parquet frame tables")
         self.source, self.source_basis = self._source(info, source, problems)
         self.units, self.units_basis = self._units(info, feats, units, problems)
+        self.episode_rates = self._episode_rates(problems)
+        self.rplat_timing = self._timing_markers()
+        self._export: _ExportTiming | None = self._verify_export(problems) if self.rplat_timing else None
         if problems:
             raise ImportRefused(problems)
         self.video_keys = sorted(k for k, v in feats.items() if isinstance(v, dict) and v.get("dtype") in
                                  ("video", "image"))
         rel = [info_rel, *(str(p.relative_to(self.root)) for p in [*self.files, *self.episode_tables])]
-        for extra in ("README.md", "meta/tasks.parquet", "meta/tasks.jsonl", EXPORT_MANIFEST, EPISODES_JSONL):
+        for extra in ("README.md", "meta/tasks.parquet", "meta/tasks.jsonl", EXPORT_MANIFEST, EPISODES_JSONL,
+                      FRAMES_SIDE_TABLE):
             if (self.root / extra).is_file() or (self.root / extra).is_symlink():
                 rel.append(extra)
         sym: list[str] = []
@@ -433,7 +489,8 @@ class LeRobotImport(DataSource):
         self.revision = revision or f"content-sha256:{digest}"
         self._license(info)
         self.tasks = self._tasks()
-        self._scan: tuple[list[tuple[int, Any, Any, Any, str]], dict[int, str]] | None = None
+        self._scan: tuple[list[tuple[int, Any, Any, Any, str, float]], dict[int, str]] | None = None
+        self.frame_times = "timestamp"  # where each session's frame times come from (set by _read)
         self._max_abs = 0.0
 
     def _blob(self, rel: str) -> bytes:
@@ -468,6 +525,244 @@ class LeRobotImport(DataSource):
             self.license_source = " and ".join(where) or "none"
         clear = len(distinct) == 1 and not (r_odd or i_odd or unreadable)
         self.license = clean_license(distinct[0]) if clear else None
+
+    def _recorded_rates(self, info: Mapping[str, Any], problems: list[str]) -> list[float] | None:
+        """The rates the episodes were recorded at, when the dataset states them (an rplat export's
+        ``recorded_rates_hz``, CHI-1025: exported at ``fps`` as asked, recorded at these). Kept in the provenance, and
+        a warning when it is not ``fps`` alone; one that cannot be read refuses the import."""
+        if "recorded_rates_hz" not in info:
+            return None
+        got = info["recorded_rates_hz"]
+        if (not isinstance(got, list) or not got or any(isinstance(x, bool) or not isinstance(x, (int, float))
+                                                        or not math.isfinite(x) or x <= 0 for x in got)):
+            problems.append(f"meta/info.json recorded_rates_hz {got!r} is not a list of rates above 0")
+            return None
+        return sorted(float(x) for x in got)
+
+    def _action_stated(self, info: Mapping[str, Any], problems: list[str]) -> str | None:
+        """What the dataset says its ``action`` is (an rplat export's ``action_source``: ``applied`` or ``commanded``,
+        CHI-1006), kept in the provenance. The import records it as the commanded action either way; a value it
+        cannot read refuses the import."""
+        if "action_source" not in info:
+            return None
+        got = info["action_source"]
+        if got not in ("applied", "commanded"):
+            problems.append(f"meta/info.json action_source {got!r} is not 'applied' or 'commanded'")
+            return None
+        return got
+
+    def _episode_rates(self, problems: list[str]) -> dict[int, float] | None:
+        """Each episode's recorded rate, by episode index, when the dataset states one (an rplat export's
+        ``recorded_hz``, CHI-1025), from every place that says it: ``meta/episodes.jsonl``, the ``meta/episodes``
+        tables and ``rplat_export.json``. None when none does. Every value must be a rate above 0, every place must
+        agree, and ``info.json``'s ``recorded_rates_hz`` must be exactly the rates they name. Recorded rates other
+        than ``fps`` with no per-episode rate refuse the import: the sessions would state a rate their frames were
+        not recorded at, and which episode was recorded at which is not known."""
+        found: dict[int, float] = {}
+        where: dict[int, str] = {}
+
+        def add(rel: str, rows: list[Mapping[str, Any]]) -> None:
+            stated = [r for r in rows if "recorded_hz" in r]
+            if not stated:
+                return
+            for r in rows:
+                k, hz = r.get("episode_index"), r.get("recorded_hz")
+                if (isinstance(k, bool) or not isinstance(k, int) or isinstance(hz, bool)
+                        or not isinstance(hz, (int, float)) or not math.isfinite(hz) or hz <= 0):
+                    problems.append(f"{rel}: episode {k!r} states recorded_hz {hz!r}, not a rate above 0")
+                    continue
+                if k in found and found[k] != float(hz):
+                    problems.append(f"episode {k}: {where[k]} says recorded_hz {found[k]:g}, {rel} says {hz:g}")
+                    continue
+                found[k], where[k] = float(hz), rel
+
+        if self.episode_lines is not None:
+            with contextlib.suppress(ImportRefused, OSError, ValueError):  # unreadable: _source_markers refuses it
+                add(self.episode_lines, [json.loads(x) for x in self._blob(self.episode_lines).decode("utf-8")
+                                         .splitlines() if x.strip()])
+        for path in self.episode_tables:
+            rel = str(path.relative_to(self.root))
+            try:
+                import pyarrow as pa
+                import pyarrow.parquet as pq
+
+                table = pq.read_table(pa.BufferReader(self._blob(rel)), use_threads=THREADS)
+            except Exception:  # noqa: BLE001 - unreadable: _source_markers refuses it
+                continue
+            if "recorded_hz" in table.column_names:
+                if "episode_index" not in table.column_names:
+                    problems.append(f"{rel} states recorded_hz with no episode_index: which episode is which is not "
+                                    "known")
+                    continue
+                add(rel, [{"episode_index": k, "recorded_hz": hz} for k, hz in
+                          zip(table["episode_index"].to_pylist(), table["recorded_hz"].to_pylist())])
+        if EXPORT_MANIFEST in self._blobs:
+            with contextlib.suppress(ValueError, KeyError, TypeError):  # unreadable: _source_markers refuses it
+                eps = json.loads(self._blobs[EXPORT_MANIFEST])["episodes"]
+                add(EXPORT_MANIFEST, [e for e in eps if isinstance(e, dict)])
+        rates = self.recorded_rates
+        if not found:
+            if rates is not None and rates != [self.fps]:
+                problems.append(f"meta/info.json says the episodes were recorded at {rates} Hz and exported at "
+                                f"{self.fps:g} fps, but no per-episode file states each episode's recorded_hz: the "
+                                "sessions would state a rate their frames were not recorded at")
+            return None
+        if rates is not None and rates != sorted(set(found.values())):
+            problems.append(f"meta/info.json recorded_rates_hz {rates} is not the episodes' recorded_hz "
+                            f"{sorted(set(found.values()))}")
+        return found
+
+    def _manifest(self) -> Any:
+        """``rplat_export.json`` parsed, or None when it is not there or cannot be read."""
+        if not ((self.root / EXPORT_MANIFEST).is_file() or (self.root / EXPORT_MANIFEST).is_symlink()):
+            return None
+        try:
+            return json.loads(self._blob(EXPORT_MANIFEST))
+        except (ImportRefused, OSError, ValueError):  # a link or bad JSON: _source_markers names it
+            return None
+
+    def _timing_markers(self) -> list[str]:
+        """Where the dataset carries rplat timing data, or [] for none (a plain third-party dataset): the side table
+        ``meta/rplat_frames.parquet``, a ``capture_time_ns`` column in any frame table, or ``recorded_hz`` /
+        ``recorded_rates_hz`` anywhere (``info.json``, a per-episode file, ``rplat_export.json``)."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        out = []
+        if (self.root / FRAMES_SIDE_TABLE).is_file() or (self.root / FRAMES_SIDE_TABLE).is_symlink():
+            out.append(FRAMES_SIDE_TABLE)
+        for path in self.files:
+            rel = str(path.relative_to(self.root))
+            with contextlib.suppress(Exception):  # unreadable: _read refuses it
+                if CAPTURE_COLUMN in pq.ParquetFile(pa.BufferReader(self._blob(rel))).schema_arrow.names:
+                    out.append(f"{CAPTURE_COLUMN} in {rel}")
+        if "recorded_rates_hz" in self.info:
+            out.append("recorded_rates_hz in meta/info.json")
+        if self.episode_rates is not None:
+            out.append("recorded_hz in a per-episode file")
+        m = self._manifest()
+        if isinstance(m, dict) and ("recorded_rates_hz" in m or any(
+                isinstance(e, dict) and "recorded_hz" in e for e in (m.get("episodes") or []
+                                                                     if isinstance(m.get("episodes"), list) else []))):
+            out.append(f"recorded rates in {EXPORT_MANIFEST}")
+        return out
+
+    def _verify_export(self, problems: list[str]) -> _ExportTiming | None:
+        """Round 2 (coordinator decision): the dataset carries rplat timing data, so it is used only when verified,
+        and an import that cannot verify it is refused by name, never imported as a plain dataset. Checked here:
+        ``rplat_export.json`` is there and lists every file that carries timing or rates (``meta/info.json``, the
+        frame tables, the per-episode files, the side table) with the sha256 of the bytes read; every episode states
+        its ``recorded_hz`` (rates stripped while capture times remain are refused); and each episode index names one
+        rplat episode, the same in the manifest and in the per-episode file. ``_read`` checks the frames: every
+        (episode, frame) of the data covered once by a capture time, nothing else, times strictly rising, and
+        each episode's ``recorded_hz`` within ``RATE_TOLERANCE`` of its capture-time spacing."""
+        def no(why: str) -> None:
+            problems.append(f"{why}: {UNVERIFIED}")
+
+        where = ", ".join(self.rplat_timing)
+        m = self._manifest()
+        if m is None:
+            no(f"{EXPORT_MANIFEST} is missing or cannot be read, and the dataset carries rplat timing data ({where})")
+            return None
+        files, eps, arms = (m.get(k) if isinstance(m, dict) else None for k in ("files", "episodes", "arms"))
+        if not (isinstance(files, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in files.items())):
+            no(f"{EXPORT_MANIFEST} has no files map of sha256 digests to check the timing data ({where}) against")
+            return None
+        n_problems = len(problems)
+        carriers = ["meta/info.json", *(str(p.relative_to(self.root)) for p in [*self.files, *self.episode_tables])]
+        carriers += [r for r in (EPISODES_JSONL, FRAMES_SIDE_TABLE) if (self.root / r).is_file()
+                     or (self.root / r).is_symlink()]
+        for rel in sorted(set(carriers)):
+            try:
+                got = hashlib.sha256(self._blob(rel)).hexdigest()
+            except ImportRefused as e:
+                problems += e.reasons
+                continue
+            if rel not in files:
+                no(f"{rel} carries timing or rates, and {EXPORT_MANIFEST} does not list it")
+            elif files[rel] != got:
+                no(f"{rel}: its sha256 is not the one {EXPORT_MANIFEST} lists (changed after the export)")
+        for rel in sorted(files):
+            if rel not in carriers and (rel in ("meta/info.json", EPISODES_JSONL, FRAMES_SIDE_TABLE) or (
+                    rel.startswith(("data/", f"{EPISODES_DIR}/")) and rel.endswith(".parquet"))):
+                no(f"{rel} is listed in {EXPORT_MANIFEST} and carries timing or rates, but is not in the dataset")
+        if self.episode_rates is None:
+            no(f"no episode states its recorded_hz, and the dataset carries rplat timing data ({where}): recorded "
+               "rates stripped while capture times remain")
+        elif "recorded_rates_hz" not in self.info:
+            no("meta/info.json states no recorded_rates_hz, and the episodes state their recorded_hz")
+        elif m.get("recorded_rates_hz") != self.recorded_rates:
+            no(f"{EXPORT_MANIFEST} recorded_rates_hz {m.get('recorded_rates_hz')!r} is not meta/info.json's "
+               f"{self.recorded_rates}")
+        if not (isinstance(arms, list) and arms and all(isinstance(a, str) and a for a in arms)
+                and len(set(arms)) == len(arms)):
+            no(f"{EXPORT_MANIFEST} names no arms for the side table's rows to be checked against")
+        stated: dict[int, tuple[str, int, int]] = {}
+        if not isinstance(eps, list) or not eps:
+            no(f"{EXPORT_MANIFEST} lists no episodes")
+        else:
+            for e in eps:
+                k, eid, seg, n = (e.get(x) if isinstance(e, dict) else None
+                                  for x in ("episode_index", "episode_id", "segment", "frames"))
+                if not (type(k) is int and isinstance(eid, str) and eid and type(seg) is int and type(n) is int
+                        and k not in stated):
+                    no(f"{EXPORT_MANIFEST}: episode entry {e!r} has no single episode_index, episode_id, segment "
+                       "and frames")
+                    continue
+                stated[k] = (eid, seg, n)
+            if stated and sorted(stated) != list(range(len(stated))):
+                no(f"{EXPORT_MANIFEST} episode indexes {sorted(stated)} are not 0 to {len(stated) - 1}")
+        if self.episode_rates is not None and stated and sorted(self.episode_rates) != sorted(stated):
+            no(f"the episodes stating recorded_hz {sorted(self.episode_rates)} are not {EXPORT_MANIFEST}'s "
+               f"{sorted(stated)}")
+        named = 0
+        want = {k: v[0] for k, v in stated.items()}
+        for rel, ids in self._episode_ids(problems):
+            named += 1
+            bad = sorted(k for k in set(ids) | set(want) if ids.get(k) != want.get(k))
+            if bad:
+                no(f"{rel}: episode {bad[0]} names rplat episode {ids.get(bad[0])!r}, {EXPORT_MANIFEST} "
+                   f"{want.get(bad[0])!r}")
+        if not named:
+            no(f"no per-episode file ({EPISODES_DIR} rplat_episode_id, {EPISODES_JSONL} episode_id) names each "
+               "episode's rplat episode")
+        if len(problems) != n_problems:
+            return None
+        return _ExportTiming(stated, tuple(arms))
+
+    def _episode_ids(self, problems: list[str]) -> list[tuple[str, dict[int, str]]]:
+        """(file, episode index -> rplat episode id) for every per-episode file that names them: the ``meta/episodes``
+        tables' ``rplat_episode_id`` (LeRobot), ``meta/episodes.jsonl``'s ``episode_id`` (GR00T)."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        out: list[tuple[str, dict[int, str]]] = []
+
+        def take(rel: str, rows: list[tuple[Any, Any]]) -> None:
+            ids: dict[int, str] = {}
+            for k, eid in rows:
+                if type(k) is not int or not isinstance(eid, str) or not eid or k in ids:
+                    problems.append(f"{rel}: episode {k!r} names rplat episode {eid!r}, not one id per episode index: "
+                                    f"{UNVERIFIED}")
+                    return
+                ids[k] = eid
+            out.append((rel, ids))
+
+        tables = {}
+        for path in self.episode_tables:
+            rel = str(path.relative_to(self.root))
+            with contextlib.suppress(Exception):  # unreadable: _source_markers refuses it
+                t = pq.read_table(pa.BufferReader(self._blob(rel)), use_threads=THREADS)
+                if "rplat_episode_id" in t.column_names and "episode_index" in t.column_names:
+                    tables[rel] = list(zip(t["episode_index"].to_pylist(), t["rplat_episode_id"].to_pylist()))
+        if tables:  # one episodes table may hold some episodes and the next the rest
+            take(", ".join(sorted(tables)), [r for rows in tables.values() for r in rows])
+        if self.episode_lines is not None:
+            with contextlib.suppress(ImportRefused, OSError, ValueError):  # unreadable: _source_markers refuses it
+                rows = [json.loads(x) for x in self._blob(self.episode_lines).decode("utf-8").splitlines() if x.strip()]
+                if all(isinstance(r, dict) for r in rows) and any("episode_id" in r for r in rows):
+                    take(self.episode_lines, [(r.get("episode_index"), r.get("episode_id")) for r in rows])
+        return out
 
     def _source(self, info: Mapping[str, Any], given: str | None, problems: list[str]) -> tuple[str, str]:
         """real or sim, from what the dataset states or what the caller says. Never from a name. Every source marker
@@ -574,7 +869,7 @@ class LeRobotImport(DataSource):
                 import pyarrow as pa
                 import pyarrow.parquet as pq
 
-                table = pq.read_table(pa.BufferReader(self._blob(rel)))
+                table = pq.read_table(pa.BufferReader(self._blob(rel)), use_threads=THREADS)
             except ImportRefused as e:
                 problems += e.reasons
                 continue
@@ -658,7 +953,7 @@ class LeRobotImport(DataSource):
                 import pyarrow as pa
                 import pyarrow.parquet as pq
 
-                for row in pq.read_table(pa.BufferReader(self._blobs["meta/tasks.parquet"])).to_pylist():
+                for row in pq.read_table(pa.BufferReader(self._blobs["meta/tasks.parquet"]), use_threads=THREADS).to_pylist():
                     text = row.get("task") or row.get("__index_level_0__")
                     if isinstance(text, str) and isinstance(row.get("task_index"), int):
                         out[row["task_index"]] = text
@@ -671,23 +966,121 @@ class LeRobotImport(DataSource):
 
     # ---- the data
 
-    def _read(self) -> tuple[list[tuple[int, Any, Any, Any, str]], dict[int, str]]:
-        """Every episode that passes, and the reason for each that does not. Cached."""
+    def _side_times(self, problems: list[str]) -> dict[int, Any] | None:
+        """Each episode's capture times from an rplat LeRobot export's verified side table, or None when there is no
+        side table. Read only when the export's timing files match its manifest (``_verify_export``). As the export
+        writes it: rows for every arm the manifest names; each episode and arm's rows, in file order, have frame
+        indexes exactly 0, 1, 2, ... (no duplicate, missing, extra or reordered row) and strictly rising times; every
+        arm of a frame states the same time; and each row names the rplat episode and segment the manifest gives its
+        episode index. An episode the manifest does not list is refused, never ignored."""
+        import numpy as np
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        if FRAMES_SIDE_TABLE not in self._blobs:
+            return None
+        assert self._export is not None  # the side table is read only once verified
+        ints, strs = ("episode_index", "frame_index", "time_ns", "segment"), ("episode_id", "arm")
+        try:
+            t = pq.read_table(pa.BufferReader(self._blobs[FRAMES_SIDE_TABLE]), columns=[*ints, *strs], use_threads=THREADS)
+        except Exception as e:  # noqa: BLE001 - a broken file is a refusal, whatever the library says
+            problems.append(f"{FRAMES_SIDE_TABLE} cannot be read for its capture times, episodes and arms "
+                            f"({type(e).__name__}): {UNVERIFIED}")
+            return None
+        if any(t[c].null_count or not pa.types.is_integer(t[c].type) for c in ints) or any(
+                t[c].null_count or not (pa.types.is_string(t[c].type) or pa.types.is_large_string(t[c].type))
+                for c in strs):
+            problems.append(f"{FRAMES_SIDE_TABLE} has missing episode indexes, frame indexes or capture times, or "
+                            f"ones that are not whole numbers (or episode ids and arms that are not text): {UNVERIFIED}")
+            return None
+        ep, fi, ns, seg = (t[c].to_numpy().astype(np.int64) for c in ints)
+        eid = np.array(t["episode_id"].to_pylist(), dtype=object)
+        arm = np.array(t["arm"].to_pylist(), dtype=object)
+        _, arm_code = np.unique(arm, return_inverse=True)
+        order = np.lexsort((np.arange(len(ep)), arm_code, ep))  # by episode and arm, file order kept within
+        cuts = np.flatnonzero((np.diff(ep[order]) != 0) | (np.diff(arm_code[order]) != 0)) + 1
+        runs: dict[int, dict[str, Any]] = {}
+        for rows in np.split(order, cuts) if len(order) else []:
+            runs.setdefault(int(ep[rows[0]]), {})[str(arm[rows[0]])] = rows
+        out: dict[int, Any] = {}
+        arms = set(self._export.arms)
+        for k in sorted(runs):
+            by_arm = runs[k]
+            if k not in self._export.episodes:
+                problems.append(f"{FRAMES_SIDE_TABLE}: episode {k} is not one {EXPORT_MANIFEST} lists: {UNVERIFIED}")
+                continue
+            want_id, want_seg, _ = self._export.episodes[k]
+            if set(by_arm) != arms:
+                problems.append(f"{FRAMES_SIDE_TABLE}: episode {k} has rows for arms {sorted(by_arm)}, "
+                                f"{EXPORT_MANIFEST} names {sorted(arms)}: {UNVERIFIED}")
+                continue
+            times = None
+            for a in sorted(by_arm):
+                rows = by_arm[a]
+                if any(e != want_id for e in eid[rows]) or (seg[rows] != want_seg).any():
+                    problems.append(f"{FRAMES_SIDE_TABLE}: episode {k} rows name another rplat episode or segment than "
+                                    f"{EXPORT_MANIFEST} ({want_id} segment {want_seg}): {UNVERIFIED}")
+                    break
+                if not np.array_equal(fi[rows], np.arange(len(rows))):  # rows in file order
+                    problems.append(f"{FRAMES_SIDE_TABLE}: episode {k} arm {a} frame indexes are not 0 to "
+                                    f"{len(rows) - 1} once each, in order: {UNVERIFIED}")
+                    break
+                if not (np.diff(ns[rows]) > 0).all():
+                    i = int(np.flatnonzero(np.diff(ns[rows]) <= 0)[0]) + 1
+                    problems.append(f"{FRAMES_SIDE_TABLE}: episode {k} capture times do not strictly rise (first "
+                                    f"problem at frame {i}): {UNVERIFIED}")
+                    break
+                if times is not None and not np.array_equal(times, ns[rows]):
+                    problems.append(f"{FRAMES_SIDE_TABLE}: episode {k} states two capture times for one frame: "
+                                    f"{UNVERIFIED}")
+                    break
+                times = ns[rows]
+            else:
+                out[k] = times
+        return out
+
+    def _capture_problem(self, rel: str, ep_id: int, n: int, frame_index: Any, side: dict[int, Any] | None) -> str | None:
+        """Why the ``n`` frames of episode ``ep_id`` in ``rel`` are not exactly the frames the verified export says
+        it wrote and has a capture time for, or None."""
+        import numpy as np
+
+        assert self._export is not None
+        want = self._export.episodes.get(ep_id)
+        if want is None:
+            return f"{rel}: episode {ep_id} is not one {EXPORT_MANIFEST} lists"
+        if want[2] != n:
+            return f"{rel}: episode {ep_id} has {n} frames, {EXPORT_MANIFEST} says {want[2]}"
+        if not np.array_equal(frame_index, np.arange(n)):
+            return f"{rel}: episode {ep_id} frame indexes are not 0 to {n - 1} in order"
+        if side is not None and (ep_id not in side or len(side[ep_id]) != n):
+            return f"{rel}: episode {ep_id} has {n} frames, {FRAMES_SIDE_TABLE} {len(side.get(ep_id, ()))} capture times"
+        return None
+
+    def _read(self) -> tuple[list[tuple[int, Any, Any, Any, str, float]], dict[int, str]]:
+        """Every episode that passes (index, frame times in ns from its first frame, state, action, task, the rate
+        its session states), and the reason for each that does not. Cached. The frame times are the dataset's
+        ``timestamp``; for an rplat export that states each episode's ``recorded_hz``, they are its capture times
+        (``capture_time_ns``, else the side table's ``time_ns``) and the rate is ``recorded_hz``: its ``timestamp``
+        may be ``frame_index / fps``, which is not when a frame was recorded."""
         if self._scan is not None:
             return self._scan
         import numpy as np
         import pyarrow as pa
         import pyarrow.parquet as pq
 
+        from rplat.data.export.base import RATE_TOLERANCE, near_rate  # the export's own rule
+
         n = len(self.joints)
-        good: list[tuple[int, Any, Any, Any, str]] = []
+        good: list[tuple[int, Any, Any, Any, str, float]] = []
         bad: dict[int, str] = {}
         seen: dict[int, str] = {}
         file_problems: list[str] = []
+        rates = self.episode_rates
+        side = self._side_times(file_problems) if rates is not None else None
         for path in self.files:
             rel = str(path.relative_to(self.root))
             try:
-                table = pq.read_table(pa.BufferReader(self._blobs[rel]))
+                table = pq.read_table(pa.BufferReader(self._blobs[rel]), use_threads=THREADS)
             except Exception as e:  # noqa: BLE001 - a broken file is a refusal, whatever the library says
                 file_problems.append(f"{rel}: cannot be read as parquet ({type(e).__name__})")
                 continue
@@ -709,6 +1102,30 @@ class LeRobotImport(DataSource):
             eps = ep_col.to_numpy().astype(np.int64)
             if len(eps) == 0:
                 continue
+            cap = fix = None
+            if rates is not None:  # an rplat export stating its rates: its capture times, never its timestamp
+                has_col = CAPTURE_COLUMN in table.column_names
+                if has_col == (FRAMES_SIDE_TABLE in self._blobs):
+                    file_problems.append(
+                        f"{rel}: the dataset states each episode's recorded_hz, and its frames' capture times are in "
+                        + (f"both its {CAPTURE_COLUMN} column and {FRAMES_SIDE_TABLE}: which is right is not known"
+                           if has_col else f"neither a {CAPTURE_COLUMN} column nor {FRAMES_SIDE_TABLE}: its "
+                           "timestamp is not when a frame was recorded, and no timing is invented"))
+                    continue
+                if ("frame_index" not in table.column_names or table["frame_index"].null_count
+                        or not pa.types.is_integer(table["frame_index"].type)):
+                    file_problems.append(f"{rel}: no frame_index to match each frame to its capture time by: "
+                                         f"{UNVERIFIED}")
+                    continue
+                fix = table["frame_index"].to_numpy().astype(np.int64)
+                if has_col:
+                    if table[CAPTURE_COLUMN].null_count or not pa.types.is_integer(table[CAPTURE_COLUMN].type):
+                        file_problems.append(f"{rel}: {CAPTURE_COLUMN} has missing capture times, or ones that are "
+                                             f"not whole nanoseconds ({table[CAPTURE_COLUMN].type})")
+                        continue
+                    cap = table[CAPTURE_COLUMN].to_numpy().astype(np.int64)
+                elif side is None:  # the side table cannot be read: its problem is named already
+                    continue
             cuts = np.flatnonzero(np.diff(eps)) + 1
             starts = np.concatenate(([0], cuts))
             ends = np.concatenate((cuts, [len(eps)]))
@@ -720,11 +1137,31 @@ class LeRobotImport(DataSource):
                 "task_index"].null_count else None
             for ep_id, a, b in zip(ids.tolist(), starts.tolist(), ends.tolist()):
                 if ep_id in seen:
+                    if rates is not None:  # verified timing covers each episode once
+                        file_problems.append(f"{rel}: episode {ep_id} is also in {seen[ep_id]}: {UNVERIFIED}")
                     bad[ep_id] = f"episode index also in {seen[ep_id]}"
                     continue
                 seen[ep_id] = rel
                 t, s, ac = ts[a:b], state[a:b], action[a:b]
                 why = None
+                ns = hz = None
+                if rates is not None:
+                    problem = self._capture_problem(rel, ep_id, b - a, fix[a:b], side)
+                    if problem:
+                        file_problems.append(f"{problem}: {UNVERIFIED}")
+                        continue
+                    hz = rates[ep_id]
+                    ns = cap[a:b] if cap is not None else side[ep_id]
+                    if b - a > 1 and not (np.diff(ns) > 0).all():
+                        file_problems.append(f"{rel}: episode {ep_id} capture times do not strictly rise (first problem "
+                                             f"at frame {int(np.flatnonzero(np.diff(ns) <= 0)[0]) + 1}): {UNVERIFIED}")
+                        continue
+                    if b - a > 1 and not near_rate((b - a - 1) * 1e9 / float(ns[-1] - ns[0]), hz):
+                        file_problems.append(
+                            f"{rel}: episode {ep_id} states recorded_hz {hz:g}, and its capture times are "
+                            f"{(b - a - 1) * 1e9 / float(ns[-1] - ns[0]):.3f} Hz apart on average, more than "
+                            f"{RATE_TOLERANCE:.1%} off: {UNVERIFIED}")
+                        continue
                 if b - a < 2:
                     why = f"{b - a} frame(s): at least two are needed"
                 elif not np.isfinite(t).all():
@@ -741,11 +1178,19 @@ class LeRobotImport(DataSource):
                     continue
                 task = self.tasks.get(int(tix[a]), "") if tix is not None else ""
                 self._max_abs = max(self._max_abs, float(np.abs(s).max()), float(np.abs(ac).max()))
-                good.append((ep_id, t - t[0], s, ac, task))
+                rel_ns = (ns - ns[0]) if ns is not None else np.rint((t - t[0]) * 1e9).astype(np.int64)
+                good.append((ep_id, rel_ns, s, ac, task, hz if hz is not None else self.fps))
+        if rates is not None and not file_problems:
+            missing = sorted(set(self._export.episodes) - set(seen))
+            if missing:
+                file_problems.append(f"episodes {missing}, which {EXPORT_MANIFEST} lists, have no frames in the "
+                                     f"data: {UNVERIFIED}")
         if file_problems:
             raise ImportRefused(file_problems)
         good = [g for g in good if g[0] not in bad]  # an index in two files: which copy is real is not known
         good.sort(key=lambda g: g[0])
+        if rates is not None:
+            self.frame_times = CAPTURE_COLUMN if side is None else f"{FRAMES_SIDE_TABLE} time_ns"
         self._scan = (good, bad)
         return self._scan
 
@@ -766,6 +1211,11 @@ class LeRobotImport(DataSource):
                        "degrees or a -100..100 scale (check, and pass --units degrees or raw if so)")
         return out
 
+    def rates_hz(self, limit: int) -> list[float]:
+        """The rate each session states, one per episode ``episodes(limit)`` yields, in the same order: the episode's
+        ``recorded_hz`` when the dataset states it (an rplat export), else ``info.json``'s ``fps``."""
+        return [g[5] for g in self._read()[0][:max(limit, 0)]]
+
     def refused(self) -> dict[int, str]:
         """Episode index -> why it cannot be imported."""
         return dict(self._read()[1])
@@ -781,6 +1231,9 @@ class LeRobotImport(DataSource):
                 "license_conflict": self.license_conflict, "source": self.source, "source_basis": self.source_basis,
                 "warnings": self.warnings(), "importer": "lerobot_import",
                 "format": self.info.get("codebase_version"), "fps": self.fps, "robot_type": self.info.get("robot_type"),
+                "recorded_rates_hz": self.recorded_rates,
+                "session_rates_hz": sorted({g[5] for g in self._read()[0]}), "frame_times": self.frame_times,
+                "action_stated": self.action_stated or "not stated (the action is recorded as commanded)",
                 "units": units, "units_basis": basis, "joints": list(self.joints), "files": self.file_hashes,
                 "not_imported": {"video_or_image_features": self.video_keys,
                                  "why": "no video decoder in this build: joint states and actions only"},
@@ -790,8 +1243,6 @@ class LeRobotImport(DataSource):
     def episodes(self, limit: int) -> Iterator[SourceEpisode]:
         if limit <= 0:
             return
-        import numpy as np
-
         good, bad = self._read()
         if bad and not self.skip_bad:
             raise ImportRefused([f"episode {k}: {v}" for k, v in sorted(bad.items())])
@@ -801,8 +1252,7 @@ class LeRobotImport(DataSource):
         rights = {"license": self.license or "unknown", "origin": self.origin, "revision": self.revision}
         if self.license_conflict:
             rights["restrictions"] = "license_conflict"
-        for ep_id, t, s, a, task in good[:limit]:
-            ns = np.rint(t * 1e9).astype(np.int64)  # strictly rising: _read checked it after this same rounding
+        for ep_id, ns, s, a, task, _ in good[:limit]:  # strictly rising: _read checked it
             frames = tuple(SourceFrame(time_ns=int(ns[i]), observations={key: s[i] * scale},
                                        control_source=self.control_source,
                                        action=tuple(float(x) for x in a[i] * scale)) for i in range(len(ns)))
