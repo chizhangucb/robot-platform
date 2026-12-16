@@ -90,7 +90,8 @@ jobs:
     timeout-minutes: 25
     services:
       postgres:
-        image: postgres:17
+        # Official image from AWS public mirror: Docker Hub rate-limits anonymous pulls on shared runners (CHI-1146).
+        image: public.ecr.aws/docker/library/postgres:17
         env:
           POSTGRES_USER: rplat
           POSTGRES_PASSWORD: rplat-ci-only
