@@ -14,8 +14,9 @@ tools it does serve, never mapped to the nearest one. Each tool states the level
 Every call is logged before anything else happens: an ``agent_call`` event (the tool, the key id, the level, the
 args, the channel) and, once it is answered, an ``agent_call_end`` event (allowed or refused, the reason, how long
 it took, the session and episode it made). A call whose first record cannot be written is refused and does nothing.
-A refused call is logged like any other. Keys are never logged: a presented key that is not a valid one is logged as
-a short one-way fingerprint.
+A refused call is logged like any other, one the MCP layer refuses before any tool runs included (``_CallLog``), and
+an interrupted one gets its end record too, naming the session it made. Keys are never logged: a presented key that
+is not a valid one is logged as a short one-way fingerprint. A refusal never shows the caller a file path.
 
 The core (``CellToolServer``) does not know the transport; ``mcp_server`` puts it behind the Model Context Protocol
 (stdio or streamable HTTP). Over HTTP the key comes in the ``Authorization: Bearer`` header of each request; over
