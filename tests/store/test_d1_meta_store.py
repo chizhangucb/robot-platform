@@ -142,3 +142,91 @@ def test_the_postgres_migrations_record_the_backfill(pg_schema, monkeypatch):
         assert store._db._upgraded(_sql.FENCE_BACKFILL)
     finally:
         store.engine.dispose()
+
+
+# ---------------------------------------------------------------- D1 round 2, G2: the migration's mark covers a scan
+
+MARK_MIGRATION = "20261217000000_store_upgrades.sql"
+
+
+def _run_migration(c, schema, name):
+    """Apply one migration file in the open transaction of ``c``, as ``test_postgres_live._apply`` does."""
+    from pathlib import Path
+
+    from sqlalchemy import text
+
+    c.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+    sql = (Path(__file__).resolve().parents[2] / "supabase" / "migrations" / name).read_text()
+    for stmt in sql.split(";\n"):
+        if "".join(ln for ln in stmt.splitlines() if not ln.strip().startswith("--")).strip():
+            c.exec_driver_sql(stmt)
+
+
+def _admin(url):
+    from sqlalchemy import create_engine
+
+    from rplat.adapters.meta.postgres import sqlalchemy_url
+
+    return create_engine(sqlalchemy_url(url), future=True)
+
+
+def test_a_deletion_stored_between_the_fence_migration_and_the_mark_stays_fenced(pg_schema):
+    """Codex probe_migration_mark_gap: after 20261216000000_fences.sql, an rplat from before the fences table stores
+    a deletion (its record and links, no fence rows). 20261217000000_store_upgrades.sql then wrote the mark without a
+    scan, so no open ever built that deletion's fence rows and a dependent of the deleted episode was stored. The
+    mark is now written in the same transaction as a scan that covers every event up to it."""
+    from sqlalchemy import text
+    from test_postgres_live import _apply
+
+    url, schema = pg_schema
+    admin = _admin(url)
+    try:
+        _apply(admin, schema, before=MARK_MIGRATION)
+        old = PostgresStore(url, schema)
+        ses, ep = new_id("ses"), new_id("ep")
+        try:
+            old.put(Event(workspace_id=WS, type="raw_session_deleted", session_id=ses,
+                          data={"fenced": [ses, ep], "keys": ["sessions/deleted.mcap"]}))
+            with old.engine.begin() as c:  # as the older rplat left it: no fence rows, no store_upgrades
+                c.execute(delete(_sql.Fence))
+                c.execute(text("DROP TABLE store_upgrades"))
+        finally:
+            old.engine.dispose()
+        with admin.begin() as c:
+            _run_migration(c, schema, MARK_MIGRATION)
+    finally:
+        admin.dispose()
+    store = PostgresStore(url, schema)
+    try:
+        assert store._db._upgraded(_sql.FENCE_BACKFILL)
+        with pytest.raises(Fenced):
+            store.put(Trial(workspace_id=WS, plan_id=new_id("tp"), index=0, checkpoint_id=new_id("ck"),
+                            station_id=new_id("sta"), episode_id=ep, success=True))
+    finally:
+        store.engine.dispose()
+
+
+def test_no_event_lands_between_the_migrations_scan_and_its_mark(pg_schema):
+    """The mark's migration holds every writer of ``records`` off until it commits, so no event can land after its
+    scan and before its mark: a record written meanwhile waits (here, past a lock timeout)."""
+    from sqlalchemy import text
+    from sqlalchemy.exc import OperationalError
+    from test_postgres_live import _apply
+
+    url, schema = pg_schema
+    admin, writer = _admin(url), _admin(url)
+    try:
+        _apply(admin, schema, before=MARK_MIGRATION)
+        with admin.connect() as c:
+            c.begin()
+            _run_migration(c, schema, MARK_MIGRATION)  # scanned and marked, not yet committed
+            with writer.connect() as w:
+                w.execute(text(f'SET search_path TO "{schema}"'))
+                w.execute(text("SET lock_timeout = '300ms'"))
+                with pytest.raises(OperationalError, match="lock timeout"):
+                    w.execute(text("INSERT INTO records (kind, id, workspace_id, body) "
+                                   "VALUES ('event', :id, :ws, '{}')"), {"id": new_id("ev"), "ws": WS})
+            c.commit()
+    finally:
+        admin.dispose()
+        writer.dispose()

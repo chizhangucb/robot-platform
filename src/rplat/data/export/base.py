@@ -47,7 +47,10 @@ Rules, all fail closed:
   manifest bytes and the directory's inode, read when it is decided on and compared again under an ``flock`` on
   the parent directory, held across the compare and the rename out of place. Publishing holds the same lock. If the
   path holds anything else by then (another export published there meanwhile), nothing is moved, deleted or
-  marked: it is reported ``changed`` and checked again next time.
+  marked: it is reported ``changed`` and checked again next time. Every directory an export cleanup deletes (a
+  hidden copy, a stale partial, a discarded export) is deleted the same way (round 2, G1): what it is (inode,
+  manifest export id and sha256) is read when it is decided on, then compared and deleted in one step under the
+  same parent lock, so a directory published at that name after the decision is never deleted.
 - The meta store refuses the export event if retention is deleting a session it names (a fence, see
   ``rplat.store.integrity``): refused, nothing visible.
 - The action is the **applied** action (ADR 0008), read through the view. A step with no applied action refuses
@@ -76,6 +79,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -655,23 +659,35 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def stale_partials(parent: Path) -> list[Path]:
-    """``.partial-*`` directories under ``parent`` whose writing process is gone."""
-    out = []
+def _stale(parent: Path) -> list[tuple[Path, Held]]:
+    """``.partial-*`` directories under ``parent`` whose writing process is gone, each with what it was when that
+    was decided (read before the process check, so a sweep removes only the directory it decided on)."""
+    out: list[tuple[Path, Held]] = []
     if not parent.is_dir():
         return out
     for p in sorted(parent.iterdir()):
-        if p.is_dir() and p.name.startswith(".") and PARTIAL in p.name:
+        if p.name.startswith(".") and PARTIAL in p.name:
+            seen = _held(p)
             tail = p.name.rsplit(PARTIAL, 1)[1].split("-")
-            if tail[0].isdigit() and not _alive(int(tail[0])):
-                out.append(p)
+            if seen is not None and tail[0].isdigit() and not _alive(int(tail[0])):
+                out.append((p, seen))
     return out
 
 
+def stale_partials(parent: Path) -> list[Path]:
+    """``.partial-*`` directories under ``parent`` whose writing process is gone."""
+    return [p for p, _ in _stale(parent)]
+
+
 def sweep_partials(parent: Path) -> list[Path]:
-    swept = stale_partials(parent)
-    for p in swept:
-        shutil.rmtree(p, ignore_errors=True)
+    """Remove the stale partials of ``parent``, each only while it is still the directory found stale (round 2)."""
+    swept = []
+    for p, seen in _stale(parent):
+        try:
+            if _remove(p, seen, best_effort=True) == REMOVED:
+                swept.append(p)
+        except OSError:
+            pass  # still there: the next sweep finds it
     return swept
 
 
@@ -788,8 +804,14 @@ def run_export(ds: Datasets, revision: DatasetRevision, fmt: str, out: str | Pat
 
 def _discard(ds: Datasets, tmp: Path, event: Event | None, reason: str) -> None:
     """Roll back an export that never became visible: the directory goes, and the event is marked cancelled with
-    the reason."""
-    shutil.rmtree(tmp, ignore_errors=True)
+    the reason. ``tmp`` is this live process's own name, removed through the same locked compare as every other
+    export cleanup (round 2)."""
+    seen = _held(tmp)
+    if seen is not None:
+        try:
+            _remove(tmp, seen, best_effort=True)
+        except OSError:
+            pass  # a ``.partial`` of this process: swept once it is gone
     if event is not None:
         try:
             ds.meta.update(Event, event.id, type=CANCELLED_EVENT, data={**event.data, "cancelled": reason})
@@ -857,7 +879,59 @@ class _ParentLock:
             self.fd = None
 
 
-MOVED, GONE, CHANGED = "moved", "gone", "changed"
+MOVED, GONE, CHANGED, REMOVED = "moved", "gone", "changed", "removed"
+
+
+@dataclass(frozen=True)
+class Held:
+    """What one directory beside the exports is, read once: its device and inode, and the export id and sha256 of
+    the manifest in it (None when it has none that can be read, such as a partial or a copy cut short). Every
+    cleanup that deletes a directory (a hidden copy, a stale partial, a discarded export) decides on one and deletes
+    the path only while it still is that one (round 2, G1)."""
+
+    dev: int
+    ino: int
+    export_id: str | None
+    manifest_sha256: str | None
+
+
+def _held(path: Path) -> Held | None:
+    """What directory is at ``path`` now, or None when no directory is (a symlink is not followed)."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    try:
+        raw = (path / MANIFEST).read_bytes()
+        got = json.loads(raw)
+    except (OSError, ValueError):
+        return Held(st.st_dev, st.st_ino, None, None)
+    eid = got.get("export_id") if isinstance(got, dict) and isinstance(got.get("export_id"), str) else None
+    return Held(st.st_dev, st.st_ino, eid, hashlib.sha256(raw).hexdigest())
+
+
+def _remove(path: Path, seen: Held, *, best_effort: bool = False) -> str:
+    """Delete the directory at ``path`` only while it still is ``seen`` (round 2, G1): under the parent's lock, the
+    one every publish and retraction holds, what is there is compared with ``seen`` and deleted in the same locked
+    step, so nothing published at the name after the decision is ever deleted. ``REMOVED``; ``GONE`` when nothing
+    is there (another process removed it); ``CHANGED`` when something else is (nothing deleted). ``OSError`` when
+    the delete fails, unless ``best_effort`` (then as much as can go goes)."""
+    if not path.parent.is_dir():
+        return GONE
+    with _ParentLock(path):
+        cur = _held(path)
+        if cur is None:
+            return GONE
+        if cur != seen:
+            return CHANGED
+        try:
+            shutil.rmtree(path, ignore_errors=best_effort)
+        except FileNotFoundError:
+            if path.exists():
+                raise
+    return REMOVED
 
 
 def _move_out(out: Path, hidden: Path, expect: Ident) -> tuple[str, Ident | None]:
@@ -930,14 +1004,22 @@ def _finish_retraction(ds: Datasets, hidden: Path, export_id: str, reason: str) 
     except Exception as e:  # noqa: BLE001 - the hidden copy stays as the record of what is left to do
         return [f"export {export_id} was moved out of place to {hidden}, but its event could not be marked "
                 f"cancelled ({type(e).__name__}: {e}): the next export start or retention apply finishes it"]
-    holder = _holder(hidden)
-    if holder is not None and holder != export_id:  # a hidden name is filled only with its own export (F1)
+    seen = _holder(hidden)  # what is decided on; deleted only while the name still holds it (round 2, G1)
+    if seen is None:
+        if os.path.lexists(hidden):
+            return [f"export {export_id} is retracted (not readable at its path, event cancelled), but {hidden} is "
+                    "not a directory: left as is, nothing deleted"]
+        return notes
+    if seen.export_id is not None and seen.export_id != export_id:  # filled only with its own export (F1)
         return [f"export {export_id} is retracted (not readable at its path, event cancelled), but its hidden copy "
-                f"{hidden} holds export {holder}: left as is, nothing deleted"]
+                f"{hidden} holds export {seen.export_id}: left as is, nothing deleted"]
     try:
-        shutil.rmtree(hidden)
-    except FileNotFoundError:
-        pass
+        if _remove(hidden, seen) == CHANGED:
+            now = _held(hidden)
+            what = f"export {now.export_id}" if now is not None and now.export_id else "another directory"
+            return [f"export {export_id} is retracted (not readable at its path, event cancelled), but its hidden "
+                    f"copy {hidden} changed after it was read (it now holds {what}): left as is, nothing deleted; "
+                    "the next export start or retention apply checks it again"]
     except OSError as e:
         notes.append(f"export {export_id} is retracted (not readable at its path, event cancelled), but its hidden "
                      f"copy {hidden} could not be removed ({type(e).__name__}: {e}): the next export start or "
@@ -968,14 +1050,10 @@ def _hidden_copies(parents: Sequence[Path]) -> list[tuple[Path, str]]:
     return out
 
 
-def _holder(path: Path) -> str | None:
-    """The export id the manifest at ``path`` names, or None when that cannot be read (missing, unreadable, cut
-    short, not an object): then nobody can say whose it is."""
-    try:
-        got = json.loads((path / MANIFEST).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return got.get("export_id") if isinstance(got, dict) and isinstance(got.get("export_id"), str) else None
+def _holder(path: Path) -> Held | None:
+    """The read a hidden copy's cleanup decides on: what is at ``path`` (``Held``; its ``export_id`` is None when
+    the manifest cannot be read, then nobody can say whose it is), or None when nothing is."""
+    return _held(path)
 
 
 def pending_retractions(ds: Datasets, extra: Sequence[Path] = ()) -> list[dict[str, Any]]:

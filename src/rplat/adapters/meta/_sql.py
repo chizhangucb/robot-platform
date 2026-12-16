@@ -216,8 +216,9 @@ class SQLRecords:
         write lock (SQLite ``BEGIN IMMEDIATE``; Postgres ``SHARE`` on ``records`` then ``SHARE ROW EXCLUSIVE`` on
         ``fences``), so no event can land or change between the scan and the mark (Grok, D1 self-check: one
         written in that gap by a build from before the fences table was never fenced). The Postgres migration
-        ``20261216000000_fences.sql`` does the same in SQL, and ``20261217000000_store_upgrades.sql`` records that
-        it ran."""
+        ``20261216000000_fences.sql`` does the same in SQL, and ``20261217000000_store_upgrades.sql`` runs that scan
+        again under the same locks and writes the mark in its transaction (D1 round 2, G2: a deletion stored by an
+        older rplat between the two files is covered by the mark's own scan)."""
         if self._upgraded(FENCE_BACKFILL):
             return
         if self._sqlite:
