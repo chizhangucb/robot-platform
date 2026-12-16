@@ -71,7 +71,7 @@ def test_reproduce_refuses_another_station(monkeypatch):
     monkeypatch.setattr("rplat.adapters.data_source.sim_generator.replay_actions", lambda *a, **k: called.append(1))
     with pytest.raises(ReproduceRefused, match="not the twin's station"):
         reproduce(scene, state, _episode(station_id="sta_bench"), [HOME, HOME], twin_id="tw_round1", hz=50.0,
-                  station_id="sta_sim", asset_pins=assets.pins())
+                  station_id="sta_sim", asset_pins=assets.pins(), states=[HOME, HOME])
     assert called == []
 
 
@@ -112,7 +112,7 @@ def test_tray_height_is_applied_and_read_back():
     try:
         ic = InitialCondition(seed=3, objects={"tray": (0.20, 0.20, 0.5)})
         reproduce(scene, state, _episode(initial_condition=ic), [HOME, HOME], twin_id="tw_round1", hz=50.0,
-                  station_id="sta_sim", asset_pins=assets.pins())
+                  station_id="sta_sim", asset_pins=assets.pins(), states=[HOME, HOME])
     finally:
         monkey.undo()
     assert seen[0] == pytest.approx([0.2, 0.2, 0.5])
@@ -144,7 +144,7 @@ def test_an_arm_start_sim6_cannot_apply_is_refused():
     ic = InitialCondition(seed=3, arm_start={"leader": (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)})
     with pytest.raises(ReproduceRefused, match="cannot apply"):
         reproduce(scene, state, _episode(initial_condition=ic), [HOME, HOME], twin_id="tw_round1", hz=50.0,
-                  station_id="sta_sim", asset_pins=assets.pins())
+                  station_id="sta_sim", asset_pins=assets.pins(), states=[HOME, HOME])
 
 
 def test_a_tray_quaternion_is_refused_by_name():
@@ -152,7 +152,7 @@ def test_a_tray_quaternion_is_refused_by_name():
     ic = InitialCondition(seed=3, objects={"tray": (0.2, 0.2, 0.0, 1.0)})
     with pytest.raises(ReproduceRefused, match="quaternion"):
         reproduce(scene, state, _episode(initial_condition=ic), [HOME, HOME], twin_id="tw_round1", hz=50.0,
-                  station_id="sta_sim", asset_pins=assets.pins())
+                  station_id="sta_sim", asset_pins=assets.pins(), states=[HOME, HOME])
 
 
 def test_generate_applies_scene_geometry_or_refuses_it(rig, monkeypatch):  # noqa: F811

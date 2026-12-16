@@ -509,7 +509,10 @@ def register(app: typer.Typer) -> None:
                       target: str = typer.Option("sim6", "--station", help="Twin to replay in."),
                       workspace: str = Workspace, as_json: bool = JsonOption) -> None:
         """Replay the episode's initial condition and commanded actions in the twin. Needs failure_reproduction
-        (L2). Exit 1 when the twin is too low, the episode is not a failure, or the replay does not fail again."""
+        (L2). Exit 1 when the twin is too low, the episode is not a failure, the replay does not fail again, or its
+        joints drift from the recorded ones past the tracking limit (the tracking error is printed either way).
+        Actions replay at their recorded times; a sim6 run stepped a fixed 1/control_hz per tick, so its replay
+        drifts a little from what it recorded, and that shows in the tracking error."""
         import os
 
         from rplat.data.index import Index
@@ -535,7 +538,8 @@ def register(app: typer.Typer) -> None:
             rec = t.sync(require_level_assessment(scene, state))
             pins = asset_pins_of(ds.meta, ds.session(ep.session_id))
             result = reproduce(scene, state, ep, recorded.actions, twin_id=rec.id, hz=recorded.hz,
-                               times_ns=recorded.times_ns, station_id=t.station.id, asset_pins=pins)
+                               times_ns=recorded.times_ns, station_id=t.station.id, asset_pins=pins,
+                               states=recorded.states)
         except (ReproduceRefused, VerdictRefused, FileNotFoundError, OSError) as e:
             typer.echo(str(e), err=True)
             raise typer.Exit(1) from None
