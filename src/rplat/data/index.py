@@ -1232,13 +1232,18 @@ class Index:
                                             key=lambda r: r["time_ns"]))) != allow]
             if wrong:  # pragma: no cover - the checks above leave none; never report a decision that did not stand
                 raise RuntimeError(f"episode {', '.join(wrong)}: the {fmt} decision would not stand; nothing recorded")
-            for r in new:
-                ev = export_decision_event(r["workspace_id"], r["episode_id"], fmt, allow, r["member_id"], t)
-                have = meta.try_get(Event, ev.id)
+            # every record is checked before any is written: a clash on a later episode must not leave the earlier
+            # ones recorded, since a withdrawal record refuses the export with no row behind it (R2)
+            evs = [export_decision_event(r["workspace_id"], r["episode_id"], fmt, allow, r["member_id"], t)
+                   for r in new]
+            haves = [meta.try_get(Event, ev.id) for ev in evs]
+            for ev, have in zip(evs, haves, strict=True):
+                if have is not None and (have.type, have.workspace_id, dict(have.data)) != (
+                        ev.type, ev.workspace_id, dict(ev.data)):
+                    raise ValueError(f"event {ev.id} already holds another decision: nothing was recorded")
+            for ev, have in zip(evs, haves, strict=True):
                 if have is None:
                     meta.put(ev)
-                elif (have.type, have.workspace_id, dict(have.data)) != (ev.type, ev.workspace_id, dict(ev.data)):
-                    raise ValueError(f"event {ev.id} already holds another decision: nothing was recorded")
             self._commit({"label": labels})
         return who[rows[ids[-1]]["workspace_id"]], ids
 

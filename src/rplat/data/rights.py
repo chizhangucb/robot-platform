@@ -617,8 +617,8 @@ def version_problem(ds: Any, store: str, e: Episode, read: RightsRead | None = N
     naming the copy's licence (``_record_names``), in any spelling of the mark, the copy left as stored."""
     read = read or RightsRead(ds)
     stated = stated_licence_problem(e.rights.license)  # what the copy states, decided or not (round 2)
-    if stated:
-        return stated
+    if stated:  # a copy outside the index written before a decision says which revise rewrites it (R2, CHI-1067)
+        return stated if store == "index" else _stale(read, e, store, stated)  # no decision yet: as before
     if store == "index":
         row = read.license_row(e.id)
         decided = (row is not None and clean_license(row.get("value")) is not None and bool(row.get("member_id"))

@@ -19,13 +19,21 @@ import json
 import pytest
 from dataset_helpers import EpSpec, World
 from export_helpers import pattern_specs
+from test_b12_round4_local_owner import owners
 from test_chi1017_allow_export import _set_rights, captured, export_rows, home, run  # noqa: F401  (home fixture)
 from test_r3_rights_permission import world  # noqa: F401  (fixture)
 
 from rplat.api.auth import ADMIN, ENGINEER
 from rplat.data import rights as R
 from rplat.data.export import export_decision
-from rplat.data.index import EXPORT_DECIDED, EXPORT_WITHDRAWN, Index, LabelRefused, RightsRefused
+from rplat.data.index import (
+    EXPORT_DECIDED,
+    EXPORT_WITHDRAWN,
+    Index,
+    LabelRefused,
+    RightsRefused,
+    export_decision_event,
+)
 from rplat.data.revision import Datasets, export_permissions, render_exports
 from rplat.schema import Episode, Event
 from rplat.schema.ids import derived_id
@@ -147,12 +155,14 @@ def test_a_grant_before_the_licence_is_refused_as_the_cli_refuses_it(home):  # n
 # ---------------------------------------------------------------- 2. the grant reads held derived copies (CHI-1067)
 
 
-def _trimmed(home):
+def _trimmed(home, stated=None):
     """A captured episode with still frames to trim, a revision deriving a trim_idle copy of it before anyone
-    decided its licence, then the licence decided."""
+    decided its licence, then the licence decided. ``stated``: the licence the raw claimed (``n/a`` names none)."""
     world = World(home)
     world.ws = LOCAL
     (eid,) = world.add([EpSpec(lead=3, move=6, trail=3)], name="s0")
+    if stated is not None:
+        _set_rights(world, eid, license=stated, restrictions=())
     world.ds.refresh()
     steps = [{"step": "trim_idle"}, {"step": "curate"}]
     old = world.revise(steps).revision
@@ -359,3 +369,55 @@ def test_revision_copies_parses_each_episode_once_for_a_grant(home, monkeypatch)
         R.export_problem(ds, i, "lerobot", held, read)
     # one parse of each index row and one of each meta copy (the store's read); main parsed each index row twice
     assert held >= set(ids) and n["parse"] == 2 * len(ids), n
+
+
+# ---------------------------------------------------------------- self-check findings (Grok pass)
+
+
+def _recipe(why):
+    return (why or "").partition("the recipe of revision ")[2].partition(" (")[0].split(", ")
+
+
+def test_a_derived_copy_stating_no_licence_names_its_recipe_not_a_decision(home):
+    """A copy stating a licence that names none (``n/a``), written before the decision: main said to decide the
+    licence (decided already, twice deciding changes nothing) for training, export and the grant alike."""
+    world, eid, old, held, _ = _trimmed(home, stated="n/a")
+    copy = world.platform.meta.get(Episode, held)
+    assert copy.rights.license == "n/a"
+    undecided, _ = R.copy_export_checks(world.ds, "meta", copy, "lerobot")
+    assert old.id in _recipe(undecided) and "before the licence decision 'internal'" in undecided, undecided
+    why = R.licence_problem(world.ds, held)
+    assert old.id in _recipe(why) and "decides the licence (rplat data license)" not in why, why
+    code, out = run("data", "allow-export", eid, "lerobot")
+    assert code == 1 and "a workspace admin decides a licence with rplat data license" not in out, out
+    assert "rplat data revise again with" in out, out
+
+
+def test_the_export_of_a_derived_copy_without_the_format_names_its_recipe(home):
+    """The copy carries no grant: main said to allow it and then revise again, and a revise of the episode alone
+    leaves a derived copy as it is."""
+    world, eid, old, held, steps = _trimmed(home)
+    world.revise(steps)  # the derived copy now carries the licence decision, not yet a grant
+    world.ds.refresh()
+    assert run("data", "allow-export", eid, "lerobot")[0] == 0
+    d = export_decision(world.ds, held, "lerobot")
+    assert not d["allowed"] and "does not allow a lerobot export in the meta" in d["reason"], d
+    assert old.id in _recipe(d["reason"]) and "only the revise that derives it" in d["reason"], d
+
+
+def test_a_batch_withdrawal_that_clashes_on_a_later_episode_records_nothing(home):
+    """Main wrote the first episode's withdrawal record and then refused on the second, saying nothing was
+    recorded: the record alone refused the first episode's export."""
+    world, ids = captured(home, n=2)
+    for i in ids:
+        assert run("data", "allow-export", i, "lerobot")[0] == 0
+    (owner,) = owners(world.platform.meta)
+    t = 9_000_000_000_000_000_000
+    clash = export_decision_event(LOCAL, ids[1], "lerobot", False, owner.id, t)
+    world.platform.meta.put(Event(id=clash.id, workspace_id=LOCAL, type=EXPORT_DECIDED, episode_id=ids[1],
+                                  data={**clash.data, "action": "allowed"}))
+    before = _state(world.index, world.platform.meta)
+    with pytest.raises(ValueError, match="already holds another decision: nothing was recorded"):
+        world.index.decide_export(ids, "lerobot", allow=False, meta=world.platform.meta, time_ns=t)  # the owner
+    assert _state(world.index, world.platform.meta) == before
+    assert export_decision(world.ds, ids[0], "lerobot")["allowed"]

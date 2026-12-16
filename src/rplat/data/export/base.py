@@ -223,7 +223,7 @@ def _export_decision(ds: Datasets, episode_id: str, fmt: str, read: rights.Right
                 who = who or _who(ds, episode_id)
                 how = ("a workspace admin allows one with rplat data allow-export" if store == "index" else
                        "this copy keeps what was allowed when the latest rplat data revise that holds the episode "
-                       "ran: allow it with rplat data allow-export, then run rplat data revise again")
+                       f"ran: allow it with rplat data allow-export, then {rights.revise_step(read, e)}")
                 reason = (f"{who}{where} does not allow a {fmt} export in the {store} "
                           f"(allowed exports: {sorted(e.allowed_exports) or 'none'}; {how})")
             if reason is None and own:
