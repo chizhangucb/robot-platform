@@ -84,9 +84,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
+          overwrite: true  # a rerun of failed jobs replaces the shard's results from the earlier attempt (CHI-1138)
           name: junit-${{ matrix.shard }}
-          # A rerun of failed jobs replaces the shard's results from the earlier attempt (CHI-1138).
-          overwrite: true
           path: junit-${{ matrix.shard }}.xml
 
   # The meta store on a live Postgres (CHI-985): the fence tests (two connections, the SHARE / ROW EXCLUSIVE lock
