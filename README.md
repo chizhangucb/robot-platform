@@ -54,5 +54,6 @@ uv run pytest
 ```
 
 - Python comes from `.python-version`.
+- To retry a CI run that failed, rerun only its failed jobs: `gh run rerun <run-id> --failed`. A whole-run rerun repeats every shard, about 42 billed minutes, where the failed timing shard and `ci` cost about 17 (CHI-1138).
 - pytest blocks TCP and UDP sockets (`--disable-socket --allow-unix-socket` in `pyproject.toml`), so tests cannot reach outside services. Unix sockets are allowed.
 - Timing tests that guard the loop or stop budget get one retry on CI only, in a fresh process (`tests/perf_retry.py`): loop lateness modules (marked `loop_perf`) and the listed tests whose limit protects a control tick or a stop (marked `stop_budget_perf`). The 2 vCPU hosted runners' own daemons sometimes take a whole core for a few hundred ms, and ticks in that window land a full period late (CHI-1093). A real regression fails both attempts. Limits and slack are unchanged, there is no retry locally, and the CI log prints both attempts under "timing perf retries". `tests/rules/test_loop_perf_retry.py` requires `loop_perf` on every module that asserts loop lateness against `LIMIT_MS`, keeps `stop_budget_perf` to its listed tests, and allows neither anywhere else.
