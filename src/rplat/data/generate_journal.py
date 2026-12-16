@@ -23,6 +23,10 @@ is removed or moved only when it is the run's own (``_ours``): its marker (``MAR
 the file, never its name) names this run and its session, the file holds that session, and the index lists neither
 the session nor the file (by key or by bytes). A derivation is removed only when it is a ``twin_generate``
 derivation of the run's session. Anything else the journal names is left in place and named in the finish lines.
+Recovery never overwrites either: a move into quarantine takes a fresh name when its name is taken (a hard link,
+which fails rather than replace, then the old name is unlinked), and the quarantine folder is a fresh one when its
+name holds anything but a folder. The other writes and removals here touch only the run's own journal and lock under
+``<index>/twin-generate-runs/``.
 """
 from __future__ import annotations
 
@@ -304,10 +308,59 @@ def _remove_files(index: Any, run: Run, lines: list[str]) -> list[str]:
     return gone
 
 
+def _fresh(base: Path) -> Path:
+    """``base`` or, when that name is taken, ``base`` with ``.1``, ``.2``, ... before its suffix: a name nothing
+    holds now. ``_move_fresh`` and ``_quarantine_dir`` take it without overwriting, so a race is a retry."""
+    if not (base.exists() or base.is_symlink()):
+        return base
+    k = 1
+    while True:
+        cand = base.with_name(f"{base.stem}.{k}{base.suffix}")
+        if not (cand.exists() or cand.is_symlink()):
+            return cand
+        k += 1
+
+
+def _move_fresh(src: Path, dest_dir: Path, name: str) -> Path | None:
+    """Move ``src`` into ``dest_dir`` under ``name``, or a fresh name when ``name`` is taken (``_fresh``). Never
+    overwrites: the new name is made with a hard link, which fails rather than replace what is there, and only then
+    is ``src`` unlinked. None when the folder cannot take a link (``src`` stays where it was)."""
+    for _ in range(100):
+        target = _fresh(dest_dir / name)
+        try:
+            os.link(src, target, follow_symlinks=False)
+        except FileExistsError:
+            continue  # taken since ``_fresh`` looked: another name
+        except OSError:
+            return None
+        os.unlink(src)
+        return target
+    return None
+
+
+def _quarantine_dir(base: Path) -> Path:
+    """A folder for the run's quarantined files: ``base`` when it is a plain folder (an earlier pass made it), else
+    a fresh name. A file, a link or anything else at ``base`` is left as it is."""
+    base.parent.mkdir(parents=True, exist_ok=True)
+    cand = base
+    while True:
+        try:
+            cand.mkdir()
+            return cand
+        except FileExistsError:
+            if cand.is_dir() and not cand.is_symlink():
+                return cand
+            cand = _fresh(base)
+
+
 def _quarantine(index: Any, run: Run, lines: list[str]) -> Path:
+    """Move the run's own files (``_ours``) and its journal into ``<staging>/quarantine/<run>/``. Nothing there is
+    overwritten: a name already taken gets a fresh one (``_move_fresh``), and a file that cannot be moved without
+    overwriting stays in place, named in ``lines``. The journal moves last, and only when every file of the run
+    left its place."""
     index_root = Path(index.root)
-    dest = Path(run.draft).parent / QUARANTINE / run.run_id
-    dest.mkdir(parents=True, exist_ok=True)
+    dest = _quarantine_dir(Path(run.draft).parent / QUARANTINE / run.run_id)
+    stuck = False
     for src in dict.fromkeys((Path(run.draft), Path(run.final))):
         if not (src.exists() or src.is_symlink()):
             continue
@@ -315,10 +368,17 @@ def _quarantine(index: Any, run: Run, lines: list[str]) -> Path:
         if why:
             lines.append(_keep_line(run, src, why))
             continue
-        os.replace(src, dest / src.name)
+        got = _move_fresh(src, dest, src.name)
+        if got is None:
+            stuck = True
+            lines.append(f"generate run {run.run_id}: kept {src} in place, it cannot be moved into {dest} without "
+                         "overwriting")
+        elif got.name != src.name:
+            lines.append(f"generate run {run.run_id}: {dest / src.name} was taken, so {src} went to {got}")
     p = _journal(index_root, run.run_id)
-    if p.exists():
-        os.replace(p, dest / "journal.json")
+    if p.exists() and not stuck and _move_fresh(p, dest, "journal.json") is None:
+        lines.append(f"generate run {run.run_id}: kept its journal {p} in place, it cannot be moved into {dest} "
+                     "without overwriting")
     _fsync_dir(dest)
     return dest
 
@@ -338,7 +398,7 @@ def finish(index: Any, meta: Any, run: Run, lines: list[str] | None = None) -> b
         out.append(f"quarantined generate run {run.run_id}: it said publishing but this index cannot vouch that it "
                    f"never published, so nothing was deleted; its files are in {dest} (derivation {run.derivation_id} "
                    "kept). Review them and delete the folder when you are done")
-        return True
+        return not _journal(root, run.run_id).exists()  # a file that could not move keeps the journal for a retry
     if not run.files_gone:
         gone = _remove_files(index, run, out)
         if meta is None:

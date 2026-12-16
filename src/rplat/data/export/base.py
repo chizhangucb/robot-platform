@@ -628,14 +628,19 @@ def sweep_partials(parent: Path) -> list[Path]:
 
 def _episode_manifest(ds: Datasets, index: int, episode: EpisodeData) -> dict[str, Any]:
     """One exported episode, including the data source (real, sim, generated) and its provenance, so a reader of
-    the manifest can tell generated data from captured data without the index."""
+    the manifest can tell generated data from captured data without the index. The source is ``episode_source``:
+    generated when any stored marker says so (``generated_reason``), the test the LeRobot episodes table and
+    ``info.json`` use too."""
+    from rplat.data.revision import episode_source
+
     try:
         rec = ds.episode(episode.episode_id)
+        source = episode_source(ds, episode.episode_id)
     except KeyError as e:
         raise ExportRefused([f"episode {episode.episode_id} is not in the index or the meta store"]) from e
     return {"episode_index": index, "episode_id": episode.episode_id, "segment": episode.segment,
             "session_id": episode.session_id, "frames": len(episode), "start_time_ns": int(episode.time_ns[0]),
-            "end_time_ns": int(episode.time_ns[-1]), "episode_source": rec.source,
+            "end_time_ns": int(episode.time_ns[-1]), "episode_source": source,
             "provenance": rec.rights.provenance}
 
 

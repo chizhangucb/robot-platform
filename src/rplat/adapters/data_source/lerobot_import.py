@@ -28,10 +28,12 @@ are refused.
 Source. ``real`` or ``sim`` is never guessed from a name. It comes from what the dataset states, else from the caller
 (``source=``); with neither the import is refused. Every marker the dataset carries is read, on a local and a hub
 import alike (``FETCHABLE`` brings them): ``meta/info.json`` ``source``, ``episode_source`` per episode in an rplat
-export's ``rplat_export.json``, and the ``episode_source`` and ``provenance`` columns of ``meta/episodes``. If any of
+export's ``rplat_export.json``, and the ``episode_source`` and ``provenance`` of each episode in the per-episode
+files of every supported format (``meta/episodes.jsonl`` of v2, the ``meta/episodes`` tables of v3). If any of
 them says generated (a provenance starting ``sim:twin:`` is the generator's), the import is refused: generated data
 is never imported as real or sim. Markers that disagree with each other or with the caller are refused too, and so
-is a marker file that cannot be read. Only a dataset with no marker left takes the caller's word.
+is a marker file that cannot be read, a per-episode file of another kind (it cannot be read for markers), and on the
+hub a per-episode file a fetch would not take. Only a dataset with no marker left takes the caller's word.
 
 Units. The platform's joint unit is the radian and the integrity gate's motion tolerances are in radians. LeRobot
 does not say what its numbers are (SO-101 datasets use a -100..100 scale, others degrees or radians), so nothing is
@@ -66,10 +68,17 @@ HUB = "https://huggingface.co"
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 REVISION_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 #: the only files a fetch asks for: the card, the info, the task names, the frame tables, and the files that say
-#: where each episode came from (an rplat export's manifest and the episodes tables), so a hub import reads every
-#: source marker a local one does
+#: where each episode came from (an rplat export's manifest, and every per-episode file: ``meta/episodes.jsonl`` of
+#: v2, the ``meta/episodes/`` tables of v3, and any other ``meta/episodes`` file, which the import then refuses as
+#: unsupported), so a hub import reads every source marker a local one does
 FETCHABLE = re.compile(r"^(README\.md|meta/info\.json|meta/tasks\.(parquet|jsonl)|rplat_export\.json|"
-                       r"(data|meta/episodes)/[A-Za-z0-9_.\-]+(/[A-Za-z0-9_.\-]+)*\.parquet)$")
+                       r"data/[A-Za-z0-9_.\-]+(/[A-Za-z0-9_.\-]+)*\.parquet|"
+                       r"meta/episodes(\.[A-Za-z0-9_.\-]+|/[A-Za-z0-9_.\-]+(/[A-Za-z0-9_.\-]+)*))$")
+
+
+def _episode_marker_file(rel: str) -> bool:
+    """A file that may say where episodes came from: ``meta/episodes.<ext>`` or anything under ``meta/episodes/``."""
+    return rel.startswith(("meta/episodes/", "meta/episodes."))
 
 
 class ImportRefused(ValueError):
@@ -140,6 +149,10 @@ def fetch_dataset(repo: str, dest: Path, *, revision: str = "main", max_bytes: i
         for s in info.get("siblings", []):
             rel = s.get("rfilename", "")
             (wanted if FETCHABLE.match(rel) and ".." not in rel.split("/") else skipped).append(s)
+        unfetched = sorted(s.get("rfilename", "") for s in skipped if _episode_marker_file(s.get("rfilename", "")))
+        if unfetched:  # a per-episode file the import could not read would leave its source markers unread
+            raise FetchRefused(f"{repo}@{commit[:12]}: {', '.join(unfetched)} may say where episodes came from, but "
+                               "its name is not one a fetch takes; nothing was fetched")
         if not any(s["rfilename"] == "meta/info.json" for s in wanted) or not any(
                 s["rfilename"].startswith("data/") for s in wanted):
             raise FetchRefused(f"{repo}@{commit[:12]} does not look like a LeRobot dataset (no meta/info.json or data/)")
@@ -295,6 +308,28 @@ def _read_once(root: Path, rel: str) -> bytes:
 
 #: where a v3 dataset keeps its episodes tables (an rplat export puts each episode's source and provenance there)
 EPISODES_DIR = "meta/episodes"
+#: where a v2 dataset keeps one line per episode (it can carry ``episode_source`` and ``provenance`` too)
+EPISODES_JSONL = "meta/episodes.jsonl"
+
+
+def _unsupported_episode_files(root: Path) -> list[str]:
+    """Per-episode files the import cannot read for source markers: anything under ``meta/episodes/`` that is not a
+    parquet table, and any ``meta/episodes.<ext>`` but ``meta/episodes.jsonl``. Links are found by ``_tree_files``."""
+    import os
+
+    meta = root / "meta"
+    if meta.is_symlink() or not meta.is_dir():
+        return []
+    out = [f"meta/{p.name}" for p in meta.iterdir()
+           if p.name.startswith("episodes.") and p.name != "episodes.jsonl" and not p.is_dir()]
+    top = root / EPISODES_DIR
+    if top.is_dir() and not top.is_symlink():
+        for here, _, names in os.walk(top, followlinks=False):
+            for name in names:
+                p = Path(here) / name
+                if not p.is_symlink() and p.suffix != ".parquet":
+                    out.append(str(p.relative_to(root)))
+    return sorted(out)
 
 
 def _tree_files(root: Path, sub: str) -> tuple[list[Path], list[str]]:
@@ -367,6 +402,11 @@ class LeRobotImport(DataSource):
         self.episode_tables, ep_links = _tree_files(self.root, EPISODES_DIR)
         if links or ep_links:
             raise ImportRefused([f"{rel}: a symlink; a dataset of links is not imported" for rel in [*links, *ep_links]])
+        jsonl = self.root / EPISODES_JSONL
+        self.episode_lines = EPISODES_JSONL if jsonl.exists() or jsonl.is_symlink() else None
+        for rel in _unsupported_episode_files(self.root):
+            problems.append(f"{rel}: a per-episode file the import cannot read (it reads {EPISODES_JSONL} and "
+                            f"{EPISODES_DIR}/**/*.parquet), and it may say where its episodes came from")
         if not self.files:
             problems.append("no data/**/*.parquet frame tables")
         self.source, self.source_basis = self._source(info, source, problems)
@@ -376,7 +416,7 @@ class LeRobotImport(DataSource):
         self.video_keys = sorted(k for k, v in feats.items() if isinstance(v, dict) and v.get("dtype") in
                                  ("video", "image"))
         rel = [info_rel, *(str(p.relative_to(self.root)) for p in [*self.files, *self.episode_tables])]
-        for extra in ("README.md", "meta/tasks.parquet", "meta/tasks.jsonl", EXPORT_MANIFEST):
+        for extra in ("README.md", "meta/tasks.parquet", "meta/tasks.jsonl", EXPORT_MANIFEST, EPISODES_JSONL):
             if (self.root / extra).is_file() or (self.root / extra).is_symlink():
                 rel.append(extra)
         sym: list[str] = []
@@ -468,9 +508,10 @@ class LeRobotImport(DataSource):
     def _source_markers(self, info: Mapping[str, Any], problems: list[str]) -> list[tuple[str, str, str]]:
         """Every statement the dataset makes about where its episodes came from, as (file, what it says, value):
         ``meta/info.json`` ``source``, each ``episode_source`` in ``rplat_export.json``, and the ``episode_source``
-        and ``provenance`` columns of every ``meta/episodes`` table (a provenance is a marker only when it is the
-        generator's, ``GENERATED_PROVENANCE``). A marker file that cannot be read, or an episode a marker column
-        or the manifest leaves without a source, is a problem, never skipped."""
+        and ``provenance`` of every episode in each per-episode file of every supported format: the lines of
+        ``meta/episodes.jsonl`` (v2) and the columns of every ``meta/episodes`` table (v3). A provenance is a marker
+        only when it is the generator's (``GENERATED_PROVENANCE``). A marker file that cannot be read, or an episode
+        a marker column or the manifest leaves without a source, is a problem, never skipped."""
         from rplat.adapters.data_source.sim_generator import GENERATED_PROVENANCE
 
         out: list[tuple[str, str, str]] = []
@@ -500,6 +541,33 @@ class LeRobotImport(DataSource):
                     problems.append(f"{EXPORT_MANIFEST} names no source for some of its episodes")
                 else:
                     add(EXPORT_MANIFEST, "episode_source", found)
+        def columns(rel: str, found: Mapping[str, list[Any]]) -> None:
+            for column in ("episode_source", "provenance"):
+                if column not in found:
+                    continue
+                values = found[column]
+                if any(not isinstance(v, str) or not v.strip() for v in values):
+                    problems.append(f"{rel} column {column} names no {column.replace('_', ' ')} for some episodes")
+                    continue
+                if column == "episode_source":
+                    add(rel, "episode_source", values)
+                elif any(v.startswith(GENERATED_PROVENANCE) for v in values):
+                    out.append((rel, f"{rel} provenance says generated ({GENERATED_PROVENANCE}...)", "generated"))
+
+        if self.episode_lines is not None:
+            rel = self.episode_lines
+            try:
+                rows = [json.loads(line) for line in self._blob(rel).decode("utf-8").splitlines() if line.strip()]
+                if not all(isinstance(r, dict) for r in rows):
+                    raise ValueError("a line is not an object")
+            except ImportRefused as e:
+                problems += e.reasons
+            except (OSError, ValueError) as e:  # UnicodeDecodeError is a ValueError
+                problems.append(f"{rel} cannot be read as JSON lines ({type(e).__name__}): it may say where its "
+                                "episodes came from")
+            else:
+                keys = {k for r in rows for k in r} & {"episode_source", "provenance"}
+                columns(rel, {k: [r.get(k) for r in rows] for k in keys})
         for path in self.episode_tables:
             rel = str(path.relative_to(self.root))
             try:
@@ -514,17 +582,7 @@ class LeRobotImport(DataSource):
                 problems.append(f"{rel} cannot be read as parquet ({type(e).__name__}): the episodes table may say "
                                 "where its episodes came from")
                 continue
-            for column in ("episode_source", "provenance"):
-                if column not in table.column_names:
-                    continue
-                values = table[column].to_pylist()
-                if any(not isinstance(v, str) or not v.strip() for v in values):
-                    problems.append(f"{rel} column {column} names no {column.replace('_', ' ')} for some episodes")
-                    continue
-                if column == "episode_source":
-                    add(rel, "episode_source", values)
-                elif any(v.startswith(GENERATED_PROVENANCE) for v in values):
-                    out.append((rel, f"{rel} provenance says generated ({GENERATED_PROVENANCE}...)", "generated"))
+            columns(rel, {c: table[c].to_pylist() for c in ("episode_source", "provenance") if c in table.column_names})
         return out
 
     def _units(self, info: Mapping[str, Any], feats: Mapping[str, Any], given: str | None,

@@ -13,7 +13,7 @@
   holds, each raw file is the one the index hashed, a derived episode reads only inside its source's window, no
   episode is held out under any task of the workspace (the episode, its session, ancestors, descendants,
   siblings), train and eval share no session or origin, no generated episode scores (in an eval split or a
-  held-out session: ``generated_scoring``), no episode anywhere in its derivation chain is flagged
+  held-out session: ``generated_scoring``; generated is any stored marker, ``generated_reason``), no episode anywhere in its derivation chain is flagged
   invalid, test only or forced handoff, every captured origin passes the A02 integrity gate (or an exception covers
   it), every episode is the revision's task and workspace, and every train source has a mix weight.
 - A refusal at the point of change (adding an episode, building a revision) is also written to the meta store as
@@ -258,7 +258,9 @@ class Datasets:
                          for f in open_findings(c, root.id)[:1])
 
     def mirror(self, episodes: Iterable[Episode]) -> None:
-        """Copy captured episodes and their sessions into the meta store, so lineage reads from one place."""
+        """Copy captured episodes and their sessions into the meta store, so lineage reads from one place. A copy
+        never erases a generated marker (``generated_reason``): when the meta store's copy says generated, or says
+        another source than the one copied, the copy keeps source ``generated``."""
         seen: set[str] = set()
         for e in episodes:
             if e.session_id not in seen:
@@ -267,6 +269,9 @@ class Datasets:
                     self.meta.put(self.session(e.session_id))
                 except KeyError:
                     pass
+            old = self.meta.try_get(Episode, e.id)
+            if old is not None and old.source != e.source:
+                e = e.model_copy(update={"source": "generated"})
             self.meta.put(e)
 
 
@@ -435,12 +440,28 @@ def _unit(seed: int, key: str) -> float:
     return int(hashlib.sha256(f"{seed}:{key}".encode()).hexdigest()[:8], 16) / 2**32
 
 
+def _stored_copies(ds: Datasets, episode_id: str) -> list[tuple[str, Episode]]:
+    """Every stored copy of an episode, with the store that holds it: the index (as ``ds`` reads it) and the meta
+    store. Empty when neither holds it."""
+    out: list[tuple[str, Episode]] = []
+    got = ds.captured().get(episode_id)
+    if got is not None:
+        out.append(("index", got))
+    mine = ds.meta.try_get(Episode, episode_id)
+    if mine is not None:
+        out.append(("meta store", mine))
+    return out
+
+
 def _session_generated(ds: Datasets, session_id: str) -> str | None:
-    """Why raw session ``session_id`` is generated data, or None: an episode the index lists in it has source
-    ``generated``, or a ``twin_generate`` derivation made it. Either marker is enough."""
+    """Why raw session ``session_id`` is generated data, or None: an episode the index or the meta store lists in
+    it has source ``generated``, or a ``twin_generate`` derivation made it. Any one marker is enough."""
     for e in ds.captured().values():
         if e.session_id == session_id and e.source == "generated":
             return f"session {session_id} holds generated episode {e.id}"
+    for e in ds.meta.find(Episode, session_id=session_id):
+        if e.source == "generated":
+            return f"session {session_id} holds generated episode {e.id} (the meta store's copy)"
     for d in ds.meta.find(Derivation, output_id=session_id):
         if d.operation in SESSION_OPERATIONS:
             return f"session {session_id} was made by {d.operation} (derivation {d.id})"
@@ -448,20 +469,53 @@ def _session_generated(ds: Datasets, session_id: str) -> str | None:
 
 
 def generated_reason(ds: Datasets, episode_id: str, seen: dict[str, str | None] | None = None) -> str | None:
-    """Why ``episode_id`` is generated data (``rplat twin generate``), or None. Every marker counts: the source of
-    the episode or of any episode it was derived from, and its raw session (``_session_generated``). This is the one
-    test every path that assigns or audits a split role uses (``generated_scoring``, ``lock_held_out``, ``revise``
-    and the split step through it). ``seen`` caches the session answer across calls. A missing episode is a
-    KeyError."""
-    chain = chain_of(ds, episode_id)
-    for e in chain:
-        if e.source == "generated":
-            return f"episode {e.id} has source generated" + ("" if e.id == episode_id else f" (the source of {episode_id})")
-    sid = chain[-1].session_id
+    """Why ``episode_id`` is generated data (``rplat twin generate``), or None. Generated is true when any stored
+    marker says so: the source of any stored copy (index or meta store) of the episode or of any episode it was
+    derived from (the derived-from links of every copy count), any session one of those copies names
+    (``_session_generated``: its episodes in either store, a ``twin_generate`` derivation that made it). Copies that
+    disagree on the source count as generated too: nothing says which one is right.
+
+    This is the one test for generated data. Every path that assigns or audits a split role (``generated_scoring``,
+    ``lock_held_out``, ``revise`` and the split step through it) and every reader of an episode's source
+    (``episode_source``: training views, the demo check of ``twin generate``, exports, lineage) goes through it.
+    ``seen`` caches the session answer across calls. An episode in no store is a KeyError."""
     cache = seen if seen is not None else {}
-    if sid not in cache:
-        cache[sid] = _session_generated(ds, sid)
-    return cache[sid]
+    todo, done, sessions = [episode_id], set(), []
+    while todo:
+        cur = todo.pop(0)
+        if cur in done:
+            continue
+        done.add(cur)
+        copies = _stored_copies(ds, cur)
+        if not copies:
+            raise KeyError(f"no episode {cur} in the index or the meta store")
+        whose = "" if cur == episode_id else f" (the source of {episode_id})"
+        for where, e in copies:
+            if e.source == "generated":
+                return (f"episode {cur} has source generated{whose}"
+                        + ("" if where == "index" else f", as the {where} holds it"))
+        said = {where: e.source for where, e in copies}
+        if len(set(said.values())) > 1:
+            return (f"the stored copies of episode {cur}{whose} disagree on its source ("
+                    + ", ".join(f"{w} {s}" for w, s in said.items()) + "), and a disagreement counts as generated")
+        for _, e in copies:
+            sessions.append(e.session_id)
+            if e.derived_from is not None:
+                todo.append(e.derived_from)
+    for sid in dict.fromkeys(sessions):
+        if sid not in cache:
+            cache[sid] = _session_generated(ds, sid)
+        if cache[sid]:
+            return cache[sid]
+    return None
+
+
+def episode_source(ds: Datasets, episode_id: str, seen: dict[str, str | None] | None = None) -> str:
+    """The source every reader uses for ``episode_id``: ``generated`` when ``generated_reason`` finds any marker,
+    else the source its record states (real or sim). A missing episode is a KeyError."""
+    if generated_reason(ds, episode_id, seen):
+        return "generated"
+    return ds.episode(episode_id).source
 
 
 def generated_scoring(ds: Datasets, rev: DatasetRevision, sessions: Mapping[str, str] | None = None) -> list[str]:
@@ -578,9 +632,13 @@ def check_revision(ds: Datasets, rev: DatasetRevision, derivation: Derivation | 
     reasons.extend(generated_scoring(ds, rev, sessions))
     reasons.extend(_separation(ds, rev, sessions))
     if rev.mix:
+        seen: dict[str, str | None] = {}
         for eid in train_episode_ids(rev):
-            if eid in sessions and ds.episode(eid).source not in rev.mix:
-                reasons.append(f"episode {eid} has source {ds.episode(eid).source}, which the mix has no weight for")
+            if eid not in sessions:
+                continue
+            src = episode_source(ds, eid, seen)  # the source the training view weighs it by
+            if src not in rev.mix:
+                reasons.append(f"episode {eid} has source {src}, which the mix has no weight for")
                 break
     if reasons:
         raise RevisionRefused(list(dict.fromkeys(reasons)))
@@ -863,7 +921,8 @@ def lineage(ds: Datasets, revision_id: str) -> dict[str, Any]:
     ``chain`` lists the revision first, then each parent: its derivation (operation, params, source digests) and
     whether those digests still match what is stored now. ``sessions`` lists every raw session behind the
     revision's episodes with the raw file hash the index recorded, and for a session that was made rather than
-    captured (``rplat twin generate``) the derivation that made it (``made_by``)."""
+    captured (``rplat twin generate``) the derivation that made it (``made_by``), and ``generated``: why its
+    episodes are generated data (``generated_reason``), or None."""
     chain = []
     cur: str | None = revision_id
     seen: set[str] = set()
@@ -894,15 +953,18 @@ def lineage(ds: Datasets, revision_id: str) -> dict[str, Any]:
         cur = rev.parent_id
     assert final is not None
     sessions: dict[str, dict[str, Any]] = {}
+    seen_generated: dict[str, str | None] = {}
     for eid in final.episode_ids:
+        why = generated_reason(ds, eid, seen_generated)
         for e in chain_of(ds, eid):
             if e.derived_from is None:
                 s = ds.meta.try_get(Session, e.session_id) or ds.session(e.session_id)
                 if e.session_id not in sessions:
                     sessions[e.session_id] = {"session_id": s.id, "raw_log_key": s.raw_log_key,
                                               "raw_sha256": s.raw_sha256, "sealed": s.sealed, "episodes": [],
-                                              "made_by": made_by(ds, final.workspace_id, s.id)}
+                                              "made_by": made_by(ds, final.workspace_id, s.id), "generated": None}
                 sessions[e.session_id]["episodes"].append(e.id)
+                sessions[e.session_id]["generated"] = sessions[e.session_id]["generated"] or why
     return {"revision_id": final.id, "name": final.name, "chain": chain, "sessions": list(sessions.values()),
             "exports": export_permissions(ds, final)}
 
@@ -994,5 +1056,7 @@ def render_lineage(info: Mapping[str, Any]) -> str:
             lines.append(f"    made by {d['operation']}  derivation {d['id']}  twin {d['twin_id']}  demos "
                          f"{d['demo_revision']}  from {', '.join(d['source_ids'][:4])}"
                          + (f" and {len(d['source_ids']) - 4} more" if len(d["source_ids"]) > 4 else "") + ok)
+        if s.get("generated"):
+            lines.append(f"    generated data, trains only: {s['generated']}")
     lines += render_exports(info.get("exports", []))
     return "\n".join(lines)

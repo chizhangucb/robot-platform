@@ -326,9 +326,12 @@ class PinnedEpisode:
     source: str
 
     @classmethod
-    def of(cls, ep: Any) -> "PinnedEpisode":
+    def of(cls, ep: Any, source: str | None = None) -> "PinnedEpisode":
+        """``source`` is the one every reader uses (``rplat.data.revision.episode_source``); the record's own when
+        none is given."""
         return cls(id=str(ep.id), session_id=str(ep.session_id), arms=tuple(ep.arms or ()),
-                   start_time_ns=ep.start_time_ns, end_time_ns=ep.end_time_ns, source=str(ep.source))
+                   start_time_ns=ep.start_time_ns, end_time_ns=ep.end_time_ns,
+                   source=str(ep.source if source is None else source))
 
 
 class TrainingView:
@@ -339,7 +342,9 @@ class TrainingView:
     file replaced after any check is refused, never read.
 
     The view serves only its own episodes, the revision's train split, each pinned when the view is built
-    (``PinnedEpisode``: window, arms, session, source). A record passed in is used only for its id.
+    (``PinnedEpisode``: window, arms, session, source). A record passed in is used only for its id. The pinned
+    source is ``episode_source``: generated when any stored marker says so (``generated_reason``), so the mix weight
+    and every reader of the view (the demo check of ``twin generate``, exports) see generated data as generated.
 
     Refusals at use bind every read, from the next episode boundary: at the start of every episode read
     (``frames`` moving to the next episode, ``episode_frames``, ``len``) the episode is checked again, fresh
@@ -351,11 +356,19 @@ class TrainingView:
     served. ``len`` serves no frames, so it refuses a refused episode but records nothing."""
 
     def __init__(self, ds: "Datasets", revision: "DatasetRevision", episodes: Sequence["Episode"]):
-        from rplat.data.revision import RevisionRefused
+        from rplat.data.revision import RevisionRefused, generated_reason
 
         self.ds = ds
         self.revision = revision
-        self.episodes = tuple(PinnedEpisode.of(e) for e in episodes)
+        seen: dict[str, str | None] = {}
+
+        def source(ep: Any) -> str:  # ``episode_source``, with the record's own source when nothing says generated
+            try:
+                return "generated" if generated_reason(ds, ep.id, seen) else str(ep.source)
+            except KeyError:
+                return str(ep.source)  # in no store: ``use_problem`` refuses it before any frame is read
+
+        self.episodes = tuple(PinnedEpisode.of(e, source(e)) for e in episodes)
         self._by_id = {e.id: e for e in self.episodes}
         sids = sorted({e.session_id for e in self.episodes})
         problems = [x for x in (ds.raw_problem(s) for s in sids) if x]

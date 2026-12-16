@@ -206,17 +206,20 @@ def _data_schema(d: ExportData) -> pa.Schema:
 
 
 def export(ds, revision, out, *, fps: int | None = None):
-    """Export ``revision`` (its train view) as a LeRobot v3.0 dataset at ``out``. Each episode's source and
-    provenance are read from the same record the manifest reads (``Datasets.episode``)."""
+    """Export ``revision`` (its train view) as a LeRobot v3.0 dataset at ``out``. Each episode's provenance is read
+    from the same record the manifest reads (``Datasets.episode``), and its source is the manifest's too
+    (``episode_source``: generated when any stored marker says so)."""
+    from rplat.data.revision import episode_source
 
     def write_with_sources(d: ExportData, path: Path) -> dict[str, Any]:
         sources = {}
+        seen: dict[str, str | None] = {}
         for eid in dict.fromkeys(e.episode_id for e in d.episodes):
             try:
                 rec = ds.episode(eid)
+                sources[eid] = (episode_source(ds, eid, seen), rec.rights.provenance)
             except KeyError as e:
                 raise ExportRefused([f"episode {eid} is not in the index or the meta store"]) from e
-            sources[eid] = (rec.source, rec.rights.provenance)
         return write(d, path, sources=sources)
 
     return run_export(ds, revision, "lerobot", out, write_with_sources, fps=fps)

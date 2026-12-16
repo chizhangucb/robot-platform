@@ -233,7 +233,8 @@ def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None
 
     pool, held = [], []
     seen_generated: dict[str, str | None] = {}
-    generated = {e.session_id for e in episodes if generated_reason(ds, e.id, seen_generated)}
+    generated_ids = {e.id for e in episodes if generated_reason(ds, e.id, seen_generated)}
+    generated = {e.session_id for e in episodes if e.id in generated_ids}
     for e in episodes:
         bad = [f for f in REFUSED_FLAGS if f in e.validity_flags]
         why = ds.gate_problem(e)
@@ -285,7 +286,9 @@ def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None
                         held_out_set_id=held_pinned)
     cur_rev = store(base, drv)
     revisions = [cur_rev]
-    cur = list(pool)
+    # the steps see the source every reader uses (``episode_source``): generated when any stored marker says so, so
+    # a curate or mix by source, and a step that derives episodes, treat generated data as generated
+    cur = [e.model_copy(update={"source": "generated"}) if e.id in generated_ids else e for e in pool]
     splits: list[tuple[str, str, list[str]]] = []
     mix: dict[str, float] = {}
     stations = sorted({e.station_id for e in episodes})
