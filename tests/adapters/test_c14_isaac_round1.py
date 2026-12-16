@@ -158,6 +158,73 @@ def test_close_gives_up_on_a_wedged_backend_and_says_so(monkeypatch):
         release.set()
 
 
+class _LinuxListener:
+    """A listener whose ``close`` leaves a thread blocked in ``accept`` blocked, as Linux does (macOS wakes it). CI
+    failed on this: close waited the full accept-thread join before its bounded wait for the backend."""
+
+    def __init__(self, real):
+        self.real = real
+
+    def close(self):
+        pass
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+def _wedged_server(entered, release):
+    class Wedged(MujocoCellBackend):
+        def step(self, target):
+            entered.set()
+            release.wait(30)
+
+        def close(self):
+            pass
+
+    srv = IsaacServer(Wedged(), private_socket(), log=lambda _: None).start()
+    st = Station(srv.address)
+    st.hello()
+    st.ask("reset", arm=list(HOME), ball=[0.2, -0.08, 0.02, 1, 0, 0, 0], tray=[0.0, 0.2, 0.0])
+    wire.send_frame(st.sock, {"wire": 1, "seq": 99, "op": "step", "target": list(HOME), "tick": 1})
+    assert entered.wait(5)
+    return srv
+
+
+def test_close_ends_the_accept_loop_even_when_closing_the_listener_does_not_wake_it(monkeypatch):
+    monkeypatch.setattr(server_mod, "CLOSE_WAIT_S", 0.2)
+    entered, release = threading.Event(), threading.Event()
+    srv = _wedged_server(entered, release)
+    real = srv._listener
+    srv._listener = _LinuxListener(real)
+    t0 = time.time()
+    try:
+        srv.close()
+        took = time.time() - t0
+        assert took < 3.0, f"close took {took:.2f} s"
+        assert not srv._thread.is_alive()  # the accept loop saw the stop, it was not left blocked
+        assert [e for e in srv.events if e["event"] == "close_abandoned"]
+    finally:
+        release.set()
+        real.close()
+
+
+def test_close_is_bounded_by_close_wait_even_when_the_accept_thread_never_ends(monkeypatch):
+    monkeypatch.setattr(server_mod, "CLOSE_WAIT_S", 0.2)
+    entered, release, stuck = threading.Event(), threading.Event(), threading.Event()
+    srv = _wedged_server(entered, release)
+    srv._thread = threading.Thread(target=stuck.wait, args=(30,), daemon=True)
+    srv._thread.start()
+    t0 = time.time()
+    try:
+        srv.close()
+        took = time.time() - t0
+        assert took < 3.0, f"close took {took:.2f} s"  # one deadline for the whole close, not 5 s join + wait
+        assert [e for e in srv.events if e["event"] == "close_abandoned"]
+    finally:
+        release.set()
+        stuck.set()
+
+
 # ---------------------------------------------------------------- 3. states past the limits or back in time
 
 

@@ -55,9 +55,12 @@ class Backend:
 
 #: seconds a new station waits for the one before it to be seen gone, before it is refused as busy
 BUSY_WAIT_S = 2.0
-#: seconds ``close`` waits for a backend call in flight before it gives up on closing the engine (and says so): a
-#: wedged backend never keeps the server from exiting
+#: seconds ``close`` takes at most, all of it: waiting for the accept loop to end and for a backend call in flight,
+#: before it gives up on closing the engine (and says so). A wedged backend never keeps the server from exiting
 CLOSE_WAIT_S = 10.0
+#: seconds between the accept loop's looks at the stop flag: closing a listener does not wake a blocked ``accept`` on
+#: Linux, so the loop never blocks longer than this
+ACCEPT_POLL_S = 0.1
 #: radians: a target or reset pose this far past a joint limit is refused; within it, clipped to the limit (the
 #: station's limits match the server's to this tolerance, checked at hello)
 LIMIT_TOL = 1e-6
@@ -113,6 +116,7 @@ class IsaacServer:
             raise
         if self.kind == "tcp" and self.where[1] == 0:
             self.address = f"tcp://{self.where[0]}:{ls.getsockname()[1]}"
+        ls.settimeout(ACCEPT_POLL_S)
         self._listener = ls
         self._thread = threading.Thread(target=self._accept_loop, name="isaac-server", daemon=True)
         self._thread.start()
@@ -120,6 +124,7 @@ class IsaacServer:
         return self
 
     def close(self) -> None:
+        deadline = time.monotonic() + CLOSE_WAIT_S  # one deadline for the whole close, on any machine
         self._stopping.set()
         self.cut("the server is shutting down")
         if self._listener is not None:
@@ -128,13 +133,13 @@ class IsaacServer:
             except OSError:
                 pass
         if self._thread is not None:
-            self._thread.join(timeout=5)
+            self._thread.join(timeout=max(0.0, deadline - time.monotonic()))
         if self.kind == "unix":
             try:
                 os.unlink(self.where)
             except FileNotFoundError:
                 pass
-        if self._phys.acquire(timeout=CLOSE_WAIT_S):  # after any step in flight
+        if self._phys.acquire(timeout=max(0.0, deadline - time.monotonic())):  # after any step in flight
             try:
                 self.backend.close()
             finally:
@@ -173,6 +178,8 @@ class IsaacServer:
         while not self._stopping.is_set():
             try:
                 conn, _ = self._listener.accept()
+            except TimeoutError:  # a look at the stop flag (``ACCEPT_POLL_S``)
+                continue
             except OSError:
                 return
             threading.Thread(target=self._admit, args=(conn,), name="isaac-station", daemon=True).start()
