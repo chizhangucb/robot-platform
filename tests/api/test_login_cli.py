@@ -133,3 +133,38 @@ def test_login_needs_a_configured_adapter(tmp_path, monkeypatch):
     monkeypatch.setenv("RPLAT_HOME", str(tmp_path))
     r = CliRunner().invoke(build_app(), ["login", "--email", "a@example.com"])
     assert r.exit_code == 1 and "RPLAT_LOGIN" in r.output
+
+
+@pytest.mark.parametrize("limit, said", [(True, "sign-in email limit is reached"), (False, "unavailable")])
+def test_login_says_why_in_one_line_when_supabase_cannot_be_asked(tmp_path, monkeypatch, plat, limit, said):
+    """The free plan's mail limit (429) or Supabase down: one line on stderr, exit 1, never a traceback."""
+    from rplat.adapters.login._supabase_stub import SupabaseStub
+    from rplat.adapters.login.supabase import SupabaseLogin
+
+    stub = SupabaseStub()
+    if limit:
+        stub.mail_limit = 0
+    else:
+        stub.down = True
+    login = SupabaseLogin(url="http://supabase.stub", anon_key=stub.anon_key, service_key=stub.service_key,
+                          transport=stub.transport())
+    monkeypatch.setenv("RPLAT_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(login_cli, "_login", lambda: login)
+    monkeypatch.setattr(login_cli, "_platform", lambda: plat)
+    r = CliRunner().invoke(build_app(), ["login", "--email", "ann@example.com"])
+    assert r.exit_code == 1 and not isinstance(r.exception, Exception), r.exception  # SystemExit only
+    out = r.output.strip()
+    assert said in out and "Traceback" not in out and len(out.splitlines()) == 1, out
+    assert not (tmp_path / "home" / "login.json").exists()
+
+
+def test_login_says_why_when_supabase_fails_on_the_code_step(cli, tmp_path, monkeypatch):
+    from rplat.slots.base import LoginUnavailable
+
+    def down(challenge, code):
+        raise LoginUnavailable("supabase POST /auth/v1/verify: HTTP 503")
+
+    monkeypatch.setattr(cli.login, "complete_email_link", down)
+    code, out = cli("login", "--email", "alice@example.com", input=f"{CODE}\n")
+    assert code == 1 and "unavailable" in out and "Traceback" not in out
+    assert not (tmp_path / "home" / "login.json").exists()

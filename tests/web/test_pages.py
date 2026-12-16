@@ -162,7 +162,7 @@ def test_every_form_on_every_page_has_an_api_route_with_the_same_check(site):
     for method, action in sorted(forms):
         web_path, web_perms = _route_for(site.app, method, action)
         assert web_path is not None, (method, action)
-        if action in ("/web/login", "/web/login/code", "/web/logout"):
+        if action in ("/web/login", "/web/login/code", "/web/login/link", "/web/logout"):
             assert web_perms == []  # the public sign-in pages: rplat login and logout
             continue
         api = action.removeprefix("/web")

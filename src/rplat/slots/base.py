@@ -50,6 +50,16 @@ class AuthError(PermissionError):
     """A login, token or key was refused."""
 
 
+class LoginUnavailable(RuntimeError):
+    """The login service could not be asked (network, a 5xx, its own rate limit, an answer that does not parse).
+    Never a pass and never an ``AuthError``: the caller is refused and told to try later. ``rate_limited`` is True
+    when the service said too many requests (HTTP 429), such as Supabase's cap on sign-in mails."""
+
+    def __init__(self, message: str, *, rate_limited: bool = False):
+        super().__init__(message)
+        self.rate_limited = rate_limited
+
+
 @dataclass(frozen=True)
 class Manifest:
     """An adapter's own statement of what it supports (glossary: capabilities manifest)."""
