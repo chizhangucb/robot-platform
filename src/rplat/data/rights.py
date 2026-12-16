@@ -62,8 +62,8 @@ UNCLEAR_LICENSES = UNKNOWN | frozenset({
 
 #: Letters of other alphabets that look like a Latin letter (after case folding), read as that letter, so a
 #: Cyrillic ``nоne`` or ``попе`` or a Greek ``ΝΟΝΕ`` is ``none``. The table cannot hold every look-alike, so a
-#: licence or a restriction with any letter of these alphabets is refused outright (``_lookalike_alphabet``); the
-#: table is what reads a provenance, owner or consent, where a name may be written in them.
+#: licence, a mark or a restriction with any letter or digit outside ASCII is refused outright (``_foreign``); the
+#: table is what reads a provenance, owner or consent, where a name may be written in any script.
 _LOOKALIKE = str.maketrans({
     "а": "a", "в": "b", "е": "e", "к": "k", "м": "m", "н": "h", "о": "o", "р": "p", "с": "c", "т": "t", "у": "y",
     "х": "x", "і": "i", "ј": "j", "ѕ": "s", "ԁ": "d", "һ": "h", "ԛ": "q", "ԝ": "w", "ӏ": "l", "п": "n", "и": "u",
@@ -73,14 +73,35 @@ _LOOKALIKE = str.maketrans({
     "ո": "n", "ս": "u", "օ": "o", "հ": "h", "ց": "g", "զ": "q", "ա": "w", "ե": "t",
 })
 
-#: Alphabets with letters that pass for Latin ones.
-_LOOKALIKE_ALPHABETS = frozenset({"CYRILLIC", "GREEK", "ARMENIAN", "CHEROKEE", "COPTIC"})
+
+#: Digits and symbols that pass for a letter, read as that letter where a word is checked for naming nothing
+#: (``_word_key``): ``N0NE`` is ``none``, ``nu11`` is ``null``. ``l`` and ``1`` are both read as ``i``.
+_LEET = str.maketrans({"0": "o", "1": "i", "l": "i", "|": "i", "!": "i", "3": "e", "4": "a", "@": "a", "5": "s",
+                       "$": "s", "7": "t", "8": "b", "9": "g"})
 
 
 def _plain(value: str) -> str:
     """``value`` with Unicode width folded (NFKC: a full width letter is the letter) and invisible format
     characters (zero width space, byte order mark) dropped, so text that looks the same compares the same."""
     return "".join(ch for ch in unicodedata.normalize("NFKC", value) if unicodedata.category(ch) != "Cf")
+
+
+def _bare(value: str) -> str:
+    """``_plain(value)`` with combining marks stripped (``noné`` is ``none``, ``Café`` is ``Cafe``)."""
+    return "".join(ch for ch in unicodedata.normalize("NFD", _plain(value)) if not unicodedata.category(ch).startswith("M"))
+
+
+def _foreign(value: str) -> bool:
+    """Whether ``value`` has a letter or digit outside ASCII once combining marks are stripped (``_bare``). Such a
+    word could pass for any other (small capitals, Lisu, Cyrillic, Greek, a digit of another script), and no table
+    holds every look-alike, so a licence or a mark written with one cannot be read (CHI-1063 round 1)."""
+    return any(ch.isalnum() and not ch.isascii() for ch in _bare(value))
+
+
+def _word_key(value: str) -> str:
+    """The key a word is compared by when asking whether it names nothing or is a mark: ``rights_key`` of the
+    word with combining marks stripped and digit and symbol look-alikes read as letters (``_LEET``)."""
+    return "".join(ch for ch in _bare(value).casefold().translate(_LOOKALIKE).translate(_LEET) if ch.isalnum())
 
 
 def rights_key(value: str) -> str:
@@ -92,15 +113,7 @@ def rights_key(value: str) -> str:
 
 
 _UNKNOWN_KEYS = frozenset(rights_key(w) for w in UNKNOWN)
-_UNCLEAR_KEYS = frozenset(rights_key(w) for w in UNCLEAR_LICENSES)
-
-
-def _lookalike_alphabet(value: str) -> bool:
-    """Whether ``value`` has a letter of an alphabet with look-alikes of Latin letters (Cyrillic, Greek, Armenian,
-    Cherokee, Coptic). A licence or a restriction written with one could pass for another word, whatever the
-    look-alike table holds, so it cannot be read: refused."""
-    return any(ch.isalpha() and unicodedata.name(ch, "?").split(" ")[0] in _LOOKALIKE_ALPHABETS
-               for ch in _plain(value))
+_UNCLEAR_KEYS = frozenset(_word_key(w) for w in UNCLEAR_LICENSES)
 
 
 def unknown_word(value: str) -> bool:
@@ -109,11 +122,18 @@ def unknown_word(value: str) -> bool:
     return rights_key(value) in _UNKNOWN_KEYS
 
 
+def names_nothing(value: str) -> bool:
+    """Whether ``value`` is a word in ``UNCLEAR_LICENSES`` in any spelling (``_word_key``: width, case, invisible
+    characters, combining marks, punctuation, Cyrillic and Greek look-alikes in the table and digit look-alikes do
+    not count), or nothing but spaces and punctuation. What a provenance, owner or consent is refused for."""
+    return _word_key(value) in _UNCLEAR_KEYS
+
+
 def unclear_word(value: str) -> bool:
-    """Whether ``value`` names no licence: a word in ``UNCLEAR_LICENSES`` in any spelling (``rights_key``), nothing
-    but spaces and punctuation, or text with a letter of a look-alike alphabet (``_lookalike_alphabet``). Unclear is
-    refused."""
-    return rights_key(value) in _UNCLEAR_KEYS or _lookalike_alphabet(value)
+    """Whether ``value`` names no licence: ``names_nothing``, or a letter or digit outside ASCII once combining
+    marks are stripped (``_foreign``: ``N0NE``, ``noné``, small capitals, Lisu, Cyrillic, a licence named in
+    Japanese). Unclear is refused."""
+    return names_nothing(value) or _foreign(value)
 
 
 def licence_key(value: str) -> str:
@@ -124,7 +144,7 @@ def licence_key(value: str) -> str:
 def clean_license(value: object) -> str | None:
     """The licence as stated (surrounding spaces dropped), or None when it is missing or names no licence
     (``unclear_word``: any spelling of a word in ``UNCLEAR_LICENSES``, such as ``other``, ``N/A``, ``n.a.``,
-    `` None ``, ``NOASSERTION``, ``tbd``, or a look-alike)."""
+    `` None ``, ``NOASSERTION``, ``tbd``, ``N0NE``, or any letter or digit outside ASCII)."""
     if isinstance(value, str) and not unclear_word(value):
         return value.strip()
     return None
@@ -143,48 +163,71 @@ def normal_restriction(value: str) -> str:
 
 
 def is_restriction(res: str, name: str) -> bool:
-    """Whether the restriction label ``res`` is ``name`` in any spelling (``restriction_key``)."""
-    return restriction_key(res) == restriction_key(name)
+    """Whether the restriction label ``res`` is ``name`` in any spelling (``_word_key``: ``restriction_key`` with
+    combining marks stripped and digit look-alikes read as letters, so ``l1cense_unkn0wn`` is the mark)."""
+    return _word_key(res) == _word_key(name)
 
 
 def has_restriction(e: Episode, name: str) -> bool:
-    """Whether the copy ``e`` carries restriction ``name`` in any spelling (``restriction_key``)."""
+    """Whether the copy ``e`` carries restriction ``name`` in any spelling (``is_restriction``)."""
     return any(is_restriction(r, name) for r in e.rights.restrictions)
 
 
 def _forbids_export(res: str, fmt: str) -> bool:
     """Whether restriction ``res`` forbids exporting as ``fmt``. Only two forms name formats: ``no_export``
-    (every format) and ``no_export:<format>,<format>...`` (those formats), each in any spelling of ``no_export``
-    and of the formats (``rights_key``). Any other restriction that speaks of exports (``no_export:*``,
-    ``no_export:all``, ``no_export:``, a list naming something that is no format, ``export:no``,
-    ``do_not_export``) forbids every format: an export restriction rplat cannot read is never read as allowing. So
-    does a restriction with a letter of a look-alike alphabet (``_lookalike_alphabet``): it could pass for another
-    word, so it cannot be read."""
+    (every format) and ``no_export:<format>,<format>...`` (those formats), each in any ASCII spelling of
+    ``no_export`` and of the formats (``_word_key``). Anything else rplat cannot read forbids every format, never
+    reads as allowing:
+
+    - any character outside ASCII (after NFKC, invisible characters dropped as ``normal_restriction`` drops them):
+      ``no_éxport``, ``no_ᴇxport``, Lisu, ``no_e×port``, a restriction in another script. No table holds every
+      look-alike, so none is chased;
+    - any other restriction that speaks of exports (``no_export:*``, ``no_export:all``, ``no_export:``, a list
+      naming something that is no format, ``export:no``, ``do_not_export``, ``no_exp0rt``);
+    - a restriction that names a format but no export (``rlds``, ``lerobot only``): what it says of the format is
+      unreadable. A comma list split apart (``no_export:lerobot,rlds`` read as ``no_export:lerobot`` and ``rlds``)
+      so still forbids ``rlds``, and every other format too."""
     from rplat.data.export import FORMATS
 
-    if _lookalike_alphabet(res):
+    if not _plain(res).isascii():
         return True
-    if "export" not in rights_key(res):
-        return False
+    key, formats = _word_key(res), {_word_key(f) for f in FORMATS}
+    if "export" not in key:
+        return any(f in key for f in formats)
     head, colon, tail = _plain(res).partition(":")
-    if rights_key(head) != "noexport":
+    if _word_key(head) != "noexport":
         return True
     if not colon:
         return True  # no_export: every format
-    named = [rights_key(x) for x in tail.split(",")]
-    if not all(n in {rights_key(f) for f in FORMATS} for n in named):
+    named = [_word_key(x) for x in tail.split(",")]
+    if not all(n in formats for n in named):
         return True  # a part names no format (blank, ``*``, ``all``): every format
-    return rights_key(fmt) in named
+    return _word_key(fmt) in named
 
 
-def marks_problem(e: Episode) -> str | None:
-    """B12's marks (ADR 0016): a licence nobody has decided. They refuse whatever licence value sits beside them."""
+def _maybe_mark(res: str) -> bool:
+    """Whether ``res``, not spelled as a mark, could still be one: it has a letter or digit outside ASCII
+    (``_foreign``), so rplat cannot tell what it says."""
+    from rplat.data.index import LICENSE_CONFLICT, LICENSE_UNKNOWN
+
+    return _foreign(res) and not (is_restriction(res, LICENSE_UNKNOWN) or is_restriction(res, LICENSE_CONFLICT))
+
+
+def marks_problem(e: Episode, decided: bool = False) -> str | None:
+    """B12's marks (ADR 0016): a licence nobody has decided. They refuse whatever licence value sits beside them.
+    A restriction rplat cannot read (``_maybe_mark``) may be a mark, so it refuses the same way, until a recorded
+    licence decision stands (``decided``, which the caller reads); it is never dropped from the copy, since it may
+    be an export restriction too (``_forbids_export`` reads it as forbidding every format)."""
     from rplat.data.index import LICENSE_CONFLICT, LICENSE_UNKNOWN
 
     marks = [m for m in (LICENSE_UNKNOWN, LICENSE_CONFLICT) if has_restriction(e, m)]
     if marks:
         return (f"rights are unknown ({', '.join(marks)}: no workspace admin has decided the licence, "
                 f"license is {e.rights.license!r})")
+    unread = [] if decided else [r for r in e.rights.restrictions if _maybe_mark(r)]
+    if unread:
+        return (f"rights are unknown (restriction {unread[0]!r} has letters rplat cannot read and may be "
+                f"{LICENSE_UNKNOWN}: no workspace admin has decided the licence, license is {e.rights.license!r})")
     return None
 
 
@@ -199,15 +242,15 @@ def _rights_problem(e: Episode, fmt: str) -> str | None:
     """The copy's own rights, marks aside: a licence that names no licence (``clean_license``: missing, blank, or
     any spelling of ``UNCLEAR_LICENSES``), a provenance, owner or consent that names nothing (``unclear_word``), or
     a restriction that forbids ``fmt`` (``_forbids_export``). A provenance, owner or consent names nothing when it is
-    a word of ``UNCLEAR_LICENSES`` in any spelling (``rights_key``, look-alike letters read through its table); a
-    name in Cyrillic or Greek is not refused for its alphabet, as a licence is."""
+    a word of ``UNCLEAR_LICENSES`` in any spelling (``names_nothing``, look-alike letters read through its table,
+    digit look-alikes and combining marks too); a name in another script is not refused for it, as a licence is."""
     r = e.rights
     lic = r.license
     if clean_license(lic) is None:
         return f"rights are unknown (license is {lic!r})"
     for name in ("provenance", "owner", "consent"):
         v = getattr(r, name)
-        if isinstance(v, str) and rights_key(v) in _UNCLEAR_KEYS:
+        if isinstance(v, str) and names_nothing(v):
             return f"rights are unknown ({name} is {v!r})"
     for res in r.restrictions:
         if _forbids_export(res, fmt):
@@ -226,22 +269,39 @@ class RightsRead:
     Every check takes one (``read``) and makes its own when given none, so a single call reads the stores fresh, as
     before. A call that checks many episodes (``training_licence_problems``, the grant's ``Index.decide_export``)
     makes one and hands it to every check it runs, so the rights of all its episodes cost one read of the index,
-    not several per episode. Never keep one past the call: a decision or a flag written after it is not in it."""
+    not several per episode. Never keep one past the call: a decision or a flag written after it is not in it.
+
+    A shared read keeps the index generation it read (``Index.generation``), and a check handed one asks ``stale``
+    before it allows: any rights row written since (any key, any member, any episode) makes a new generation, and
+    the check decides again from a fresh read (CHI-1063 round 1). A refusal stands as read."""
 
     def __init__(self, ds: Any):
         self.ds = ds
         self._rows: dict[str, dict[str, Any]] | None = None
+        self._seen: Any = None  # the index generation the tables were read at
         self._labels: dict[str, list[dict[str, Any]]] = {}
         self._index: dict[str, Episode | None] = {}
         self._meta: dict[str, Episode | None] = {}
         self._decisions: dict[tuple[str, str], list[tuple[int, str]]] = {}
         self._recorded: dict[tuple[Any, ...], bool] = {}
 
+    def _generation(self) -> Any:
+        """The index's generation now (``Index.generation``); a fresh object, equal to nothing, for an index that
+        cannot say, so a read of one is always stale."""
+        gen = getattr(self.ds.index, "generation", None)
+        return gen() if callable(gen) else object()
+
+    def stale(self) -> bool:
+        """Whether the index changed since this read took its tables (a new generation: some row was written).
+        Never stale before it read them."""
+        return self._rows is not None and self.ds.index is not None and self._generation() != self._seen
+
     def _table(self) -> dict[str, dict[str, Any]]:
         if self._rows is None:
             rows: dict[str, dict[str, Any]] = {}
             labels: dict[str, list[dict[str, Any]]] = {}
             if self.ds.index is not None:
+                self._seen = self._generation()  # before the tables: a switch in between reads as stale, never missed
                 snap = self.ds.index.snapshot(("episode", "label"))  # one generation: episodes with their labels
                 for r in snap["episode"]:
                     rows.setdefault(r["episode_id"], r)  # the first row, as ``Index.episode`` reads it
@@ -449,13 +509,12 @@ def version_problem(ds: Any, store: str, e: Episode, read: RightsRead | None = N
     the index copy is cleared by the decision ``Index`` lays over it; on any other copy, by a recorded decision
     naming the copy's licence (``_record_names``), in any spelling of the mark, the copy left as stored."""
     read = read or RightsRead(ds)
-    marked = marks_problem(e)
     if store == "index":
-        if read.index_episode(e.id) != e:
-            # a copy read apart from ``read`` (after it, from another generation): its labels and licence row are
-            # not the ones ``read`` holds, so check it against a read made now, never against an older one
-            read = RightsRead(ds)
-        return marked or row_problem(ds, e, read)
+        row = read.license_row(e.id)
+        decided = (row is not None and clean_license(row.get("value")) is not None and bool(row.get("member_id"))
+                   and read.row_recorded(e.workspace_id, row))
+        return marks_problem(e, decided) or row_problem(ds, e, read)
+    marked = marks_problem(e)
     lic = e.rights.license
     if lic is None:
         return f"{marked}{_STALE_COPY}" if marked else None
@@ -503,9 +562,14 @@ def _chain_problem(read: RightsRead, episode_id: str, check: Callable[[str, Epis
 def licence_problem(ds: Any, episode_id: str, read: RightsRead | None = None) -> str | None:
     """Why ``episode_id`` must not be used (trained on, read for stats) for its licence now, or None. Every copy of
     it and of every source it derives from, in the index and the meta store: the first problem wins. Read fresh
-    for this call, or through ``read`` when the caller checks several episodes in one call."""
+    for this call, or through ``read`` when the caller checks several episodes in one call: an allow through a read
+    the index has moved past (``RightsRead.stale``) is decided again from a fresh read."""
+    shared = read is not None
     read = read or RightsRead(ds)
-    return _chain_problem(read, episode_id, lambda store, e: version_problem(ds, store, e, read))
+    why = _chain_problem(read, episode_id, lambda store, e: version_problem(ds, store, e, read))
+    if why is None and shared and read.stale():
+        return licence_problem(ds, episode_id)
+    return why
 
 
 def revision_copies(ds: Any, read: RightsRead | None = None) -> set[str]:
@@ -536,7 +600,11 @@ def export_problem(ds: Any, episode_id: str, fmt: str, held: Collection[str],
     copy of it and of every source it derives from that an export reads, the index copy always and the meta store
     copy when a revision holds it (``held``, from ``revision_copies``). What a grant checks (``Index.decide_export``),
     so a grant never stands where the export would refuse the rights. A grant of many episodes hands one ``read``
-    to every call."""
+    to every call; an allow through a read the index has moved past is decided again from a fresh read."""
+    shared = read is not None
     read = read or RightsRead(ds)
-    return _chain_problem(read, episode_id, lambda store, e: None if store == "meta" and e.id not in held
-                          else copy_export_problem(ds, store, e, fmt, read))
+    why = _chain_problem(read, episode_id, lambda store, e: None if store == "meta" and e.id not in held
+                         else copy_export_problem(ds, store, e, fmt, read))
+    if why is None and shared and read.stale():
+        return export_problem(ds, episode_id, fmt, held)
+    return why

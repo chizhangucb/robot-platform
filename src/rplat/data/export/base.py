@@ -162,7 +162,10 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str, read: rights.Rights
     person labels, and the derived id too when it is not that one. The licence check is ``rplat.data.rights``,
     the one training runs too, and the grant runs the same rights checks on the same copies
     (``rplat.data.rights.copy_export_checks``). The rights of the whole chain are read once for the call, or through
-    ``read`` when the caller decides many episodes in one pass (``rplat.data.rights.RightsRead``, CHI-1008)."""
+    ``read`` when the caller decides many episodes in one pass (``rplat.data.rights.RightsRead``, CHI-1008). An
+    allow through a shared ``read`` the index has moved past (``RightsRead.stale``: any rights row written since) is
+    decided again from a fresh read."""
+    shared = read is not None
     read = read or rights.RightsRead(ds)
     chain: list[dict[str, Any]] = []
     reason: str | None = None
@@ -211,6 +214,8 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str, read: rights.Rights
                 who = who or _who(ds, episode_id)
                 reason = f"{who}{where}: {own} in the {store}"
         todo += sorted({e.derived_from for _, e in versions if e.derived_from is not None})
+    if reason is None and shared and read.stale():
+        return export_decision(ds, episode_id, fmt)
     return {"episode_id": episode_id, "format": fmt, "allowed": reason is None, "reason": reason, "chain": chain}
 
 

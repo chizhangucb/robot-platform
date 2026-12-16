@@ -119,10 +119,19 @@ BASIS_CAPTURE = "station_capture"  # a carried claim whose origin was captured h
 def _csv(v: object) -> tuple[tuple[str, ...], bool]:
     """(the restrictions a claim names, in the form rplat writes them (``normal_restriction``), whether any part of
     it is not a restriction name). Nothing unreadable is dropped: it is kept as text and makes the licence unknown.
-    An empty part is left out, as before; one of spaces or invisible characters only is kept as stated."""
+    An empty part is left out, as before; one of spaces or invisible characters only is kept as stated.
+
+    A list is read as that list. So is a string holding a JSON list of strings, the form ``rights_claim`` carries a
+    list in (a claim's values are strings): each restriction comes back whole, ``no_export:lerobot,rlds`` one
+    restriction. Any other string is a comma list, split on every comma; a piece that names a format with no
+    ``no_export`` in it (``rlds`` from ``no_export:lerobot,rlds``) is unreadable, and the export reads it as
+    forbidding every format (``rights._forbids_export``)."""
     if v is None:
         return (), False
     if isinstance(v, str):
+        listed = _json_list(v)
+        if listed is not None:
+            return _csv(listed)
         return tuple(normal_restriction(x) or x for x in v.split(",") if x), False
     if isinstance(v, (list, tuple)):
         return (tuple((normal_restriction(x) or x) if isinstance(x, str) else repr(x) for x in v if x != ""),
@@ -130,12 +139,26 @@ def _csv(v: object) -> tuple[tuple[str, ...], bool]:
     return (repr(v),), True
 
 
+def _json_list(v: str) -> list[str] | None:
+    """The list of strings ``v`` holds as JSON (``["no_export:lerobot,rlds"]``), or None when it holds no such list."""
+    if not v.lstrip().startswith("["):
+        return None
+    try:
+        got = json.loads(v)
+    except ValueError:
+        return None
+    return got if isinstance(got, list) and all(isinstance(x, str) for x in got) else None
+
+
 def rights_claim(r: Rights, origin: str = "", revision: str = "") -> dict[str, str]:
     """``r`` as the claim a derived episode carries into the sessions that copy it (``SourceEpisode.rights``):
     the same licence, owner and restrictions, never a new licence. Data captured here (no licence, no restriction)
-    is marked as such, so carrying it on does not read as an unknown licence."""
+    is marked as such, so carrying it on does not read as an unknown licence. The restrictions go as a JSON list of
+    strings (a claim's values are strings, ``SourceEpisode``), each one whole, so ``claimed_rights`` reads back
+    exactly the restrictions ``r`` has, a comma inside one included; none is ``""``."""
     captured = r.license is None and not r.restrictions and r.provenance == Rights().provenance
-    out = {"license": r.license or (BASIS_CAPTURE if captured else "unknown"), "restrictions": ",".join(r.restrictions)}
+    out = {"license": r.license or (BASIS_CAPTURE if captured else "unknown"),
+           "restrictions": json.dumps(list(r.restrictions), ensure_ascii=False) if r.restrictions else ""}
     if r.owner:
         out["owner"] = r.owner
     if captured:
@@ -448,6 +471,23 @@ class Index:
                 and all(isinstance(v, str) and _TABLE_FILE.match(v) for v in tables.values())):
             raise IndexCorrupt(f"{self.root / MANIFEST} is not an index manifest")
         return dict(tables)
+
+    def generation(self) -> bytes:
+        """What changes whenever any table changes, cheap to read: the manifest as written (every commit names a new
+        generation in it). An index written before generations has none: each table file's name, size and change
+        time. A reader that kept rows compares it to tell whether they are still the current ones (``RightsRead``)."""
+        try:
+            return (self.root / MANIFEST).read_bytes()
+        except FileNotFoundError:
+            pass
+        parts = []
+        for t in _ALL_TABLES:
+            try:
+                st = (self.root / f"{t}.parquet").stat()
+            except FileNotFoundError:
+                continue
+            parts.append((t, st.st_size, st.st_mtime_ns, st.st_ino))
+        return repr(parts).encode()
 
     def born_ns(self) -> int | None:
         """When this index's first generation was written (carried by every later one, and restarted by a rebuild

@@ -32,14 +32,14 @@ UNCLEAR = [
 ]
 #: Licences that stay clear: real names, a name that only starts like a word of the set, one in another script.
 CLEAR = ["MIT", "Apache-2.0", "cc-by-4.0", "GPL-3.0-or-later", "Unlicense", "nonexclusive", "other-commercial",
-         "none-such", "社内ライセンス"]
+         "none-such"]
 
 #: Restrictions that forbid every format.
-EVERY_FORMAT = ["no_export:*", "no_export:all", "no-export", "NO EXPORT", "noexport", "No.Export", "nо_export",
+EVERY_FORMAT = ["no_export:*", "no_export:all", "no-export", "NO EXPORT", "noexport", "No.Export",
                 "no_export:lerobot;rlds", "no_export:lerobot,", "no_export:lerobot,*", "no_export:lerobot,rlds,mp4",
-                "no_exportlerobot", "export:no", "do_not_export", "not-for-export", "EXPORT_FORBIDDEN",
-                "no_expo\u0433t",  # a Cyrillic letter the look-alike table does not map: mixed alphabets
-                "research_\u043enly"]
+                "no_exportlerobot", "export:no", "do_not_export", "not-for-export", "EXPORT_FORBIDDEN"]
+#: Restrictions with a letter outside ASCII: unreadable, so they forbid every format and may be a mark (round 1).
+FOREIGN_RESTRICTIONS = ["nо_export", "no_expo\u0433t", "research_\u043enly"]
 #: Restrictions that name formats: (restriction, the formats it forbids).
 SOME_FORMATS = [("no_export:lerobot,rlds", ("lerobot", "rlds")), ("NO-EXPORT: LeRobot , GR00T", ("gr00t", "lerobot")),
                 ("no export:rlds", ("rlds",)), ("no_export:le robot", ("lerobot",))]
@@ -156,6 +156,12 @@ def test_the_capture_default_and_generated_rights_still_export():
 def test_an_export_restriction_rplat_cannot_read_forbids_every_format(res):
     for fmt in FORMATS:
         assert R.export_rights_problem(_ep(restrictions=(res,)), fmt) == f"rights restrict exports ({res})", fmt
+
+
+@pytest.mark.parametrize("res", FOREIGN_RESTRICTIONS, ids=repr)
+def test_a_restriction_with_a_letter_outside_ascii_forbids_every_format(res):
+    for fmt in FORMATS:
+        assert "has letters rplat cannot read" in R.export_rights_problem(_ep(restrictions=(res,)), fmt), fmt
 
 
 @pytest.mark.parametrize(("res", "forbidden"), SOME_FORMATS, ids=repr)
