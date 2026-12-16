@@ -9,14 +9,15 @@ Round 1 (PR 120): the first fix dropped the whole chunk, so a committed episode 
 overlaps them is flagged incomplete, read through the recovery or from the recovered copy alone, and one with no
 control step left is named. Those tests failed on 1744f71.
 """
+import json
 from collections import Counter
 
 import pytest
-from data_helpers import JOINTS, STEP, jpeg, new_writer, record_episode
+from data_helpers import JOINTS, STEP, jpeg, new_meta, new_writer, record_episode
 
-from rplat.adapters.mcap_io import RawFile
+from rplat.adapters.mcap_io import FileWriter, RawFile
 from rplat.data.index import build_records
-from rplat.data.session import SessionReader, recover_unsealed
+from rplat.data.session import META, SessionReader, recover_unsealed
 from rplat.schema import new_id
 
 ORPHAN = 999  # a channel id the file never registers
@@ -149,3 +150,24 @@ def test_an_episode_whose_control_steps_were_all_orphans_is_named_not_lost(tmp_p
     assert rec.incomplete == (ep2,)
     assert any(f"episode {ep2} has no control step left" in s for s in rec.skipped), rec.skipped
     assert "3 message(s)" in rec.skipped[0]
+    record = SessionReader(rec.path).metadata_record("rplat.recovery.gaps")  # round 2: the file says the same
+    assert json.loads(record["skipped"]) == list(rec.skipped) == list(rec.derivation.params["skipped_chunks"])
+
+
+def test_two_channels_on_one_topic_keep_their_own_schemas(tmp_path):
+    """Round 2: recovery mapped each message to a channel by topic, so with two channels on one topic and different
+    schemas one's bytes were saved under the other's schema, silently. Now each message goes under its own channel
+    id's channel and schema. Failed on 1f6072d."""
+    path = tmp_path / "schemas.mcap"
+    fw = FileWriter(path)
+    fw.metadata(META, new_meta().to_record())
+    a = fw.channel("/custom", "SchemaA", "jsonschema", b'{"type":"object"}', "json", {})
+    b = fw.channel("/custom", "SchemaB", "jsonschema", b'{"type":"string"}', "json", {})
+    fw.add(a, 100, 100, 0, b'{"a":1}')
+    fw.add(b, 200, 200, 1, b'"B"')
+    fw.add(ORPHAN, 150, 150, 0, b"orphan")
+    fw.close_chunk()
+    fw.leave_unsealed()
+    rec = recover_unsealed(path)
+    got = [(m.channel.topic, m.channel.schema_name, m.data) for m in RawFile(rec.path).iter_messages()]
+    assert got == [("/custom", "SchemaA", b'{"a":1}'), ("/custom", "SchemaB", b'"B"')], got

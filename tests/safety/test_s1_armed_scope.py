@@ -279,3 +279,50 @@ def test_a_sigterm_dropped_inside_a_finalizer_still_ends_the_run_at_the_scope_en
     out = json.loads(r.stdout.strip().splitlines()[-1])
     assert out == {"body_ran_on": True, "ended": "Terminated", "exit_code": 128 + signal.SIGTERM, "latched": True,
                    "armed": False}, out
+
+
+AS_INTERRUPT_FINALIZER_SCRIPT = FINALIZER_SCRIPT.replace(
+    "with stop_signals.armed(s0, what=\"probe\"):",
+    "with stop_signals.as_interrupt(), stop_signals.armed(s0, what=\"probe\"):")
+
+
+def test_under_as_interrupt_a_sigterm_dropped_inside_a_finalizer_still_ends_the_run():
+    """Round 2: ``collect``, ``round``, ``agent``, ``demo`` and the sync worker put SIGTERM on ``as_interrupt``
+    first, so its handler was not the one round 1 kept: a SIGTERM inside a finalizer was still lost there (the sync
+    worker kept running). Failed on 1f6072d."""
+    assert AS_INTERRUPT_FINALIZER_SCRIPT != FINALIZER_SCRIPT
+    r = subprocess.run([sys.executable, "-c", AS_INTERRUPT_FINALIZER_SCRIPT], capture_output=True, text=True,
+                       timeout=60, cwd=Path(__file__).resolve().parents[2])
+    assert r.returncode == 0, (r.returncode, r.stderr[-2000:])
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert out == {"body_ran_on": True, "ended": "Terminated", "exit_code": 128 + signal.SIGTERM, "latched": True,
+                   "armed": False}, out
+
+
+def test_a_library_hook_chaining_to_ours_never_loops():
+    """Round 2: a library that chained its unraisable hook to the scope's wrapper and left it in place made the next
+    scope save that hook as the one to report through, which led back to the wrapper: every later finalizer error
+    ended in a RecursionError. Now one is reported once, plainly. Failed on 1f6072d."""
+    script = textwrap.dedent("""
+        import gc, io, sys
+        from rplat.stop_signals import watching
+
+        class Boom:
+            def __del__(self):
+                raise ValueError("plain finalizer error")
+
+        with watching():
+            prev = sys.unraisablehook
+            def lib_hook(u, prev=prev):
+                prev(u)
+            sys.unraisablehook = lib_hook  # a library's, chained to the hook it found, never taken out
+        with watching():
+            Boom()
+            gc.collect()
+        Boom()
+        gc.collect()
+    """)
+    r = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "RecursionError" not in r.stderr, r.stderr[-2000:]
+    assert r.stderr.count("ValueError: plain finalizer error") == 2, r.stderr[-2000:]

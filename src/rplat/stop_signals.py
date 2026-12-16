@@ -369,7 +369,7 @@ def _handler(signum: int, frame: Any) -> None:
     if all(s != signum for s, _ in _st.came):
         prev = _st.old.get(signum, _default(signum))
         if prev == signal.SIG_DFL and _st.terminate and signum in _TERMINATE:
-            prev = _converted  # under ``watching``: the run ends like a Ctrl-C, never killed mid scope
+            prev = _raise_terminated  # under ``watching``: the run ends like a Ctrl-C, never killed mid scope
         _st.came.append((signum, prev))
     if _st.blocks or _st.busy or _st.draining or _entering(frame):
         return  # a held block, or this module's own bookkeeping: the effect runs once it is done
@@ -595,7 +595,8 @@ class watching:
                 _st.terminate = self._term = True
             if self._term:
                 _st.term_exc, _st.term_lost = None, False
-                _st.unraisable = sys.unraisablehook
+                if sys.unraisablehook is not _unraisable:  # never chained to itself (left in by a library)
+                    _st.unraisable = sys.unraisablehook
                 sys.unraisablehook = _unraisable
         finally:
             _st.busy = False
@@ -708,22 +709,29 @@ def exit_code(e: BaseException) -> int:
 
 
 def _raise_terminated(signum: int, frame: Any) -> None:
-    raise Terminated(signum)
-
-
-def _converted(signum: int, frame: Any) -> None:
-    """A SIGTERM or SIGHUP at its default action under ``watching``: raised like a Ctrl-C, and kept, so the scope
-    can tell if Python dropped it (raised inside a finalizer) and raise it again at its end."""
+    """SIGTERM or SIGHUP raised like a Ctrl-C (``as_interrupt``, or at its default action under ``watching``), and
+    kept, so a ``watching`` scope can tell if Python dropped it (raised inside a finalizer) and raise it again."""
     _st.term_exc = e = Terminated(signum)
     raise e
 
 
+_reporting = threading.local()
+
+
 def _unraisable(u: Any) -> None:
     """``sys.unraisablehook`` while a ``watching`` scope is open: notes a dropped ``Terminated``, then reports as
-    the hook it replaced does."""
+    the hook it replaced does. A hook that leads back here (a library that chained to it) is reported by Python's
+    own, never by a loop."""
     if u.exc_value is not None and u.exc_value is _st.term_exc:
         _st.term_lost = True
-    _st.unraisable(u)
+    if getattr(_reporting, "on", False):
+        sys.__unraisablehook__(u)
+        return
+    _reporting.on = True
+    try:
+        _st.unraisable(u)
+    finally:
+        _reporting.on = False
 
 
 @contextlib.contextmanager
