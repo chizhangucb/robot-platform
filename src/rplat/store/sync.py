@@ -759,10 +759,21 @@ class Syncer:
                                 "hold stays on this station): the record waits rather than point at nothing there")
             for ref in file_refs(rec):  # every file it names resolves: here (queued, above) or on the server
                 queued = f"{BLOB}:{ref}" in state
-                # a checkpoint artifact is put again right before the record (``_refresh_artifact``): the cleanup
-                # cannot delete it between this check and the record landing
-                held = _refresh_artifact(srv, ref) if _artifact(ref) else queued or srv.blob.exists(ref)
-                if not queued and not held:
+                if _artifact(ref):
+                    # a checkpoint artifact is put again right before the record (``_refresh_artifact``): the
+                    # cleanup cannot delete it between this check and the record landing. One the server no longer
+                    # holds (the cleanup deleted it since it was synced) holds the record, queued here or not: its
+                    # file row goes back to pending, so the next pass sends the bytes again before the record
+                    if not _refresh_artifact(srv, ref):
+                        why = (f"names file {ref}, which the server no longer holds (deleted there since it was "
+                               "synced): the record waits; the file goes again first")
+                        if queued:
+                            self.outbox.requeue(self.server_id, state[f"{BLOB}:{ref}"].item, why)
+                        raise _Wait(why if queued else f"names file {ref}, which neither this station nor the server "
+                                    "holds: the record waits rather than point at nothing there; it goes once the "
+                                    "file is put back")
+                    continue
+                if not queued and not srv.blob.exists(ref):
                     raise _Wait(f"names file {ref}, which neither this station nor the server holds: the record "
                                 "waits rather than point at nothing there; it goes once the file is put back")
         for ref in refs_of(rec):

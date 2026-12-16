@@ -559,3 +559,46 @@ def test_a_record_naming_an_artifact_the_server_holds_finds_it_there_after_landi
     assert rep.exit_code == 0 and ran and ran[0].refused is None, (rep.to_dict(), ran)
     assert rig.server.meta.get(Checkpoint, ck.id).artifact_key == key
     assert key not in ran[0].deleted and rig.server.blob.get(key) == data, ran[0]
+
+
+def test_a_synced_artifact_the_cleanup_deleted_is_sent_again_before_its_record(tmp_path, monkeypatch):
+    """J2 round 3: the artifact went up in an earlier pass and its record did not (a cut), then the server's cleanup
+    deleted the old unreferenced file. A plain push (the agent loop, no recheck) holds the record and sends the
+    file again first; the record never lands naming a file the server does not hold."""
+    from rplat.improve.checkpoint import collect_artifacts
+    from rplat.schema import Checkpoint
+    from rplat.store.sync import Syncer
+
+    rig = Rig(tmp_path)
+    rig.run(episodes=1)
+    data = b"a station trained artifact"
+    key = f"checkpoints/{WS}/{sha(data)}.bcmlp"
+    rig.station.blob.put(key, data)
+    ck = rig.station.meta.find(Checkpoint)[0]
+    rig.station.meta.update(Checkpoint, ck.id, artifact_key=key)
+    real = Syncer._push_blob
+
+    def push_then_cut(self, srv, row, *a):
+        out = real(self, srv, row, *a)
+        if row.item.ref == key:
+            rig.net.up = False
+        return out
+
+    monkeypatch.setattr(Syncer, "_push_blob", push_then_cut)
+    rig.syncer.scan()
+    rig.syncer.push()
+    monkeypatch.setattr(Syncer, "_push_blob", real)
+    rig.net.up = True
+    assert rig.outbox.get(SERVER, f"blob:{key}").state == SYNCED
+    assert rig.server.meta.try_get(Checkpoint, ck.id) is None
+    old = os.stat(rig.server.blob.path(key)).st_mtime - 30 * 24 * 3600
+    os.utime(rig.server.blob.path(key), (old, old))
+    assert key in collect_artifacts(rig.server, apply=True).deleted
+    rig.syncer.scan()
+    rig.syncer.push()
+    rec = rig.server.meta.try_get(Checkpoint, ck.id)
+    assert rec is None or rec.artifact_key != key or rig.server.blob.exists(key), "the record landed without its file"
+    assert rig.outbox.get(SERVER, f"blob:{key}").state == PENDING
+    rig.syncer.scan()
+    rig.syncer.push()  # the next pass: the file first, then the record
+    assert rig.server.meta.get(Checkpoint, ck.id).artifact_key == key and rig.server.blob.get(key) == data
