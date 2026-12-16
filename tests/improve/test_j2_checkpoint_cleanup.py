@@ -4,7 +4,13 @@ import errno
 import hashlib
 import json
 import os
+import signal
+import sqlite3
+import subprocess
+import sys
+import textwrap
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -12,7 +18,7 @@ from a10_kit import WS, recipe
 from typer.testing import CliRunner
 
 from rplat.adapters.blob import local as local_blob
-from rplat.adapters.blob.local import LocalBlobStore
+from rplat.adapters.blob.local import USERS_FILE, LocalBlobStore, Users
 from rplat.cli import build_app
 from rplat.improve import checkpoint as ckm
 from rplat.improve.checkpoint import (
@@ -24,9 +30,32 @@ from rplat.improve.checkpoint import (
     open_checkpoint,
     train_checkpoint,
 )
+from rplat.config import Config
+from rplat.platform import Platform
 from rplat.schema import Event
+from rplat.store.integrity import HoldUnsupported
 
 OLD = 10 * 24 * 3600  # seconds: well past the minimum age
+
+
+def _sole_user(p) -> None:
+    """The golden home is copied for each test, list of users included, so the copy's list names the golden home's
+    meta store as well as its own. A home that was never copied names itself alone: make the copy say so."""
+    p.blob._inner._write_users(Users(frozenset({p.meta.store_key}), None))
+
+
+@pytest.fixture
+def trained(trained):
+    _sole_user(trained.platform)
+    return trained
+
+
+def _pause() -> None:
+    threading.Event().wait(0.02)
+
+
+def _db(p) -> str:
+    return p.meta.store_key.removeprefix("sqlite:")
 
 
 def _orphan(platform, data: bytes = b"orphan artifact bytes", *, age_s: float = OLD, ws: str = WS) -> str:
@@ -86,8 +115,10 @@ def test_an_orphan_is_listed_then_deleted_and_a_referenced_artifact_stays(traine
     assert dry.refused is None and dry.deletable == [orphan] and dry.deleted == []
     assert p.blob.exists(orphan)  # a dry run deletes nothing
     assert dry.kept[ck.artifact_key] == f"referenced by checkpoint {ck.id}"
+    used = p.blob.status()["used_bytes"]
     done = collect_artifacts(p, apply=True)
     assert done.deleted == [orphan] and not p.blob.exists(orphan)
+    assert p.blob.status()["used_bytes"] == used - len(b"orphan artifact bytes")  # the storage cap counts it gone
     assert p.blob.exists(ck.artifact_key)
     open_checkpoint(p.meta, p.blob, ck.id)  # still opens
 
@@ -130,20 +161,15 @@ def test_a_key_not_named_like_an_artifact_stays(trained):
     assert all("not named like" in rep.kept[k] for k in odd)
 
 
-def test_a_reference_that_cannot_be_read_refuses_the_whole_run(trained, monkeypatch):
+def test_a_reference_that_cannot_be_read_refuses_the_whole_run(trained):
     p = trained.platform
     orphan = _orphan(p)
-    real = p.meta.find
-
-    def find(cls, **where):
-        if cls is Event:
-            raise ValueError("a record that does not parse")
-        return real(cls, **where)
-
-    monkeypatch.setattr(p.meta, "find", find)
+    e = p.event("note", workspace_id=WS, message="soon unreadable")
+    with sqlite3.connect(_db(p)) as db:
+        db.execute("UPDATE records SET body = ? WHERE kind = 'event' AND id = ?", ('{"id": "' + e.id, e.id))
     rep = collect_artifacts(p, apply=True)
-    assert rep.refused and "cannot be read" in rep.refused and rep.deleted == []
-    assert p.blob.exists(orphan)
+    assert rep.refused and "cannot be read" in rep.refused and f"event {e.id} does not read" in rep.refused
+    assert rep.deleted == [] and p.blob.exists(orphan)
 
 
 def test_a_shared_blob_store_refuses(trained, monkeypatch):
@@ -185,7 +211,7 @@ def test_a_file_a_station_has_not_synced_stays_and_a_running_sync_refuses(traine
 
 def test_the_cleanup_waits_for_the_artifact_lock(trained):
     """Check then act is one step: while anyone holds the artifact lock (training between its commit and its record),
-    the cleanup does not list, read or delete."""
+    the cleanup does not list, read or delete. It waits for it, up to its lock timeout."""
     p = trained.platform
     orphan = _orphan(p)
     got: dict = {}
@@ -197,6 +223,248 @@ def test_the_cleanup_waits_for_the_artifact_lock(trained):
         assert t.is_alive() and p.blob.exists(orphan)  # it waits
     t.join(20)
     assert got["rep"].deleted == [orphan]
+
+
+def test_an_artifact_lock_held_past_the_timeout_refuses_and_never_waits_for_ever(trained):
+    p = trained.platform
+    orphan = _orphan(p)
+    got: dict = {}
+    with artifact_lock(p.blob):
+        t = threading.Thread(target=lambda: got.update(rep=collect_artifacts(p, apply=True, lock_timeout_s=0.3)))
+        t.start()
+        t.join(10)
+        assert not t.is_alive(), "the cleanup still waits for the artifact lock"
+    rep = got["rep"]
+    assert rep.refused and rep.refused.startswith("the artifact lock cannot be taken (TimeoutError")
+    assert rep.deleted == [] and p.blob.exists(orphan)
+
+
+# ---------------------------------------------------------------- round 1: no record lands between read and delete
+
+WRITER = textwrap.dedent("""
+    import sys, time
+    from pathlib import Path
+    Path(sys.argv[4]).write_text("ready")
+    from rplat.adapters.meta.sqlite import SQLiteStore
+    from rplat.schema import Event
+    SQLiteStore(sys.argv[1]).put(Event(workspace_id=sys.argv[2], type="note", data={"artifact": sys.argv[3]}))
+    Path(sys.argv[5]).write_text(repr(time.time()))
+""")
+
+
+def test_a_record_another_process_commits_after_the_read_lands_only_after_the_deletes(trained, tmp_path,
+                                                                                        monkeypatch):
+    """Codex B1: a separate process (its own SQLite connection, no artifact lock) writes a record naming an orphan
+    right after the cleanup read every record. The read and the deletes are one exclusive transaction on the meta
+    store, so the record cannot be committed before the cleanup's last delete: the writer waits, then lands."""
+    p = trained.platform
+    orphan = _orphan(p)
+    ready, committed = tmp_path / "ready", tmp_path / "committed"
+    real_refs, real_delete = ckm.artifact_references, LocalBlobStore.delete
+    seen: dict = {}
+
+    def refs_then_write(*a, **k):
+        out = real_refs(*a, **k)
+        seen["writer"] = subprocess.Popen([sys.executable, "-c", WRITER, _db(p), WS, orphan, str(ready),
+                                           str(committed)])
+        end = time.time() + 30
+        while not ready.exists() and time.time() < end:
+            _pause()
+        try:
+            seen["writer"].wait(5)  # a writer the cleanup does not hold off commits well within this
+        except subprocess.TimeoutExpired:
+            pass
+        return out
+
+    def delete(store, key):
+        seen.setdefault("deleted_at", time.time())
+        real_delete(store, key)
+
+    monkeypatch.setattr(ckm, "artifact_references", refs_then_write)
+    monkeypatch.setattr(LocalBlobStore, "delete", delete)
+    rep = collect_artifacts(p, apply=True)
+    assert seen["writer"].wait(60) == 0
+    assert rep.refused is None and rep.deleted == [orphan]
+    assert float(committed.read_text()) > seen["deleted_at"], "a record naming the key was committed before its delete"
+    assert [e for e in p.meta.find(Event) if e.data.get("artifact") == orphan]  # the writer did land, afterwards
+
+
+def test_a_writer_that_holds_the_meta_store_refuses_the_run(trained):
+    """The cleanup's hold on the meta store is taken within its lock timeout or the run is refused, by name."""
+    p = trained.platform
+    orphan = _orphan(p)
+    db = sqlite3.connect(_db(p), isolation_level=None)
+    try:
+        db.execute("BEGIN IMMEDIATE")  # another process mid-write
+        rep = collect_artifacts(p, apply=True, lock_timeout_s=0.3)
+    finally:
+        db.execute("ROLLBACK")
+        db.close()
+    assert rep.refused and rep.refused.startswith("the meta store's writers cannot be held off (WritesBusy")
+    assert rep.deleted == [] and p.blob.exists(orphan)
+    assert collect_artifacts(p, apply=True).deleted == [orphan]  # free again: it runs
+
+
+def test_a_meta_store_that_cannot_hold_its_writers_refuses(trained, monkeypatch):
+    p = trained.platform
+    orphan = _orphan(p)
+
+    def postgres(timeout_s):
+        raise HoldUnsupported("postgresql meta store: holding every writer off is not built for it")
+
+    monkeypatch.setattr(p.meta, "hold_writes", postgres)
+    rep = collect_artifacts(p, apply=True)
+    assert rep.refused and "HoldUnsupported: postgresql meta store" in rep.refused and p.blob.exists(orphan)
+
+    class NoHold:
+        store_key = p.meta.store_key
+
+    class P:
+        meta, blob, home = NoHold(), p.blob, p.home
+
+    rep = collect_artifacts(P(), apply=True)
+    assert rep.refused and "cannot name itself or hold its writers off" in rep.refused and p.blob.exists(orphan)
+
+
+# ---------------------------------------------------------------- round 1: who uses the blob directory
+
+
+def test_another_home_on_the_same_blob_directory_refuses(trained, tmp_path):
+    """Live B2: a second home whose blob directory is this one's. Its records are in its own meta store, which this
+    home's cleanup does not read: the run is refused and its artifact stays."""
+    a = trained.platform
+    root = Path(a.blob.path(ARTIFACT_PREFIX)).parent
+    (tmp_path / "B").mkdir()
+    b = Platform(Config(home=tmp_path / "B"), blob=LocalBlobStore(str(root)))
+    key = _orphan(b, b"home B's artifact")
+    b.event("note", workspace_id=WS, artifact=key)
+    rep = collect_artifacts(a, apply=True)
+    assert rep.refused and f"is also used by ['{b.meta.store_key}']" in rep.refused
+    assert rep.deleted == [] and b.blob.exists(key)
+
+
+@pytest.mark.parametrize("how", ["used_before_the_list", "unreadable", "missing", "a_store_with_no_name"])
+def test_a_blob_directory_whose_users_are_not_known_refuses(trained, how):
+    p = trained.platform
+    orphan = _orphan(p)
+    raw = p.blob._inner
+    users = raw.root / USERS_FILE
+    if how == "used_before_the_list":  # files there before any build recorded its users
+        users.unlink()
+        p = Platform.ephemeral(p.home)
+        want = "the directory held files before rplat recorded who uses it"
+    elif how == "unreadable":
+        users.write_text("{not json")
+        want = "cannot be read"
+    elif how == "missing":
+        users.unlink()
+        want = "no list of users is recorded"
+    else:
+        raw.add_user(None)
+        want = "a meta store with no name used it"
+    rep = collect_artifacts(p, apply=True)
+    assert rep.refused and "are not known" in rep.refused and want in rep.refused, rep.refused
+    assert rep.deleted == [] and p.blob.exists(orphan)
+
+
+def test_this_home_alone_runs_and_a_home_that_joins_waits_for_the_run(trained):
+    p = trained.platform
+    raw = p.blob._inner
+    with raw.users(1.0) as users:
+        assert users == Users(frozenset({p.meta.store_key}), None)
+        t = threading.Thread(target=raw.add_user, args=("sqlite:/elsewhere/meta.db",))
+        t.start()
+        t.join(0.5)
+        assert t.is_alive()  # a new home is not added while a cleanup holds the list
+    t.join(10)
+    with raw.users(1.0) as users:
+        assert users.stores == {p.meta.store_key, "sqlite:/elsewhere/meta.db"}
+    assert USERS_FILE not in raw.list() and all(not k.endswith(USERS_FILE) for k in raw.list())
+    with pytest.raises(ValueError, match="reserved"):
+        raw.put(USERS_FILE.upper(), b"x")
+
+
+def test_a_new_home_names_itself_alone(tmp_path):
+    p = Platform.ephemeral(tmp_path / "home")
+    with p.blob._inner.users(1.0) as users:
+        assert users == Users(frozenset({p.meta.store_key}), None)
+    Platform.ephemeral(tmp_path / "home")  # opened again: the same meta store, nothing new
+    with p.blob._inner.users(1.0) as users:
+        assert users == Users(frozenset({p.meta.store_key}), None)
+
+
+# ---------------------------------------------------------------- round 1: any spelling, any kind
+
+
+@pytest.mark.parametrize("spell", ["upper", "upper_digest", "mixed_prefix", "double_slash", "digest_only"])
+def test_a_reference_by_any_spelling_keeps_the_artifact(trained, spell):
+    """Codex and live: the same file by another spelling (this disk ignores case; a path with an empty part). A
+    record names an artifact when its sha256 appears in it in any case."""
+    p = trained.platform
+    orphan = _orphan(p)
+    digest = orphan.rsplit("/", 1)[1].removesuffix(".bcmlp")
+    text = {"upper": orphan.upper(), "upper_digest": orphan.replace(digest, digest.upper()),
+            "mixed_prefix": orphan.replace("checkpoints/", "Checkpoints/"),
+            "double_slash": orphan.replace("/", "//"), "digest_only": f"artifact sha256 {digest.upper()}"}[spell]
+    p.event("note", workspace_id=WS, message=f"see {text}")
+    rep = collect_artifacts(p, apply=True)
+    assert rep.deleted == [] and p.blob.exists(orphan)
+    assert rep.kept[orphan].startswith("referenced by event ")
+
+
+def test_a_record_of_a_kind_this_build_does_not_know_refuses(trained):
+    p = trained.platform
+    orphan = _orphan(p)
+    with sqlite3.connect(_db(p)) as db:
+        db.execute("INSERT INTO records (kind, id, workspace_id, body, version) VALUES (?, ?, ?, ?, 1)",
+                   ("future_kind", "fk_1", WS, json.dumps({"id": "fk_1", "artifact": orphan})))
+    rep = collect_artifacts(p, apply=True)
+    assert rep.refused and "future_kind fk_1 is of a kind this build does not know" in rep.refused
+    assert rep.deleted == [] and p.blob.exists(orphan)
+
+
+# ---------------------------------------------------------------- round 1: a put killed by SIGTERM
+
+KILLED_PUT = textwrap.dedent("""
+    import sys, threading
+    from pathlib import Path
+    from rplat.adapters.blob.local import LocalBlobStore
+    real = Path.write_bytes
+    def stall(self, data):
+        n = real(self, bytes(data)[:3])
+        Path(sys.argv[2]).write_text("ready")
+        threading.Event().wait(120)
+        return n
+    Path.write_bytes = stall
+    LocalBlobStore(sys.argv[1]).put("sessions/target.bin", b"replacement bytes")
+""")
+
+
+def test_a_put_killed_by_sigterm_leaves_a_partial_file_the_cleanup_removes(trained, tmp_path):
+    """Codex and live: SIGTERM ends the process without Python's cleanup, so ``put`` cannot remove its temp file.
+    The cleanup removes it once its process is gone and it is past the minimum age; the key keeps what it held, and
+    a temp file whose process lives stays."""
+    p = trained.platform
+    root = Path(p.blob.path(ARTIFACT_PREFIX)).parent
+    p.blob.put("sessions/target.bin", b"original")
+    ready = tmp_path / "ready"
+    w = subprocess.Popen([sys.executable, "-c", KILLED_PUT, str(root), str(ready)])
+    end = time.time() + 30
+    while not ready.exists() and time.time() < end:
+        _pause()
+    w.send_signal(signal.SIGTERM)
+    w.wait(30)
+    left = _tmp_files(root)
+    assert len(left) == 1 and f".{w.pid}." in left[0].name
+    live = root / "sessions" / f".other.bin.{os.getpid()}.0123abcd.rplat-tmp"  # this process: still writing
+    live.write_bytes(b"in progress")
+    rel = left[0].relative_to(root).as_posix()
+    young = collect_artifacts(p, apply=True)
+    assert young.stale_temp == [] and left[0].exists()  # under the minimum age
+    rep = collect_artifacts(p, apply=True, min_age_s=0)
+    assert rep.refused is None and rep.stale_temp == [rel] and rep.temp_deleted == [rel]
+    assert _tmp_files(root) == [live]
+    assert p.blob.get("sessions/target.bin") == b"original"
 
 
 # ---------------------------------------------------------------- the race the review found

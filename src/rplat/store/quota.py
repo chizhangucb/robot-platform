@@ -358,6 +358,14 @@ def _make_class(inner_cls: type) -> type:
             except Exception:
                 log.exception("could not release bytes for deleted %r; run `rplat storage check`", key)
 
+        def release_deleted(self, key: str) -> None:
+            """The caller deleted ``key`` from the inner store itself (the checkpoint cleanup does, while it holds
+            every writer of the meta store off, this ledger's writes included): release its bytes now."""
+            try:
+                self._ledger.release(key)
+            except Exception:
+                log.exception("could not release bytes for deleted %r; run `rplat storage check`", key)
+
         # ---- pass-through reads ----
         def get(self, key: str) -> bytes:
             return self._inner.get(key)
@@ -445,4 +453,7 @@ def wrap(inner: BlobStore, meta: Any, *, cap: int | None = DEFAULT_CAP_BYTES,
         raise ValueError(f"meta adapter {type(meta).__name__} cannot keep storage usage (no usage_ledger()); "
                          "the cap cannot be enforced, so it is refused")
     cls = _CLASSES.setdefault(type(inner), _make_class(type(inner)))
+    add_user = getattr(inner, "add_user", None)
+    if add_user is not None:  # a local directory records which meta stores use it (checkpoint cleanup reads it)
+        add_user(getattr(meta, "store_key", None))
     return cls(inner, make(inner.store_id()), cap, warn_fraction, emit)

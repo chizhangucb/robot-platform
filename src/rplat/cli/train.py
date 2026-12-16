@@ -144,7 +144,8 @@ def register(app: typer.Typer) -> None:
                                            "(default: 3600)."),
            as_json: bool = JsonOption) -> None:
         """Checkpoint artifacts nothing references (a training that failed after its commit leaves one): listed, and
-        deleted with --apply. A key any record names, a station has not synced, or that is too young stays."""
+        deleted with --apply. A key any record names, a station has not synced, or that is too young stays. Refused
+        when another home shares the blob directory, or who uses it is not known."""
         from rplat.improve.checkpoint import GC_MIN_AGE_S, collect_artifacts
 
         rep = collect_artifacts(_platform(), apply=apply, min_age_s=GC_MIN_AGE_S if min_age_s is None else min_age_s)
@@ -155,8 +156,10 @@ def register(app: typer.Typer) -> None:
                  f"unreferenced artifact(s), kept {len(rep.kept)}"]
         lines += [f"  {'deleted' if apply else 'unreferenced'} {k}" for k in (rep.deleted if apply else rep.deletable)]
         lines += [f"  kept {k}: {why}" for k, why in sorted(rep.kept.items())]
+        lines += [f"  {'deleted' if apply else 'stale'} partial write {k}"
+                  for k in (rep.temp_deleted if apply else rep.stale_temp)]
         lines += [f"  FAILED {k}: {why}" for k, why in sorted(rep.failed.items())]
-        if not apply and rep.deletable:
+        if not apply and (rep.deletable or rep.stale_temp):
             lines.append("dry run: nothing deleted; run again with --apply to delete")
         emit(rep.to_dict(), wants_json(ctx, as_json), "\n".join(lines))
         if rep.failed:

@@ -198,3 +198,98 @@ def test_the_supervisor_follows_a_setsid_child_when_its_owner_dies(tmp_path, esc
         if o.poll() is None:
             o.kill()
             o.wait()
+
+
+# ---------------------------------------------------------------- round 1: the list is read before the group goes
+
+#: a child that leaves the group, carries no token (its environment is cleared) and ignores SIGTERM
+STUBBORN = ("import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(120)")
+
+
+def _starts_stubborn(marker) -> str:
+    return f"""
+        import subprocess, sys, time
+        subprocess.Popen([sys.executable, "-c", {STUBBORN!r}, {str(marker)!r}], start_new_session=True, env={{}})
+        time.sleep(120)
+    """
+
+
+def test_a_tokenless_child_that_ignores_sigterm_is_stopped_after_its_parent_dies(compute, tmp_path, escaped):
+    """The child is found as its parent's descendant only while the parent lives. The list is read before the group
+    is signalled, and a child seen once is followed by its start time after its parent is gone: SIGTERM does not
+    stop it, SIGKILL does, and the job is not over until it is gone."""
+    marker = tmp_path / "stubborn.pid"
+    jid = compute.submit(spec(_starts_stubborn(marker)))
+    pid = _pid_from(marker, escaped)
+    assert os.getpgid(pid) != compute._jobs[jid].proc.pid
+    st = compute.cancel(jid)
+    assert not _alive(pid), f"the child outlived the cancel, which said {st}"
+    assert st.state == "cancelled" and f"[{pid}] outside it" in st.detail, st
+
+
+def test_a_child_that_survives_is_never_reported_stopped(compute, tmp_path, escaped, monkeypatch):
+    """A process of the job that is still alive after SIGKILL keeps the job running, named; the job ends only once
+    it is gone, and its status never says it was stopped before then."""
+    monkeypatch.setattr(local, "GRACE_S", 0.3)
+    monkeypatch.setattr(local, "KILL_WAIT_S", 0.5)
+    marker = tmp_path / "stubborn.pid"
+    jid = compute.submit(spec(_starts_stubborn(marker)))
+    pid = _pid_from(marker, escaped)
+    real_kill = local._kill
+    monkeypatch.setattr(local, "_kill", lambda p, sig: None if p == pid else real_kill(p, sig))
+    st = compute.cancel(jid)
+    assert _alive(pid)
+    assert st.state == "running" and "stopped" not in st.detail and str(pid) in st.detail, st
+    monkeypatch.setattr(local, "_kill", real_kill)
+    st = compute.wait(jid, timeout=30)
+    assert st.state == "cancelled" and not _alive(pid), st
+
+
+def test_a_pid_seen_once_and_now_another_process_is_not_the_jobs(escaped):
+    """A process seen outside the group is followed by pid and start time: a new process that got the same pid is
+    not the job's, so it is never counted or signalled."""
+    import subprocess
+
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
+                         env={**os.environ, local.TOKEN_ENV: "seen-token"})
+    try:
+        escaped.append(p.pid)
+        seen: dict = {}
+        end = time.monotonic() + 10
+        while p.pid not in seen and time.monotonic() < end:
+            seen = local._outside_group("seen-token", os.getpgrp() + 10**7)
+        assert p.pid in seen and seen[p.pid]
+        assert local._still_running({p.pid: seen[p.pid]}) == {p.pid}
+        assert local._still_running({p.pid: b"Thu Jan  1 00:00:00 1970"}) == set()  # the same pid, another process
+    finally:
+        p.kill()
+        p.wait()
+    assert local._still_running({p.pid: seen[p.pid]}) == set()
+
+
+def test_the_supervisor_follows_a_tokenless_child_that_ignores_sigterm_when_its_owner_dies(tmp_path, escaped):
+    """The owner-death path does what the watcher does: the list is read before the group is signalled, and a child
+    seen at SIGTERM gets SIGKILL after its parent is gone."""
+    import subprocess
+
+    marker = tmp_path / "stubborn.pid"
+    owner = textwrap.dedent(f"""
+        import sys, time
+        from rplat import slots
+        from rplat.slots import JobSpec
+        c = slots.create("compute", "local", root={str(tmp_path / "jobs")!r})
+        c.submit(JobSpec(name="t", command=(sys.executable, "-c", {textwrap.dedent(_starts_stubborn(marker))!r}),
+                         max_cost_usd=0.0, max_seconds=120.0))
+        time.sleep(120)
+    """)
+    o = subprocess.Popen([sys.executable, "-c", owner])
+    try:
+        pid = _pid_from(marker, escaped)
+        o.send_signal(signal.SIGKILL)
+        o.wait()
+        assert _gone_within(pid, local.GRACE_S + 5.0), "the child outlived its owner"
+    finally:
+        if o.poll() is None:
+            o.kill()
+            o.wait()

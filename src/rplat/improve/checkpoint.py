@@ -29,13 +29,20 @@ Training (``train_checkpoint``, ``rplat train``):
    content-addressed blob: another job may hold the same bytes and commit its checkpoint at any moment. A failure
    between the commit and the record can leave an unreferenced artifact blob; nothing names it, so nothing opens
    it, and a training of the same bytes reuses it.
-6. ``collect_artifacts`` (``rplat checkpoint gc``) removes such blobs: under the artifact lock it lists the
-   artifacts, reads every reference to them, and deletes only those nothing names. A dry run by default. It keeps
-   (each with its reason) any key named anywhere in any record of the meta store, any key a station's outbox has
-   not synced yet, any key younger than ``GC_MIN_AGE_S`` or whose age cannot be read, and any key not named like an
-   artifact. It refuses to run, deleting nothing, on a blob store other hosts write to (``REMOTE``: their training
-   and station syncs do not take this host's lock), on one with no local path (no lock to take), and whenever a
-   reference cannot be read.
+6. ``collect_artifacts`` (``rplat checkpoint gc``) removes such blobs. A dry run by default. It holds, in this
+   order and each within ``GC_LOCK_TIMEOUT_S`` (else it refuses, naming which): the station's sync lock, the blob
+   directory's list of users, the artifact lock, and a hold on every writer of the meta store (one SQLite
+   ``BEGIN EXCLUSIVE`` transaction, ``hold_writes``). Under all of them it lists the artifacts, reads every record,
+   and deletes only artifacts nothing names, so no record can be committed between the read and a delete. A record
+   names an artifact when its sha256 appears anywhere in it in any letter case (any field, any depth, free text
+   too): every spelling of the artifact's path holds its file name. It keeps (each with its reason) a named key,
+   any key a station's outbox has not synced yet, any key younger than ``GC_MIN_AGE_S`` or whose age cannot be
+   read, and any key not named like an artifact. It refuses to run, deleting nothing: on a blob store other hosts
+   write to (``REMOTE``) or with no local path; unless the blob directory's users (``LocalBlobStore.users``) are
+   known and are this home's meta store alone (another home's records are not read here); on a meta store that
+   cannot hold its writers off (Postgres); and whenever a record cannot be read or is of a kind this build does
+   not know. It also removes partial-write files (``.rplat-tmp``) a killed ``put`` left (SIGKILL, SIGTERM), once
+   older than the minimum age and only if the process named in the file's name is gone.
 
 The checkpoint's frozen execution settings (ADR 0008) hold the action and observation specs, horizon, steps per
 call, ``dt`` and the norm stats id; ``extra`` adds the control rate, the arm, its joints, the station's joint order,
@@ -56,6 +63,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import sys
 import time
 from collections.abc import Iterator, Mapping, Sequence
@@ -81,9 +89,13 @@ EXECUTION_KEYS = frozenset({"horizon", "steps_per_call"})
 TRAIN_KEYS = frozenset({"seed", "steps", "batch_size", "lr", "hidden"})
 #: a checkpoint artifact's key, ``checkpoints/<workspace>/<sha256>.bcmlp`` (``artifact_key``), anywhere in a string
 ARTIFACT_KEY_RE = re.compile(rf"{ARTIFACT_PREFIX}/[A-Za-z0-9_.-]+/[0-9a-f]{{64}}{re.escape(ARTIFACT_SUFFIX)}")
-#: an unreferenced artifact younger than this is kept: a writer this host's lock does not cover (another home on
-#: the same blob directory, a station's sync) has this long to store the record that names it
+#: an unreferenced artifact younger than this is kept: a writer this host's lock does not cover (a station's sync)
+#: has this long to store the record that names it
 GC_MIN_AGE_S = 3600.0
+#: how long the cleanup waits for each lock it takes before it refuses: it never waits for ever
+GC_LOCK_TIMEOUT_S = 5.0
+#: a ``LocalBlobStore.put`` partial-write file: ``.<name>.<pid>.<8 hex>.rplat-tmp``
+_TEMP_RE = re.compile(r"\.(\d+)\.[0-9a-f]{8}\.rplat-tmp")
 THREAD_ENV = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
               "VECLIB_MAXIMUM_THREADS": "1", "NUMEXPR_NUM_THREADS": "1"}
 
@@ -538,12 +550,13 @@ def _commit_artifact(blob: Any, key: str, data: bytes, sha: str) -> None:
 
 
 @contextlib.contextmanager
-def artifact_lock(blob: Any) -> Iterator[bool]:
+def artifact_lock(blob: Any, timeout_s: float | None = None) -> Iterator[bool]:
     """The artifact lock: an exclusive ``flock`` on the blob store's ``checkpoints`` directory, so every process on
     this host that uses the same blob directory (any home) takes the same lock. Training holds it from the artifact's
     commit to its record; ``collect_artifacts`` holds it from its first list to its last delete. Yields True once
-    held. A blob store with no local path has no directory to lock: yields False (training goes on; the cleanup
-    refuses to run on such a store)."""
+    held. With ``timeout_s``, ``TimeoutError`` if it is not free within that long (the cleanup never waits for
+    ever; training waits, the cleanup is short). A blob store with no local path has no directory to lock: yields
+    False (training goes on; the cleanup refuses to run on such a store)."""
     import fcntl
 
     if not blob.has("local_path"):
@@ -553,7 +566,18 @@ def artifact_lock(blob: Any) -> Iterator[bool]:
     d.mkdir(parents=True, exist_ok=True)
     fd = os.open(d, os.O_RDONLY)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if timeout_s is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            end = time.monotonic() + timeout_s
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= end:
+                        raise TimeoutError(f"held by another process for more than {timeout_s:g} s") from None
+                    time.sleep(0.02)
         yield True
     finally:
         os.close(fd)  # closing the descriptor drops the lock
@@ -790,7 +814,8 @@ def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, me
 @dataclass
 class ArtifactCleanup:
     """What one ``collect_artifacts`` run found and did. ``refused`` names why it looked at nothing and deleted
-    nothing; ``failed`` names a delete that raised (the run stopped there)."""
+    nothing; ``failed`` names a delete that raised (the run stopped there). ``stale_temp`` are partial-write files a
+    killed ``put`` left, ``temp_deleted`` those removed."""
 
     applied: bool
     deletable: list[str] = field(default_factory=list)  # unreferenced: deleted when applied
@@ -798,10 +823,17 @@ class ArtifactCleanup:
     kept: dict[str, str] = field(default_factory=dict)  # key -> why it stays
     refused: str | None = None
     failed: dict[str, str] = field(default_factory=dict)
+    stale_temp: list[str] = field(default_factory=list)  # relative to the blob directory
+    temp_deleted: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {"applied": self.applied, "refused": self.refused, "deletable": self.deletable,
-                "deleted": self.deleted, "kept": self.kept, "failed": self.failed}
+                "deleted": self.deleted, "kept": self.kept, "failed": self.failed, "stale_temp": self.stale_temp,
+                "temp_deleted": self.temp_deleted}
+
+
+class UnknownRecordKind(ValueError):
+    """A stored record of a kind this build does not know: what it names cannot be read, so nothing is deleted."""
 
 
 def _strings(v: Any) -> Iterator[str]:
@@ -816,57 +848,109 @@ def _strings(v: Any) -> Iterator[str]:
             yield from _strings(x)
 
 
-def artifact_references(meta: Any) -> dict[str, str]:
-    """Every checkpoint artifact key named anywhere in any record of the meta store (any kind, any workspace, any
-    field at any depth, inside free text too) -> the first record that names it. A record that cannot be read
-    raises: the caller must not go on as if it named nothing."""
+def _digest(key: str) -> str:
+    """The sha256 in an artifact key (``checkpoints/<workspace>/<sha256>.bcmlp``), lower case."""
+    return key.rsplit("/", 1)[-1][:-len(ARTIFACT_SUFFIX)].lower()
+
+
+def artifact_references(rows: Any, digests: set[str]) -> dict[str, str]:
+    """Of ``digests`` (artifact sha256s, lower case), each one some stored record names -> the first record that
+    names it (record kinds in ``ALL_RECORDS`` order). ``rows`` are ``(kind, id, body)``, every row of the meta
+    store. A record names a digest when it appears anywhere in it, in any letter case: in any field at any depth,
+    inside free text, in a key spelled with other case or other path parts. Raises ``UnknownRecordKind`` for a kind
+    this build does not know and ``ValueError`` for a record that does not read: the caller must not go on as if
+    it named nothing."""
     from rplat.schema import ALL_RECORDS
 
+    order = {c.record_kind(): (i, c) for i, c in enumerate(ALL_RECORDS)}
+    known = []
+    for kind, id_, body in rows:
+        if kind not in order:
+            raise UnknownRecordKind(f"record {kind} {id_} is of a kind this build does not know: what it names "
+                                    "cannot be read")
+        known.append((order[kind][0], kind, id_, body))
     refs: dict[str, str] = {}
-    for cls in ALL_RECORDS:
-        for rec in meta.find(cls):
-            for v in _strings(rec.model_dump(mode="json")):
-                for m in ARTIFACT_KEY_RE.finditer(v):
-                    refs.setdefault(m.group(0), f"{cls.record_kind()} {rec.id}")
+    for _, kind, id_, body in sorted(known):
+        try:
+            order[kind][1].model_validate_json(body)
+            text = "\n".join([body, *_strings(json.loads(body))]).lower()
+        except ValueError as e:
+            raise ValueError(f"record {kind} {id_} does not read ({type(e).__name__}: {e})") from None
+        for d in digests - refs.keys():
+            if d in text:
+                refs[d] = f"{kind} {id_}"
     return refs
 
 
 @contextlib.contextmanager
-def _outbox_holds(home: Path | None) -> Iterator[dict[str, str]]:
+def _outbox_holds(home: Path | None) -> Iterator[list[tuple[str, str]]]:
     """Holds the station's sync lock (``BufferBusy`` at once while a sync runs) and yields every blob key its outbox
-    has not synced -> why. A station's sync sends every blob of its store, unreferenced ones included: one it has
+    has not synced, with why. A station's sync sends every blob of its store, unreferenced ones included: one it has
     queued and not sent stays, or the sync would wait on it for ever. No outbox (not a syncing station): nothing
     held, nothing yielded."""
     from rplat.station.buffer import BLOB, SYNCED, Outbox, outbox_path
 
     if home is None or not outbox_path(home).exists():
-        yield {}
+        yield []
         return
     box = Outbox(outbox_path(home))
     try:
         with box.lock():
-            holds: dict[str, str] = {}
+            holds: list[tuple[str, str]] = []
             for server in box.servers():
                 for row in box.rows(server):
                     if row.item.kind == BLOB and row.state != SYNCED:
-                        holds.setdefault(row.item.ref, f"queued for sync to {server} ({row.state})")
+                        holds.append((row.item.ref, f"queued for sync to {server} ({row.state})"))
             yield holds
     finally:
         box.close()
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # alive, another user's
+        return True
+    return True
+
+
+def _stale_temp(root: Path, now: float, min_age_s: float) -> list[Path]:
+    """Partial-write files under the blob directory (``.rplat-tmp``) whose ``put`` is surely over: the process in the
+    file's name is gone and it was last written at least ``min_age_s`` ago. Anything else (a live or unreadable pid,
+    an unreadable age, a link) stays."""
+    out = []
+    for p in root.rglob("*.rplat-tmp"):
+        m = _TEMP_RE.search(p.name)
+        if m is None or not p.name.endswith(m.group(0)):
+            continue
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or _pid_alive(int(m.group(1))):
+            continue
+        age = now - st.st_mtime
+        if math.isfinite(age) and age >= min_age_s:
+            out.append(p)
+    return sorted(out)
+
+
 def collect_artifacts(platform: Any, *, apply: bool = False, min_age_s: float = GC_MIN_AGE_S,
-                      now: float | None = None) -> ArtifactCleanup:
+                      now: float | None = None, lock_timeout_s: float = GC_LOCK_TIMEOUT_S) -> ArtifactCleanup:
     """Find, and with ``apply`` delete, checkpoint artifacts nothing references. See the module doc (6).
 
-    The list, the reference reads and the deletes are one step under the artifact lock (``artifact_lock``), the
-    lock training holds from an artifact's commit to its record. Anything that cannot be told keeps the key, and
-    any reference that cannot be read refuses the whole run (``refused``), deleting nothing."""
+    The list, the reference reads and the deletes are one step under every lock a writer that could name an
+    artifact takes: the station's sync lock, the blob directory's users (no home joins meanwhile), the artifact lock
+    (training, from an artifact's commit to its record) and a hold on every writer of the meta store (no record is
+    committed meanwhile). Each is taken within ``lock_timeout_s`` or the run refuses. Anything that cannot be told
+    keeps the key, and anything that cannot be read refuses the whole run (``refused``), deleting nothing."""
     out = ArtifactCleanup(applied=bool(apply))
-    if isinstance(min_age_s, bool) or not isinstance(min_age_s, (int, float)) or not (
-            math.isfinite(min_age_s) and min_age_s >= 0):
-        out.refused = f"min_age_s must be a finite number >= 0, got {min_age_s!r}"
-        return out
+    for name, v in (("min_age_s", min_age_s), ("lock_timeout_s", lock_timeout_s)):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not (math.isfinite(v) and v >= 0):
+            out.refused = f"{name} must be a finite number >= 0, got {v!r}"
+            return out
     meta, blob = platform.meta, platform.blob
     raw = getattr(blob, "_inner", blob)
     if getattr(raw, "REMOTE", False):
@@ -878,51 +962,120 @@ def collect_artifacts(platform: Any, *, apply: bool = False, min_age_s: float = 
         out.refused = (f"blob store {type(raw).__name__} has no local path: there is no artifact lock to hold and "
                        "no age to read")
         return out
+    users_of = getattr(raw, "users", None)
+    me = getattr(meta, "store_key", None)
+    hold = getattr(meta, "hold_writes", None)
+    if users_of is None:
+        out.refused = (f"blob store {type(raw).__name__} does not record which homes use it: records of another "
+                       "home may name its artifacts")
+        return out
+    if not isinstance(me, str) or not me or hold is None:
+        out.refused = (f"meta store {type(meta).__name__} cannot name itself or hold its writers off: a record could "
+                       "be committed between the read and a delete")
+        return out
+    root = Path(blob.path(ARTIFACT_PREFIX)).parent
     stage = "this station's sync outbox cannot be read"
     try:
         with _outbox_holds(getattr(platform, "home", None)) as holds:
-            stage = "the artifact lock cannot be taken"
-            with artifact_lock(blob) as held:
-                if not held:  # never: has("local_path") was checked above. Fail closed anyway
-                    out.refused = "the artifact lock could not be taken"
+            stage = f"the list of homes that use the blob directory {root} cannot be read"
+            with users_of(lock_timeout_s) as users:
+                if users.unknown:
+                    out.refused = (f"the homes that use the blob directory {root} are not known ({users.unknown}): "
+                                   "another home's records may name an artifact there")
                     return out
-                try:
-                    keys = blob.list(ARTIFACT_PREFIX + "/")
-                    refs = artifact_references(meta)
-                except Exception as e:  # noqa: BLE001
-                    out.refused = f"the artifacts or the records that name them cannot be read ({type(e).__name__}: {e})"
+                if users.stores - {me}:
+                    out.refused = (f"the blob directory {root} is also used by {sorted(users.stores - {me})}: their "
+                                   "records are not read here and may name an artifact there")
                     return out
-                t = time.time() if now is None else now
-                for key in keys:
-                    if ARTIFACT_KEY_RE.fullmatch(key) is None:
-                        out.kept[key] = "not named like a checkpoint artifact (checkpoints/<workspace>/<sha256>.bcmlp)"
-                    elif key in refs:
-                        out.kept[key] = f"referenced by {refs[key]}"
-                    elif key in holds:
-                        out.kept[key] = holds[key]
-                    else:
-                        try:
-                            age = t - os.stat(blob.path(key)).st_mtime
-                        except (OSError, ValueError) as e:
-                            out.kept[key] = f"its age cannot be read ({type(e).__name__}: {e})"
-                            continue
-                        if not (math.isfinite(age) and age >= min_age_s):
-                            out.kept[key] = f"written {age:.0f} s ago, under the {min_age_s:g} s minimum age"
-                        else:
-                            out.deletable.append(key)
-                if apply:
-                    for key in out.deletable:
-                        try:
-                            blob.delete(key)
-                        except Exception as e:  # noqa: BLE001
-                            out.failed[key] = f"{type(e).__name__}: {e}"
-                            break
-                        out.deleted.append(key)
-    except Exception as e:  # noqa: BLE001  (BufferBusy: a sync runs now)
-        if out.deleted or out.failed:
+                if me not in users.stores:
+                    out.refused = (f"this home's meta store {me} is not recorded as a user of the blob directory "
+                                   f"{root}: who uses it is not known")
+                    return out
+                stage = "the artifact lock cannot be taken"
+                with artifact_lock(blob, timeout_s=lock_timeout_s) as held:
+                    if not held:  # never: has("local_path") was checked above. Fail closed anyway
+                        out.refused = "the artifact lock could not be taken"
+                        return out
+                    t = time.time() if now is None else now
+                    try:
+                        # listed before the hold: an artifact committed after this is not looked at (so not
+                        # deleted); a record committed before the hold is read under it
+                        keys = raw.list(ARTIFACT_PREFIX + "/")
+                    except Exception as e:  # noqa: BLE001
+                        out.refused = f"the artifacts cannot be listed ({type(e).__name__}: {e})"
+                        return out
+                    stage = "the meta store's writers cannot be held off"
+                    try:
+                        with hold(lock_timeout_s) as rows:
+                            _collect_held(out, raw, keys, rows, holds, apply=apply, min_age_s=min_age_s, now=t)
+                    finally:
+                        # the storage cap's ledger lives in the meta store, so its release waits for the hold
+                        release = getattr(blob, "release_deleted", None)
+                        for key in out.deleted if release is not None else ():
+                            release(key)
+                    if out.refused is None and not out.failed:
+                        _sweep_temp(out, root, apply=apply, min_age_s=min_age_s, now=t)
+    except Exception as e:  # noqa: BLE001  (BufferBusy: a sync runs now; a lock not free in time)
+        if out.deleted or out.failed or out.temp_deleted:
             raise
         out.refused = f"{stage} ({type(e).__name__}: {e})"
     return out
+
+
+def _collect_held(out: ArtifactCleanup, blob: Any, keys: list[str], rows: Any, holds: list[tuple[str, str]], *,
+                  apply: bool, min_age_s: float, now: float) -> None:
+    """The cleanup's work on ``keys``, run while ``collect_artifacts`` holds every lock, the meta store's writers
+    included. ``blob`` is the store itself, not the storage cap's wrapper: the wrapper's ledger writes to the meta
+    store, which is held here."""
+    try:
+        named = [k for k in keys if ARTIFACT_KEY_RE.fullmatch(k) is not None]
+        refs = artifact_references(rows(), {_digest(k) for k in named})
+    except Exception as e:  # noqa: BLE001
+        out.refused = f"the artifacts or the records that name them cannot be read ({type(e).__name__}: {e})"
+        return
+    for key in keys:
+        d = _digest(key)
+        held = [why for ref, why in holds if d in ref.lower()]
+        if ARTIFACT_KEY_RE.fullmatch(key) is None:
+            out.kept[key] = "not named like a checkpoint artifact (checkpoints/<workspace>/<sha256>.bcmlp)"
+        elif d in refs:
+            out.kept[key] = f"referenced by {refs[d]}"
+        elif held:
+            out.kept[key] = held[0]
+        else:
+            try:
+                age = now - os.stat(blob.path(key)).st_mtime
+            except (OSError, ValueError) as e:
+                out.kept[key] = f"its age cannot be read ({type(e).__name__}: {e})"
+                continue
+            if not (math.isfinite(age) and age >= min_age_s):
+                out.kept[key] = f"written {age:.0f} s ago, under the {min_age_s:g} s minimum age"
+            else:
+                out.deletable.append(key)
+    if not apply:
+        return
+    for key in out.deletable:
+        try:
+            blob.delete(key)
+        except Exception as e:  # noqa: BLE001
+            out.failed[key] = f"{type(e).__name__}: {e}"
+            return
+        out.deleted.append(key)
+
+
+def _sweep_temp(out: ArtifactCleanup, root: Path, *, apply: bool, min_age_s: float, now: float) -> None:
+    """Partial-write files a killed ``put`` left (``_stale_temp``): listed, and removed when applied. No record names
+    one, so the meta store is not held for this."""
+    out.stale_temp = [p.relative_to(root).as_posix() for p in _stale_temp(root, now, min_age_s)]
+    if not apply:
+        return
+    for rel in out.stale_temp:
+        try:
+            (root / rel).unlink(missing_ok=True)
+        except OSError as e:
+            out.failed[rel] = f"{type(e).__name__}: {e}"
+            return
+        out.temp_deleted.append(rel)
 
 
 # ---------------------------------------------------------------- loading and starting

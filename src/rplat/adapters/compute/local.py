@@ -16,9 +16,13 @@ are its group, every process that carries its token, and every descendant of eit
   running when the process exits normally are stopped by ``atexit`` too.
 - A process list that cannot be read (``ps`` missing or failing) never reads as "none left": the job stays
   ``running`` and its status names why.
+- The list is read before the group is signalled (a process that left the group is found as a descendant only
+  while its parent lives), and every process found is remembered by pid and start time: one that ignores SIGTERM
+  and loses its parent still gets SIGKILL, and a pid reused by another process is never counted or signalled. The
+  final status names what was stopped: the group, and each process seen outside it.
 
-Limit: a process that leaves the job's group, outlives the job process that started it, and does not carry the
-job's token is not followed. That is one that cleared or replaced its environment, or, on macOS, a system binary
+Limit: a process that leaves the job's group, outlives the job process that started it before any list was read,
+and does not carry the job's token is not followed. That is one that cleared or replaced its environment, or, on macOS, a system binary
 (``/bin``, ``/usr/bin``) whose environment the OS does not show to other processes. Nothing is charged: local jobs
 are free, so the estimate is zero and the cap never refuses one.
 """
@@ -50,10 +54,12 @@ _LIVE: "weakref.WeakSet[LocalCompute]" = weakref.WeakSet()
 TOKEN_ENV = "RPLAT_JOB_TOKEN"
 
 
-def _outside_group(token: str, pgid: int) -> set[int]:
-    """The job's live processes outside its process group ``pgid``: every process whose environment carries the
-    job's token (``RPLAT_JOB_TOKEN=<token>``, which ``setsid`` and double forks keep), and every descendant of a
-    group member or of such a process, that is not in the group. Zombies and the calling process are left out.
+def _outside_group(token: str, pgid: int) -> dict[int, bytes]:
+    """The job's live processes outside its process group ``pgid``, each with its start time (so a later check can
+    tell the same process from a new one given its pid): every process whose environment carries the job's token
+    (``RPLAT_JOB_TOKEN=<token>``, which ``setsid`` and double forks keep), and every descendant of a group member or
+    of such a process, that is not in the group. Zombies and the calling process are left out. A descendant is found
+    only while its parent lives: read this before the group is signalled.
 
     Reads ``/proc`` on Linux and ``ps -E`` elsewhere. Raises (``OSError``, ``subprocess.SubprocessError``,
     ``ValueError``) when the process list cannot be read: the caller must never take that as "none". Self-contained
@@ -64,7 +70,7 @@ def _outside_group(token: str, pgid: int) -> set[int]:
     import sys
 
     me = os.getpid()
-    procs = {}  # pid -> (ppid, pgid, carries the token)
+    procs = {}  # pid -> (ppid, pgid, carries the token, start time)
     if sys.platform.startswith("linux"):
         want = ("RPLAT_JOB_TOKEN=" + token).encode()
         for name in os.listdir("/proc"):
@@ -83,40 +89,73 @@ def _outside_group(token: str, pgid: int) -> set[int]:
                     has = want in f.read().split(b"\0")
             except OSError:  # ended meanwhile, or another user's
                 has = False
-            procs[int(name)] = (int(fields[1]), int(fields[2]), has)
+            procs[int(name)] = (int(fields[1]), int(fields[2]), has, fields[19])
     else:
         # ``ps`` runs with an environment that holds no token, so it never names itself
-        out = subprocess.run(["ps", "-E", "-ww", "-ax", "-o", "pid=,ppid=,pgid=,stat=,command="],
+        out = subprocess.run(["ps", "-E", "-ww", "-ax", "-o", "pid=,ppid=,pgid=,stat=,lstart=,command="],
                              env={"PATH": "/bin:/usr/bin"}, stdin=subprocess.DEVNULL, capture_output=True,
                              check=True, timeout=30).stdout
         pat = re.compile(rb"(?:^|\s)RPLAT_JOB_TOKEN=" + re.escape(token.encode()) + rb"(?:\s|$)")
         for line in out.splitlines():
-            parts = line.split(None, 4)
-            if len(parts) < 4 or not (parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit()):
+            parts = line.split(None, 9)  # pid ppid pgid stat, the start time (5 words), the command
+            if len(parts) < 9 or not (parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit()):
                 continue  # not a process line (an environment value with a line break)
             if b"Z" in parts[3]:
                 continue
-            procs[int(parts[0])] = (int(parts[1]), int(parts[2]), len(parts) == 5 and bool(pat.search(parts[4])))
+            procs[int(parts[0])] = (int(parts[1]), int(parts[2]), len(parts) == 10 and bool(pat.search(parts[9])),
+                                    b" ".join(parts[4:9]))
         if not procs:
             raise ValueError("ps listed no process")
     kids = {}
-    for pid, (ppid, _, _) in procs.items():
+    for pid, (ppid, _, _, _) in procs.items():
         kids.setdefault(ppid, []).append(pid)
-    todo = [pid for pid, (_, pg, has) in procs.items() if pg == pgid or has]
+    todo = [pid for pid, (_, pg, has, _) in procs.items() if pg == pgid or has]
     seen = set(todo)
     while todo:
         for c in kids.get(todo.pop(), ()):
             if c not in seen:
                 seen.add(c)
                 todo.append(c)
-    return {p for p in seen if procs[p][1] != pgid and p != me}
+    return {p: procs[p][3] for p in seen if procs[p][1] != pgid and p != me}
+
+
+def _still_running(seen: dict[int, bytes]) -> set[int]:
+    """Of ``seen`` (pid -> start time, as ``_outside_group`` read them), those still running as the same process:
+    alive, not a zombie, same start time. A pid now held by another process is not one of them. Raises when the
+    process list cannot be read."""
+    if not seen:
+        return set()
+    now: dict[int, bytes] = {}
+    if sys.platform.startswith("linux"):
+        for pid in seen:
+            try:
+                with open(f"/proc/{pid}/stat", "rb") as f:
+                    st = f.read()
+            except FileNotFoundError:
+                continue
+            fields = st[st.rfind(b")") + 2:].split()
+            if fields[0] not in (b"Z", b"X"):
+                now[pid] = fields[19]
+    else:
+        out = subprocess.run(["ps", "-ww", "-o", "pid=,stat=,lstart=", "-p", ",".join(map(str, sorted(seen)))],
+                             env={"PATH": "/bin:/usr/bin"}, stdin=subprocess.DEVNULL, capture_output=True,
+                             timeout=30)
+        if out.returncode != 0 and (out.returncode != 1 or out.stdout.strip() or out.stderr.strip()):
+            raise OSError(f"ps exited {out.returncode}: {out.stderr.decode(errors='replace').strip()}")
+        for line in out.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 7 and parts[0].isdigit() and b"Z" not in parts[1]:
+                now[int(parts[0])] = b" ".join(parts[2:7])
+    return {pid for pid, start in seen.items() if now.get(pid) == start}
 
 
 #: The job's first process: runs the command in this process group and passes its exit status on. It holds the
 #: read end of a pipe from the process that submitted the job; end of file there means that process is gone, and the
-#: supervisor stops the whole group (SIGTERM, the grace, SIGKILL). It ignores the group's SIGTERM itself (a caught
-#: signal, so the command still gets the default) and waits for the command, so a cancel reaches the command.
-SUPERVISOR = inspect.getsource(_outside_group) + r"""
+#: supervisor stops the whole group (SIGTERM, the grace, SIGKILL), and every process of the job outside it: each is
+#: listed before the group is signalled, and one seen at SIGTERM gets SIGKILL too while it is the same process. It
+#: ignores the group's SIGTERM itself (a caught signal, so the command still gets the default) and waits for the
+#: command, so a cancel reaches the command.
+SUPERVISOR = inspect.getsource(_outside_group) + inspect.getsource(_still_running) + r"""
 import os, signal, subprocess, sys, threading, time
 fd, grace, token = int(sys.argv[1]), float(sys.argv[2]), sys.argv[3]
 cmd = sys.argv[5:]
@@ -124,11 +163,17 @@ signal.signal(signal.SIGTERM, lambda *a: None)
 signal.signal(signal.SIGINT, lambda *a: None)
 child = subprocess.Popen(cmd)
 owner_gone = threading.Event()
+seen = {}
 def signal_outside(sig):
     try:
-        pids = _outside_group(token, os.getpgrp())
+        pids = set(_outside_group(token, os.getpgrp()).items())
     except Exception:
-        return
+        pids = set()
+    seen.update(pids)
+    try:
+        pids = {p for p, _ in pids} | _still_running(seen)
+    except Exception:
+        pids = {p for p, _ in pids}
     for p in pids:
         try:
             os.kill(p, sig)
@@ -173,6 +218,7 @@ class _Job:
     started: float
     owner_fd: int  # write end of the supervisor's pipe: closed only once the group is gone
     token: str  # carried by every process of the job (``TOKEN_ENV``)
+    seen: dict[int, bytes] = field(default_factory=dict)  # every process of the job seen outside its group -> start
     state: str = "running"
     detail: str = ""
     returncode: int | None = None
@@ -200,15 +246,24 @@ def _group_gone(proc: subprocess.Popen) -> bool:
 
 def _outside(j: "_Job", tries: int = 3) -> tuple[set[int], str | None]:
     """(the job's processes outside its group, why that list is unknown or None). Unknown is never "none". A read
-    that fails is tried again (``tries`` in all) before it counts as unknown."""
+    that fails is tried again (``tries`` in all) before it counts as unknown. Every process found is remembered
+    (``seen``), and one seen before that still runs is counted even when the list no longer shows it (it left the
+    group and the process that started it is gone, so it is nobody's descendant now)."""
     for i in range(tries):
         try:
-            return _outside_group(j.token, j.proc.pid), None
+            found = _outside_group(j.token, j.proc.pid)
+            j.seen.update(found)
+            return set(found) | _still_running(j.seen), None
         except Exception as e:  # noqa: BLE001
             why = f"cannot list its processes ({type(e).__name__}: {e})"
             if i < tries - 1:
                 time.sleep(0.05)
     return set(), why
+
+
+def _kill(pid: int, sig: int) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.kill(pid, sig)
 
 
 def _job_gone(j: "_Job") -> bool:
@@ -221,11 +276,12 @@ def _job_gone(j: "_Job") -> bool:
 
 
 def _signal_job(j: "_Job", sig: int) -> None:
-    """``sig`` to the job's group and to every process of the job outside it."""
+    """``sig`` to the job's group and to every process of the job outside it. The outside list is read first: once
+    the group's processes end, a process that left the group is no longer their descendant and would not be found."""
+    outside = _outside(j)[0]
     _signal_group(j.proc.pid, sig)
-    for pid in _outside(j)[0]:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.kill(pid, sig)
+    for pid in outside:
+        _kill(pid, sig)
 
 
 def _wait_gone(j: "_Job", seconds: float) -> bool:
@@ -344,21 +400,23 @@ class LocalCompute(Compute):
             _signal_job(j, signal.SIGKILL)
             gone = _wait_gone(j, 1.0)
         rc = j.proc.returncode
+        # what was stopped, by name: the group, and each process seen outside it (a process nobody could see is
+        # not claimed: see the module doc's limit)
+        stopped = "process group stopped" + (f", and {sorted(j.seen)} outside it" if j.seen else "")
         with self._lock:
             j.returncode = rc
             if why == "cancelled":
-                j.state, j.detail = "cancelled", f"cancelled: process group stopped, exit status {rc}"
+                j.state, j.detail = "cancelled", f"cancelled: {stopped}, exit status {rc}"
             elif why == "timed out":
                 j.state = "failed"
-                j.detail = f"timed out after {j.spec.max_seconds:g} s (its cap): process group stopped, exit status {rc}"
+                j.detail = f"timed out after {j.spec.max_seconds:g} s (its cap): {stopped}, exit status {rc}"
             elif stragglers and unknown:
                 j.state = "failed"
                 j.detail = (f"exit status {rc}, but whether processes it started were still running could not be "
                             f"told: {unknown}")
             elif stragglers:
                 j.state = "failed"
-                j.detail = (f"exit status {rc}, but processes it started were still running: process group "
-                            "stopped")
+                j.detail = f"exit status {rc}, but processes it started were still running: {stopped}"
             elif rc == 0:
                 j.state, j.detail = "succeeded", "exit status 0"
             elif rc is not None and rc < 0:
