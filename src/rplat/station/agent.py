@@ -41,6 +41,9 @@ EXIT_SYNCED, EXIT_CONFIG, EXIT_BUFFERED, EXIT_REFUSED = 0, 2, 3, 4
 READY = "ready"
 READY_TIMEOUT_S = 60.0  # how long the agent waits for its worker to start (imports, opening the stores)
 STOP_GRACE_S = 10.0  # after a stop: how long the worker gets to end on its own before it is killed
+#: the worker's CPU niceness: lowest priority, so on a station with few cores its hashing and copying wait for the
+#: control loop, never the other way round (on Linux the I/O priority follows it under CFQ and BFQ)
+WORKER_NICE = 19
 
 
 def worker_log(home: str | Path) -> Path:
@@ -176,6 +179,8 @@ def worker_main(argv: list[str] | None = None) -> int:
     ap.add_argument("--interval-s", type=float, required=True)
     ap.add_argument("--wait-s", type=float, required=True)
     a = ap.parse_args(argv)
+    with contextlib.suppress(OSError):  # raising its own niceness is always allowed; a failure leaves it as is
+        os.nice(WORKER_NICE - os.nice(0))
     from rplat.config import Config, ConfigError
     from rplat.platform import Platform
     from rplat.station.buffer import BufferBusy, Outbox, outbox_path

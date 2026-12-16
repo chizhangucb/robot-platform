@@ -6,7 +6,9 @@ from typer.testing import CliRunner
 
 from rplat.cli import build_app
 from rplat.safety import reset_stations
-from rplat.station.agent import WorkerFailed, follow, start_worker
+import os
+
+from rplat.station.agent import WORKER_NICE, WorkerFailed, follow, start_worker
 
 
 @pytest.fixture(autouse=True)
@@ -101,3 +103,13 @@ def test_follow_syncs_while_the_run_goes_on_then_drains():
     # one line per send, one when the server goes away, one when it is back: not one per pass while it is down
     assert said == ["sent 2 records and 1 files (10 bytes), refused 0", f"pass stopped: {down}",
                     "server reachable again", "session over: draining what is left", f"pass stopped: {down}"]
+
+
+def test_the_worker_runs_at_the_lowest_cpu_priority(tmp_path):
+    (tmp_path / "srv").mkdir()
+    (tmp_path / "home").mkdir()
+    w = start_worker(tmp_path / "home", server_yaml(tmp_path), interval_s=0.2, wait_s=0.0)
+    try:
+        assert os.getpriority(os.PRIO_PROCESS, w.proc.pid) == WORKER_NICE > os.getpriority(os.PRIO_PROCESS, 0)
+    finally:
+        assert w.finish(30.0) == 0
