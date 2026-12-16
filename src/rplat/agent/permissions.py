@@ -43,7 +43,12 @@ FILE_VERSION = 1
 
 
 class Refused(PermissionError):
-    """A call the cell will not run, with why. Never an exception the caller can read as a pass."""
+    """A call the cell will not run, with why. Never an exception the caller can read as a pass. ``detail`` is for
+    the server's own log and its owner (a file path, say): never sent to a caller, who may not hold a key at all."""
+
+    def __init__(self, message: str = "", detail: str | None = None):
+        super().__init__(message)
+        self.detail = detail
 
 
 def rank(level: str) -> int:
@@ -101,22 +106,24 @@ class KeyStore:
         try:  # one open file: the checks and the read are of the same file, whatever replaces it meanwhile
             fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         except FileNotFoundError:
-            raise Refused(f"no agent keys at this cell ({self.path} does not exist): issue one with "
-                          "`rplat agent key add`") from None
+            raise Refused("no agent keys at this cell: issue one with `rplat agent key add`",
+                          f"{self.path} does not exist") from None
         except OSError as e:
-            raise Refused(f"cannot read the cell's agent keys: {e.strerror or e}") from None
+            raise Refused(f"cannot read the cell's agent keys: {e.strerror or type(e).__name__}",
+                          f"{self.path}: {e}") from None
         with os.fdopen(fd, "rb") as f:
             return self._read_open(f)
 
     def _read_open(self, f: Any) -> dict[str, Grant]:
         st = os.fstat(f.fileno())
         if not stat.S_ISREG(st.st_mode):
-            raise Refused(f"{self.path} is not a regular file")
+            raise Refused("the cell's agent key file is not a regular file", f"{self.path} is not a regular file")
         if st.st_mode & 0o077:
-            raise Refused(f"{self.path} is readable or writable by others (mode {stat.S_IMODE(st.st_mode):o}): "
-                          "refusing every key until it is 0600")
+            raise Refused("the cell's agent key file is readable or writable by others: refusing every key until "
+                          "it is 0600", f"{self.path} has mode {stat.S_IMODE(st.st_mode):o}")
         if st.st_uid != os.getuid():
-            raise Refused(f"{self.path} is owned by another user")
+            raise Refused("the cell's agent key file is owned by another user", f"{self.path} is owned by uid "
+                          f"{st.st_uid}")
         sig = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
         with self._lock:
             if self._cache is not None and self._cache[0] == sig:
@@ -124,7 +131,7 @@ class KeyStore:
         try:
             raw = json.loads(f.read().decode("utf-8"))
         except (OSError, ValueError) as e:
-            raise Refused(f"the cell's agent keys cannot be read: {type(e).__name__}") from None
+            raise Refused(f"the cell's agent keys cannot be read: {type(e).__name__}", f"{self.path}: {e}") from None
         grants = self._parse(raw)
         with self._lock:
             self._cache = (sig, grants)
@@ -132,19 +139,20 @@ class KeyStore:
 
     def _parse(self, raw: Any) -> dict[str, Grant]:
         if not isinstance(raw, dict) or raw.get("version") != FILE_VERSION or not isinstance(raw.get("keys"), list):
-            raise Refused(f"{self.path} is not a version {FILE_VERSION} key file")
+            raise Refused(f"the cell's agent key file is not a version {FILE_VERSION} key file", str(self.path))
         out: dict[str, Grant] = {}
         for i, k in enumerate(raw["keys"]):
             try:
                 g = Grant(**k)
             except TypeError:
-                raise Refused(f"{self.path}: key entry {i} has the wrong fields") from None
+                raise Refused(f"the cell's agent key file: key entry {i} has the wrong fields", str(self.path)) from None
             ok = (KEY_ID.match(str(g.key_id)) and g.level in LEVELS and isinstance(g.station, str) and g.station
                   and isinstance(g.workspace_id, str) and g.workspace_id and isinstance(g.issued_ns, int)
                   and (g.revoked_ns is None or isinstance(g.revoked_ns, int))
                   and isinstance(g.sha256, str) and re.fullmatch(r"[0-9a-f]{64}", g.sha256))
             if not ok or g.key_id in out:
-                raise Refused(f"{self.path}: key entry {i} is malformed or repeats a key id")
+                raise Refused(f"the cell's agent key file: key entry {i} is malformed or repeats a key id",
+                              str(self.path))
             out[g.key_id] = g
         return out
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import signal
 from pathlib import Path
 
 import typer
@@ -71,6 +72,57 @@ def _planner_choice(cfg, planner: str | None, planner_config: str | None) -> tup
     return name, given
 
 
+def _serve(station: str, planner: str | None, planner_config: str | None, transport: str, host: str, port: int,
+           config: Path | None, workspace: str | None, episode_s: float) -> int | None:
+    """Set the cell up and serve it until the input ends or a stop signal comes. Returns the signal's number, or
+    None when the server ended by itself (stdin closed)."""
+    import anyio
+
+    from rplat import stop_signals
+    from rplat.agent.cell import Cell
+    from rplat.agent.permissions import KeyStore, Refused
+    from rplat.agent.server import TOOL_SERVER_VERSION, CellToolServer, mcp_server
+    from rplat.agent.serving import StopRequest, serve_http, serve_stdio
+    from rplat.station.snapshot import LOCAL_WORKSPACE_ID
+
+    cfg, platform, wiring = _setup(config, station)
+    name, pconf = _planner_choice(cfg, planner, planner_config)
+    ws = workspace or LOCAL_WORKSPACE_ID
+    try:
+        cell = Cell(platform, wiring=wiring, workspace_id=ws, planner=name, planner_config=pconf,
+                    allow_fakes=cfg.allow_fakes, episode_s=episode_s, tool_server_version=TOOL_SERVER_VERSION)
+    except (Refused, ValueError, TypeError) as e:
+        typer.echo(f"cannot serve: {e}", err=True)
+        raise typer.Exit(2) from None
+    core = CellToolServer(cell, KeyStore(platform.home))
+    default_key = os.environ.get("RPLAT_AGENT_KEY") if transport == "stdio" else None
+    srv = mcp_server(core, default_key=default_key)
+    where = f"http://{host}:{port}/mcp" if transport == "http" else "stdio"
+    stop = StopRequest()
+    core.closing = lambda: stop.signum is not None or stop_signals.stopped()
+    platform.event("agent_serve_started", workspace_id=ws, station_id=cell.station_id, transport=transport,
+                   where=where, planner_config_id=cell.planner_record.id, tool_server_version=TOOL_SERVER_VERSION)
+    # stdout is the protocol on stdio: everything for people goes to stderr
+    typer.echo(f"serving cell {station} ({name} planner, {cell.planner_record.id}) on {where}", err=True)
+    ended: BaseException | None = None
+    try:
+        # the stop handler in place on the main thread for the whole serve (runs off it can arm), with the stop
+        # request as each signal's effect, after the latch
+        with stop.installed(), stop_signals.watching():
+            if transport == "http":
+                anyio.run(lambda: serve_http(srv, stop, host=host, port=port))
+            else:
+                anyio.run(lambda: serve_stdio(srv, stop))
+    except BaseException as e:
+        ended = e
+        raise
+    finally:
+        why = stop.name or (f"{type(ended).__name__}: {ended}" if ended is not None else "input ended")
+        platform.event("agent_serve_stopped", workspace_id=ws, station_id=cell.station_id, where=where,
+                       signal=stop.name, reason=why, calls_in_flight=core.in_flight)
+    return stop.signum
+
+
 def register(app: typer.Typer) -> None:
     grp = _group(app)
     keys = typer.Typer(help="The cell's agent keys: issue, list, revoke.", no_args_is_help=True)
@@ -90,12 +142,9 @@ def register(app: typer.Typer) -> None:
               episode_s: float = typer.Option(20.0, "--episode-s", min=0.1, help="Seconds of control per run."),
               ) -> None:
         """Serve STATION's tools to agents over MCP: stdio (the key from RPLAT_AGENT_KEY) or HTTP (a bearer key
-        on each request). Every call is logged; R2 runs only on a simulated station."""
+        on each request). Every call is logged; R2 runs only on a simulated station. Ctrl-C, SIGTERM or SIGHUP
+        latch a run at once, answer it (sealed with its episode end), then stop the server: exit 128 + the signal."""
         from rplat import stop_signals
-        from rplat.agent.cell import Cell
-        from rplat.agent.permissions import KeyStore, Refused
-        from rplat.agent.server import TOOL_SERVER_VERSION, CellToolServer, mcp_server
-        from rplat.station.snapshot import LOCAL_WORKSPACE_ID
 
         if transport not in TRANSPORTS:
             raise typer.BadParameter(f"transport is {' or '.join(TRANSPORTS)}", param_hint="--transport")
@@ -106,34 +155,18 @@ def register(app: typer.Typer) -> None:
         if transport == "http" and not loopback:
             raise typer.BadParameter("the HTTP transport serves on a loopback address only (no TLS is built): "
                                      "put a TLS proxy in front for anything else", param_hint="--host")
-        cfg, platform, wiring = _setup(config, station)
-        name, pconf = _planner_choice(cfg, planner, planner_config)
-        ws = workspace or LOCAL_WORKSPACE_ID
-        try:
-            cell = Cell(platform, wiring=wiring, workspace_id=ws, planner=name, planner_config=pconf,
-                        allow_fakes=cfg.allow_fakes, episode_s=episode_s, tool_server_version=TOOL_SERVER_VERSION)
-        except (Refused, ValueError, TypeError) as e:
-            typer.echo(f"cannot serve: {e}", err=True)
-            raise typer.Exit(2) from None
-        core = CellToolServer(cell, KeyStore(platform.home))
-        default_key = os.environ.get("RPLAT_AGENT_KEY") if transport == "stdio" else None
-        srv = mcp_server(core, default_key=default_key)
-        where = f"http://{host}:{port}/mcp" if transport == "http" else "stdio"
-        platform.event("agent_serve_started", workspace_id=ws, station_id=cell.station_id, transport=transport,
-                       where=where, planner_config_id=cell.planner_record.id,
-                       tool_server_version=TOOL_SERVER_VERSION)
-        # stdout is the protocol on stdio: everything for people goes to stderr
-        typer.echo(f"serving cell {station} ({name} planner, {cell.planner_record.id}) on {where}", err=True)
-        try:
-            with stop_signals.watching():  # held on the main thread for the whole serve: runs off it can arm
-                if transport == "http":
-                    srv.run(transport="streamable-http", host=host, port=port)
-                else:
-                    srv.run(transport="stdio")
-        except KeyboardInterrupt:
-            pass
-        finally:
-            platform.event("agent_serve_stopped", workspace_id=ws, station_id=cell.station_id, where=where)
+        # SIGTERM and SIGHUP end the command like a Ctrl-C while it sets up; while it serves, every stop signal
+        # latches first (the stop scope), then asks the server to stop (``StopRequest``)
+        with stop_signals.as_interrupt():
+            try:
+                stopped_by = _serve(station, planner, planner_config, transport, host, port, config, workspace,
+                                    episode_s)
+            except KeyboardInterrupt as e:
+                typer.echo(f"interrupted ({type(e).__name__}): the server stopped", err=True)
+                raise typer.Exit(stop_signals.exit_code(e)) from None
+        if stopped_by is not None:
+            typer.echo(f"stopped by {signal.Signals(stopped_by).name}", err=True)
+            raise typer.Exit(128 + stopped_by)
 
     @keys.command("add")
     def key_add(ctx: typer.Context,
@@ -178,7 +211,7 @@ def register(app: typer.Typer) -> None:
         try:
             grants = KeyStore(Config.load(create_home=False).home).list()
         except Refused as e:
-            typer.echo(str(e), err=True)
+            typer.echo(f"{e}{f' ({e.detail})' if e.detail else ''}", err=True)  # the owner's own CLI: the path too
             raise typer.Exit(1) from None
         rows = [g.public() for g in grants]
         emit(rows, wants_json(ctx, as_json), "\n".join(
@@ -203,7 +236,8 @@ def register(app: typer.Typer) -> None:
                 platform.event("agent_key_not_revoked", workspace_id=ws, severity="warn", key_id=g.key_id,
                                station=g.station, reason=f"{type(e).__name__}: {e}: the key is still live"))
         except (KeyError, Refused, OSError) as e:
-            typer.echo(str(e).strip("'\""), err=True)
+            detail = getattr(e, "detail", None)
+            typer.echo(str(e).strip("'\"") + (f" ({detail})" if detail else ""), err=True)
             raise typer.Exit(1) from None
         emit(g.public(), wants_json(ctx, as_json), f"key {g.key_id} revoked")
 

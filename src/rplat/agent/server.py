@@ -23,8 +23,12 @@ stdio the key is the one the serving process was started with (``RPLAT_AGENT_KEY
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
+import logging
 import math
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -40,6 +44,14 @@ MAX_ARGS_BYTES = 16_384
 MAX_INSTRUCTION = 2_000
 CHANNEL_EVENT = "agent_call"
 CHANNEL_END_EVENT = "agent_call_end"
+log = logging.getLogger("rplat.agent.server")
+
+
+def _made(run: Any) -> dict[str, Any] | None:
+    """The session and episode a run made, for a call's end row."""
+    if run is None:
+        return None
+    return {"session_id": run.session.session_id, "episode_id": run.episode.episode_id if run.episode else None}
 
 
 @dataclass(frozen=True)
@@ -110,6 +122,10 @@ class CellToolServer:
     def __init__(self, cell: Any, keys: KeyStore, *, clock_ns: Callable[[], int] = time.perf_counter_ns):
         self.cell, self.keys, self.clock_ns = cell, keys, clock_ns
         self.meta = cell.platform.meta
+        self._count = threading.Lock()
+        self.in_flight = 0  # calls started and not yet answered (a serve's stop waits for them)
+        #: True once the serve is stopping (a stop signal came): every call from then on is refused, logged
+        self.closing: Callable[[], bool] = lambda: False
 
     def tools(self) -> list[dict[str, Any]]:
         return [{"name": t.name, "level": t.level, "description": t.description,
@@ -126,17 +142,31 @@ class CellToolServer:
 
     # ---- one call ----
 
-    def call(self, key: Any, tool: Any, args: Any = None, *, channel: str = "direct") -> dict[str, Any]:
+    def call(self, key: Any, tool: Any, args: Any = None, *, channel: str = "direct",
+             refused: str | None = None) -> dict[str, Any]:
         """Run one tool call for ``key``: logged, checked, then run. Returns the tool's result with the call id;
-        raises ``CallRefused`` (the reason, the call id) for a call that was refused or failed."""
+        raises ``CallRefused`` (the reason, the call id) for a call that was refused or failed. ``refused``: the
+        transport already refused it (its reason, used when no check here names one first): logged, never run.
+        A call that got its ``agent_call`` row gets its ``agent_call_end`` row on every path, an interrupt (Ctrl-C,
+        a stopped session) included: logged as interrupted, naming the session it made, then raised."""
+        with self._count:
+            self.in_flight += 1
+        try:
+            return self._call(key, tool, args, channel, refused)
+        finally:
+            with self._count:
+                self.in_flight -= 1
+
+    def _call(self, key: Any, tool: Any, args: Any, channel: str, refused: str | None) -> dict[str, Any]:
         t0 = self.clock_ns()
         call_id = f"call_{uuid.uuid4().hex[:16]}"
         grant: Grant | None = None
         why: str | None = None
+        detail: str | None = None
         try:
             grant = self.keys.check(key)
         except Refused as e:
-            why = str(e)
+            why, detail = str(e), e.detail
         try:
             args_text = _jsonable(args if args is not None else {})
             logged_args: Any = json.loads(args_text)
@@ -153,39 +183,56 @@ class CellToolServer:
         except Exception as e:  # noqa: BLE001 - nothing runs unlogged
             raise CallRefused(f"the call could not be logged, so it was not run: {type(e).__name__}: {e}",
                               None) from None
+        if detail is not None:
+            log.warning("agent call %s refused: %s (%s)", call_id, why, detail)
         result: dict[str, Any] | None = None
         try:
             if why is not None:
                 raise Refused(why)
+            if self.closing():
+                raise Refused("the cell tool server is stopping (a stop signal came): it takes no new call")
             spec = TOOLS.get(tool) if isinstance(tool, str) else None
             if spec is None:
-                raise Refused(f"no tool {name!r} at this cell (tool server v{TOOL_SERVER_VERSION}); tools: "
+                raise Refused(f"no tool {name[:200]!r} at this cell (tool server v{TOOL_SERVER_VERSION}); tools: "
                               f"{', '.join(TOOLS)}")
             assert grant is not None
-            if grant.workspace_id != self.cell.workspace_id or grant.station != self.cell.wiring.station:
+            if grant.workspace_id != self.cell.workspace_id:
+                raise Refused(f"key {grant.key_id} is for workspace {grant.workspace_id!r}, not this cell's "
+                              f"({self.cell.workspace_id!r})")
+            if grant.station != self.cell.wiring.station:
                 raise Refused(f"key {grant.key_id} is for station {grant.station!r}, not this cell "
                               f"({self.cell.wiring.station!r})")
             if not allows(grant.level, spec.level):
                 raise Refused(f"{spec.name} needs level {spec.level}; key {grant.key_id} has {grant.level}")
             checked = _check_args(spec, args)
+            if refused is not None:
+                raise Refused(refused)
             result = getattr(self, f"_do_{spec.name}")(grant, **checked)
         except Exception as e:  # noqa: BLE001 - every failure is an answered, logged refusal
-            refused = isinstance(e, Refused)
-            reason = str(e) if refused or isinstance(e, ValueError) else f"{type(e).__name__}: {e}"
-            run = getattr(e, "run", None)  # a run that happened, even if recording its result failed
-            made = None if run is None else {"session_id": run.session.session_id,
-                                             "episode_id": run.episode.episode_id if run.episode else None}
-            self._end(call_id, name, t0, "refused" if refused else "failed", reason, made)
+            is_refusal = isinstance(e, Refused)
+            reason = str(e) if is_refusal or isinstance(e, ValueError) else f"{type(e).__name__}: {e}"
+            made = _made(getattr(e, "run", None))  # a run that happened, even if recording its result failed
+            self._end(call_id, name, t0, "refused" if is_refusal else "failed", reason, made, detail)
             raise CallRefused(reason + (f" (session {made['session_id']}, episode {made['episode_id']})"
                                         if made else ""), call_id) from None
+        except BaseException as e:  # Ctrl-C, a stopped session: the end row first, then the interrupt goes on
+            res = getattr(e, "result", None)  # SessionInterrupted carries the session it sealed
+            made = None if res is None else {"session_id": getattr(res, "session_id", None),
+                                             "episode_id": next((r.episode_id for r in getattr(res, "episodes", ())
+                                                                 if getattr(r, "episode_id", None)), None)}
+            with contextlib.suppress(Exception):  # an end row that cannot be written must not swallow the stop
+                self._end(call_id, name, t0, "interrupted", f"{type(e).__name__}: {e}".rstrip(": "), made)
+            raise
         self._end(call_id, name, t0, "ok", None, result)
         return {"call_id": call_id, **result}
 
     def _end(self, call_id: str, tool: str, t0: int, outcome: str, reason: str | None,
-             result: dict[str, Any] | None) -> None:
+             result: dict[str, Any] | None, detail: str | None = None) -> None:
         ms = (self.clock_ns() - t0) / 1e6
         data = {"call_id": call_id, "tool": tool[:200], "outcome": outcome, "reason": reason,
                 "duration_ms": round(ms, 3) if math.isfinite(ms) else None}
+        if detail is not None:  # the operator's log, never the caller's answer
+            data["detail"] = detail
         if result is not None:
             data.update({k: result[k] for k in ("session_id", "episode_id", "completed", "outcome_of_episode")
                          if k in result})
@@ -226,6 +273,72 @@ class CellToolServer:
 # ---------------------------------------------------------------- MCP
 
 
+#: the raw ``tools/call`` request a call came in as, for the tool wrapper on its worker thread (``_CallLog``)
+_RAW: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("rplat_agent_raw_call", default=None)
+
+
+def _key_of(request: Any, default_key: str | None) -> str | None:
+    """The key a request brings: the ``Authorization: Bearer`` header over HTTP, else the serve's own key."""
+    headers = getattr(request, "headers", None)
+    if headers is not None:
+        auth = headers.get("authorization") or ""
+        scheme, _, token = auth.partition(" ")
+        return token.strip() if scheme.lower() == "bearer" and token.strip() else None
+    return default_key
+
+
+class _CallLog:
+    """MCP middleware: every ``tools/call`` is logged, the ones the MCP layer refuses before a tool runs included
+    (an unknown or renamed tool, args that are not an object, a wrong type). It runs before the MCP layer checks
+    anything and hands the tool the raw arguments, so the core checks them itself (an unknown key is refused,
+    never dropped). A call the MCP layer answers without reaching the tool is logged after, with its reason."""
+
+    def __init__(self, core: CellToolServer, default_key: str | None):
+        self.core, self.default_key = core, default_key
+
+    async def __call__(self, ctx: Any, call_next: Any) -> Any:
+        if ctx.method != "tools/call" or ctx.request_id is None:
+            return await call_next(ctx)
+        params = ctx.params
+        raw = {"name": params.get("name") if isinstance(params, Mapping) else None,
+               "arguments": params.get("arguments") if isinstance(params, Mapping) else params,
+               "logged": False}
+        token = _RAW.set(raw)
+        try:
+            try:
+                out = await call_next(ctx)
+            except BaseException as e:
+                if not raw["logged"]:
+                    why = getattr(getattr(e, "error", None), "message", None) or type(e).__name__
+                    await self._refused(ctx, raw, f"the MCP layer refused the request: {why}")
+                raise
+            if not raw["logged"]:
+                text = " ".join(c.get("text", "") for c in out.get("content", ()) if isinstance(c, Mapping)) \
+                    if isinstance(out, Mapping) else ""
+                got = await self._refused(ctx, raw, f"the MCP layer answered without running it: {text or 'no reason'}")
+                if got is not None and isinstance(out, Mapping):  # the caller reads the logged reason and call id
+                    out = {**out, "content": [{"type": "text", "text": f"refused ({got.call_id}): {got.reason}"}]}
+            return out
+        finally:
+            _RAW.reset(token)
+
+    async def _refused(self, ctx: Any, raw: dict[str, Any], why: str) -> CallRefused | None:
+        """Log a call the MCP layer refused: its start row and its end row, with the most precise reason (the
+        core's own checks first, then the MCP layer's). Returns the refusal (None if, against every check, it
+        would have run: it never runs here)."""
+        import anyio
+
+        def log_it() -> CallRefused | None:
+            try:
+                self.core.call(_key_of(ctx.request, self.default_key), raw["name"], raw["arguments"],
+                               channel="mcp", refused=why)
+            except CallRefused as e:
+                return e
+            return None
+
+        return await anyio.to_thread.run_sync(log_it)
+
+
 def mcp_server(core: CellToolServer, *, default_key: str | None = None) -> Any:
     """The core behind an MCP server. ``default_key`` is the key of a single-client transport (stdio, in process);
     leave it None over HTTP, where each request brings its own key."""
@@ -234,19 +347,15 @@ def mcp_server(core: CellToolServer, *, default_key: str | None = None) -> Any:
 
     srv = MCPServer(name=f"rplat-cell-{core.cell.wiring.station}", version=TOOL_SERVER_VERSION,
                     instructions="rplat cell tools. Each tool states the level (R0 observe, R1 plan, R2 act) its "
-                                 "key needs; every call is logged.")
-
-    def key_of(ctx: Context) -> str | None:
-        headers = ctx.headers
-        if headers is not None:
-            auth = headers.get("authorization") or ""
-            scheme, _, token = auth.partition(" ")
-            return token.strip() if scheme.lower() == "bearer" and token.strip() else None
-        return default_key
+                                 "key needs; every call is logged.", middleware=[_CallLog(core, default_key)])
 
     def call(ctx: Context, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        raw = _RAW.get()
+        if raw is not None:  # the call as it came, not as the MCP layer read it: unknown keys are refused here
+            raw["logged"] = True
+            args = raw["arguments"]
         try:
-            return core.call(key_of(ctx), tool, args, channel="mcp")
+            return core.call(_key_of(ctx.request_context.request, default_key), tool, args, channel="mcp")
         except CallRefused as e:
             raise ToolError(f"refused{f' ({e.call_id})' if e.call_id else ''}: {e.reason}") from None
 

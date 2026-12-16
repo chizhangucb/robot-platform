@@ -7,8 +7,9 @@ A plan that fails any check is refused whole (``PlanRefused``); nothing is trimm
 Running a plan is one recorded session of one episode on the simulated station, through the same parts as
 ``rplat run``: the station check, System 0 for every command, the session file, the index. The control loop drives a
 ``PlanDriver`` where a policy would sit: each call it steps the running skill, starts the next when one finishes,
-and holds the last commanded pose once the plan is done or a skill ends not ok (the rest of the plan is skipped,
-never run past a failure). Frames are recorded with control source ``planner``; the episode and the ``planner_load``
+and once the plan is done, or a skill ends not ok or fails, holds at the last command System 0 let through (the
+rest of the plan is skipped, never run past a failure). Never at a row a skill proposed: only some rows of each
+chunk run, so a proposed row can be ahead of the arm. Frames are recorded with control source ``planner``; the episode and the ``planner_load``
 event name the planner config, and no checkpoint (ADR 0011). The outcome is the station's own judgement (the sim's
 success signal), never the planner's. What each skill did is returned and recorded as an ``agent_plan_result``
 event.
@@ -123,7 +124,7 @@ def check_plan(steps: Any, make_skills: Callable[[], Any]) -> list[dict[str, Any
 class StepResult:
     skill: str
     args: dict[str, Any]
-    state: str = "not run"  # not run, running, ok, not ok, failed
+    state: str = "not run"  # not run, running, ok, not ok, failed, stopped (the run ended while it ran)
     steps: int = 0
     error: str | None = None
 
@@ -138,8 +139,13 @@ class PlanDriver:
 
     CAPABILITIES = frozenset({"chunks"})
 
-    def __init__(self, skills: Any, plan: Sequence[Mapping[str, Any]], *, horizon: int, dt: float):
+    def __init__(self, skills: Any, plan: Sequence[Mapping[str, Any]], *, horizon: int, dt: float,
+                 applied: Callable[[], Mapping[str, float] | None] | None = None):
         self.skills, self.horizon, self.dt = skills, horizon, dt
+        #: the last command System 0 let through, by joint name (``ControlLoop.applied``): where the plan holds once
+        #: it ends. Only some rows of each chunk run (``steps_per_call`` of ``horizon``), so a row the driver proposed
+        #: is never a hold target: holding at one moves the arm on after the plan has stopped
+        self.applied = applied
         self.plan = [dict(s) for s in plan]
         if not self.plan:
             raise PlanRefused("the plan has no steps")
@@ -166,7 +172,7 @@ class PlanDriver:
     def reset(self) -> None:
         with self._lock:
             self.results = [StepResult(s["skill"], dict(s["args"])) for s in self.plan]
-            self._i, self._started, self._last_row = 0, False, None
+            self._i, self._started = 0, False
 
     @property
     def finished(self) -> bool:
@@ -174,14 +180,25 @@ class PlanDriver:
         return all(r.state == "ok" for r in self.results)
 
     def _hold(self, inp: Any):
+        """Every row at the last applied command (what System 0 last let through), so nothing moves once the plan
+        has ended. With no applied command to read (nothing sent yet, or a driver run outside a loop) it holds where
+        the arm reads. A command that does not name every column, or a value that is not finite, raises: the loop
+        then holds through System 0 (``PolicyError``), never at a guess."""
         from rplat.schema import ActionChunk
 
         names = self._act.names
-        row = self._last_row
-        if row is None:  # nothing commanded yet: hold where the arm reads
+        got = self.applied() if self.applied is not None else None
+        if got is not None:
+            missing = [n for n in names if n not in got]
+            if missing:
+                raise RuntimeError(f"the last applied command names no {missing}: no hold target")
+            row = tuple(float(got[n]) for n in names)
+        else:
             key = next(p.key for p in self._obs if p.kind == "joint_state")
             row = tuple(float(x) for x in inp.observations[key])
-        return ActionChunk(names=names, horizon=self.horizon, dt=self.dt, data=tuple(row) * self.horizon)
+        if len(row) != len(names) or not all(math.isfinite(x) for x in row):
+            raise RuntimeError("the hold target is not one finite value per column")
+        return ActionChunk(names=names, horizon=self.horizon, dt=self.dt, data=row * self.horizon)
 
     def _fit(self, chunk: Any):
         """The skill's chunk in the shape the station runs: its names and dt, ``horizon`` rows (a shorter chunk is
@@ -196,7 +213,6 @@ class PlanDriver:
         rows += [rows[-1]] * (self.horizon - len(rows))
         if not all(math.isfinite(x) for r in rows for x in r):
             raise RuntimeError("a skill returned a value that is not finite")
-        self._last_row = rows[-1]
         return ActionChunk(names=chunk.names, horizon=self.horizon, dt=self.dt,
                            data=tuple(x for r in rows for x in r))
 
@@ -377,6 +393,7 @@ def run_plan_session(platform: Any, wiring: Any, *, plan: Sequence[Mapping[str, 
                              control_source="planner",
                              record_checkpoint=False, planner_config_id=planner_config.id)
         holder["loop"] = loop
+        driver.applied = loop.applied  # the plan holds at what System 0 last let through, never a proposed row
         start = [x for r, x in zip(limits.joint_order, loop.start_pose.pose) if r.startswith(f"{role}/")]
         ic = initial_condition if initial_condition is not None else InitialCondition(seed=seed,
                                                                                      arm_start={role: start})
@@ -398,6 +415,9 @@ def run_plan_session(platform: Any, wiring: Any, *, plan: Sequence[Mapping[str, 
         interrupt = e
         out.stopped = f"interrupted: {type(e).__name__}: {e}".rstrip(": ")
     finally:
+        last = loop.last_episode
+        if not out.episodes and last is not None and last.episode_id is not None:
+            out.episodes.append(last)  # an episode the stop ended is still the session's: the run names it
         ended = L.end_session(loop, writer, path, [("closing the simulator failed", sim.close)])
     interrupt = interrupt or ended.interrupt
     if ended.problems:
@@ -406,6 +426,9 @@ def run_plan_session(platform: Any, wiring: Any, *, plan: Sequence[Mapping[str, 
     if closed is not None and (closed.record_failure is not None or closed.abandoned):
         out.stopped = out.stopped or f"recording failed: {closed.record_failure}; abandoned calls {closed.abandoned}"
     out.file_state = L.FILE_NOT_INDEXED if ended.indexable else L.FILE_FAILED if ended.failed else L.FILE_UNSEALED
+    for r in driver.results:  # a skill the run's end cut short never reads as still running
+        if r.state == "running":
+            r.state, r.error = "stopped", out.stopped or f"the episode ended ({ended_reason(out)}) while it ran"
     run = PlanRun(out, planner_config.id, driver.plan, list(driver.results))
     try:
         if ended.indexable:
@@ -427,6 +450,12 @@ def run_plan_session(platform: Any, wiring: Any, *, plan: Sequence[Mapping[str, 
     if interrupt is not None:
         L.raise_interrupt(interrupt, out)
     return run
+
+
+def ended_reason(out: Any) -> str:
+    """Why a run's episode ended, from its result: its end reason, else unknown."""
+    ep = out.episodes[0] if out.episodes else None
+    return getattr(ep, "end_reason", None) or "unknown"
 
 
 class Cell:

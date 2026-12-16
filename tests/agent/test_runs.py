@@ -57,3 +57,36 @@ def test_control_loop_takes_a_planner_only_with_its_config_and_no_checkpoint():
         with pytest.raises(ValueError, match="planner"):
             ControlLoop(robot=None, system0=None, policy=None, writer=None, profile={}, settings=None, clock=None,
                         checkpoint=None, **kw)
+
+
+def test_a_skill_that_fails_mid_chunk_moves_the_arm_no_further(cell, monkeypatch):
+    """C06 round 1 blocker: a skill raised after its first chunk and the plan held at that chunk's last proposed row,
+    which the arm had not reached (5 of 10 rows run): the next command moved wrist_flex another 0.123 rad. Every
+    command System 0 lets through after the failure must equal the last one it let through before it."""
+    import numpy as np
+
+    from rplat.adapters.skills.scripted import ScriptedSkills
+    from rplat.safety import System0
+
+    orig_step, orig_cmd = ScriptedSkills.step, System0.command
+    state: dict = {"failed": False, "before": None, "after": []}
+
+    def step(self, inp):
+        if self._run is not None and self._run[3] >= 1:
+            state["failed"] = True
+            raise RuntimeError("injected skill failure after its first chunk")
+        return orig_step(self, inp)
+
+    def command(self, target, **kw):
+        out = orig_cmd(self, target, **kw)
+        (state["after"].append if state["failed"] else lambda a: state.__setitem__("before", a))(
+            np.array(out.applied))
+        return out
+
+    monkeypatch.setattr(ScriptedSkills, "step", step)
+    monkeypatch.setattr(System0, "command", command)
+    run = cell.run([{"skill": "sweep", "args": {}}], instruction="sweep")
+    assert run.steps[0].state == "failed" and run.steps[0].steps == 1
+    assert state["after"], "the episode sent nothing after the failure"
+    moved = max(float(np.max(np.abs(a - state["before"]))) for a in state["after"])
+    assert moved == 0.0, f"the arm was commanded {moved} rad from where System 0 last held it"

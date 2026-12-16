@@ -35,6 +35,8 @@ class StopLatch:
         self.listener_errors: list[str] = []
         self._clear_lock = threading.Lock()
         self._claims: list[object] = []  # who set it since the last clear: the first one tells the listeners
+        #: the call that tells the listeners of the latest set, until it has run (``_tell_now``)
+        self._pending: _Tell | None = None
 
     @property
     def is_set(self) -> bool:
@@ -88,7 +90,16 @@ class StopLatch:
                 e.update(detail())
             except Exception as err:  # noqa: BLE001 (a stop never fails because its detail did)
                 self.listener_errors.append(f"latch detail: {type(err).__name__}: {err}")
-        return lambda: self._emit(e)
+        tell = self._pending = _Tell(self._emit, e)
+        return tell
+
+    def _tell_now(self) -> None:
+        """Tell the listeners of the latest set now, on this thread, if no one has yet; if another thread is telling
+        them, wait until it is done. For code that must find the ``stop_latch_set`` event recorded before it goes on
+        (a session about to be sealed, on a thread no stop signal's follow-ups reach). Never raises."""
+        tell = self._pending
+        if tell is not None:
+            tell()
 
     def clear(self, by: Identity) -> None:
         """A person clears the latch. Motion still needs a new start through the motion gate afterwards."""
@@ -102,3 +113,22 @@ class StopLatch:
             self._set = False
             self._claims = []  # a set that lands between these two finds the old list: latched, no event (safe)
         self._emit({"type": "stop_latch_cleared", "reason": reason, "by": by.subject, "t_ns": self._clock_ns()})
+
+
+class _Tell:
+    """Tells the listeners of one set, once, whichever thread runs it first: the stop signal's follow-ups on the
+    main thread, or the thread that ends the session (``StopLatch._tell_now``). A second caller waits until the first
+    is done, so it returns only once the event has been told. Re-entrant: a listener that runs it again on the same
+    thread returns at once."""
+
+    def __init__(self, emit: Callable[[dict[str, Any]], None], e: dict[str, Any]):
+        self._emit, self._e = emit, e
+        self._lock = threading.RLock()
+        self.started = False
+
+    def __call__(self) -> None:
+        with self._lock:
+            if self.started:
+                return
+            self.started = True
+            self._emit(self._e)

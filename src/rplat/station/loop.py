@@ -49,7 +49,10 @@ first: the stop handler is in place for the whole episode (``rplat.stop_signals.
 arms until after it disarms, and sets the latch as its first step, with no I/O and no lock, from a stop thread that
 never waits for this one (a chunk write, a lock wait). Only then does anything else run (the interrupt, a failure
 record). The stop event names the arm write in flight at the latch, if any, with its control step (ADR 0007).
-Only the main thread can put the handler in place: an episode off it arms only while a main thread scope has
+The stop event is recorded before the episode ends and before the file is marked whole,
+on whatever thread runs the episode: a stop thread's latch leaves telling the listeners to the main thread, which a
+server may keep idle in its event loop, so an episode off it records the event itself. A file whose latch was set
+while the loop ran is never marked whole without that event. Only the main thread can put the handler in place: an episode off it arms only while a main thread scope has
 (``stop_signals.stop_path``), else it refuses (``NoStopPath``) before System 0 starts, and holds before its first
 write if System 0 armed with no handler in place (the scope ended between the check and the start). That scope
 cannot end under it: its end latches every System 0 armed under it before the handler goes back.
@@ -509,6 +512,12 @@ class ControlLoop:
         #: System 0 events the loop could not record as they were (a write in flight System 0 could not decide, an
         #: exception recording one): ``mark_whole`` names them as a problem, never marks the file whole
         self._event_problems: list[str] = []
+        #: the latest episode this loop began (its id once the episode opened in the file), whatever ended it
+        self.last_episode: EpisodeResult | None = None
+        #: System 0 event types recorded in this file, and whether its latch was set before this loop began: a latch
+        #: set while this loop ran must have its ``stop_latch`` event in the file before it may say it is whole
+        self._s0_recorded: set[str] = set()
+        self._latched_before = bool(getattr(getattr(system0, "latch", None), "is_set", False))
 
     @staticmethod
     def _verify(policy: Any, ex: Any) -> None:
@@ -523,6 +532,13 @@ class ControlLoop:
                             "call runs: it needs steps_per_call + 1 rows")
         if problems:
             raise LoadRefused("; ".join(problems))
+
+    def applied(self) -> dict[str, float] | None:
+        """The last command System 0 let through, by joint name (``joint_order``), or None before the first. Read
+        from any thread: one reference read of an array the control thread replaces whole, never changes in place.
+        A plan driver holds here when its plan ends (C06): never at a row it proposed that never ran."""
+        a = self._applied
+        return None if a is None else {n: float(x) for n, x in zip(self.order, a)}
 
     # ------------------------------------------------------------ time and records
 
@@ -549,8 +565,34 @@ class ControlLoop:
             t = e.get("t_ns")
             name = {"stop_latch_set": "stop_latch"}.get(e.get("type", ""), e.get("type", "system0"))
             self.w.event(name, d, t_ns=(t + self.clock.offset_ns) if isinstance(t, int) else self._now())
+            self._s0_recorded.add(str(e.get("type")))
         except Exception as err:  # noqa: BLE001 (a closed file must not turn a stop into a crash; listed instead)
             self._event_problems.append(f"{e.get('type')}: not recorded: {type(err).__name__}: {err}")
+
+    def _tell_stop(self) -> None:
+        """System 0's ``stop_latch`` event into the file now, on this thread, if its latch is set and no one has
+        recorded the event yet. A stop signal sets the latch from the stop thread and leaves telling the listeners
+        to the main thread; an episode off it (an agent's run on a server's worker thread) cannot wait for that
+        thread, which may be idle in an event loop or under another library's handlers: the stop would land after
+        the file was sealed. Run before the episode ends and before the file is marked whole. Never raises."""
+        latch = getattr(self.s0, "latch", None)
+        tell = getattr(latch, "_tell_now", None)
+        if tell is None or not getattr(latch, "is_set", False):
+            return
+        try:
+            tell()
+        except Exception as err:  # noqa: BLE001 (listed: the file is then never marked whole)
+            self._event_problems.append(f"stop_latch_set: not recorded: {type(err).__name__}: {err}")
+
+    def _stop_unrecorded(self) -> str | None:
+        """Why the file lacks the stop event of a latch set while this loop ran, or None. Checked only where System
+        0's events reach this loop (it recorded the motion start)."""
+        latch = getattr(self.s0, "latch", None)
+        if latch is None or self._latched_before or not getattr(latch, "is_set", False):
+            return None
+        if "motion_started" not in self._s0_recorded or "stop_latch_set" in self._s0_recorded:
+            return None
+        return f"the stop latch was set ({latch.reason}) but its stop_latch event is not in the file"
 
     def setup(self) -> None:
         """Streams, the clock offset and the policy load. Warm-up runs before every episode (``run_episode``)."""
@@ -807,6 +849,7 @@ class ControlLoop:
         index = self._episodes
         self._episodes += 1
         result = EpisodeResult(None, index, "aborted")
+        self.last_episode = result  # named by a caller whose run a stop or a fault ended (no result returned)
         self._flush_calls()  # replies of the episode before: recorded before the reset drops them
         try:
             if st.warm_up:
@@ -942,6 +985,7 @@ class ControlLoop:
                 self.s0.hold(f"abnormal exit: {type(e).__name__}: {e}")
             raise
         finally:
+            self._tell_stop()  # the stop event before the episode ends, whichever thread runs it (off main: here)
             try:
                 self.s0.stop()  # nothing to do when it never armed
             finally:
@@ -1061,6 +1105,10 @@ class ControlLoop:
         if gap is not None:  # applied means recorded, or the file says so: a named problem, never whole
             self.w.problem("applied_unrecorded", gap)
             return False
+        self._tell_stop()  # a latch set after the episode ended: its event lands now, before the marker
+        lost = self._stop_unrecorded()
+        if lost is not None:
+            self._event_problems.append(lost)
         if self._event_problems:  # a System 0 event the file does not hold as it was: named, never whole
             self.w.problem("stop_event", "; ".join(self._event_problems))
             return False

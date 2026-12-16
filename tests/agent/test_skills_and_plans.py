@@ -217,3 +217,65 @@ def test_driver_holds_and_fails_the_plan_on_a_skill_step_with_no_chunk():
     d = driver([{"skill": "there", "args": {}}], skills=NoChunk())
     c = d.infer(obs([0.1, 0.2]))
     assert c.row(0) == (0.1, 0.2) and d.results[0].state == "failed" and not d.finished
+
+
+# ---- where the plan holds (C06 round 1): at what System 0 last let through, never a proposed row
+
+
+def test_driver_holds_at_the_last_applied_command_not_its_last_proposed_row():
+    """Only some rows of a chunk run. A skill that ends not ok after five of ten rows ran holds at the fifth row
+    (the last one applied), never at the tenth it proposed: holding there moved the arm on after the failure."""
+    from rplat.agent.cell import PlanDriver
+
+    sk = slots.create("skills", "scripted", joints=("a",), home=[0], horizon=10, dt=0.05, speed=1, max_steps=1,
+                      paths={"reach": {"waypoints": [[1.0]]}})
+    applied: dict[str, float] = {}
+    d = PlanDriver(sk, [{"skill": "reach", "args": {}}], horizon=10, dt=0.05, applied=lambda: dict(applied) or None)
+    first = d.infer(obs([0.0]))
+    applied["follower/a"] = first.row(4)[0]  # rows 0 to 4 ran, then the loop asked again
+    held = d.infer(obs(first.row(4)))
+    assert d.results[0].state == "not ok"
+    assert first.row(9) != first.row(4)
+    assert all(held.row(i) == first.row(4) for i in range(held.horizon))
+
+
+def test_driver_holds_at_the_last_applied_command_when_a_skill_raises():
+    from rplat.agent.cell import PlanDriver
+
+    class Raises:
+        def __init__(self):
+            self.inner, self.n = scripted(), 0
+
+        def observation_spec(self, s):
+            return self.inner.observation_spec(s)
+
+        def action_spec(self, s):
+            return self.inner.action_spec(s)
+
+        def start(self, s, a):
+            self.inner.start(s, a)
+
+        def step(self, inp):
+            self.n += 1
+            if self.n > 1:
+                raise RuntimeError("skill fault")
+            return self.inner.step(inp)
+
+    d = PlanDriver(Raises(), [{"skill": "there", "args": {}}], horizon=6, dt=0.05,
+                   applied=lambda: {"follower/a": 0.11, "follower/b": 0.02})
+    d.infer(obs([0, 0]))
+    held = d.infer(obs([0.3, 0.3]))  # the reading is not the hold target either: the applied command is
+    assert d.results[0].state == "failed"
+    assert all(held.row(i) == (0.11, 0.02) for i in range(held.horizon))
+
+
+@pytest.mark.parametrize("applied, why", [({"follower/a": 0.1}, "names no"),
+                                          ({"follower/a": 0.1, "follower/b": math.nan}, "finite")])
+def test_driver_refuses_to_hold_at_an_applied_command_it_cannot_read(applied, why):
+    from rplat.agent.cell import PlanDriver
+
+    d = PlanDriver(scripted(max_steps=1), [{"skill": "there", "args": {}}], horizon=6, dt=0.05,
+                   applied=lambda: applied)
+    d.infer(obs([0, 0]))
+    with pytest.raises(RuntimeError, match=why):  # the loop holds through System 0 (PolicyError), never guesses
+        d.infer(obs([0, 0]))

@@ -289,3 +289,100 @@ def test_a_run_whose_result_cannot_be_recorded_still_names_its_session(server, i
     assert end.data["outcome"] == "failed" and "disk full" in e.reason
     assert end.data["session_id"] and end.data["episode_id"] and end.data["session_id"] in e.reason
     assert platform.meta.get(Episode, end.data["episode_id"])
+
+
+# ---- round 1: every call logged, the MCP layer's refusals included; no path to callers; interrupts end their rows
+
+
+def _mcp_calls(server, key, calls):
+    """Each (tool, args) over the in-process MCP client; the answers, in order."""
+    from mcp import Client
+
+    from rplat.agent.server import mcp_server
+
+    out = []
+
+    async def go():
+        async with Client(mcp_server(server, default_key=key)) as c:
+            for tool, args in calls:
+                out.append(await c.call_tool(tool, args))
+
+    anyio.run(go)
+    return out
+
+
+@pytest.mark.parametrize("tool, args, why", [
+    ("run_task_v2", {"instruction": "sweep"}, "no tool 'run_task_v2'"),
+    ("plan_task_v1", {}, "instruction is required"),
+    ("plan_task_v1", {"instruction": 5}, "must be a non-empty str"),
+    ("run_skill_v1", {"skill": "home", "args": [1]}, "args must be a non-empty dict"),
+    ("plan_task_v1", {"instruction": "sweep", "plan": [{"skill": "home"}]}, "unknown args ['plan']"),
+    ("cell_status_v1", {"level": "R2"}, "unknown args ['level']"),
+])
+def test_calls_the_mcp_layer_would_refuse_or_trim_are_logged_and_refused_by_name(server, issue, call_log, tool,
+                                                                                 args, why):
+    [ans] = _mcp_calls(server, issue("R2"), [(tool, args)])
+    assert ans.is_error and why in ans.content[0].text
+    rows = call_log()
+    starts = [e for e in rows if e.type == "agent_call"]
+    ends = [e for e in rows if e.type == "agent_call_end"]
+    assert len(starts) == 1 and len(ends) == 1 and starts[0].data["call_id"] == ends[0].data["call_id"]
+    assert starts[0].data["tool"] == tool and starts[0].data["channel"] == "mcp"
+    assert starts[0].model_dump(mode="json")["data"]["args"] == args  # as it came, nothing trimmed
+    assert ends[0].data["outcome"] == "refused" and why in ends[0].data["reason"]
+    assert starts[0].data["call_id"] in ans.content[0].text  # the caller can name the logged call
+
+
+def test_an_extra_arg_never_reaches_a_tool_that_would_have_run(server, issue, monkeypatch):
+    ran = []
+    monkeypatch.setattr(type(server.cell), "plan", lambda self, instruction: ran.append(instruction) or {})
+    [ans] = _mcp_calls(server, issue("R2"), [("plan_task_v1", {"instruction": "sweep", "x": 1})])
+    assert ans.is_error and not ran
+
+
+def test_a_refusal_names_no_file_path_to_the_caller(server, issue, keys, call_log):
+    k = issue("R0")
+    os.chmod(keys.path, 0o644)
+    e = refused(server, k, "cell_status_v1")
+    assert str(keys.path) not in e.reason and str(keys.path.parent) not in e.reason
+    assert "readable or writable by others" in e.reason
+    end = call_log(e.call_id)[-1]
+    assert str(keys.path) in end.data["detail"] and str(keys.path) not in end.data["reason"]  # the operator's log
+    keys.path.unlink()
+    e = refused(server, k, "cell_status_v1")
+    assert "no agent keys" in e.reason and str(keys.path) not in e.reason
+
+
+def test_a_key_for_another_workspace_is_refused_naming_the_workspace(server, keys):
+    k = keys.issue(level="R2", station="sim6", workspace_id="wsp_other")[1]
+    e = refused(server, k, "cell_status_v1")
+    assert "workspace 'wsp_other'" in e.reason and LOCAL_WORKSPACE_ID in e.reason and "station" not in e.reason
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, "session"])
+def test_an_interrupted_call_still_gets_its_end_row(server, issue, call_log, monkeypatch, interrupt):
+    """Round 1 (Grok, Codex): an interrupt on the tool's thread left a start row with no end row."""
+    from types import SimpleNamespace
+
+    from rplat.station.loop import SessionInterrupted
+
+    if interrupt == "session":
+        exc: BaseException = SessionInterrupted(SimpleNamespace(
+            session_id="ses_x", path="p", file_state="sealed and indexed",
+            episodes=[SimpleNamespace(episode_id="epi_y")]))
+    else:
+        exc = KeyboardInterrupt()
+
+    def boom(self, *a, **kw):
+        raise exc
+
+    monkeypatch.setattr(type(server.cell), "run", boom)
+    with pytest.raises(KeyboardInterrupt):
+        server.call(issue("R2"), "run_skill_v1", {"skill": "home"})
+    rows = call_log()
+    assert [e.type for e in rows] == ["agent_call", "agent_call_end"]
+    end = rows[-1].data
+    assert end["outcome"] == "interrupted" and type(exc).__name__ in end["reason"]
+    if interrupt == "session":
+        assert end["session_id"] == "ses_x" and end["episode_id"] == "epi_y"
+    assert server.in_flight == 0
