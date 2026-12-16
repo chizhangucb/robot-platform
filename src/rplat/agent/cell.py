@@ -42,6 +42,15 @@ class PlanRefused(ValueError):
     """A plan that will not run, with why."""
 
 
+class RunRecordFailed(RuntimeError):
+    """A run that ended (its session sealed, maybe indexed) whose result could not all be recorded after. Carries
+    the run, so the caller still names the session and episode it made."""
+
+    def __init__(self, message: str, run: "PlanRun"):
+        super().__init__(message)
+        self.run = run
+
+
 class CellBusy(Refused):
     """Another plan is running on this cell."""
 
@@ -412,7 +421,8 @@ def run_plan_session(platform: Any, wiring: Any, *, plan: Sequence[Mapping[str, 
                        data=run.to_dict()))
     except BaseException as e:
         if isinstance(e, Exception) and interrupt is None:
-            raise
+            raise RunRecordFailed(f"the run ended (session {out.session_id}, {out.file_state}) but recording its "
+                                  f"result failed: {type(e).__name__}: {e}", run) from e
         interrupt = interrupt or e
     if interrupt is not None:
         L.raise_interrupt(interrupt, out)

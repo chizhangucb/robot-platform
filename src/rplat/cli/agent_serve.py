@@ -199,8 +199,10 @@ def register(app: typer.Typer) -> None:
         ws = workspace or LOCAL_WORKSPACE_ID
         try:
             g = KeyStore(platform.home).revoke(key_id, on_revoke=lambda g: platform.event(
-                "agent_key_revoked", workspace_id=ws, key_id=g.key_id, station=g.station))
-        except (KeyError, Refused) as e:
+                "agent_key_revoked", workspace_id=ws, key_id=g.key_id, station=g.station), on_fail=lambda g, e:
+                platform.event("agent_key_not_revoked", workspace_id=ws, severity="warn", key_id=g.key_id,
+                               station=g.station, reason=f"{type(e).__name__}: {e}: the key is still live"))
+        except (KeyError, Refused, OSError) as e:
             typer.echo(str(e).strip("'\""), err=True)
             raise typer.Exit(1) from None
         emit(g.public(), wants_json(ctx, as_json), f"key {g.key_id} revoked")

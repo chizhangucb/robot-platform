@@ -252,3 +252,40 @@ def test_a_key_whose_file_write_fails_is_recorded_as_not_issued(keys, monkeypatc
         keys.issue(level="R0", station="sim6", workspace_id=LOCAL_WORKSPACE_ID, on_issue=lambda g: seen.append("issued"),
                    on_fail=lambda g, e: seen.append(f"failed {e}"))
     assert seen == ["issued", "failed disk full"] and keys.list() == []
+
+
+def test_a_revoke_whose_file_write_fails_records_that_the_key_is_still_live(server, issue, keys, monkeypatch):
+    k = issue("R2")
+    key_id = k[len("rplat_ak_"):].split(".")[0]
+    seen = []
+
+    def broken(grants):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(keys, "_write", broken)
+    with pytest.raises(OSError):
+        keys.revoke(key_id, on_revoke=lambda g: seen.append("revoked"), on_fail=lambda g, e: seen.append(f"live {e}"))
+    assert seen == ["revoked", "live disk full"]
+    monkeypatch.undo()
+    assert server.call(k, "cell_status_v1")["level"] == "R2"  # honest: it is still live
+
+
+def test_a_run_whose_result_cannot_be_recorded_still_names_its_session(server, issue, platform, monkeypatch,
+                                                                     call_log):
+    from rplat import stop_signals
+    from rplat.schema import Episode
+
+    real = platform.meta.put
+
+    def put(rec, *a, **kw):
+        if getattr(rec, "type", None) == "agent_plan_result":
+            raise OSError("disk full")
+        return real(rec, *a, **kw)
+
+    monkeypatch.setattr(platform.meta, "put", put)
+    with stop_signals.watching():
+        e = refused(server, issue("R2"), "run_skill_v1", {"skill": "home"})
+    end = call_log(e.call_id)[-1]
+    assert end.data["outcome"] == "failed" and "disk full" in e.reason
+    assert end.data["session_id"] and end.data["episode_id"] and end.data["session_id"] in e.reason
+    assert platform.meta.get(Episode, end.data["episode_id"])

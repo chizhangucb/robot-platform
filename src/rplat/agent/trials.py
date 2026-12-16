@@ -65,6 +65,10 @@ def compare_planners(platform: Any, wiring: Any, *, workspace_id: str, baseline:
                                        tool_server_version="")
             except Exception as e:  # noqa: BLE001 - the station or the recording: unjudged
                 why = f"the run failed: {type(e).__name__}: {e}"
+                made = getattr(e, "run", None)  # it ran, but its result was not all recorded: name the episode
+                if made is not None and made.episode is not None and made.episode.episode_id and \
+                        platform.meta.try_get(Episode, made.episode.episode_id) is not None:
+                    episode_id = made.episode.episode_id
             else:
                 res = run.episode
                 ep = platform.meta.try_get(Episode, res.episode_id) if res is not None and res.episode_id else None

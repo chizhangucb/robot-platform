@@ -172,8 +172,12 @@ class CellToolServer:
         except Exception as e:  # noqa: BLE001 - every failure is an answered, logged refusal
             refused = isinstance(e, Refused)
             reason = str(e) if refused or isinstance(e, ValueError) else f"{type(e).__name__}: {e}"
-            self._end(call_id, name, t0, "refused" if refused else "failed", reason, None)
-            raise CallRefused(reason, call_id) from None
+            run = getattr(e, "run", None)  # a run that happened, even if recording its result failed
+            made = None if run is None else {"session_id": run.session.session_id,
+                                             "episode_id": run.episode.episode_id if run.episode else None}
+            self._end(call_id, name, t0, "refused" if refused else "failed", reason, made)
+            raise CallRefused(reason + (f" (session {made['session_id']}, episode {made['episode_id']})"
+                                        if made else ""), call_id) from None
         self._end(call_id, name, t0, "ok", None, result)
         return {"call_id": call_id, **result}
 

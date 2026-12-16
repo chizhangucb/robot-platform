@@ -230,8 +230,10 @@ class KeyStore:
                 raise
         return g, f"{KEY_PREFIX}{key_id}.{secret}"
 
-    def revoke(self, key_id: str, on_revoke=None) -> Grant:
-        """Revoke ``key_id``. ``on_revoke(grant)`` records it first; the file change is what takes effect."""
+    def revoke(self, key_id: str, on_revoke=None, on_fail=None) -> Grant:
+        """Revoke ``key_id``. ``on_revoke(grant)`` records it first; the file change is what takes effect. If the
+        file write then fails, ``on_fail(grant, error)`` records that the key is still live, and the error is
+        raised."""
         with self._locked() as grants:
             g = grants.get(key_id)
             if g is None:
@@ -241,5 +243,11 @@ class KeyStore:
             g = Grant(**{**asdict(g), "revoked_ns": time.time_ns()})
             if on_revoke is not None:
                 on_revoke(g)
-            self._write({**grants, key_id: g})
+            try:
+                self._write({**grants, key_id: g})
+            except BaseException as e:
+                if on_fail is not None:
+                    with contextlib.suppress(Exception):
+                        on_fail(g, e)
+                raise
         return g
