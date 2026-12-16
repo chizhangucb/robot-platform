@@ -266,10 +266,10 @@ class _RescueOperator:
             self._coming, self._walk_from = entry, None
 
     def claimed(self, entry: Any) -> None:
-        """Take the arm for ``entry`` on the next autonomous tick. A take already on (and not handed back) stays as it
-        is: asking twice takes once."""
+        """Take the arm for ``entry`` on the next autonomous tick. A take already on and kept stays as it is (asking
+        twice takes once); one being handed back is taken again once the policy drives."""
         with self._lock:
-            if self._taken is not None and not self._handed_back:
+            if self._taken is not None and not self._handed_back and not self._give_back:
                 return
             self._claimed = entry
 
@@ -299,13 +299,13 @@ class _RescueOperator:
                 if not self._handed_back and state != AUTONOMOUS and (
                         self._give_back or (self.scripted and state == CORRECTING
                                             and in_state_s >= self.rescuer.correct_s)):
-                    self._handed_back = True
+                    self._handed_back, self._give_back = True, False
                     return "handback"
                 if state == AUTONOMOUS and not self._handed_back and self._give_back:
                     self._taken, self._give_back = None, False  # given back before the machine ever left autonomous
                     return None
                 if state == AUTONOMOUS and self._handed_back:
-                    done, self._taken, self._handed_back = self._taken, None, False
+                    done, self._taken, self._handed_back, self._give_back = self._taken, None, False, False
                     self.desk.post("back", done)
                 return None
             if self._claimed is not None and state == AUTONOMOUS:
@@ -531,7 +531,8 @@ class _Desk:
                 self._note("rescue_request_gone", {"request_id": mine.request_id,
                                                    "open_now": cur.request_id if cur is not None else None},
                            mine.episode_id)
-            self._claimant, self.open = None, cur
+            # a request from another run of this station is not this run's to serve: its asks are not acted on here
+            self._claimant, self.open = None, cur if cur is not None and cur.session_id == self.session_id else None
             self._handle("state", None)
             return
         self.open = cur

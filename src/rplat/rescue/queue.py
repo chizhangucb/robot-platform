@@ -100,6 +100,16 @@ def _whole(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
+def _ask_ok(a: Any) -> bool:
+    return (isinstance(a, Mapping) and a.get("what") in ASKS and _whole(a.get("seq"))
+            and all(isinstance(a.get(k), str) and a.get(k) for k in ("by", "request_id"))
+            and (a.get("claimed_ns") is None or _whole(a.get("claimed_ns"))))
+
+
+def _report_ok(r: Any) -> bool:
+    return r is None or (isinstance(r, Mapping) and isinstance(r.get("state"), str) and _whole(r.get("ns")))
+
+
 def _seq(v: Any, station_id: str) -> int:
     if v is None:
         return 0
@@ -318,12 +328,15 @@ class RescueQueue:
 
     # ------------------------------------------------------------ a person at a console, and the station's report
 
-    def ask(self, station_id: str, by: str, what: str, *, request_id: str) -> dict[str, Any]:
+    def ask(self, station_id: str, by: str, what: str, *, request_id: str,
+            require: Any = None) -> dict[str, Any]:
         """The person who has request ``request_id`` of the station claimed asks the station for the arm (``takeover``)
         or to take it back (``handback``). One write to the same row as the claim: refused unless that request is the
         one open there and ``by`` has it, so an ask never lands for a claim that moved. Each ask carries the claim it
         was made under (``claimed_ns``) and a number (``seq``) that only grows on the row; the station acts on an ask
-        only while that same claim holds (``look``). Returns the ask as stored."""
+        only while that same claim holds (``look``). ``require(open request, station report)`` runs on the same read
+        as the write and refuses by raising ``QueueRefused``, so what it checks still holds when the ask lands. A row
+        holding an ask or report nobody can read is refused, never written over. Returns the ask as stored."""
         if what not in ASKS:
             raise ValueError(f"an ask is one of {list(ASKS)}, got {what!r}")
         by, request_id = _text(by, "by"), _text(request_id, "request_id")
@@ -335,9 +348,17 @@ class RescueQueue:
                                                       else "not claimed")
                 raise QueueRefused(f"request {request_id} of station {station_id} is {who}: claim it before asking "
                                    f"for {what}")
+            bad = next((x for x in (data.get("asks") or ()) if not _ask_ok(x)), None)
+            if bad is not None:
+                raise QueueRefused(f"the rescue queue row of station {station_id} holds an unreadable ask: {bad!r}")
+            if not _report_ok(data.get("report")):
+                raise QueueRefused(f"the rescue queue row of station {station_id} holds an unreadable report: "
+                                   f"{data.get('report')!r}")
+            if require is not None:
+                require(cur, data.get("report"))
             seq = _seq(data.get("ask_seq"), station_id) + 1
             a = {"seq": seq, "what": what, "by": by, "request_id": request_id, "claimed_ns": cur.claimed_ns, "ns": now}
-            kept = [x for x in (data.get("asks") or ()) if isinstance(x, Mapping) and x.get("request_id") == request_id]
+            kept = [x for x in (data.get("asks") or ()) if x["request_id"] == request_id]
             return {**data, "ask_seq": seq, "asks": [*kept, a][-ASKS_KEPT:]}, a
 
         return self._change(station_id, fn, request_id)
@@ -360,17 +381,13 @@ class RescueQueue:
         cur = _entry(data["open"], station_id) if data.get("open") is not None else None
         asks: list[dict[str, Any]] = []
         for a in data.get("asks") or ():
-            ok = (isinstance(a, Mapping) and a.get("what") in ASKS and _whole(a.get("seq"))
-                  and all(isinstance(a.get(k), str) and a.get(k) for k in ("by", "request_id"))
-                  and (a.get("claimed_ns") is None or _whole(a.get("claimed_ns"))))
-            if not ok:
+            if not _ask_ok(a):
                 raise QueueRefused(f"the rescue queue row of station {station_id} holds an unreadable ask: {a!r}")
             if (cur is not None and cur.state == CLAIMED and a["request_id"] == cur.request_id
                     and a["by"] == cur.claimed_by and a.get("claimed_ns") == cur.claimed_ns):
                 asks.append(dict(a))
         report = data.get("report")
-        if report is not None and not (isinstance(report, Mapping) and isinstance(report.get("state"), str)
-                                       and _whole(report.get("ns"))):
+        if not _report_ok(report):
             raise QueueRefused(f"the rescue queue row of station {station_id} holds an unreadable report: {report!r}")
         hist = []
         for h in data.get("history") or ():

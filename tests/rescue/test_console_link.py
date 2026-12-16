@@ -136,6 +136,39 @@ def test_a_row_part_nobody_can_read_is_refused_by_name(q, part, bad):
         q.look(STA)
 
 
+@pytest.mark.parametrize("part,bad", [("asks", [{"seq": "1", "what": "takeover", "by": "pat", "request_id": "r"}]),
+                                      ("report", {"state": "sync"})])
+def test_an_ask_never_writes_over_a_row_part_nobody_can_read(q, part, bad):
+    e = opened(q)
+    q.claim(STA, "pat", request_id=e.request_id)
+    rec, v = q.meta.get_versioned(Event, derived_id("ev", "rescue_queue", WS, STA))
+    q.meta.put_expecting(Event.model_validate({**rec.model_dump(), "data": {**rec.data, part: bad}}), v)
+    for what in ("takeover", "handback"):
+        with pytest.raises(QueueRefused, match="unreadable"):
+            q.ask(STA, "pat", what, request_id=e.request_id)
+    after = q.meta.get(Event, derived_id("ev", "rescue_queue", WS, STA)).data
+    assert len(after[part]) == len(bad) and "ask_seq" not in after  # nothing added
+
+
+def test_what_an_ask_requires_is_checked_on_the_read_it_is_written_on(q):
+    """The check runs again on the retry after a report landed between the first read and the write."""
+    e = opened(q)
+    q.claim(STA, "pat", request_id=e.request_id)
+    q.report(STA, {"state": "autonomous", "session_id": SES, "console": True})
+    other = RescueQueue(q.meta, WS, clock_ns=clock(2 * 10**18))
+    seen = []
+
+    def listening(cur, report):
+        seen.append(report["state"])
+        if report["state"] == "ended":
+            raise QueueRefused("its session has ended")
+
+    with pytest.raises(QueueRefused, match="has ended"):
+        interleave(q, lambda: other.report(STA, {"state": "ended", "session_id": SES, "console": True}),
+                   lambda: q.ask(STA, "pat", "takeover", request_id=e.request_id, require=listening))
+    assert seen == ["autonomous", "ended"] and q.look(STA).asks == ()
+
+
 def test_the_report_is_the_stations_and_carries_when_it_was_written(q):
     q.report(STA, {"state": "sync", "session_id": SES, "console": True})
     r = q.look(STA).report
@@ -291,6 +324,70 @@ def test_a_handback_asked_before_the_take_started_drops_it(q):
     q.ask(STA, "pat", "handback", request_id=e.request_id)
     d.poll()
     assert d.operator.poll(AUTONOMOUS, 3.0, 3.0) is None
+
+
+def take(d, q, e, who="pat"):
+    q.ask(STA, who, "takeover", request_id=e.request_id)
+    d.poll()
+    assert d.operator.poll(AUTONOMOUS, 3.0, 3.0) == "takeover"
+    assert d.operator.poll(CORRECTING, 4.0, 0.5) is None
+
+
+def test_the_arm_can_be_taken_again_after_it_was_handed_back(q):
+    d = desk(q)
+    e = asked(d)
+    q.claim(STA, "pat", request_id=e.request_id)
+    take(d, q, e)
+    q.ask(STA, "pat", "handback", request_id=e.request_id)
+    d.poll()
+    op = d.operator
+    assert op.poll(CORRECTING, 5.0, 1.0) == "handback" and op.poll(AUTONOMOUS, 6.0, 0.0) is None
+    q.ask(STA, "pat", "takeover", request_id=e.request_id)
+    d.poll()
+    assert op.poll(AUTONOMOUS, 7.0, 1.0) == "takeover"
+    assert op.poll(SYNC, 7.1, 0.0) is None and op.poll(CORRECTING, 8.0, 0.5) is None  # kept, never handed back
+
+
+def test_a_handback_and_a_takeover_read_together_hand_back_then_take_again(q):
+    d = desk(q)
+    e = asked(d)
+    q.claim(STA, "pat", request_id=e.request_id)
+    take(d, q, e)
+    q.ask(STA, "pat", "handback", request_id=e.request_id)
+    q.ask(STA, "pat", "takeover", request_id=e.request_id)
+    d.poll()
+    op = d.operator
+    assert op.poll(CORRECTING, 5.0, 1.0) == "handback" and op.poll(AUTONOMOUS, 6.0, 0.0) is None
+    assert op.poll(AUTONOMOUS, 6.1, 0.1) == "takeover"
+
+
+def test_a_new_claimants_takeover_read_with_the_old_claims_end_takes_the_arm_after_the_handback(q):
+    d = desk(q)
+    e = asked(d)
+    q.claim(STA, "pat", request_id=e.request_id)
+    take(d, q, e)
+    q.release(STA, "pat", "my shift ended", request_id=e.request_id)
+    q.claim(STA, "sam", request_id=e.request_id)
+    q.ask(STA, "sam", "takeover", request_id=e.request_id)
+    d.poll()
+    op = d.operator
+    assert op.poll(CORRECTING, 5.0, 1.0) == "handback" and op.poll(AUTONOMOUS, 6.0, 0.0) is None
+    assert op.poll(AUTONOMOUS, 6.1, 0.1) == "takeover" and d.events[-1]["by"] == "sam"
+
+
+def test_a_request_another_run_opened_is_never_served_by_this_one(q):
+    d = desk(q)
+    e = asked(d)
+    q.resolve(STA, "pat", "stuck", request_id=e.request_id, claim=True)
+    other = q.request(STA, station="sim6-b", rung="operator_rescue", cause="stuck", monitor="stuck",
+                      session_id="ses_0000000000000002")[0]
+    q.claim(STA, "sam", request_id=other.request_id)
+    q.ask(STA, "sam", "takeover", request_id=other.request_id)
+    d.poll()  # its own request is closed: noted, and the other run's is not adopted
+    assert types(d)[-1] == "rescue_resolved" and d.open is None
+    d.poll()
+    assert d.operator.poll(AUTONOMOUS, 3.0, 3.0) is None and "rescue_takeover_asked" not in types(d)
+    assert q.look(STA).report["request_id"] is None
 
 
 def test_a_poll_that_fails_holds_the_station_once_and_stops_reading(q):

@@ -108,19 +108,28 @@ def simulated(meta: Any, station: Any) -> tuple[bool, str | None]:
 
 
 def _listening(look: Any) -> str | None:
-    """Why the station's run is not taking the arm from the console for its open request, or None when it is: its
-    last report is a console run's, for the session the request came from, and that session is not over."""
+    """Why the station's run is not taking the arm from the console for its open request, or None when it is."""
+    return _deaf(look.open, look.report)
+
+
+def _deaf(e: Any, r: Any) -> str | None:
+    """Why the run behind report ``r`` is not taking the arm from the console for request ``e``, or None when it is:
+    the report is a console run's, from the session the request came from, serving that request, and that session
+    is not over. A request that names no session has no run that can say it serves it."""
     from rplat.rescue.escalation import ENDED
 
-    e, r = look.open, look.report
     if r is None:
         return "its run has never reported to the console (start it with rplat rescue run --console)"
     if r.get("console") is not True:
         return "its run is not a console run (rplat rescue run --console)"
-    if e.session_id is not None and r.get("session_id") != e.session_id:
+    if e.session_id is None:
+        return f"request {e.request_id} names no session, so no run can say it serves it"
+    if r.get("session_id") != e.session_id:
         return f"the run that asked for a person (session {e.session_id}) is not the one reporting now"
     if r.get("state") == ENDED:
         return f"its session {r.get('session_id')} has ended"
+    if r.get("request_id") != e.request_id:
+        return f"its run serves request {r.get('request_id')}, not {e.request_id}"
     return None
 
 
@@ -275,7 +284,10 @@ def release(request: Request, p: Principal, station_id: str, body: Release) -> d
 
 def takeover(request: Request, p: Principal, station_id: str, body: Act) -> dict[str, Any]:
     """Ask the station's run for the arm, under the caller's claim of ``body.request_id``. Refused when the station
-    is not simulated or its run is not listening to the console for that request."""
+    is not simulated or its run is not listening to the console for that request. The listening check is on the
+    same read as the ask's write. The snapshot check is a read before it: what acts on an ask is only ever
+    ``run_rescue_session``, which drives a simulated station (``SimStation``) whatever the snapshot says, and whose
+    report is what the listening check needs."""
     from rplat.rescue.queue import QueueRefused
 
     s = _held(request, p, station_id)
@@ -283,15 +295,13 @@ def takeover(request: Request, p: Principal, station_id: str, body: Act) -> dict
     if not sim:
         raise Refused(f"takeover from the console is for simulated stations only: {why}")
     q = _queue(request, p)
-    try:
-        look = q.look(s.id)
-    except QueueRefused as e:
-        raise Refused(str(e)) from None
-    if look.open is not None and look.open.request_id == body.request_id:
-        deaf = _listening(look)
+
+    def listening(cur: Any, report: Any) -> None:  # on the same read as the ask's write
+        deaf = _deaf(cur, report)
         if deaf is not None:
-            raise Refused(f"{s.name} cannot be taken over from here: {deaf}")
-    return _write(lambda: q.ask(s.id, p.member_id, "takeover", request_id=body.request_id))
+            raise QueueRefused(f"{s.name} cannot be taken over from here: {deaf}")
+
+    return _write(lambda: q.ask(s.id, p.member_id, "takeover", request_id=body.request_id, require=listening))
 
 
 def handback(request: Request, p: Principal, station_id: str, body: Act) -> dict[str, Any]:

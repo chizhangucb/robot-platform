@@ -340,6 +340,50 @@ def test_a_takeover_is_asked_only_of_a_run_listening_for_that_request(fresh_site
     assert q.look(sid).asks == () and why in card(c, sid)["why_not"]
 
 
+def test_a_takeover_is_never_asked_for_a_request_that_names_no_session_or_another_request(fresh_site):
+    q = queue(fresh_site)
+    sid = fresh_site.station_id
+    c = fresh_site.client("op")
+    e, _ = q.request(sid, station="sim6", rung="operator_rescue", cause="stuck", monitor="stuck")  # no session
+    q.report(sid, {"state": "autonomous", "session_id": SES, "console": True, "request_id": e.request_id})
+    c.post(f"{base(fresh_site)}/claim", json={"request_id": e.request_id}, headers=SAME)
+    r = c.post(f"{base(fresh_site)}/takeover", json={"request_id": e.request_id}, headers=SAME)
+    assert r.status_code == 409 and "names no session" in r.json()["detail"], r.text
+    q.resolve(sid, member_id(fresh_site, "op"), "stuck", request_id=e.request_id)
+    e2, _ = q.request(sid, station="sim6", rung="operator_rescue", cause="stuck", monitor="stuck", session_id=SES)
+    q.report(sid, {"state": "autonomous", "session_id": SES, "console": True, "request_id": e.request_id})  # stale
+    c.post(f"{base(fresh_site)}/claim", json={"request_id": e2.request_id}, headers=SAME)
+    r = c.post(f"{base(fresh_site)}/takeover", json={"request_id": e2.request_id}, headers=SAME)
+    assert r.status_code == 409 and f"serves request {e.request_id}" in r.json()["detail"], r.text
+    assert q.look(sid).asks == ()
+
+
+def test_a_run_that_ends_while_the_takeover_is_written_gets_no_ask(fresh_site, monkeypatch):
+    """The run's report changes between the route's first read of the row and its write: the write is retried on a
+    fresh read, which sees the run has ended, and refuses."""
+    from rplat.rescue.queue import RescueQueue
+
+    q, e = seed(fresh_site)
+    sid = fresh_site.station_id
+    c = fresh_site.client("op")
+    c.post(f"{base(fresh_site)}/claim", json={"request_id": e.request_id}, headers=SAME)
+    real, done = RescueQueue._read, []
+
+    def read(self, station_id):
+        got = real(self, station_id)
+        if not done:
+            done.append(True)
+            queue(fresh_site).report(sid, {"state": "ended", "session_id": SES, "console": True,
+                                           "request_id": e.request_id})
+        return got
+
+    monkeypatch.setattr(RescueQueue, "_read", read)
+    r = c.post(f"{base(fresh_site)}/takeover", json={"request_id": e.request_id}, headers=SAME)
+    monkeypatch.setattr(RescueQueue, "_read", real)
+    assert done and r.status_code == 409 and "has ended" in r.json()["detail"], r.text
+    assert q.look(sid).asks == ()
+
+
 def test_a_station_without_a_snapshot_is_not_simulated(fresh_site):
     from rplat.api.routes.rescue import simulated
     from rplat.schema import Station
