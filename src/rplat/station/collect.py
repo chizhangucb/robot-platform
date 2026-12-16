@@ -376,6 +376,7 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
     from rplat.data.index import Index
     from rplat.data.session import SessionMeta, SessionWriter
     from rplat.safety import SafetyError, System0
+    from rplat.safety.system0 import grant_sim_slack
     from rplat.schema import InitialCondition, new_id
     from rplat.station import calibration as cal
     from rplat.station import health
@@ -455,6 +456,7 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
         kw2: dict[str, Any] = {} if clock.real else {"clock_ns": clock.mono_ns}
         s0 = System0(robot, limits, station_id=station.id, workspace_id=workspace_id, session_id=session_id,
                      on_event=lambda e: holder["loop"].on_system0_event(e) if "loop" in holder else None, **kw2)
+        grant_sim_slack(s0, (sensors, device))  # every other device on the station: the sim slack needs them all fake
         settings = LoopSettings(rate_hz=rate, steps_per_call=steps_per_call, episode_s=episode_s, auto_home=auto_home)
 
         def where() -> dict[str, list[float]]:

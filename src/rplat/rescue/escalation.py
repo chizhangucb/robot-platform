@@ -652,6 +652,7 @@ def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: 
     from rplat.rescue.monitors import MonitorTap, default_monitors
     from rplat.rescue.takeover import Takeover, TakeoverLoop, TakeoverSettings, handover_report
     from rplat.safety import SafetyError, System0
+    from rplat.safety.system0 import grant_sim_slack
     from rplat.schema import Event, InitialCondition, new_id
     from rplat.station import calibration as cal
     from rplat.station import health
@@ -755,6 +756,7 @@ def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: 
         s0 = System0(robot, limits, station_id=station.id, workspace_id=workspace_id, session_id=session_id,
                      teleop=leader, on_event=lambda e: holder["loop"].on_system0_event(e) if "loop" in holder else None,
                      **kw)
+        grant_sim_slack(s0, (sensors,))  # every other device on the station: the sim slack needs them all fake
         desk = _Desk(queue=queue, ladder=ladder, station_id=station.id, station=wiring.station, session_id=session_id,
                      rescuer=rescuer, hold=s0.hold, inline=sim_time)
         operator = _RescueOperator(rescuer, desk)  # with no rescuer it never takes the arm; it still pumps the desk

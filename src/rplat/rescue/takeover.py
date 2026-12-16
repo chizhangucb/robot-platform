@@ -812,6 +812,7 @@ def run_takeover_session(platform: Any, wiring: Any, *, workspace_id: str, opera
     from rplat.data.index import Index
     from rplat.data.session import SessionMeta, SessionWriter
     from rplat.safety import SafetyError, System0
+    from rplat.safety.system0 import grant_sim_slack
     from rplat.schema import Event, InitialCondition, new_id
     from rplat.station import calibration as cal
     from rplat.station import health
@@ -911,6 +912,7 @@ def run_takeover_session(platform: Any, wiring: Any, *, workspace_id: str, opera
         s0 = System0(robot, limits, station_id=station.id, workspace_id=workspace_id, session_id=session_id,
                      teleop=leader, on_event=lambda e: holder["loop"].on_system0_event(e) if "loop" in holder else None,
                      **kw)
+        grant_sim_slack(s0, (sensors,))  # every other device on the station: the sim slack needs them all fake
         machine = Takeover(leader, settings, operator=operator)
         loop = TakeoverLoop(robot=robot, system0=s0, policy=policy, writer=writer, profile=expected.safety_profile,
                             settings=LoopSettings(rate_hz=rate, steps_per_call=steps_per_call, episode_s=episode_s),
