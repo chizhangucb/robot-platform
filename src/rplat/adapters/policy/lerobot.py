@@ -297,8 +297,11 @@ def build_model(header: Mapping[str, Any], *, pretrained_backbone: bool = False)
             from lerobot.policies.diffusion.configuration_diffusion import DiffusionConfig
             from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy
 
+            # targets are offsets over action_std, not min-max scaled to [-1, 1]: no clamp at 1 while sampling;
+            # padded steps (past an episode's end) stay out of the loss
             cfg = DiffusionConfig(**common, pretrained_backbone_weights=None, noise_scheduler_type="DDIM",
-                                  crop_shape=None, **{k: (tuple(v) if k == "down_dims" else v) for k, v in m.items()})
+                                  crop_shape=None, clip_sample=False, do_mask_loss_for_padding=True,
+                                  **{k: (tuple(v) if k == "down_dims" else v) for k, v in m.items()})
             make = DiffusionPolicy
         else:
             from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig

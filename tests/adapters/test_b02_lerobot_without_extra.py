@@ -4,6 +4,7 @@ import json
 import struct
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -203,3 +204,36 @@ def test_an_episode_that_repeats_a_step_is_refused():
     a["step"] = np.array([0, 1, 1, 5, 6])
     with pytest.raises(ValueError, match="repeats a control step"):
         lt.at_offsets(a, "action", range(2))
+
+
+@pytest.mark.parametrize("name, values", [("step", [0.0, float("nan")]), ("step", [0.0, 1.5]),
+                                          ("episode", [0.0, float("nan")])])
+def test_a_step_or_episode_that_is_not_a_whole_number_is_refused(name, values):
+    a = {"episode": np.array([0, 0]), "step": np.array([0, 1]), "action": np.ones((2, 1)), "state": np.zeros((2, 1))}
+    a[name] = np.array(values)
+    with pytest.raises(ValueError, match=f"{name} must hold whole numbers"):
+        lt.at_offsets(a, "action", range(2))
+
+
+def test_a_job_that_fails_after_training_leaves_no_artifact_and_no_result(tmp_path, monkeypatch, capsys):
+    from rplat.slots import TrainResult
+
+    def fake_train(self, recipe, dataset_dir, out_dir, base_artifact=None):
+        art = Path(out_dir) / lt.ARTIFACT_NAME
+        art.parent.mkdir(parents=True, exist_ok=True)
+        art.write_bytes(b"trained")
+        return TrainResult(str(art), {"loss": 0.1}, 0.0, "trained")
+
+    real_replace = lt.os.replace
+
+    def failing_replace(src, dst):
+        if Path(dst).name == lt.RESULT_NAME:
+            raise OSError("disk full")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(lt.LeRobotTrainer, "train", fake_train)
+    monkeypatch.setattr(lt.os, "replace", failing_replace)
+    (tmp_path / "r.json").write_text("{}")
+    rc = lt.main(["--recipe", str(tmp_path / "r.json"), "--data", str(tmp_path), "--out", str(tmp_path / "out")])
+    assert rc == 1 and "disk full" in capsys.readouterr().err
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == []

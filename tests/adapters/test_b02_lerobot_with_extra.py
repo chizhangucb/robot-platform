@@ -189,3 +189,36 @@ def test_untrained_default_reports_no_artifact():
     p = slots.create("policy", "lerobot_diffusion")
     p.load(None)
     assert p.artifact_sha256 is None and p.norm_stats_id is None
+
+
+def _diffusion():
+    p = slots.create("policy", "lerobot_diffusion", joints=JOINTS,
+                     model={"horizon": 8, "n_action_steps": 4, "down_dims": [32, 32], "num_train_timesteps": 8,
+                            "num_inference_steps": 2})
+    p.load(None)
+    return p
+
+
+def test_diffusion_leaves_padded_steps_out_of_the_loss():
+    import torch
+
+    p = _diffusion()
+    batch = {"observation.state": torch.zeros(2, 2, 3), "observation.environment_state": torch.zeros(2, 2, 3),
+             "action": torch.ones(2, 8, 3)}
+    p.model.train()
+    torch.manual_seed(0)
+    kept = float(p.model.forward({**batch, "action_is_pad": torch.zeros(2, 8, dtype=torch.bool)})[0])
+    torch.manual_seed(0)
+    padded = float(p.model.forward({**batch, "action_is_pad": torch.ones(2, 8, dtype=torch.bool)})[0])
+    assert kept > 0.0 and padded == 0.0
+
+
+def test_diffusion_does_not_clamp_offsets_to_one_action_std(monkeypatch):
+    import torch
+
+    p = _diffusion()
+    monkeypatch.setattr(p.model.diffusion.unet, "forward", lambda x, *a, **k: torch.full_like(x, 5.0))
+    out = p.model.diffusion.generate_actions({"observation.state": torch.zeros(1, 2, 3),
+                                              "observation.environment_state": torch.zeros(1, 2, 3)},
+                                             noise=torch.zeros(1, 8, 3))
+    assert float(out.abs().max()) > 1.0

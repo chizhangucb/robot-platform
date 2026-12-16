@@ -80,6 +80,9 @@ def frame_index(arrays: Mapping[str, Any]) -> tuple[Any, Any, Any]:
     import numpy as np
 
     ep, step = arrays["episode"], arrays["step"]
+    for name, a in (("episode", ep), ("step", step)):
+        if a.dtype.kind not in "iu":
+            raise ValueError(f"{name} must hold whole numbers, the dataset has {a.dtype}")
     orders: dict[int, Any] = {}
     steps: dict[int, Any] = {}
     for e in np.unique(ep):
@@ -285,17 +288,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--data", required=True, help="training dataset directory")
     ap.add_argument("--out", required=True, help="where the artifact goes")
     a = ap.parse_args(argv)
+    out = Path(a.out) / RESULT_NAME
+    tmp = out.with_suffix(".part")
+    res = None
     try:
         recipe = json.loads(Path(a.recipe).read_text())
         t0 = time.perf_counter()
         res = LeRobotTrainer().train(recipe, a.data, a.out)
         body = {"artifact": Path(res.artifact_path).name, "metrics": res.metrics, "log": res.log,
                 "seconds": time.perf_counter() - t0}
-        out = Path(a.out) / RESULT_NAME
-        tmp = out.with_suffix(".part")
         tmp.write_text(json.dumps(body, sort_keys=True))
         os.replace(tmp, out)
     except Exception as e:  # noqa: BLE001 (the job's exit status and stderr are its report)
+        # all or nothing: a job that fails leaves no artifact and no result behind
+        for f in (tmp, Path(res.artifact_path) if res is not None else None):
+            if f is not None and f.exists():
+                f.unlink()
         print(f"lerobot training failed: {type(e).__name__}: {e}", file=sys.stderr)
         return 1
     print(res.log)
