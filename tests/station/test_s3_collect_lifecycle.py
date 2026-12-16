@@ -608,6 +608,77 @@ def test_a_run_cut_after_indexing_gets_its_outcomes_back_from_catch_up(tmp_path,
     assert Index(p.home / "index").episode(res.episode_id).outcome == res.outcome and report == [], report
 
 
+def test_catch_up_never_labels_from_bytes_swapped_in_only_while_it_reads(tmp_path, monkeypatch):
+    """Round 3 (aba.py): ``restore_labels`` hashed the path, parsed it through another open, then hashed again, so
+    another session's bytes swapped in only while it parsed (the session's own before and after) gave the session
+    that session's ``teleop:`` label with no report line. It now parses only a copy of the bytes it hashed."""
+    import shutil
+
+    from rplat.data import session as S
+    from rplat.station import collect as C
+
+    p = Platform.ephemeral(tmp_path / "home")
+
+    def cut(*a, **kw):
+        raise KeyboardInterrupt("probe: cut before the labels")
+
+    monkeypatch.setattr(C, "_label_and_map", cut)
+    first = interrupted_collect(p, seed=3)
+    monkeypatch.undo()
+    a = Path(first.path)
+    own = tmp_path / "a.bytes"
+    shutil.copyfile(a, own)
+    a.rename(a.with_suffix(".hidden"))
+    reset_stations()
+    second = collect(p, teleop="sim_leader")
+    os.replace(a.with_suffix(".hidden"), a)
+
+    def put(src):
+        shutil.copyfile(src, str(a) + ".t")
+        os.replace(str(a) + ".t", a)
+
+    real = S.SessionReader
+    armed = [True]
+
+    class Swapping(real):
+        def __init__(self, path, *args, **kw):
+            self._swap = armed[0] and Path(path) == a
+            if self._swap:
+                armed[0] = False
+                put(second.path)  # the other session's bytes, only while it is read
+            super().__init__(path, *args, **kw)
+
+        def events(self, *args, **kw):
+            try:
+                return super().events(*args, **kw)
+            finally:
+                if self._swap:
+                    put(own)
+
+    monkeypatch.setattr(S, "SessionReader", Swapping)
+    report: list[str] = []
+    index_pending(p, report)
+    monkeypatch.undo()
+    (ep,) = Index(p.home / "index").episodes(first.session_id)
+    rows = label_rows(p, ep.id)
+    assert ("label", "teleop:sim_leader") not in rows, (rows, report)
+    assert ("label", "teleop:scripted_expert") in rows and report == [], (rows, report)
+
+
+def test_a_run_whose_robot_cannot_tell_success_records_unknown_and_no_evidence(tmp_path, monkeypatch):
+    """Round 3: ``run_judge`` recorded ``task_success()`` returning None (cannot know) as a failure. It is unknown,
+    with no ``outcome_evidence``."""
+    from rplat.adapters.robot.sim6 import Sim6Arm
+
+    monkeypatch.setattr(Sim6Arm, "task_success", lambda self: None)
+    out = run_sim_session(Platform.ephemeral(tmp_path / "home"), SimWiring(control_hz=30.0), episodes=1,
+                          workspace_id=WS, policy_name="scripted", episode_s=0.4, sim_time=True, threaded=False,
+                          allow_fakes=True)
+    (res,) = out.episodes
+    ends = [e["data"] for e in SessionReader(out.path).events() if e["type"] == "episode_end"]
+    assert res.outcome == "unknown" and "outcome_evidence" not in ends[0], (res.outcome, ends)
+
+
 # ---------------------------------------------------------------- CHI-992: a failed setup reports every cleanup failure
 
 

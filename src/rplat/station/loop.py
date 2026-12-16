@@ -73,6 +73,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import sys
 import threading
 import time
@@ -1423,23 +1424,34 @@ def restore_labels(index: Any, path: Any, built: Any, raw_sha256: str) -> list[s
     ``teleop_load`` names the adapter ``teleop_<device>``) the ``teleop:<device>`` label. Tags given to the command
     (``--label``) are not in the file and are not rebuilt. An outcome already decided for an episode, or the same
     label, is never added again. The check and every write run under the index lock (``Index.locked``). The file is
-    read only while its sha256 is ``raw_sha256``, the bytes the index recorded for the session (checked before and
-    after the read, as ``rplat index rebuild`` checks a listed file): a file replaced at the session's name gives it
-    no label of another session; nothing is restored and the one line returned names it.
-    Returns one line per label refused."""
+    opened once: its bytes are hashed as they are copied through that handle to a private file, and only that copy
+    is parsed, so what is read is exactly what was hashed. Labels come from it only when its sha256 is ``raw_sha256``,
+    the bytes the index recorded for the session, and the file is unchanged since it was opened (``check_unchanged``):
+    a file replaced at the session's name, even for a moment, gives it no label of another session; nothing is
+    restored and the one line returned names it. Returns one line per label refused."""
+    import tempfile
+
     from rplat.data.index import LabelRefused
-    from rplat.data.session import SessionReader, sha256_file
+    from rplat.data.session import SessionError, SessionReader, check_unchanged
 
-    def other_bytes() -> str | None:
-        got = sha256_file(path)
-        return None if got == raw_sha256 else (f"not restored: the file holds sha256 {got[:12]}, the index recorded "
-                                               f"{str(raw_sha256)[:12]} for the session; nothing was read from it")
-
-    why = other_bytes()
-    evs = SessionReader(path).events() if why is None else []
-    why = why or other_bytes()
-    if why is not None:
-        return [why]
+    with tempfile.TemporaryDirectory(prefix="rplat-labels-") as tmp:
+        copy = Path(tmp) / "session.mcap"
+        h = hashlib.sha256()
+        with open(path, "rb") as f, open(copy, "wb") as w:
+            state = os.fstat(f.fileno())
+            while block := f.read(1 << 20):
+                h.update(block)
+                w.write(block)
+        got = h.hexdigest()
+        if got != raw_sha256:
+            return [f"not restored: the file holds sha256 {got[:12]}, the index recorded {str(raw_sha256)[:12]} for "
+                    "the session; nothing was read from it"]
+        try:
+            check_unchanged(Path(path), (state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns,
+                                         state.st_ctime_ns))
+        except SessionError as e:
+            return [f"not restored: {e}"]
+        evs = SessionReader(copy).events()
     out: list[str] = []
     with index.locked():  # the check and the writes as one: a label a person or another catch-up adds waits
         labels = labels_by_episode(index.rows("label"))
@@ -1940,7 +1952,13 @@ def run_judge(robot: Any) -> Callable[[], tuple[bool, Mapping[str, Any]]] | None
     with no success signal (no outcome, as before)."""
     if not robot.has("success_signal"):
         return None
-    return lambda: (bool(robot.task_success()), {})
+
+    def judge() -> tuple[bool, Mapping[str, Any]]:
+        ok = robot.task_success()
+        if ok is None:  # the robot cannot know: unknown, no evidence recorded (the loop's way for a judge that raises)
+            raise LookupError("the robot cannot tell success")
+        return bool(ok), {}
+    return judge
 
 
 def with_notes(e: BaseException) -> str:
