@@ -1,10 +1,14 @@
 """`rplat collect` through the command line, on sim6. The live case is the A07 pass: 20 committed, the gate passes."""
 import json
 import os
+import re
 
+import numpy as np
 import pytest
+import yaml
 from typer.testing import CliRunner
 
+from rplat.adapters.teleop.sim_leader import SimLeader
 from rplat.cli import build_app
 from rplat.safety import reset_stations
 
@@ -38,7 +42,8 @@ def test_live_collect_twenty_episodes_with_the_scripted_expert():
 
 
 def test_text_output_has_labels_coverage_and_the_gate():
-    r = run("--teleop", "sim_leader", "-n", "1", "--episode-s", "1", "--sim-time", "--label", "bench")
+    r = run("--teleop", "sim_leader", "--leader-scripted", "-n", "1", "--episode-s", "1", "--sim-time", "--label",
+            "bench")
     assert r.exit_code == 0, r.output
     assert "teleop:sim_leader" in r.output and "label=bench" in r.output
     assert "coverage of ball placements" in r.output and "gate: PASS" in r.output
@@ -47,11 +52,142 @@ def test_text_output_has_labels_coverage_and_the_gate():
 def test_an_unknown_teleop_or_a_fake_without_the_switch_does_nothing(tmp_path, monkeypatch):
     assert run("--teleop", "joystick", "-n", "1").exit_code == 2
     monkeypatch.delenv("RPLAT_ALLOW_FAKES")
-    r = run("--teleop", "sim_leader", "-n", "1")
+    r = run("--teleop", "sim_leader", "--leader-scripted", "-n", "1")
     assert r.exit_code == 2 and "fake" in r.output
     assert not (tmp_path / "home" / "sessions").exists()
 
 
 def test_bad_grid_and_placement_are_usage_errors():
-    assert run("--teleop", "sim_leader", "--grid", "0x4").exit_code == 2
-    assert run("--teleop", "sim_leader", "--placement", "nowhere").exit_code == 2
+    assert "--grid" in run("--teleop", "sim_leader", "--leader-scripted", "--grid", "0x4").output
+    assert "--placement" in run("--teleop", "sim_leader", "--leader-scripted", "--placement", "nowhere").output
+
+
+# ---------------------------------------------------------------- CHI-982: the sim leader's path from the CLI
+
+
+def leader_file(tmp_path, name="leader.yaml", **over):
+    """A leader path file: sim6's scripted ball into tray path, as a person's hand on a leader would move it."""
+    from rplat.adapters.robot.sim6 import SCRIPTED_SPEED, SCRIPTED_WAYPOINTS, SO101_JOINTS
+
+    d = {"units": "rad", "joints": list(SO101_JOINTS), "speed": SCRIPTED_SPEED,
+         "waypoints": [list(w) for w in SCRIPTED_WAYPOINTS], **over}
+    for k in [k for k, v in d.items() if v is DROP]:
+        del d[k]
+    p = tmp_path / name
+    p.write_text(yaml.safe_dump(d), encoding="utf-8")
+    return p
+
+
+DROP = object()
+
+
+def plain(out: str) -> str:
+    """The command's output as one line of words: no panel borders, no wrapping."""
+    return " ".join(re.sub(r"[\u2500-\u257f]", " ", out).split())
+
+
+def sessions(tmp_path):
+    return sorted((tmp_path / "home" / "sessions").glob("*")) if (tmp_path / "home" / "sessions").exists() else []
+
+
+def test_sim_leader_without_a_path_is_refused_by_name_and_records_nothing(tmp_path):
+    """Before CHI-982 this recorded hold-still episodes that all failed, exit 0."""
+    r = run("--teleop", "sim_leader", "-n", "1", "--episode-s", "1", "--sim-time")
+    assert r.exit_code == 2, r.output
+    assert "--leader-path" in plain(r.output) and "--leader-scripted" in plain(r.output)
+    assert "holds still" in plain(r.output)
+    assert sessions(tmp_path) == [] and not (tmp_path / "home" / "index").exists()
+
+
+@pytest.mark.parametrize("how", ["file", "scripted"])
+def test_one_successful_episode_with_the_sim_leader(tmp_path, how):
+    src = ["--leader-path", str(leader_file(tmp_path))] if how == "file" else ["--leader-scripted"]
+    r = run("--teleop", "sim_leader", *src, "-n", "1", "--seed", "0", "--episode-s", "14", "--sim-time", "--json")
+    assert r.exit_code == 0, r.output
+    d = json.loads(r.output)
+    assert d["committed"] == 1 and d["gate_passed"] is True and d["stopped"] is None
+    (e,) = d["episodes"]
+    assert e["end_reason"] == "finished" and e["outcome"] == "success", e
+    assert ["outcome", "success"] in d["labels"][e["episode_id"]]
+    assert ["label", "teleop:sim_leader"] in d["labels"][e["episode_id"]]
+
+
+def test_a_leader_path_is_only_for_the_sim_leader_and_only_one_source(tmp_path):
+    f = str(leader_file(tmp_path))
+    r = run("--teleop", "scripted_expert", "--leader-path", f, "-n", "1")
+    assert r.exit_code == 2 and "only --teleop sim_leader" in plain(r.output)
+    r = run("--teleop", "scripted_expert", "--leader-scripted", "-n", "1")
+    assert r.exit_code == 2 and "only --teleop sim_leader" in plain(r.output)
+    r = run("--teleop", "sim_leader", "--leader-path", f, "--leader-scripted", "-n", "1")
+    assert r.exit_code == 2 and "not both" in plain(r.output)
+    assert sessions(tmp_path) == []
+
+
+@pytest.mark.parametrize("over,said", [
+    ({"units": DROP}, "missing ['units']"),
+    ({"units": "deg"}, "units must be 'rad'"),
+    ({"units": None}, "units must be 'rad'"),
+    ({"speed": DROP}, "missing ['speed']"),
+    ({"speed": 0}, "speed must be"),
+    ({"speed": float("nan")}, "speed must be"),
+    ({"speed": True}, "speed must be"),
+    ({"speed": "fast"}, "speed must be"),
+    ({"joints": DROP}, "missing ['joints']"),
+    ({"joints": []}, "joints must be"),
+    ({"joints": ["a", "a", "b", "c", "d", "e"]}, "joints must be"),
+    ({"joints": ["", "b", "c", "d", "e", "f"]}, "joints must be"),
+    ({"waypoints": []}, "waypoints must be"),
+    ({"waypoints": DROP}, "missing ['waypoints']"),
+    ({"waypoints": [[0.1] * 5]}, "waypoint 0 must be 6"),
+    ({"waypoints": [[0.1] * 5 + [float("nan")]]}, "waypoint 0 must be 6"),
+    ({"waypoints": [[0.1] * 5 + [float("inf")]]}, "waypoint 0 must be 6"),
+    ({"waypoints": [[0.1] * 5 + [True]]}, "waypoint 0 must be 6"),
+    ({"waypoints": [[0.1] * 5 + ["0.1"]]}, "waypoint 0 must be 6"),
+    ({"waypoints": [[0.1] * 5 + [None]]}, "waypoint 0 must be 6"),
+    ({"tremor": 0.0}, "unknown keys ['tremor']"),
+])
+def test_a_bad_leader_path_file_is_refused_by_name_and_records_nothing(tmp_path, over, said):
+    r = run("--teleop", "sim_leader", "--leader-path", str(leader_file(tmp_path, **over)), "-n", "1", "--sim-time")
+    assert r.exit_code == 2, r.output
+    assert said in plain(r.output), r.output
+    assert sessions(tmp_path) == [] and not (tmp_path / "home" / "index").exists()
+
+
+@pytest.mark.parametrize("text,said", [(None, "cannot read"), (b"\xff\xfe", "cannot read"), (b"", "must be a mapping"),
+                                       (b"[1, 2]", "must be a mapping"), (b"units: rad\nunits: rad\n", "duplicate key"),
+                                       (b"units: [", "not YAML")])
+def test_an_unreadable_leader_path_file_is_refused_by_name(tmp_path, text, said):
+    p = tmp_path / "leader.yaml"
+    if text is not None:
+        p.write_bytes(text)
+    r = run("--teleop", "sim_leader", "--leader-path", str(p), "-n", "1", "--sim-time")
+    assert r.exit_code == 2 and said in plain(r.output), r.output
+    assert sessions(tmp_path) == []
+
+
+def test_a_leader_path_for_another_arms_joints_is_refused_before_any_session(tmp_path):
+    f = leader_file(tmp_path, joints=["j1", "j2", "j3", "j4", "j5", "j6"])
+    r = run("--teleop", "sim_leader", "--leader-path", str(f), "-n", "1", "--episode-s", "1", "--sim-time")
+    assert r.exit_code == 2 and "matched by name" in plain(r.output), r.output
+    assert sessions(tmp_path) == []
+
+
+def test_the_sim_leader_refuses_a_speed_or_waypoint_that_is_not_a_finite_number():
+    for bad in (0, -1.0, float("nan"), float("inf"), True, "0.8", None):
+        with pytest.raises(ValueError, match="speed"):
+            SimLeader(waypoints=[(0.1,) * 6], speed=bad)
+    for bad in (True, "0.1", float("nan"), None):
+        with pytest.raises(ValueError, match="waypoint"):
+            SimLeader(waypoints=[(0.1,) * 5 + (bad,)])
+    with pytest.raises(ValueError, match="tremor"):
+        SimLeader(tremor=True)
+    assert SimLeader(waypoints=[(np.float32(0.1),) * 6], speed=np.float64(0.5)).speed == 0.5
+
+
+def test_the_web_collect_command_gives_the_sim_leader_its_path():
+    """The web Collect action runs ``rplat collect --teleop sim_leader``: it must pass a path, or it is refused."""
+    from rplat.api.routes.sessions import collect_command
+
+    kw = {"station": "sim6", "episodes": 1, "workspace_id": "ws", "seed": 0, "member_id": "mem"}
+    assert "--leader-scripted" in collect_command(teleop="sim_leader", **kw)
+    assert "--leader-scripted" not in collect_command(teleop="scripted_expert", **kw)

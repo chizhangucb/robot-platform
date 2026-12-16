@@ -124,12 +124,14 @@ def next_seed(platform: Any, workspace_id: str, station_id: str) -> int:
 
 def collect_command(*, station: str, teleop: str, episodes: int, workspace_id: str, seed: int,
                     member_id: str) -> list[str]:
-    """The ``rplat collect`` command line this route runs: hands free, sim time, spread placement."""
+    """The ``rplat collect`` command line this route runs: hands free, sim time, spread placement. The sim leader
+    follows the station arm's scripted path (``--leader-scripted``): without a path the command refuses it."""
     import sys
 
     return [sys.executable, "-c", "from rplat.cli import main; main()", "collect", "--station", station,
-            "--teleop", teleop, "--episodes", str(episodes), "--workspace", workspace_id, "--seed", str(seed),
-            "--placement", "spread", "--sim-time", "--label", f"by:{member_id}", "--json"]
+            "--teleop", teleop, *(["--leader-scripted"] if teleop == "sim_leader" else []), "--episodes",
+            str(episodes), "--workspace", workspace_id, "--seed", str(seed), "--placement", "spread", "--sim-time",
+            "--label", f"by:{member_id}", "--json"]
 
 
 def child_config(config: Any) -> str:
