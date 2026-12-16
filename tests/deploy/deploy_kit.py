@@ -10,8 +10,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 DEPLOY = ROOT / "deploy"
 COMPOSE = DEPLOY / "compose.yaml"
-#: every secret deploy/.env must give, and nothing else is a secret
-SECRETS = ("POSTGRES_PASSWORD", "GARAGE_RPC_SECRET", "GARAGE_ACCESS_KEY_ID", "GARAGE_SECRET_ACCESS_KEY")
+#: every secret file deploy/secrets/ must hold (one compose secret each, at /run/secrets/<name>); nothing else is a secret
+SECRETS = ("postgres_password", "garage_rpc_secret", "s3_access_key_id", "s3_secret_access_key")
 
 
 def compose() -> dict[str, Any]:
@@ -24,9 +24,21 @@ def script(name: str) -> str:
 
 
 def fresh_secrets() -> dict[str, str]:
-    """Secrets the way deploy/README.md makes them (openssl rand -hex)."""
-    return {"POSTGRES_PASSWORD": secrets.token_hex(24), "GARAGE_RPC_SECRET": secrets.token_hex(32),
-            "GARAGE_ACCESS_KEY_ID": "GK" + secrets.token_hex(12), "GARAGE_SECRET_ACCESS_KEY": secrets.token_hex(32)}
+    """Secrets the way deploy/README.md makes them (openssl rand -hex), by file name."""
+    return {"postgres_password": secrets.token_hex(24), "garage_rpc_secret": secrets.token_hex(32),
+            "s3_access_key_id": "GK" + secrets.token_hex(12), "s3_secret_access_key": secrets.token_hex(32)}
+
+
+def write_secrets(folder: Path, values: dict[str, str]) -> Path:
+    """One file per secret, one line each, mode 0400, in a 0700 folder: what the README's steps make."""
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for name, value in values.items():
+        f = folder / name
+        if f.exists():
+            f.chmod(0o600)
+        f.write_text(value + "\n", encoding="utf-8")
+        f.chmod(0o400)
+    return folder
 
 
 def write_env(path: Path, values: dict[str, str]) -> Path:

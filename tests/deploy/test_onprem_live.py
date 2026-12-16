@@ -5,6 +5,8 @@ with the unmet requirement named. Run with ``-s --force-enable-socket`` to see t
 
 1. Build, then time ``docker compose up -d --wait`` to every service healthy. Fails above 60 s (the plan's budget).
 2. Health is 200 and another path 401 on the published port: the server started against Postgres and Garage.
+   No secret value shows in ``docker compose config``, ``docker inspect`` of any container (environment, labels,
+   command, mounts, health log), the containers' logs, or the images' config and layers. Counts only are printed.
 3. Take the gateway, the only container on ``edge``, off it. Now every container is on the internal ``backend``
    network only. Show that the server, Postgres, the gateway and the station cannot reach the internet (no route to
    a public address, no DNS for a public name).
@@ -21,7 +23,7 @@ import subprocess
 import time
 
 import pytest
-from deploy_kit import COMPOSE, fresh_secrets, write_env
+from deploy_kit import COMPOSE, fresh_secrets, write_env, write_secrets
 
 BUDGET_S = 60.0
 pytestmark = pytest.mark.skipif(os.environ.get("RPLAT_DEPLOY_LIVE") != "1",
@@ -50,17 +52,25 @@ def stack(tmp_path):
     if docker is None or _run([docker, "info"]).returncode != 0:
         pytest.skip("needs a running docker daemon")
     project = f"rplat-c11-test-{secrets.token_hex(3)}"
-    env_file = write_env(tmp_path / "site.env", {**fresh_secrets(), "RPLAT_PORT": str(18000 + secrets.randbelow(999))})
+    values = fresh_secrets()
+    folder = write_secrets(tmp_path / "secrets", values)
+    env_file = write_env(tmp_path / "site.env", {"RPLAT_SECRETS_DIR": str(folder),
+                                                 "RPLAT_PORT": str(18000 + secrets.randbelow(999))})
     base = [docker, "compose", "-f", str(COMPOSE), "-p", project, "--env-file", str(env_file)]
     try:
-        yield docker, project, base, env_file
+        yield docker, project, base, env_file, values
     finally:
         down = _run([*base, "--profile", "demo", "down", "-v", "--remove-orphans"], timeout=300)
         print(f"teardown: docker compose -p {project} down -v -> exit {down.returncode}")
 
 
+def _leaks(values: dict[str, str], text: str) -> dict[str, int]:
+    """How often each secret's value appears in ``text``, by the secret's name (never the value)."""
+    return {name: text.count(v) for name, v in values.items()}
+
+
 def test_compose_up_is_healthy_in_budget_and_the_demo_completes_with_no_route_out(stack):
-    docker, project, base, env_file = stack
+    docker, project, base, env_file, values = stack
     build = _run([*base, "build"], timeout=1800)
     assert build.returncode == 0, build.stderr[-4000:]
 
@@ -78,6 +88,20 @@ def test_compose_up_is_healthy_in_budget_and_the_demo_completes_with_no_route_ou
              for p in ("/health", "/sessions")}
     print(f"server on the published port: GET /health {codes['/health']}, GET /sessions {codes['/sessions']}")
     assert codes == {"/health": "200", "/sessions": "401"}
+
+    ids = _run([*base, "ps", "-aq"]).stdout.split()
+    images = sorted({_run([docker, "inspect", "-f", "{{.Image}}", i]).stdout.strip() for i in ids})
+    seen = {
+        "compose config": _run([*base, "--profile", "demo", "config"]).stdout + up.stdout + up.stderr,
+        f"docker inspect of {len(ids)} containers": _run([docker, "inspect", *ids]).stdout,
+        "container logs": _run([*base, "logs", "--no-color"]).stdout,
+        f"config and layers of {len(images)} images": "".join(
+            _run([docker, "image", "inspect", i]).stdout + _run([docker, "history", "--no-trunc", i]).stdout
+            for i in images)}
+    for where, text in seen.items():
+        found = _leaks(values, text)
+        print(f"secret values in {where}: {found}")
+        assert not any(found.values()), f"a secret's value is in {where}"
 
     gateway = _run([*base, "ps", "-q", "gateway"]).stdout.strip()
     off = _run([docker, "network", "disconnect", f"{project}_edge", gateway])
@@ -106,6 +130,9 @@ def test_compose_up_is_healthy_in_budget_and_the_demo_completes_with_no_route_ou
     demo_s = time.monotonic() - t0
     print(f"demo (station run, sync, verify) exit {demo.returncode} in {demo_s:.1f} s:\n{demo.stdout}")
     assert demo.returncode == 0, demo.stderr[-4000:]
+    found = _leaks(values, demo.stdout + demo.stderr + _run([*base, "logs", "--no-color"]).stdout)
+    print(f"secret values in the demo's output and every log after it: {found}")
+    assert not any(found.values())
     assert "0 differ; 0 not synced" in demo.stdout
 
     q = ("select kind, count(*) from records where kind in ('station', 'session', 'episode', 'stream') "

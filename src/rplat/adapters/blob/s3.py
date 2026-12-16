@@ -7,6 +7,7 @@ import secrets
 from pathlib import Path
 from typing import Any, Iterator
 
+from rplat.secretfile import env_secret
 from rplat.slots import BlobStore, check_key, register
 
 _MISSING = ("404", "NoSuchKey", "NotFound")
@@ -44,7 +45,9 @@ class S3BlobStore(BlobStore):
     it is https://s3.<region>.backblazeb2.com (set ``provider="b2"`` or RPLAT_S3_PROVIDER=b2).
 
     Options (argument, else env, else the provider default): ``provider`` (aws, r2, b2, minio), ``addressing_style``
-    (path, virtual, auto), ``signature_version`` (s3v4), ``checksum`` (when_required, when_supported)."""
+    (path, virtual, auto), ``signature_version`` (s3v4), ``checksum`` (when_required, when_supported).
+    Credentials: ``RPLAT_S3_ACCESS_KEY_ID`` and ``RPLAT_S3_SECRET_ACCESS_KEY``, or each read from the file its
+    ``*_FILE`` variable names (``rplat.secretfile``)."""
 
     REQUIRES = ("env:RPLAT_S3_BUCKET",)
     BLOCKS = "cloud file storage and sync"
@@ -81,8 +84,8 @@ class S3BlobStore(BlobStore):
                 cfg["response_checksum_validation"] = chk
             client = boto3.client(
                 "s3", endpoint_url=endpoint, region_name=region, config=Config(**cfg),
-                aws_access_key_id=os.environ.get("RPLAT_S3_ACCESS_KEY_ID"),
-                aws_secret_access_key=os.environ.get("RPLAT_S3_SECRET_ACCESS_KEY"))
+                aws_access_key_id=env_secret("RPLAT_S3_ACCESS_KEY_ID"),
+                aws_secret_access_key=env_secret("RPLAT_S3_SECRET_ACCESS_KEY"))
         self.s3 = client
 
     @classmethod
