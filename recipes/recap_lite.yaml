@@ -1,0 +1,20 @@
+# rung 4: bc weighted by exp(advantage / beta), capped, over a value baseline fit to episode outcomes
+key: recap-lite-sim6
+rung: recap_lite
+name: recap lite sim6 ball into tray
+trainer: recap_lite
+policy: bc_mlp
+compute: local
+max_seconds: 180
+execution: {horizon: 10, steps_per_call: 5}
+train:
+  seed: 0
+  steps: 3000
+  batch_size: 256
+  lr: 0.001
+  hidden: [128, 128]
+  gamma: 0.99              # discount of the episode outcome
+  beta: 0.3                # advantage temperature
+  max_weight: 10.0         # cap on a frame's advantage weight
+  value_hidden: [32]       # the value network
+  value_steps: 500

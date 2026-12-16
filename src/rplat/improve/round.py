@@ -13,10 +13,15 @@ Steps, in order (``STEPS``):
 4. **revise**: an A03 revision of the sessions the baseline was trained on plus the new one (integrity, trim idle,
    curate, stats).
 5. **train**: A11's queue (preflight, the ledger, A10 ``train_checkpoint``) with the recipe, then A10's latency
-   benchmark on this host, which a checkpoint needs before it may run here.
+   benchmark on this host, which a checkpoint needs before it may run here. A rung that starts from a base
+   checkpoint (``needs_base``: residual RL, distill) starts from the round's baseline. On an upper rung (3 and up,
+   C04) rung 1's own recipe is trained on the same revision too: the simpler rung that sits beside the result.
 6. **compare**: an A08 paired, interleaved plan of baseline and candidate on fresh initial conditions, frozen, run
    pair by pair through ``run_sim_session`` and System 0 (A11 ``run_plan``) until the comparison's first decision,
-   so the decision and the interval come from the same pairs, all that ran.
+   so the decision and the interval come from the same pairs, all that ran. On an upper rung two results sit beside
+   it, on the same initial conditions (``beside_step``): the scripted baseline, one session of one episode per
+   initial condition with its success rate and Wilson interval, and the simpler rung, an A08 comparison of the
+   simpler rung's checkpoint (as baseline) against the candidate. Neither decides the promotion.
 7. **advise**: A11's stage advisor on the stored comparison: continue, climb or stop (a recommendation).
 8. **promote**: A11 ``promote`` of the candidate, naming the comparison, only when the comparison says
    ``candidate_better``, is not exploratory and its interval is above zero, checked again at the write against the
@@ -58,6 +63,8 @@ DEFAULT_MIN_EFFECT = 0.3
 DEFAULT_EPISODES = 30
 COLLECT_SEED_STEP = 1000  # round n collects from seed 1000 * (n + 1)
 TRIAL_SEED_BASE = 100_000  # round n's trials start from 100000 + 1000 * n: never a collected placement
+UPPER_RUNG = 3  # from this rung up a scripted baseline and a simpler rung sit beside every result (C04)
+SIMPLER_RUNG = 1  # the simpler rung trained beside an upper rung's candidate: rung 1's own recipe
 _TRIES = 16
 
 
@@ -114,6 +121,10 @@ class RoundReport:
     verdict_reasons: list[str] = field(default_factory=list)
     promotion_id: str | None = None
     gate_refused: dict[str, str] = field(default_factory=dict)  # episode id -> why
+    simpler_checkpoint_id: str | None = None  # upper rungs: the simpler rung's checkpoint, same revision
+    scripted_session_id: str | None = None  # upper rungs: the scripted baseline on the same initial conditions
+    beside_plan_id: str | None = None
+    beside_comparison_id: str | None = None  # upper rungs: the simpler rung (baseline) against the candidate
     recorded: bool = True  # False when the round's end (stopped, or promoted then cut short) could not be written
     record_error: str | None = None
     numbers: list[Number] = field(default_factory=list)
@@ -129,7 +140,8 @@ class RoundReport:
         keys = ("round_id", "index", "station", "station_id", "workspace_id", "rung", "status", "stopped_at", "reason",
                 "baseline_id", "baseline_promotion_id", "session_id", "revision_id", "checkpoint_id", "plan_id",
                 "comparison_id", "decision", "exploratory", "exploratory_reasons", "verdict", "verdict_reasons",
-                "promotion_id", "gate_refused", "recorded", "record_error", "timings")
+                "promotion_id", "gate_refused", "simpler_checkpoint_id", "scripted_session_id", "beside_plan_id",
+                "beside_comparison_id", "recorded", "record_error", "timings")
         return {k: getattr(self, k) for k in keys} | {"numbers": [n.to_dict() for n in self.numbers]}
 
     def render(self) -> str:
@@ -162,6 +174,20 @@ class RoundReport:
                       f"{num('compare.ci_high', '{:+.3f}')}]  p {num('compare.p_value', '{:.4g}')}",
                       f"            decision {self.decision}"
                       + (f"  (exploratory: {'; '.join(self.exploratory_reasons)})" if self.exploratory else "")]
+        if self.scripted_session_id or self.beside_comparison_id:
+            lines.append("  beside    on the same initial conditions, never deciding the promotion:")
+        if self.scripted_session_id:
+            lines.append(f"            scripted baseline  {self.scripted_session_id}  "
+                         f"{num('beside.scripted.successes')} of {num('beside.scripted.episodes')} succeeded, rate "
+                         f"{num('beside.scripted.rate', '{:.3f}')}  95% interval "
+                         f"[{num('beside.scripted.ci_low', '{:.3f}')}, {num('beside.scripted.ci_high', '{:.3f}')}]")
+        if self.beside_comparison_id:
+            lines.append(f"            simpler rung {SIMPLER_RUNG}     {self.simpler_checkpoint_id}  "
+                         f"{num('beside.simpler.p_baseline', '{:.3f}')} against the candidate's "
+                         f"{num('beside.simpler.p_candidate', '{:.3f}')} over {num('beside.simpler.pairs')} pairs, "
+                         f"difference {num('beside.simpler.difference', '{:+.3f}')} "
+                         f"[{num('beside.simpler.ci_low', '{:+.3f}')}, {num('beside.simpler.ci_high', '{:+.3f}')}]  "
+                         f"{self.beside_comparison_id}")
         if self.verdict:
             lines.append(f"  advise    {self.verdict}: {'; '.join(self.verdict_reasons)}")
         if self.promotion_id:
@@ -312,14 +338,17 @@ def revise_step(platform: Any, *, name: str, sessions: Sequence[str], workspace_
     return revise(Datasets.from_platform(platform, index=idx), recipe)
 
 
-def train_step(platform: Any, *, recipe: Any, revision_id: str, member_id: str, workspace_id: str) -> Any:
+def train_step(platform: Any, *, recipe: Any, revision_id: str, member_id: str, workspace_id: str,
+               base_checkpoint_id: str | None = None) -> Any:
     """A11's queue (preflight, ledger, A10 training), then A10's latency benchmark on this host, recorded on the
-    checkpoint. Raises ``RuntimeError`` naming why when the job fails or the checkpoint cannot run here."""
+    checkpoint. Raises ``RuntimeError`` naming why when the job fails or the checkpoint cannot run here.
+    ``base_checkpoint_id``: what a rung with ``needs_base`` starts from."""
     from rplat.improve import latency as lat
     from rplat.improve.checkpoint import open_checkpoint
     from rplat.improve.queue import submit
 
-    res = submit(platform, recipe, revision_id=revision_id, member_id=member_id, workspace_id=workspace_id)
+    res = submit(platform, recipe, revision_id=revision_id, member_id=member_id, workspace_id=workspace_id,
+                 base_checkpoint_id=base_checkpoint_id)
     if res.status != "succeeded" or res.outcome is None:
         raise RuntimeError(f"training failed (job {res.training_job_id}): {res.error}")
     op = open_checkpoint(platform.meta, platform.blob, res.outcome.checkpoint.id)
@@ -418,6 +447,72 @@ def compare_step(platform: Any, wiring: Any, *, station: Any, baseline_id: str, 
     if result is None:
         raise RuntimeError(f"plan {plan.id} has no pair to run")
     return plan, result, save_comparison(meta, result)
+
+
+def simpler_recipe() -> Any:
+    """The simpler rung trained beside an upper rung's candidate: rung ``SIMPLER_RUNG``'s own recipe."""
+    from rplat.improve.ladder import rung
+    from rplat.improve.recipe import RecipeConfig
+
+    return RecipeConfig.from_dict(dict(rung(SIMPLER_RUNG).default_recipe))
+
+
+def scripted_numbers(meta: Any, session_id: str, workspace_id: str, index: Any = None) -> list[Number]:
+    """The scripted baseline's episodes, successes, rate and 95% Wilson interval, read from the session's stored
+    episodes. Each outcome is read from the index (the episode with what was decided laid over it: where the loop
+    stores the sim's verdict), or the meta store's record when no index is given. An episode with no judged outcome
+    is refused: an unknown never counts as either."""
+    from rplat.eval.stats import wilson
+
+    eps = captured_episodes(meta, session_id, workspace_id)
+    outcomes = {}
+    for e in eps:
+        try:
+            outcomes[e.id] = index.episode(e.id).outcome if index is not None else e.outcome
+        except KeyError:
+            outcomes[e.id] = None
+    unjudged = [e.id for e in eps if outcomes[e.id] not in ("success", "failure")]
+    if not eps or unjudged:
+        raise RuntimeError(f"scripted session {session_id}: {len(eps)} finished episodes, unjudged {unjudged[:5]}: "
+                           "the scripted baseline beside the result needs every episode judged")
+    k, n = sum(1 for e in eps if outcomes[e.id] == "success"), len(eps)
+    lo, hi = wilson(k, n)
+    return [Number("beside.scripted.episodes", n, session_id), Number("beside.scripted.successes", k, session_id),
+            Number("beside.scripted.rate", k / n, session_id), Number("beside.scripted.ci_low", lo, session_id),
+            Number("beside.scripted.ci_high", hi, session_id)]
+
+
+def beside_step(platform: Any, wiring: Any, *, station: Any, candidate_id: str, simpler_id: str, pairs: int,
+                seed: int, episode_s: float, min_effect: float, workspace_id: str, allow_fakes: bool,
+                on_plan: Any = None) -> tuple[Any, Any, Any, Any]:
+    """What sits beside an upper rung's result, on the main comparison's initial conditions (``pairs`` of them from
+    trial seed ``seed``, the same start pose): the scripted baseline, one session of ``pairs`` episodes (episode i
+    from seed ``seed + i``), and an A08 comparison of the simpler rung's checkpoint (baseline) against the
+    candidate (``compare_step``). Returns ``(scripted session, plan, result, stored comparison)``. Every scripted
+    episode must have started from its planned seed and been judged, or the step fails."""
+    from rplat.safety import reset_stations
+    from rplat.schema import Episode
+    from rplat.station.loop import run_sim_session
+
+    reset_stations()
+    ses = run_sim_session(platform, wiring, episodes=pairs, workspace_id=workspace_id, policy_name="scripted",
+                          seed=seed, episode_s=episode_s, sim_time=True, threaded=False, allow_fakes=allow_fakes)
+    if ses.stopped:
+        raise RuntimeError(f"the scripted baseline session {ses.session_id} stopped: {ses.stopped}")
+    seeds = []
+    for r in ses.episodes:
+        ep = platform.meta.try_get(Episode, r.episode_id) if r.episode_id else None
+        seeds.append(ep.initial_condition.seed if ep is not None else None)
+    if seeds != [seed + i for i in range(pairs)]:
+        raise RuntimeError(f"the scripted baseline session {ses.session_id} ran seeds {seeds[:5]}..., not the "
+                           f"comparison's {seed} to {seed + pairs - 1}: it would not sit on the same initial "
+                           "conditions")
+    scripted_numbers(platform.meta, ses.session_id, workspace_id, _index_of(platform))  # judged, or fail here
+    plan, result, c = compare_step(platform, wiring, station=station, baseline_id=simpler_id,
+                                   candidate_id=candidate_id, pairs=pairs, seed=seed, episode_s=episode_s,
+                                   min_effect=min_effect, workspace_id=workspace_id, allow_fakes=allow_fakes,
+                                   on_plan=on_plan)
+    return ses, plan, result, c
 
 
 def promotion_problem(c: Any) -> str | None:
@@ -577,8 +672,9 @@ def checkpoint_numbers(ck: Any) -> list[Number]:
     return out
 
 
-def _numbers_from_records(meta: Any, report: RoundReport) -> None:
-    """Fill the report's numbers, each read back from the stored record it names."""
+def _numbers_from_records(meta: Any, report: RoundReport, index: Any = None) -> None:
+    """Fill the report's numbers, each read back from the stored record it names (scripted outcomes from ``index``
+    when given: ``scripted_numbers``)."""
     from rplat.schema import Checkpoint, Comparison, DatasetRevision
 
     nums: list[Number] = []
@@ -598,6 +694,16 @@ def _numbers_from_records(meta: Any, report: RoundReport) -> None:
                  Number("compare.difference", c.p_candidate - c.p_baseline, c.id),
                  Number("compare.ci_level", c.ci_level, c.id), Number("compare.ci_low", c.ci_diff[0], c.id),
                  Number("compare.ci_high", c.ci_diff[1], c.id), Number("compare.p_value", c.p_value, c.id)]
+    if report.scripted_session_id:
+        nums += scripted_numbers(meta, report.scripted_session_id, report.workspace_id, index)
+    if report.beside_comparison_id:
+        c = meta.get(Comparison, report.beside_comparison_id)
+        nums += [Number("beside.simpler.pairs", c.n_candidate, c.id),
+                 Number("beside.simpler.p_baseline", c.p_baseline, c.id),
+                 Number("beside.simpler.p_candidate", c.p_candidate, c.id),
+                 Number("beside.simpler.difference", c.p_candidate - c.p_baseline, c.id),
+                 Number("beside.simpler.ci_low", c.ci_diff[0], c.id),
+                 Number("beside.simpler.ci_high", c.ci_diff[1], c.id)]
     report.numbers = [n for n in report.numbers if n.name.startswith("gate.")] + nums
 
 
@@ -681,14 +787,26 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
         run.done(revision_id=revised.revision.id, sessions=sessions, dropped=dict(revised.dropped))
 
         run.start("train")
+        upper = recipe.rung.number >= UPPER_RUNG
         ck, _bench, job = train_step(platform, recipe=recipe, revision_id=revised.revision.id, member_id=member_id,
-                                     workspace_id=workspace_id)
+                                     workspace_id=workspace_id,
+                                     base_checkpoint_id=baseline_id if recipe.rung.needs_base else None)
         if ck.id == baseline_id:
             raise RuntimeError(f"training gave back the baseline itself ({ck.id}): nothing new to compare")
         report.checkpoint_id = ck.id
         run.update(checkpoint_id=ck.id)
+        beside_ids: dict[str, Any] = {}
+        if upper:  # the simpler rung, on the same revision, sits beside the result
+            simple, _sb, sjob = train_step(platform, recipe=simpler_recipe(), revision_id=revised.revision.id,
+                                           member_id=member_id, workspace_id=workspace_id)
+            if simple.id in (ck.id, baseline_id):
+                raise RuntimeError(f"the simpler rung's checkpoint is {simple.id}, the candidate or the baseline: "
+                                   "nothing to set beside the result")
+            report.simpler_checkpoint_id = simple.id
+            beside_ids = {"simpler_checkpoint_id": simple.id, "simpler_training_job_id": sjob.training_job_id}
         run.done(checkpoint_id=ck.id, training_job_id=job.training_job_id, recipe_id=job.recipe.id if job.recipe
-                 else None, estimate_id=job.estimate.id, actual_id=job.actual.id)
+                 else None, estimate_id=job.estimate.id, actual_id=job.actual.id,
+                 base_checkpoint_id=baseline_id if recipe.rung.needs_base else None, **beside_ids)
 
         run.start("compare")
         plan, result, c = compare_step(platform, wiring, station=station, baseline_id=baseline_id,
@@ -700,8 +818,18 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
         report.decision, report.exploratory = c.decision, c.exploratory
         report.exploratory_reasons = list(result.exploratory_reasons)
         run.update(comparison_id=c.id)
-        run.done(plan_id=plan.id, comparison_id=c.id, trial_seed=trial_seed,
-                 pairs_run=result.pairs.n + result.pairs_excluded)
+        pairs_run = result.pairs.n + result.pairs_excluded
+        beside_ids = {}
+        if upper:
+            ses, bplan, _bres, bc = beside_step(
+                platform, wiring, station=station, candidate_id=ck.id, simpler_id=report.simpler_checkpoint_id,
+                pairs=pairs_run, seed=trial_seed, episode_s=s.trial_episode_s, min_effect=s.min_effect,
+                workspace_id=workspace_id, allow_fakes=allow_fakes,
+                on_plan=lambda p: setattr(report, "beside_plan_id", p.id))
+            report.scripted_session_id, report.beside_comparison_id = ses.session_id, bc.id
+            beside_ids = {"scripted_session_id": ses.session_id, "beside_plan_id": bplan.id,
+                          "beside_comparison_id": bc.id}
+        run.done(plan_id=plan.id, comparison_id=c.id, trial_seed=trial_seed, pairs_run=pairs_run, **beside_ids)
 
         run.start("advise")
         advice = advise_stored(meta, c.id, rung_of_candidate=recipe.rung.number, target=s.target)
@@ -723,17 +851,17 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
             report.status = "not_promoted"
             report.reason = why = not_confirmed
         run.done(comparison_id=c.id, promotion_id=report.promotion_id)
-        _numbers_from_records(meta, report)
+        _numbers_from_records(meta, report, _index_of(platform))
         run.update(state="done", decision=advice.verdict, decision_reason=f"{'; '.join(advice.reasons)}; {why}"[:2000])
         return report
     except (AdviceRefused, PromotionRefused, CheckpointRefused, RuntimeError, ValueError) as e:
         if run is None:  # the claim itself was refused: nothing recorded
             raise
-        _numbers_quietly(meta, run.report)
+        _numbers_quietly(meta, run.report, _index_of(platform))
         raise run.stop(f"{type(e).__name__}: {e}") from e
     except BaseException as e:  # Ctrl-C, a stop signal or anything unexpected: its end recorded, then raised
         if run is not None:
-            _numbers_quietly(meta, run.report)
+            _numbers_quietly(meta, run.report, _index_of(platform))
             run.stop(f"{type(e).__name__}: {e}".rstrip(": "))
             e.round_report = run.report  # type: ignore[attr-defined]  # what the command says about it
         raise
@@ -777,12 +905,22 @@ def landed(fn: Any) -> tuple[Any, str | None]:
                           f"row's live_checkpoint_id was not updated ({e})")
 
 
-def _numbers_quietly(meta: Any, report: RoundReport) -> None:
+def _numbers_quietly(meta: Any, report: RoundReport, index: Any = None) -> None:
     """The numbers of a round that is stopping, as far as they can be read: the stop is what must be heard."""
     try:
-        _numbers_from_records(meta, report)
+        _numbers_from_records(meta, report, index)
     except Exception:  # noqa: BLE001
         pass
+
+
+def _index_of(platform: Any) -> Any:
+    """The platform's episode index, or None when it cannot be opened (the meta store's records are read then)."""
+    try:
+        from rplat.data.index import Index
+
+        return Index(platform.home / "index")
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def promote_over(platform: Any, checkpoint_id: str, *, baseline_id: str, station: Any, member_id: str,

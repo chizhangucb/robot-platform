@@ -1,0 +1,18 @@
+# rung 3: bc on aggregated data, corrections weighted up, the policy's mistakes before a takeover dropped
+key: dagger-weighted-sim6
+rung: dagger_weighted
+name: dagger weighted sim6 ball into tray
+trainer: dagger_weighted
+policy: bc_mlp
+compute: local
+max_seconds: 180
+execution: {horizon: 10, steps_per_call: 5}
+train:
+  seed: 0
+  steps: 3000
+  batch_size: 256
+  lr: 0.001
+  hidden: [128, 128]
+  correction_weight: 4.0   # a person correcting (takeover start, correcting)
+  policy_weight: 0.5       # the policy's own frames
+  pre_takeover_steps: 15   # policy frames this many steps before a takeover weigh 0
