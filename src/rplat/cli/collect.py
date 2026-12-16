@@ -44,6 +44,8 @@ def _text(r) -> str:
         lines.append(f"  #{e.index} {e.episode_id}  {e.end_reason}  {e.outcome}  {e.ticks} ticks  [{labels}]")
     lines.append(r.coverage_text)
     lines.append(f"  gate: {'PASS' if r.gate_passed else 'BLOCKED' if r.gate_passed is False else 'not run'}")
+    if r.blob_problem:
+        lines.append(f"  not in the blob store: {r.blob_problem}")
     if r.stopped:
         lines.append(f"  stopped: {r.stopped}")
     return "\n".join(lines)
@@ -170,7 +172,7 @@ def _collect(ctx, station, teleop, episodes, config, workspace, seed, episode_s,
     from rplat.station.coverage import SIM6_BALL_GRID, Grid
     from rplat.station.discovery import load_wiring, require_allowed
     from rplat.station.executor import LoadRefused
-    from rplat.station.loop import SessionInterrupted, StationBlocked
+    from rplat.station.loop import SessionInterrupted, StationBlocked, with_notes
     from rplat.station.snapshot import LOCAL_WORKSPACE_ID
 
     if station not in STATIONS:
@@ -206,24 +208,25 @@ def _collect(ctx, station, teleop, episodes, config, workspace, seed, episode_s,
                                 placement=placement, grid=g, tags=tuple(label), stall_s=stall_s,
                                 allow_fakes=cfg.allow_fakes, sim_time=sim_time, threaded=not sim_time,
                                 device_kwargs={"keys": keys} if keys else leader)
-    except SessionInterrupted as e:  # a stop signal: the session is sealed and indexed first; say where it is
+    except SessionInterrupted as e:  # a stop signal: the session is ended first; say what state its file is in
         emit(e.result.to_dict(), wants_json(ctx, as_json), _text(e.result))
         typer.echo(f"interrupted: session {e.result.path} is {e.result.file_state}", err=True)
         raise typer.Exit(stop_signals.exit_code(e)) from None
     except KeyboardInterrupt as e:  # before the session existed (station check, setup): nothing to seal
-        typer.echo(f"interrupted before the session started: {type(e).__name__}: {e}".rstrip(": "), err=True)
+        typer.echo(f"interrupted before the session started: {type(e).__name__}: {with_notes(e)}".rstrip(": "),
+                   err=True)
         raise typer.Exit(stop_signals.exit_code(e)) from None
     except StationBlocked as e:
-        typer.echo(f"station check did not pass, nothing moved:\n{e}", err=True)
+        typer.echo(f"station check did not pass, nothing moved:\n{with_notes(e)}", err=True)
         raise typer.Exit(1) from None
     except (LoadRefused, ConfigError, ValueError) as e:
-        typer.echo(str(e), err=True)
+        typer.echo(with_notes(e), err=True)
         raise typer.Exit(2) from None
     except Exception as e:
         if not stop_signals.interrupted(e):
             raise
         # a stop that landed inside a lazy import came back as that import's error (``initialization failed``)
-        typer.echo(f"interrupted: {type(e).__name__}: {e}", err=True)
+        typer.echo(f"interrupted: {type(e).__name__}: {with_notes(e)}", err=True)
         raise typer.Exit(stop_signals.exit_code(e)) from None
     finally:
         if keys is not None:

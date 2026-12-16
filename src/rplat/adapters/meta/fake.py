@@ -1,6 +1,7 @@
 """In-memory meta store. Stores JSON, never the live object, so a caller cannot change a stored record."""
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 import threading
@@ -57,6 +58,22 @@ class FakeMetaStore(MetaStore):
 
     def reopen(self) -> "FakeMetaStore":
         return FakeMetaStore(self._db)
+
+    @property
+    def store_key(self) -> str:
+        return self._db.key
+
+    @contextlib.contextmanager
+    def hold_writes(self, timeout_s: float):
+        """The SQL adapters' ``hold_writes``: the lock every write takes, within ``timeout_s`` or ``WritesBusy``."""
+        from rplat.store.integrity import WritesBusy
+
+        if not self._db.lock.acquire(timeout=max(0.0, timeout_s)):
+            raise WritesBusy(f"the meta store's write lock was not free within {timeout_s:g} s")
+        try:
+            yield lambda: iter([(k, i, row[0]) for (k, i), row in list(self._db.rows.items())])
+        finally:
+            self._db.lock.release()
 
     def usage_ledger(self, store: str):
         """The storage quota's in-memory usage for one blob store, shared by every ``reopen``."""

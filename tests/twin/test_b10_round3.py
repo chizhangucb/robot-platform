@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 from b08_helpers import run_all, upgrade
-from test_b10 import _gen, rig  # noqa: F401  fixture for this module
+from test_b10 import _gen, grant, rig  # noqa: F401  fixture for this module
 from test_b10_round2 import _sealed
 
 from rplat import assets
@@ -675,7 +675,7 @@ def test_a_generated_episode_never_reads_as_captured_downstream(rig, tmp_path): 
     capture = Rights().provenance
     done = _gen(rig, count=2)
     for eid in done.episode_ids:
-        rig.ds.index.add_label(eid, "allowed_export", "rlds")
+        grant(rig, eid, "rlds")
     rig.ds.refresh()
     revised = revise(rig.ds, RevisionRecipe.from_dict({
         "name": "generated only", "task": rig.task, "sessions": [done.session_id],

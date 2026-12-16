@@ -14,7 +14,7 @@ import json
 
 import pytest
 from dataset_helpers import EpSpec, World
-from export_helpers import allow, side_door_license
+from export_helpers import allow, grant_export, side_door_license
 from test_chi1017_allow_export import _set_rights, captured, run
 from test_chi1030_unclear_rights import _grant_then_export, home  # noqa: F401  (home: the plain local home fixture)
 from test_import_crash_points import HZ, ep as source_ep
@@ -264,7 +264,10 @@ def test_any_row_of_any_kind_makes_a_shared_read_stale(world, key):
     read.index_episode(world.root)
     assert not read.stale()
     value = {"label": "x", "outcome": "success", "allowed_export": "gr00t"}[key]
-    world.index.add_label(world.root, key, value)
+    if key == "allowed_export":  # a grant is an Admin's (R2)
+        grant_export(world.index, world.platform.meta, world.root, value)
+    else:
+        world.index.add_label(world.root, key, value)
     assert read.stale()
 
 

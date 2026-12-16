@@ -27,7 +27,7 @@ def world(tmp_path):
 
     - ws A (alice's home): alice Admin, bob Operator on station s1 (so he may start sessions there), eve Engineer.
     - ws B (dora's home): dora Admin; alice is not a member there."""
-    plat = Platform.ephemeral(tmp_path / "people")
+    plat = Platform.ephemeral(tmp_path)  # the own store of the home holding <tmp_path>/index (R2 round 1)
     login = FakeLogin()
     access = Access(plat.meta, login, cache_s=0)
 

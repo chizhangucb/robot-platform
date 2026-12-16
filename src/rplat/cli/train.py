@@ -3,10 +3,12 @@
   rplat train --revision ds_... --recipe bc.yaml --member mem_...    # prints the checkpoint id
   rplat checkpoint latency ck_...                                    # before it may run on this host
   rplat checkpoint show ck_...
+  rplat checkpoint gc [--apply]                                      # unreferenced artifacts: list, then delete
 
 Training runs as a local job with a time cap (the recipe's ``max_seconds``). Exit 0 and the checkpoint id; exit 1
 when the job ran and failed (its exit status is named and recorded on the training job, nothing is stored); exit 2
-when training was refused before it started (revision, stats, rights, recipe).
+when training was refused before it started (revision, stats, rights, recipe). ``checkpoint gc`` exits 2 when it
+refused to run (nothing deleted), 1 when a delete failed, else 0.
 """
 from __future__ import annotations
 
@@ -83,7 +85,7 @@ def register(app: typer.Typer) -> None:
             "  next: rplat checkpoint latency " + out.checkpoint.id])
         emit(data, wants_json(ctx, as_json), text)
 
-    grp = typer.Typer(help="Trained checkpoints: latency on this host, details.", no_args_is_help=True)
+    grp = typer.Typer(help="Trained checkpoints: latency on this host, details, cleanup.", no_args_is_help=True)
 
     @grp.command("latency")
     def latency(ctx: typer.Context, checkpoint: str = typer.Argument(..., help="Checkpoint id (ck_...)."),
@@ -134,5 +136,33 @@ def register(app: typer.Typer) -> None:
                  f"  horizon {ex['horizon']}  steps per call {ex['steps_per_call']}  dt {ex['dt']:.6g} s"]
         lines += [f"  {k} {v:g}" for k, v in sorted(ck.metrics.items())]
         emit(d, wants_json(ctx, as_json), "\n".join(lines))
+
+    @grp.command("gc")
+    def gc(ctx: typer.Context,
+           apply: bool = typer.Option(False, "--apply", help="Delete the unreferenced artifacts (default: list only)."),
+           min_age_s: float = typer.Option(None, "--min-age-s", help="Keep artifacts younger than this "
+                                           "(default: 3600)."),
+           as_json: bool = JsonOption) -> None:
+        """Checkpoint artifacts nothing references (a training that failed after its commit leaves one): listed, and
+        deleted with --apply. A key any record names, a station has not synced, or that is too young stays. Refused
+        when another home shares the blob directory, or who uses it is not known."""
+        from rplat.improve.checkpoint import GC_MIN_AGE_S, collect_artifacts
+
+        rep = collect_artifacts(_platform(), apply=apply, min_age_s=GC_MIN_AGE_S if min_age_s is None else min_age_s)
+        if rep.refused:
+            typer.echo(f"refused: {rep.refused}", err=True)
+            raise typer.Exit(2)
+        lines = [f"{'deleted' if apply else 'would delete'} {len(rep.deleted if apply else rep.deletable)} "
+                 f"unreferenced artifact(s), kept {len(rep.kept)}"]
+        lines += [f"  {'deleted' if apply else 'unreferenced'} {k}" for k in (rep.deleted if apply else rep.deletable)]
+        lines += [f"  kept {k}: {why}" for k, why in sorted(rep.kept.items())]
+        lines += [f"  {'deleted' if apply else 'stale'} partial write {k}"
+                  for k in (rep.temp_deleted if apply else rep.stale_temp)]
+        lines += [f"  FAILED {k}: {why}" for k, why in sorted(rep.failed.items())]
+        if not apply and (rep.deletable or rep.stale_temp):
+            lines.append("dry run: nothing deleted; run again with --apply to delete")
+        emit(rep.to_dict(), wants_json(ctx, as_json), "\n".join(lines))
+        if rep.failed:
+            raise typer.Exit(1)
 
     app.add_typer(grp, name="checkpoint")

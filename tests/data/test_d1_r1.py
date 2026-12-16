@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from dataset_helpers import World
-from export_helpers import allow, decide_license, pattern_specs, revision
+from export_helpers import admin_of, allow, pattern_specs, revision
 
 from rplat.data import retention, retention_lease
 from rplat.data.export import ExportRefused, base, export_revision
@@ -298,11 +298,14 @@ def test_a_revoke_after_an_exports_check_retracts_it_at_the_next_apply(world, tm
 
 
 def test_any_permission_change_after_the_check_voids_it_too(world, tmp_path):
-    """The same snapshot compare as the check itself: a licence changed to one that still allows the format."""
+    """The same snapshot compare as the check itself: a change that still allows the format (another format
+    withdrawn). A licence decided again no longer still allows it: the revision's copy names a superseded decision
+    (R2, CHI-1067), so it is refused for its rights (tests/data/test_r2_export_grants.py)."""
     rev, ids = revision(world, pattern_specs(1))
     out = tmp_path / "out"
     ex = export_revision(world.ds, rev, "lerobot", out)
-    decide_license(world.index, world.platform.meta, ids[0], "CC-BY-4.0")
+    meta = world.platform.meta
+    world.index.decide_export([ids[0]], "gr00t", allow=False, member_id=admin_of(meta, world.ws), meta=meta)
     world.ds.refresh()
     done = retention.apply(world.ds, RULE, now_ns=NOW)
     assert [(r["export_id"], r["state"]) for r in done.retractions] == [(ex.export_id, "retracted")]
