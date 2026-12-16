@@ -231,14 +231,16 @@ def test_29_97_and_30_hz_are_two_rates(world, tmp_path):
 @pytest.mark.parametrize(("snapshot_hz", "refused"), [(30, True), (50, False)])
 def test_bc_refuses_generated_50_hz_data_recorded_under_a_30_hz_snapshot(tmp_path, monkeypatch, snapshot_hz,
                                                                          refused):
-    """``twin generate`` stamps at its own 50 Hz and records the station's current snapshot, and BC took its rate
-    from the snapshot: 50 Hz frames would train at dt = 1/30. Built with the generator's own session writer
-    (``record_reference``, the System 0 rollout ``generate`` uses) instead of an L3 twin."""
+    """A session stamped at 50 Hz under a 30 Hz snapshot (what ``twin generate`` wrote before CHI-1019, which now
+    refuses it) is refused by BC, which took its rate from the snapshot: 50 Hz frames would train at dt = 1/30.
+    Built with the generator's own session writer (``record_reference``, the System 0 rollout ``generate`` uses)
+    instead of an L3 twin."""
     from rplat.data.session import SessionReader
     from rplat.improve.checkpoint import TrainingRefused
     from rplat.schema import StationSnapshot
     from rplat.adapters.data_source.sim_generator import JOINTS as SIM6
-    from rplat.twin.generate import HZ, record_reference
+    from rollout_sessions import record_reference
+    from rplat.twin.generate import HZ
 
     assert HZ == 50
     w = bc_world(tmp_path, monkeypatch, snapshot_hz=snapshot_hz, joints=SIM6)

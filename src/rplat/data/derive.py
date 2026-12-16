@@ -37,6 +37,7 @@ from rplat.data.revision import (
     RevisionRefused,
     canonical,
     check_revision,
+    generated_reason,
     held_out_ids,
     held_out_sets,
     held_out_sessions,
@@ -50,7 +51,7 @@ from rplat.data.revision import (
 from rplat.schema import DatasetRevision, Episode, HeldOutSet, NormStats, Split, new_id
 
 #: parameters the runner supplies to steps; a recipe cannot set them
-INJECTED = frozenset({"sessions", "exceptions", "roots", "held_out", "held_sessions", "train"})
+INJECTED = frozenset({"sessions", "exceptions", "roots", "held_out", "held_sessions", "generated_sessions", "train"})
 RECIPE_KEYS = frozenset({"name", "task", "task_version", "sessions", "held_out", "steps"})
 
 
@@ -168,6 +169,40 @@ def _exceptions(ds: Datasets, workspace_id: str, sessions: Sequence[str], statio
     return out
 
 
+def _bind_keys(ds: Datasets, built: Any, key: str) -> None:
+    """Set the keys ``built``'s session is indexed under so each names its own bytes (CHI-981, F2). ``key`` is where
+    the file was read. A raw key a store already holds for the session (the index's copy, then the meta store's) is
+    kept only when the blob store's bytes under it hash to the ``raw_sha256`` of the file just read (retention goes
+    on seeing that key as this session's); any other stored key names other bytes or none, so ``key`` replaces it,
+    as before. A recovered copy's key is kept only when it names the copy (the copy sits at that key under home, or
+    the blob store's bytes there hash to the copy's recorded hash); else it is the copy's own path, where
+    ``recover_unsealed`` wrote it."""
+    from rplat.data.revision import blob_sha256
+    from rplat.schema import Session
+
+    ses = built.session
+    stored: list[str] = []
+    if ds.index is not None:
+        try:
+            stored.append(ds.index.session(ses.id).raw_log_key or "")
+        except KeyError:
+            pass
+    got = ds.meta.try_get(Session, ses.id)
+    if got is not None:
+        stored.append(got.raw_log_key or "")
+    raw = next((k for k in dict.fromkeys(stored) if k and k != key and ses.raw_sha256
+                and blob_sha256(ds, k) == ses.raw_sha256), key)
+    rec = ses.recovered_log_key
+    if built.recovery is not None and rec:
+        copy = Path(built.recovery.path).resolve()
+        want = built.recovery.derivation.params.get("recovered_sha256")
+        at_home = ds.home is not None and (Path(ds.home) / rec).resolve() == copy
+        if not at_home and not (want and blob_sha256(ds, rec) == want):
+            rec = str(copy)
+    if (raw, rec) != (ses.raw_log_key, ses.recovered_log_key):
+        built.session = ses.model_copy(update={"raw_log_key": raw, "recovered_log_key": rec})
+
+
 def _resolve_sources(ds: Datasets, sources: Sequence[str]) -> list[Episode]:
     """Index the raw files named (a path is ingested; an id must already be in the index) and return their
     captured episodes, in session then episode order."""
@@ -181,8 +216,14 @@ def _resolve_sources(ds: Datasets, sources: Sequence[str]) -> list[Episode]:
                 raise ValueError("raw files need an index to be read into: pass one")
             sid = SessionReader(p).meta.session_id
             home_sessions = (ds.home / "sessions").resolve() if ds.home else None
-            key = None if home_sessions == p.resolve().parent else str(p.resolve())  # remember where it is
-            built = ds.index.ingest(p, raw_log_key=key, meta=ds.meta)
+            # inside home/sessions: the key the index gives it; elsewhere: remember where it is
+            key = f"sessions/{p.name}" if home_sessions == p.resolve().parent else str(p.resolve())
+            # read once; the keys are bound to the digest of those bytes before anything is published (F2)
+            built = ds.index._prepare(p, key)
+            _bind_keys(ds, built, key)
+            if built.recovery is not None:
+                ds.meta.put(built.recovery.derivation)
+            ds.index.publish([built])
             # a crashed file is read through its recovered copy, checked against the copy's own recorded hash
             ds.paths[sid] = built.recovery.path if built.recovery is not None else p
             ids.append(sid)
@@ -231,6 +272,9 @@ def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None
     held_sess = held_out_sessions(ds, ws)  # the whole session of a held-out episode is held out
 
     pool, held = [], []
+    seen_generated: dict[str, str | None] = {}
+    generated_ids = {e.id for e in episodes if generated_reason(ds, e.id, seen_generated)}
+    generated = {e.session_id for e in episodes if e.id in generated_ids}
     for e in episodes:
         bad = [f for f in REFUSED_FLAGS if f in e.validity_flags]
         why = ds.gate_problem(e)
@@ -240,10 +284,17 @@ def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None
             dropped[e.id] = f"failed the integrity gate: {why}"
         elif e.task_id is not None and e.task_id != recipe.task:
             dropped[e.id] = f"for task {e.task_id}, the recipe is for {recipe.task}"  # held out or not: never here
+        elif e.session_id in held_sess and e.session_id in generated:
+            dropped[e.id] = "generated, in a held-out session: generated data never scores, and held out never trains"
         elif e.session_id in held_sess:
             held.append(e)  # scored only: goes to the eval split
         else:
             pool.append(e)
+    fraction = float(ho.get("fraction", 0.0)) if "id" not in ho else 0.0
+    if fraction > 0.0 and pool and not held and {e.session_id for e in pool} <= generated:
+        raise RevisionRefused([f"held_out fraction {fraction:g} was asked, but every session this recipe could hold "
+                               "out is generated data, which never scores: nothing would be held out, so the "
+                               "revision would have no held-out episode to score. Add captured sessions"])
     if not pool:
         raise RevisionRefused(["no episode left to build a revision from"
                                + ("; " + "; ".join(f"{k}: {v}" for k, v in list(dropped.items())[:3]) if dropped else "")])
@@ -275,7 +326,9 @@ def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None
                         held_out_set_id=held_pinned)
     cur_rev = store(base, drv)
     revisions = [cur_rev]
-    cur = list(pool)
+    # the steps see the source every reader uses (``episode_source``): generated when any stored marker says so, so
+    # a curate or mix by source, and a step that derives episodes, treat generated data as generated
+    cur = [e.model_copy(update={"source": "generated"}) if e.id in generated_ids else e for e in pool]
     splits: list[tuple[str, str, list[str]]] = []
     mix: dict[str, float] = {}
     stations = sorted({e.station_id for e in episodes})
@@ -289,6 +342,7 @@ def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None
         if step.name == "split":
             ctx["held_out"] = sorted(held_ids)
             ctx["held_sessions"] = sorted({e.session_id for e in held})  # this recipe's, which go to eval
+            ctx["generated_sessions"] = sorted(generated)  # ``generated_reason``: these train whole, never score
         out = impl.run(cur, {**step.params, **ctx})
         by_id = {e.id: e for e in cur}
         unknown = [k for k in out.kept if k not in by_id]

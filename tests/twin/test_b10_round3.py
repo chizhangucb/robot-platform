@@ -26,7 +26,7 @@ from rplat.data.session import SessionError, SessionMeta, SessionReader, Session
 from rplat.platform import Platform
 from rplat.schema import Derivation, InitialCondition, new_id
 from rplat.twin.gates import TwinState
-from rplat.twin.generate import record_failure
+from rollout_sessions import record_failure
 from rplat.twin.reproduce import ReproduceRefused, actions_of, reproduce
 from rplat.twin.scene import scene_from_sim6
 
@@ -542,7 +542,7 @@ def _reset_generated(rig):  # noqa: F811
 _WORKER = r"""
 import os, signal, sys
 from pathlib import Path
-sys.path.insert(0, {twin!r})
+sys.path[:0] = [{twin!r}, {tests!r}]
 from test_b10 import make_rig, _gen
 from rplat.data import generate_journal as gj
 import rplat.twin.generate as gen
@@ -590,7 +590,7 @@ KILL_POINTS = ("staged", "drafted", "publishing", "moved", "recorded", "switched
 @pytest.mark.parametrize("point", KILL_POINTS)
 def test_kill_9_at_each_point_then_open_again(tmp_path, point):
     home = tmp_path / "home"
-    code = _WORKER.format(twin=str(TWIN), home=str(home), point=point)
+    code = _WORKER.format(twin=str(TWIN), tests=str(TWIN.parent), home=str(home), point=point)
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300,
                           env={**os.environ, "PYTHONPATH": f"{TWIN}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"})
     assert proc.returncode == -signal.SIGKILL, (proc.returncode, proc.stdout[-2000:], proc.stderr[-4000:])

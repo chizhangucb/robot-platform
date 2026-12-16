@@ -239,14 +239,24 @@ def _load() -> list[float]:
         return []
 
 
-def device_kwargs(teleop: str, station: str) -> dict[str, Any] | None:
-    """What a teleop device needs on this station. A simulated leader arm needs a path to follow: sim6's own ball
-    into tray path (the one its scripted baseline runs), as a person at a leader arm would move it."""
-    if teleop == "sim_leader" and station == "sim6":
-        from rplat.adapters.robot.sim6 import SCRIPTED_SPEED, SCRIPTED_WAYPOINTS
+def device_kwargs(teleop: str, wiring: Any) -> dict[str, Any] | None:
+    """What a teleop device needs on this station. A simulated leader arm needs a path to follow: the station arm's
+    own ball into tray path (the one its scripted baseline runs, ``SCRIPTED_PATH`` on the robot class named by the
+    station config), with that arm's joints, as a person at a leader arm would move it. ``wiring`` is the station
+    config (``SimWiring``); a bare station name means the sim6 arm, as before B01."""
+    if teleop != "sim_leader":
+        return None
+    from rplat import slots
 
-        return {"waypoints": SCRIPTED_WAYPOINTS, "speed": SCRIPTED_SPEED}
-    return None
+    if isinstance(wiring, str):  # a station name, as before B01: only sim6 is known by name
+        robot = "sim6" if wiring == "sim6" else None
+    else:
+        robot = getattr(wiring, "robot", None)
+    cls = slots.adapters("robot").get(robot) if robot else None
+    path = getattr(cls, "SCRIPTED_PATH", None)
+    if path is None:
+        return None
+    return {"waypoints": path, "speed": cls.SCRIPTED_PATH_SPEED, "joints": tuple(cls.JOINTS)}
 
 
 # ---------------------------------------------------------------- the steps (shared by a round and a starting point)
@@ -261,7 +271,7 @@ def collect_step(platform: Any, wiring: Any, *, teleop: str, episodes: int, work
     reset_stations()
     r = collect_sim_session(platform, wiring, teleop=teleop, episodes=episodes, workspace_id=workspace_id, seed=seed,
                             episode_s=episode_s, sim_time=True, threaded=False, allow_fakes=allow_fakes,
-                            device_kwargs=device_kwargs(teleop, wiring.station), tags=tuple(tags))
+                            device_kwargs=device_kwargs(teleop, wiring), tags=tuple(tags))
     if r.stopped:
         raise RuntimeError(f"collection stopped: {r.stopped} (session {r.session_id}, {r.file_state})")
     if r.committed < 1:

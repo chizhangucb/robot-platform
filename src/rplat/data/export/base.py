@@ -36,7 +36,21 @@ Rules, all fail closed:
   name is gone), then deletes the hidden copy. If the rename fails, the export is still readable: its event becomes
   ``dataset_export_retraction_failed`` with the error, ``RetractionFailed`` is raised naming the path (the CLI exits
   3). A retraction that failed or was cut short (a hidden copy left, an event not yet cancelled) is retried at the
-  next export start and by ``rplat retention run --apply``, and reported by both (``retry_retractions``).
+  next export start and by ``rplat retention run --apply``, and reported by both (``retry_retractions``), whether
+  the export start then exports or is refused (``ExportRefused.retractions``).
+- Once the read after the export became visible passes, an ``export_checked`` event says so. Every standing export
+  is read again by ``rplat retention run --apply`` (``recheck_exports``) as that read would have: retracted if it
+  may not stand now or its bound permission snapshot changed. One with no such event (the process was killed
+  between the rename and that read, CHI-999) is recorded as checked when it passes; one checked before is read
+  again all the same, so a permission changed at any time after its check voids it (F3).
+- A retraction is bound to the export it checked (F1): the export id its manifest names, the sha256 of the
+  manifest bytes and the directory's inode, read when it is decided on and compared again under an ``flock`` on
+  the parent directory, held across the compare and the rename out of place. Publishing holds the same lock. If the
+  path holds anything else by then (another export published there meanwhile), nothing is moved, deleted or
+  marked: it is reported ``changed`` and checked again next time. Every directory an export cleanup deletes (a
+  hidden copy, a stale partial, a discarded export) is deleted the same way (round 2, G1): what it is (inode,
+  manifest export id and sha256) is read when it is decided on, then compared and deleted in one step under the
+  same parent lock, so a directory published at that name after the decision is never deleted.
 - The meta store refuses the export event if retention is deleting a session it names (a fence, see
   ``rplat.store.integrity``): refused, nothing visible.
 - The action is the **applied** action (ADR 0008), read through the view. A step with no applied action refuses
@@ -65,6 +79,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -96,6 +111,9 @@ CANCELLED_EVENT = "dataset_export_cancelled"
 #: An export that had to be retracted but is still readable at its path (the rename out of place failed).
 RETRACTION_FAILED = "dataset_export_retraction_failed"
 RETRACTING = ".retracting-"
+#: Written once an export's permissions were read again after it became visible and still allow it. An export event
+#: with none was cut short in between (a crash, a kill): ``recheck_exports`` (retention apply) checks it then.
+CHECKED_EVENT = "export_checked"
 #: The takeover phases (glossary): a frame is an intervention only when it sits in one. Autonomous frames are not,
 #: whoever drove them, and pause, sync, blend and rewind frames never reach a view.
 TAKEOVER_PHASES = frozenset({"takeover_start", "correcting", "handback"})
@@ -104,7 +122,17 @@ GAP_PERIODS = 1.5
 
 
 class ExportRefused(RevisionRefused):
-    """An export that must not be made. ``reasons`` names each episode and why."""
+    """An export that must not be made. ``reasons`` names each episode and why. ``retractions``: the earlier
+    retractions this export start retried, reported whether the export was made or refused (CHI-995)."""
+
+    def __init__(self, reasons: Sequence[str], *, retractions: Sequence[dict[str, Any]] = ()):
+        super().__init__(reasons)
+        self.retractions: tuple[dict[str, Any], ...] = tuple(retractions)
+
+
+class PathChanged(Exception):
+    """A retraction found its export's path holding something other than the export it checked: nothing was moved,
+    deleted or marked (F1). The message says what is there."""
 
 
 class RetractionFailed(ExportRefused):
@@ -539,30 +567,42 @@ def settle(ds: Datasets, data: ExportData, bound: Sequence[dict[str, Any]] | Non
     With ``bound`` (the snapshot a manifest holds), any change to it, narrowing or not, also voids the export:
     the manifest would no longer say what the permissions are."""
     ds.refresh()
-    reasons: list[str] = []
-    try:
-        verify_revision(ds, data.revision)
-    except RevisionRefused as e:
-        reasons.extend(e.reasons)
-    decisions = []
-    last = rights.RightsRead(ds)  # one read of the rights for this last pass (CHI-1008)
-    for eid in data.source_episodes:
-        why = use_problem(ds, data.revision, eid)
-        if why:
-            reasons.append(why)
-        d = export_decision(ds, eid, data.fmt, last)
-        decisions.append(d)
-        if not d["allowed"]:
-            reasons.append(d["reason"])
+    reasons, decisions = _settle_problems(ds, data.revision, data.fmt, data.source_episodes)
     if bound is not None:
-        was = {d["episode_id"]: d["chain"] for d in bound}
-        for d in decisions:
-            if d["allowed"] and was.get(d["episode_id"]) != d["chain"]:
-                reasons.append(f"{_who(ds, d['episode_id'])}: its permissions changed while the export was made "
-                               f"(bound {was.get(d['episode_id'])}, now {d['chain']})")
+        reasons += _bound_changes(ds, decisions, bound)
     if reasons:
         raise ExportRefused(list(dict.fromkeys(reasons)))
     return decisions
+
+
+def _bound_changes(ds: Datasets, decisions: Sequence[dict[str, Any]], bound: Sequence[dict[str, Any]]) -> list[str]:
+    """Each allowed episode whose permission chain differs from the one the manifest bound."""
+    was = {d.get("episode_id"): d.get("chain") for d in bound if isinstance(d, dict)}
+    return [f"{_who(ds, d['episode_id'])}: its permissions changed while the export was made "
+            f"(bound {was.get(d['episode_id'])}, now {d['chain']})"
+            for d in decisions if d["allowed"] and was.get(d["episode_id"]) != d["chain"]]
+
+
+def _settle_problems(ds: Datasets, revision: DatasetRevision, fmt: str,
+                     source_episodes: Sequence[str]) -> tuple[list[str], list[dict[str, Any]]]:
+    """Why an export of ``source_episodes`` of ``revision`` as ``fmt`` may not stand now (empty: it may), and the
+    decisions read: the revision must match its digest, and each episode must be usable and allowed."""
+    reasons: list[str] = []
+    try:
+        verify_revision(ds, revision)
+    except RevisionRefused as e:
+        reasons.extend(e.reasons)
+    decisions = []
+    last = rights.RightsRead(ds)  # one read of the rights for this pass (CHI-1008)
+    for eid in source_episodes:
+        why = use_problem(ds, revision, eid)
+        if why:
+            reasons.append(why)
+        d = export_decision(ds, eid, fmt, last)
+        decisions.append(d)
+        if not d["allowed"]:
+            reasons.append(d["reason"])
+    return reasons, decisions
 
 
 # ---------------------------------------------------------------- writing, manifest, record
@@ -619,36 +659,53 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def stale_partials(parent: Path) -> list[Path]:
-    """``.partial-*`` directories under ``parent`` whose writing process is gone."""
-    out = []
+def _stale(parent: Path) -> list[tuple[Path, Held]]:
+    """``.partial-*`` directories under ``parent`` whose writing process is gone, each with what it was when that
+    was decided (read before the process check, so a sweep removes only the directory it decided on)."""
+    out: list[tuple[Path, Held]] = []
     if not parent.is_dir():
         return out
     for p in sorted(parent.iterdir()):
-        if p.is_dir() and p.name.startswith(".") and PARTIAL in p.name:
+        if p.name.startswith(".") and PARTIAL in p.name:
+            seen = _held(p)
             tail = p.name.rsplit(PARTIAL, 1)[1].split("-")
-            if tail[0].isdigit() and not _alive(int(tail[0])):
-                out.append(p)
+            if seen is not None and tail[0].isdigit() and not _alive(int(tail[0])):
+                out.append((p, seen))
     return out
 
 
+def stale_partials(parent: Path) -> list[Path]:
+    """``.partial-*`` directories under ``parent`` whose writing process is gone."""
+    return [p for p, _ in _stale(parent)]
+
+
 def sweep_partials(parent: Path) -> list[Path]:
-    swept = stale_partials(parent)
-    for p in swept:
-        shutil.rmtree(p, ignore_errors=True)
+    """Remove the stale partials of ``parent``, each only while it is still the directory found stale (round 2)."""
+    swept = []
+    for p, seen in _stale(parent):
+        try:
+            if _remove(p, seen, best_effort=True) == REMOVED:
+                swept.append(p)
+        except OSError:
+            pass  # still there: the next sweep finds it
     return swept
 
 
 def _episode_manifest(ds: Datasets, index: int, episode: EpisodeData) -> dict[str, Any]:
     """One exported episode, including the data source (real, sim, generated) and its provenance, so a reader of
-    the manifest can tell generated data from captured data without the index."""
+    the manifest can tell generated data from captured data without the index. The source is ``episode_source``:
+    generated when any stored marker says so (``generated_reason``), the test the LeRobot episodes table and
+    ``info.json`` use too."""
+    from rplat.data.revision import episode_source
+
     try:
         rec = ds.episode(episode.episode_id)
+        source = episode_source(ds, episode.episode_id)
     except KeyError as e:
         raise ExportRefused([f"episode {episode.episode_id} is not in the index or the meta store"]) from e
     return {"episode_index": index, "episode_id": episode.episode_id, "segment": episode.segment,
             "session_id": episode.session_id, "frames": len(episode), "start_time_ns": int(episode.time_ns[0]),
-            "end_time_ns": int(episode.time_ns[-1]), "episode_source": rec.source,
+            "end_time_ns": int(episode.time_ns[-1]), "episode_source": source,
             "provenance": rec.rights.provenance}
 
 
@@ -664,10 +721,12 @@ def run_export(ds: Datasets, revision: DatasetRevision, fmt: str, out: str | Pat
     sweep_partials(out.parent)
     retried = retry_retractions(ds, extra=(out.parent,))
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
-        raise ExportRefused([f"{out} exists and is not an empty directory: an export never overwrites"])
+        raise ExportRefused([f"{out} exists and is not an empty directory: an export never overwrites"],
+                            retractions=retried)
     tmp = out.with_name(f".{out.name}{PARTIAL}{os.getpid()}-{time.monotonic_ns()}")
     event: Event | None = None
     visible = False
+    published: Ident | None = None
     try:
         data = gather(ds, revision, fmt, fps=fps)
         tmp.mkdir(parents=True)
@@ -706,12 +765,16 @@ def run_export(ds: Datasets, revision: DatasetRevision, fmt: str, out: str | Pat
         except Fenced as e:  # retention is deleting a session it names: nothing is written
             event = None
             raise ExportRefused([f"export {export_id}: {e}"]) from None
-        if out.exists():
-            out.rmdir()
         out.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(tmp, out)
-        visible = True
+        with _ParentLock(out):  # put in place and read what was put there in one step (F1)
+            if out.exists():
+                out.rmdir()
+            os.replace(tmp, out)
+            visible = True
+            published = _identity(out)
         settle(ds, data, bound=snapshot)  # read again now that it is visible: any change retracts it
+        ds.meta.put(Event(workspace_id=revision.workspace_id, type=CHECKED_EVENT,
+                          data={"export_id": export_id, "path": str(out.resolve()), "how": "at export"}))
     except BaseException as e:
         refused = isinstance(e, RevisionRefused)
         reason = "; ".join(e.reasons) if refused else f"{type(e).__name__}: {e}"
@@ -719,10 +782,18 @@ def run_export(ds: Datasets, revision: DatasetRevision, fmt: str, out: str | Pat
         if visible:
             assert event is not None  # visible only after the event is stored
             try:
-                notes = _retract(ds, out, event, reason)
+                if published is not None:
+                    notes = _retract(ds, out, event, reason, published)
+                elif out.exists():  # what was put in place cannot be read back: never moved blind
+                    _still_readable(ds, out, event, reason, f"its manifest {out / MANIFEST} cannot be read back")
+                else:  # taken away before it could be read back: nothing is readable there
+                    notes = _finish_retraction(ds, _hidden(out, event.id), event.id, reason)
+            except PathChanged as pc:
+                notes = [str(pc)]
             except RetractionFailed as rf:
                 log_refusal(ds, revision.workspace_id, "; ".join(rf.reasons), operation="export", format=fmt,
                             revision=revision.id)
+                rf.retractions = tuple(retried)  # CHI-995: a refused export reports what it retried too
                 raise rf from (None if refused else e)
         else:
             _discard(ds, tmp, event, reason)
@@ -731,15 +802,21 @@ def run_export(ds: Datasets, revision: DatasetRevision, fmt: str, out: str | Pat
         reasons = [*e.reasons, *notes]
         log_refusal(ds, revision.workspace_id, "; ".join(reasons), operation="export", format=fmt,
                     revision=revision.id)
-        raise ExportRefused(reasons) from None
+        raise ExportRefused(reasons, retractions=retried) from None
     return Exported(export_id, fmt, out, revision.id, revision.digest, EXPORTER_VERSION, len(data.episodes),
                     data.frames, data.fps, time.perf_counter() - t0, len(source_ids), tuple(retried))
 
 
 def _discard(ds: Datasets, tmp: Path, event: Event | None, reason: str) -> None:
     """Roll back an export that never became visible: the directory goes, and the event is marked cancelled with
-    the reason."""
-    shutil.rmtree(tmp, ignore_errors=True)
+    the reason. ``tmp`` is this live process's own name, removed through the same locked compare as every other
+    export cleanup (round 2)."""
+    seen = _held(tmp)
+    if seen is not None:
+        try:
+            _remove(tmp, seen, best_effort=True)
+        except OSError:
+            pass  # a ``.partial`` of this process: swept once it is gone
     if event is not None:
         try:
             ds.meta.update(Event, event.id, type=CANCELLED_EVENT, data={**event.data, "cancelled": reason})
@@ -754,25 +831,170 @@ def _hidden(path: Path, export_id: str) -> Path:
     return path.with_name(f".{path.name}{RETRACTING}{export_id}")
 
 
-def _retract(ds: Datasets, out: Path, event: Event, reason: str) -> list[str]:
+@dataclass(frozen=True)
+class Ident:
+    """What one published export directory is: the export id its manifest names, the sha256 of the manifest bytes
+    and the directory's device and inode. A retraction decides on one and moves the path out of place only while
+    the path still is that one (F1)."""
+
+    export_id: str
+    manifest_sha256: str
+    dev: int
+    ino: int
+    manifest: dict[str, Any] = field(compare=False, hash=False, repr=False)
+
+
+def _identity(path: Path) -> Ident | None:
+    """The identity of the export directory at ``path`` (the manifest read once), or None when there is none or it
+    cannot be read: then nobody can say which export it is."""
+    try:
+        st = path.stat()
+        raw = (path / MANIFEST).read_bytes()
+        got = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(got, dict) or not isinstance(got.get("export_id"), str):
+        return None
+    return Ident(got["export_id"], hashlib.sha256(raw).hexdigest(), st.st_dev, st.st_ino, got)
+
+
+class _ParentLock:
+    """An exclusive ``flock`` on the directory an export is published in. Every step that puts a directory at an
+    export's path or moves one out of it (publish, retract, retry) holds it, so the identity compared under it is
+    the one moved (F1). A directory lock needs no extra file and works in a read-only parent."""
+
+    def __init__(self, path: Path):
+        self.parent = path.parent
+        self.fd: int | None = None
+
+    def __enter__(self) -> "_ParentLock":
+        import fcntl
+
+        self.fd = os.open(self.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(self.fd)
+            raise
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        if self.fd is not None:
+            os.close(self.fd)  # drops the flock
+            self.fd = None
+
+
+MOVED, GONE, CHANGED, REMOVED = "moved", "gone", "changed", "removed"
+
+
+@dataclass(frozen=True)
+class Held:
+    """What one directory beside the exports is, read once: its device and inode, and the export id and sha256 of
+    the manifest in it (None when it has none that can be read, such as a partial or a copy cut short). Every
+    cleanup that deletes a directory (a hidden copy, a stale partial, a discarded export) decides on one and deletes
+    the path only while it still is that one (round 2, G1)."""
+
+    dev: int
+    ino: int
+    export_id: str | None
+    manifest_sha256: str | None
+
+
+def _held(path: Path) -> Held | None:
+    """What directory is at ``path`` now, or None when no directory is (a symlink is not followed)."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    try:
+        raw = (path / MANIFEST).read_bytes()
+        got = json.loads(raw)
+    except (OSError, ValueError):
+        return Held(st.st_dev, st.st_ino, None, None)
+    eid = got.get("export_id") if isinstance(got, dict) and isinstance(got.get("export_id"), str) else None
+    return Held(st.st_dev, st.st_ino, eid, hashlib.sha256(raw).hexdigest())
+
+
+def _remove(path: Path, seen: Held, *, best_effort: bool = False) -> str:
+    """Delete the directory at ``path`` only while it still is ``seen`` (round 2, G1): under the parent's lock, the
+    one every publish and retraction holds, what is there is compared with ``seen`` and deleted in the same locked
+    step, so nothing published at the name after the decision is ever deleted. ``REMOVED``; ``GONE`` when nothing
+    is there (another process removed it); ``CHANGED`` when something else is (nothing deleted). ``OSError`` when
+    the delete fails, unless ``best_effort`` (then as much as can go goes)."""
+    if not path.parent.is_dir():
+        return GONE
+    with _ParentLock(path):
+        cur = _held(path)
+        if cur is None:
+            return GONE
+        if cur != seen:
+            return CHANGED
+        try:
+            shutil.rmtree(path, ignore_errors=best_effort)
+        except FileNotFoundError:
+            if path.exists():
+                raise
+    return REMOVED
+
+
+def _move_out(out: Path, hidden: Path, expect: Ident) -> tuple[str, Ident | None]:
+    """Under the parent's lock: move ``out`` to ``hidden`` only if it still is ``expect``. ``(MOVED, expect)``;
+    ``(GONE, None)`` when nothing is at ``out`` (another process took it first); ``(CHANGED, what is there)`` when
+    something else is (another export, or this one changed): nothing is moved. ``OSError`` when the rename fails."""
+    if not out.parent.is_dir():
+        return GONE, None
+    with _ParentLock(out):
+        cur = _identity(out)
+        if cur is None and not out.exists():
+            return GONE, None
+        if cur != expect:
+            return CHANGED, cur
+        os.replace(out, hidden)
+    return MOVED, expect
+
+
+def _changed_note(export_id: str, out: Path, cur: Ident | None) -> str:
+    what = (f"export {cur.export_id}" if cur is not None and cur.export_id != export_id
+            else "this export changed since it was checked" if cur is not None
+            else "a directory whose manifest cannot be read")
+    return (f"export {export_id}: its path {out} no longer holds what was checked ({what}): left as is, nothing "
+            "moved or deleted; the next retention apply checks it again")
+
+
+def _retract(ds: Datasets, out: Path, event: Event, reason: str, expect: Ident) -> list[str]:
     """Take a visible export away (see the module doc): rename out of the published name, then mark the event
     cancelled, then delete the hidden copy. Returns notes on what is left to retry. ``RetractionFailed`` when the
-    rename fails: the export is still readable, and its event says so."""
+    rename fails: the export is still readable, and its event says so. Only the export ``expect`` names is moved:
+    when the path holds anything else now, nothing is moved, deleted or marked (F1)."""
     hidden = _hidden(out, event.id)
     try:
-        os.replace(out, hidden)
+        state, cur = _move_out(out, hidden, expect)
+    except FileNotFoundError:
+        if out.exists():
+            raise
+        state, cur = GONE, None
     except OSError as e:
-        err = f"{type(e).__name__}: {e}"
-        marked = ""
-        try:
-            ds.meta.update(Event, event.id, type=RETRACTION_FAILED, severity="error",
-                           data={**event.data, "retraction_failed": err, "reason": reason})
-        except Exception as e2:  # noqa: BLE001 - said in the refusal: the event still says dataset_exported
-            marked = f"; its event could not be marked either ({type(e2).__name__}: {e2})"
-        raise RetractionFailed([reason, f"export {event.id} is STILL READABLE at {out}: it could not be moved out "
-                                        f"of place ({err}){marked}. The next export start or `rplat retention run "
-                                        "--apply` retries it; remove it by hand if that keeps failing"], out) from None
+        _still_readable(ds, out, event, reason, f"{type(e).__name__}: {e}")
+    if state == CHANGED:
+        raise PathChanged(_changed_note(event.id, out, cur))
+    # MOVED, or GONE: another process (a retention re-check, CHI-999) took it out of place first, so nothing is
+    # readable at the published name and it is never reported "still readable"
     return _finish_retraction(ds, hidden, event.id, reason)
+
+
+def _still_readable(ds: Datasets, out: Path, event: Event, reason: str, err: str) -> None:
+    """Mark ``event`` retraction failed and raise ``RetractionFailed``: what is at ``out`` could not be moved."""
+    marked = ""
+    try:
+        ds.meta.update(Event, event.id, type=RETRACTION_FAILED, severity="error",
+                       data={**event.data, "retraction_failed": err, "reason": reason})
+    except Exception as e2:  # noqa: BLE001 - said in the refusal: the event still says dataset_exported
+        marked = f"; its event could not be marked either ({type(e2).__name__}: {e2})"
+    raise RetractionFailed([reason, f"export {event.id} is STILL READABLE at {out}: it could not be moved out "
+                                    f"of place ({err}){marked}. The next export start or `rplat retention run "
+                                    "--apply` retries it; remove it by hand if that keeps failing"], out) from None
 
 
 def _finish_retraction(ds: Datasets, hidden: Path, export_id: str, reason: str) -> list[str]:
@@ -787,10 +1009,22 @@ def _finish_retraction(ds: Datasets, hidden: Path, export_id: str, reason: str) 
     except Exception as e:  # noqa: BLE001 - the hidden copy stays as the record of what is left to do
         return [f"export {export_id} was moved out of place to {hidden}, but its event could not be marked "
                 f"cancelled ({type(e).__name__}: {e}): the next export start or retention apply finishes it"]
+    seen = _holder(hidden)  # what is decided on; deleted only while the name still holds it (round 2, G1)
+    if seen is None:
+        if os.path.lexists(hidden):
+            return [f"export {export_id} is retracted (not readable at its path, event cancelled), but {hidden} is "
+                    "not a directory: left as is, nothing deleted"]
+        return notes
+    if seen.export_id is not None and seen.export_id != export_id:  # filled only with its own export (F1)
+        return [f"export {export_id} is retracted (not readable at its path, event cancelled), but its hidden copy "
+                f"{hidden} holds export {seen.export_id}: left as is, nothing deleted"]
     try:
-        shutil.rmtree(hidden)
-    except FileNotFoundError:
-        pass
+        if _remove(hidden, seen) == CHANGED:
+            now = _held(hidden)
+            what = f"export {now.export_id}" if now is not None and now.export_id else "another directory"
+            return [f"export {export_id} is retracted (not readable at its path, event cancelled), but its hidden "
+                    f"copy {hidden} changed after it was read (it now holds {what}): left as is, nothing deleted; "
+                    "the next export start or retention apply checks it again"]
     except OSError as e:
         notes.append(f"export {export_id} is retracted (not readable at its path, event cancelled), but its hidden "
                      f"copy {hidden} could not be removed ({type(e).__name__}: {e}): the next export start or "
@@ -821,14 +1055,10 @@ def _hidden_copies(parents: Sequence[Path]) -> list[tuple[Path, str]]:
     return out
 
 
-def _holder(path: Path) -> str | None:
-    """The export id the manifest at ``path`` names, or None when that cannot be read (missing, unreadable, cut
-    short, not an object): then nobody can say whose it is."""
-    try:
-        got = json.loads((path / MANIFEST).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return got.get("export_id") if isinstance(got, dict) and isinstance(got.get("export_id"), str) else None
+def _holder(path: Path) -> Held | None:
+    """The read a hidden copy's cleanup decides on: what is at ``path`` (``Held``; its ``export_id`` is None when
+    the manifest cannot be read, then nobody can say whose it is), or None when nothing is."""
+    return _held(path)
 
 
 def pending_retractions(ds: Datasets, extra: Sequence[Path] = ()) -> list[dict[str, Any]]:
@@ -851,21 +1081,28 @@ def retry_retractions(ds: Datasets, extra: Sequence[Path] = ()) -> list[dict[str
         reason = str(ev.data.get("reason") or "retraction retried")
         path = Path(str(ev.data.get("path") or ""))
         if ev.data.get("path") and path.exists():
-            holder = _holder(path)
-            if holder is None:  # cannot tell whose it is: neither moved nor called retracted (fail closed)
+            ident = _identity(path)
+            if ident is None and path.exists():  # cannot tell whose it is: neither moved nor called retracted
                 out.append({"export_id": ev.id, "path": str(path), "state": "still readable",
                             "detail": f"its manifest {path / MANIFEST} cannot be read, so whether the directory "
                                       "is this export cannot be told: left as is, retried next time"})
                 continue
-            if holder == ev.id:
-                try:
-                    os.replace(path, _hidden(path, ev.id))
+            if ident is not None and ident.export_id == ev.id:
+                try:  # moved only while the path still is what was just read (F1)
+                    state, cur = _move_out(path, _hidden(path, ev.id), ident)
                 except OSError as e:
-                    out.append({"export_id": ev.id, "path": str(path), "state": "still readable",
-                                "detail": f"{type(e).__name__}: {e}"})
+                    if not (isinstance(e, FileNotFoundError) and not path.exists()):
+                        out.append({"export_id": ev.id, "path": str(path), "state": "still readable",
+                                    "detail": f"{type(e).__name__}: {e}"})
+                        continue
+                    state, cur = GONE, None  # another run took it out of place meanwhile: finish below
+                if state == CHANGED:  # this export, changed meanwhile, is still readable; anything else is left
+                    mine = cur is not None and cur.export_id == ev.id
+                    out.append({"export_id": ev.id, "path": str(path), "state": "still readable" if mine else "changed",
+                                "detail": _changed_note(ev.id, path, cur)})
                     continue
-            else:
-                reason += f" (its path now holds export {holder}, left alone: {path})"
+            elif ident is not None:
+                reason += f" (its path now holds export {ident.export_id}, left alone: {path})"
         hidden = _hidden(path, ev.id)
         notes = _finish_retraction(ds, hidden, ev.id, reason)
         out.append({"export_id": ev.id, "path": str(path), "state": "unfinished" if notes else "retracted",
@@ -877,6 +1114,110 @@ def retry_retractions(ds: Datasets, extra: Sequence[Path] = ()) -> list[dict[str
         notes = _finish_retraction(ds, hidden, eid, "retraction finished by a later run")
         out.append({"export_id": eid, "path": str(hidden), "state": "unfinished" if notes else "retracted",
                     "detail": "; ".join(notes)})
+    return out
+
+
+def _standing(ds: Datasets) -> list[tuple[Event, bool]]:
+    """Every export event still standing (``dataset_exported``), and whether an ``export_checked`` event says its
+    read after it became visible finished (none: cut short, or made before that event existed)."""
+    checked = {e.data.get("export_id") for e in ds.meta.find(Event, type=CHECKED_EVENT)}
+    return [(ev, ev.id in checked) for ev in ds.meta.find(Event, type=EXPORT_EVENT)]
+
+
+def _readable_as(ev: Event) -> tuple[Ident | None, str]:
+    """``(identity, "")`` when ``ev``'s export is readable at its path, ``(None, "")`` when nothing is (never
+    visible, removed, or another export's directory now), ``(None, why)`` when whether it is this export cannot be
+    told."""
+    if not isinstance(ev.data.get("path"), str) or not ev.data["path"]:
+        return None, ""
+    path = Path(ev.data["path"])
+    if not path.exists():
+        return None, ""
+    ident = _identity(path)
+    if ident is None:
+        return None, (f"its manifest {path / MANIFEST} cannot be read, so whether the directory is this export "
+                      "cannot be told: left as is")
+    return (ident, "") if ident.export_id == ev.id else (None, "")
+
+
+def _recheck_problems(ds: Datasets, ev: Event, path: Path, *, manifest: dict[str, Any] | None = None) -> list[str]:
+    """Why ``ev``'s export at ``path`` may not stand now (empty: it may): the read its export process made (or never
+    made), ``settle`` with the snapshot its manifest binds, so any permission change voids it, narrowing or not (the
+    manifest would no longer say what the permissions are). ``manifest``: the manifest already read with the
+    export's identity (read from ``path`` when not given). Anything it cannot read is a reason (fail closed)."""
+    from rplat.schema import DatasetRevision
+
+    if manifest is None:
+        try:
+            manifest = json.loads((path / MANIFEST).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = None
+    bound = manifest.get("allowed_exports_decision") if isinstance(manifest, dict) else None
+    if not isinstance(bound, list) or not bound:
+        return [f"export {ev.id}: its manifest binds no permission snapshot, so it cannot be re-checked"]
+
+    fmt, eps, rid = ev.data.get("format"), ev.data.get("episode_ids"), ev.data.get("revision_id")
+    if (not isinstance(fmt, str) or not isinstance(eps, (list, tuple)) or not eps
+            or not all(isinstance(x, str) for x in eps)):
+        return [f"export {ev.id}: its event names no format or no source episodes, so it cannot be re-checked"]
+    rev = ds.meta.try_get(DatasetRevision, rid) if isinstance(rid, str) else None
+    if rev is None:
+        return [f"export {ev.id}: its revision {rid} is in no store, so its permissions cannot be re-checked"]
+    if rev.digest != ev.data.get("revision_digest"):
+        return [f"export {ev.id}: revision {rid} no longer has the digest the export was made from"]
+    reasons, decisions = _settle_problems(ds, rev, fmt, eps)
+    return reasons + _bound_changes(ds, decisions, bound)
+
+
+def recheck_exports(ds: Datasets, *, apply: bool) -> list[dict[str, Any]]:
+    """Read again the permissions of every published export (``settle`` against the snapshot its manifest binds),
+    run by ``retention run``. CHI-999: one whose check after it became visible never finished (the export process
+    was killed between the rename and that check) gets the read it missed. F3: one checked before is read again
+    too, so a permission changed at any time after its check voids it at the next apply. With ``apply``, an export
+    that may not stand now is retracted (as ``run_export`` would have), one never checked that may is recorded as
+    checked; a dry run only lists them. Each is reported: ``rechecked``, ``retracted``, ``unfinished``, ``still
+    readable`` (the retraction's rename failed), ``changed`` (its path no longer holds what was checked: left as
+    is, checked again next time), ``unchecked`` (whether its directory is this export cannot be told) or ``pending
+    (...)``. A checked export that may still stand is not listed."""
+    out: list[dict[str, Any]] = []
+    todo = _standing(ds)
+    if todo and apply:
+        ds.refresh()  # every permission read fresh
+    for ev, checked in todo:
+        ident, why = _readable_as(ev)
+        if ident is None:
+            if why:
+                out.append({"export_id": ev.id, "path": ev.data.get("path"), "state": "unchecked", "detail": why})
+            continue
+        path = Path(ev.data["path"])
+        if not apply and not checked:
+            out.append({"export_id": ev.id, "path": str(path), "detail": "",
+                        "state": "pending (not re-checked since it became visible)"})
+            continue
+        problems = _recheck_problems(ds, ev, path, manifest=ident.manifest)
+        if not problems:
+            if apply and not checked:
+                ds.meta.put(Event(workspace_id=ev.workspace_id, type=CHECKED_EVENT,
+                                  data={"export_id": ev.id, "path": str(path), "how": "retention re-check"}))
+                out.append({"export_id": ev.id, "path": str(path), "state": "rechecked", "detail": "still allowed"})
+            continue
+        reason = ("re-checked after it became visible: " if not checked else "re-checked after its check: ") \
+            + "; ".join(dict.fromkeys(problems))
+        if not apply:
+            out.append({"export_id": ev.id, "path": str(path), "detail": reason,
+                        "state": "pending (its permissions changed since its check)"})
+            continue
+        try:
+            notes = _retract(ds, path, ev, reason, ident)
+        except PathChanged as pc:
+            out.append({"export_id": ev.id, "path": str(path), "state": "changed", "detail": str(pc)})
+            continue
+        except RetractionFailed as rf:
+            out.append({"export_id": ev.id, "path": str(path), "state": "still readable",
+                        "detail": "; ".join(rf.reasons)})
+            continue
+        out.append({"export_id": ev.id, "path": str(path), "state": "unfinished" if notes else "retracted",
+                    "detail": "; ".join([reason, *notes])})
     return out
 
 

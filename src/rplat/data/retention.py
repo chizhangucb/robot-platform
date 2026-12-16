@@ -7,7 +7,9 @@ are *old enough to be candidates*. Whether one may go is decided by its dependen
 stored record that names the session or any of its episodes, at any depth of the record (a revision, a derivation
 including ``recover_unsealed``, a stored derived episode, a held-out set, a stats artifact, an export event, a
 trial, a feature's hardware proof, anything added later). Only the session's own records are not dependents: its
-captured episodes, its streams, and the events read from its file. Anything else that names it keeps it.
+captured episodes, its streams, and the events read from its file. Anything else that names it keeps it. On a
+station that syncs (B07), a session whose record or files are not yet synced to every server its outbox lists is
+kept too (``unsynced``, ``rplat.store.sync.sync_holds``), on every path that deletes.
 
 **Fail closed.** A session is kept, with the reason ``unresolved``, when a reference cannot be resolved: no episode
 index, a revision, held-out set, stats or export naming an episode no store holds, an export event naming no
@@ -42,12 +44,19 @@ and change nothing: the marker stays, the fence stays. Readers (``check_revision
 view, stats, exports) refuse any revision that reads a session with a deleting or deleted event.
 
 **Exports waiting to be retracted.** ``apply`` also retries export retractions that failed or were interrupted
-(``rplat.data.export.base.retry_retractions``) and reports them; a dry run only reports them.
+(``rplat.data.export.base.retry_retractions``), reads again the permissions of every published export against the snapshot its manifest
+binds (``recheck_exports``: one whose check after it became visible never finished, CHI-999, and one checked
+before, so a permission changed after its check voids it, F3), and reports both; a dry run only reports them. A
+retraction moves an export out of place only while its path still holds the export it checked, and a blob key is
+deleted only while it holds the bytes the session recorded (F1). An export still readable when it had to be retracted makes ``rplat retention run --apply`` exit 3, as export
+does. ``apply`` also removes the lease files of runs that are over (``retention_lease.sweep_files``), and a marker
+whose lease cannot be read is resolved only by a person (``resolve_unreadable``, ``rplat retention resolve``).
 
 The default everywhere is the dry run. Stale ``.partial-*`` export directories are reported too.
 """
 from __future__ import annotations
 
+import contextvars
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -58,11 +67,12 @@ from rplat.data.export.base import (
     RETRACTION_FAILED,
     export_parents,
     pending_retractions,
+    recheck_exports,
     retry_retractions,
     stale_partials,
 )
-from rplat.data.retention_lease import Gone, Lease, lease_of, prove_gone
-from rplat.data.revision import DELETING_EVENTS, Datasets, deleting_sessions
+from rplat.data.retention_lease import Gone, Lease, lease_of, prove_gone, sweep_files
+from rplat.data.revision import DELETING_EVENTS, Datasets, blob_sha256, deleting_sessions
 from rplat.schema import (
     DatasetRevision,
     Derivation,
@@ -88,6 +98,8 @@ OWN_EVENTS = NOT_DEPENDENT_EVENTS
 KINDS = ("revision", "derivation", "held_out_set", "stats", "export")
 _NAMED = {"dataset_revision": "revision", "norm_stats": "stats"}
 UNRESOLVED = "unresolved"
+#: A blob key holds other bytes than the session being deleted recorded (or none were recorded): not deleted (F1).
+CHANGED = "changed"
 
 
 @dataclass(frozen=True)
@@ -102,7 +114,8 @@ class Rule:
 class Verdict:
     session_id: str
     keep: bool
-    reason: str  # recent, deleting, not_in_blob_store, has_dependents, unresolved, shared_key, deletable, deleted
+    reason: str  # recent, deleting, not_in_blob_store, has_dependents, unresolved, shared_key, changed, deletable,
+    # deleted
     keys: tuple[str, ...] = ()
     dependents: dict[str, list[str]] = field(default_factory=dict)
     detail: str = ""
@@ -121,6 +134,12 @@ class Plan:
     partials: list[str] = field(default_factory=list)
     recovered: list[Verdict] = field(default_factory=list)  # interrupted deletes this run resolved
     retractions: list[dict[str, Any]] = field(default_factory=list)  # export retractions retried (or pending)
+    lease_files_removed: list[str] = field(default_factory=list)  # lease files of runs that are over (CHI-999)
+
+    @property
+    def still_readable(self) -> list[dict[str, Any]]:
+        """Exports that had to be retracted but are still readable (the CLI exits 3, as export does)."""
+        return [r for r in self.retractions if r.get("state") == "still readable"]
 
     @property
     def deletable(self) -> list[Verdict]:
@@ -132,7 +151,7 @@ class Plan:
                 "deletable": [v.session_id for v in self.verdicts if v.reason == "deletable"],
                 "deleted": [v.session_id for v in self.verdicts if v.reason == "deleted"],
                 "recovered": [v.to_dict() for v in self.recovered],
-                "retractions": self.retractions,
+                "retractions": self.retractions, "lease_files_removed": self.lease_files_removed,
                 "stale_partial_exports": self.partials}
 
     def render(self) -> str:
@@ -150,6 +169,7 @@ class Plan:
             lines.append(f"  {v.session_id}  {v.reason}" + (f"  kept by {dep}" if dep else "")
                          + (f"  ({v.detail})" if v.detail else ""))
         lines += [f"  stale partial export, safe to remove: {p}" for p in self.partials]
+        lines += [f"  removed the lease file of a run that is over: {p}" for p in self.lease_files_removed]
         return "\n".join(lines)
 
 
@@ -261,6 +281,10 @@ def dependents(ds: Datasets, session_ids: Iterable[str] | None = None) -> dict[s
         for ref in _ids_in(fs.model_dump(mode="json")):
             if ref in owner:
                 out[owner[ref]].setdefault("feature_status", set()).add(fs.id)
+    from rplat.store.sync import sync_holds  # B07: a station's session not yet on its server is kept
+
+    for sid, why in sync_holds(ds.home, {s: sessions[s] for s in want if s in sessions}).items():
+        out[sid].setdefault("unsynced", set()).update(why)
     bad = _unresolved(ds, eps)
     for sid in want:
         ws = sessions[sid].workspace_id if sid in sessions else None
@@ -295,6 +319,11 @@ def _partials(ds: Datasets) -> list[str]:
     return sorted(str(p) for parent in export_parents(ds) for p in stale_partials(parent))
 
 
+#: Set while ``apply`` plans: it re-checked the exports already, so the plan leaves them out (the plan's signature
+#: stays as it is: tests wrap ``plan`` to run another apply inside it).
+_IN_APPLY: contextvars.ContextVar[bool] = contextvars.ContextVar("rplat_retention_in_apply", default=False)
+
+
 def plan(ds: Datasets, rule: Rule, *, now_ns: int | None = None) -> Plan:
     """What the rule would do. Deletes nothing."""
     now = _now() if now_ns is None else now_ns
@@ -315,6 +344,11 @@ def plan(ds: Datasets, rule: Rule, *, now_ns: int | None = None) -> Plan:
         keys = _keys(s)
         if sid not in old:
             verdicts[sid] = Verdict(sid, True, "recent", keys)
+        elif sid in busy and _unreadable(busy[sid]):
+            verdicts[sid] = Verdict(sid, True, "deleting", keys,
+                                    detail=f"marker {busy[sid].id} names a lease that cannot be read, so no apply can "
+                                           "tell whether its run is over and it stays fenced: once you know that run "
+                                           f"is over, rplat retention resolve {busy[sid].id} --run-is-over")
         elif sid in busy:
             run = (lease_of(busy[sid]) or {}).get("run", "a run that names no lease")
             verdicts[sid] = Verdict(sid, True, "deleting", keys,
@@ -345,7 +379,7 @@ def plan(ds: Datasets, rule: Rule, *, now_ns: int | None = None) -> Plan:
                     v.detail = f"blob key {shared} is also session {kept_keys[shared]}'s, which is kept"
                     changed = True
     return Plan(rule, False, [verdicts[s] for s in sorted(verdicts)], _partials(ds),
-                retractions=pending_retractions(ds))
+                retractions=[] if _IN_APPLY.get() else [*pending_retractions(ds), *recheck_exports(ds, apply=False)])
 
 
 def _holders(sessions: dict[str, Session]) -> dict[str, set[str]]:
@@ -401,6 +435,44 @@ def _shared_by_others(group: set[str], keys: Iterable[str], holders: dict[str, s
     return None
 
 
+def _recorded(ds: Datasets, s: Session, key: str) -> set[str]:
+    """The sha256 ``s`` recorded for the bytes under ``key``: ``raw_sha256`` for its raw key, the recovery's
+    ``recovered_sha256`` for its recovered key."""
+    out: set[str] = set()
+    if key == s.raw_log_key and s.raw_sha256:
+        out.add(s.raw_sha256)
+    if key == s.recovered_log_key and s.recovery_derivation_id:
+        d = ds.meta.try_get(Derivation, s.recovery_derivation_id)
+        sha = d.params.get("recovered_sha256") if d is not None else None
+        if isinstance(sha, str) and sha:
+            out.add(sha)
+    return out
+
+
+def _delete_keys(ds: Datasets, keys: Iterable[str], deciders: Iterable[Session], lease: Lease
+                 ) -> tuple[list[str], str | None]:
+    """Delete each key, bound to the bytes it was decided on (F1): right before each delete (after the lease is
+    renewed), the bytes under the key are hashed and must be bytes a deciding session recorded for that key. A key
+    with no recorded hash, or other bytes now, is not deleted and the loop stops there. Returns the keys deleted and
+    why it stopped (None: all done). A key already gone is skipped."""
+    deciders = list(deciders)
+    done: list[str] = []
+    for k in keys:
+        lease.check()
+        want = set().union(*(_recorded(ds, s, k) for s in deciders if k in _keys(s)))
+        got = blob_sha256(ds, k)
+        if got is None and not _in_blob(ds, (k,)):
+            continue  # already gone: nothing to delete
+        if not want:
+            return done, f"blob key {k}: no session being deleted recorded a hash for it, so what it holds is unbound"
+        if got not in want:
+            return done, (f"blob key {k} holds other bytes than the session being deleted recorded (sha256 "
+                          f"{str(got)[:12]}, recorded {', '.join(sorted(w[:12] for w in want))}): left as is")
+        ds.blob.delete(k)
+        done.append(k)
+    return done, None
+
+
 def _delete_group(ds: Datasets, rule: Rule, group: list[Verdict], sessions: dict[str, Session],
                   lease: Lease) -> None:
     """Fence, recheck, delete, record, for one key group (see the module doc). Verdicts are updated in place. The
@@ -441,9 +513,15 @@ def _delete_group(ds: Datasets, rule: Rule, group: list[Verdict], sessions: dict
     if held:
         cancel("shared_key", f"shares a blob key with session {sorted(held)[0]}, which has dependents", held)
         return
-    for k in keys:
-        lease.check()
-        ds.blob.delete(k)
+    deleted, why = _delete_keys(ds, keys, (sessions[s] for s in sids), lease)
+    if why is not None and not deleted:  # nothing deleted: lift the fence, keep them, the next apply decides again
+        cancel(CHANGED, why)
+        return
+    if why is not None:  # some keys gone: the markers stay, and recovery aborts or finishes once this run is over
+        for v in group:
+            v.keep, v.reason = True, CHANGED
+            v.detail = f"{why}; deleted {', '.join(deleted)}; still marked deleting, resolved by a later apply"
+        return
     for v in group:
         ds.meta.update(Event, marks[v.session_id].id, type=DELETED, severity="info")
         v.reason = "deleted"
@@ -484,15 +562,24 @@ def recover(ds: Datasets, *, now_ns: int | None = None, lease: Lease | None = No
     if lease is None:
         with Lease(ds) as own:
             return recover(ds, lease=own)
+    return _recover(ds, lease)[0]
+
+
+def _recover(ds: Datasets, lease: Lease, declared_over: frozenset[str] = frozenset()
+             ) -> tuple[list[Verdict], dict[str, str]]:
+    """``recover``, plus why each group it left alone was left (session id -> reason). ``declared_over``: marker
+    ids whose lease cannot be read and whose run a person has declared over (``resolve_unreadable``); every other
+    marker of their group still needs its own proof."""
     markers: dict[str, list[Event]] = {}  # a session can hold markers of two runs (one cancels its own)
     for e in ds.meta.find(Event, type=DELETING):
         if e.session_id:
             markers.setdefault(e.session_id, []).append(e)
     if not markers:
-        return []
+        return [], {}
     sessions = _sessions(ds)
     holders = _holders(sessions)
     out: list[Verdict] = []
+    left: dict[str, str] = {}
     done: set[str] = set()
     proofs: dict[str, Gone] = {}  # run -> proof it is over, held until every group is done
     try:
@@ -503,21 +590,60 @@ def recover(ds: Datasets, *, now_ns: int | None = None, lease: Lease | None = No
             done |= group
             mine = {s: markers[s] for s in sorted(group) if s in markers}
             for ev in (e for evs in mine.values() for e in evs):
+                if ev.id in declared_over and _unreadable(ev):
+                    continue  # its run was declared over by a person (CHI-995)
                 run = (lease_of(ev) or {}).get("run", "")
                 if run not in proofs:
-                    proof, _why = prove_gone(ds, ev, lease)
-                    if proof is None:
-                        break  # one live (or unprovable) run in the group: nothing in it is touched
+                    proof, why = prove_gone(ds, ev, lease)
+                    if proof is None:  # one live (or unprovable) run in the group: nothing in it is touched
+                        left.update({s: f"marker {ev.id}: {why}" for s in mine})
+                        break
                     proofs[proof.run] = proof
             else:
-                out += _resolve(ds, group, mine, sessions, lease)
+                got = _resolve(ds, group, mine, sessions, lease, declared_over)
+                if not got:
+                    left.update({s: "another run changed its marker first: that run is on it" for s in mine})
+                out += got
     finally:
         for p in proofs.values():
             p.release()
+    return out, left
+
+
+def _unreadable(marker: Event) -> bool:
+    """A marker that names a lease this cannot read (so no proof can say whether its run is over)."""
+    return "lease" in marker.data and lease_of(marker) is None
+
+
+def resolve_unreadable(ds: Datasets, marker_id: str) -> list[Verdict]:
+    """CHI-995: the named way out for a ``raw_session_deleting`` marker whose lease cannot be read. No proof can
+    say whether such a run is over, so recovery leaves the marker (and its fence) for good. The person who knows the
+    run is over (``rplat retention resolve <marker> --run-is-over``) declares it: the marker is then resolved like a
+    marker of a gone run, under this call's own lease (aborted, session kept, if anything depends on it now; else
+    the delete is finished). Every other marker of its key group still needs its own proof. Raises ``ValueError``
+    naming why when the marker is not such a marker, and ``LookupError`` when its group was left as is."""
+    ev = ds.meta.try_get(Event, marker_id)
+    if ev is None:
+        raise ValueError(f"no event {marker_id}")
+    if ev.type != DELETING:
+        raise ValueError(f"event {marker_id} is a {ev.type}, not a {DELETING} marker: nothing to resolve")
+    if not _unreadable(ev):
+        run = (lease_of(ev) or {}).get("run", "no lease")
+        raise ValueError(f"marker {marker_id} names a readable lease ({run}): `rplat retention run --apply` resolves "
+                         "it once that run's lease is provably gone, so it is never declared over by hand")
+    with Lease(ds) as lease:
+        out, left = _recover(ds, lease, frozenset({marker_id}))
+    mine = [v for v in out if v.session_id == ev.session_id]
+    if not mine:
+        why = left.get(ev.session_id or "", "its marker changed meanwhile")
+        raise LookupError(f"marker {marker_id} left as is, still fenced: {why}")
+    if mine[0].reason == UNRESOLVED:
+        raise LookupError(f"marker {marker_id}: {mine[0].detail}")
     return out
 
 
-def _adopt(ds: Datasets, mine: dict[str, list[Event]], lease: Lease) -> dict[str, list[Event]] | None:
+def _adopt(ds: Datasets, mine: dict[str, list[Event]], lease: Lease,
+           declared_over: frozenset[str] = frozenset()) -> dict[str, list[Event]] | None:
     """Take each marker over for this run (compare-and-set), so it is under this run's live lease while it is acted
     on. None when another run changed one first (it is on it)."""
     from rplat.data.retention_lease import _with_data
@@ -527,19 +653,22 @@ def _adopt(ds: Datasets, mine: dict[str, list[Event]], lease: Lease) -> dict[str
     for s, evs in mine.items():
         for ev in evs:
             cur, ver = ds.meta.get_versioned(Event, ev.id)
-            if cur.type != DELETING or lease_of(cur) != lease_of(ev):
+            if cur.type != DELETING or cur.data.get("lease") != ev.data.get("lease"):
                 return None
+            extra: dict[str, Any] = {"taken_from": (lease_of(ev) or {}).get("run")}
+            if ev.id in declared_over and _unreadable(ev):
+                extra["declared_over"] = {"lease_was": repr(ev.data.get("lease"))[:500],
+                                          "by": "rplat retention resolve --run-is-over"}
             try:
                 out.setdefault(s, []).append(ds.meta.put_expecting(
-                    _with_data(cur, lease=lease.for_marker(cur.workspace_id),
-                               taken_from=(lease_of(ev) or {}).get("run")), ver))
+                    _with_data(cur, lease=lease.for_marker(cur.workspace_id), **extra), ver))
             except StaleVersion:
                 return None
     return out
 
 
 def _resolve(ds: Datasets, group: set[str], mine: dict[str, list[Event]], sessions: dict[str, Session],
-             lease: Lease) -> list[Verdict]:
+             lease: Lease, declared_over: frozenset[str] = frozenset()) -> list[Verdict]:
     """One key group whose markers' runs are all provably gone: abort or finish it (see the module doc)."""
     keys = sorted({k for s in group if s in sessions for k in _keys(sessions[s])})
 
@@ -557,10 +686,19 @@ def _resolve(ds: Datasets, group: set[str], mine: dict[str, list[Event]], sessio
         reason, why = "shared_key", f"blob key held by session {unmarked[0]}, which is not being deleted"
     elif deps:
         reason, why = "has_dependents", f"depended on by {', '.join(sorted(deps))}"
-    adopted = _adopt(ds, mine, lease)
+    adopted = _adopt(ds, mine, lease, declared_over)
     if adopted is None:
         return []
     present = [k for k in keys if _in_blob(ds, (k,))]
+    deleted: list[str] = []
+    if not reason:  # finish: each key bound to the bytes the sessions recorded (F1)
+        deleted, stop = _delete_keys(ds, present, (sessions[s] for s in group if s in sessions), lease)
+        if stop is not None and deleted:  # stopped part way: the markers stay for the next apply
+            return [Verdict(s, True, CHANGED, keys_of(s), detail=f"interrupted delete left as is, still fenced: "
+                                                                 f"{stop}; deleted {', '.join(deleted)}")
+                    for s in adopted]
+        if stop is not None:
+            reason, why = CHANGED, stop
     out: list[Verdict] = []
     if reason and present:
         for s, evs in adopted.items():
@@ -583,9 +721,6 @@ def _resolve(ds: Datasets, group: set[str], mine: dict[str, list[Event]], sessio
                                   data={"dependents": deps[s]}))
             out.append(v)
         return out
-    for k in present:
-        lease.check()
-        ds.blob.delete(k)
     for s, evs in adopted.items():
         for ev in evs:
             ds.meta.update(Event, ev.id, type=DELETED, severity="info")
@@ -604,9 +739,14 @@ def apply(ds: Datasets, rule: Rule, *, now_ns: int | None = None) -> Plan:
 
 
 def _apply(ds: Datasets, rule: Rule, lease: Lease, now_ns: int | None) -> Plan:
-    retractions = retry_retractions(ds)
+    retractions = [*retry_retractions(ds), *recheck_exports(ds, apply=True)]
     recovered = recover(ds, lease=lease)
-    first = plan(ds, rule, now_ns=now_ns)
+    swept = sweep_files(ds, lease)
+    token = _IN_APPLY.set(True)
+    try:
+        first = plan(ds, rule, now_ns=now_ns)
+    finally:
+        _IN_APPLY.reset(token)
     sessions = _sessions(ds)
     holders = _holders(sessions)
     by_id = {v.session_id: v for v in first.verdicts}
@@ -627,4 +767,5 @@ def _apply(ds: Datasets, rule: Rule, lease: Lease, now_ns: int | None) -> Plan:
     first.applied = True
     first.recovered = recovered
     first.retractions = retractions
+    first.lease_files_removed = swept
     return first

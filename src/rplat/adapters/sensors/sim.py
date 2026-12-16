@@ -33,7 +33,9 @@ def _png(img: Any) -> bytes:
 
 @register("sensors", "sim")
 class SimSensors(Sensors):
-    """Three cameras and the joint state of a sim6 cell, read from the simulation. Sim only."""
+    """Three cameras and the joint state of a sim6 cell (any arm in it: sim6, sim7), read from the simulation. Sim
+    only. A camera's serial is the arm model's (``<model>-cam-<camera>``): two stations with different arms never share
+    a camera serial."""
 
     CAPABILITIES = frozenset({"reference_image"})
     REQUIRES = ("pkg:mujoco", "pkg:PIL")
@@ -63,8 +65,9 @@ class SimSensors(Sensors):
         self._refs: dict[str, bytes] = {}
 
     def modalities(self) -> tuple[ModalitySpec, ...]:
+        model = self._robot.MODEL
         cams = tuple(ModalitySpec(f"cam_{role}", "image", (self._rows, self._cols, 3), "uint8", self._rate,
-                                  serial=f"sim6-cam-{src}", role=f"cam_{role}") for role, src in self._bound.items())
+                                  serial=f"{model}-cam-{src}", role=f"cam_{role}") for role, src in self._bound.items())
         arm = self._robot.equipment().arms[0]
         state = ModalitySpec(f"{arm.role}/joint_states", "joint_state", (len(arm.joints),), "float64", self._rate,
                              serial=arm.serial, role=arm.role)

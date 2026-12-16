@@ -337,7 +337,7 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
         raise ValueError("episodes must be a whole number >= 1")
     if placement not in PLACEMENTS:
         raise ValueError(f"placement is one of {PLACEMENTS}, got {placement!r}")
-    require_allowed("robot", "sim6", allow_fakes)
+    require_allowed("robot", wiring.robot, allow_fakes)
     name = teleop if isinstance(teleop, str) else getattr(type(teleop), "ADAPTER_NAME", "") or type(teleop).__name__
     if isinstance(teleop, str):
         require_allowed("teleop", teleop, allow_fakes)

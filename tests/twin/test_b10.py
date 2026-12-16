@@ -15,7 +15,8 @@ from rplat.schema import DeviceBinding, StationSnapshot, new_id
 from rplat.station.snapshot import ensure_station, save_snapshot
 from rplat.twin.fidelity import VerdictRefused
 from rplat.twin.gates import TwinState
-from rplat.twin.generate import GenerateRefused, GeneratorSettings, generate, record_failure, record_reference
+from rollout_sessions import record_failure, record_reference
+from rplat.twin.generate import GenerateRefused, GeneratorSettings, generate
 from rplat.twin.reproduce import ReproduceRefused, reproduce
 from rplat.twin.scene import scene_from_sim6
 

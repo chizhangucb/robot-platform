@@ -32,13 +32,19 @@ def _export(ctx: typer.Context, fmt: str, revision: str, out: Path, fps: int | N
     except KeyError:
         typer.echo(f"no dataset revision {revision}", err=True)
         raise typer.Exit(2) from None
+    from rplat.data.export.base import render_retraction
+
     try:
         done = export_revision(ds, rev, fmt, out, fps=fps)
     except RetractionFailed as e:
         typer.echo(f"retraction failed, the export is still readable at {e.path}: {e}", err=True)
+        for r in e.retractions:
+            typer.echo(render_retraction(r), err=True)
         raise typer.Exit(3) from None
     except ExportRefused as e:
         typer.echo(f"refused: {e}", err=True)
+        for r in e.retractions:  # CHI-995: what this start retried is reported on a refusal too
+            typer.echo(render_retraction(r), err=True)
         raise typer.Exit(1) from None
     except (ValueError, KeyError, OSError) as e:
         typer.echo(f"error: {e}", err=True)
@@ -91,5 +97,38 @@ def register(app: typer.Typer) -> None:
             typer.echo(f"nothing deleted: {e}", err=True)
             raise typer.Exit(1) from None
         emit(result.to_dict(), wants_json(ctx, as_json), result.render())
+        if apply and result.still_readable:  # as export does (CHI-999)
+            for r in result.still_readable:
+                typer.echo(f"export {r['export_id']} had to be retracted and is STILL READABLE at {r['path']}",
+                           err=True)
+            raise typer.Exit(3)
+
+    @ret.command("resolve")
+    def resolve(ctx: typer.Context, marker: str = typer.Argument(..., help="A raw_session_deleting event id."),
+                run_is_over: bool = typer.Option(False, "--run-is-over",
+                                                 help="You know the run that wrote the marker is over."),
+                as_json: bool = JsonOption, index: Path | None = IndexOpt, raw_dir: Path | None = RawOpt) -> None:
+        """Resolve a retention marker whose lease cannot be read (no run can prove it is over, so it stays fenced).
+        Only with --run-is-over: you state that the run that wrote it is over. The marker is then resolved as an
+        interrupted delete: aborted (session kept) if anything depends on the session now, else the delete is
+        finished. Exit 1 when it is left as is, 2 when the event is not such a marker."""
+        from rplat.data import retention
+        from rplat.data.retention_lease import LeaseLost
+
+        if not run_is_over:
+            typer.echo("refused: pass --run-is-over once you know the run that wrote the marker is over "
+                       "(a marker whose lease can be read is resolved by `rplat retention run --apply`)", err=True)
+            raise typer.Exit(2)
+        ds = _datasets(index, raw_dir)
+        try:
+            got = retention.resolve_unreadable(ds, marker)
+        except ValueError as e:
+            typer.echo(f"refused: {e}", err=True)
+            raise typer.Exit(2) from None
+        except (LookupError, LeaseLost, OSError) as e:
+            typer.echo(f"left as is: {e}", err=True)
+            raise typer.Exit(1) from None
+        emit({"resolved": [v.to_dict() for v in got]}, wants_json(ctx, as_json),
+             "\n".join(f"{v.session_id}  {v.reason}" + (f"  ({v.detail})" if v.detail else "") for v in got))
 
     app.add_typer(ret, name="retention")

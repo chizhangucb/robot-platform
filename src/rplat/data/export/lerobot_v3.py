@@ -13,6 +13,11 @@ time (``time_ns``), the source episode, the segment, the takeover phase and the 
 side table ``meta/rplat_frames.parquet`` keyed by episode, frame and arm, so stock readers still work. There are
 no camera features: the training view carries no images.
 
+Where each episode came from travels with the data, not only in ``rplat_export.json``: the episodes table has
+``rplat_episode_id``, ``episode_source`` (real, sim or generated) and ``provenance`` per episode, and
+``info.json`` states ``source``: the one source of every episode, or ``mixed``. An importer that reads
+``source`` (``rplat import lerobot``) cannot take generated episodes back in as captured ones.
+
 Loading it needs the optional ``lerobot`` extra, and that import lives in tests, never here.
 """
 from __future__ import annotations
@@ -25,7 +30,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from rplat.data.export.base import ExportData, run_export
+from rplat.data.export.base import ExportData, ExportRefused, run_export
 
 CODEBASE_VERSION = "v3.0"
 CHUNK_SIZE = 1000  # files per chunk
@@ -81,7 +86,13 @@ def _tasks_table(tasks: list[str]) -> pa.Table:
     return t.replace_schema_metadata({b"pandas": json.dumps(pandas_meta).encode()})
 
 
-def write(d: ExportData, out: Path) -> dict[str, Any]:
+def write(d: ExportData, out: Path, *, sources: dict[str, tuple[str, str]]) -> dict[str, Any]:
+    """Write ``d`` at ``out``. ``sources`` maps each exported episode id to its (source, provenance); an episode
+    missing from it is refused, never written as one source or another."""
+    missing = sorted({e.episode_id for e in d.episodes} - set(sources))
+    if missing:
+        raise ExportRefused([f"episode {m}: its source is unknown, so the export cannot say where it came from"
+                             for m in missing])
     tasks = d.tasks
     task_index = {t: i for i, t in enumerate(tasks)}
     (out / "meta" / "episodes").mkdir(parents=True)
@@ -139,7 +150,10 @@ def write(d: ExportData, out: Path) -> dict[str, Any]:
         "length": pa.array([r["length"] for r in eps_rows], pa.int64()),
         **{c: pa.array([r[c] for r in eps_rows], pa.int64()) for c in
            ("dataset_from_index", "dataset_to_index", "data/chunk_index", "data/file_index",
-            "meta/episodes/chunk_index", "meta/episodes/file_index")}})
+            "meta/episodes/chunk_index", "meta/episodes/file_index")},
+        "rplat_episode_id": pa.array([e.episode_id for e in d.episodes], pa.string()),
+        "episode_source": pa.array([sources[e.episode_id][0] for e in d.episodes], pa.string()),
+        "provenance": pa.array([sources[e.episode_id][1] for e in d.episodes], pa.string())})
     ep_path = out / EPISODES_PATH.format(chunk_index=0, file_index=0)
     ep_path.parent.mkdir(parents=True, exist_ok=True)
     pq.write_table(ep_table, ep_path)
@@ -158,10 +172,16 @@ def write(d: ExportData, out: Path) -> dict[str, Any]:
             "total_frames": frame_no, "total_tasks": len(tasks), "chunks_size": CHUNK_SIZE,
             "data_files_size_in_mb": DATA_FILE_MB, "video_files_size_in_mb": VIDEO_FILE_MB, "fps": d.fps,
             "splits": {"train": f"0:{len(d.episodes)}"}, "data_path": DATA_PATH, "video_path": None,
-            "features": _features(d)}
+            "features": _features(d), "source": _dataset_source(d, sources)}
     (out / "meta" / "info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
     return {"codebase_version": CODEBASE_VERSION, "data_files": file_no + 1, "side_table": FRAMES_TABLE,
             "source_episodes": len(d.source_episodes), "split_at_gaps": len(d.gaps)}
+
+
+def _dataset_source(d: ExportData, sources: dict[str, tuple[str, str]]) -> str:
+    """``info.json``'s ``source``: the one source every episode shares, else ``mixed``."""
+    found = {sources[e.episode_id][0] for e in d.episodes}
+    return found.pop() if len(found) == 1 else "mixed"
 
 
 def _arm_cols(d: ExportData, j: int) -> slice:
@@ -186,5 +206,20 @@ def _data_schema(d: ExportData) -> pa.Schema:
 
 
 def export(ds, revision, out, *, fps: int | None = None):
-    """Export ``revision`` (its train view) as a LeRobot v3.0 dataset at ``out``."""
-    return run_export(ds, revision, "lerobot", out, write, fps=fps)
+    """Export ``revision`` (its train view) as a LeRobot v3.0 dataset at ``out``. Each episode's provenance is read
+    from the same record the manifest reads (``Datasets.episode``), and its source is the manifest's too
+    (``episode_source``: generated when any stored marker says so)."""
+    from rplat.data.revision import episode_source
+
+    def write_with_sources(d: ExportData, path: Path) -> dict[str, Any]:
+        sources = {}
+        seen: dict[str, str | None] = {}
+        for eid in dict.fromkeys(e.episode_id for e in d.episodes):
+            try:
+                rec = ds.episode(eid)
+                sources[eid] = (episode_source(ds, eid, seen), rec.rights.provenance)
+            except KeyError as e:
+                raise ExportRefused([f"episode {eid} is not in the index or the meta store"]) from e
+        return write(d, path, sources=sources)
+
+    return run_export(ds, revision, "lerobot", out, write_with_sources, fps=fps)

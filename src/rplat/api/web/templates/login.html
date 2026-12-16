@@ -3,12 +3,16 @@
 {% block body %}
 <div class="signin"><div class="card">
   <h1>Sign in to rplat</h1>
+  {% if in_terminal is defined and in_terminal %}
+  <p class="muted">The sign-in code prints in the terminal running rplat web; nothing is emailed. A first sign-in makes your own workspace.</p>
+  {% else %}
   <p class="muted">We email you a sign-in code. A first sign-in makes your own workspace.</p>
+  {% endif %}
   {% if error %}<div class="note bad">{{ error }}</div>{% endif %}
   <div class="note bad" id="link-error" hidden></div>
   <form method="post" action="{{ prefix }}/login">
     <div><label for="email">Email</label><input id="email" name="email" type="email" autocomplete="email" required value="{{ email }}"></div>
-    <button class="primary" type="submit">Email me a code</button>
+    <button class="primary" type="submit">{% if in_terminal is defined and in_terminal %}Get a code{% else %}Email me a code{% endif %}</button>
   </form>
   <form id="link-form" method="post" action="{{ prefix }}/login/link" hidden><input type="hidden" name="access_token"></form>
 </div></div>

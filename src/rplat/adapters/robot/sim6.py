@@ -111,27 +111,51 @@ class Sim6Arm(Robot):
     REQUIRES = ("pkg:mujoco",)
     BLOCKS = "simulated station sim6"
 
+    #: what an arm in this cell is, stated by the class: another arm in the same cell (``sim7``) states its own
+    MODEL = "sim6"
+    ASSET_FILE = ASSET
+    JOINTS: tuple[str, ...] = SO101_JOINTS
+    HOME_POSE: tuple[float, ...] = HOME
+    #: the scripted ball into tray path and its speed (the baseline, and the simulated leader arm's path)
+    SCRIPTED_PATH: tuple[tuple[float, ...], ...] = SCRIPTED_WAYPOINTS
+    SCRIPTED_PATH_SPEED = SCRIPTED_SPEED
+
+    @classmethod
+    def asset_pins(cls) -> dict[str, str]:
+        """The pinned assets this arm is built from (file -> sha256), recorded in the station snapshot."""
+        from rplat import assets
+
+        return assets.pins()
+
+    @classmethod
+    def asset_bytes(cls, pins: dict[str, str], asset_root: Any = None) -> bytes:
+        """This arm's MJCF, read once and checked against ``pins`` (the ones the arm records)."""
+        from rplat import assets
+
+        return assets.checked_bytes(cls.ASSET_FILE, assets.HERE if asset_root is None else asset_root, pinned=pins)
+
     def __init__(self, role: str = "follower", control_hz: float = 50.0,
                  clock: Callable[[], float] = time.monotonic, asset_root: Any = None,
                  initial_condition: Any | None = None):
         import mujoco
         import numpy as np
 
-        from rplat import assets
-
         self._np, self._mj = np, mujoco
         hz = _positive(control_hz, "control_hz")
-        path = assets.asset_path(ASSET) if asset_root is None else assets.asset_path(ASSET, asset_root)
-        self.model = mujoco.MjModel.from_xml_path(str(path))
+        self._asset_pins = dict(self.asset_pins())  # read once: the pins checked are the pins recorded
+        self.model = mujoco.MjModel.from_xml_string(self.asset_bytes(self._asset_pins, asset_root).decode("utf-8"))
         base_dt = float(self.model.opt.timestep)
         self._substeps = max(1, math.ceil(1.0 / (hz * base_dt) - 1e-9))
         self.model.opt.timestep = 1.0 / (hz * self._substeps)
         self.data = mujoco.MjData(self.model)
         self.control_hz = hz
         self.role = role
-        self.joint_names = list(SO101_JOINTS)
+        joints = tuple(self.JOINTS)
+        if len(self.HOME_POSE) != len(joints) or any(len(w) != len(joints) for w in self.SCRIPTED_PATH):
+            raise ValueError(f"{self.MODEL}: HOME_POSE and every SCRIPTED_PATH pose need one value per joint {joints}")
+        self.joint_names = list(joints)
         m = self.model
-        self._jid = [m.joint(n).id for n in SO101_JOINTS]
+        self._jid = [m.joint(n).id for n in joints]
         self._qadr = np.array([m.jnt_qposadr[i] for i in self._jid])
         self._lo = np.array([m.jnt_range[i][0] for i in self._jid])
         self._hi = np.array([m.jnt_range[i][1] for i in self._jid])
@@ -141,10 +165,10 @@ class Sim6Arm(Robot):
         self._tray_home = m.body_pos[self._tray_body].copy()
         self._cam_id = {n: m.camera(n).id for n in CAMERAS}
         specs = tuple(JointSpec(n, float(a), float(b), max_velocity=MAX_JOINT_RATE)
-                      for n, a, b in zip(SO101_JOINTS, self._lo, self._hi))
+                      for n, a, b in zip(joints, self._lo, self._hi))
         arm = ArmProfile(role=role, joints=specs, command_spaces=("joint_position",), rate_hz=hz,
-                         serial=f"sim6-{role}", model="sim6")
-        self._eq = EquipmentProfile(arms=(arm,), model="sim6")
+                         serial=f"{self.MODEL}-{role}", model=self.MODEL)
+        self._eq = EquipmentProfile(arms=(arm,), model=self.MODEL)
         self._clock = clock
         self.connected = False
         self.fault: str | None = None
@@ -168,8 +192,9 @@ class Sim6Arm(Robot):
 
     def devices(self) -> list[dict[str, Any]]:
         arm = self._eq.arms[0]
-        return [{"role": arm.role, "kind": "arm", "serial": arm.serial, "adapter": "sim6",
-                 "joint_names": list(self.joint_names), "command_space": "joint_position"}]
+        return [{"role": arm.role, "kind": "arm", "serial": arm.serial, "adapter": self.MODEL,
+                 "joint_names": list(self.joint_names), "command_space": "joint_position",
+                 "asset_pins": dict(self._asset_pins)}]
 
     def _pose(self, values: Any, what: str) -> Any:
         np = self._np
@@ -217,24 +242,29 @@ class Sim6Arm(Robot):
         Clears a fault. Any mistake in the condition raises before anything changes."""
         self._reset(initial_condition)
 
+    @property
+    def home_pose(self) -> tuple[float, ...]:
+        """Where this arm rests and starts unless a station config says otherwise."""
+        return tuple(self.HOME_POSE)
+
     def _reset(self, ic: Any | None) -> None:
         get = (lambda k, dflt=None: ic.get(k, dflt)) if isinstance(ic, Mapping) else (lambda k, dflt=None: getattr(ic, k, dflt))
         if ic is not None and (get("lighting") or get("sku")):
-            raise ValueError("sim6 does not vary lighting or sku; leave them unset")
+            raise ValueError(f"{self.MODEL} does not vary lighting or sku; leave them unset")
         raw_start = get("arm_start", {}) or {}
         if not isinstance(raw_start, Mapping):
             raw_start = {}
         extra = sorted(str(k) for k in raw_start if k != self.role)
         if extra:
-            raise ValueError(f"arm_start has {extra}, which sim6 cannot apply")
+            raise ValueError(f"arm_start has {extra}, which {self.MODEL} cannot apply")
         start = raw_start.get(self.role)
-        q = self._pose(HOME if start is None else start, "arm_start")
+        q = self._pose(self.HOME_POSE if start is None else start, "arm_start")
         if (q < self._lo).any() or (q > self._hi).any():
             raise ValueError("arm_start is outside the joint limits")
         objects = dict(get("objects", {}) or {})
         unknown = set(objects) - {"ball", "tray"}
         if unknown:
-            raise ValueError(f"sim6 has objects ball and tray, not {sorted(unknown)}")
+            raise ValueError(f"{self.MODEL} has objects ball and tray, not {sorted(unknown)}")
         seed = get("seed")
         ball = objects.get("ball")
         if ball is None:
@@ -247,8 +277,8 @@ class Sim6Arm(Robot):
         if tray is not None:
             tray = tuple(float(v) for v in tray)
             if len(tray) not in (2, 3) or not all(math.isfinite(v) for v in tray):
-                raise ValueError("tray pose is [x, y] or [x, y, z] in meters; sim6 cannot apply a quaternion or a "
-                                 "non-finite component")
+                raise ValueError(f"tray pose is [x, y] or [x, y, z] in meters; {self.MODEL} cannot apply a quaternion "
+                                 "or a non-finite component")
         self._apply_scene(tuple(q), ball, tray)
         self.resets.append(ic)
 
