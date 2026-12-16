@@ -105,7 +105,7 @@ def test_real_vlm_never_asks_without_a_key(monkeypatch):
     def no_network(*a, **k):
         raise AssertionError("the network was touched")
 
-    monkeypatch.setattr("urllib.request.urlopen", no_network)
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", no_network)
     v = V.VLMJudge().judge(ev(images={"cam_top": np.zeros((2, 2, 3), np.uint8)}))
     assert v.outcome == "unknown" and f"missing env {V.KEY_ENV}" in v.reason
 
@@ -122,19 +122,25 @@ def test_real_vlm_endpoint_errors_are_unknown_and_never_carry_the_key(monkeypatc
 
     monkeypatch.setenv(V.KEY_ENV, "dummy-test-key")
 
-    def refuse(req, timeout):
+    def refuse(opener, req, timeout):
         assert req.full_url == V.ENDPOINT and req.get_header("Authorization") == "Bearer dummy-test-key"
         raise urllib.error.HTTPError(req.full_url, 401, "no", {}, None)
 
-    monkeypatch.setattr("urllib.request.urlopen", refuse)
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", refuse)
     v = V.VLMJudge().judge(ev(images={"cam_top": np.zeros((2, 2, 3), np.uint8)}))
     assert v.outcome == "unknown" and "HTTP 401" in v.reason and "dummy-test-key" not in v.reason
 
 
-@pytest.mark.parametrize("kw", [{"model": ""}, {"timeout_s": 0}, {"timeout_s": True}, {"endpoint": "http://x"}])
+@pytest.mark.parametrize("kw", [{"model": ""}, {"timeout_s": 0}, {"timeout_s": True}])
 def test_real_vlm_refuses_bad_settings(kw):
     with pytest.raises(ValueError):
         V.VLMJudge(**kw)
+
+
+def test_the_key_can_only_go_to_openrouter():
+    """A judge record's config cannot point the key at another host: there is no endpoint setting."""
+    with pytest.raises(TypeError):
+        V.VLMJudge(endpoint="https://elsewhere.example/v1")
 
 
 @pytest.mark.parametrize("reply,want", [
@@ -199,3 +205,11 @@ def test_vlm_message_never_holds_the_key(monkeypatch):
     monkeypatch.setenv(V.KEY_ENV, "dummy-test-key")
     msgs = V.messages(ev(images={"cam": np.zeros((2, 2, 3), np.uint8)}))
     assert "dummy-test-key" not in json.dumps(msgs)
+
+
+def test_a_redirect_is_never_followed_with_the_key():
+    import urllib.request
+
+    handler = V._no_redirect_handler()()
+    req = urllib.request.Request(V.ENDPOINT, headers={"Authorization": "Bearer dummy-test-key"})
+    assert handler.redirect_request(req, None, 302, "Found", {}, "https://elsewhere.example/") is None

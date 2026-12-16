@@ -149,7 +149,10 @@ def evidence_from_index(idx: Any, session_ids: Sequence[str], workspace_id: str,
         for e in idx.events(sid, type="monitor_alert"):
             if e.episode_id and isinstance(e.data.get("monitor"), str):
                 alerts.setdefault(e.episode_id, set()).add(e.data["monitor"])
-        for ep in sorted(idx.episodes(sid), key=lambda e: e.index):
+        eps = sorted(idx.episodes(sid), key=lambda e: e.index)
+        if not eps:
+            raise ValidationRefused(f"session {sid} has no episodes")
+        for ep in eps:
             got = ends.get(ep.id, [])
             if len(got) > 1:
                 raise ValidationRefused(f"episode {ep.id} has {len(got)} ends in session {sid}: ambiguous")

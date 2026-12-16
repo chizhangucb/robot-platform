@@ -185,6 +185,9 @@ def test_sessions_are_refused_when_unknown_or_in_another_workspace(plat, idx):
         jv.evidence_from_index(idx, [sid], WS)
     with pytest.raises(jv.ValidationRefused, match="at least one session"):
         jv.evidence_from_index(idx, [], WS)
+    empty, _ = write_session(plat, [])
+    with pytest.raises(jv.ValidationRefused, match="no episodes"):
+        jv.evidence_from_index(idx, [empty], WS)
 
 
 # ---------------------------------------------------------------- standing

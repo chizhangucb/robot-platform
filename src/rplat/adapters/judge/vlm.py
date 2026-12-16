@@ -102,6 +102,18 @@ def parse_reply(text: Any) -> Verdict:
     return Verdict(outcome, f"the model says: {reason.strip()}", float(conf))
 
 
+def _no_redirect_handler():
+    import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        """Refuse every redirect: the request carries the key, and it goes to ``ENDPOINT`` or nowhere."""
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001 (urllib's signature)
+            return None
+
+    return NoRedirect
+
+
 @register("judge", "vlm")
 class VLMJudge(Judge):
     """Success or failure as a hosted vision-language model reads the end-of-episode images. Counts only once
@@ -112,14 +124,13 @@ class VLMJudge(Judge):
     REQUIRES = (f"env:{KEY_ENV}",)
     BLOCKS = "the VLM judge (outcomes read from camera images by a hosted model)"
 
-    def __init__(self, model: str = DEFAULT_MODEL, timeout_s: float = TIMEOUT_S, endpoint: str = ENDPOINT):
+    def __init__(self, model: str = DEFAULT_MODEL, timeout_s: float = TIMEOUT_S):
+        # no endpoint setting: the key only ever goes to OpenRouter, never to a host a judge record names
         if not isinstance(model, str) or not model.strip():
             raise ValueError(f"model must name a model, got {model!r}")
         if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not 0 < timeout_s <= 600:
             raise ValueError(f"timeout_s must be a number in (0, 600], got {timeout_s!r}")
-        if not isinstance(endpoint, str) or not endpoint.startswith("https://"):
-            raise ValueError(f"endpoint must be an https URL, got {endpoint!r}")
-        self.model, self.timeout_s, self.endpoint = model.strip(), float(timeout_s), endpoint
+        self.model, self.timeout_s = model.strip(), float(timeout_s)
 
     def example_evidence(self) -> list[tuple[Evidence, str]]:
         # no images: answered without asking the model, so a conformance run spends nothing
@@ -134,10 +145,11 @@ class VLMJudge(Judge):
         if not key:
             raise VLMUnavailable(f"missing env {KEY_ENV}")
         body = json.dumps({"model": self.model, "messages": list(msgs), "temperature": 0}).encode()
-        req = urllib.request.Request(self.endpoint, data=body, method="POST", headers={
+        req = urllib.request.Request(ENDPOINT, data=body, method="POST", headers={
             "Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+        opener = urllib.request.build_opener(_no_redirect_handler())  # a redirect would carry the key on
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:  # noqa: S310 (https only, checked)
+            with opener.open(req, timeout=self.timeout_s) as resp:
                 got = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             raise VLMUnavailable(f"the model endpoint answered HTTP {e.code}") from None
