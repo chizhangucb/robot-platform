@@ -5,7 +5,8 @@ which element of a list value, and either an absolute interval (``low`` to ``hig
 own value (``mode: scale``, ``low`` 0.8 and ``high`` 1.2 means 80 to 120 percent of it). Every number goes through
 the shared check (``rplat.twin._num``): NaN, inf, bool and text are refused, and so is a range that is empty, a
 bound the scene would refuse at that key (a negative mass), or a key outside ``physics`` and ``cameras``: geometry is
-measured, and randomizing it would say the twin does not know where things are.
+measured, and randomizing it would say the twin does not know where things are. A scale range on a value that is 0
+in the scene is refused by name (``check``): any scale of 0 is 0, so it would vary nothing; give it an absolute range.
 
 Samples are a pure function of the config and the scene: the same seed gives the same samples, and sample ``i``
 does not depend on how many others were asked for (each is drawn from its own stream, ``[seed, i]``). A sample is a
@@ -176,6 +177,10 @@ class Randomization:
         elem = own[r.index] if r.index is not None else own
         if isinstance(elem, bool) or not isinstance(elem, (int, float)):
             raise RandomizationError(f"{r.key} is not a number")
+        if r.mode == "scale" and elem == 0:  # any scale of 0 is 0: the range would vary nothing and say it did
+            name = r.key if r.index is None else f"{r.key}[{r.index}]"
+            raise RandomizationError(f"{name} is 0 in the scene, and a scale of 0 is always 0, so mode scale would never "
+                                     f"vary it; give an absolute range (mode absolute, low and high in its own units)")
         x = float(draw) * float(elem) if r.mode == "scale" else float(draw)
         if not math.isfinite(x):
             raise RandomizationError(f"range for {r.key} draws a value that is not finite")

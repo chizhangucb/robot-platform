@@ -32,7 +32,7 @@ from typing import Any
 import numpy as np
 
 from rplat.twin._num import MAX_EXACT_INT, finite, is_number, whole
-from rplat.twin.scene import Scene, base_shapes, check_value
+from rplat.twin.scene import Scene, base_shapes, check_value, write_whole
 
 __all__ = ["GATES", "GateError", "GateOrderError", "GateResult", "TwinState", "geometry_gate", "contact_gate", "image_gate",
            "required", "covers", "HAND_WRITTEN", "check_source"]
@@ -58,8 +58,9 @@ METRICS = {"geometry": "max abs error", "contact": "rms residual", "image": "mea
 #: shrink every error toward 0
 IMAGE_DTYPES = (np.dtype(np.uint8), np.dtype(np.uint16))
 _DIGEST = re.compile(r"[0-9a-f]{64}")
-#: where a recorded gate's evidence came from. ``hand-written``: the caller's own file, judged as given (B08's path).
-#: ``sysid:<run id>``: a contact result whose evidence was checked against that saved fit and the scene it made (B09).
+#: where a gate result's evidence came from, carried by the result itself (``GateResult.source``) so it can only be
+#: recorded against the fit it was checked with. ``hand-written``: the caller's own file, judged as given (B08's path).
+#: ``sysid:<run id>``: a contact result made by ``sysid.contact_check`` from that saved fit and the scene it made (B09).
 HAND_WRITTEN = "hand-written"
 _SYSID_SOURCE = re.compile(r"sysid:sysid-[0-9a-f]{12}")
 
@@ -103,7 +104,11 @@ class GateResult:
     """One gate's outcome. Checked on construction: the value, n and pass are re-derived from the per-item detail by
     the gate's own rule and any mismatch is refused, as is a tolerance the gate does not accept or a per-item error
     that is not finite. A result read back from a gate record goes through the same check, so a hand-edited or
-    corrupt record cannot hold a pass its numbers do not support."""
+    corrupt record cannot hold a pass its numbers do not support.
+
+    ``source`` says where the evidence came from (``HAND_WRITTEN`` unless ``sysid.contact_check`` made the result from a
+    saved fit) and travels with the result: ``TwinState.record`` reads it from here, never from a separate argument, so
+    a result checked against one fit cannot be recorded as another's."""
 
     gate: str
     scene_digest: str  # the scene this was computed on; it can only be recorded against that scene
@@ -113,10 +118,12 @@ class GateResult:
     tolerance: float
     n: int  # how many comparisons it rests on
     detail: dict[str, Any] = field(default_factory=dict)
+    source: str = HAND_WRITTEN
 
     def __post_init__(self) -> None:
         if self.gate not in GATES:
             raise GateError(f"unknown gate {self.gate!r}")
+        check_source(self.gate, self.source)
         if not isinstance(self.scene_digest, str) or not _DIGEST.fullmatch(self.scene_digest):
             raise GateError(f"{self.gate} result: scene digest must be a sha256 hex digest")
         if not isinstance(self.passed, bool):
@@ -356,8 +363,9 @@ def image_gate(scene: Scene, pairs: Mapping[str, tuple[Any, Any]], tolerance: fl
 class TwinState:
     """Which gates a twin has passed, each against one scene digest. Saved next to ``scene.yaml``."""
 
-    #: gate -> {"scene": digest, "result": {...}, "source": where the evidence came from}. A record written before
-    #: sources were kept has no "source"; ``source`` reads it as None and status shows "not recorded".
+    #: gate -> {"scene": digest, "result": {...}, "source": where the evidence came from}. The source is the result's
+    #: own (``GateResult.source``), kept beside it in the file; a copy inside "result" is refused. A record written
+    #: before sources were kept has no "source"; ``source`` reads it as None and status shows "not recorded".
     results: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -371,8 +379,10 @@ class TwinState:
                 raise GateError(f"twin state: the {gate} entry is not a gate result")
             if "source" in entry:
                 check_source(gate, entry["source"])
+            if "source" in entry["result"]:  # one place only: two copies could disagree
+                raise GateError(f"twin state: the {gate} entry keeps its source beside the result, not inside it")
             try:
-                r = GateResult(**entry["result"])
+                r = GateResult(**entry["result"], source=entry.get("source", HAND_WRITTEN))
             except TypeError as e:
                 raise GateError(f"twin state: the {gate} entry is not a gate result ({e})") from None
             if r.gate != gate or r.scene_digest != entry["scene"]:
@@ -420,20 +430,22 @@ class TwinState:
                 raise GateOrderError(f"the {gate} gate needs the {earlier} gate passed on this scene first "
                                      f"(order: {', '.join(GATES)})")
 
-    def record(self, result: GateResult, scene_digest: str, source: str = HAND_WRITTEN) -> None:
-        """Keep a result and where its evidence came from (``source``: the caller's own file unless it says it was
-        checked against a saved fit). Refused when an earlier gate has not passed on this scene. A re-run drops every
-        later gate."""
+    def record(self, result: GateResult, scene_digest: str) -> None:
+        """Keep a result and where its evidence came from, read from the result (``GateResult.source``) and never
+        given beside it, so a result checked against one fit cannot be kept as another's. Refused when an earlier gate
+        has not passed on this scene. A re-run drops every later gate."""
         if not isinstance(result, GateResult):
             raise GateError(f"only a GateResult can be recorded, got {type(result).__name__}")
-        check_source(result.gate, source)
+        check_source(result.gate, result.source)
         if result.scene_digest != scene_digest:
             raise GateError(f"the {result.gate} result was computed on scene {result.scene_digest[:12]}, "
                             f"not on {scene_digest[:12]}")
         self.can_run(result.gate, scene_digest)
         for later in GATES[GATES.index(result.gate) + 1:]:
             self.results.pop(later, None)
-        self.results[result.gate] = {"scene": scene_digest, "result": asdict(result), "source": source}
+        body = asdict(result)
+        source = body.pop("source")  # kept beside the result, as gates.json has held it since B09
+        self.results[result.gate] = {"scene": scene_digest, "result": body, "source": source}
 
     def to_json(self) -> str:
         return json.dumps({"results": self.results}, indent=2, sort_keys=True, allow_nan=False)
@@ -448,8 +460,10 @@ class TwinState:
         return cls(data.get("results", {}) if isinstance(data, dict) else None)
 
     def save(self, path: Path) -> None:
+        """Write the record whole or not at all (a temp file, then one rename). Callers hold the twin's
+        ``scene_lock`` from reading the scene to this write."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.to_json(), encoding="utf-8")
+        write_whole(path, self.to_json().encode("utf-8"))
 
     @classmethod
     def load(cls, path: Path) -> "TwinState":

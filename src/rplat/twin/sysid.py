@@ -34,6 +34,9 @@ the digest of the inputs, so the value can be traced to the result file that hol
 A run is capped in time (``MAX_SECONDS``, 5 minutes): over it, the run fails with ``SysIdTimeout``.
 
 A saved result is re-checked on load: the residuals, the split, the run id and the pass are recomputed from its numbers.
+The run id hashes the fit's own numbers too (fitted values, error bars, predictions, the optimizer's status and the
+starts), so a result file edited by hand is refused on load; ``verify`` runs the simulator again to check that the
+stored predictions are what the fitted values give, which the file alone cannot show.
 """
 from __future__ import annotations
 
@@ -43,7 +46,7 @@ import math
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -55,11 +58,16 @@ from rplat.twin.scene import Scene, SceneError, check_value
 
 __all__ = ["SysIdError", "SysIdTimeout", "SysIdRefused", "ParamSpec", "SysIdResult", "identify", "apply", "contact_check",
            "check_calibrated", "MAX_SECONDS", "MAX_REL_STD_ERR", "MAX_REL_VALUE_ERR", "MAX_CORRELATION",
-           "AT_BOUND_FRACTION", "SOURCE_TAG", "DIFF_STEP", "RESTARTS", "MIN_STARTS", "SCALE_SHARE", "MIN_NOISE_FLOOR"]
+           "AT_BOUND_FRACTION", "SOURCE_TAG", "DIFF_STEP", "FTOL", "RESTARTS", "MIN_STARTS", "SCALE_SHARE", "MIN_NOISE_FLOOR"]
 
 MAX_SECONDS = 300.0
 MAX_CORRELATION = 0.999  # two parameters whose estimates correlate more than this cannot be told apart: collinear
 DIFF_STEP = 0.02  # finite-difference step as a share of a parameter's range; the outcome is only smooth at about this scale
+#: a start stops when an accepted step cuts its cost by less than this share. SciPy's 1e-8 kept a start crawling along
+#: the mass-friction valley for about 65 evaluations, most of them moving the fit far less than its error bar; at 1e-2
+#: a start takes about 40 and the fitted values stay within 0.02 error bars of the old ones (seeds 0 to 5, CHI-996).
+#: A start stopped short is still caught: the local search around the winner must find nothing cheaper.
+FTOL = 1e-2
 RESTARTS = 3  # extra fits from seeded random starts; the best cost wins, and their scatter floors the error bars
 MIN_STARTS = 2  # a usable fit needs this many finished starts, and this many reaching its cost: one start has no scatter
 MAX_REL_STD_ERR = 0.10  # a standard error above this share of the allowed range means the trials cannot pin it down
@@ -197,14 +205,31 @@ def _config(cfg: Any) -> dict[str, Any] | None:
         raise SysIdError(f"a sim config must be plain finite JSON values ({e})") from None
 
 
+def _outcome(initial: Sequence[float], fitted: Sequence[float], std_err: Sequence[float], max_corr: Sequence[float],
+             fit_predicted: Sequence[float], heldout_predicted: Sequence[float], optimizer_status: int, starts_ok: int,
+             scatter_n: int, failures: Sequence[str]) -> dict[str, Any]:
+    """What a fit found, as plain JSON for the run id: every stored number the usable verdict and the contact gate read
+    (values, error bars, correlations, predictions, the optimizer's status, the starts). An inf error bar is None."""
+    return {"initial": [float(x) for x in initial], "fitted": [float(x) for x in fitted],
+            "std_err": [None if math.isinf(x) else float(x) for x in std_err], "max_corr": [float(x) for x in max_corr],
+            "fit_predicted": [float(x) for x in fit_predicted], "heldout_predicted": [float(x) for x in heldout_predicted],
+            "optimizer_status": int(optimizer_status), "starts_ok": int(starts_ok), "scatter_n": int(scatter_n),
+            "failures": list(failures)}
+
+
 def _run_id(scene_digest: str, params: Sequence[Mapping[str, Any]], trials: Sequence[Mapping[str, float]],
             observed: Sequence[float], seed: int, holdout: Sequence[int], settings: Sequence[float],
-            sim_config: Mapping[str, Any] | None) -> str:
-    """The digest of everything that decides the result: scene, parameters, trials, outcomes, seed, split, the
-    settings (tolerance, noise floor, evaluation cap, restarts) and the physics the simulator ran."""
+            sim_config: Mapping[str, Any] | None, outcome: Mapping[str, Any]) -> str:
+    """The digest of everything that decides the result and everything it found: scene, parameters, trials, outcomes,
+    seed, split, the settings (tolerance, noise floor, evaluation cap, restarts), the physics the simulator ran, and the
+    fit itself (``_outcome``: fitted values, error bars, predictions, ...). A result file with any of them edited by
+    hand no longer matches its run id and is refused on load. Only ``elapsed_s`` is left out: it is the clock, not the
+    fit (a run over the cap returns nothing), and the same inputs give the same run id."""
     body = {"scene": scene_digest, "params": list(params), "trials": list(trials), "observed": list(observed),
-            "seed": seed, "holdout": sorted(holdout), "settings": list(settings), "sim_config": sim_config}
-    return "sysid-" + hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:12]
+            "seed": seed, "holdout": sorted(holdout), "settings": list(settings), "sim_config": sim_config,
+            "outcome": dict(outcome)}
+    return "sysid-" + hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"),
+                                                allow_nan=False).encode()).hexdigest()[:12]
 
 
 @dataclass(frozen=True)
@@ -338,8 +363,10 @@ class SysIdResult:
             trials[i], obs[i] = t, o
         for i, t, o in zip(idx, self.heldout_trials, self.heldout_observed):
             trials[i], obs[i] = t, o
+        found = _outcome(self.initial, self.fitted, self.std_err, self.max_corr, self.fit_predicted,
+                         self.heldout_predicted, st, ok, sn, self.failures)
         want = _run_id(self.scene_digest, [p.as_dict() for p in self.params], trials, obs, seed, idx,
-                       (tol, nf, me, rs), self.sim_config)
+                       (tol, nf, me, rs), self.sim_config, found)
         if self.run_id != want:
             raise SysIdError(f"run id {self.run_id!r} does not match the inputs it should name ({want})")
 
@@ -625,7 +652,8 @@ def identify(scene: Scene, simulate: Simulator, params: Sequence[ParamSpec], tri
 
     def solve(u_start: np.ndarray):
         try:
-            return least_squares(residual, u_start, bounds=(0.0, 1.0), diff_step=DIFF_STEP, x_scale=1.0, max_nfev=evals)
+            return least_squares(residual, u_start, bounds=(0.0, 1.0), diff_step=DIFF_STEP, x_scale=1.0, max_nfev=evals,
+                                 ftol=FTOL)
         except SysIdError:
             raise  # a timeout or a failed simulator call, already worded
         except (ValueError, FloatingPointError) as e:
@@ -706,13 +734,15 @@ def identify(scene: Scene, simulate: Simulator, params: Sequence[ParamSpec], tri
                          "the noise floor to give a real uncertainty; rescale the outcomes or raise the noise floor")
     cfg = describe(_values(scene, specs, xs), "the fitted values") if sim_config is not None else None
     over()
+    found = _outcome(x0, xs, se, corr, fit_pred, held_pred, status, starts_ok, scatter_n, failures)
     return SysIdResult(
         scene_digest=scene.digest(), params=specs, initial=tuple(float(x) for x in x0), fitted=tuple(float(x) for x in xs),
         std_err=tuple(float(s) for s in se), fit_trials=tuple(tr[i] for i in fit), fit_observed=tuple(obs[i] for i in fit),
         fit_predicted=tuple(fit_pred), heldout_trials=tuple(tr[i] for i in held),
         heldout_observed=tuple(obs[i] for i in held), heldout_predicted=tuple(held_pred), optimizer_status=status,
         seed=sd, tolerance=tol,
-        run_id=_run_id(scene.digest(), [p.as_dict() for p in specs], tr, obs, sd, held, (tol, floor, evals, rst), cfg),
+        run_id=_run_id(scene.digest(), [p.as_dict() for p in specs], tr, obs, sd, held, (tol, floor, evals, rst), cfg,
+                       found),
         heldout_index=tuple(held), noise_floor=floor, max_evals=evals, restarts=rst,
         max_corr=tuple(float(c) for c in corr), starts_ok=starts_ok, failures=tuple(failures), scatter_n=scatter_n,
         elapsed_s=clock() - t0, sim_config=cfg)
@@ -847,7 +877,8 @@ def contact_check(result: SysIdResult, base: Scene, calibrated: Scene | None = N
     ran): a scene changed after ``apply`` is refused, since the stored predictions say nothing about it.
     Refused (``SysIdRefused``) for a fit that is not usable: such a fit is no evidence, whatever its residual. A usable
     fit whose held-out residual is over the tolerance gives a failed gate result (on the scene it would have made, which
-    ``apply`` will not write), not an error."""
+    ``apply`` will not write), not an error. The result's ``source`` is ``sysid:<run id>`` of this fit, so it can only
+    be recorded as this fit's evidence."""
     if not isinstance(result, SysIdResult):
         raise SysIdRefused(f"need a SysIdResult, got {type(result).__name__}")
     if base.digest() != result.scene_digest:
@@ -858,6 +889,7 @@ def contact_check(result: SysIdResult, base: Scene, calibrated: Scene | None = N
     if calibrated is not None:
         check_calibrated(result, base, calibrated, describe)
     try:
-        return contact_gate(made, result.heldout_predicted, result.heldout_observed, result.tolerance)
+        gate = contact_gate(made, result.heldout_predicted, result.heldout_observed, result.tolerance)
+        return replace(gate, source=f"sysid:{result.run_id}")  # the fit it was checked with travels with it
     except GateError as e:
         raise SysIdRefused(str(e)) from None
