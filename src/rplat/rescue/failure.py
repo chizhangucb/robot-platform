@@ -102,22 +102,34 @@ class FailureJudge:
         return FailureLabel(episode_id, "failure", _tag(facts), base["reason"], verdicts, alerts)
 
 
+class LabelWriteError(RuntimeError):
+    """A label write failed part way. ``written``: what landed before it (the index keeps those)."""
+
+    def __init__(self, message: str, written: list[str]):
+        super().__init__(message)
+        self.written = written
+
+
 def record_label(index: Any, label: FailureLabel, *, rescued: bool = False) -> list[str]:
-    """Write the label to the index for a committed episode (``label_committed``): ``failure_label`` on a failure or
-    an unknown, a ``label`` per monitor that fired (``alert:<monitor>``) and ``rescued`` when a person took over in it.
-    Returns what was written."""
-    done = []
+    """Write the label to the index for a committed episode (``label_committed``): ``validity_flag=needs_review``
+    first when a person must review it (so a write that fails later never leaves it unflagged), ``failure_label`` on
+    a failure or an unknown, a ``label`` per monitor that fired (``alert:<monitor>``) and ``rescued`` when a person
+    took over in it. Returns what was written; a failed write raises ``LabelWriteError`` naming what landed."""
     ep = label.episode_id
-    if label.tag is not None:
-        index.label_committed(ep, "failure_label", label.tag)
-        done.append(f"failure_label={label.tag}")
-    for a in label.alerts:
-        index.label_committed(ep, "label", f"alert:{a}")
-        done.append(f"label=alert:{a}")
-    if rescued:
-        index.label_committed(ep, "label", "rescued")
-        done.append("label=rescued")
+    rows: list[tuple[str, str]] = []
     if label.tag == "needs_review":
-        index.label_committed(ep, "validity_flag", "needs_review")
-        done.append("validity_flag=needs_review")
+        rows.append(("validity_flag", "needs_review"))
+    if label.tag is not None:
+        rows.append(("failure_label", label.tag))
+    rows += [("label", f"alert:{a}") for a in label.alerts]
+    if rescued:
+        rows.append(("label", "rescued"))
+    done: list[str] = []
+    for key, value in rows:
+        try:
+            index.label_committed(ep, key, value)
+        except Exception as e:
+            raise LabelWriteError(f"labelling {ep}: writing {key}={value} failed after {done or 'nothing'}: "
+                                  f"{type(e).__name__}: {e}", done) from e
+        done.append(f"{key}={value}")
     return done

@@ -233,3 +233,23 @@ def test_the_tap_refuses_a_bad_monitor_list():
         MonitorTap(Raw(), [], "follower", print)
     with pytest.raises(ValueError):
         MonitorTap(Raw(), [StuckMonitor(), StuckMonitor()], "follower", print)
+
+
+# ---------------------------------------------------------------- found in the self-check (Grok pass)
+
+
+def test_failing_rearms_once_someone_else_drove_so_a_new_bout_after_a_takeover_fires():
+    mon = FailingMonitor(window_s=1.0, max_fraction=0.3, min_ticks=10)
+    q = np.zeros(6)
+    assert len(run(mon, [tick(k, q, flags=("clamped",)) for k in range(0, 40)])) == 1
+    run(mon, [tick(k, q, source="leader", phase="correcting") for k in range(40, 60)])  # a takeover
+    again = run(mon, [tick(k, q, flags=("clamped",)) for k in range(60, 100)])
+    assert len(again) == 1, again
+
+
+def test_a_done_check_true_once_does_not_silence_the_stuck_monitor_for_the_spell():
+    answers = iter([True])
+    mon = StuckMonitor(window_s=2.0, min_motion=0.01, done=lambda: next(answers, False))
+    seen = run(mon, [tick(k, q) for k, q in moving_then_still(10, 400)])
+    assert len(seen) == 1, seen  # true at 2 s, then false: asked again a window later and it fires
+    assert "task is not done" in seen[0][1].cause

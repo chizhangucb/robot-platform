@@ -30,7 +30,9 @@ class RuleJudge(Judge):
         end = f.get("end_reason")
         if end not in END_REASONS:
             return Verdict("unknown", f"no clear end reason (got {end!r})", 0.0)
-        alerts = f.get("alerts", ())
+        if "alerts" not in f:
+            return Verdict("unknown", "the monitors' alerts were not reported (an empty list says none fired)", 0.0)
+        alerts = f["alerts"]
         if not isinstance(alerts, (list, tuple)) or not all(isinstance(a, str) for a in alerts):
             return Verdict("unknown", f"alerts is not a list of monitor names: {alerts!r}", 0.0)
         seen = f" ({', '.join(sorted(set(alerts)))} fired)" if alerts else ""

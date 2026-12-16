@@ -186,3 +186,58 @@ def test_an_unreadable_open_request_is_refused_on_every_change(meta, bad):
                    lambda: q.claim(STATIONS[0], "pat"), lambda: q.waiting()):
         with pytest.raises(QueueRefused, match="unreadable"):
             change()
+
+
+# ---------------------------------------------------------------- found in the self-check (Grok pass)
+
+
+@pytest.mark.parametrize("claimed_by", [1, " ", ["pat"]])
+def test_a_claim_by_no_readable_person_is_refused_not_listed(meta, claimed_by):
+    e, _ = RescueQueue(slots.create("meta", "fake"), WS, clock_ns=clock()).request(
+        STATIONS[0], station="a", rung="operator_rescue", cause="stuck", monitor="stuck")
+    q = RescueQueue(meta, WS, clock_ns=clock())
+    meta.put(Event(id=derived_id("ev", "rescue_queue", WS, STATIONS[0]), workspace_id=WS, station_id=STATIONS[0],
+                   type="rescue_queue", data={"open": {**e.to_dict(), "state": "claimed", "claimed_by": claimed_by},
+                                              "history": []}))
+    with pytest.raises(QueueRefused, match="unreadable"):
+        q.open()
+
+
+def test_resolve_with_claim_closes_a_waiting_request_in_one_write(meta):
+    q = RescueQueue(meta, WS, clock_ns=clock())
+    q.request(STATIONS[0], station="a", rung="operator_rescue", cause="stuck", monitor="stuck")
+    writes = []
+    real = q._write
+    q._write = lambda *a, **kw: (writes.append(1), real(*a, **kw))[1]
+    done = q.resolve(STATIONS[0], "pat", "freed it", claim=True)
+    assert len(writes) == 1 and done["resolved_by"] == "pat" and q.open() == []
+    q.request(STATIONS[1], station="b", rung="operator_rescue", cause="stuck", monitor="stuck")
+    q.claim(STATIONS[1], "sam")
+    with pytest.raises(QueueRefused, match="claimed by sam"):
+        q.resolve(STATIONS[1], "pat", "freed it", claim=True)  # someone else's claim still needs them
+
+
+def test_the_cli_resolve_that_fails_leaves_the_station_waiting(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from rplat.cli import build_app
+    from rplat.station import snapshot as snap
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("RPLAT_HOME", str(home))
+    q = RescueQueue(Platform.ephemeral(home).meta, snap.LOCAL_WORKSPACE_ID)
+    q.request(STATIONS[0], station="a", rung="operator_rescue", cause="stuck", monitor="stuck")
+    real = RescueQueue._write
+    calls = []
+
+    def failing(self, station_id, rec, version, data):
+        calls.append(data.get("open"))
+        if data.get("open") is None:  # the write that closes the request fails
+            raise QueueRefused("meta store write failed")
+        return real(self, station_id, rec, version, data)
+
+    monkeypatch.setattr(RescueQueue, "_write", failing)
+    out = CliRunner().invoke(build_app(), ["rescue", "resolve", STATIONS[0], "--by", "pat", "--how", "freed it"])
+    monkeypatch.setattr(RescueQueue, "_write", real)
+    assert out.exit_code == 1 and calls == [None]  # one write, and it failed: nothing half done
+    assert [(e.station_id, e.state) for e in q.waiting()] == [(STATIONS[0], "waiting")]

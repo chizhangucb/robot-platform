@@ -141,15 +141,16 @@ class StuckMonitor(Monitor):
         still_ns = t - self._t0
         if self._fired or still_ns < self.window_ns:
             return None
-        self._fired = True  # once per still spell: it fires again only after the arm moved
         why = ""
         if self.done is not None:
             try:
                 if self.done() is True:
-                    return None  # finished and holding: not stuck
+                    self._t0 = t  # finished and holding: not stuck; asked again a window from now
+                    return None
                 why = " and the task is not done"
             except Exception as e:  # noqa: BLE001 (a check that fails is no proof of done)
                 why = f" and the task check failed ({type(e).__name__}: {e})"
+        self._fired = True  # once per still spell: it fires again only after the arm moved
         return Alert("stuck", "error", t, f"no joint moved more than {self.min_motion:g} for "
                      f"{still_ns / 1e9:.2f} s while the policy drove{why}",
                      {"still_s": round(still_ns / 1e9, 3), "window_s": self.window_ns / 1e9,
@@ -179,8 +180,9 @@ class FailingMonitor(Monitor):
         if self._win and t < self._win[-1][0]:
             raise MonitorFault(f"tick time went back from {self._win[-1][0]} to {t}")
         if not tick.policy_drives:
-            self._win.clear()
+            self._win.clear()  # someone else drove: a new window, and a new bout may fire
             self._bad = 0
+            self._armed = True
             return None
         bad = bool(FAILING_FLAGS.intersection(tick.flags))
         self._win.append((t, bad))

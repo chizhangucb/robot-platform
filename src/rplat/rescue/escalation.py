@@ -712,6 +712,7 @@ def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: 
                         res.written[lab.episode_id] = record_label(idx, lab,
                                                                    rescued=lab.episode_id in desk.rescued)
                     except Exception as e:  # noqa: BLE001 (named; the other episodes are still labelled)
+                        res.written[lab.episode_id] = list(getattr(e, "written", []))
                         res.problems.append(f"labelling {lab.episode_id} failed: {type(e).__name__}: {e}")
             out.jitter = jitter(path)
             res.report = handover_report(path, limits.max_step)

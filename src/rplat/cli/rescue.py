@@ -94,8 +94,7 @@ def register(app: typer.Typer) -> None:
         platform, q = _queue(workspace)
         sid = _station_id(platform, q.workspace_id, station)
         try:
-            q.claim(sid, by)
-            done = q.resolve(sid, by, how)
+            done = q.resolve(sid, by, how, claim=True)  # one write: a failure leaves it waiting
         except (QueueRefused, ValueError) as e:
             typer.echo(str(e), err=True)
             raise typer.Exit(1) from None

@@ -74,7 +74,8 @@ def _entry(d: Any, station_id: str) -> Entry:
               and isinstance(e.requested_ns, int) and not isinstance(e.requested_ns, bool)
               and all(isinstance(getattr(e, k), str) and getattr(e, k).strip()
                       for k in ("request_id", "workspace_id", "station", "cause", "monitor"))
-              and (e.state == WAITING) == (e.claimed_by is None))
+              and (e.claimed_by is None if e.state == WAITING
+                   else isinstance(e.claimed_by, str) and bool(e.claimed_by.strip())))
     except (TypeError, AttributeError):
         ok = False
     if not ok:
@@ -221,14 +222,17 @@ class RescueQueue:
 
         return self._change(station_id, fn)
 
-    def resolve(self, station_id: str, by: str, how: str) -> dict[str, Any]:
-        """Close the station's request: only the person who claimed it. Returns the closed request as recorded."""
+    def resolve(self, station_id: str, by: str, how: str, *, claim: bool = False) -> dict[str, Any]:
+        """Close the station's request: only the person who claimed it, or with ``claim`` a request nobody has
+        claimed yet (claimed and closed in one write). Returns the closed request as recorded."""
         by, how = _text(by, "by"), _text(how, "how")
         now = self._clock()
 
         def fn(cur: Entry | None, data: dict[str, Any]):
             if cur is None:
                 raise QueueRefused(f"station {station_id} has no open request")
+            if claim and cur.state == WAITING:
+                cur = Entry.from_dict({**cur.to_dict(), "state": CLAIMED, "claimed_by": by, "claimed_ns": now})
             if cur.state != CLAIMED or cur.claimed_by != by:
                 who = f"claimed by {cur.claimed_by}" if cur.state == CLAIMED else "not claimed"
                 raise QueueRefused(f"station {station_id}'s request is {who}: claim it before resolving it")
