@@ -393,10 +393,10 @@ def _swept_run(home, monkeypatch, at=None, sig=signal.SIGINT):
     install, uninstall = stop_signals._install, stop_signals._uninstall
 
     def logged(fn, name):
-        def wrapper():
+        def wrapper(*a, **kw):  # S1: ``_install(terminate=...)`` for an armed scope's SIGTERM and SIGHUP
             if name == "uninstall":
                 installs.append("uninstall called")
-            out = fn()
+            out = fn(*a, **kw)
             where = " < ".join(f"{f.filename.rsplit('/', 1)[-1]}:{f.lineno}:{f.name}"
                                for f in reversed(traceback.extract_stack(limit=6)[:-1]))
             installs.append(f"{name}->{out} {threading.current_thread().name} {where}")
@@ -479,7 +479,10 @@ def _lost(path):
 
 def sweep(tmp_path, monkeypatch, sig, limit=None):
     """Every distinct point of the armed loop, with ``sig`` sent there. Returns the points and every failure."""
-    count = _swept_run(tmp_path / "count", monkeypatch)[0]
+    count, _, verdict, bad = _swept_run(tmp_path / "count", monkeypatch)
+    # the untouched run must finish, or the sweep lists only the lines before whatever stopped it (S1 round 3: a
+    # TypeError in the sweep's own wrapper left 24 points and no failure)
+    assert verdict == "finished" and bad == [], (verdict, bad)
     points = list(dict.fromkeys(count.lines))
     if limit is not None:
         points = points[:limit]

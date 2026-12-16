@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from rplat import slots
+from rplat import slots, stop_signals
 from rplat.safety.limits import SafetyLimits
 from rplat.safety.system0 import StopLatched, System0
 
@@ -37,16 +37,21 @@ def live(hz: float = 100.0, ticks: int = 300, watchdog_s: float = 0.25, seed: in
     span = hi - lo
     rng = np.random.default_rng(seed)
     start_pose = np.asarray(robot.observe().joints, dtype=float)
-    s0.start()
     steps = []
     period = 1.0 / hz
-    t_next = time.monotonic()
-    for _ in range(ticks):
-        steps.append(s0.command(rng.uniform(lo - span, hi + span)))
-        t_next += period
-        time.sleep(max(0.0, t_next - time.monotonic()))
-    sent_at_hang = len(robot.sent)
-    time.sleep(4 * watchdog_s)  # the loop hangs: no command, no stop, no exception
+    with stop_signals.armed(s0, what="the System 0 proof"):  # the control loop's stop scope, as every arming has
+        t_next = time.monotonic()
+        for _ in range(ticks):
+            steps.append(s0.command(rng.uniform(lo - span, hi + span)))
+            t_next += period
+            time.sleep(max(0.0, t_next - time.monotonic()))
+        sent_at_hang = len(robot.sent)
+        time.sleep(4 * watchdog_s)  # the loop hangs: no command, no stop, no exception
+        try:
+            s0.command(lo)
+            refused_after = False
+        except StopLatched:
+            refused_after = True
 
     sent = np.asarray(robot.sent)
     applied = np.asarray([s.applied for s in steps])
@@ -57,11 +62,6 @@ def live(hz: float = 100.0, ticks: int = 300, watchdog_s: float = 0.25, seed: in
     speed_ok = np.all(delta[1:] <= np.asarray(lim.max_speed) * dt[1:, None] + 1e-9)
     out_of_range = int(np.sum(np.any([(s.commanded < lo) | (s.commanded > hi) for s in steps], axis=1)))
     hold = s0.holds[0] if s0.holds else None
-    try:
-        s0.command(lo)
-        refused_after = False
-    except StopLatched:
-        refused_after = True
     res = {
         "commands": len(steps),
         "out_of_range_targets": out_of_range,
@@ -100,12 +100,11 @@ def perf(n: int = 100_000, seed: int = 0) -> dict[str, Any]:
         direct.append(pc() - t0)
     robot.sent.clear()
     through = []
-    s0.start()
-    for q in targets:
-        t0 = pc()
-        s0.command(q)
-        through.append(pc() - t0)
-    s0.stop()
+    with stop_signals.armed(s0, what="the System 0 proof"):
+        for q in targets:
+            t0 = pc()
+            s0.command(q)
+            through.append(pc() - t0)
     robot.sent.clear()
     d_us = statistics.median(direct) / 1000
     s_us = statistics.median(through) / 1000
