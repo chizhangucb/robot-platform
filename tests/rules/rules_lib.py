@@ -170,6 +170,36 @@ def motor_write_findings(root: Path, names: frozenset[str],
     return found
 
 
+# The Feetech bus's own writes, under the slot methods: a goal or torque write, a register transaction, a raw sync
+# write. Only the adapters that implement them and System 0 may reach them; a station file calling
+# ``robot._arm.write_goal`` or ``robot._arm.bus.sync_write`` would move an arm with no System 0 in the way.
+BUS_WRITE_NAMES = frozenset({"write_goal", "write_torque", "transact", "sync_write",
+                             "_write_goal", "_write_torque", "_transact", "_goal_rollback"})
+BUS_WRITE_ALLOWED = ("src/rplat/adapters/", "src/rplat/safety/")
+# Tests of the bus itself, each on FakeFeetechBus only, with why.
+BUS_WRITE_EXEMPT: dict[str, str] = {
+    "tests/adapters/fake_feetech/": "B13's bus tests: transactions, rollback and read back on FakeFeetechBus",
+    "tests/lessons/calibration/test_register_writes_are_transactional_and_read_back.py":
+        "the lesson that register writes roll back, on FakeFeetechBus",
+}
+
+
+def bus_write_findings(root: Path, exempt: dict[str, str] | None = None) -> list[str]:
+    exempt = BUS_WRITE_EXEMPT if exempt is None else exempt
+    found = []
+    for path in tracked_files(root):
+        r = rel(root, path)
+        if path.suffix != ".py" or r.startswith(BUS_WRITE_ALLOWED) or r.startswith(tuple(exempt)):
+            continue
+        text = read_text(path)
+        if text is None:
+            continue
+        for line, name in motor_write_calls(text, BUS_WRITE_NAMES):
+            found.append(f"rule motor-write: {r}:{line} uses bus write {name}; only rplat.adapters and rplat.safety "
+                         "may")
+    return found
+
+
 def _absolute(node: ast.ImportFrom, package: str) -> str:
     """The module an ImportFrom names, with a relative one resolved against ``package`` (dotted)."""
     if node.level == 0:

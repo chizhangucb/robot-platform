@@ -455,7 +455,7 @@ def _open(hz: float, clock: NsClock, scene: Any = None):
     _honour_scene(robot, ran)  # every value written and read back, or refused by name
     robot.ran_scene_digest = _scene_digest(ran)  # the scene whose every value was just read back from the model
     robot.ran_scene = ran
-    if not is_fake(type(robot)):
+    if not is_fake(robot):
         raise SimGenError("sim6 is not a fake: refusing to move it")
     robot.connect()
     try:
@@ -628,7 +628,7 @@ def _asset_robot(clock: NsClock):
     from rplat.slots import is_fake
 
     robot = Sim6Arm(role=ROLE, control_hz=HZ, clock=lambda: clock.ns / 1e9)
-    if not is_fake(type(robot)):
+    if not is_fake(robot):
         raise SimGenError("sim6 is not a fake: refusing to move it")
     robot.connect()
     try:

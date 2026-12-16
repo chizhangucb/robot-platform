@@ -19,7 +19,7 @@ from rplat.safety.limits import SafetyLimits
 from rplat.safety.stations import station_parts
 from rplat.safety.tokens import SPENT, token_problems
 from rplat.safety.watchdog import Watchdog
-from rplat.slots import Identity, LineIO, Robot, Teleop, is_fake
+from rplat.slots import FakeDeviceRefused, Identity, LineIO, Robot, Teleop, is_fake
 
 
 class SafetyError(RuntimeError):
@@ -82,6 +82,17 @@ def _frozen(a: np.ndarray) -> np.ndarray:
     return a
 
 
+def _holds_bool(x: Any) -> bool:
+    """A True or False (Python or numpy) among a caller's numbers: ``np.asarray([True, 0.5])`` reads True as 1.0,
+    so a bool is refused by name, never turned into a number."""
+    if isinstance(x, np.ndarray):
+        return x.dtype.kind == "b"
+    try:
+        return any(isinstance(v, (bool, np.bool_)) or (isinstance(v, np.ndarray) and v.dtype.kind == "b") for v in x)
+    except TypeError:
+        return False
+
+
 #: every System 0 alive in this process by its serial, held weakly (a dead one is dropped by key as a new one is made).
 #: Read with ``dict.copy()``, one C call under the interpreter lock: a System 0 made or dropped on another thread
 #: meanwhile can neither raise nor be missed (iterating a ``WeakSet`` raised when one was made mid-walk)
@@ -111,12 +122,24 @@ def grant_sim_slack(s0: "System0", rig: Sequence[object]) -> float:
     device, ``rig`` not a list or tuple, a None in it) leaves the slack 0. Only before motion starts. Returns the
     slack now in force. ``real`` (start tokens, clocks) is never changed by it.
 
+    Each device is asked with the device itself (``is_fake``): its class must say ``FAKE`` and, for a hardware
+    adapter's fake, it must run on its fake backend right now. A device that says ``FAKE`` and is not on its fake
+    backend is refused by name (``SafetyError``, slack left 0). The rig is kept, and every later baseline asks
+    every device again (``_slack_now``): a backend swapped after this call takes the slack away.
+
     A station path that builds System 0 calls this with its whole rig; one that does not gets no slack."""
     with s0._lock:
         if s0._armed:
             raise SafetyError("the joint limit slack is set before motion starts, never during it")
+        s0.rig_fake, s0.limit_slack, s0._rig = False, 0.0, ()
         own = [d for d in (s0.robot, s0.teleop, s0.line) if d is not None]
-        whole = isinstance(rig, (list, tuple)) and all(d is not None and is_fake(type(d)) for d in (*own, *rig))
+        if not isinstance(rig, (list, tuple)):
+            return 0.0
+        try:
+            whole = all(d is not None and is_fake(d) for d in (*own, *rig))
+        except FakeDeviceRefused as e:
+            raise SafetyError(f"no joint limit slack: {e}") from None
+        s0._rig = tuple(rig)
         s0.rig_fake = whole
         s0.limit_slack = s0._stated_slack if whole and not s0.real else 0.0
         return s0.limit_slack
@@ -133,6 +156,9 @@ class System0:
     A simulated arm's joint limit slack is 0 until ``grant_sim_slack`` is given every other device on the station
     and finds the whole rig fake (``rig_fake``). That never changes ``real``, which is about the devices System 0
     writes to (start tokens, clocks).
+    Fake or real is asked of each device itself (``rplat.slots.is_fake``), at build and again at every motion gate
+    and every baseline: a device that says ``FAKE`` and is not on its fake backend is refused by name, and a device
+    that was a fake at build and is not one now refuses the gate until System 0 is built again.
 
     Use: ``start(token)`` runs the motion gate, then ``command(target)`` per control step returns a ``Step``.
     ``running(token)`` does both and holds on any exception. Hold means: latch set, torque stays on, nothing
@@ -159,7 +185,19 @@ class System0:
             if limits.max_force is not None and force is None:
                 missing.append("force reading for the force limit")
         devices = [d for d in (robot, teleop, line) if d is not None]
-        self.real = any(not is_fake(type(d)) for d in devices)
+        refused: list[str] = []
+
+        def fake(d: object) -> bool:
+            try:
+                return is_fake(d)
+            except FakeDeviceRefused as e:  # never read as real or fake: refused, by name
+                refused.append(str(e))
+                return False
+
+        fakes = [fake(d) for d in devices]
+        if refused:
+            missing.append("devices that are what they say (" + "; ".join(refused) + ")")
+        self.real = not all(fakes)
         if self.real and not station_id:
             missing.append("station id to check start tokens (a real device is attached)")
         if self.real and not workspace_id:
@@ -171,7 +209,8 @@ class System0:
             # start token expiry is read on this clock: a fake one would let an expired token start a real arm
             missing.append("the wall clock (a real device is attached: a custom wall_ns is for fakes only)")
         stated = 0.0
-        if isinstance(robot, Robot) and is_fake(type(robot)):
+        robot_fake = bool(devices) and devices[0] is robot and fakes[0]
+        if isinstance(robot, Robot) and robot_fake:
             stated = getattr(type(robot), "JOINT_LIMIT_SLACK", 0.0)
             if isinstance(stated, bool) or not isinstance(stated, (int, float)) or not (
                     math.isfinite(stated) and 0 <= stated <= MAX_SIM_LIMIT_SLACK):
@@ -208,12 +247,13 @@ class System0:
         self._max_step = _frozen(np.asarray(limits.max_step, dtype=float))
         self._max_speed = _frozen(np.asarray(limits.max_speed, dtype=float))
         #: the slack a fake arm's class states (``JOINT_LIMIT_SLACK``), checked above; 0 for any other arm
-        self._stated_slack = float(stated) if is_fake(type(robot)) else 0.0
+        self._stated_slack = float(stated) if robot_fake else 0.0
         #: every device on the station is a fake: set only by ``grant_sim_slack``, from the whole rig
         self.rig_fake = False
         #: how far past a joint limit the arm may read and still be adopted as a baseline (``_read_pose``): 0 until
         #: ``grant_sim_slack`` finds every device on the station fake. Commands are never given it
         self.limit_slack = 0.0
+        self._rig: tuple[object, ...] = ()  # the other devices ``grant_sim_slack`` was given, asked again each time
         self._shape = (len(limits.joint_order),)
         if limits.workspace is not None:
             self._ws_lo = np.asarray(limits.workspace[0], dtype=float)
@@ -341,10 +381,11 @@ class System0:
             return None, [f"cannot read the arm: {type(e).__name__}: {e}"]
         if q.shape != self._shape or not np.all(np.isfinite(q)):
             return None, [f"arm reads {q.shape} values or NaN or infinity, limits need {self._shape}"]
+        limit_slack = self._slack_now()
         past = np.maximum(self._lo - q, q - self._hi)
-        if np.any(past > self.limit_slack):
-            bad = [n for n, p in zip(self.limits.joint_order, past) if p > self.limit_slack]
-            slack = f" (more than the simulated arm's slack {self.limit_slack})" if self.limit_slack else ""
+        if np.any(past > limit_slack):
+            bad = [n for n, p in zip(self.limits.joint_order, past) if p > limit_slack]
+            slack = f" (more than the simulated arm's slack {limit_slack})" if limit_slack else ""
             return None, [f"arm is outside its joint limits at {bad}{slack}: a person moves it back first"]
         base = np.minimum(np.maximum(q, self._lo), self._hi)  # the pose adopted; equal to q with no slack
         if not (np.all(np.isfinite(base)) and np.all(base >= self._lo) and np.all(base <= self._hi)):
@@ -363,9 +404,41 @@ class System0:
                     return None, [why]
         return _frozen(base), []
 
+    def _devices(self) -> list[object]:
+        return [d for d in (self.robot, self.teleop, self.line) if d is not None]
+
+    def _devices_now(self) -> tuple[bool, list[str]]:
+        """(any device System 0 writes to is real now, why its devices are not what they were at build), each device
+        asked now (``is_fake`` with the device): a backend or class swapped since build is seen here."""
+        problems, real = [], False
+        for d in self._devices():
+            try:
+                real |= not is_fake(d)
+            except FakeDeviceRefused as e:
+                problems.append(str(e))
+                real = True
+        if real and not self.real:
+            problems.append("a device that was a fake when System 0 was built is not one now: build System 0 again "
+                            "(a real device needs a station, a workspace, the real clocks and a start token)")
+        return real, problems
+
+    def _slack_now(self) -> float:
+        """The joint limit slack in force now: ``limit_slack`` only while every device on the station, System 0's own
+        and the rig ``grant_sim_slack`` was given, is still a fake when asked now; else 0."""
+        if not self.limit_slack:
+            return 0.0
+        try:
+            whole = all(is_fake(d) for d in (*self._devices(), *self._rig))
+        except FakeDeviceRefused:
+            whole = False
+        return self.limit_slack if whole and not self.real else 0.0
+
     def gate_problems(self, token: object = None) -> list[str]:
         """Every reason motion cannot start now; [] when the gate passes. Changes nothing, spends nothing."""
         out = []
+        real, why = self._devices_now()
+        real = real or self.real
+        out += why
         if self.latch.is_set:
             out.append(f"stop latch is set ({self.latch.reason})")
         if self._armed:
@@ -380,9 +453,9 @@ class System0:
                     out.append(f"force {f} N is over the limit {self.limits.max_force} N")
             except Exception as e:  # noqa: BLE001
                 out.append(f"cannot read force: {type(e).__name__}: {e}")
-        if self.real and token is None:
+        if real and token is None:
             out.append("a real device needs a start token from a person at the station (ADR 0005)")
-        if self.real:
+        if real:
             # a token spent here must be seen as spent by every process of this station: its own store, not
             # memory and not another platform's database
             out += self.ledger.store_problems(self.station_id)
@@ -406,6 +479,9 @@ class System0:
             if token is not None and not self.ledger.consume(token.id, token.expires_at_ns, self._wall_ns()):
                 raise GateRefused(["start token was already used"])
             try:
+                real, why = self._devices_now()  # again, right before the first write: the gate's checks ran code
+                if why or (real and token is None):
+                    raise GateRefused(why or ["a real device needs a start token from a person at the station"])
                 if self.robot.has("torque_control"):
                     self.robot.set_torque(True)
                 q, problems = self._read_pose()  # again, after torque on: the arm may have settled
@@ -529,9 +605,15 @@ class System0:
 
         Refuses when the latch tripped since start or motion is not started; holds when the watchdog thread is not
         running or when the last arm command is older than the watchdog time, even if the thread has not woken yet.
+        On a fake rig it also holds when a device is not the fake it was at build (``is_fake`` asked now).
         """
         if self.latch.trips != self._trips_at_start or not self._armed:
             self._refuse()
+        if not self.real:  # a fake rig: every write asks its devices again, so a swap since the gate is caught here
+            real, why = self._devices_now()
+            if real or why:
+                self._hold("a device is not the fake it was at build: " + "; ".join(why or ["it is real now"]))
+                raise StopLatched(self.latch.reason)
         if not self._watchdog.alive:
             self._hold("watchdog is not running")
             raise StopLatched(self.latch.reason)
@@ -549,6 +631,8 @@ class System0:
             why = ""
             if arr.dtype.kind not in "iuf" or arr.shape != self._shape:
                 why = f"command is {arr.dtype} {arr.shape}, limits need numbers {self._shape}"
+            elif _holds_bool(target):
+                why = "command holds True or False, not a number"
             elif not np.isfinite(arr).all():
                 why = "command holds NaN or infinity"
         if why:
@@ -574,6 +658,12 @@ class System0:
             now = self._clock_ns()
             self._write_gate(now)
             cmd = self._as_target(target)
+            if deadline_ns is not None and (isinstance(deadline_ns, (bool, np.bool_))
+                                            or not isinstance(deadline_ns, (int, np.integer))):
+                why = f"deadline_ns is {deadline_ns!r}, not a whole number of ns"
+                self._hold(why)
+                raise ValueError(why)
+            deadline_ns = None if deadline_ns is None else int(deadline_ns)  # a numpy whole number, read exactly
             lo, hi, prev = self._lo, self._hi, self._prev
             clamped = []
             a = np.minimum(np.maximum(cmd, lo), hi)
@@ -667,7 +757,11 @@ class System0:
 
     def scene_reset(self, initial_condition: Any = None) -> None:
         """Reset a simulated or replayed scene (the robot's ``reset_scene``). Never on a real arm: a real arm moves by command or by a person."""
-        if not is_fake(type(self.robot)):
+        try:
+            fake = is_fake(self.robot)
+        except FakeDeviceRefused as e:
+            raise SafetyError(f"no scene reset: {e}") from None
+        if not fake:
             raise SafetyError("a real arm is not reset by teleport; move it with commands or by hand")
         with self._lock:
             self._write_gate(self._clock_ns())
@@ -685,7 +779,10 @@ class System0:
     def leader_torque(self, on: bool) -> None:
         """Power the leader arm on or off (takeover). Same latch and start rules as the arm. The leader write runs
         outside the lock ``hold`` takes (``_leader_io``): a stalled leader never delays a stop. A stop, or a stop
-        and a new start, after the gate refuses it (``_leader_check``)."""
+        and a new start, after the gate refuses it (``_leader_check``). ``on`` is exactly True or False: anything else
+        (``"off"``, 0, a numpy bool) is refused before the gate and writes nothing."""
+        if type(on) is not bool:
+            raise ValueError(f"leader torque is True or False, got {on!r}: refused, nothing written")
         with self._leader_lock:
             with self._lock:
                 self._write_gate(self._clock_ns())
@@ -695,7 +792,7 @@ class System0:
                 self._leader_gen += 1
                 run = (self._run, self._trips_at_start)
             what = f"leader torque {'on' if on else 'off'}"
-            self._leader_io(run, what, "leader torque failed", self.teleop.torque_leader, bool(on))
+            self._leader_io(run, what, "leader torque failed", self.teleop.torque_leader, on)
 
     def sync_leader(self, values: Sequence[float]) -> tuple[float, ...]:
         """Move the leader toward ``values`` (its action spec order) under the arm's joint, step and speed limits.
@@ -715,7 +812,8 @@ class System0:
                 lo, hi = self._lo[idx], self._hi[idx]
                 try:
                     t = np.asarray(values)
-                    ok = t.dtype.kind in "iuf" and t.shape == idx.shape and bool(np.isfinite(t).all())
+                    ok = (t.dtype.kind in "iuf" and t.shape == idx.shape and bool(np.isfinite(t).all())
+                          and not _holds_bool(values))
                 except (TypeError, ValueError):
                     ok = False
                 if not ok:
