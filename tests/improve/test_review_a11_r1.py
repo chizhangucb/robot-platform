@@ -95,7 +95,8 @@ def test_a_start_with_no_policy_runs_the_promoted_checkpoint(pair):
     assert (r.selected_by, r.promotion_id) == ("promotion", rec.id)
     assert selected(p, r.session_id) == [{"session_id": r.session_id, "checkpoint_id": pr.good,
                                           "policy_adapter": p.meta.get(Checkpoint, pr.good).policy_adapter,
-                                          "selected_by": "promotion", "promotion_id": rec.id}]
+                                          "selected_by": "promotion", "promotion_id": rec.id,
+                                          "runs": {"adapter": "in_process"}}]
 
 
 def test_a_start_after_a_restore_runs_the_restored_checkpoint(pair):

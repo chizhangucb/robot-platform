@@ -1342,12 +1342,18 @@ def ensure_task(meta: Any, workspace_id: str, lock: Any = None) -> Any:
                              instruction="put the ball in the tray", success_criteria="ball rests in the tray"))
 
 
-def scripted_policy(role: str, rate_hz: float, horizon: int = 10) -> Any:
-    """The scripted ball into tray baseline for sim6 (A04's waypoints and speed), one row per control period."""
+def scripted_policy(role: str, rate_hz: float, horizon: int = 10, robot: Any = None) -> Any:
+    """The scripted ball into tray baseline, one row per control period: the arm's own scripted path and speed
+    (``SCRIPTED_PATH``, ``SCRIPTED_PATH_SPEED`` and ``JOINTS`` on its class), sim6's (A04's) when no arm is given."""
     from rplat import slots
-    from rplat.adapters.robot.sim6 import SCRIPTED_SPEED, SCRIPTED_WAYPOINTS
+    from rplat.adapters.robot.sim6 import Sim6Arm
 
-    p = slots.create("policy", "scripted", arm=role, waypoints=SCRIPTED_WAYPOINTS, speed=SCRIPTED_SPEED,
+    cls = Sim6Arm if robot is None else type(robot)
+    path, speed, joints = (getattr(cls, k, None) for k in ("SCRIPTED_PATH", "SCRIPTED_PATH_SPEED", "JOINTS"))
+    if path is None or speed is None or joints is None:
+        raise LoadRefused(f"robot {getattr(cls, 'ADAPTER_NAME', cls.__name__)!r} states no scripted path: the "
+                          "scripted baseline has nothing to run")
+    p = slots.create("policy", "scripted", arm=role, joints=joints, waypoints=path, speed=speed,
                      horizon=horizon, dt=1.0 / rate_hz)
     p.load(None)
     return p
@@ -1380,6 +1386,21 @@ def ensure_checkpoint(meta: Any, task: Any, policy: Any, adapter: str, steps_per
             if ck.policy_adapter == adapter and ck.execution == want.execution:
                 return ck
         return meta.put(want)
+
+
+def host_policy(wiring: Any, policy: Any, checkpoint: Any, *, rate_hz: float, allow_fakes: bool) -> Any:
+    """Where the station's policy runs, from its config (``wiring.policy``, B01): ``None`` in this process, else the
+    named policy adapter's ``host`` (a server for ``policy`` and a client for it, checked against ``checkpoint``).
+    A config that names something that cannot host, or a fake without ``allow_fakes``, is refused by name; nothing
+    falls back to running in process."""
+    from rplat.station.discovery import check_policy_runtime, require_allowed
+
+    cfg = check_policy_runtime(dict(getattr(wiring, "policy", None) or {}), "station config policy")
+    if not cfg:
+        return None
+    cls = require_allowed("policy", cfg["adapter"], allow_fakes)
+    return cls.host(policy, checkpoint=checkpoint, config={k: v for k, v in cfg.items() if k != "adapter"},
+                    rate_hz=rate_hz, allow_fakes=allow_fakes)
 
 
 def own_store(meta: Any, station_id: str) -> None:
@@ -1426,7 +1447,7 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
     if checkpoint_id is None and policy_name not in (None, "scripted"):
         raise LoadRefused(f"policy {policy_name!r}: only the scripted baseline runs without a trained checkpoint "
                           "(trained checkpoints, A10, run by checkpoint id)")
-    require_allowed("robot", "sim6", allow_fakes)
+    require_allowed("robot", wiring.robot, allow_fakes)
     meta, blob = platform.meta, platform.blob
     selected_by, promotion_id = "explicit", None
     if checkpoint_id is None and policy_name is None:  # no policy given: the station's promoted checkpoint runs
@@ -1495,8 +1516,13 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
     caught_up = index_pending(platform, skipped)  # sealed sessions an interrupted run left unindexed
     clock: RealClock | SimClock = SimClock() if sim_time else RealClock()
     rate = float(expected.control_hz)
-    sim, writer = None, None
-    try:  # whatever fails while building (Ctrl-C included) leaves no live sim and no session file
+    sim, writer, hosted = None, None, None
+
+    def close_hosted() -> None:
+        if hosted is not None:
+            hosted.close()
+
+    try:  # whatever fails while building (Ctrl-C included) leaves no live sim, no policy server, no session file
         sim = SimStation(wiring, allow_fakes, clock=clock.seconds).open()
         robot, sensors = sim.robot, sim.sensors
         limits = limits_from_profile(expected.safety_profile, robot.equipment())
@@ -1506,9 +1532,12 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
         else:
             steps_per_call = 5 if steps_per_call is None else steps_per_call
             task = ensure_task(meta, workspace_id, Index(platform.home / "index").locked())
-            policy = scripted_policy(role, rate, 10 if horizon is None else horizon)
+            policy = scripted_policy(role, rate, 10 if horizon is None else horizon, robot=robot)
             ck = ensure_checkpoint(meta, task, policy, "scripted", steps_per_call,
                                    Index(platform.home / "index").locked())
+        hosted = host_policy(wiring, policy, ck, rate_hz=rate, allow_fakes=allow_fakes)
+        if hosted is not None:  # the station config puts its policy behind a server: the client runs it
+            policy = hosted.policy
         session_id = new_id("ses")
         path = platform.home / "sessions" / f"{session_id}.mcap"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1530,13 +1559,14 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
         holder["loop"] = loop
         start = [x for r, x in zip(limits.joint_order, loop.start_pose.pose) if r.startswith(f"{role}/")]
     except BaseException:
-        abandon_setup(writer, sim)
+        abandon_setup(writer, sim, [("closing the policy server failed", close_hosted)])
         raise
     interrupt: BaseException | None = None
     try:
         meta.put(Event(workspace_id=workspace_id, station_id=station.id, type="policy_selected", data={
             "session_id": session_id, "checkpoint_id": ck.id, "policy_adapter": ck.policy_adapter,
-            "selected_by": selected_by, "promotion_id": promotion_id}))  # what drives the arm, before anything moves
+            "selected_by": selected_by, "promotion_id": promotion_id,
+            "runs": dict(hosted.facts) if hosted is not None else {"adapter": "in_process"}}))  # before anything moves
         loop.setup()
         for i in range(episodes):
             ic = InitialCondition(seed=seed + i, arm_start={role: start})
@@ -1550,7 +1580,8 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
         interrupt = e
         out.stopped = f"interrupted: {type(e).__name__}: {e}".rstrip(": ")
     finally:
-        ended = end_session(loop, writer, path, [("closing the simulator failed", sim.close)])
+        ended = end_session(loop, writer, path, [("closing the policy server failed", close_hosted),
+                                                 ("closing the simulator failed", sim.close)])
     interrupt = interrupt or ended.interrupt
     closed = ended.closed
     if ended.problems:

@@ -7,6 +7,10 @@ finding that names both roles.
 
 Fakes are refused unless ``allow_fakes`` is true. ``robot`` is not a slot that config chooses, so the station layer
 applies the same rule as ``Config.check`` itself (``require_allowed``).
+
+Which arm and where its policy runs are station config, not code (B01): ``robot`` names the robot adapter (any arm
+of the simulated ball into tray cell: ``sim6``, ``sim7``), and ``policy`` says where the station's policy runs
+(empty: in this process; ``{adapter: http, ...}``: behind a policy server, see ``rplat.adapters.policy.http``).
 """
 from __future__ import annotations
 
@@ -21,7 +25,7 @@ from rplat import yamlfile
 from rplat.config import ConfigError
 
 SIM_CAMERAS = ("overhead", "front", "wrist")
-WIRING_KEYS = frozenset({"station", "role", "cameras", "renderer", "size", "control_hz", "safety"})
+WIRING_KEYS = frozenset({"station", "role", "cameras", "renderer", "size", "control_hz", "safety", "robot", "policy"})
 
 
 @dataclass(frozen=True)
@@ -77,18 +81,21 @@ class SimWiring:
     size: tuple[int, int] = (120, 160)  # rows, columns
     control_hz: float = 30.0
     safety: Mapping[str, Any] = field(default_factory=dict)  # safety settings (``rplat.station.limits``)
+    robot: str = "sim6"  # the robot adapter: an arm of the simulated ball into tray cell
+    policy: Mapping[str, Any] = field(default_factory=dict)  # where the policy runs; empty: in this process
 
     def nominal(self) -> "SimWiring":
         return SimWiring(self.station, self.role, {c: c for c in SIM_CAMERAS}, self.renderer, self.size, self.control_hz,
-                         dict(self.safety))
+                         dict(self.safety), self.robot, dict(self.policy))
 
 
-def load_wiring(path: str | Path | None) -> SimWiring:
-    """Read a station config (YAML). No path: the nominal sim6 wiring. Unknown keys and bad values are refused."""
+def load_wiring(path: str | Path | None, text: str | None = None) -> SimWiring:
+    """Read a station config (YAML). No path: the nominal sim6 wiring. Unknown keys and bad values are refused.
+    ``text``: the config already read from ``path`` (so a caller hashes exactly the bytes that were parsed)."""
     if path is None:
         return SimWiring()
     try:
-        d = yamlfile.load(Path(path).read_text(encoding="utf-8"))
+        d = yamlfile.load(Path(path).read_text(encoding="utf-8") if text is None else text)
     except (OSError, UnicodeError, yaml.YAMLError) as e:
         raise ConfigError(f"{path}: cannot read the station config: {' '.join(str(e).split())}") from None
     d = {} if d is None else d
@@ -118,20 +125,51 @@ def load_wiring(path: str | Path | None) -> SimWiring:
         safety = check_settings(safety, f"{path}: safety")
     except ProfileError as e:
         raise ConfigError(str(e)) from None
+    robot = d.get("robot", base.robot)
+    if not isinstance(robot, str) or not robot:
+        raise ConfigError(f"{path}: robot must name a robot adapter, got {robot!r}")
+    policy = check_policy_runtime(d.get("policy", {}), f"{path}: policy")
     return SimWiring(str(d.get("station", base.station)), str(d.get("role", base.role)),
                      {str(k): str(v) for k, v in cams.items()}, str(d.get("renderer", base.renderer)),
-                     (size[0], size[1]), float(hz), safety)
+                     (size[0], size[1]), float(hz), safety, robot, policy)
+
+
+def check_policy_runtime(d: Any, what: str = "policy") -> dict[str, Any]:
+    """A station's policy runtime config, checked: empty (in this process) or ``{adapter: <policy adapter>, ...}``
+    where the adapter can host a station's policy (``host``) and accepts the rest (``check_host_config``). Anything
+    else is refused by name, never run in process instead."""
+    from rplat import slots
+
+    if d is None or d == {}:
+        return {}
+    if not isinstance(d, dict):
+        raise ConfigError(f"{what} must be a mapping such as {{adapter: http, url: ...}}, got {type(d).__name__}")
+    name = d.get("adapter")
+    found = slots.adapters("policy")
+    if not isinstance(name, str) or name not in found:
+        raise ConfigError(f"{what}: adapter must name a policy adapter, got {name!r}; known: {sorted(found)}")
+    cls = found[name]
+    if getattr(cls, "host", None) is None or getattr(cls, "check_host_config", None) is None:
+        raise ConfigError(f"{what}: policy adapter {name!r} cannot run a station's policy for it (it has no host)")
+    try:
+        rest = cls.check_host_config({str(k): v for k, v in d.items() if k != "adapter"})
+    except ValueError as e:
+        raise ConfigError(f"{what}: {e}") from None
+    return {"adapter": name, **rest}
 
 
 class SimStation:
-    """The live devices of a simulated station: a sim6 arm and its three cameras. Open it, read, close it."""
+    """The live devices of a simulated station: the configured arm of the ball into tray cell (``wiring.robot``)
+    and its three cameras. Open it, read, close it."""
 
     def __init__(self, wiring: SimWiring, allow_fakes: bool, clock: Callable[[], float] = time.monotonic):
         from rplat import slots
 
-        require_allowed("robot", "sim6", allow_fakes)
+        require_allowed("robot", wiring.robot, allow_fakes)
         self.wiring = wiring
-        self.robot = slots.create("robot", "sim6", role=wiring.role, control_hz=wiring.control_hz, clock=clock)
+        self.robot = slots.create("robot", wiring.robot, role=wiring.role, control_hz=wiring.control_hz, clock=clock)
+        if getattr(self.robot, "home_pose", None) is None:
+            raise ConfigError(f"robot {wiring.robot!r} is not an arm of the simulated cell (it states no home pose)")
         self.sensors = slots.create("sensors", "sim", robot=self.robot, renderer=wiring.renderer, size=wiring.size,
                                     cameras=dict(wiring.cameras), rate_hz=wiring.control_hz, clock=clock)
 
@@ -154,13 +192,13 @@ class SimStation:
         return discover(self.robot, self.sensors)
 
     def safety_profile(self) -> dict[str, Any]:
-        """The station's safety profile for its snapshot: sim6 rests and starts at HOME unless the config says
-        otherwise. A setting that does not fit the arm raises ``ConfigError``."""
-        from rplat.adapters.robot.sim6 import HOME
+        """The station's safety profile for its snapshot: the arm rests and starts at its own home pose unless the
+        config says otherwise. A setting that does not fit the arm raises ``ConfigError``."""
         from rplat.station.limits import ProfileError, safety_profile
 
         try:
-            return safety_profile(self.robot.equipment(), {"safe_pose": HOME, **self.wiring.safety})
+            return safety_profile(self.robot.equipment(), {"safe_pose": tuple(self.robot.home_pose),
+                                                            **self.wiring.safety})
         except ProfileError as e:
             raise ConfigError(str(e)) from None
 
@@ -168,13 +206,11 @@ class SimStation:
 def discover(robot: Any, sensors: Any) -> tuple[Found, ...]:
     """What is plugged in: each arm the robot drives and each camera the sensors read, by serial."""
     out: list[Found] = []
-    from rplat import assets
-
-    pinned = tuple(sorted(assets.pins().items()))
     for d in robot.devices():
+        pins = d.get("asset_pins") or {}  # the pinned files a simulated arm states it is built from
         out.append(Found(role=d["role"], kind=d["kind"], serial=d["serial"], adapter=d.get("adapter", ""),
                          joint_names=tuple(d.get("joint_names", ())), command_space=d.get("command_space"),
-                         assets=pinned if d.get("adapter") == "sim6" else ()))
+                         assets=tuple(sorted(pins.items()))))
     for m in sensors.modalities():
         if m.kind == "image":
             out.append(Found(role=m.role, kind="camera", serial=m.serial, adapter="sim", shape=tuple(m.shape),

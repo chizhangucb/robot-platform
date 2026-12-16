@@ -1,0 +1,3 @@
+# Policy runtime: the station's policy runs in this process (the default).
+# `rplat demo --policy local` reads this file.
+{}

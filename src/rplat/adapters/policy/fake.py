@@ -22,6 +22,14 @@ class FakePolicy(Policy):
         self.step = float(step)
         self.calls = 0
 
+    @property
+    def horizon(self) -> int:
+        return self.HORIZON
+
+    def identity_settings(self) -> dict:
+        """Everything that decides its chunks besides its specs: what a policy server's identity hashes."""
+        return {"step": self.step, "horizon": self.HORIZON, "dt": self.DT}
+
     def observation_spec(self):
         from rplat.schema import ObservationPart
 

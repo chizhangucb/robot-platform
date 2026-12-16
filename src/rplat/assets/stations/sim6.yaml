@@ -1,0 +1,4 @@
+# Station config: the simulated ball into tray cell with the sim6 arm (6 joints, SO-101-like).
+# `rplat demo --station sim6` reads this file. Any key left out takes its default (rplat.station.discovery).
+station: sim6
+robot: sim6

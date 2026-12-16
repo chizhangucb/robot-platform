@@ -852,7 +852,10 @@ def run_takeover_session(platform: Any, wiring: Any, *, workspace_id: str, opera
         raise ValueError("episodes must be a whole number >= 1")
     if not isinstance(operator, ScriptedOperator):
         raise ValueError("operator must be a ScriptedOperator")
-    require_allowed("robot", "sim6", allow_fakes)
+    if getattr(wiring, "policy", None):  # fail closed: never run the policy somewhere the config did not say
+        raise ValueError("a takeover session runs its scripted policy in this process; the station config names a "
+                         f"policy runtime ({dict(wiring.policy)}) that takeover does not honour yet")
+    require_allowed("robot", wiring.robot, allow_fakes)
     require_allowed("teleop", "sim_leader", allow_fakes)
     meta, blob = platform.meta, platform.blob
     station = snap.ensure_station(meta, wiring.station, workspace_id, Index(platform.home / "index").locked())
@@ -897,7 +900,7 @@ def run_takeover_session(platform: Any, wiring: Any, *, workspace_id: str, opera
         start_pose = np.asarray(expected.safety_profile["start_pose"], dtype=float)[own]
         leader.begin(np.clip(start_pose, lo[own] + 0.02, hi[own] - 0.02).tolist())
         task = ensure_task(meta, workspace_id, Index(platform.home / "index").locked())
-        policy = scripted_policy(role, rate, 10)
+        policy = scripted_policy(role, rate, 10, robot=robot)
         ck = ensure_checkpoint(meta, task, policy, "scripted", steps_per_call, Index(platform.home / "index").locked())
         session_id = new_id("ses")
         path = platform.home / "sessions" / f"{session_id}.mcap"
