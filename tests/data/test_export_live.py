@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from export_helpers import decide_license
+from export_helpers import decide_license, grant_export
 from typer.testing import CliRunner
 
 from rplat.cli import build_app
@@ -56,7 +56,7 @@ def test_live_sim6_demo_revision_exported_and_loaded_with_lerobot(tmp_path, monk
     for i in ids:  # rights are decided before the revision is made
         decide_license(idx, Platform().meta, i, "internal")
     for i in ids[:-1]:  # every episode but one is allowed to export as lerobot
-        idx.add_label(i, "allowed_export", "lerobot")
+        grant_export(idx, Platform().meta, i, "lerobot")
     recipe = {"name": "sim20", "task": new_id("task"), "sessions": [str(p) for p in paths],
               "steps": [{"step": "integrity"}, {"step": "trim_idle"}, {"step": "curate"}, {"step": "stats"}]}
     f = tmp_path / "recipe.yaml"
@@ -72,7 +72,7 @@ def test_live_sim6_demo_revision_exported_and_loaded_with_lerobot(tmp_path, monk
     print("export with a disallowed episode:", out.strip().splitlines()[0][:150])
     assert code == 1 and "does not allow a lerobot export" in out and not (tmp_path / "refused").exists()
 
-    idx.add_label(ids[-1], "allowed_export", "lerobot")
+    grant_export(idx, Platform().meta, ids[-1], "lerobot")
     recipe["name"] = "sim20-allowed"
     f.write_text(yaml.safe_dump(recipe))
     code, out = run("--json", "data", "revise", "--recipe", str(f))

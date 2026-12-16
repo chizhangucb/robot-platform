@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 from policy_inputs import zeros_for
+from test_remote_reply_shape import connect_at_cap, worst_replies
 
 from rplat import slots
 from rplat.adapters.policy import fake_remote, http
@@ -209,44 +210,32 @@ def test_a_server_whose_chunks_could_not_fit_the_cap_is_refused(monkeypatch):
 
 @pytest.mark.timing
 @pytest.mark.stop_budget_perf  # on CI a failure runs once more in a fresh process (tests/perf_retry.py)
-def test_the_largest_reply_a_client_accepts_parses_well_inside_a_stop(short_dir):
-    """The worst a server can send and still be parsed: a reply at the cap, every value the shortest number. Its
-    parse holds the GIL; it must stay far below the 10 ms a stop may wait."""
-    c = connect_scripted_at_cap(short_dir)
-    try:
-        n = (http.MAX_REPLY_BYTES - 2048) // 2
-        names = list(c.action_spec().names)
-        body = (b'{"call_id":"x","identity":"y","chunk":{"names":' + json.dumps(names).encode()
-                + b',"horizon":1,"dt":0.02,"data":[' + b",".join([b"0"] * n) + b"]}}")
-        assert len(body) <= http.MAX_REPLY_BYTES
-        times = []
-        for _ in range(15):
-            t0 = time.perf_counter()
-            with pytest.raises(RemotePolicyError):
-                c.decode_infer_reply(body, "x")
-            times.append(time.perf_counter() - t0)
-        times.sort()
-        import os
+def test_the_largest_reply_a_client_accepts_parses_well_inside_a_stop():
+    """The worst a server can send and still be parsed: replies at the cap, for the session whose chunks are the
+    largest the cap allows, filled with the cheapest JSON of each kind (``worst_replies``). The decode holds the GIL
+    in C calls a stop waits on; the slowest median must stay far below the 10 ms a stop may wait, on CI too. It does
+    no work that grows with what a reply holds, only with its size (CHI-1121)."""
+    import os
 
-        print(f"parse of {len(body)} bytes: median {times[7] * 1e3:.2f} ms, max {times[-1] * 1e3:.2f} ms, "
-              f"load {os.getloadavg()}")
-        assert times[7] < 0.005
+    c = connect_at_cap()
+    try:
+        medians = {}
+        for kind, body in worst_replies(c).items():
+            times = []
+            for _ in range(15):
+                t0 = time.perf_counter()
+                try:
+                    c.decode_infer_reply(body, "x")
+                except RemotePolicyError:
+                    pass
+                times.append(time.perf_counter() - t0)
+            times.sort()
+            medians[kind] = times[7] * 1e3
+            print(f"parse of {len(body)} bytes ({kind}): median {times[7] * 1e3:.2f} ms, max {times[-1] * 1e3:.2f} ms, "
+                  f"load {os.getloadavg()}")
+        assert max(medians.values()) < 5.0, medians
     finally:
         c.close()
-
-
-def connect_scripted_at_cap(short_dir):
-    server = FakeRemoteServer(scripted(), address="unix").start()
-    c = connect(server.url)
-    c._server_for_test = server
-    real_close = c.close
-
-    def close():
-        real_close()
-        server.close()
-
-    c.close = close
-    return c
 
 
 # ---------------------------------------------------------------- F2: every reply is the session's artifact's

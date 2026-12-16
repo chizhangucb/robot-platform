@@ -10,10 +10,10 @@ episode and of each source it derives from, so the rule lives here once.
 - **The index copy.** When a ``license`` row set its licence, that row must be a decision ``Index.add_label``
   recorded in the meta store.
 - **Any other copy** (the meta store's, which a revision mirrors) is a copy and is never trusted for itself. A
-  licence it names needs a ``license_decided`` record naming it for the captured episode it traces to (with the
-  episode in the index, any such record, since the index copy is held to the latest decision; with no licence row,
-  the claim the index read from raw also does). With no index, the latest record must name it. No index and no
-  record, or two records tied at the latest time that disagree: refused by name.
+  licence it names must be the decision that stands for the captured episode it traces to: the index's licence row
+  when its record stands, else the latest ``license_decided`` records, all naming it (with no licence row, the claim
+  the index read from raw also does). A superseded decision names nothing (R2, CHI-1067). No index and no record, or
+  two records tied at the latest time that disagree: refused by name.
 
 Whether a licence is clear (``clean_license``, ``UNCLEAR_LICENSES``) and how a restriction label is read
 (``restriction_key``, ``normal_restriction``) are defined here once too, for every reader (CHI-1030, ADR 0016), all
@@ -136,6 +136,21 @@ def unclear_word(value: str) -> bool:
     return names_nothing(value) or _foreign(value)
 
 
+def same_licence(a: object, b: object) -> bool:
+    """Whether two licence ids name one licence: ASCII spaces around and inside runs, and ASCII case, do not count
+    (``MIT`` after ``mit`` is the same decision, CHI-1030). Nothing outside ASCII is folded (no ``casefold``: the
+    long s, the Kelvin sign and ``ß`` would pass for Latin letters, R2 round 2). None, or anything not a string, is
+    never the same as anything."""
+    return isinstance(a, str) and isinstance(b, str) and _licence_id(a) == _licence_id(b)
+
+
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _licence_id(value: str) -> str:
+    return re.sub(r"[ \t\r\n\f\v]+", " ", value).strip(" ").translate(_ASCII_LOWER)
+
+
 def licence_key(value: str) -> str:
     """What a licence value is compared by when asking whether it is clear (``rights_key``)."""
     return rights_key(value)
@@ -144,8 +159,11 @@ def licence_key(value: str) -> str:
 def clean_license(value: object) -> str | None:
     """The licence as stated (surrounding spaces dropped), or None when it is missing or names no licence
     (``unclear_word``: any spelling of a word in ``UNCLEAR_LICENSES``, such as ``other``, ``N/A``, ``n.a.``,
-    `` None ``, ``NOASSERTION``, ``tbd``, ``N0NE``, or any letter or digit outside ASCII)."""
-    if isinstance(value, str) and not unclear_word(value):
+    `` None ``, ``NOASSERTION``, ``tbd``, ``N0NE``, or any letter or digit outside ASCII), or any character that
+    is not its own compatibility form (``NFKC``): the long s, the Kelvin sign, a ligature or a full-width letter
+    passes for a Latin one once normalized, so it is refused rather than read as that letter (R2 round 2). An accent
+    on a composed letter (``Café``) still leaves a licence clear, as CHI-1063 round 1 decided."""
+    if isinstance(value, str) and not unclear_word(value) and unicodedata.normalize("NFKC", value) == value:
         return value.strip()
     return None
 
@@ -244,8 +262,10 @@ def marks_problem(e: Episode, decided: bool = False) -> str | None:
 
 def export_rights_problem(e: Episode, fmt: str) -> str | None:
     """Why the rights of this copy ``e``, read alone, forbid exporting it as ``fmt``, or None: a mark
-    (``marks_problem``) or what ``_rights_problem`` refuses. A mark here refuses whatever decision is recorded: the
-    export and the grant ask ``copy_export_checks``, which reads the marks with the decisions behind them."""
+    (``marks_problem``) or what ``_rights_problem`` refuses. Neither the export nor the grant calls it: they ask
+    ``copy_export_checks``, which reads the marks with the decisions behind them (a mark here refuses whatever
+    decision is recorded). It is the rule for one copy with no stores at all, kept as the one place the tests of
+    every spelling ask (CHI-1030, CHI-1063; CHI-1067 found it has no caller in src)."""
     return marks_problem(e) or _rights_problem(e, fmt)
 
 
@@ -296,6 +316,7 @@ class RightsRead:
         self._meta: dict[str, Episode | None] = {}
         self._decisions: dict[tuple[str, str], list[tuple[int, str]]] = {}
         self._recorded: dict[tuple[Any, ...], bool] = {}
+        self._holders: dict[str, list[str]] | None = None
 
     def _generation(self) -> Any:
         """The index's generation now (``Index.generation``); a fresh object, equal to nothing, for an index that
@@ -340,6 +361,14 @@ class RightsRead:
                 ep = _decided(ep, self._labels.get(ep.id, []))
             self._index[episode_id] = ep
         return self._index[episode_id]
+
+    def labels(self, episode_id: str) -> list[dict[str, Any]]:
+        """The index's label rows of ``episode_id`` from this read's generation, in table order; none with no
+        index."""
+        if self.ds.index is None:
+            return []
+        self._table()
+        return self._labels.get(episode_id, [])
 
     def license_row(self, episode_id: str) -> dict[str, Any] | None:
         """The index's ``license`` row that decides the episode's licence (``Index.license_row``), or None."""
@@ -419,6 +448,24 @@ class RightsRead:
             raise KeyError(f"no episode {episode_id} in the index or the meta store")
         return found
 
+    def holders(self, episode_id: str) -> list[str]:
+        """Ids of the revisions that hold ``episode_id``: as one of their episodes, or as a source one of them derives
+        from (the meta store's derivation links). Read once per call."""
+        if self._holders is None:
+            from rplat.schema import DatasetRevision
+
+            held: dict[str, set[str]] = {}
+            for rev in self.ds.meta.find(DatasetRevision):
+                for eid in rev.episode_ids:
+                    cur, seen = eid, set()
+                    while cur is not None and cur not in seen:
+                        seen.add(cur)
+                        held.setdefault(cur, set()).add(rev.id)
+                        c = self.meta_episode(cur)
+                        cur = c.derived_from if c is not None else None
+            self._holders = {k: sorted(v) for k, v in held.items()}
+        return self._holders.get(episode_id, [])
+
     def root_of(self, episode_id: str) -> str:
         """The captured episode a derived one traces back to (``revision.root_of``), read through this read: the
         index copy's link, else the meta store's. ``KeyError`` for an episode in no store, ``ValueError`` for a
@@ -443,8 +490,14 @@ def copy_export_checks(ds: Any, store: str, e: Episode, fmt: str,
     stages: ``(whether its licence is decided, its own rights)``. The first is ``version_problem``, the check training
     runs too (marks read with the decisions behind them); the second ``_rights_problem``. The one list: the export
     names the first before a missing allowed export and the second after it, and the grant asks both
-    (``copy_export_problem``, through ``export_problem``)."""
-    return version_problem(ds, store, e, read), _rights_problem(e, fmt)
+    (``copy_export_problem``, through ``export_problem``). A copy outside the index refused for its licence (none, or
+    one that names none) says which revise rewrites it, and that it was written before a licence decision when one is
+    recorded since: deciding again would not clear it (CHI-1067)."""
+    read = read or RightsRead(ds)
+    own = _rights_problem(e, fmt)
+    if own and store != "index" and own.startswith("rights are unknown (license is"):
+        own = _stale(read, e, store, f"{own}{_stale_fix(read, e)}")
+    return version_problem(ds, store, e, read), own
 
 
 def copy_export_problem(ds: Any, store: str, e: Episode, fmt: str, read: RightsRead | None = None) -> str | None:
@@ -465,23 +518,12 @@ def row_problem(ds: Any, e: Episode, read: RightsRead | None = None) -> str | No
 
 
 def _record_names(read: RightsRead, root_id: str, lic: str) -> bool:
-    """Whether a recorded licence decision for captured episode ``root_id`` names ``lic``: with the episode in the
-    index, any ``license_decided`` record (the index copy is held to the latest decision on its own); with no index,
-    the latest records, all naming it."""
-    lic = lic.strip()
-    ep = read.index_episode(root_id)
-    if ep is not None:
-        row = read.license_row(root_id)  # its record is one of them: no search when it names ``lic``
-        if row is not None and isinstance(row.get("value"), str) and row["value"].strip() == lic \
-                and read.row_is_decision(ep.workspace_id, row):
-            return True
-        return any(v == lic for _, v in read.decisions(ep.workspace_id, root_id))
-    root = read.meta_episode(root_id)
-    found = read.decisions(root.workspace_id, root_id) if root is not None else []
-    if not found:
-        return False
-    latest = max(t for t, _ in found)
-    return {v for t, v in found if t == latest} == {lic}
+    """Whether the licence decision that stands for captured episode ``root_id`` names ``lic``
+    (``_latest_decision``): the index's licence row when its record stands, else the latest ``license_decided``
+    records, all naming it. A superseded decision names nothing: after MIT and then internal, a copy saying MIT is a
+    copy from before the decision that stands, and an export of it would list a licence nobody holds now (CHI-1067).
+    Up to R2 any past record would do with the episode in the index."""
+    return same_licence(_latest_decision(read, root_id), lic)
 
 
 def copy_problem(ds: Any, root_id: str, lic: str, read: RightsRead | None = None) -> str | None:
@@ -493,10 +535,14 @@ def copy_problem(ds: Any, root_id: str, lic: str, read: RightsRead | None = None
     lic = lic.strip()
     ep = read.index_episode(root_id)
     if ep is not None:
-        if read.license_row(root_id) is None and ep.rights.license is not None and ep.rights.license.strip() == lic:
+        if read.license_row(root_id) is None and same_licence(ep.rights.license, lic):
             return None  # nobody decided: the claim read from raw, which the index copy carries too
-        if _record_names(read, root_id, lic):
+        decided = _latest_decision(read, root_id)
+        if same_licence(decided, lic):
             return None
+        if decided is not None:  # an older decision may have named it: only the one that stands counts (CHI-1067)
+            return (f"the latest licence decision recorded for captured episode {root_id} is {decided!r}, not "
+                    f"{lic!r}: only the decision that stands counts")
         return (f"no recorded licence decision for captured episode {root_id} names {lic!r}, and it is not the "
                 "licence its raw file claims")
     root = read.meta_episode(root_id)
@@ -508,21 +554,38 @@ def copy_problem(ds: Any, root_id: str, lic: str, read: RightsRead | None = None
                 "in the member store")
     latest = max(t for t, _ in found)
     values = {v for t, v in found if t == latest}
-    if len(values) != 1:
+    if len({_licence_id(v) for v in values}) != 1:
         return (f"recorded licence decisions for captured episode {root_id} tie at time {latest} with different "
                 f"licences {sorted(values)}: which one stands is unclear")
-    if values != {lic}:
+    if not same_licence(next(iter(values)), lic):
         return f"the latest recorded licence decision for captured episode {root_id} is {next(iter(values))!r}"
     return None
 
 
-#: the fix a refusal of a revision's stale copy names; a refusal holding it needs no "decide the licence" after it
-REVISE_FIX = "run rplat data revise again with the episode"
+#: the fix a refusal of a revision's stale copy names, in both its forms (``_stale_fix``); a refusal holding it needs
+#: no "decide the licence" after it
+REVISE_FIX = "run rplat data revise again with"
 
 
-#: What clears a refusal of a copy outside the index: deciding again does not rewrite it, a revise does.
-_STALE_COPY = ("; this copy is the one the latest rplat data revise holding the episode wrote, and a licence decision "
-               f"does not rewrite it: once a workspace admin has decided the licence (rplat data license), {REVISE_FIX}")
+def revise_step(read: RightsRead, e: Episode) -> str:
+    """The revise that rewrites the copy ``e`` outside the index (a licence decision never does). Which one depends
+    on the copy (CHI-1067, CHI-1031): a captured episode's copy is rewritten by any revise that holds the episode; a
+    derived copy (``trim_idle``, a split piece) only by the revise that derives it, so a curate of the captured
+    episode leaves it as it is, and the step names that revision's own recipe."""
+    if e.derived_from is None:
+        return f"{REVISE_FIX} the episode"
+    revs = read.holders(e.id)
+    which = f"the recipe of revision {', '.join(revs)}" if revs else "the recipe that derived it"
+    return (f"{REVISE_FIX} {which} (this copy is derived, episode {e.id} from {e.derived_from}: only the revise that "
+            "derives it writes it again, a revise of the captured episode alone does not)")
+
+
+def _stale_fix(read: RightsRead, e: Episode) -> str:
+    """What clears a refusal of the copy ``e`` outside the index: deciding again does not rewrite it, a revise does
+    (``revise_step``)."""
+    return ("; this copy is the one the latest rplat data revise holding the episode wrote, and a licence decision "
+            "does not rewrite it: once a workspace admin has decided the licence (rplat data license), "
+            f"{revise_step(read, e)}")
 
 
 def _latest_decision(read: RightsRead, root_id: str) -> str | None:
@@ -540,7 +603,7 @@ def _latest_decision(read: RightsRead, root_id: str) -> str | None:
         return None
     latest = max(t for t, _ in found)
     values = {v for t, v in found if t == latest}
-    return next(iter(values)) if len(values) == 1 else None
+    return sorted(values)[0] if len({_licence_id(v) for v in values}) == 1 else None
 
 
 def _stale(read: RightsRead, e: Episode, store: str, why: str, root: str | None = None) -> str:
@@ -552,7 +615,7 @@ def _stale(read: RightsRead, e: Episode, store: str, why: str, root: str | None 
     except (KeyError, ValueError):
         return why
     decided = _latest_decision(read, root)
-    if decided is None or decided == (e.rights.license or "").strip():
+    if decided is None or same_licence(decided, e.rights.license):
         return why
     from rplat.data.index import LICENSE_CONFLICT, LICENSE_UNKNOWN
 
@@ -561,7 +624,7 @@ def _stale(read: RightsRead, e: Episode, store: str, why: str, root: str | None 
     return (f"rights are unknown ({', '.join([*marks, f'license {e.rights.license!r}'])}) on the {store} store copy "
             f"of episode {e.id}: the rplat data revise holding it wrote it before the licence decision {decided!r} "
             f"recorded for captured episode {root}; a licence decision does not rewrite a revision's copy: "
-            f"{REVISE_FIX}")
+            f"{revise_step(read, e)}")
 
 
 def version_problem(ds: Any, store: str, e: Episode, read: RightsRead | None = None) -> str | None:
@@ -572,8 +635,8 @@ def version_problem(ds: Any, store: str, e: Episode, read: RightsRead | None = N
     naming the copy's licence (``_record_names``), in any spelling of the mark, the copy left as stored."""
     read = read or RightsRead(ds)
     stated = stated_licence_problem(e.rights.license)  # what the copy states, decided or not (round 2)
-    if stated:
-        return stated
+    if stated:  # a copy outside the index written before a decision says which revise rewrites it (R2, CHI-1067)
+        return stated if store == "index" else _stale(read, e, store, stated)  # no decision yet: as before
     if store == "index":
         row = read.license_row(e.id)
         decided = (row is not None and clean_license(row.get("value")) is not None and bool(row.get("member_id"))
@@ -582,20 +645,21 @@ def version_problem(ds: Any, store: str, e: Episode, read: RightsRead | None = N
     marked = marks_problem(e)
     lic = e.rights.license
     if lic is None:
-        return _stale(read, e, store, f"{marked}{_STALE_COPY}") if marked else None
+        return _stale(read, e, store, f"{marked}{_stale_fix(read, e)}") if marked else None
     try:
         root = read.root_of(e.id)
     except (KeyError, ValueError) as err:
         return f"rights are unknown (licence {lic!r} copied in the {store} store: {err.args[0] if err.args else err})"
     if marked:
-        return None if _record_names(read, root, lic) else _stale(read, e, store, f"{marked}{_STALE_COPY}", root)
+        return None if _record_names(read, root, lic) else _stale(read, e, store, f"{marked}{_stale_fix(read, e)}", root)
     why = copy_problem(ds, root, lic, read)
     if why:
-        decided = None if "latest recorded licence decision" in why else _latest_decision(read, root)
+        decided = None if ("latest recorded licence decision" in why or "the latest licence decision recorded" in why) \
+            else _latest_decision(read, root)
         later = (f"; the latest licence decision recorded for captured episode {root} is {decided!r}, which this copy "
                  "does not carry" if decided is not None and decided != lic else "")  # CHI-1011: name it
         return (f"rights are unknown (licence {lic!r} copied in the {store} store has no decision behind it: {why}; "
-                f"a copied licence is never a decision by itself{later}){_STALE_COPY}")
+                f"a copied licence is never a decision by itself{later}){_stale_fix(read, e)}")
     return None
 
 
@@ -676,8 +740,8 @@ def revision_copies(ds: Any, read: RightsRead | None = None) -> set[str]:
         if cur in held:
             continue
         held.add(cur)
-        row = read._table().get(cur)
-        index_link = Episode.model_validate_json(row["record_json"]).derived_from if row is not None else None
+        ic = read.index_episode(cur)  # parsed once per call and kept for the checks after (CHI-1067)
+        index_link = ic.derived_from if ic is not None else None
         c = read.meta_episode(cur)
         todo += [x for x in (index_link, c.derived_from if c is not None else None) if x is not None]
     return held

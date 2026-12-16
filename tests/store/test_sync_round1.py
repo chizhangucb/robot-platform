@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from sync_kit import SERVER, Rig, assert_same, sha
+from sync_kit import SERVER, Rig, assert_same, lose_station_copies, sha, station_copies
 
 from rplat.data import retention
 from rplat.data.index import Index
@@ -50,6 +50,7 @@ def _swap_same_size(path, data):
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))  # size and mtime as they were
 
 
+
 def test_verify_finds_a_station_file_swapped_for_other_bytes_of_the_same_size(tmp_path):
     rig = Rig(tmp_path)
     key = content_key(b"original")
@@ -66,7 +67,8 @@ def test_verify_hashes_the_station_copy_itself_not_the_outbox(tmp_path):
     rig = Rig(tmp_path)
     r = rig.run(episodes=1)
     assert rig.syncer.drain(0).exit_code == 0
-    _swap_same_size(Path(r.path), b"x" * Path(r.path).stat().st_size)
+    for p in station_copies(rig, r.path, f"sessions/{r.session_id}.mcap"):
+        _swap_same_size(p, b"x" * p.stat().st_size)
     rig.syncer.scan = lambda: None
     v = rig.syncer.verify()
     assert not v["same"], v
@@ -81,8 +83,7 @@ def test_verify_names_what_is_missing_on_the_station(tmp_path, what):
     assert rig.syncer.drain(0).exit_code == 0
     if what == "session file":
         item = f"blob:sessions/{r.session_id}.mcap"
-        os.chmod(r.path, 0o644)
-        os.unlink(r.path)
+        lose_station_copies(rig, r.path, f"sessions/{r.session_id}.mcap")
     else:
         ep = r.episodes[0].episode_id
         item = f"rec:episode:{ep}"
@@ -147,8 +148,7 @@ def test_a_file_lost_on_the_server_and_on_the_station_is_named(tmp_path):
     assert rig.syncer.drain(0).exit_code == 0
     key = f"sessions/{r.session_id}.mcap"
     rig.server.blob.delete(key)
-    os.chmod(r.path, 0o644)
-    os.unlink(r.path)
+    lose_station_copies(rig, r.path, key)
     rep = rig.syncer.drain(0)
     assert rep.exit_code == 3, rep.to_dict()
     got = row(rig, f"blob:{key}")

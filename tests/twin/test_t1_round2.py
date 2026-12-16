@@ -103,13 +103,16 @@ def test_a_session_made_by_twin_generate_trains_and_exports_as_generated(rig, tm
 
     sid = rig.ds.episode(rig.rev.episode_ids[0]).session_id
     member = admin_of(rig.platform.meta, rig.ws)
+    recipe = RevisionRecipe.from_dict({"name": "nomix", "task": rig.task, "sessions": [sid],
+                                       "steps": [{"step": "split", "params": {"eval_fraction": 0}}]})
     for eid in rig.rev.episode_ids:
         rig.ds.index.add_label(eid, "license", "internal", member_id=member, meta=rig.platform.meta)
-        rig.ds.index.add_label(eid, "allowed_export", "lerobot")
     rig.ds.refresh()
-    nomix = revise(rig.ds, RevisionRecipe.from_dict({
-        "name": "nomix", "task": rig.task, "sessions": [sid],
-        "steps": [{"step": "split", "params": {"eval_fraction": 0}}]})).revision
+    revise(rig.ds, recipe)  # the copies the demo revision holds were written before the licence: rewrite them (R2)
+    for eid in rig.rev.episode_ids:
+        rig.ds.index.add_label(eid, "allowed_export", "lerobot", member_id=member, meta=rig.platform.meta)
+    rig.ds.refresh()
+    nomix = revise(rig.ds, recipe).revision
     _made_by_twin_generate(rig, sid)
     # the demo revision weighs real only: its episodes are generated now, so it is refused, never read as real
     with pytest.raises(RevisionRefused, match="has source generated, which the mix has no weight for"):

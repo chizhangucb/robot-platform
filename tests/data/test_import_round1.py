@@ -6,6 +6,7 @@ import hashlib
 
 import numpy as np
 import pytest
+from export_helpers import admin_grant
 from import_helpers import edit_info, edit_rows, rights_people, write_dataset
 from rplat.adapters.data_source._recorded import write_fixture
 from rplat.adapters.data_source.lerobot_import import ImportRefused, LeRobotImport
@@ -13,7 +14,7 @@ from rplat.adapters.data_source.rollout import RolloutSource
 from rplat.adapters.data_source.watch import WatchSource
 from rplat.cli import build_app
 from rplat.data.gate import gate_session
-from rplat.data.index import LICENSE_CONFLICT, LICENSE_UNKNOWN, Index
+from rplat.data.index import LICENSE_CONFLICT, LICENSE_UNKNOWN, Index, RightsRefused
 from rplat.data.session import SessionReader
 from rplat.data.source_ingest import (
     LINEAGE_CALL,
@@ -110,8 +111,8 @@ def test_unknown_rights_survive_a_rollout_or_watch_round_trip(tmp_path, kind):
     copy = copy_through_sink(eps, tmp_path)
     for e in copy.episodes():
         assert e.rights.license is None and LICENSE_UNKNOWN in e.rights.restrictions
-        with pytest.raises(ValueError, match="no clear licence"):
-            copy.add_label(e.id, "allowed_export", "lerobot")
+        with pytest.raises(RightsRefused, match="license_unknown"):
+            admin_grant(copy, e.id, "lerobot", tmp_path)
     copy.rebuild(tmp_path / "copy")  # a rebuild decides the same
     assert all(e.allowed_exports == () and LICENSE_UNKNOWN in e.rights.restrictions for e in copy.episodes())
 
@@ -127,7 +128,7 @@ def test_a_known_licence_is_carried_unchanged(tmp_path, kind):
     copy = copy_through_sink(eps, tmp_path)
     (e,) = copy.episodes()
     assert e.rights.license == "cc-by-4.0" and LICENSE_UNKNOWN not in e.rights.restrictions
-    copy.add_label(e.id, "allowed_export", "lerobot")  # still a person's call, and allowed
+    admin_grant(copy, e.id, "lerobot", tmp_path)  # still a person's call, and allowed
 
 
 def test_data_captured_here_stays_free_to_label_when_carried(tmp_path, kind):
@@ -137,7 +138,7 @@ def test_data_captured_here_stays_free_to_label_when_carried(tmp_path, kind):
     copy = copy_through_sink(eps, tmp_path)
     (e,) = copy.episodes()
     assert e.rights.license is None and LICENSE_UNKNOWN not in e.rights.restrictions
-    copy.add_label(e.id, "allowed_export", "lerobot")
+    admin_grant(copy, e.id, "lerobot", tmp_path, license="internal")  # no mark: a licence decision, then a grant
 
 
 def test_a_person_s_decision_on_the_origin_is_carried(tmp_path, kind):
@@ -202,7 +203,7 @@ def test_a_person_clears_an_unknown_licence_in_the_index_and_raw_keeps_the_claim
     idx.add_label(e.id, "license", "mit", member_id=people.admin, time_ns=5, meta=people.meta)
     now = idx.episode(e.id)
     assert now.rights.license == "mit" and LICENSE_UNKNOWN not in now.rights.restrictions
-    idx.add_label(e.id, "allowed_export", "lerobot")
+    idx.add_label(e.id, "allowed_export", "lerobot", member_id=people.admin, meta=people.meta)
     assert idx.episode(e.id).allowed_exports == ("lerobot",)
     row = [r for r in idx.rows("label") if r["key"] == "license"]
     assert len(row) == 1 and row[0]["member_id"] == people.admin and row[0]["time_ns"] == 5  # who and when
@@ -575,8 +576,8 @@ def test_readme_and_info_that_disagree_make_the_licence_unknown_and_both_are_rec
     index_and_gate_all(written, idx)
     (e,) = idx.episodes()
     assert e.rights.license is None and {LICENSE_UNKNOWN, LICENSE_CONFLICT} <= set(e.rights.restrictions)
-    with pytest.raises(ValueError, match="no clear licence"):
-        idx.add_label(e.id, "allowed_export", "lerobot")
+    with pytest.raises(RightsRefused, match="license_unknown"):
+        admin_grant(idx, e.id, "lerobot", tmp_path)
     raw_claim = [x for x in SessionReader(written[0].path).events() if x["type"] == "source_import"][0]["data"]
     assert raw_claim["license_readme"] == "mit" and raw_claim["license_info"] == "cc-by-nc-nd-4.0"
 
