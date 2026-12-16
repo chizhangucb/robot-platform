@@ -183,15 +183,19 @@ def cycles_from_index(idx: Any, session_ids: Sequence[str], workspace_id: str | 
         eps = sorted(idx.episodes(sid), key=lambda e: e.index)
         takes = [e for e in idx.events(sid, type="takeover_transition")
                  if isinstance(e.data, Mapping) and e.data.get("to") == CORRECTING]
+        count = {ep.id: 0 for ep in eps}
+        for e in takes:  # each takeover counts once: its own episode, else the first episode whose span holds it
+            if e.episode_id is not None:
+                if e.episode_id in count:
+                    count[e.episode_id] += 1
+                continue
+            for ep in eps:
+                if (_int_ns(e.log_time_ns) and _int_ns(ep.start_time_ns) and ep.start_time_ns <= e.log_time_ns
+                        and (ep.end_time_ns is None or e.log_time_ns <= ep.end_time_ns)):
+                    count[ep.id] += 1
+                    break
         for ep in eps:
-            n = 0
-            for e in takes:
-                if e.episode_id is not None:
-                    n += e.episode_id == ep.id
-                elif (_int_ns(e.log_time_ns) and _int_ns(ep.start_time_ns) and ep.start_time_ns <= e.log_time_ns
-                      and (ep.end_time_ns is None or e.log_time_ns <= ep.end_time_ns)):
-                    n += 1
-            out.append(Cycle(ep.id, sid, ep.start_time_ns, ep.end_time_ns, ep.end_reason, ep.outcome, n))
+            out.append(Cycle(ep.id, sid, ep.start_time_ns, ep.end_time_ns, ep.end_reason, ep.outcome, count[ep.id]))
     return out
 
 

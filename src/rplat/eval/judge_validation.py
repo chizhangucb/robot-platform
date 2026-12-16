@@ -353,7 +353,6 @@ def record(meta: Any, rec_version: tuple[Any, int | None], report: ValidationRep
     the event, is what ``standing`` reads, so a failed log write leaves the standing whole and is returned as a
     problem. Returns (judge record, event or None, problem or "")."""
     from rplat.schema import Event, Judge
-    from rplat.store.integrity import StaleVersion
 
     rec, version = rec_version
     if rec.id != report.judge_id:
@@ -363,10 +362,8 @@ def record(meta: Any, rec_version: tuple[Any, int | None], report: ValidationRep
     data = {**report.to_dict(), "digest": report.digest}
     new = Judge.model_validate({**rec.model_dump(), "validated": report.passed,
                                 "validation_evidence": json.dumps(data, sort_keys=True, separators=(",", ":"))})
-    if version is None:
-        if meta.try_get(Judge, rec.id) is not None:
-            raise StaleVersion(f"judge {rec.id} was stored by someone else while it was being validated")
-        saved = meta.put(new)
+    if version is None:  # one conditional insert: refused (StaleVersion) if any writer stored this id meanwhile
+        saved = meta.put_if_unmoved(new, {(new.record_kind(), new.id): None})
     else:
         saved = meta.put_expecting(new, version)
     try:

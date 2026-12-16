@@ -352,3 +352,19 @@ def test_a_new_judge_is_stored_only_with_its_report_and_a_racing_creator_is_refu
     report = jv.validate(fresh, "sim_truth", items, session_digests={sid: idx.session(sid).raw_sha256})
     saved, _, _ = jv.record(plat.meta, (fresh, None), report)
     assert saved.validated and jv.standing(plat.meta, idx, fresh.id).counts
+
+
+def test_a_new_judge_insert_is_one_conditional_write(plat, idx, monkeypatch):
+    """Grok self-check: the existence check and the insert were two steps, so another writer landing between them
+    (here: a check that cannot see its row) was overwritten. The insert itself must refuse a stored row."""
+    sid, _ = write_session(plat, MIXED)
+    rec = Judge(workspace_id=WS, name="rule", kind="rule", adapter="rule")
+    report = jv.validate(rec, "sim_truth", jv.evidence_from_index(idx, [sid], WS),
+                         session_digests={sid: idx.session(sid).raw_sha256})
+    plat.meta.put(rec.model_copy(update={"name": "the other writer"}))  # same id and created_at
+    monkeypatch.setattr(type(plat.meta), "try_get", lambda self, cls, id: None)  # the check races and misses it
+    with pytest.raises(StaleVersion):
+        jv.record(plat.meta, (rec, None), report)
+    monkeypatch.undo()
+    kept = plat.meta.get(Judge, rec.id)
+    assert kept.name == "the other writer" and kept.validated is False

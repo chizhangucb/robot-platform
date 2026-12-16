@@ -129,3 +129,28 @@ def test_factory_cli(plat):
     assert data["successes"] == 2 and data["complete"] is True
     r = runner.invoke(build_app(), ["factory", "--session", "ses_0000000000000000"])
     assert r.exit_code == 2 and "no session" in r.output
+
+
+def test_a_takeover_on_a_shared_boundary_counts_once():
+    """Grok self-check: a takeover with no episode id at the instant one episode ends and the next starts was
+    counted in both."""
+    from types import SimpleNamespace as N
+
+    from rplat.eval.factory import cycles_from_index
+
+    class Idx:
+        def session(self, sid):
+            return N(id=sid, workspace_id="ws_000000000000000a")
+
+        def episodes(self, sid):
+            return [N(id="ep_0000000000000001", index=0, start_time_ns=0, end_time_ns=100, end_reason="finished",
+                      outcome="success"),
+                    N(id="ep_0000000000000002", index=1, start_time_ns=100, end_time_ns=200, end_reason="finished",
+                      outcome="success")]
+
+        def events(self, sid, type=None):
+            return [N(episode_id=None, log_time_ns=100, data={"to": "correcting"}),
+                    N(episode_id="ep_0000000000000009", log_time_ns=150, data={"to": "correcting"})]
+
+    cycles = cycles_from_index(Idx(), ["ses_0000000000000001"])
+    assert sum(c.interventions for c in cycles) == 1
