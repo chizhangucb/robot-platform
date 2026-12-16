@@ -64,12 +64,15 @@ Data shape
 - **Closed by hand** (``close_attempt``, ``rplat jobs close``): what no runner or sweep can end (a submit whose
   outcome is unknown, a claim whose runner died before naming its job, a runner on another host, a cost the
   provider cannot tell) a person closes, with a reason and the amount it cost. Refused while its runner still runs
-  on this machine, while a runner elsewhere with no job named may still be inside submit, while the provider's list
-  cannot be read or lists something billing that could be that attempt's, or while its named job is not over. The
-  attempt's estimate is settled in the ledger (``Ledger.settle``: anything but the estimate only with a person
-  signed in), never below what the provider says the job charged (the excess is a shortfall row), the attempt gets
-  its end, and the run its end once every attempt ended and settled. A runner that finds its attempt closed when
-  its submit returns journals nothing under it: it stops the job, records what it charged, and alerts.
+  on this machine, while the provider's list cannot be read or lists something billing that could be that
+  attempt's, or while its named job is not over. The attempt's estimate is settled in the ledger (``Ledger.settle``:
+  anything but the estimate only with a person signed in), never below what the provider says the job charged (the
+  excess is a shortfall row), and never below the estimate when the attempt names no job or its runner was on
+  another host (that runner may still be inside submit, or its job may still bill). The attempt gets its end only
+  onto the journal the close read (refused if it moved meanwhile), and the run its end once every attempt ended and
+  settled. A runner that finds its attempt closed when its submit returns journals its job under it (``closed``),
+  stops it, records what it charged, and alerts; a job that will not stop is a leftover a sweep terminates and
+  charges.
 - **A submit whose outcome is unknown** (it failed other than by refusing) is never called failed. When the adapter
   names the job anyway (``SubmitUnknown.job_id``) the attempt follows that job like any other, until the adapter says
   how it ended or that it never started. When it cannot name it, the attempt is journaled with ``submit_unknown`` and
@@ -1004,7 +1007,8 @@ def _one_attempt(platform: Any, adapter: Any, spec: Any, est: Estimate, row: Any
 
 def _journal_attempt(meta: Any, workspace_id: str, run_id: str, n: int, **fields: Any) -> bool:
     """Journal attempt ``n`` once its submit returned, unless the attempt already has its end (a person closed it
-    while the submit ran): False then, and nothing is written."""
+    while the submit ran): False then. A job that submit named is journaled under it anyway, marked ``closed``,
+    before anything else is done to it: a sweep finds it by that, stops it and charges it if it will not stop."""
     def ended(j: Journal) -> str | None:
         return f"attempt {n} of run {run_id} already has its end" if j.attempt_end(n) is not None else None
 
@@ -1012,6 +1016,8 @@ def _journal_attempt(meta: Any, workspace_id: str, run_id: str, n: int, **fields
         append(meta, workspace_id, run_id, "attempt", unless=ended, attempt=n, **fields)
         return True
     except Claimed:
+        if isinstance(fields.get("job_id"), str):
+            append(meta, workspace_id, run_id, "attempt", attempt=n, closed=True, **fields)
         return False
 
 
@@ -1769,7 +1775,18 @@ def _settle_open(platform: Any, adapter: Any, target: str, rep: SweepReport, now
                                     f"settle it: rplat jobs close {j.run_id} --attempt {n}")
         for a in j.attempts():
             n = a["attempt"]
-            if j.actual(n) is not None:
+            if j.actual(n) is not None:  # settled; a job that billed on past it (closed while it ran) is charged too
+                mine = by_job.get(a.get("job_id"), [])
+                cost = sum(r.cost_usd for r in mine)
+                if mine and isinstance(a.get("estimate_id"), str) and not any(r.billing or not r.cost_known
+                                                                              for r in mine) \
+                        and cents_up(cost) > _journaled_charge(j, n):
+                    try:
+                        _record_actual(Ledger(meta, j.workspace_id, SpendPolicy.load(platform.home)), meta,
+                                       j.workspace_id, j.run_id, n, a["estimate_id"], cost, h.get("member_id"),
+                                       f"attempt {n}: charged by its provider past its settlement")
+                    except (SpendRefused, RuntimeError) as e:
+                        rep.problems.append(f"run {j.run_id} attempt {n}: what it charged could not be recorded: {e}")
                 continue
             ended = j.attempt_end(n)
             said = ""
@@ -1827,6 +1844,17 @@ def _settle_open(platform: Any, adapter: Any, target: str, rep: SweepReport, now
             except (SpendRefused, RuntimeError) as e:
                 rep.problems.append(f"run {j.run_id} attempt {n}: the actual could not be recorded: {e}")
         _end_if_settled(meta, j.workspace_id, j.run_id, now, rep)
+
+
+def _journaled_charge(j: Journal, n: int) -> Decimal:
+    """What the journal says attempt ``n`` was charged: its actual and any shortfall recorded after it."""
+    total = Decimal("0")
+    for e in [j.actual(n) or {}] + [x for x in j.of("shortfall") if x.get("attempt") == n]:
+        try:
+            total += Decimal(str(e.get("amount") or "0"))
+        except ArithmeticError:
+            pass
+    return total
 
 
 def _runner_state(claim: Mapping[str, Any] | None) -> tuple[str, str]:
@@ -2026,20 +2054,22 @@ class Closed:
 
 def close_attempt(platform: Any, *, workspace_id: str, run_id: str, attempt: int, amount: Any, reason: str,
                   member_id: str, approver: Any = None, adapter: Any = None, settings: str | Path | None = None,
-                  policy: SpendPolicy | None = None, now: float | None = None) -> Closed:
+                  policy: SpendPolicy | None = None) -> Closed:
     """A person closes attempt ``attempt`` of ``run_id``: what no runner or sweep can end (see the module doc).
 
     Refused (``JobsRefused("close", ...)``, nothing written) for: a run or attempt that does not read, an attempt
     already ended and settled, a blank reason, a runner still running on this machine (whatever the attempt's
-    state), a runner elsewhere with no job named until ``SUBMIT_S + STALE_S`` after the attempt's last journal entry
-    (it may still be inside submit), a provider list that cannot be read, anything on it billing that is this
-    attempt's or that no attempt names (it may be this one's machine), a named job whose status cannot be read or is
-    not over, or an amount for an attempt with no estimate. The settlement itself is ``Ledger.settle``: any amount
-    but the estimate needs ``approver`` to name a person signed in (``ApprovalRefused`` otherwise). What is recorded
-    is never below what the provider (or the runner's journal) says the job charged, whole cents up: the excess is
-    recorded as a shortfall and said. Then the attempt's end is written (``closed_by``, its cost the ledger's) and,
-    once every attempt of the run ended and settled, the run's end. Each step is written once, so a close that
-    stopped part way is run again to finish."""
+    state), a provider list that cannot be read, anything on it billing that is this attempt's or that no attempt
+    names (it may be this one's machine), a named job whose status the adapter reads and is not over, or an amount
+    for an attempt with no estimate. The settlement itself is ``Ledger.settle``: any amount but the estimate needs
+    ``approver`` to name a person signed in (``ApprovalRefused`` otherwise). What is recorded is never below what
+    the provider (or the runner's journal) says the job charged, whole cents up: the excess is recorded as a
+    shortfall and said. When the attempt names no job, or its runner was on another host, it is never below the
+    estimate either (an amount below it is raised to it, and said): that runner may still be inside submit, and
+    nothing here can tell. Then the attempt's end is written (``closed_by``, its cost the ledger's), only onto the
+    journal as this close read it (anything else written meanwhile refuses the end, by name) and, once every
+    attempt of the run ended and settled, the run's end. Each step is written once, so a close that stopped part way
+    is run again to finish."""
     from rplat.improve.ledger import money
     from rplat.schema import is_id
 
@@ -2099,14 +2129,13 @@ def close_attempt(platform: Any, *, workspace_id: str, run_id: str, attempt: int
     if est is None and amt != 0:
         raise JobsRefused("close", f"attempt {n} of run {run_id} has no estimate in the ledger (its runner stopped "
                                    "before any money was admitted): there is nothing to settle; give the amount 0")
-    if runner == "unknown" and ended is None and not isinstance((entry or {}).get("job_id"), str):
-        # a runner elsewhere may still be inside submit: an empty provider list proves nothing until it is past that
-        last = max([float(e.get("at") or 0.0) for e in j.entries if e.get("attempt") == n] or [0.0])
-        wait = last + SUBMIT_S + STALE_S - (time.time() if now is None else now)
-        if wait > 0:
-            raise JobsRefused("close", f"attempt {n} of run {run_id} names no job and {said}: it may still be inside "
-                                       f"submit, so a close waits until {SUBMIT_S + STALE_S:.0f} s after its last "
-                                       f"journal entry (another {wait:.0f} s)")
+    note = ""
+    named = isinstance((entry or {}).get("job_id"), str)
+    if est is not None and not settled and (runner != "gone" or not named) and amt < est.entry.amount:
+        # its runner may still be inside submit, or its job still bill: no clock here can tell, so nothing is freed
+        note = (f"attempt {n} {'names no job' if not named else 'had its runner elsewhere'} ({said}), so a close "
+                f"records at least its estimate: {est.entry.amount}, not the {amt} given")
+        amt = est.entry.amount
     if est is not None and not settled and approver is not None and amt != est.entry.amount:
         who = approver.person(meta, workspace_id)  # the yes first, then the provider: nothing starts unseen between
 
@@ -2126,7 +2155,7 @@ def close_attempt(platform: Any, *, workspace_id: str, run_id: str, attempt: int
     else:
         charged = Decimal("0.00")
     actual_id, amount_s, wrote = None, None, False
-    note = ""
+    seen, mine = len(j.entries), set()  # the journal as read, and what this close writes to it
     if est is not None:
         found = st.actual_of(est.entry.id)
         if found is None:
@@ -2146,10 +2175,11 @@ def close_attempt(platform: Any, *, workspace_id: str, run_id: str, attempt: int
                                             note=f"run {run_id} attempt {n}: the provider says its job "
                                                  f"{(entry or {}).get('job_id')} charged {charged}")
             if short is not None:
-                append(meta, workspace_id, run_id, "shortfall", attempt=n, actual_id=short.id,
-                       amount=str(short.amount), provider_usd=float(charged))
-                note = (f"the provider says its job charged {charged}, more than the {row.amount} settled: the "
-                        f"difference {short.amount} is recorded too ({short.id})")
+                mine.add(append(meta, workspace_id, run_id, "shortfall", attempt=n, actual_id=short.id,
+                                amount=str(short.amount), provider_usd=float(charged))["seq"])
+                note = "; ".join(x for x in (note, f"the provider says its job charged {charged}, more than the "
+                                                   f"{row.amount} settled: the difference {short.amount} is recorded "
+                                                   f"too ({short.id})") if x)
         total = ledger.state().charged(est.entry.id)
         actual_id, amount_s = row.id, str(total)
         if not wrote and row.amount != amt:
@@ -2160,21 +2190,32 @@ def close_attempt(platform: Any, *, workspace_id: str, run_id: str, attempt: int
             return "already journaled" if jj.actual(n) is not None else None
 
         try:
-            append(meta, workspace_id, run_id, "actual", unless=journaled_already, attempt=n, actual_id=row.id,
-                   amount=str(row.amount), provider_usd=None, **({"closed_by": member_id} if wrote else {}))
+            mine.add(append(meta, workspace_id, run_id, "actual", unless=journaled_already, attempt=n,
+                            actual_id=row.id, amount=str(row.amount), provider_usd=None,
+                            **({"closed_by": member_id} if wrote else {}))["seq"])
         except Claimed:
             pass
     end_entry = None
     if ended is None:  # the state the adapter said, if its runner journaled it before it stopped; else failed
-        seen = next((e for e in j.of("outcome") if e.get("attempt") == n), None) or {}
-        state = seen.get("state") if seen.get("state") in ("succeeded", "failed", "cancelled") else "failed"
-        fields = {"unmirrored": str(seen["unmirrored"])[:1000], "lost": seen.get("lost")} \
-            if seen.get("unmirrored") else {}
-        how = f"; the adapter had said it {state} ({seen.get('detail')})" if seen else ""
-        end_entry = _end_attempt(meta, workspace_id, run_id, n, state=state, dropped=False,
-                                 cost_usd=float(amount_s if amount_s is not None else amt), seconds=0.0,
-                                 closed_by=member_id,
-                                 detail=f"closed by hand by {member_id}: {reason} ({said}){how}"[:1000], **fields)
+        said_ = next((e for e in j.of("outcome") if e.get("attempt") == n), None) or {}
+        state = said_.get("state") if said_.get("state") in ("succeeded", "failed", "cancelled") else "failed"
+        fields = {"unmirrored": str(said_["unmirrored"])[:1000], "lost": said_.get("lost")} \
+            if said_.get("unmirrored") else {}
+        how = f"; the adapter had said it {state} ({said_.get('detail')})" if said_ else ""
+
+        def moved(jj: Journal) -> str | None:  # compare and set: the end goes only onto the journal judged above
+            new = [f"{e.get('entry')} (entry {e.get('seq')})" for e in jj.entries[seen:] if e.get("seq") not in mine]
+            return ", ".join(new) or None
+
+        try:
+            end_entry = append(meta, workspace_id, run_id, "attempt_end", unless=moved, attempt=n, state=state,
+                               dropped=False, cost_usd=float(amount_s if amount_s is not None else amt),
+                               seconds=0.0, closed_by=member_id,
+                               detail=f"closed by hand by {member_id}: {reason} ({said}){how}"[:1000], **fields)
+        except Claimed as e:
+            raise JobsRefused("close", f"attempt {n} of run {run_id}: its journal moved while this close ran ({e}), "
+                                       "so the attempt is not ended on what was judged; read it again (rplat jobs "
+                                       f"list) and run the close again{'; ' + note if note else ''}") from None
     return Closed(run_id, n, end_entry, actual_id, amount_s, wrote, _end_closed(meta, workspace_id, run_id, n,
                                                                                member_id, reason), note)
 
@@ -2214,12 +2255,14 @@ def _provider_clear(platform: Any, h: Mapping[str, Any], entry: Mapping[str, Any
             raise JobsRefused("close", f"attempt {n} of run {run_id}: the provider lists {mine} of its job {job_id} "
                                        "still billing; stop it first (rplat jobs sweep --terminate once it is a "
                                        "leftover, or at the provider)")
-        try:  # a job the list does not show may still run: the adapter must say it is over
+        try:  # a job the list does not show may still run: the adapter must say it is over, if it can name it
             st = adapter.status(job_id)
+        except KeyError:  # an adapter opened here cannot name a job another process started: the list is the word
+            st = None
         except Exception as e:  # noqa: BLE001
             raise JobsRefused("close", f"attempt {n} of run {run_id}: the status of its job {job_id} cannot be read "
                                        f"({type(e).__name__}: {e}), so whether it still runs cannot be told") from None
-        if not st.done:
+        if st is not None and not st.done:
             raise JobsRefused("close", f"attempt {n} of run {run_id}: the adapter says its job {job_id} is "
                                        f"{st.state!r}; stop it first (rplat jobs sweep --terminate, or at the "
                                        "provider)")

@@ -192,12 +192,10 @@ def test_a_runner_killed_after_admission_shows_its_estimate_and_a_person_closes_
     assert j.attempt_end(1)["state"] == "failed" and _outstanding(p) == Decimal(est["amount"]), rep.problems
     for again in (rep, jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS)):  # ... and its estimate is said each time
         assert [x for x in again.problems if est["id"] in x and "rplat jobs close" in x], again.problems
-    with pytest.raises(jobs.JobsRefused, match="nothing to settle|needs a person"):
-        jobs.close_attempt(p, workspace_id=WS, run_id=row["run_id"], attempt=1, amount="0", reason="x",
-                           member_id=MEM, adapter=fc, policy=policy())
-    done = jobs.close_attempt(p, workspace_id=WS, run_id=row["run_id"], attempt=1, amount=est["amount"],
+    done = jobs.close_attempt(p, workspace_id=WS, run_id=row["run_id"], attempt=1, amount="0",
                               reason="runner killed before it submitted", member_id=MEM, adapter=fc, policy=policy())
-    assert done.wrote_actual and done.amount == est["amount"] and _outstanding(p) == 0
+    assert done.wrote_actual and done.amount == est["amount"] and _outstanding(p) == 0  # no job named: never below
+    assert "at least its estimate" in done.note
     j = jobs.journal(p.meta, WS, row["run_id"])
     assert j.actual(1)["closed_by"] == MEM and j.end["state"] == "failed"  # the sweep ended the run already
     assert done.run_end is None and jobs.list_runs(p, WS)[0]["attempts"][0]["actual"] == est["amount"]
@@ -224,11 +222,6 @@ def test_an_unknown_submit_is_closed_by_hand_only_once_nothing_could_be_its_mach
     with pytest.raises(jobs.JobsRefused, match="its runner is this process"):
         jobs.close_attempt(p, amount=est["amount"], **args)
     monkeypatch.setattr(jobs, "_runner_state", lambda c: ("unknown", "its runner ran on 'other-host'"))
-    with pytest.raises(jobs.JobsRefused, match="may still be inside submit"):  # Round 1: an empty list proves nothing
-        jobs.close_attempt(p, amount=est["amount"], **args)
-    import time
-
-    args["now"] = time.time() + jobs.SUBMIT_S + jobs.STALE_S + 1
     stray = FakeCloud(root=tmp_path / "books", usd_per_hour=36.0)
     jid = stray.submit(JobSpec(name="stray", command=("sleep", "60"), max_cost_usd=1.0, max_seconds=60))
     try:
@@ -238,9 +231,8 @@ def test_an_unknown_submit_is_closed_by_hand_only_once_nothing_could_be_its_mach
         stray.cancel(jid)
         for x in stray.resources():
             stray.terminate(x.id)
-    with pytest.raises(ApprovalRefused):
-        jobs.close_attempt(p, amount="0.00", approver=NoSignedInMember(), **args)
-    done = jobs.close_attempt(p, amount=est["amount"], **args)
+    done = jobs.close_attempt(p, amount="0.00", approver=NoSignedInMember(), **args)  # Round 2: at its estimate
+    assert done.amount == est["amount"] and "at least its estimate" in done.note
     j = jobs.journal(p.meta, WS, r.run_id)
     assert done.attempt_end["closed_by"] == MEM and j.end["state"] == "failed" and _outstanding(p) == 0
     assert [a["state"] for a in jobs.list_runs(p, WS)[0]["attempts"]] == ["failed"]
@@ -411,16 +403,17 @@ def test_a_person_ends_a_settled_run_whose_runner_was_on_another_host(cli, monke
 # ---------------------------------------------------------------- Grok self-check findings
 
 
-def _orphan_claim(p, rid, *, attempt_entry: bool, est_amount: str = "1.00"):
-    """A paid run on gpu whose runner, on another host, left attempt 1 with no end; its estimate linked to it."""
+def _orphan_claim(p, rid, *, attempt_entry: bool, est_amount: str = "1.00", runner=None, job_id="fc-settled"):
+    """A paid run on gpu whose runner, on another host (or ``runner``), left attempt 1 with no end; its estimate
+    linked to it."""
     import time
 
     est = Ledger(p.meta, WS, policy()).admit(_estimate(est_amount), requested_by=MEM, run=(rid, 1))
     jobs.append(p.meta, WS, rid, "run", target="gpu", adapter="fake_cloud", name="fit", command=["true"],
                 command_digest="d", max_seconds=60.0, max_attempts=1, mirror=False, paid=True, member_id=MEM)
-    jobs.append(p.meta, WS, rid, "claim", attempt=1, runner={"host": "other-host", "pid": 4242})
+    jobs.append(p.meta, WS, rid, "claim", attempt=1, runner=runner or {"host": "other-host", "pid": 4242})
     if attempt_entry:
-        jobs.append(p.meta, WS, rid, "attempt", attempt=1, job_id="fc-settled", estimate_id=est.id,
+        jobs.append(p.meta, WS, rid, "attempt", attempt=1, job_id=job_id, estimate_id=est.id,
                     max_cost_usd=est_amount, max_seconds=60.0, submitted_at=time.time(), started_at=time.time(),
                     resumed_from={})
     return est
@@ -477,33 +470,33 @@ def test_settling_below_the_estimate_reads_its_person_again_in_the_step_that_wri
 
 def test_a_close_below_the_estimate_asks_its_person_before_it_reads_the_provider(tmp_path):
     """The provider was read, then the yes: a machine that started billing in between was missed and the estimate
-    settled at 0.00. The yes comes first now; a stand-in approver that is no member is refused at the write."""
+    settled at 0.00. The yes comes first now; a stand-in approver that is no member is refused at the write. (Round
+    2: only a runner proven gone with its job named can settle below the estimate, so that is the case here.)"""
     import time
 
     from rplat.adapters.compute._paid import Resource
 
     p, rid = home(tmp_path), "job_00000000000000c2"
-    _orphan_claim(p, rid, attempt_entry=False, est_amount="2.00")
+    _orphan_claim(p, rid, attempt_entry=True, est_amount="2.00", runner=dead_runner())
     listed = _Listed()
 
     class YesThenBill:
         def person(self, meta, workspace_id):
             if not listed.rs and not getattr(self, "billed", False):
                 self.billed = True
-                listed.rs.append(Resource(id="i-late", job_id=None, state="running", usd_per_hour=36.0, cost_usd=0.0,
-                                          started_at=time.time()))
+                listed.rs.append(Resource(id="i-late", job_id="fc-settled", state="running", usd_per_hour=36.0,
+                                          cost_usd=0.0, started_at=time.time()))
             return {"member_id": MEM, "subject": "alice", "roles": ["engineer"]}
 
     yes = YesThenBill()
-    later = time.time() + jobs.SUBMIT_S + jobs.STALE_S + 1
     with pytest.raises(jobs.JobsRefused, match="i-late"):
         jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="0.00", reason="nothing listed",
-                           member_id=MEM, approver=yes, adapter=listed, policy=policy(), now=later)
+                           member_id=MEM, approver=yes, adapter=listed, policy=policy())
     assert _outstanding(p) == Decimal("2.00")
     listed.rs.clear()
     with pytest.raises(jobs.JobsRefused, match="settling off the estimate"):  # no signed-in person here
         jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="0.00", reason="nothing listed",
-                           member_id=MEM, approver=yes, adapter=listed, policy=policy(), now=later)
+                           member_id=MEM, approver=yes, adapter=listed, policy=policy())
     assert _outstanding(p) == Decimal("2.00")
 
 
@@ -546,7 +539,7 @@ def test_a_runner_whose_attempt_was_closed_during_its_submit_stops_its_job_and_r
     sc = ClosedMeanwhile(root=fc.root, usd_per_hour=36.0, poll_s=0.01)
     r = run(p, sc, cmd=["sleep", "30"])
     j = jobs.journal(p.meta, WS, r.run_id)
-    assert j.attempts() == [], "no attempt entry under a closed attempt"
+    assert [a.get("closed") for a in j.attempts()] == [True], "its job is journaled under it, marked closed"
     assert all(not x.billing for x in sc.resources()), "its job is torn down"
     charged = sum(x.cost_usd for x in sc.resources())
     rows = ledger_rows(p)
@@ -559,20 +552,21 @@ def test_a_runner_whose_attempt_was_closed_during_its_submit_stops_its_job_and_r
     assert any("charged more than its actual" in w for w in whys)
 
 
-def test_a_claim_on_another_host_with_no_job_named_waits_out_a_submit_before_a_close(tmp_path):
-    """Round 1 blocker 1: another host's runner reads unknown, and an empty provider list let a close at 0.00 go
-    ahead while that runner was still inside submit."""
-    import time
-
+@pytest.mark.parametrize("job_named", [False, True])
+def test_a_close_of_an_attempt_with_no_job_named_or_its_runner_elsewhere_never_frees_money_below_its_estimate(
+        tmp_path, monkeypatch, job_named):
+    """Round 2 blocker 1: the 420 s wait was timed by the other host's journal clock (skewed, or a submit slower
+    than the window), and once past it a close at 0.00 freed the estimate while that runner's job billed. Now no
+    clock gates it: such a close records at least the estimate, even with a person signed in."""
+    monkeypatch.setattr(jobs, "SUBMIT_S", 0.0)  # past any window: the other host's clock ran ahead
+    monkeypatch.setattr(jobs, "STALE_S", 0.0)
     p, rid = home(tmp_path), "job_00000000000000d1"
-    _orphan_claim(p, rid, attempt_entry=False)
-    args = dict(workspace_id=WS, run_id=rid, attempt=1, amount="1.00", reason="nothing listed", member_id=MEM,
-                adapter=_Listed(), policy=policy())
-    with pytest.raises(jobs.JobsRefused, match="may still be inside submit"):
-        jobs.close_attempt(p, **args)
-    assert _outstanding(p) == Decimal("1.00")
-    done = jobs.close_attempt(p, now=time.time() + jobs.SUBMIT_S + jobs.STALE_S + 1, **args)
-    assert done.wrote_actual and _outstanding(p) == 0
+    _orphan_claim(p, rid, attempt_entry=job_named)
+    done = jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="0.00", reason="nothing listed",
+                              member_id=MEM, approver=_alice(p), adapter=_Listed(), policy=policy())
+    s = Ledger(p.meta, WS, policy()).summary()
+    assert done.amount == "1.00" and s["actuals"] == "1.00" and "at least its estimate" in done.note, (done, s)
+    assert done.attempt_end["cost_usd"] == 1.0
 
 
 def test_a_close_is_refused_while_the_runner_runs_here_even_after_its_attempt_ended(tmp_path):
@@ -600,9 +594,10 @@ def test_a_close_is_refused_while_the_runner_runs_here_even_after_its_attempt_en
 def test_a_close_records_at_least_what_the_provider_says_the_job_charged(tmp_path, given, charge, total):
     """Round 1 blocker 2 and Grok: the provider's list (read by the close) priced the stopped job above the amount
     given (0.09 against 0.05; a clamp cents up past the estimate; a leak far past it) and the close recorded the
-    amount, which then stuck. It records max(amount, the charge whole cents up), the excess as a shortfall."""
+    amount, which then stuck. It records max(amount, the charge whole cents up), the excess as a shortfall. (Its
+    runner is proven gone: one elsewhere never settles below the estimate, round 2.)"""
     p, rid = home(tmp_path), "job_00000000000000d3"
-    _orphan_claim(p, rid, attempt_entry=True)
+    _orphan_claim(p, rid, attempt_entry=True, runner=dead_runner())
     done = jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, reason="from the bill", member_id=MEM,
                               approver=_alice(p), adapter=_Listed([_priced("fc-settled", charge)]), policy=policy(),
                               amount=given)
@@ -672,14 +667,11 @@ def test_rplat_ledger_settle_with_a_bad_amount_is_refused_not_a_traceback(cli):
 def test_a_close_of_an_estimate_already_settled_says_its_amount_is_not_used_and_journals_the_ledger_figure(tmp_path):
     """Round 1 item 5: the given amount was ignored without a word, and the attempt end said that amount, not the
     ledger's."""
-    import time
-
     p, rid = home(tmp_path), "job_00000000000000d5"
     est = _orphan_claim(p, rid, attempt_entry=True)
     Ledger(p.meta, WS, policy()).settle(est.id, "1.00", reason="first", member_id=MEM, run=(rid, 1))
     done = jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="0.30", reason="second",
-                              member_id=MEM, adapter=_Listed(), policy=policy(),
-                              now=time.time() + jobs.SUBMIT_S + jobs.STALE_S + 1)
+                              member_id=MEM, adapter=_Listed(), policy=policy())
     assert "already settled at 1.00" in done.note and "0.30 given is not used" in done.note
     assert done.attempt_end["cost_usd"] == 1.0 and done.amount == "1.00"
 
@@ -713,3 +705,114 @@ def test_an_interrupted_runner_whose_cancel_is_not_confirmed_writes_no_end(tmp_p
     finally:
         for r in FakeCloud.resources(sc):
             FakeCloud.terminate(sc, r.id)
+
+
+# ---------------------------------------------------------------- PR 112 round 2 (live lane)
+
+
+def test_a_job_started_under_a_closed_attempt_that_will_not_stop_is_journaled_so_a_sweep_stops_and_charges_it(
+        tmp_path):
+    """Round 2 blocker 2: the runner cancelled a job that ignored the cancel, its teardown found it billing and
+    stopped there, and no attempt named the job: a sweep terminated it as an unnamed leftover and never charged it,
+    so the ledger kept the 0.00 close below what the provider billed (and jobs list said job None)."""
+    p, fc = home(tmp_path), cloud(tmp_path)
+    yes = _alice(p)
+
+    class Deaf(FakeCloud):
+        deaf = True
+
+        def submit_resumable(self, job, resume_from):
+            jid = super().submit_resumable(job, resume_from)
+            (j,) = jobs.journals(p.meta, WS)  # a close at 0.00, as jobs close writes it, while the submit ran
+            led = Ledger(p.meta, WS, policy())
+            est = led.state().rows[-1]
+            row = led.settle(est.entry.id, "0.00", reason="closed while submitting", member_id=MEM, approver=yes,
+                             run=(j.run_id, 1))
+            jobs.append(p.meta, WS, j.run_id, "actual", attempt=1, actual_id=row.id, amount="0.00",
+                        provider_usd=None, closed_by=MEM)
+            jobs._end_attempt(p.meta, WS, j.run_id, 1, state="failed", dropped=False, cost_usd=0.0, seconds=0.0,
+                              closed_by=MEM, detail="closed by hand")
+            return jid
+
+        def cancel(self, job_id):
+            return self.status(job_id) if self.deaf else super().cancel(job_id)
+
+        def terminate(self, resource_id):
+            if not self.deaf:
+                super().terminate(resource_id)
+
+    sc = Deaf(root=fc.root, usd_per_hour=36.0, poll_s=0.01)
+    try:
+        r = run(p, sc, cmd=["sleep", "30"], teardown_s=0.2)
+        (a,) = jobs.journal(p.meta, WS, r.run_id).attempts()
+        assert a.get("closed") and a["job_id"] in {x.job_id for x in sc.resources() if x.billing}
+        assert jobs.list_runs(p, WS)[0]["attempts"][0]["job_id"] == a["job_id"]
+        sc.deaf = False
+        rep = jobs.sweep(p, "gpu", adapter=sc, workspace_id=WS, terminate=True, teardown_s=5.0)
+        assert [x["run_id"] for x in rep.leftovers] == [r.run_id] and rep.terminated, rep
+        assert all(not x.billing for x in sc.resources())
+        charged = jobs.cents_up(sum(x.cost_usd for x in sc.resources()))
+        s = Ledger(p.meta, WS, policy()).summary()
+        assert charged > 0 and Decimal(s["actuals"]) == charged and s["outstanding"] == "0.00", (charged, s)
+        assert jobs.list_runs(p, WS)[0]["spent"] == str(charged)
+        jobs.sweep(p, "gpu", adapter=sc, workspace_id=WS)  # once only
+        assert Decimal(Ledger(p.meta, WS, policy()).summary()["actuals"]) == charged
+    finally:
+        sc.deaf = False
+        for jid in list(sc._jobs):
+            with contextlib.suppress(Exception):
+                sc.cancel(jid)
+        for x in sc.resources():
+            sc.terminate(x.id)
+
+
+def test_a_close_refuses_to_end_an_attempt_whose_journal_moved_while_it_ran(tmp_path, monkeypatch):
+    """Round 2 blocker 3: the close read the journal once and ended the attempt if it had no end yet, so a job the
+    runner journaled meanwhile (its submit returned) was ended unseen. The end goes only onto the journal as read."""
+    monkeypatch.setattr(jobs, "SUBMIT_S", 0.0)  # no window (round 2 dropped it): the race itself is what is shown
+    monkeypatch.setattr(jobs, "STALE_S", 0.0)
+    p, rid = home(tmp_path), "job_00000000000000e1"
+    _orphan_claim(p, rid, attempt_entry=False)
+    est = Ledger(p.meta, WS, policy()).state().rows[0].entry
+
+    class Meanwhile(_Listed):
+        def resources(self):  # the runner elsewhere journals its job while the close reads the provider
+            if not jobs.journal(p.meta, WS, rid).attempts():
+                jobs.append(p.meta, WS, rid, "attempt", attempt=1, job_id="fc-late", estimate_id=est.id,
+                            max_cost_usd="1.00", max_seconds=60.0, started_at=0.0, resumed_from={})
+            return super().resources()
+
+    with pytest.raises(jobs.JobsRefused, match=r"journal moved.*attempt \(entry 2\)"):
+        jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="1.00", reason="nothing listed",
+                           member_id=MEM, adapter=Meanwhile(), policy=policy())
+    j = jobs.journal(p.meta, WS, rid)
+    assert j.attempt_end(1) is None and j.end is None
+    done = jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="1.00", reason="again",
+                              member_id=MEM, adapter=_Listed(), policy=policy())  # judged again, with fc-late seen
+    assert done.attempt_end["closed_by"] == MEM and _outstanding(p) == 0
+
+
+def test_a_close_with_a_fresh_adapter_falls_back_to_the_providers_list_for_a_job_it_cannot_name(tmp_path):
+    """Round 2 item 4: jobs close opens its own adapter, which cannot name a job another process started (status
+    raises KeyError), so every close of a named job was refused forever. It now goes by the provider's list: refused
+    only while that lists the job billing."""
+    p, fc = home(tmp_path), cloud(tmp_path)
+    jid = fc.submit(JobSpec(name="other", command=("sleep", "60"), max_cost_usd=1.0, max_seconds=60))
+    try:
+        rid = "job_00000000000000e2"
+        _orphan_claim(p, rid, attempt_entry=True, job_id=jid)
+        args = dict(workspace_id=WS, run_id=rid, attempt=1, amount="1.00", reason="host died", member_id=MEM,
+                    policy=policy())
+        with pytest.raises(jobs.JobsRefused, match="still billing"):
+            jobs.close_attempt(p, adapter=FakeCloud(root=fc.root, usd_per_hour=36.0), **args)
+        fc.cancel(jid)
+        fresh = FakeCloud(root=fc.root, usd_per_hour=36.0)  # as the CLI opens it: knows the books, not the job
+        with pytest.raises(KeyError):
+            fresh.status(jid)
+        done = jobs.close_attempt(p, adapter=fresh, **args)
+        assert done.wrote_actual and _outstanding(p) == 0
+    finally:
+        with contextlib.suppress(Exception):
+            fc.cancel(jid)
+        for x in fc.resources():
+            fc.terminate(x.id)
