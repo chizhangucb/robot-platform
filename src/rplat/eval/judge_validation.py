@@ -26,6 +26,15 @@ Data shape:
   ever validated on: every session of every validation of it, the stored report's, the earlier ones it carries
   (``earlier_session_ids``) and every ``judge_validation`` event's. Validation refuses, the other way round
   (``record``), sessions holding trials or episode outcomes this judge already scored.
+- Separation holds per judge, not per judge record (C09 round 2). Two judge records are the same judge when they name
+  the same adapter, kind and config (``judge_digest``; the record id, name and adapter code version do not matter): a
+  judge recreated with the same settings, or one whose config was once the same, inherits every session the others
+  were validated on and every session they scored (``same_judge``). A record's own history always counts, whatever
+  its config was then.
+- A judge's verdict on an episode is recorded with ``record_verdict``: a ``judge_verdict`` event in the meta store
+  (bound to the judge's config and adapter code digests at that time), then the outcome and ``judge_id`` labels in
+  the index at one time. ``rplat.eval.provenance`` reads them back: a verdict counts only as the judge it names, and
+  only while that judge still has the config and adapter code that made it.
 """
 from __future__ import annotations
 
@@ -40,7 +49,8 @@ from typing import Any
 __all__ = ["REFERENCE_KINDS", "REFERENCE_ONLY_FACTS", "EVENT", "MIN_AGREEMENT_FLOOR", "LEVEL_FLOOR",
            "ValidationRefused", "Item", "ValidationReport", "JudgeStanding", "adapter_for", "judge_digest",
            "adapter_digest", "evidence_from_index", "measure", "validate", "record", "standing",
-           "sessions_scored_by", "validation_sessions", "parse_evidence", "truth_facts"]
+           "sessions_scored_by", "validation_sessions", "validation_sessions_by", "parse_evidence", "truth_facts",
+           "same_judge", "record_verdict"]
 
 REFERENCE_KINDS = frozenset({"ground_truth", "person"})
 #: facts only a reference may read: a person's label and the station's own verdict
@@ -387,22 +397,110 @@ def sessions_scored_by(meta: Any, idx: Any, judge_id: str) -> dict[str, list[str
     return out
 
 
-def validation_sessions(meta: Any, rec: Any) -> frozenset[str]:
-    """Every session judge ``rec`` was ever validated on, passed or not: its stored report's, the earlier ones the
-    report carries and every ``judge_validation`` event's for it. A session read only adds: never fewer."""
-    from rplat.schema import Event
+def _loose(text: Any) -> dict[str, Any]:
+    """The JSON a ``validation_evidence`` holds, whether or not its digest matches: for reading sessions only, where a
+    tampered report may only add sessions, never remove them."""
+    if not isinstance(text, str) or not text.startswith("{"):
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
+
+def _sessions_of(data: Mapping[str, Any]) -> set[str]:
     out: set[str] = set()
-    data = parse_evidence(rec.validation_evidence)
-    if data is not None:
-        out.update(data.get("session_ids") or ())
-        out.update(data.get("earlier_session_ids") or ())
+    for key in ("session_ids", "earlier_session_ids"):
+        got = data.get(key)
+        if isinstance(got, (list, tuple)):
+            out.update(s for s in got if isinstance(s, str) and s)
+    return out
+
+
+def same_judge(meta: Any, rec: Any) -> frozenset[str]:
+    """The ids of every judge record that is the same judge as ``rec``: itself, every record whose adapter, kind
+    and config are the same now (``judge_digest``), and every record whose stored report or ``judge_validation`` event
+    was made with that config. Read from every workspace: a judge is the same wherever it is stored."""
+    from rplat.schema import Event, Judge
+
+    me = judge_digest(rec)
+    out = {rec.id}
+    for j in meta.all(Judge):
+        if judge_digest(j) == me or _loose(j.validation_evidence).get("config_digest") == me:
+            out.add(j.id)
     for e in meta.find(Event, type=EVENT):
         d = e.data if isinstance(e.data, Mapping) else {}
-        if d.get("judge_id") == rec.id:
-            out.update(s for s in (d.get("session_ids") or ()) if isinstance(s, str))
-            out.update(s for s in (d.get("earlier_session_ids") or ()) if isinstance(s, str))
+        if d.get("config_digest") == me and isinstance(d.get("judge_id"), str):
+            out.add(d["judge_id"])
     return frozenset(out)
+
+
+def validation_sessions_by(meta: Any, rec: Any) -> dict[str, frozenset[str]]:
+    """Session id -> the judges (``rec`` or the same judge, ``same_judge``) validated on it, passed or not: each
+    one's stored report, the earlier sessions it carries and every ``judge_validation`` event of it or made with
+    ``rec``'s config. A session read only adds: never fewer (a report whose digest does not match still adds its
+    sessions)."""
+    from rplat.schema import Event, Judge
+
+    me, ids = judge_digest(rec), same_judge(meta, rec)
+    out: dict[str, set[str]] = {}
+
+    def add(sessions: set[str], jid: str) -> None:
+        for sid in sessions:
+            out.setdefault(sid, set()).add(jid)
+
+    for jid in sorted(ids):
+        j = rec if jid == rec.id else meta.try_get(Judge, jid)
+        if j is not None:
+            add(_sessions_of(_loose(j.validation_evidence)), jid)
+    for e in meta.find(Event, type=EVENT):
+        d = e.data if isinstance(e.data, Mapping) else {}
+        jid = d.get("judge_id")
+        if isinstance(jid, str) and (jid in ids or d.get("config_digest") == me):
+            add(_sessions_of(d), jid)
+    return {k: frozenset(v) for k, v in out.items()}
+
+
+def validation_sessions(meta: Any, rec: Any) -> frozenset[str]:
+    """Every session judge ``rec``, or any record that is the same judge, was ever validated on
+    (``validation_sessions_by``)."""
+    return frozenset(validation_sessions_by(meta, rec))
+
+
+def record_verdict(meta: Any, idx: Any, rec: Any, episode_id: str, outcome: str, *,
+                   time_ns: int | None = None) -> Any:
+    """Record judge ``rec``'s verdict ``outcome`` on episode ``episode_id``: first a ``judge_verdict`` event in the
+    meta store, bound to the judge's config and adapter code digests now, then the outcome and ``judge_id`` labels in
+    the index at the same time, under its lock. A reader trusts a judge's label only with this record behind it
+    (``rplat.eval.provenance``); an event whose labels did not land is never read. Recording counts nothing: whether
+    the verdict counts is the judge's standing when a comparison asks. Refused (``ValidationRefused``) for an
+    outcome other than success or failure, a judge that does not build, or an episode in another workspace."""
+    import time
+
+    from rplat.eval.provenance import VERDICT_EVENT, verdict_event_id
+    from rplat.schema import Event
+
+    if outcome not in ("success", "failure"):
+        raise ValidationRefused(f"a verdict is success or failure, not {outcome!r}")
+    judge = adapter_for(rec)
+    digests = {"config_digest": judge_digest(rec), "adapter_digest": adapter_digest(type(judge))}
+    with idx.locked():
+        try:
+            ep = idx.episode(episode_id)
+        except KeyError:
+            raise ValidationRefused(f"no episode {episode_id} in the index") from None
+        if ep.workspace_id != rec.workspace_id:
+            raise ValidationRefused(f"episode {episode_id} is in workspace {ep.workspace_id}, judge {rec.id} in "
+                                    f"{rec.workspace_id}")
+        t = time.time_ns() if time_ns is None else int(time_ns)
+        ev = meta.put(Event(id=verdict_event_id(episode_id, outcome, rec.id, t), workspace_id=rec.workspace_id,
+                            type=VERDICT_EVENT, episode_id=episode_id,
+                            data={"judge_id": rec.id, "episode_id": episode_id, "outcome": outcome, "time_ns": t,
+                                  **digests}))
+        idx.add_label(episode_id, "outcome", outcome, time_ns=t)
+        idx.add_label(episode_id, "judge_id", rec.id, time_ns=t)
+    return ev
 
 
 def record(meta: Any, rec_version: tuple[Any, int | None], report: ValidationReport, *,
@@ -428,11 +526,17 @@ def record(meta: Any, rec_version: tuple[Any, int | None], report: ValidationRep
         raise ValidationRefused(f"judge {rec.id} is not the judge the report measured (its config differs)")
     if index is None:
         raise ValidationRefused("no index to show the validation sessions hold nothing this judge scored")
-    scored = sessions_scored_by(meta, index, rec.id)
+    scored: dict[str, dict[str, list[str]]] = {}  # session -> judge -> what it scored there
+    for jid in sorted(same_judge(meta, rec)):
+        for sid, got in sessions_scored_by(meta, index, jid).items():
+            scored.setdefault(sid, {})[jid] = got
     clash = [s for s in report.session_ids if s in scored]
     if clash:
+        by = scored[clash[0]]
+        jid = rec.id if rec.id in by else sorted(by)[0]
+        same = "" if jid == rec.id else f" (judge {jid}, the same judge as {rec.id}: adapter {rec.adapter}, same config)"
         raise ValidationRefused(f"validation and scoring must use separate sessions: session {clash[0]} holds "
-                                f"trials or outcomes judge {rec.id} scored ({', '.join(scored[clash[0]][:3])})")
+                                f"trials or outcomes judge {jid} scored{same} ({', '.join(by[jid][:3])})")
     earlier = sorted(validation_sessions(meta, rec) - set(report.session_ids))
     body = {**report.to_dict(), "earlier_session_ids": earlier}
     data = {**body, "digest": _digest(body)}
@@ -562,7 +666,8 @@ def standing(meta: Any, idx: Any, judge_id: str, trials: Iterable[Any] = ()) -> 
             return _no(judge_id, f"the code of reference {ref} changed since judge {judge_id} was validated")
     except (ValidationRefused, KeyError) as e:
         return _no(judge_id, f"judge {judge_id}'s validation cannot be checked: {e}")
-    vsess = validation_sessions(meta, rec)
+    by_sess = validation_sessions_by(meta, rec)
+    vsess = frozenset(by_sess)
     clash: dict[str, list[int]] = {}
     for t in trials:
         if t.success is None:
@@ -582,8 +687,11 @@ def standing(meta: Any, idx: Any, judge_id: str, trials: Iterable[Any] = ()) -> 
             clash.setdefault(sid, []).append(t.index)
     if clash:
         sid, idxs = sorted(clash.items())[0]
-        return _no(judge_id, f"validation and scoring must use separate sessions: session {sid} validated judge "
-                             f"{judge_id} and holds scored trials {idxs[:5]}")
+        others = sorted(by_sess[sid] - {judge_id})
+        who = f"judge {judge_id}" if not others else \
+            f"judge {', '.join(others)}, the same judge as {judge_id} (adapter {rec.adapter}, same config),"
+        return _no(judge_id, f"validation and scoring must use separate sessions: session {sid} validated {who} "
+                             f"and holds trials {idxs[:5]} judge {judge_id} scored")
     ma, level = float(data["min_agreement"]), float(data["level"])
     return JudgeStanding(judge_id, True, f"validated at agreement {ma:g}, level {level:g} (report sha256:{eid})",
                          "validated", data["digest"], vsess, ids, ma, level)

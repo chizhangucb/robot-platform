@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import pytest
-from _helpers.judge_kit import write_session
+from _helpers.judge_kit import plan_session, record_verdicts, write_session
 
 from rplat.data.index import Index
 from rplat.eval import judge_validation as jv
@@ -56,6 +56,7 @@ def scored(plat, idx, judge_id, n_pairs=4, ep_ids=()):
                   station_id=s.station_id, initial_condition=s.initial_condition, success=(s.contender == b),
                   judge_id=judge_id, episode_id=eps[s.index] if s.index < len(eps) else None)
         trials.append(plat.meta.put(t))
+    record_verdicts(plat, idx, judge_id, trials)  # the judge's verdicts, recorded in the index (C09 round 2)
     return plan, trials, a, b
 
 
@@ -333,14 +334,20 @@ def test_compare_checks_every_judge_a_trial_names_not_only_the_plans(plat, idx):
     bare = plat.meta.put(build_plan(workspace_id=WS, task_id=new_id("task"), task_version=1, station_id=new_id("sta"),
                                     initial_conditions=[InitialCondition(seed=i) for i in range(4)],
                                     checkpoint_ids=[a2, b2]))
-    mixed = [plat.meta.put(Trial(workspace_id=WS, plan_id=bare.id, index=s.index, checkpoint_id=s.checkpoint_id,
-                                 station_id=s.station_id, initial_condition=s.initial_condition,
-                                 success=s.contender == b2, judge_id=rule.id if s.index == 3 else None))
-             for s in bare.trials]
+
+    def trials_on(eps, judge_of):
+        return [plat.meta.put(Trial(workspace_id=WS, plan_id=bare.id, index=s.index, checkpoint_id=s.checkpoint_id,
+                                    station_id=s.station_id, initial_condition=s.initial_condition,
+                                    success=s.contender == b2, judge_id=judge_of(s), episode_id=eps[s.index]))
+                for s in bare.trials]
+
+    _, eps = plan_session(plat, bare, lambda s: s.contender == b2)
+    mixed = trials_on(eps, lambda s: rule.id if s.index == 3 else None)
+    record_verdicts(plat, idx, rule.id, mixed[3:])
     with pytest.raises(ResultError, match=f"judge {rule.id} does not count: .*not validated"):
         compare(bare, mixed, a2, b2, meta=plat.meta, index=idx)
-    sim = [t.model_copy(update={"judge_id": None}) for t in mixed]
-    r = compare(bare, sim, a2, b2, meta=plat.meta, index=idx)
+    _, eps2 = plan_session(plat, bare, lambda s: s.contender == b2)
+    r = compare(bare, trials_on(eps2, lambda s: None), a2, b2, meta=plat.meta, index=idx)
     assert r.pairs.n == 4 and r.judges == () and "the simulator's own outcome" in r.judging[0]
 
 

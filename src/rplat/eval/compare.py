@@ -3,9 +3,10 @@
 ``compare`` takes the plan and the trials that ran under it. Before it counts anything it checks every trial
 against the plan's spec (same plan, same contender, station and initial condition at that index, the plan's judge),
 and refuses a result that breaks it. A judge's verdicts count only after validation (C09): every judge that scored a
-trial (the plan's, or a trial's own ``judge_id``) must count for those trials (``judge_validation.standing``, read
-from ``meta`` and ``index``), or the result is refused naming it. A trial with no judge holds the simulator's own
-outcome and counts as it is; the result says so. ``validate_comparison`` checks a stored comparison the same way:
+trial must count for those trials (``judge_validation.standing``, read from ``meta`` and ``index``), or the result
+is refused naming it. Who scored a trial is read from the record of its outcome (``check_judges``,
+``rplat.eval.provenance``), not from what the trial says. The simulator's own recorded outcome counts as it is; the
+result says so. ``validate_comparison`` checks a stored comparison the same way:
 its sides against its plan, its judge's standing, and its numbers against the trials.
 """
 from __future__ import annotations
@@ -18,7 +19,7 @@ from rplat.eval import sequential, stats
 from rplat.schema import Comparison, Event, Trial, TrialPlan
 
 __all__ = ["compare", "validate_comparison", "save_comparison", "settings_of", "check_judges", "CompareResult",
-           "ResultError"]
+           "ResultError", "comparison_standing"]
 
 SETTINGS_EVENT = "comparison_settings"
 
@@ -76,17 +77,80 @@ def _decide_fixed(pairs: stats.Pairs, lo: float, hi: float) -> str:
 
 
 def check_judges(plan: TrialPlan, trials: Sequence[Trial], meta, index) -> tuple[tuple, tuple[str, ...]]:
-    """A judge's verdicts count only once validated (C09). Every judge that scored a trial here (the plan's judge,
-    and each judged trial's own ``judge_id``) must count for the trials it scored, by its standing read from ``meta``
-    and ``index``; else ``ResultError`` naming the judge and why. Returns (standings, lines saying who scored)."""
+    """A judge's verdicts count only once validated (C09), on every path. Who scored a trial is decided from the
+    record of its outcome, never from what the trial says (C09 round 2): for a trial that names an episode, the
+    index's record (``rplat.eval.provenance.outcome_sources``): the trial's outcome must be the one recorded, and
+
+    - a judge's recorded verdict needs that judge's standing, whatever the trial names (a trial naming another judge,
+      or the plan's, is refused: the judge's identity would change);
+    - a person's label counts only through a person judge the trial names;
+    - the simulator's own record counts as it is, or through a ground truth judge the trial names;
+    - anything else (not in the index, no recorded outcome, an ambiguous or unbacked record) is refused, by name.
+
+    A judged trial that names no episode has no record to read: one that names a judge stands on that judge (only a
+    reference counts without an episode, ``standing``); one that names no judge is refused. Every judge found, and the
+    plan's, must count for the trials it scored by its standing read from ``meta`` and ``index``, else
+    ``ResultError`` naming the judge and why. Returns (standings, lines saying who scored)."""
     from rplat.eval.judge_validation import standing
+    from rplat.eval.provenance import outcome_sources
+    from rplat.schema import Judge
 
     judged = [t for t in trials if t.success is not None]
-    names = ({plan.judge_id} if plan.judge_id is not None else set()) | {t.judge_id for t in judged if t.judge_id}
+    linked = [t for t in judged if t.episode_id is not None]
+    if linked and index is None:
+        raise ResultError(f"trials {[t.index for t in linked][:5]} of plan {plan.id} name episodes, and no index was "
+                          "given to read who recorded their outcomes: a verdict counts only from its record")
+    if linked and meta is None:
+        raise ResultError(f"trials {[t.index for t in linked][:5]} of plan {plan.id} name episodes, and no meta store "
+                          "was given to read their judges' verdict records and standing")
+    sources = outcome_sources(index, meta, [t.episode_id for t in linked]) if linked else {}
+
+    def kind_of(jid: str) -> str | None:
+        rec = meta.try_get(Judge, jid) if meta is not None else None
+        return None if rec is None else rec.kind
+
+    by_judge: dict[str, list[Trial]] = {plan.judge_id: []} if plan.judge_id is not None else {}
+    own: list[int] = []
+    for t in judged:
+        said = "success" if t.success else "failure"
+        if t.episode_id is None:
+            if t.judge_id is None:
+                raise ResultError(f"trial {t.index} names no judge and no episode: its outcome has no record, and "
+                                  "only the simulator's own recorded outcome counts without a judge")
+            by_judge.setdefault(t.judge_id, []).append(t)
+            continue
+        src = sources[t.episode_id]
+        if src.kind == "none":
+            raise ResultError(f"trial {t.index}: {src.problem}")
+        if src.workspace_id != t.workspace_id:
+            raise ResultError(f"trial {t.index}'s episode {t.episode_id} is in workspace {src.workspace_id}, the "
+                              f"trial in {t.workspace_id}")
+        if src.outcome != said:
+            raise ResultError(f"trial {t.index} says {said}, but episode {t.episode_id}'s recorded outcome is "
+                              f"{src.outcome} ({src.text()}): the trial's outcome has no record")
+        if src.kind == "judge":
+            if t.judge_id not in (None, src.who):
+                raise ResultError(f"trial {t.index} names judge {t.judge_id}, but episode {t.episode_id}'s outcome "
+                                  f"was recorded by judge {src.who}")
+            by_judge.setdefault(src.who, []).append(t)
+        elif src.kind == "person":
+            if t.judge_id is None or kind_of(t.judge_id) != "person":
+                named = "no judge" if t.judge_id is None else f"judge {t.judge_id}, not a person judge"
+                raise ResultError(f"trial {t.index}: episode {t.episode_id}'s outcome is person {src.who}'s label, "
+                                  f"and the trial names {named} to count it")
+            by_judge.setdefault(t.judge_id, []).append(t)
+        elif t.judge_id is None:
+            own.append(t.index)
+        elif kind_of(t.judge_id) == "ground_truth":
+            by_judge.setdefault(t.judge_id, []).append(t)
+        else:
+            raise ResultError(f"trial {t.index} names judge {t.judge_id}, but episode {t.episode_id}'s recorded "
+                              f"outcome is the simulator's own: no verdict of judge {t.judge_id} is recorded "
+                              "(record_verdict)")
     lines: list[str] = []
     out = []
-    for jid in sorted(names):
-        mine = [t for t in judged if t.judge_id == jid]
+    for jid in sorted(by_judge):
+        mine = by_judge[jid]
         if meta is None:
             raise ResultError(f"judge {jid} scored trials {[t.index for t in mine][:5]} of plan {plan.id}: its "
                               "verdicts count only after validation, and no meta store was given to read its "
@@ -96,9 +160,9 @@ def check_judges(plan: TrialPlan, trials: Sequence[Trial], meta, index) -> tuple
             raise ResultError(f"judge {jid} does not count: {st.reason}")
         out.append(st)
         lines.append(f"judge {jid}: {st.reason}")
-    bare = sorted(t.index for t in judged if t.judge_id is None)
-    if bare:
-        lines.append(f"{len(bare)} judged trial(s) name no judge: the simulator's own outcome, counted as it is")
+    if own:
+        lines.append(f"{len(own)} judged trial(s) name no judge: the simulator's own outcome as the index records it, "
+                     "counted as it is")
     return tuple(out), tuple(lines)
 
 
@@ -215,22 +279,28 @@ def settings_of(meta, comparison_id: str) -> dict:
 
 def validate_comparison(comparison: Comparison, plan: TrialPlan, trials: Sequence[Trial] | None = None, *,
                         tol: float = 1e-9, discordance: float = sequential.DEFAULT_DISCORDANCE,
-                        beta: float = sequential.DEFAULT_BETA, meta=None, index=None) -> None:
+                        beta: float = sequential.DEFAULT_BETA, meta=None, index=None) -> CompareResult | None:
     """Refuse a comparison that does not fit its plan: wrong plan, the same id on both sides, a side the plan does
-    not run, a plan judge that does not count now (read from ``meta`` and ``index``, as ``compare`` does). With
-    ``trials``, also recompute it (every judge that scored them must still count) and refuse numbers that differ.
-    Recomputing needs the settings the comparison was made with: pass what ``settings_of`` gives (or what you passed
-    to ``compare``)."""
+    not run, a judge that does not count now (read from ``meta`` and ``index``, as ``compare`` does). With
+    ``trials``, also recompute it (every judge that scored them must still count) and refuse numbers that differ;
+    returns the recomputed result. Without ``trials`` the plan's stored trials are read from ``meta`` and every judge
+    that scored them is checked (no store: refused, who judged cannot be checked). Recomputing needs the settings the
+    comparison was made with: pass what ``settings_of`` gives (or what you passed to ``compare``)."""
     if comparison.plan_id != plan.id:
         raise ResultError(f"comparison {comparison.id} is for plan {comparison.plan_id}, not {plan.id}")
     if comparison.workspace_id != plan.workspace_id:
         raise ResultError(f"comparison {comparison.id} is in another workspace than plan {plan.id}")
     _plan.check_spec(plan, comparison.baseline_id, comparison.candidate_id)
     if trials is None:
-        check_judges(plan, (), meta, index)
-        return
-    again = compare(plan, trials, comparison.baseline_id, comparison.candidate_id, twin_id=comparison.twin_id,
-                    discordance=discordance, beta=beta, meta=meta, index=index).comparison
+        if meta is None:
+            raise ResultError(f"comparison {comparison.id}: no trials were given and no store to read them from: who "
+                              "judged them cannot be checked")
+        stored = [t for t in meta.find(Trial, plan_id=plan.id) if t.workspace_id == plan.workspace_id]
+        check_judges(plan, list(_check_results(plan, stored).values()), meta, index)
+        return None
+    result = compare(plan, trials, comparison.baseline_id, comparison.candidate_id, twin_id=comparison.twin_id,
+                     discordance=discordance, beta=beta, meta=meta, index=index)
+    again = result.comparison
     for name in ("n_baseline", "n_candidate", "decision", "exploratory", "excluded_trial_ids"):
         if getattr(again, name) != getattr(comparison, name):
             raise ResultError(f"comparison {comparison.id}: {name} is {getattr(comparison, name)!r}, "
@@ -240,3 +310,22 @@ def validate_comparison(comparison: Comparison, plan: TrialPlan, trials: Sequenc
             raise ResultError(f"comparison {comparison.id}: {name} does not match the trials")
     if any(abs(x - y) > tol for x, y in zip(again.ci_diff, comparison.ci_diff)):
         raise ResultError(f"comparison {comparison.id}: ci_diff does not match the trials")
+    return result
+
+
+def comparison_standing(meta, index, comparison: Comparison) -> dict:
+    """Whether a stored comparison's decision stands now, for a screen to show next to it: its plan and stored
+    trials still recompute it (``validate_comparison`` with the settings it was saved with), and every judge that
+    scored them counts now. ``{"counts": bool, "reason": str, "judging": [...]}``; never raises for a comparison
+    that does not stand: the reason says why."""
+    plan = meta.try_get(TrialPlan, comparison.plan_id)
+    if plan is None or plan.workspace_id != comparison.workspace_id:
+        return {"counts": False, "reason": f"its plan {comparison.plan_id} is not stored", "judging": []}
+    trials = [t for t in meta.find(Trial, plan_id=plan.id) if t.workspace_id == comparison.workspace_id]
+    try:
+        r = validate_comparison(comparison, plan, trials, **settings_of(meta, comparison.id), meta=meta,
+                                index=index)
+    except ValueError as e:  # ResultError is one
+        return {"counts": False, "reason": str(e), "judging": []}
+    judging = list(r.judging) if r is not None else []
+    return {"counts": True, "reason": "; ".join(judging) or "no judged trial", "judging": judging}

@@ -1,5 +1,9 @@
 """Compare: every stored comparison, and one comparison with its interval, its plan and its trials pair by pair, as
 A08 saved them (``rplat.eval.compare.save_comparison``). Needs ``data:read``.
+
+Next to each stored decision is its standing now (C09 round 2): whether it still recomputes from its plan and trials
+and every judge that scored them counts (``rplat.eval.compare.comparison_standing``), or the reason it lost standing.
+A stored decision is never shown as if it stood without that check.
 """
 from __future__ import annotations
 
@@ -30,11 +34,30 @@ def _summary(c: Any, stations: dict[str, str] | None = None) -> dict[str, Any]:
             "bar": {"low": _pos(lo), "width": round(_pos(hi) - _pos(lo), 2), "point": _pos(diff), "zero": 50.0}}
 
 
+def _index(request: Request) -> Any:
+    from rplat.data.index import Index
+
+    return Index(request.app.state.platform.home / "index")
+
+
+def _standing(st: Any, idx: Any, c: Any) -> dict[str, Any]:
+    """The comparison's standing now: ``{"counts", "reason", "judging"}``. A check that fails in an unexpected way
+    is shown as no standing, with the reason, never as standing."""
+    from rplat.eval.compare import comparison_standing
+
+    try:
+        return comparison_standing(st, idx, c)
+    except Exception as e:  # noqa: BLE001 (shown as lost standing, named, never as a decision that stands)
+        return {"counts": False, "reason": f"its standing could not be checked: {type(e).__name__}: {e}",
+                "judging": []}
+
+
 def comparison_list(request: Request, p: Principal) -> list[dict[str, Any]]:
     from rplat.schema import Comparison
 
-    st = store(request, p)
-    return [_summary(c) for c in sorted(st.find(Comparison), key=lambda c: c.created_at, reverse=True)]
+    st, idx = store(request, p), _index(request)
+    return [{**_summary(c), "standing": _standing(st, idx, c)}
+            for c in sorted(st.find(Comparison), key=lambda c: c.created_at, reverse=True)]
 
 
 def comparison_view(request: Request, p: Principal, comparison_id: str) -> dict[str, Any]:
@@ -45,7 +68,7 @@ def comparison_view(request: Request, p: Principal, comparison_id: str) -> dict[
 
     st = store(request, p)
     c = get(st, Comparison, comparison_id, "cmp")
-    out = _summary(c)
+    out = {**_summary(c), "standing": _standing(st, _index(request), c)}
     plan = st.try_get(TrialPlan, c.plan_id)
     trials = {t.index: t for t in st.find(Trial, plan_id=c.plan_id)} if plan is not None else {}
     excluded = set(c.excluded_trial_ids)

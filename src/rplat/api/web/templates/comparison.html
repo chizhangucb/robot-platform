@@ -6,6 +6,7 @@
   <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/comparisons">Compare</a> / {{ c.id | short }}</div>
   <h1>Candidate against baseline {{ m.decision(c.decision, c.exploratory) }}</h1>
   <div class="mono muted">{{ c.id }}</div>
+  {% if c.standing.counts %}<p class="small">Standing: counts. {{ c.standing.reason }}</p>{% else %}<p class="small"><strong>Standing: does not count now.</strong> {{ c.standing.reason }}</p>{% endif %}
 </div>
 <div class="row-links">{{ m.lineage(c.id, "Lineage of every number") }}</div>
 </div>

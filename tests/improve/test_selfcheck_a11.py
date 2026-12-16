@@ -3,6 +3,7 @@ from __future__ import annotations
 
 
 import pytest
+from _helpers.judge_kit import sim_truth_id
 from a11_kit import estimate, people, policy
 
 from rplat.adapters.meta.fake import FakeMetaStore
@@ -268,7 +269,8 @@ def test_a_restore_whose_station_pointer_is_stale_is_still_logged_as_restored(pa
         base = min(plan.trials, key=lambda s: s.index).checkpoint_id
         return [platform.meta.put(Trial(workspace_id=plan.workspace_id, plan_id=plan.id, index=s.index,
                                         checkpoint_id=s.checkpoint_id, station_id=s.station_id,
-                                        initial_condition=s.initial_condition, success=s.checkpoint_id == base))
+                                        initial_condition=s.initial_condition, success=s.checkpoint_id == base,
+                                        judge_id=sim_truth_id(platform.meta, plan.workspace_id)))
                 for s in plan.trials]
 
     res = check_regression(p, rule=RegressionRule.from_dict({"metric": "success_rate", "max_drop": 0.1,

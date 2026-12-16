@@ -4,7 +4,7 @@ Each test here fails on 8b6579a."""
 from __future__ import annotations
 
 import pytest
-from _helpers.judge_kit import IN, OUT, write_session
+from _helpers.judge_kit import IN, OUT, plan_session, record_verdicts, write_session
 from typer.testing import CliRunner
 
 from rplat.adapters.judge.sim_truth import SimTruthJudge
@@ -53,8 +53,9 @@ def validate_on(plat, idx, rec, sids, **kw):
     return report, saved
 
 
-def scored_plan(plat, ep_ids, *, plan_judge, trial_judge, outcome=None):
-    """A stored plan (naming ``plan_judge``) and one stored trial per spec on ``ep_ids``, naming ``trial_judge``."""
+def scored_plan(plat, ep_ids, *, plan_judge, trial_judge, outcome=None, record=True):
+    """A stored plan (naming ``plan_judge``) and one stored trial per spec on ``ep_ids``, naming ``trial_judge``,
+    whose verdicts are recorded in the index (``record``; C09 round 2)."""
     a, b = new_id("ck"), new_id("ck")
     plan = plat.meta.put(build_plan(workspace_id=WS, task_id=new_id("task"), task_version=1, station_id=new_id("sta"),
                                     initial_conditions=[InitialCondition(seed=i) for i in range(len(ep_ids) // 2)],
@@ -63,6 +64,22 @@ def scored_plan(plat, ep_ids, *, plan_judge, trial_judge, outcome=None):
     trials = [plat.meta.put(Trial(workspace_id=WS, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
                                   station_id=s.station_id, initial_condition=s.initial_condition, success=out(s),
                                   judge_id=trial_judge, episode_id=ep_ids[s.index])) for s in plan.trials]
+    if record and trial_judge is not None:
+        record_verdicts(plat, Index(plat.home / "index"), trial_judge, trials)
+    return plan, trials, a, b
+
+
+def sim_scored_plan(plat, n_pairs):
+    """A stored plan naming no judge and one stored trial per spec, on episodes whose files record the outcome each
+    trial states: the simulator's own outcome."""
+    a, b = new_id("ck"), new_id("ck")
+    plan = plat.meta.put(build_plan(workspace_id=WS, task_id=new_id("task"), task_version=1, station_id=new_id("sta"),
+                                    initial_conditions=[InitialCondition(seed=i) for i in range(n_pairs)],
+                                    checkpoint_ids=[a, b]))
+    _, eps = plan_session(plat, plan, lambda s: s.contender == b)
+    trials = [plat.meta.put(Trial(workspace_id=WS, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
+                                  station_id=s.station_id, initial_condition=s.initial_condition,
+                                  success=s.contender == b, episode_id=eps[s.index])) for s in plan.trials]
     return plan, trials, a, b
 
 
@@ -75,8 +92,10 @@ def test_the_library_refuses_an_unvalidated_plan_judge_with_no_cli(plat, idx):
     rec = judge_rec(plat)
     _, eps = write_session(plat, ["success", "failure"] * 4)
     plan, trials, a, b = scored_plan(plat, eps, plan_judge=rec.id, trial_judge=rec.id)
-    with pytest.raises(ResultError, match=f"judge {rec.id} scored trials"):
+    with pytest.raises(ResultError, match="no index was given"):
         compare(plan, trials, a, b)
+    with pytest.raises(ResultError, match="no meta store"):
+        compare(plan, trials, a, b, index=idx)
     with pytest.raises(ResultError, match=f"judge {rec.id} does not count: .*not validated"):
         compare(plan, trials, a, b, meta=plat.meta, index=idx)
 
@@ -96,11 +115,11 @@ def test_a_trials_own_judge_is_checked_on_a_plan_that_names_none(plat, idx):
 
 
 def test_trials_with_no_judge_count_as_the_simulators_outcome_and_say_so(plat, idx):
-    _, eps = write_session(plat, ["success", "failure"] * 4)
-    plan, trials, a, b = scored_plan(plat, eps, plan_judge=None, trial_judge=None)
-    r = compare(plan, trials, a, b)
+    plan, trials, a, b = sim_scored_plan(plat, 4)
+    r = compare(plan, trials, a, b, meta=plat.meta, index=idx)
     assert r.pairs.n == 4 and r.judges == ()
-    assert r.judging == ("8 judged trial(s) name no judge: the simulator's own outcome, counted as it is",)
+    assert r.judging == ("8 judged trial(s) name no judge: the simulator's own outcome as the index records it, "
+                         "counted as it is",)
     out = cli("eval", "compare", a, b, "--plan", plan.id)
     assert out.exit_code == 0 and "the simulator's own outcome" in out.output
 
@@ -126,10 +145,10 @@ def test_a_stored_comparison_whose_judge_lost_standing_is_refused_everywhere(pla
     validate_comparison(c, plan, trials, **settings, meta=plat.meta, index=idx)  # it stands, before the change
     assert rests_on_every_pair(plat.meta, c, idx) is None
     plat.meta.update(Judge, rec.id, config={"bias": 3.0})
-    with pytest.raises(ResultError, match="config changed"):
+    with pytest.raises(ResultError, match="does not count.*config"):
         validate_comparison(c, plan, trials, **settings, meta=plat.meta, index=idx)
-    with pytest.raises(ResultError, match="config changed"):
-        validate_comparison(c, plan, meta=plat.meta, index=idx)  # no trials: the plan's judge still checked
+    with pytest.raises(ResultError, match="does not count.*config"):
+        validate_comparison(c, plan, meta=plat.meta, index=idx)  # no trials: the stored ones are read and checked
     assert "does not count" in (rests_on_every_pair(plat.meta, c, idx) or "")
     with pytest.raises(AdviceRefused, match="does not count"):
         advise_stored(plat.meta, c.id, rung_of_candidate=1, index=idx)
@@ -141,8 +160,10 @@ def test_paths_with_no_store_or_index_refuse_a_validated_judge(plat, idx):
     from rplat.improve.round import rests_on_every_pair
 
     _, plan, trials, c = _saved_on_value_judge(plat, idx)
-    with pytest.raises(ResultError, match="no meta store"):
+    with pytest.raises(ResultError, match="no index was given"):
         validate_comparison(c, plan, trials, **settings_of(plat.meta, c.id))
+    with pytest.raises(ResultError, match="no meta store"):
+        validate_comparison(c, plan, trials, **settings_of(plat.meta, c.id), index=idx)
     assert "no index" in (rests_on_every_pair(plat.meta, c) or "")
 
 

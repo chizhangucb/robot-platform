@@ -97,3 +97,32 @@ def write_session(platform, kinds, *, workspace_id: str = LOCAL_WORKSPACE_ID, fr
     w.close()
     index_session(platform, path)
     return sid, ids
+
+
+def plan_session(platform, plan, success_of) -> tuple[str, list[str]]:
+    """One session with an episode per trial spec of ``plan``, in index order, whose file records the outcome
+    ``success_of(spec)`` gives: the simulator's own recorded outcome for each trial (C09 round 2)."""
+    specs = sorted(plan.trials, key=lambda s: s.index)
+    return write_session(platform, ["success" if success_of(s) else "failure" for s in specs])
+
+
+def record_verdicts(platform, idx, judge_id, trials) -> None:
+    """Record judge ``judge_id``'s verdict on each trial's episode as the trial states it (``record_verdict``)."""
+    from rplat.eval.judge_validation import record_verdict
+    from rplat.schema import Judge
+
+    rec = platform.meta.get(Judge, judge_id)
+    for t in trials:
+        if t.episode_id is not None and t.success is not None:
+            record_verdict(platform.meta, idx, rec, t.episode_id, "success" if t.success else "failure")
+
+
+def sim_truth_id(meta, workspace_id: str) -> str:
+    """A stored sim truth reference judge of ``workspace_id`` (made once). Fake trial runners name it: a trial with
+    no episode has no record of its outcome to read, so it counts only on a reference judge it names (C09 round 2)."""
+    from rplat.schema import Judge
+
+    for j in meta.find(Judge, workspace_id=workspace_id):
+        if j.adapter == "sim_truth" and j.kind == "ground_truth":
+            return j.id
+    return meta.put(Judge(workspace_id=workspace_id, name="sim_truth", kind="ground_truth", adapter="sim_truth")).id

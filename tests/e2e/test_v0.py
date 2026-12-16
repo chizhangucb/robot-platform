@@ -18,6 +18,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from _helpers.judge_kit import sim_truth_id
 from typer.testing import CliRunner
 
 FOUR = {"station_snapshot", "dataset_revision", "checkpoint", "trial_plan"}
@@ -381,7 +382,7 @@ def test_an_unfinished_comparison_is_not_saved(monkeypatch):
     def run(platform, plan, **k):  # every pair a tie (the sequential test never decides), the last one unjudged
         return [Trial(workspace_id=ws, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
                       station_id=s.station_id, initial_condition=s.initial_condition,
-                      success=None if s.pair == 11 else True) for s in plan.trials]
+                      success=None if s.pair == 11 else True, judge_id=sim_truth_id(meta, ws)) for s in plan.trials]
 
     monkeypatch.setattr("rplat.improve.promote.run_plan", run)
     seen = []
@@ -519,7 +520,7 @@ def _round_kit(monkeypatch, success):
             ran.append(s.index)
             out.append(meta.put(Trial(workspace_id=ws, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
                                       station_id=s.station_id, initial_condition=s.initial_condition,
-                                      success=success(s, cand.id))))
+                                      success=success(s, cand.id), judge_id=sim_truth_id(meta, ws))))
         return out
 
     monkeypatch.setattr("rplat.improve.promote.run_plan", run)
@@ -543,7 +544,7 @@ def test_the_comparison_stops_at_its_first_decision_so_it_rests_on_every_pair_ru
     trials = k.meta.find(Trial, plan_id=c.plan_id)
     assert len(k.ran) == len(trials) == 2 * c.n_candidate < 60
     assert c.decision == "candidate_better" and c.ci_diff[0] > 0
-    validate_comparison(c, k.meta.get(TrialPlan, c.plan_id), trials, **settings_of(k.meta, c.id))
+    validate_comparison(c, k.meta.get(TrialPlan, c.plan_id), trials, **settings_of(k.meta, c.id), meta=k.meta)
     assert k.rnd.rests_on_every_pair(k.meta, c) is None and report.status == "promoted"
 
 
@@ -567,8 +568,9 @@ def test_promote_over_refuses_a_decision_that_rests_on_only_the_first_pairs(monk
                                    checkpoint_ids=[base.id, cand.id], min_effect=0.3))
     trials = [meta.put(Trial(workspace_id=ws, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
                              station_id=s.station_id, initial_condition=s.initial_condition,
-                             success=(s.checkpoint_id == cand.id) == (s.pair < 8))) for s in plan.trials]
-    c = save_comparison(meta, compare(plan, trials, base.id, cand.id))
+                             success=(s.checkpoint_id == cand.id) == (s.pair < 8),
+                             judge_id=sim_truth_id(meta, ws))) for s in plan.trials]
+    c = save_comparison(meta, compare(plan, trials, base.id, cand.id, meta=meta))
     assert c.decision == "candidate_better" and not c.exploratory and c.ci_diff[1] < 0  # the a814de8 shape
     with pytest.raises(PromotionRefused, match="interval .* does not exclude zero"):
         promote_over(p, cand.id, baseline_id=base.id, station=st, member_id=member.id, workspace_id=ws,

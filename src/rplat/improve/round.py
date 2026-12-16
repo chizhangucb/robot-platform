@@ -412,7 +412,7 @@ def compare_step(platform: Any, wiring: Any, *, station: Any, baseline_id: str, 
             raise RuntimeError(f"pair {pair}: trial {unjudged[0]} has no judged outcome ({judged} of {len(planned)} "
                                "pairs judged before it): no comparison is saved and no decision rests on it")
         trials += got
-        result = compare(plan, trials, baseline_id, candidate_id, meta=meta)
+        result = compare(plan, trials, baseline_id, candidate_id, meta=meta, index=_index(platform))
         if result.comparison.decision != "continue":
             break
     if result is None:
@@ -771,10 +771,12 @@ def rests_on_every_pair(meta: Any, c: Any, index: Any = None) -> str | None:
 def _index(platform: Any) -> Any:
     """The platform's index: where a judge's trials show which session they ran in. None with no home: then a
     validated judge's trials cannot be shown apart from its validation sessions, and are refused."""
+    from pathlib import Path
+
     from rplat.data.index import Index
 
     home = getattr(platform, "home", None)
-    return Index(home / "index") if home is not None else None
+    return Index(Path(home) / "index") if home is not None else None
 
 
 def landed(fn: Any) -> tuple[Any, str | None]:

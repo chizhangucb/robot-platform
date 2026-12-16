@@ -4,10 +4,11 @@ from __future__ import annotations
 import json
 
 import pytest
-from _helpers.judge_kit import write_session
+from _helpers.judge_kit import record_verdicts, write_session
 from typer.testing import CliRunner
 
 from rplat.cli import build_app
+from rplat.data.index import Index
 from rplat.eval.plan import build_plan
 from rplat.platform import Platform
 from rplat.schema import Comparison, InitialCondition, Judge, Trial, new_id
@@ -82,10 +83,11 @@ def plan_with_trials(plat, judge_id, ep_ids):
                                     station_id=new_id("sta"), initial_conditions=[InitialCondition(seed=i)
                                                                                   for i in range(len(ep_ids) // 2)],
                                     checkpoint_ids=[a, b], judge_id=judge_id))
-    for s in plan.trials:
-        plat.meta.put(Trial(workspace_id=WS, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
-                            station_id=s.station_id, initial_condition=s.initial_condition,
-                            success=s.contender == b, judge_id=judge_id, episode_id=ep_ids[s.index]))
+    trials = [plat.meta.put(Trial(workspace_id=WS, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
+                                  station_id=s.station_id, initial_condition=s.initial_condition,
+                                  success=s.contender == b, judge_id=judge_id, episode_id=ep_ids[s.index]))
+              for s in plan.trials]
+    record_verdicts(plat, Index(plat.home / "index"), judge_id, trials)  # the judge's verdicts, in the index
     return plan, a, b
 
 

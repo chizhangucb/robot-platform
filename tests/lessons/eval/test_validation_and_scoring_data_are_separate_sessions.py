@@ -2,7 +2,7 @@
 
 A judge validated on a session must never score trials from that same session, whichever comes first."""
 import pytest
-from _helpers.judge_kit import write_session
+from _helpers.judge_kit import record_verdicts, write_session
 
 from rplat.data.index import Index
 from rplat.eval import judge_validation as jv
@@ -27,6 +27,7 @@ def _scored(plat, judge_id, eps):
     trials = [plat.meta.put(Trial(workspace_id=WS, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
                                   station_id=s.station_id, initial_condition=s.initial_condition, success=True,
                                   judge_id=judge_id, episode_id=eps[s.index])) for s in plan.trials]
+    record_verdicts(plat, Index(plat.home / "index"), judge_id, trials)  # the judge's verdicts, in the index
     return plan, trials, a, b
 
 

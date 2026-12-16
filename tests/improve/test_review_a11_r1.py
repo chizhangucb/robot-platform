@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from _helpers.judge_kit import sim_truth_id
 from a10_kit import WS, recipe_dict
 from a11_kit import _measure
 from typer.testing import CliRunner
@@ -51,7 +52,8 @@ def outcomes(baseline_only: bool, during=None):
         out = [platform.meta.put(Trial(
             workspace_id=plan.workspace_id, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
             station_id=s.station_id, initial_condition=s.initial_condition,
-            success=(s.checkpoint_id == base) if baseline_only else True)) for s in plan.trials]
+            success=(s.checkpoint_id == base) if baseline_only else True,
+            judge_id=sim_truth_id(platform.meta, plan.workspace_id))) for s in plan.trials]
         if during is not None:
             during()
         return out
