@@ -408,7 +408,11 @@ def _commit(platform: Any, *, station: Any, workspace_id: str, action: str, memb
     """The one path that changes what a station runs, for promote and restore alike. Read the history, let
     ``decide(history)`` refuse or give ``(checkpoint, recorded baseline)``, verify that checkpoint for the station,
     then append the row only if neither the promotions nor the regression checks moved since the read. A writer
-    that lost reads again and decides again, so the choice always rests on the verdicts as they are at the commit."""
+    that lost reads again and decides again, so the choice always rests on the verdicts as they are at the commit.
+    The row and the station pointer are written in one ``held`` block: a stop signal's interrupt lands after both,
+    so no Ctrl-C leaves the history and the pointer disagreeing (a hard kill between them is what ``reconcile``
+    repairs at the next start)."""
+    from rplat import stop_signals
     from rplat.improve.checkpoint import CheckpointRefused
     from rplat.schema import Promotion
     from rplat.store.integrity import StaleVersion
@@ -429,11 +433,13 @@ def _commit(platform: Any, *, station: Any, workspace_id: str, action: str, memb
         rec = Promotion(id=promotion_id(workspace_id, station.id, len(h.rows)), workspace_id=workspace_id,
                         station_id=station.id, checkpoint_id=checkpoint_id, previous_checkpoint_id=previous,
                         comparison_id=comparison_id, approved_by=member_id, action=action)
-        try:
-            meta.put_if_unmoved(rec, h.versions)
-        except StaleVersion:
-            continue
-        if not _point_station(meta, station.id, workspace_id):
+        with stop_signals.held():  # the row and the pointer land together: an interrupt comes after both
+            try:
+                meta.put_if_unmoved(rec, h.versions)
+            except StaleVersion:
+                continue
+            pointed = _point_station(meta, station.id, workspace_id)
+        if not pointed:
             raise PointerStale(rec, f"{rec.action} {rec.id} of {checkpoint_id} on station {station.name} is recorded "
                                     "(the history is what station_default reads), but the station row moved on "
                                     f"every one of {_TRIES} tries and its live_checkpoint_id was not updated")

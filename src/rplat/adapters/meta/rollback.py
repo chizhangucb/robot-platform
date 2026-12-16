@@ -8,7 +8,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from rplat.stop_signals import whole
 
+
+@whole
 def forget_derivation(meta: Any, derivation_id: str) -> None:
     store = meta
     while hasattr(store, "store"):

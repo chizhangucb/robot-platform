@@ -69,6 +69,7 @@ from rplat.store.integrity import (
     refs_of,
     touches_fences,
 )
+from rplat.stop_signals import whole
 
 Base = declarative_base()
 
@@ -174,6 +175,7 @@ class SQLRecords:
         self._lock: Any = threading.RLock() if self._sqlite else contextlib.nullcontext()
         self._backfill_fences()
 
+    @whole
     def _backfill_fences(self) -> None:
         """Fence rows for every fence event already stored (ADR 0015): a database from before the ``fences`` table
         gets them on its first open, so a session deleted or mid-delete before the upgrade stays fenced. Safe to
@@ -256,6 +258,7 @@ class SQLRecords:
                     if ws != record.workspace_id:
                         raise ValueError(foreign_message(record, dst))
 
+    @whole
     def put(self, record: Record) -> Record:
         self._check_refs(record)
         row = self._row(record)
@@ -263,6 +266,7 @@ class SQLRecords:
             return self._put_write_once(record, row)
         return self._put_mutable(record, row)
 
+    @whole
     def get_versioned(self, cls: type[Record], id: str) -> tuple[Record, int]:
         """The record and the row version it was read at, for ``put_expecting``."""
         with self.Session() as s:
@@ -271,6 +275,7 @@ class SQLRecords:
                 raise KeyError(f"{cls.record_kind()} {id} not found")
             return cls.model_validate_json(row.body), int(row.version)
 
+    @whole
     def put_expecting(self, record: Record, version: int) -> Record:
         """Replace a stored mutable record only if its row is still at ``version``. ``StaleVersion`` if not."""
         if isinstance(record, WriteOnce):
@@ -342,6 +347,7 @@ class SQLRecords:
             raise ValueError(f"{row['kind']} {row['id']} is write-once and already stored") from None
         return record
 
+    @whole
     def put_if_unmoved(self, record: Record | None, expect: dict[tuple[str, str], int | None]) -> Record | None:
         """Insert ``record`` as a new row (``None``: insert nothing; never a merge: an existing row must be equal)
         only if every ``(kind, id)`` row in ``expect`` is still at the version given (``None``: not stored). One
@@ -384,6 +390,7 @@ class SQLRecords:
             raise ValueError(f"{record.record_kind()} {record.id} is already stored, with other fields") from None
         return record
 
+    @whole
     def get(self, cls: type[Record], id: str) -> Record:
         with self.Session() as s:
             row = s.get(Row, (cls.record_kind(), id))
@@ -391,6 +398,7 @@ class SQLRecords:
                 raise KeyError(f"{cls.record_kind()} {id} not found")
             return cls.model_validate_json(row.body)
 
+    @whole
     def try_get(self, cls: type[Record], id: str | None) -> Record | None:
         if not id:
             return None
@@ -399,6 +407,7 @@ class SQLRecords:
         except KeyError:
             return None
 
+    @whole
     def find(self, cls: type[Record], **where: Any) -> list[Record]:
         q = select(Row).where(Row.kind == cls.record_kind())
         rest = {}
@@ -417,6 +426,7 @@ class SQLRecords:
     def all(self, cls: type[Record]) -> list[Record]:
         return self.find(cls)
 
+    @whole
     def update(self, cls: type[Record], id: str, **fields: Any) -> Record:
         """Change ``fields`` of the stored record as it is now. Two updates at once, from any number of
         processes, both land: the one that finds the row changed under it reads again and applies its fields."""
@@ -439,6 +449,7 @@ class SQLRecords:
 
     # ---- references, for lineage and impact ----
 
+    @whole
     def referrers(self, dst_id: str, workspace_id: str | None = None) -> list[tuple[str, str, str]]:
         """``(kind, id, field path)`` of every stored record that names ``dst_id``, oldest first."""
         q = select(Link.src_kind, Link.src_id, Link.path).where(Link.dst_id == dst_id)
@@ -448,6 +459,7 @@ class SQLRecords:
             rows = [(k, i, p) for k, i, p in s.execute(q)]
         return sorted(rows, key=lambda r: (r[0], r[1]))
 
+    @whole
     def referrers_many(self, dst_ids: list[str], workspace_id: str | None = None) -> list[tuple[str, str, str, str]]:
         """``(dst id, kind, id, field path)`` for every record naming any of ``dst_ids``: one query per 500 ids,
         answered from the covering index ``ix_links_dst`` without reading the table."""
