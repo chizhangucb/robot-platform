@@ -17,11 +17,11 @@
 {% if c.request and c.can.resolve %}
 <div class="rs-card">
   <h2>Label and resolve</h2>
-  <p class="small muted">What went wrong, as you saw it. Resolving closes request <span class="mono">{{ c.request.request_id | short }}</span> and gives the arm back if you still have it.</p>
+  <p class="small muted">What went wrong, as you saw it: pick one. Resolving closes request <span class="mono">{{ c.request.request_id | short }}</span> and gives the arm back if you still have it.</p>
   <form method="post" action="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ c.station_id }}/rescue/resolve">
     <input type="hidden" name="request_id" value="{{ c.request.request_id }}">
     <div class="rs-labels">
-      {% for l in labels %}<label><input type="radio" name="label" value="{{ l }}" required{{ " checked" if l == c.request.monitor else "" }}>{{ l | replace("_", " ") }}</label>{% endfor %}
+      {% for l in labels %}<label><input type="radio" name="label" value="{{ l }}" required>{{ l | replace("_", " ") }}</label>{% endfor %}
     </div>
     <div class="field"><label for="note">Note (optional)</label><input id="note" name="note" maxlength="200" placeholder="what you did"></div>
     <div class="rs-acts"><button class="rs-btn back" type="submit">Resolve</button></div>

@@ -8,9 +8,28 @@ import itertools
 import pytest
 
 from rplat import slots
-from rplat.rescue.escalation import ConsoleRescuer, Ladder, Step, _Desk, _RescueOperator, sim_availability
+from rplat.rescue.escalation import (
+    ConsoleRescuer,
+    Ladder,
+    RescueResult,
+    Step,
+    _Desk,
+    _label_session,
+    _RescueOperator,
+    sim_availability,
+)
 from rplat.rescue.queue import QueueRefused, RescueQueue
-from rplat.rescue.takeover import AUTONOMOUS, CORRECTING, SYNC, WAIT_POLICY
+from rplat.rescue.takeover import (
+    AUTONOMOUS,
+    BLEND_IN,
+    BLEND_OUT,
+    CORRECTING,
+    CUED,
+    HANDBACK,
+    SYNC,
+    TAKEOVER_START,
+    WAIT_POLICY,
+)
 from rplat.schema import Event
 from rplat.schema.ids import derived_id
 
@@ -254,7 +273,7 @@ def test_handback_ask_gives_the_arm_back_and_leaves_the_resolve_to_the_person(q)
     while kind != "back":
         kind, item = d._inbox.get_nowait()
     d._handle(kind, item)
-    assert types(d)[-1] == "rescue_handed_back" and d.rescued == {EP} and d.handed_back == {e.request_id}
+    assert types(d)[-1] == "rescue_handed_back" and d.rescued == {EP}
     look = q.look(STA)
     assert look.open.request_id == e.request_id and look.open.state == "claimed"  # the label is the person's
     q.resolve(STA, "pat", "stuck: freed the arm", request_id=e.request_id)
@@ -476,3 +495,135 @@ def test_a_console_run_in_sim_time_is_refused_before_anything_runs(tmp_path):
                            settings=TakeoverSettings(leader_drive=True), sim_time=True, threaded=False,
                            allow_fakes=True)
     assert not (tmp_path / "home" / "sessions").exists() or not any((tmp_path / "home" / "sessions").iterdir())
+
+
+# ---------------------------------------------------------------- round 1: a cancel is a cancel; B05 between episodes
+
+
+def drain(d):
+    """Handle what the operator posted, as the desk's thread does."""
+    while not d._inbox.empty():
+        d._handle(*d._inbox.get_nowait())
+
+
+@pytest.mark.parametrize("at", [SYNC, CUED, BLEND_IN, TAKEOVER_START])
+def test_a_takeover_handed_back_before_the_person_had_the_arm_is_a_cancel_not_a_rescue(q, at):
+    """The takeover machine cancels a handback asked in sync, cued or blend_in (and one in takeover_start never
+    reaches correcting): the desk records a cancel, never a hand-back, and the episode is not rescued."""
+    d = desk(q)
+    e = asked(d)
+    q.claim(STA, "pat", request_id=e.request_id)
+    q.ask(STA, "pat", "takeover", request_id=e.request_id)
+    d.poll()
+    op = d.operator
+    assert op.poll(AUTONOMOUS, 1.0, 1.0) == "takeover"
+    assert op.poll(SYNC, 1.1, 0.0) is None
+    if at != SYNC:
+        assert op.poll(at, 1.5, 0.0) is None
+    q.ask(STA, "pat", "handback", request_id=e.request_id)
+    d.poll()
+    assert op.poll(at, 2.0, 0.5) == "handback"
+    for st in (HANDBACK, WAIT_POLICY, BLEND_OUT, AUTONOMOUS) if at == TAKEOVER_START else (WAIT_POLICY, AUTONOMOUS):
+        assert op.poll(st, 2.1, 0.0) is None
+    drain(d)
+    assert "rescue_handed_back" not in types(d) and types(d)[-1] == "rescue_takeover_cancelled"
+    assert d.events[-1]["request_id"] == e.request_id and d.events[-1]["by"] == "pat"
+    assert d.rescued == set() and d.problems == []
+    look = q.look(STA)  # the request is untouched: still the person's to resolve or give back
+    assert look.open.request_id == e.request_id and look.open.state == "claimed"
+    # taken again and driven this time: that one is a rescue
+    q.ask(STA, "pat", "takeover", request_id=e.request_id)
+    d.poll()
+    assert op.poll(AUTONOMOUS, 3.0, 1.0) == "takeover" and op.poll(CORRECTING, 4.0, 0.5) is None
+    q.ask(STA, "pat", "handback", request_id=e.request_id)
+    d.poll()
+    assert op.poll(CORRECTING, 4.5, 1.0) == "handback" and op.poll(AUTONOMOUS, 5.0, 0.0) is None
+    drain(d)
+    assert types(d)[-1] == "rescue_handed_back" and d.rescued == {EP}
+
+
+class RecEp(Rec):
+    def __call__(self, type_, data, ep):
+        self.events.append((type_, ep))
+        return True
+
+
+def test_a_joined_request_closing_moves_neither_the_ladder_nor_another_sessions_episode_into_this_one(q):
+    other = q.request(STA, station="sim6-b", rung="operator_rescue", cause="stuck", monitor="stuck",
+                      session_id="ses_0000000000000002", episode_id="ep_0000000000000009")[0]
+    d = desk(q)
+    d._record = RecEp()
+    d.ladder.climb(STA, "stuck: no joint moved", sim_availability(in_episode=True))
+    joined = asked(d)
+    assert joined.request_id == other.request_id and d.ladder.level(STA) == 5
+    q.resolve(STA, "sam", "stuck: freed it", request_id=other.request_id, claim=True)
+    d.poll()
+    assert d.ladder.level(STA) == 5  # not this run's rescue: no climb down, as with no console
+    assert "rescue_resolved" not in types(d) and types(d)[-1] == "rescue_request_closed"
+    assert d.events[-1]["session_id"] == "ses_0000000000000002" and d.events[-1]["by"] == "sam"
+    assert all(ep != "ep_0000000000000009" for _, ep in d._record.events)  # nothing under the other run's episode
+    assert d.open is None and d.problems == []
+
+
+def test_the_ladder_never_climbs_down_while_another_request_is_open(q):
+    d = desk(q)
+    d.ladder.climb(STA, "stuck: no joint moved", sim_availability(in_episode=True))
+    e = asked(d)
+    q.resolve(STA, "pat", "stuck", request_id=e.request_id, claim=True)
+    q.request(STA, station="sim6-b", rung="operator_rescue", cause="stuck", monitor="stuck",
+              session_id="ses_0000000000000002")
+    d.poll()
+    assert types(d)[-1] == "rescue_resolved" and d.ladder.level(STA) == 5
+
+
+class Row:
+    def __init__(self, id_):
+        self.id, self.end_reason, self.start_time_ns, self.end_time_ns = id_, "finished", 1, 2
+
+
+class FakeIndex:
+    def __init__(self, rows):
+        self.rows, self.labels = rows, []
+
+    def episodes(self, session_id):
+        return self.rows
+
+    def locked(self):
+        import contextlib
+
+        return contextlib.nullcontext()
+
+    def set_outcome(self, ep, outcome):
+        pass
+
+    def label_committed(self, ep, key, value):
+        self.labels.append((ep, key, value))
+
+
+def label_with(monkeypatch, facts):
+    import rplat.rescue.escalation as esc
+    from rplat.rescue.failure import FailureJudge
+
+    monkeypatch.setattr(esc, "_file_facts", facts)
+    idx = FakeIndex([Row(EP)])
+    res = RescueResult(session=None)
+    assert _label_session(idx, "unused.mcap", SES, "task", FailureJudge(), res, returned={}, alerts=[],
+                          rescued={EP}) is None
+    return idx, res
+
+
+def test_the_files_facts_decide_rescued_and_the_desk_never_overrides_them(monkeypatch):
+    """The desk saw a take (``rescued``) but the file holds no ``correcting`` in the episode: not rescued."""
+    idx, res = label_with(monkeypatch, lambda path, rows: {r.id: {"alerts": set(), "rescued": False} for r in rows})
+    assert (EP, "label", "rescued") not in idx.labels and res.rescued == []
+    idx, res = label_with(monkeypatch, lambda path, rows: {r.id: {"alerts": set(), "rescued": True} for r in rows})
+    assert (EP, "label", "rescued") in idx.labels and res.rescued == [EP]
+
+
+def test_a_file_that_cannot_be_read_falls_back_to_what_the_desk_saw(monkeypatch):
+    def unreadable(path, rows):
+        raise OSError("gone")
+
+    idx, res = label_with(monkeypatch, unreadable)
+    assert (EP, "label", "rescued") in idx.labels and res.rescued == [EP]
+    assert "reading the session file for labels failed" in res.problems[0]

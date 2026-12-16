@@ -231,6 +231,26 @@ def test_a_resolve_needs_one_of_the_failure_labels(fresh_site, label):
     assert q.look(fresh_site.station_id).open is not None
 
 
+def test_the_resolve_form_picks_no_label_for_the_person_and_a_form_with_none_is_refused(fresh_site):
+    """The station's monitor is a guess, not the person's label: no radio is checked, and the form posted with no
+    label changes nothing."""
+    import re
+
+    q, e = seed(fresh_site)
+    c = fresh_site.client("op")
+    sid = fresh_site.station_id
+    c.post(f"{base(fresh_site)}/claim", json={"request_id": e.request_id}, headers=SAME)
+    page = c.get(f"/web/workspaces/{WS}/stations/{sid}/rescue", headers=HTML).text
+    radios = re.findall(r'<input type="radio" name="label"[^>]*>', page)
+    assert len(radios) > 1 and all("required" in x for x in radios)
+    assert not [x for x in radios if "checked" in x], radios
+    for data in ({"request_id": e.request_id}, {"request_id": e.request_id, "label": "", "note": "x"}):
+        r = c.post(f"/web{base(fresh_site)}/resolve", data=data, headers=POST, follow_redirects=False)
+        assert r.status_code == 422 and "Label and resolve" in r.text
+        look = q.look(sid)
+        assert look.open.request_id == e.request_id and look.open.state == "claimed" and look.history == ()
+
+
 def test_only_the_claimant_asks_for_the_arm_or_resolves(fresh_site):
     q, e = seed(fresh_site)
     eng, op = fresh_site.client("eng"), fresh_site.client("op")

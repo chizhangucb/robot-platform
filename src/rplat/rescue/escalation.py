@@ -246,7 +246,11 @@ class _RescueOperator:
     (``arrived`` to the desk, which claims in the queue off this thread), takes the arm once the claim holds
     (``claimed``), hands back after ``correct_s`` and tells the desk once the policy drives again (``back``). With a
     person at the console the desk passes on their asks (``claimed``, ``give_back``) and this operator reports every
-    state the takeover machine is in to the desk (``state``), for the console to show."""
+    state the takeover machine is in to the desk (``state``), for the console to show.
+
+    A take is a rescue only if the person had the arm: the machine reached ``correcting`` under it (the fact the
+    session file records, ``_file_facts``). One handed back before that (in ``sync``, ``cued``, ``blend_in`` or
+    ``takeover_start``: the takeover machine cancels it) is told to the desk as ``cancelled``, never ``back``."""
 
     def __init__(self, rescuer: ScriptedRescuer | ConsoleRescuer | None, desk: "_Desk"):
         self.rescuer, self.desk = rescuer, desk
@@ -258,6 +262,7 @@ class _RescueOperator:
         self._walk_from: float | None = None
         self._taken: Any = None  # the request whose takeover is on
         self._handed_back = False
+        self._drove = False  # the take on reached ``correcting``: the person had the arm
         self._give_back = False  # the console asked for the arm back (or the claim ended): hand back on the next tick
         self._last_state: str | None = None
 
@@ -285,7 +290,7 @@ class _RescueOperator:
         claim not yet acted on ends with the episode it was for (the runner gives the claim back)."""
         with self._lock:
             self._claimed, self._taken, self._handed_back, self._walk_from = None, None, False, None
-            self._give_back, self._last_state = False, None
+            self._give_back, self._last_state, self._drove = False, None, False
 
     def poll(self, state: str, episode_s: float, in_state_s: float) -> str | None:
         from rplat.rescue.takeover import AUTONOMOUS, CORRECTING
@@ -296,6 +301,8 @@ class _RescueOperator:
                 self._last_state = state
                 self.desk.post("state", state)
             if self._taken is not None:
+                if state == CORRECTING:
+                    self._drove = True
                 if not self._handed_back and state != AUTONOMOUS and (
                         self._give_back or (self.scripted and state == CORRECTING
                                             and in_state_s >= self.rescuer.correct_s)):
@@ -305,11 +312,12 @@ class _RescueOperator:
                     self._taken, self._give_back = None, False  # given back before the machine ever left autonomous
                     return None
                 if state == AUTONOMOUS and self._handed_back:
-                    done, self._taken, self._handed_back, self._give_back = self._taken, None, False, False
-                    self.desk.post("back", done)
+                    done, drove = self._taken, self._drove
+                    self._taken, self._handed_back, self._give_back, self._drove = None, False, False, False
+                    self.desk.post("back" if drove else "cancelled", done)
                 return None
             if self._claimed is not None and state == AUTONOMOUS:
-                self._taken, self._claimed = self._claimed, None
+                self._taken, self._claimed, self._drove = self._claimed, None, False
                 return "takeover"
             if self._coming is not None:
                 if self._walk_from is None:
@@ -344,7 +352,6 @@ class _Desk:
         self._state = "starting"  # the takeover machine's state, as the operator last said
         self._next_poll = 0.0
         self._poll_broken = False
-        self.handed_back: set[str] = set()  # requests whose person handed the arm back (their label is left)
         #: inline (sim time): what is posted is handled when the loop's thread calls ``pump`` (the takeover's
         #: operator poll, before the tick's row), so a run in sim time is the same every time; the store's I/O costs
         #: no sim time. Otherwise a thread of its own handles it, so the store's I/O never delays a tick.
@@ -453,6 +460,8 @@ class _Desk:
                 self._arrived(item)
             elif kind == "back":
                 self._back(item)
+            elif kind == "cancelled":
+                self._cancelled(item)
             elif kind == "poll":
                 self.poll()
         except Exception as e:  # noqa: BLE001 (named, and the station held: a person must look)
@@ -481,11 +490,16 @@ class _Desk:
 
     def still_open(self) -> bool:
         """Whether this station's request is still open in the queue (a person elsewhere may have closed it)."""
+        return self.open_now() is not None
+
+    def open_now(self) -> Any:
+        """This station's request as the queue holds it now, if this desk had one open and it still is (waiting or
+        claimed); else None. The one read is returned: the desk's thread may move ``open`` on meanwhile."""
         if self.open is None:
-            return False
+            return None
         now = [e for e in self.queue.open() if e.station_id == self.station_id]
-        self.open = now[0] if now else None
-        return self.open is not None
+        self.open = got = now[0] if now else None
+        return got
 
     def ask(self, step: Step, monitor: str, episode_id: str | None, *, mid_episode: bool) -> Any:
         """Put the station in the queue at ``step``'s rung, and send the sim person (a mid-episode rescue) or hold
@@ -523,8 +537,17 @@ class _Desk:
         if cur is None or cur.request_id != mine.request_id:
             self.operator.give_back()
             closed = next((h for h in look.history if h.get("request_id") == mine.request_id), None)
-            if closed is not None:
-                self.ladder.reset(self.station_id, f"rescue {mine.request_id} resolved by {closed.get('resolved_by')}")
+            if mine.session_id != self.session_id:
+                # another run's request this run's alert joined: not this run's rescue, so its episode is not this
+                # session's and its close moves this run's ladder no more than it would without a console
+                self._note("rescue_request_closed" if closed is not None else "rescue_request_gone",
+                           {"request_id": mine.request_id, "session_id": mine.session_id,
+                            "episode_id": mine.episode_id, "by": (closed or {}).get("resolved_by"),
+                            "open_now": cur.request_id if cur is not None else None}, None)
+            elif closed is not None:
+                if cur is None:  # the ladder never climbs down while the station has a request open
+                    self.ladder.reset(self.station_id,
+                                      f"rescue {mine.request_id} resolved by {closed.get('resolved_by')}")
                 self._note("rescue_resolved", {"request_id": mine.request_id, "by": closed.get("resolved_by"),
                                                "how": closed.get("how")}, mine.episode_id)
             else:
@@ -591,6 +614,13 @@ class _Desk:
         if self.open is not None and self.open.request_id == request_id:
             self.open = None
 
+    def _cancelled(self, entry: Any) -> None:
+        """A takeover for request ``entry`` was handed back before the person had the arm (the takeover machine
+        cancelled it): no rescue happened. Recorded as that; the request stays as it is, open for a person (the sim
+        person's claim is given back at the end of the run, a person at the console resolves or gives back theirs)."""
+        self._note("rescue_takeover_cancelled", {"request_id": entry.request_id, "by": entry.claimed_by},
+                   entry.episode_id)
+
     def _back(self, entry: Any) -> None:
         """The person handed back the takeover they took for request ``entry``: that request is resolved, never
         another one the station has open by now. The rescue happened whatever the queue says, so it is recorded
@@ -601,7 +631,6 @@ class _Desk:
         if entry.episode_id:
             self.rescued.add(entry.episode_id)
         if self.console:  # the person resolves it, with their label, from the console: the station never does
-            self.handed_back.add(entry.request_id)
             self._note("rescue_handed_back", {"request_id": entry.request_id, "by": entry.claimed_by},
                        entry.episode_id)
             return
@@ -724,8 +753,9 @@ def _label_session(idx: Any, path: Any, session_id: str, task_key: str, judge: A
     """Label every episode the index holds for ``session_id`` (what the sealed file records), however it ended.
     Facts: its end reason as the file records it, the success signal when ``run_episode`` returned it (else
     unknown), the monitors that fired in it (the file's ``monitor_alert`` events and the tap's own) and whether a
-    person took the arm over in it (the file, and the desk). An episode whose outcome stays unknown is flagged
-    ``needs_review``, and one whose label write fails gets that flag on its own.
+    person took the arm over in it: the file's fact (a takeover reached ``correcting`` in its span), never overridden
+    by what the desk saw (``rescued``), which stands in only when the file cannot be read. An episode whose outcome
+    stays unknown is flagged ``needs_review``, and one whose label write fails gets that flag on its own.
 
     Each episode's outcome and labels land whole: the index lock is taken first (a Ctrl-C while another writer has
     it still ends the run), then the writes run in ``stop_signals.held``, so a Ctrl-C meanwhile waits for them and
@@ -737,9 +767,11 @@ def _label_session(idx: Any, path: Any, session_id: str, task_key: str, judge: A
     rows = idx.episodes(session_id)
     try:
         facts = _file_facts(path, rows)
+        took_in = {r.id for r in rows if facts[r.id]["rescued"]}  # the file's facts decide, whatever the desk saw
     except Exception as e:  # noqa: BLE001 (named; the labels still go on what this run saw itself)
         res.problems.append(f"reading the session file for labels failed: {type(e).__name__}: {e}")
         facts = {r.id: {"alerts": set(), "rescued": False} for r in rows}
+        took_in = set(rescued)  # no facts to read: what the desk saw (a take that reached correcting)
     except BaseException as e:  # a second Ctrl-C while reading: nothing labelled yet, named
         res.problems.append(f"interrupted while labelling: episodes {[r.id for r in rows]} are not labelled")
         return e
@@ -753,9 +785,7 @@ def _label_session(idx: Any, path: Any, session_id: str, task_key: str, judge: A
                                             "in_tray": None if outcome is None else outcome == "success",
                                             "alerts": fired})
         labels.append(lab.to_dict())
-        took = facts[ep_id]["rescued"] or ep_id in rescued
-        if took:
-            rescued.add(ep_id)
+        took = ep_id in took_in
         try:
             with idx.locked(), stop_signals.held():
                 res.written[ep_id] = []
@@ -776,9 +806,9 @@ def _label_session(idx: Any, path: Any, session_id: str, task_key: str, judge: A
             left = [x.id for x in rows[n:] if x.id not in res.written]  # this one too if it came before its writes
             if left:
                 res.problems.append(f"interrupted while labelling: episodes {left} are not labelled")
-            res.labels, res.rescued = labels, sorted(rescued)
+            res.labels, res.rescued = labels, sorted(took_in)
             return e
-    res.labels, res.rescued = labels, sorted(rescued)
+    res.labels, res.rescued = labels, sorted(took_in)
     return None
 
 
@@ -802,8 +832,9 @@ def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: 
     but not resolved, it is given back (``release``) so a real person sees it waiting.
 
     ``rescuer`` a ``ConsoleRescuer``: no sim person; a person at the rescue console claims the request and asks for the
-    arm and to hand it back (``_Desk.poll``). Their claim is theirs to resolve or give back: the run never does. A
-    request they handed back but have not resolved yet does not stop the next episode (only their label is left)."""
+    arm and to hand it back (``_Desk.poll``). Their claim is theirs to resolve or give back: the run never does. Between
+    episodes the run does what it does with no console: a request still open (handed back but not resolved, given
+    back, still waiting) stops it with the station waiting for a person."""
     from rplat import slots
     from rplat.data.index import Index
     from rplat.data.session import SessionMeta, SessionWriter
@@ -964,11 +995,10 @@ def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: 
                 lab = judge.label(ep.episode_id or "ep_unknown", task.key, {"end_reason": ep.end_reason,
                                                                              "in_tray": in_tray, "alerts": mine})
                 res.labels.append(lab.to_dict())  # for the climb now; the labels written come from the file, at the end
-                if desk.still_open():
-                    o = desk.open  # read once: the desk's thread may move it on meanwhile
-                    if o is not None and not (desk.console and o.request_id in desk.handed_back):
-                        out.stopped = f"station waits for a person: {o.rung}: {o.cause}"
-                        break
+                o = desk.open_now()
+                if o is not None:  # whatever a person at the console did, an open request stops the run here
+                    out.stopped = f"station waits for a person: {o.rung}: {o.cause}"
+                    break
                 if lab.outcome == "success":
                     ladder.reset(station.id, f"episode {ep.episode_id} succeeded")
                     continue
