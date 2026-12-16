@@ -59,14 +59,14 @@ def trained(tmp_path_factory):
     for kind in ("act", "diffusion"):
         r = slots.create("trainer", "lerobot").train({"policy": kind, "steps": 25, "batch_size": 16}, str(data),
                                                      str(tmp / kind))
-        out[kind] = r
+        out[f"lerobot_{kind}"] = r
     return data, out
 
 
 @pytest.mark.parametrize("kind", ["act", "diffusion"])
 def test_trained_artifact_loads_and_carries_the_revision_norm_and_provenance(trained, kind):
     data, results = trained
-    r = results[kind]
+    r = results[f"lerobot_{kind}"]
     assert Path(r.artifact_path).name == lt.ARTIFACT_NAME and r.cost_usd == 0.0
     assert all(np.isfinite(v) for v in r.metrics.values()) and r.metrics["steps"] == 25.0
     p = slots.create("policy", f"lerobot_{kind}", joints=JOINTS)
@@ -100,7 +100,7 @@ def test_an_artifact_of_another_kind_is_refused(trained):
     _, results = trained
     p = slots.create("policy", "lerobot_diffusion", joints=JOINTS)
     with pytest.raises(ValueError, match="is a act policy, this adapter runs diffusion"):
-        p.load(results["act"].artifact_path)
+        p.load(results["lerobot_act"].artifact_path)
     assert p.artifact_sha256 is None and p.model is None
 
 
@@ -130,7 +130,7 @@ def test_finetune_is_not_offered(trained, tmp_path):
     data, results = trained
     with pytest.raises(Unsupported):
         slots.create("trainer", "lerobot").train({"steps": 1}, str(data), str(tmp_path / "x"),
-                                                 base_artifact=results["act"].artifact_path)
+                                                 base_artifact=results["lerobot_act"].artifact_path)
 
 
 def test_the_job_entry_writes_result_json_or_fails_with_no_artifact(tmp_path):
