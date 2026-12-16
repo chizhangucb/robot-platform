@@ -427,11 +427,20 @@ def _orphan_claim(p, rid, *, attempt_entry: bool, est_amount: str = "1.00"):
 
 
 class _Listed:
-    def __init__(self, rs=()):
-        self.rs = list(rs)
+    """A provider listing ``rs``; its job's status is ``state`` (over, by default)."""
+
+    def __init__(self, rs=(), state="succeeded"):
+        self.rs, self.state = list(rs), state
 
     def resources(self):
         return list(self.rs)
+
+    def status(self, job_id):
+        from rplat.slots import JobStatus
+
+        if self.state is None:
+            raise ConnectionError("provider unreachable")
+        return JobStatus(job_id, self.state)
 
 
 def test_a_hand_close_keeps_the_state_the_adapter_said(tmp_path):
@@ -586,18 +595,32 @@ def test_a_close_is_refused_while_the_runner_runs_here_even_after_its_attempt_en
     assert _outstanding(p) == Decimal("1.00")
 
 
-def test_a_close_below_what_the_provider_says_the_job_charged_is_refused(tmp_path):
-    """Round 1 blocker 2: the provider's list (read by the close) priced the job at 0.09, and a close at 0.00
-    went ahead."""
+@pytest.mark.parametrize("given, charge, total", [("0.05", 0.09, "0.09"), ("1.00", 1.004, "1.01"),
+                                                  ("1.00", 7.5, "7.50"), ("0.20", 0.09, "0.20")])
+def test_a_close_records_at_least_what_the_provider_says_the_job_charged(tmp_path, given, charge, total):
+    """Round 1 blocker 2 and Grok: the provider's list (read by the close) priced the stopped job above the amount
+    given (0.09 against 0.05; a clamp cents up past the estimate; a leak far past it) and the close recorded the
+    amount, which then stuck. It records max(amount, the charge whole cents up), the excess as a shortfall."""
     p, rid = home(tmp_path), "job_00000000000000d3"
     _orphan_claim(p, rid, attempt_entry=True)
-    listed = _Listed([_priced("fc-settled", 0.09)])
-    args = dict(workspace_id=WS, run_id=rid, attempt=1, reason="from the bill", member_id=MEM, approver=_alice(p),
-                adapter=listed, policy=policy())
-    with pytest.raises(jobs.JobsRefused, match="charged 0.09, more than 0.05"):
-        jobs.close_attempt(p, amount="0.05", **args)
+    done = jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, reason="from the bill", member_id=MEM,
+                              approver=_alice(p), adapter=_Listed([_priced("fc-settled", charge)]), policy=policy(),
+                              amount=given)
+    s = Ledger(p.meta, WS, policy()).summary()
+    assert done.amount == total and s["actuals"] == total and s["outstanding"] == "0.00", (done, s)
+    assert ("difference" in done.note) == (Decimal(total) > Decimal(given))
+    assert jobs.list_runs(p, WS)[0]["spent"] == total
+
+
+@pytest.mark.parametrize("state", ["running", "pending", None])
+def test_a_close_is_refused_while_the_adapter_does_not_say_its_job_is_over(tmp_path, state):
+    """Grok: close never asked the adapter, so a job running but missing from the provider's list was closed."""
+    p, rid = home(tmp_path), "job_00000000000000d6"
+    _orphan_claim(p, rid, attempt_entry=True)
+    with pytest.raises(jobs.JobsRefused, match="stop it first|cannot be read"):
+        jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="1.00", reason="x", member_id=MEM,
+                           adapter=_Listed([], state=state), policy=policy())
     assert _outstanding(p) == Decimal("1.00")
-    assert jobs.close_attempt(p, amount="0.09", **args).amount == "0.09"
 
 
 def test_a_charge_above_an_actual_already_written_is_recorded_and_alerted(tmp_path):
@@ -659,3 +682,34 @@ def test_a_close_of_an_estimate_already_settled_says_its_amount_is_not_used_and_
                               now=time.time() + jobs.SUBMIT_S + jobs.STALE_S + 1)
     assert "already settled at 1.00" in done.note and "0.30 given is not used" in done.note
     assert done.attempt_end["cost_usd"] == 1.0 and done.amount == "1.00"
+
+
+def test_an_interrupted_runner_whose_cancel_is_not_confirmed_writes_no_end(tmp_path):
+    """Grok: _interrupted wrote attempt_end and the run's end after a cancel nothing confirmed (the cap-cancel path
+    already did not): the run could be resumed beside a job that still ran."""
+    p, fc = home(tmp_path), cloud(tmp_path)
+
+    class Stuck(FakeCloud):
+        def cancel(self, job_id):
+            raise ConnectionError("provider unreachable")
+
+        def terminate(self, resource_id):
+            raise ConnectionError("provider unreachable")
+
+    sc = Stuck(root=fc.root, usd_per_hour=36.0, poll_s=0.01)
+
+    def interrupt(adapter, n):  # the runner is interrupted (Ctrl-C) while it follows the job
+        def status(job_id):
+            raise KeyboardInterrupt()
+        adapter.status = status
+
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            run(p, sc, cmd=["sleep", "30"], before_attempt=interrupt, teardown_s=0.2)
+        (j,) = jobs.journals(p.meta)
+        assert j.attempt_end(1) is None and j.end is None and j.actual(1) is None, j.entries
+        assert _outstanding(p) > 0
+        assert any(e.get("problem", "").count("not confirmed stopped") for e in j.of("leftover"))
+    finally:
+        for r in FakeCloud.resources(sc):
+            FakeCloud.terminate(sc, r.id)
