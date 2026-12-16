@@ -24,6 +24,7 @@ from test_chi1017_allow_export import _set_rights, captured, export_rows, home, 
 from test_r3_rights_permission import world  # noqa: F401  (fixture)
 
 from rplat.api.auth import ADMIN, ENGINEER
+from rplat.data import index as R_index
 from rplat.data import rights as R
 from rplat.data.export import export_decision
 from rplat.data.index import (
@@ -467,7 +468,11 @@ def test_a_members_grant_row_with_no_record_allows_nothing(tmp_path):
     w.revise([{"step": "curate"}])
     w.ds.refresh()
     d = export_decision(w.ds, eid, "lerobot")
-    assert not d["allowed"] and "no recorded decision allows its lerobot export" in d["reason"], d
+    # round 2: the revise's meta copy never carries the uncounted grant, so the copy is named first
+    assert not d["allowed"] and "does not allow a lerobot export in the meta" in d["reason"], d
+    assert "lerobot" not in w.platform.meta.get(Episode, eid).allowed_exports
+    assert "no recorded decision allows its lerobot export" in R_index.export_row_problem(w.index, w.platform.meta,
+                                                                                         eid, "lerobot")
     grant_export(w.index, w.platform.meta, eid, "lerobot")  # the checked grant: recorded, so it counts
     w.revise([{"step": "curate"}])
     w.ds.refresh()
@@ -564,3 +569,70 @@ def test_a_licence_decided_again_in_another_case_is_the_same_licence(tmp_path, f
     d = export_decision(w.ds, eid, "lerobot")
     assert d["allowed"], d
     assert export_decision(w.ds, rev.episode_ids[0], "lerobot")["allowed"]
+
+
+# ---------------------------------------------------------------- round 2: no copy allows what the export would not
+
+
+def _export_without_index(home, tmp_path, rev, name):
+    empty = tmp_path / f"empty-{name}"
+    empty.mkdir()
+    return run("export", "lerobot", rev.id, "--out", str(tmp_path / name), "--raw-dir", str(home), "--index",
+               str(empty))
+
+
+def test_a_members_row_with_no_record_never_reaches_a_revisions_meta_copy(home, tmp_path):
+    """Opus round 2, repro 1 (sidedoor.py): a member's grant row with no record went into the meta store's copy at
+    the next revise, and the export of that revision with an empty index read only that copy and exported."""
+    world, (eid,) = captured(home)
+    (owner,) = owners(world.platform.meta)
+    side_door_grant(world.index, eid, "lerobot", member_id=owner.id)
+    world.ds.refresh()
+    rev = world.revise([{"step": "curate"}]).revision
+    assert "lerobot" not in world.platform.meta.get(Episode, eid).allowed_exports
+    code, out = _export_without_index(home, tmp_path, rev, "hx")
+    assert code == 1 and "does not allow a lerobot export in the meta" in out, out
+    assert not (tmp_path / "hx").exists()
+
+
+def test_a_grant_recorded_in_a_store_of_ones_own_never_reaches_a_revisions_meta_copy(home, tmp_path, monkeypatch):
+    """Opus round 2, repro 2 (cfg_bypass.py): a ``rplat.yaml`` in the caller's folder named the real home with the
+    caller's own store, so the grant was recorded there and its row landed in the real index; the next revise
+    copied it into the honest store's meta copy, and the export with an empty index exported."""
+    from rplat.platform import Platform
+    from rplat.schema import Member, Role, Workspace
+
+    world, (eid,) = captured(home)
+    ws = world.index.episode(eid).workspace_id
+    evil = tmp_path / "evil"
+    store = Platform.ephemeral(evil / "store").meta
+    for ev in world.platform.meta.find(Event):
+        store.put(ev)
+    store.put(Workspace(id=ws, workspace_id=ws, name="x")) if store.try_get(Workspace, ws) is None else None
+    mal = derived_id("mem", ws, "mallory")
+    store.put(Member(id=mal, workspace_id=ws, kind="person", display_name="mallory", login_subject="mallory"))
+    store.put(Role(id=derived_id("role", mal, "admin"), workspace_id=ws, member_id=mal, name="admin",
+                   granted_by=mal))
+    (evil / "rplat.yaml").write_text(f"home: {home}\nmeta:\n  adapter: sqlite\n  config:\n    path: {store.path}\n")
+    monkeypatch.chdir(evil)
+    try:
+        world.index.add_label(eid, "allowed_export", "lerobot", member_id=mal, meta=store)
+    except RightsRefused:
+        pass  # refused at the source is fine too; what follows must hold either way
+    monkeypatch.chdir(tmp_path)
+    world.ds.refresh()
+    rev = world.revise([{"step": "curate"}]).revision
+    assert "lerobot" not in world.platform.meta.get(Episode, eid).allowed_exports
+    code, out = _export_without_index(home, tmp_path, rev, "hw")
+    assert code == 1 and "does not allow a lerobot export in the meta" in out, out
+    assert not (tmp_path / "hw").exists()
+
+
+@pytest.mark.parametrize("odd", ["B\u017fD-3-Clause", "\u212aelvin-1.0", "Ma\u00df-1.0", "MI\u0422"], ids=repr)
+def test_a_licence_id_outside_ascii_is_never_clear_or_the_same_as_an_ascii_one(odd):
+    """Round 2: ``casefold`` made the long s, the Kelvin sign and ``ß`` pass for Latin letters, and the long-s id
+    was a clear licence."""
+    plain = odd.replace("\u017f", "s").replace("\u212a", "K").replace("\u00df", "ss").replace("\u0422", "T")
+    assert R.clean_license(odd) is None and R.clean_license(plain) == plain
+    assert not R.same_licence(odd, plain) and not R.same_licence(odd, plain.lower())
+    assert R.same_licence(plain.upper(), f"  {plain.lower()} ")

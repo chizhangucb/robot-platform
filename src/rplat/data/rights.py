@@ -137,13 +137,18 @@ def unclear_word(value: str) -> bool:
 
 
 def same_licence(a: object, b: object) -> bool:
-    """Whether two licence ids name one licence: spaces around and inside runs, and case, do not count (``MIT``
-    after ``mit`` is the same decision, CHI-1030). None, or anything not a string, is never the same as anything."""
+    """Whether two licence ids name one licence: ASCII spaces around and inside runs, and ASCII case, do not count
+    (``MIT`` after ``mit`` is the same decision, CHI-1030). Nothing outside ASCII is folded (no ``casefold``: the
+    long s, the Kelvin sign and ``ß`` would pass for Latin letters, R2 round 2). None, or anything not a string, is
+    never the same as anything."""
     return isinstance(a, str) and isinstance(b, str) and _licence_id(a) == _licence_id(b)
 
 
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
 def _licence_id(value: str) -> str:
-    return " ".join(value.split()).casefold()
+    return re.sub(r"[ \t\r\n\f\v]+", " ", value).strip(" ").translate(_ASCII_LOWER)
 
 
 def licence_key(value: str) -> str:
@@ -154,8 +159,11 @@ def licence_key(value: str) -> str:
 def clean_license(value: object) -> str | None:
     """The licence as stated (surrounding spaces dropped), or None when it is missing or names no licence
     (``unclear_word``: any spelling of a word in ``UNCLEAR_LICENSES``, such as ``other``, ``N/A``, ``n.a.``,
-    `` None ``, ``NOASSERTION``, ``tbd``, ``N0NE``, or any letter or digit outside ASCII)."""
-    if isinstance(value, str) and not unclear_word(value):
+    `` None ``, ``NOASSERTION``, ``tbd``, ``N0NE``, or any letter or digit outside ASCII), or any character that
+    is not its own compatibility form (``NFKC``): the long s, the Kelvin sign, a ligature or a full-width letter
+    passes for a Latin one once normalized, so it is refused rather than read as that letter (R2 round 2). An accent
+    on a composed letter (``Café``) still leaves a licence clear, as CHI-1063 round 1 decided."""
+    if isinstance(value, str) and not unclear_word(value) and unicodedata.normalize("NFKC", value) == value:
         return value.strip()
     return None
 

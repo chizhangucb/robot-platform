@@ -114,7 +114,31 @@ class Datasets:
     def captured(self) -> dict[str, Episode]:
         if self._captured is None:
             self._captured = {e.id: e for e in self.index.episodes()} if self.index is not None else {}
+            grants: dict[str, list[dict[str, Any]]] = {}
+            if self._captured:
+                for r in self.index.rows("label"):
+                    if r["episode_id"] in self._captured:
+                        grants.setdefault(r["episode_id"], []).append(r)
+            for eid, rows in grants.items():
+                self._captured[eid] = self._counted_exports(self._captured[eid], rows)
         return self._captured
+
+    def _counted_exports(self, e: Episode, rows: Sequence[Mapping[str, Any]] | None = None) -> Episode:
+        """``e`` with only the allowed exports the export counts (R2 round 2): a format the index's grant rows allow
+        with no record behind them in this meta store (``index.unbacked_grant_problem``) is dropped, so no copy a
+        revise writes (the meta store's, a derived one) allows what the export of the index copy would refuse."""
+        if self.index is None or not e.allowed_exports:
+            return e
+        from rplat.data.index import recorded_export_decisions, unbacked_grant_problem
+
+        if rows is None:
+            rows = [r for r in self.index.rows("label") if r["episode_id"] == e.id]
+        if not any(r["key"] == "allowed_export" for r in rows):
+            return e
+        recs, _ = recorded_export_decisions(self.meta, e.id)
+        drop = {f for f in e.allowed_exports if unbacked_grant_problem(rows, recs, f)}
+        return e.model_copy(update={"allowed_exports": tuple(f for f in e.allowed_exports if f not in drop)}) \
+            if drop else e
 
     def refresh(self) -> None:
         self._captured = None
@@ -269,6 +293,8 @@ class Datasets:
                     self.meta.put(self.session(e.session_id))
                 except KeyError:
                     pass
+            if (self._captured or {}).get(e.id) is not e:  # captured() counted it already
+                e = self._counted_exports(e)  # never a format the export would not count (R2 round 2)
             old = self.meta.try_get(Episode, e.id)
             if old is not None and old.source != e.source:
                 e = e.model_copy(update={"source": "generated"})
