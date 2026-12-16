@@ -95,17 +95,26 @@ def demo_wiring(station: str, policy: str | None) -> tuple[object, dict[str, dic
     from rplat import yamlfile
     from rplat.station.discovery import check_policy_runtime, load_wiring
 
+    def read(f: Path) -> tuple[str, str]:  # read once: the bytes hashed are the bytes parsed
+        try:
+            data = f.read_bytes()
+            return data.decode("utf-8"), hashlib.sha256(data).hexdigest()
+        except (OSError, UnicodeError) as e:
+            raise ValueError(f"{f}: cannot read the config: {' '.join(str(e).split())}") from None
+
     sfile = config_file(station, STATIONS_DIR)
-    wiring = load_wiring(sfile)
-    used = {"station": {"file": str(sfile), "sha256": hashlib.sha256(sfile.read_bytes()).hexdigest()}}
+    text, sha = read(sfile)
+    wiring = load_wiring(sfile, text=text)
+    used = {"station": {"file": str(sfile), "sha256": sha}}
     if policy is not None:
         pfile = config_file(policy, POLICIES_DIR)
+        text, sha = read(pfile)
         try:
-            raw = yamlfile.load(pfile.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, yaml.YAMLError) as e:
+            raw = yamlfile.load(text)
+        except yaml.YAMLError as e:
             raise ValueError(f"{pfile}: cannot read the policy config: {' '.join(str(e).split())}") from None
         wiring = dataclasses.replace(wiring, policy=check_policy_runtime(raw, f"{pfile}"))
-        used["policy"] = {"file": str(pfile), "sha256": hashlib.sha256(pfile.read_bytes()).hexdigest()}
+        used["policy"] = {"file": str(pfile), "sha256": sha}
     return wiring, used
 
 

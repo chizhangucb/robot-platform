@@ -238,3 +238,34 @@ def test_the_policy_server_is_closed_when_setup_fails_after_it_started(tmp_path,
     with pytest.raises(OSError, match="disk full"):
         _run(tmp_path, dataclasses.replace(wiring, control_hz=50.0))
     assert len(closes) == 1 and closes[0].closed_by_run
+
+
+def test_the_config_hash_names_the_bytes_that_were_read(tmp_path, monkeypatch):
+    """A config file replaced while the demo reads it: the wiring and the reported sha256 come from one read."""
+    import hashlib
+
+    station, policy = tmp_path / "station.yaml", tmp_path / "policy.yaml"
+    station.write_text("station: sim7\nrobot: sim7\n")
+    policy.write_text("adapter: http\nserve: fake_remote\n")
+    later = {station: b"station: sim6\nrobot: sim6\n", policy: b"adapter: http\nurl: http://127.0.0.1:9\n"}
+    reads: dict = {}
+    real_bytes, real_text = Path.read_bytes, Path.read_text
+
+    def swap(self):
+        reads[self] = reads.get(self, 0) + 1
+        return later[self] if self in later and reads[self] > 1 else real_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", swap)
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: swap(self).decode(k.get("encoding") or "utf-8"))
+    wiring, used = demo_wiring(str(station), str(policy))
+    monkeypatch.setattr(Path, "read_bytes", real_bytes)
+    monkeypatch.setattr(Path, "read_text", real_text)
+    first = {station: b"station: sim7\nrobot: sim7\n", policy: b"adapter: http\nserve: fake_remote\n"}
+    if wiring.robot == "sim7":
+        assert used["station"]["sha256"] == hashlib.sha256(first[station]).hexdigest()
+    else:
+        assert used["station"]["sha256"] == hashlib.sha256(later[station]).hexdigest()
+    if wiring.policy.get("serve") == "fake_remote":
+        assert used["policy"]["sha256"] == hashlib.sha256(first[policy]).hexdigest()
+    else:
+        assert used["policy"]["sha256"] == hashlib.sha256(later[policy]).hexdigest()

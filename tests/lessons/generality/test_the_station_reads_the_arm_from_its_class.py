@@ -68,3 +68,21 @@ def test_a_run_that_cannot_honour_the_policy_runtime_config_refuses_it(tmp_path)
         run_takeover_session(Platform.ephemeral(tmp_path / "home"), wiring, workspace_id=snap.LOCAL_WORKSPACE_ID,
                              operator=ScriptedOperator(0.5, 0.5), settings=TakeoverSettings(leader_drive=False), allow_fakes=True,
                              sim_time=True, threaded=False)
+
+
+@pytest.mark.parametrize("cls", [Sim6Arm, Sim7Arm])
+def test_the_recorded_asset_pins_are_the_ones_the_model_was_checked_against(cls, monkeypatch):
+    """pins.json changed after the arm loaded its MJCF: the arm still records the pins it checked the MJCF with."""
+    real = cls.asset_pins.__func__
+    calls = {"n": 0}
+
+    def pins(c):
+        calls["n"] += 1
+        got = real(c)
+        return got if calls["n"] == 1 else {k: "ab" * 32 for k in got}
+
+    monkeypatch.setattr(cls, "asset_pins", classmethod(pins))
+    arm = cls(role="follower")
+    recorded = arm.devices()[0]["asset_pins"]
+    monkeypatch.undo()
+    assert recorded == cls.asset_pins()

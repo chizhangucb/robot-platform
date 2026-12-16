@@ -211,11 +211,25 @@ class _Wire:
             self._conn = None
 
     def request(self, method: str, path: str, body: bytes | None = None) -> tuple[int, bytes]:
-        """``(status, body)`` within ``timeout_s`` from the first byte sent to the last byte read."""
+        """``(status, body)`` within ``timeout_s`` from the first byte sent to the last byte read. Each socket wait
+        has the timeout, and a watchdog shuts the socket at the deadline: a reply that trickles in, each byte within
+        the timeout, is still cut off at ``timeout_s`` (never waited out)."""
         with self._lock:
             deadline = time.monotonic() + self.timeout_s
+            expired = threading.Event()
+            c = self._connection()
+
+            def cut() -> None:
+                expired.set()
+                sock = getattr(c, "sock", None)
+                if sock is not None:
+                    with contextlib.suppress(OSError):
+                        sock.shutdown(socket.SHUT_RDWR)
+
+            watchdog = threading.Timer(self.timeout_s, cut)
+            watchdog.daemon = True
+            watchdog.start()
             try:
-                c = self._connection()
                 c.request(method, path, body=body, headers={"Content-Type": "application/json"} if body else {})
                 r = c.getresponse()
                 data = r.read()
@@ -226,9 +240,14 @@ class _Wire:
                                     f"{self.timeout_s:g} s") from e
             except (OSError, http.client.HTTPException) as e:
                 self._drop()
+                if expired.is_set():
+                    raise RemoteTimeout(f"policy server {self.kind}:{self.where}: the reply to {path} did not "
+                                        f"finish within {self.timeout_s:g} s") from e
                 raise RemotePolicyError(f"policy server {self.kind}:{self.where}: {path} failed: "
                                         f"{type(e).__name__}: {e}") from e
-            if time.monotonic() > deadline:  # each socket wait has the timeout; the whole call must too
+            finally:
+                watchdog.cancel()
+            if expired.is_set() or time.monotonic() > deadline:  # the socket may be shut: never reuse it
                 self._drop()
                 raise RemoteTimeout(f"policy server {self.kind}:{self.where}: the reply to {path} took longer than "
                                     f"{self.timeout_s:g} s")
@@ -343,9 +362,16 @@ class HttpPolicy(Policy):
         self._obs, self._act, self._names = obs, act, tuple(act.names)
 
     def reset(self) -> None:
+        """Done only when the server says so: 200 with ``{"ok": true}``. Anything else is an error, never a reset."""
         status, data = self._wire.request("POST", "/v1/reset", b"{}")
         if status != 200:
             raise RemotePolicyError(f"policy server {self.url}: reset replied {status}: {data[:200]!r}")
+        try:
+            body = json.loads(data)
+        except (ValueError, UnicodeError):
+            body = None
+        if not (isinstance(body, dict) and body.get("ok") is True):
+            raise RemotePolicyError(f"policy server {self.url}: reset replied 200 without ok: true: {data[:200]!r}")
 
     def infer(self, inp: PolicyInput):
         from pydantic import ValidationError

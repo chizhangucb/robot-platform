@@ -63,8 +63,8 @@ class Sim7Arm(Sim6Arm):
         return json.loads((assets.HERE / "sim7" / "pins.json").read_text(encoding="utf-8"))
 
     @classmethod
-    def asset_file(cls, asset_root: Any = None) -> Any:
+    def asset_bytes(cls, pins: dict[str, str], asset_root: Any = None) -> bytes:
         from rplat import assets
 
         root = assets.HERE / "sim7" if asset_root is None else asset_root
-        return assets.asset_path(cls.ASSET_FILE, root, pinned=cls.asset_pins())
+        return assets.checked_bytes(cls.ASSET_FILE, root, pinned=pins)

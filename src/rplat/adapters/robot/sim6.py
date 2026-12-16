@@ -128,11 +128,11 @@ class Sim6Arm(Robot):
         return assets.pins()
 
     @classmethod
-    def asset_file(cls, asset_root: Any = None) -> Any:
-        """The checked path of this arm's MJCF (its bytes match the pin)."""
+    def asset_bytes(cls, pins: dict[str, str], asset_root: Any = None) -> bytes:
+        """This arm's MJCF, read once and checked against ``pins`` (the ones the arm records)."""
         from rplat import assets
 
-        return assets.asset_path(cls.ASSET_FILE) if asset_root is None else assets.asset_path(cls.ASSET_FILE, asset_root)
+        return assets.checked_bytes(cls.ASSET_FILE, assets.HERE if asset_root is None else asset_root, pinned=pins)
 
     def __init__(self, role: str = "follower", control_hz: float = 50.0,
                  clock: Callable[[], float] = time.monotonic, asset_root: Any = None,
@@ -142,8 +142,8 @@ class Sim6Arm(Robot):
 
         self._np, self._mj = np, mujoco
         hz = _positive(control_hz, "control_hz")
-        path = self.asset_file(asset_root)
-        self.model = mujoco.MjModel.from_xml_path(str(path))
+        self._asset_pins = dict(self.asset_pins())  # read once: the pins checked are the pins recorded
+        self.model = mujoco.MjModel.from_xml_string(self.asset_bytes(self._asset_pins, asset_root).decode("utf-8"))
         base_dt = float(self.model.opt.timestep)
         self._substeps = max(1, math.ceil(1.0 / (hz * base_dt) - 1e-9))
         self.model.opt.timestep = 1.0 / (hz * self._substeps)
@@ -194,7 +194,7 @@ class Sim6Arm(Robot):
         arm = self._eq.arms[0]
         return [{"role": arm.role, "kind": "arm", "serial": arm.serial, "adapter": self.MODEL,
                  "joint_names": list(self.joint_names), "command_space": "joint_position",
-                 "asset_pins": self.asset_pins()}]
+                 "asset_pins": dict(self._asset_pins)}]
 
     def _pose(self, values: Any, what: str) -> Any:
         np = self._np

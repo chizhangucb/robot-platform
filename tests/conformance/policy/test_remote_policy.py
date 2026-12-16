@@ -251,3 +251,87 @@ def test_a_request_with_a_bad_length_is_refused_by_the_server(served):
     r = conn.getresponse()
     assert r.status == 400 and b"Content-Length" in r.read()
     c.close()
+
+
+# ---------------------------------------------------------------- a server that answers slowly, a little at a time
+
+
+def _slow_server(sock_dir, head: bytes, body: bytes, gap_s: float, slow_head: bool):
+    """A unix socket server that answers one request with ``head`` then ``body``, one byte per ``gap_s`` (the head
+    too when ``slow_head``): each byte comes well within the client's timeout, the whole reply does not."""
+    import socket
+    import threading
+
+    path = str(sock_dir / "slow.sock")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    srv.listen(1)
+    stop = threading.Event()
+
+    def serve():
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            return
+        with conn:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                part = conn.recv(4096)
+                if not part:
+                    return
+                buf += part
+            try:
+                if not slow_head:
+                    conn.sendall(head)
+                for b in (head if slow_head else b"") + body:
+                    if stop.wait(gap_s):
+                        return
+                    conn.sendall(bytes([b]))
+            except OSError:
+                return
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    return f"unix://{path}", srv, stop
+
+
+@pytest.fixture
+def short_dir():
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    d = Path(tempfile.mkdtemp(prefix="rpl-"))  # unix socket paths are short: not under pytest's tmp_path
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
+
+
+@pytest.mark.parametrize("slow_head", [False, True], ids=["slow_body", "slow_head"])
+def test_a_reply_that_trickles_in_is_refused_by_its_timeout(short_dir, slow_head):
+    body = b'{"ok":true,"pad":"' + b"x" * 40 + b'"}'
+    head = f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+    url, srv, stop = _slow_server(short_dir, head, body, gap_s=0.05, slow_head=slow_head)
+    c = HttpPolicy(url, timeout_s=0.3)
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(RemoteTimeout):
+            c._wire.request("POST", "/v1/reset", b"{}")
+        assert time.monotonic() - t0 < 0.6  # bounded by timeout_s, not by how long the server keeps trickling
+    finally:
+        stop.set()
+        c.close()
+        srv.close()
+
+
+@pytest.mark.parametrize("body", [b'{"ok":false}', b"<html>fine</html>", b"", b"[]"])
+def test_a_reset_is_done_only_when_the_server_says_ok(served, client, monkeypatch, body):
+    real = served._srv.RequestHandlerClass._send
+
+    def send(self, status, data):
+        if self.path == "/v1/reset":
+            data = body
+        return real(self, status, data)
+
+    monkeypatch.setattr(served._srv.RequestHandlerClass, "_send", send)
+    with pytest.raises(RemotePolicyError, match="reset"):
+        client.reset()

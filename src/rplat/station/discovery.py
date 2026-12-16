@@ -89,12 +89,13 @@ class SimWiring:
                          dict(self.safety), self.robot, dict(self.policy))
 
 
-def load_wiring(path: str | Path | None) -> SimWiring:
-    """Read a station config (YAML). No path: the nominal sim6 wiring. Unknown keys and bad values are refused."""
+def load_wiring(path: str | Path | None, text: str | None = None) -> SimWiring:
+    """Read a station config (YAML). No path: the nominal sim6 wiring. Unknown keys and bad values are refused.
+    ``text``: the config already read from ``path`` (so a caller hashes exactly the bytes that were parsed)."""
     if path is None:
         return SimWiring()
     try:
-        d = yamlfile.load(Path(path).read_text(encoding="utf-8"))
+        d = yamlfile.load(Path(path).read_text(encoding="utf-8") if text is None else text)
     except (OSError, UnicodeError, yaml.YAMLError) as e:
         raise ConfigError(f"{path}: cannot read the station config: {' '.join(str(e).split())}") from None
     d = {} if d is None else d
