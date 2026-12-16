@@ -28,6 +28,8 @@ def failures_view(request: Request, p: Principal, station_id: str | None = None)
 
     st = store(request, p)
     stations = {s.id: s for s in st.find(Station)}
+    if station_id is not None and not station_id.strip():
+        raise ValueError("station_id is blank: name a station, or leave it out for every station")
     if station_id is not None:
         stations = {station_id: get(st, Station, station_id, "sta")}
     platform = request.app.state.platform
@@ -76,5 +78,6 @@ def failures_page(workspace_id: str, request: Request, station_id: str | None = 
                   p: Principal = Depends(requires("station:read"))) -> Any:
     from rplat.api.routes.rescue import render
 
-    view = answer(lambda: failures_view(request, p, station_id))
+    # the form's "every station" choice submits an empty station_id: on this page that is the whole workspace
+    view = answer(lambda: failures_view(request, p, station_id or None))
     return render("failures/failures.html", view=view, **frame(request, p, "rescue"))

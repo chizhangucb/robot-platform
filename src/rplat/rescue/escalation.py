@@ -536,6 +536,8 @@ class _Desk:
             self._handle("state", None)
             return
         self.open = cur
+        if cur.session_id != self.session_id:
+            return  # another run's request (this run's alert joined it): its claim and asks are that run's to act on
         claim = (cur.claimed_by, cur.claimed_ns) if cur.state == CLAIMED else None
         if claim != self._claimant:
             if self._claimant is not None:
@@ -562,7 +564,7 @@ class _Desk:
         operator said), this run's session and the request it serves."""
         if state is not None:
             self._state = state
-        o = self.open
+        o = self.open if self.open is not None and self.open.session_id == self.session_id else None
         self.queue.report(self.station_id, {"state": self._state, "session_id": self.session_id, "console": True,
                                             "request_id": o.request_id if o is not None else None,
                                             "claimed_by": self._claimant[0] if self._claimant else None})

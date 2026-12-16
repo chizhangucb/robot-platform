@@ -452,6 +452,17 @@ def test_the_failures_list_shows_failed_episodes_with_their_labels_and_rescue(fr
     assert c.get(f"/workspaces/{WS}/failures?station_id=sta_0000000000000000").status_code == 404
 
 
+def test_every_station_on_the_failures_page_is_the_whole_workspace_and_a_blank_api_filter_is_refused(fresh_site):
+    c = fresh_site.client("op")
+    every = c.get(f"/web/workspaces/{WS}/failures?station_id=", headers=HTML)  # what the form's first choice sends
+    assert every.status_code == 200
+    assert every.text.count('class="card') == c.get(f"/web/workspaces/{WS}/failures", headers=HTML).text.count(
+        'class="card')
+    for blank in ("", "%20"):
+        r = c.get(f"/workspaces/{WS}/failures?station_id={blank}")
+        assert r.status_code == 422 and "station_id is blank" in r.json()["detail"], r.text
+
+
 # ---------------------------------------------------------------- the live part
 
 

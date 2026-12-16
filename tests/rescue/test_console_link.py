@@ -390,6 +390,33 @@ def test_a_request_another_run_opened_is_never_served_by_this_one(q):
     assert q.look(STA).report["request_id"] is None
 
 
+def test_a_run_whose_alert_joins_another_runs_request_never_takes_the_arm_for_it(q):
+    other = q.request(STA, station="sim6-b", rung="operator_rescue", cause="stuck", monitor="stuck",
+                      session_id="ses_0000000000000002")[0]
+    d = desk(q)
+    joined = asked(d)  # this run's alert finds the other run's request open and joins it
+    assert joined.request_id == other.request_id
+    assert q.look(STA).report["request_id"] is None  # this run says it serves no request
+    q.claim(STA, "sam", request_id=other.request_id)
+    q.ask(STA, "sam", "takeover", request_id=other.request_id)
+    d.poll()
+    assert d.operator.poll(AUTONOMOUS, 1.0, 1.0) is None
+    assert not {"rescue_claimed", "rescue_takeover_asked"} & set(types(d))
+
+
+def test_a_refresh_that_finds_another_runs_request_never_takes_the_arm_for_it(q):
+    d = desk(q)
+    e = asked(d)
+    q.resolve(STA, "pat", "stuck", request_id=e.request_id, claim=True)
+    other = q.request(STA, station="sim6-b", rung="operator_rescue", cause="stuck", monitor="stuck",
+                      session_id="ses_0000000000000002")[0]
+    assert d.still_open() and d.open.request_id == other.request_id
+    q.claim(STA, "sam", request_id=other.request_id)
+    q.ask(STA, "sam", "takeover", request_id=other.request_id)
+    d.poll()
+    assert d.operator.poll(AUTONOMOUS, 1.0, 1.0) is None and "rescue_takeover_asked" not in types(d)
+
+
 def test_a_poll_that_fails_holds_the_station_once_and_stops_reading(q):
     holds = []
     d = desk(q, holds)
