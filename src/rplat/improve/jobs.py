@@ -66,9 +66,10 @@ Data shape
   provider cannot tell) a person closes, with a reason and the amount it cost. Refused while its runner still runs
   on this machine, while the provider's list cannot be read or lists something billing that could be that
   attempt's, or while its named job is not over. The attempt's estimate is settled in the ledger (``Ledger.settle``:
-  anything but the estimate only with a person signed in), never below what the provider says the job charged (the
-  excess is a shortfall row), and never below the estimate when the attempt names no job or its runner was on
-  another host (that runner may still be inside submit, or its job may still bill). The attempt gets its end only
+  anything but the estimate only with a person signed in) in one write, never below what the provider says the job
+  charged (a charge above the estimate is recorded as the provider's figure, with no person), and never below the
+  estimate unless the provider lists the job's resources stopped with a known charge and its runner is proven gone
+  (a runner elsewhere may still be inside submit, a list may lag or not have priced it yet). The attempt gets its end only
   onto the journal the close read (refused if it moved meanwhile), and the run its end once every attempt ended and
   settled. A runner that finds its attempt closed when its submit returns journals its job under it (``closed``),
   stops it, records what it charged, and alerts; a job that will not stop is a leftover a sweep terminates and
@@ -2063,10 +2064,12 @@ def close_attempt(platform: Any, *, workspace_id: str, run_id: str, attempt: int
     names (it may be this one's machine), a named job whose status the adapter reads and is not over, or an amount
     for an attempt with no estimate. The settlement itself is ``Ledger.settle``: any amount but the estimate needs
     ``approver`` to name a person signed in (``ApprovalRefused`` otherwise). What is recorded is never below what
-    the provider (or the runner's journal) says the job charged, whole cents up: the excess is recorded as a
-    shortfall and said. When the attempt names no job, or its runner was on another host, it is never below the
-    estimate either (an amount below it is raised to it, and said): that runner may still be inside submit, and
-    nothing here can tell. Then the attempt's end is written (``closed_by``, its cost the ledger's), only onto the
+    the provider (or the runner's journal) says the job charged, whole cents up, written once at that figure (so the
+    estimate never holds less in between), and said; a charge above the estimate is recorded as the provider's
+    figure (``record_actual``, no person). It is never below the estimate either (an amount below it is raised to
+    it, and said) when the attempt names no job, its runner was on another host, or the provider's list does not
+    show the job's resources stopped with a known charge: that runner may still be inside submit, the list may lag
+    or not have priced it, and nothing here can tell. Then the attempt's end is written (``closed_by``, its cost the ledger's), only onto the
     journal as this close read it (anything else written meanwhile refuses the end, by name) and, once every
     attempt of the run ended and settled, the run's end. Each step is written once, so a close that stopped part way
     is run again to finish."""
