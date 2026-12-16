@@ -5,29 +5,38 @@ One container serves the API. Railway builds the `Dockerfile` and checks `/healt
 ## What runs
 
 - `rplat serve --host 0.0.0.0 --port $PORT`
-- `GET` and `HEAD` `/health` are open. Every other path needs a login token (bearer), else 401. The check runs before routing, so a logged-out caller gets 401 for any method (HEAD, OPTIONS, wrong method), trailing slash or encoded slash, whether or not the path exists. Slash redirects are off. A logged-in caller gets a route's own 404 and headers.
-- The container runs as a non-root user (`rplat`) that owns `/data`. Base image and uv are pinned by digest; bump them on purpose.
+- `GET` and `HEAD` `/health` are open, and so are the web app's sign-in pages (`/web/login`, `/web/login/code`, `/web/login/link`, `/web/logout`, `/web/app.css`). Every other path needs a login token (a bearer header, or the web app's session cookie), else 401. The check runs before routing, so a logged-out caller gets 401 for any method (HEAD, OPTIONS, wrong method), trailing slash or encoded slash, whether or not the path exists. Slash redirects are off. A logged-in caller gets a route's own 404 and headers.
+- The container runs as root for now: a Railway volume mounts root-owned, so `RAILWAY_RUN_UID=0` is set. The `Dockerfile` still makes a non-root `rplat` user; going back to it is CHI-1085. Base image and uv are pinned by digest; bump them on purpose.
 - `rplat serve` trusts `X-Forwarded-*` headers (Railway's proxy), so any redirect keeps https.
-- Storage is SQLite and a local folder under `/data` (`RPLAT_HOME`). No add-ons, no database, no volume.
-  - Without a volume, data is lost on every redeploy. Fine for the skeleton. Do not rely on it.
+- Storage is SQLite and a local folder on the Railway volume `rplat-volume` (5 GB, mounted at `/data`). `RPLAT_HOME=/data/demohome`, the demo home, made by hand over `railway ssh` (a seed command is CHI-1085). Data survives redeploys.
 
-## TEMPORARY: fake login
+## Login: Supabase (live since 2026-12-16)
 
-- The image sets `RPLAT_LOGIN=fake` and `RPLAT_ALLOW_FAKE_LOGIN=1`. This is the fake login adapter, kept in memory.
-- It is there only so the login gate is wired. Nobody can sign in through it from outside (no route issues tokens), so every non-health path answers 401.
-- Scope is the login slot only. Meta and blob are real adapters, and `allow_fakes` stays off.
-- With `RPLAT_LOGIN` unset, no login is configured and everything but `/health` is 401.
+The server signs people in with `rplat.adapters.login.supabase`. Railway variables (values live in Railway only, never in the repo):
 
-## Switching to Supabase login (after A13, needs Chi)
+- `RPLAT_LOGIN=supabase`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`
+- `RPLAT_HOME=/data/demohome`, `RAILWAY_RUN_UID=0`, `RPLAT_NO_GL`
 
-A13 landed `rplat.adapters.login.supabase`. Switching the server to it is a step for Chi, since it puts project keys on Railway:
+The `Dockerfile` still sets `RPLAT_LOGIN=fake` and `RPLAT_ALLOW_FAKE_LOGIN=1`; Railway's `RPLAT_LOGIN=supabase` overrides them. Taking them out is CHI-1085.
 
-1. Apply `supabase/migrations/20261215000000_login.sql` to the project (agent keys table, row level security on every rplat table).
-2. Railway variables: `RPLAT_LOGIN=supabase`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`.
-3. Remove `RPLAT_LOGIN=fake` and `RPLAT_ALLOW_FAKE_LOGIN=1` from the `Dockerfile`.
-4. Supabase Auth: email sign-ups on; the magic link mail template shows the code (`{{ .Token }}`), or people paste the whole link into `rplat login`.
+Supabase project settings:
 
-Then `GET /me` with a signed-in token answers 200 and makes the caller's own workspace on first use.
+- `supabase/migrations/20261215000000_login.sql` applied (agent keys table, row level security on every rplat table).
+- Auth, URL configuration: site URL `https://rplat-production.up.railway.app/web/login`, redirect allow list that host plus `/**`.
+- Email sign-ups on. The free plan allows no custom email template, so the mail is Supabase's default magic link (`{{ .ConfirmationURL }}`), with no code in it.
+- The free plan sends 2 sign-in mails an hour, for the whole project. Past that, Supabase answers 429 and the sign-in page says "The sign-in email limit is reached, try again later." (HTTP 503: the server cannot do it now, through no fault of the browser asking). Supabase down says "Sign-in is unavailable right now". `rplat login` prints the same reason on one line. Custom SMTP or the paid plan lifts the limit.
+
+How signing in by email works in a browser:
+
+1. Sign-in page, "Email me a code": the server asks Supabase to mail the person (`/auth/v1/otp`). The page then asks for the code or link.
+2. Clicking the link in the mail opens Supabase's `/auth/v1/verify`, which signs the person in and redirects to the site URL, `/web/login`, with the session in the fragment: `#access_token=...&refresh_token=...&type=magiclink`, or `#error=...&error_description=...` for a used or expired link.
+3. The sign-in page's one inline script clears the fragment from the address bar (`history.replaceState`) and posts the access token in a same-site form to `/web/login/link`. A post from another site is refused (403), as on every sign-in form.
+4. `/web/login/link` asks Supabase about the token now (`verify_fresh`, the same check as any bearer token past the cache): a token of another project, a revoked or an expired one, or an agent key, is refused with the sign-in page and a 401. A person's token becomes the same HttpOnly, SameSite=Lax session cookie the code form sets, for as long as the token lives, and the browser goes to `/web`. A first sign-in makes the person's own workspace.
+5. `#error=...` is shown on the sign-in page as text: ask for a new link.
+
+Pasting the link (or a code, if a template ever shows one) into "Code or link" still works, in the browser and in `rplat login`. The refresh token is not used: when the access token expires (an hour), sign in again.
+
+Check: `GET /me` with a signed-in token answers 200 and makes the caller's own workspace on first use.
 
 ## Local check
 
@@ -64,7 +73,7 @@ Build from main. Hooked up 2026-12-14: every push to `main` deploys service `rpl
 
    `railway status` shows the service id. Fallback: the dashboard, project `rplat`, service `rplat`, Settings, Source, Connect Repo, then branch `main` with automatic deploys on.
 3. Domain: keep the existing `rplat-production.up.railway.app`. Only if the service has none, run `railway domain --service rplat` (or Settings, Networking, Generate Domain). A service gets one Railway domain; with one already there, `railway domain` just shows it.
-4. Leave Variables empty. Do not add add-ons or volumes.
+4. Variables and the volume: as in "Login: Supabase" above. No add-ons.
 
 Run CLI commands for this from a scratch folder after `railway link -p rplat -e production`, not inside the repo.
 

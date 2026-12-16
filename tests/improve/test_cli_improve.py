@@ -110,6 +110,29 @@ def test_ledger_approve_by_a_signed_in_person_and_not_by_an_agent(cli, monkeypat
     assert reqs[0]["approvals"] == [out["approval_id"]]
 
 
+def test_ledger_approve_when_the_login_service_cannot_be_asked_is_refused_by_name(cli, monkeypatch):
+    """Supabase down or rate limiting: a named refusal on one line, never a traceback, and no yes written."""
+    from rplat.cli import login as login_cli
+    from rplat.improve.ledger import request_approval
+    from rplat.slots.base import LoginUnavailable
+    from a11_kit import estimate
+
+    ppl = people(cli.p.meta, WS)
+
+    def down(token):
+        raise LoginUnavailable("supabase GET /auth/v1/user: HTTP 429", rate_limited=True)
+
+    monkeypatch.setattr(ppl.login, "verify_fresh", down, raising=False)
+    monkeypatch.setattr(ppl.login, "verify", down)
+    monkeypatch.setattr(login_cli, "_login", lambda: ppl.login)
+    req = request_approval(cli.p.meta, WS, estimate("7.50"), requested_by=cli.pr.member)
+    monkeypatch.setenv("RPLAT_TOKEN", ppl.alice)
+    r = cli("ledger", "approve", req.id, code=2)
+    assert "login_unavailable" in r.output and "Traceback" not in r.output and r.exception is not None
+    assert not isinstance(r.exception, LoginUnavailable)
+    assert cli.p.meta.find(Event, type="spend_approved") == []
+
+
 def test_a_broken_settings_file_shows_on_the_ledger(cli, tmp_path):
     s = settings(tmp_path, 'spend: {total_cap: 50.5, ask_above: "5"}\n')
     r = cli("ledger", "--settings", s)
