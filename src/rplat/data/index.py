@@ -35,7 +35,7 @@ import pyarrow.parquet as pq
 
 from rplat.data.import_journal import fsync_dir
 from rplat.data.rights import UNCLEAR_LICENSES as UNCLEAR_LICENSES  # CHI-1030: one definition, in rights
-from rplat.data.rights import UNKNOWN, has_restriction, normal_restriction, restriction_key
+from rplat.data.rights import has_restriction, is_restriction, normal_restriction, unknown_word
 from rplat.data.rights import clean_license as clean_license
 from rplat.data.session import (
     COMMITS,
@@ -121,10 +121,19 @@ BASIS_CAPTURE = "station_capture"  # a carried claim whose origin was captured h
 def _csv(v: object) -> tuple[tuple[str, ...], bool]:
     """(the restrictions a claim names, in the form rplat writes them (``normal_restriction``), whether any part of
     it is not a restriction name). Nothing unreadable is dropped: it is kept as text and makes the licence unknown.
-    An empty part is left out, as before; one of spaces or invisible characters only is kept as stated."""
+    An empty part is left out, as before; one of spaces or invisible characters only is kept as stated.
+
+    A list is read as that list. So is a string holding a JSON list of strings, the form ``rights_claim`` carries a
+    list in (a claim's values are strings): each restriction comes back whole, ``no_export:lerobot,rlds`` one
+    restriction. Any other string is a comma list, split on every comma; a piece that names a format with no
+    ``no_export`` in it (``rlds`` from ``no_export:lerobot,rlds``) is unreadable, and the export reads it as
+    forbidding every format (``rights._forbids_export``)."""
     if v is None:
         return (), False
     if isinstance(v, str):
+        listed = _json_list(v)
+        if listed is not None:
+            return _csv(listed)
         return tuple(normal_restriction(x) or x for x in v.split(",") if x), False
     if isinstance(v, (list, tuple)):
         return (tuple((normal_restriction(x) or x) if isinstance(x, str) else repr(x) for x in v if x != ""),
@@ -132,12 +141,26 @@ def _csv(v: object) -> tuple[tuple[str, ...], bool]:
     return (repr(v),), True
 
 
+def _json_list(v: str) -> list[str] | None:
+    """The list of strings ``v`` holds as JSON (``["no_export:lerobot,rlds"]``), or None when it holds no such list."""
+    if not v.lstrip().startswith("["):
+        return None
+    try:
+        got = json.loads(v)
+    except ValueError:
+        return None
+    return got if isinstance(got, list) and all(isinstance(x, str) for x in got) else None
+
+
 def rights_claim(r: Rights, origin: str = "", revision: str = "") -> dict[str, str]:
     """``r`` as the claim a derived episode carries into the sessions that copy it (``SourceEpisode.rights``):
     the same licence, owner and restrictions, never a new licence. Data captured here (no licence, no restriction)
-    is marked as such, so carrying it on does not read as an unknown licence."""
+    is marked as such, so carrying it on does not read as an unknown licence. The restrictions go as a JSON list of
+    strings (a claim's values are strings, ``SourceEpisode``), each one whole, so ``claimed_rights`` reads back
+    exactly the restrictions ``r`` has, a comma inside one included; none is ``""``."""
     captured = r.license is None and not r.restrictions and r.provenance == Rights().provenance
-    out = {"license": r.license or (BASIS_CAPTURE if captured else "unknown"), "restrictions": ",".join(r.restrictions)}
+    out = {"license": r.license or (BASIS_CAPTURE if captured else "unknown"),
+           "restrictions": json.dumps(list(r.restrictions), ensure_ascii=False) if r.restrictions else ""}
     if r.owner:
         out["owner"] = r.owner
     if captured:
@@ -230,12 +253,15 @@ def _refuse_staging_pointer(key: str) -> None:
 
 
 _RIGHTS = ("provenance", "license", "owner", "consent")
-_BLANK_RIGHTS = UNKNOWN  # a stated rights key must not be blank or one of these; clarity is the export's (rights)
 
 
 def _stated_text(value: Any, what: str, episode_id: str) -> str:
-    if not isinstance(value, str) or not value.strip() or value.strip().lower() in _BLANK_RIGHTS:
-        raise SessionError(f"episode {episode_id}: {what} must be non-blank text, got {value!r}")
+    """A rights value a raw file states: text that is not blank and not a word of ``rights.UNKNOWN`` in any spelling
+    (``unknown_word``: ``UNKNOWN``, ``Un specified``, a wide or look-alike ``unknown``), the same key the export reads
+    with. Whether a licence is clear is the export's (``rights``)."""
+    if not isinstance(value, str) or not value.strip() or unknown_word(value):
+        raise SessionError(f"episode {episode_id}: {what} must be non-blank text that is not unknown, unspecified "
+                           f"or undecided in any spelling, got {value!r}")
     return value.strip()
 
 
@@ -459,6 +485,23 @@ class Index:
                 and all(isinstance(v, str) and _TABLE_FILE.match(v) for v in tables.values())):
             raise IndexCorrupt(f"{self.root / MANIFEST} is not an index manifest")
         return dict(tables)
+
+    def generation(self) -> bytes:
+        """What changes whenever any table changes, cheap to read: the manifest as written (every commit names a new
+        generation in it). An index written before generations has none: each table file's name, size and change
+        time. A reader that kept rows compares it to tell whether they are still the current ones (``RightsRead``)."""
+        try:
+            return (self.root / MANIFEST).read_bytes()
+        except FileNotFoundError:
+            pass
+        parts = []
+        for t in _ALL_TABLES:
+            try:
+                st = (self.root / f"{t}.parquet").stat()
+            except FileNotFoundError:
+                continue
+            parts.append((t, st.st_size, st.st_mtime_ns, st.st_ino))
+        return repr(parts).encode()
 
     def born_ns(self) -> int | None:
         """When this index's first generation was written (carried by every later one, and restarted by a rebuild
@@ -1123,11 +1166,12 @@ class Index:
                 who[ws], meta = rights_decider(self.root, ws, member_id, meta)
             if allow:  # the export's own rights checks on the copies it reads (index and meta store), read now
                 from rplat.data.revision import Datasets
-                from rplat.data.rights import export_problem, revision_copies
+                from rplat.data.rights import RightsRead, export_problem, revision_copies
 
                 ds = Datasets(meta=meta, index=self)
-                held = revision_copies(ds)  # a meta copy no revision holds (a capture's) no export reads
-                blocked = [why for i in ids if (why := export_problem(ds, i, fmt, held))]
+                read = RightsRead(ds)  # one read of the stores for every episode of this grant (CHI-1008)
+                held = revision_copies(ds, read)  # a meta copy no revision holds (a capture's) no export reads
+                blocked = [why for i in ids if (why := export_problem(ds, i, fmt, held, read))]
                 if blocked:
                     how = ("; a workspace admin decides a licence with rplat data license"
                            if any("licen" in why for why in blocked) else "")
@@ -1514,7 +1558,7 @@ def _decided(ep: Episode, labels: Sequence[dict[str, Any]]) -> Episode:
         update["rights"] = ep.rights.model_copy(update={
             "license": last["value"].strip(),
             "restrictions": tuple(r for r in ep.rights.restrictions
-                                  if restriction_key(r) not in (LICENSE_UNKNOWN, LICENSE_CONFLICT))})
+                                  if not (is_restriction(r, LICENSE_UNKNOWN) or is_restriction(r, LICENSE_CONFLICT)))})
     elif last is not None:  # the latest licence row is not a person's clear decision (written past add_label): unknown
         update["rights"] = ep.rights.model_copy(update={
             "license": None, "restrictions": tuple(dict.fromkeys([*ep.rights.restrictions, LICENSE_UNKNOWN]))})
