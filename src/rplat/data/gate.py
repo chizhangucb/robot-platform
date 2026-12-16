@@ -6,7 +6,9 @@ Six checks read the raw file and name what is wrong with it:
   (in the first episode, from its first sample on: a late start there is ``warm_up``'s), and is never silent for
   longer than ``max_gap_s`` there, so a long dropout is not averaged away in a long episode. A stream that never
   delivers (a dead camera, the thing a commit's ``late_streams`` only hints at, ADR 0007), or delivers nothing in an
-  episode, fails here too, with or without a nominal rate.
+  episode, fails here too, with or without a nominal rate. When the station's own ``control_loop`` event says its loop
+  skipped ticks in that episode (the host fell behind the rate, CHI-1019), the finding says so: the data really is
+  short, so it still fails, but the cause is named as the station's and not a sensor's.
 - ``repeated_frames``: a camera hands over the same bytes, or a joint stream the same reading, ``max_repeat_run``
   times in a row while the arm moves (a frozen driver). A still scene draws identical frames, so a repeat during a
   hold or between episodes is not a fault. See ``_Motion`` for what says the arm moves.
@@ -235,8 +237,9 @@ def gate_session(path: str | Path, config: GateConfig | None = None, *,
         elif info.kind == "control_step":
             control_times.setdefault(info.role or "", []).append(t)
 
+    loops = _loop_skips(all_events)
     results = [
-        _stream_rate(state, episodes, cfg),
+        _stream_rate(state, episodes, cfg, loops),
         _repeated(state, reader, episode_at, cfg),
         _frame_age(state, episode_at, cfg),
         _missing(state, commanded_times, control_times, episode_at, cfg,
@@ -323,7 +326,37 @@ def _named(check: str, findings: list[Finding]) -> CheckResult:
                        tuple(Finding(check, f.message, f.stream, f.episode_id) for f in findings))
 
 
-def _stream_rate(state, episodes, cfg: GateConfig) -> CheckResult:
+def _loop_skips(events: Sequence[Mapping[str, Any]]) -> dict[str, tuple[int, int, float | None]]:
+    """Per episode, what the station's control loop recorded of itself: (ticks run, ticks skipped, rate). Only the
+    episodes whose loop skipped ticks; an event with missing or malformed counts says nothing."""
+    out: dict[str, tuple[int, int, float | None]] = {}
+    for e in events:
+        if e["type"] != "control_loop":
+            continue
+        d = e.get("data") or {}
+        ep, ticks, skipped, hz = d.get("episode_id"), d.get("ticks"), d.get("skipped"), d.get("rate_hz")
+        if not isinstance(ep, str) or not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0
+                                              for x in (ticks, skipped)):
+            continue
+        if skipped:
+            run, skip, _ = out.get(ep, (0, 0, None))
+            rate = float(hz) if isinstance(hz, (int, float)) and not isinstance(hz, bool) and math.isfinite(hz) else None
+            out[ep] = (run + ticks, skip + skipped, rate)
+    return out
+
+
+def _behind(loops: Mapping[str, tuple[int, int, float | None]], ep: str | None) -> str:
+    """The note a ``stream_rate`` finding carries when the station's loop fell behind in that episode."""
+    if ep is None or ep not in loops:
+        return ""
+    ticks, skipped, hz = loops[ep]
+    rate = f" {hz:g} Hz" if hz else ""
+    return (f"; the station's control loop skipped {skipped} of {ticks + skipped} ticks in this episode (the host "
+            f"did not keep up with its{rate} rate), so the samples are missing, not late")
+
+
+def _stream_rate(state, episodes, cfg: GateConfig,
+                 loops: Mapping[str, tuple[int, int, float | None]] | None = None) -> CheckResult:
     """Each sensor stream, in each episode. In the first episode the rate counts from the stream's first sample (a
     late start there is ``warm_up``'s); in every later one from the episode start, so a stream that starts late in a
     later episode, or delivers nothing in one, is named for it. A stream with no nominal rate has no rate to meet,
@@ -367,13 +400,14 @@ def _stream_rate(state, episodes, cfg: GateConfig) -> CheckResult:
                 continue
             elif got < cfg.min_rate_ratio * span * hz:
                 findings.append(Finding("", f"delivered {got / span:.1f} Hz of nominal {hz:g} Hz "
-                                        f"({got} samples in {span:.2f} s)", name, ep))
+                                        f"({got} samples in {span:.2f} s){_behind(loops or {}, ep)}", name, ep))
                 continue
             edges = [lo, *times[i:j], hi]
             silent, at = max((b - a, a) for a, b in itertools.pairwise(edges))
             if silent / _NS > limit:
                 findings.append(Finding("", f"silent for {silent / _NS:.2f} s from t={at} (limit {limit:.2f} s), "
-                                        f"though {got / span:.1f} Hz over the episode", name, ep))
+                                        f"though {got / span:.1f} Hz over the episode{_behind(loops or {}, ep)}",
+                                        name, ep))
     return _named("stream_rate", findings)
 
 
