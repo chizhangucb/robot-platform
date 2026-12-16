@@ -279,12 +279,12 @@ def create_fleet(platform: Any, *, workspace_id: str, template: Template, n: int
         raise FleetRefused([str(e)]) from None
     blocks = _site.assign(n, len(names))
     with Index(platform.home / "index").locked():
-        site_recs = _site.ensure_sites(meta, workspace_id, names)
+        site_of = _site.site_ids(meta, workspace_id, names)  # nothing is written until every check has passed
         planned = []
         clash = []
         for i, nm in enumerate(wirings):
             want = Station(id=derived_id("sta", workspace_id, template.id, nm), workspace_id=workspace_id, name=nm,
-                           site_id=site_recs[blocks[i]].id, template_id=template.id)
+                           site_id=site_of[blocks[i]], template_id=template.id)
             for s in meta.find(Station, name=nm):
                 if s.id != want.id:
                     clash.append(f"station {nm!r} already exists ({s.id}) and was not made from this template")
@@ -293,6 +293,7 @@ def create_fleet(platform: Any, *, workspace_id: str, template: Template, n: int
             planned.append(want)
         if clash:
             raise FleetRefused(clash)
+        site_recs = _site.ensure_sites(meta, workspace_id, names)
         made, stations = [], []
         for want in planned:
             old = meta.try_get(Station, want.id)

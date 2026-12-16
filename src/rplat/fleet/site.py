@@ -10,7 +10,7 @@ from typing import Any
 
 from rplat.schema import Site, Station, derived_id
 
-__all__ = ["default_names", "assign", "ensure_sites", "by_site"]
+__all__ = ["default_names", "assign", "site_ids", "ensure_sites", "by_site"]
 
 
 def default_names(count: int) -> list[str]:
@@ -32,23 +32,29 @@ def assign(n: int, sites: int) -> list[int]:
     return out
 
 
-def ensure_sites(meta: Any, workspace_id: str, names: Sequence[str]) -> list[Site]:
-    """The sites called ``names`` in this workspace, in that order, each made if missing. Call it under the index
-    lock where two creates can come at once."""
-    from rplat.fleet.template import FleetRefused, _insert
+def site_ids(meta: Any, workspace_id: str, names: Sequence[str]) -> list[str]:
+    """The id each named site has, or will have once made, without writing anything. Two sites with one name in
+    the workspace is ambiguous and refused."""
+    from rplat.fleet.template import FleetRefused
 
     out, bad = [], []
     for name in names:
         found = [s for s in meta.find(Site, name=name) if s.workspace_id == workspace_id]
         if len(found) > 1:
             bad.append(f"{len(found)} sites are named {name!r} in workspace {workspace_id}")
-            continue
-        out.append(found[0] if found else None)
+        out.append(found[0].id if found else derived_id("site", workspace_id, name))
     if bad:
         raise FleetRefused(bad)
-    return [s if s is not None else _insert(meta, Site(id=derived_id("site", workspace_id, name),
-                                                       workspace_id=workspace_id, name=name))
-            for s, name in zip(out, names)]
+    return out
+
+
+def ensure_sites(meta: Any, workspace_id: str, names: Sequence[str]) -> list[Site]:
+    """The sites called ``names`` in this workspace, in that order, each made if missing. Call it under the index
+    lock where two creates can come at once."""
+    from rplat.fleet.template import _insert
+
+    return [meta.try_get(Site, sid) or _insert(meta, Site(id=sid, workspace_id=workspace_id, name=name))
+            for sid, name in zip(site_ids(meta, workspace_id, names), names)]
 
 
 def by_site(stations: Iterable[Station], sites: Iterable[Site]) -> dict[str | None, list[Station]]:

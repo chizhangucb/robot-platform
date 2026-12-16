@@ -116,6 +116,7 @@ def test_a_station_name_in_use_is_refused_before_anything_is_written(home):
     with pytest.raises(FleetRefused, match="t-02.*not made from this template"):
         create_fleet(p, workspace_id=WS, template=t, n=3, sites=["s1"], allow_fakes=True)
     assert [s.name for s in p.meta.find(Station)] == ["t-02"]
+    assert p.meta.find(Site) == []  # the refusal wrote no site either
     create_fleet(p, workspace_id=WS, template=t, n=2, sites=["s1"], prefix="u", allow_fakes=True)
     with pytest.raises(FleetRefused, match="another site"):
         create_fleet(p, workspace_id=WS, template=t, n=2, sites=["s2"], prefix="u", allow_fakes=True)
