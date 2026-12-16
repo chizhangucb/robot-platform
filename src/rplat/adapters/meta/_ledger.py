@@ -44,7 +44,9 @@ class SQLLedger(UsageLedger):
 
     def __init__(self, engine: Any, store: str):
         self.engine, self.store = engine, store
-        _md.create_all(engine)
+        from rplat.adapters.meta._sql import create_tables
+
+        create_tables(engine, _md)  # safe when two first opens race (CHI-1027)
         try:
             with engine.begin() as c:
                 c.execute(insert(_stores).values(store=store, used=0, gen=0))

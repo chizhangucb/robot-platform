@@ -75,18 +75,61 @@ jobs:
           name: junit-${{ matrix.shard }}
           path: junit-${{ matrix.shard }}.xml
 
+  # The meta store on a live Postgres (CHI-985): the fence tests (two connections, the SHARE / ROW EXCLUSIVE lock
+  # on fences), the migrations, row level security and the meta:postgres conformance suite, against a throwaway
+  # service container. No hosted database. Its results are not a shard: the shard count above is unchanged.
+  postgres:
+    name: postgres
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: rplat
+          POSTGRES_PASSWORD: rplat-ci-only
+          POSTGRES_DB: rplat_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U rplat -d rplat_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      RPLAT_PG_URL: postgresql://rplat:rplat-ci-only@localhost:5432/rplat_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version-file: .python-version
+      - run: uv sync --frozen --extra postgres
+      - name: Fence, migration and conformance tests on Postgres
+        run: >
+          uv run pytest -v -rs --force-enable-socket -p no:randomly --junitxml=postgres.xml
+          tests/store/test_fence.py tests/store/test_d1_meta_store.py tests/store/test_postgres_live.py
+          tests/api/test_rls_live.py tests/conformance -k "postgres or fence or store or rls"
+      - name: Nothing on Postgres was skipped
+        run: >
+          python3 -c "import sys, xml.etree.ElementTree as E;
+          s = E.parse('postgres.xml').getroot(); s = s if s.tag == 'testsuite' else s.find('testsuite');
+          n, k = int(s.get('tests')), int(s.get('skipped'));
+          print(f'{n} tests, {k} skipped'); sys.exit(1 if k or not n else 0)"
+
   ci:
     name: ci
     if: ${{ always() }}
-    needs: [lint, test]
+    needs: [lint, test, postgres]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Lint and every shard passed
+      - name: Lint, every shard and the Postgres job passed
         run: |
-          echo "lint=${{ needs.lint.result }} test=${{ needs.test.result }}"
+          echo "lint=${{ needs.lint.result }} test=${{ needs.test.result }} postgres=${{ needs.postgres.result }}"
           test "${{ needs.lint.result }}" = success
           test "${{ needs.test.result }}" = success
+          test "${{ needs.postgres.result }}" = success
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:

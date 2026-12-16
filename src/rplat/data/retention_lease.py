@@ -71,6 +71,16 @@ def _flock(fd: int) -> bool:
     return True
 
 
+def _names_locked(path: Path, fd: int) -> bool:
+    """Whether ``path`` still names the file open (and locked) as ``fd``: an unlink by name is bound to the file
+    whose lock is held (F1), never to whatever the name points at by then."""
+    try:
+        a, b = os.fstat(fd), os.stat(path)
+    except OSError:
+        return False
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
 def _with_data(ev: Event, **changes: Any) -> Event:
     return Event.model_validate({**ev.model_dump(), "data": {**ev.data, **changes}})
 
@@ -132,7 +142,7 @@ class Lease:
             _HELD.discard(self.run)
         if self._fd is not None:
             try:
-                if self.file is not None:
+                if self.file is not None and _names_locked(self.file, self._fd):
                     self.file.unlink(missing_ok=True)  # a later reader falls back to the released row
             finally:
                 os.close(self._fd)  # drops the flock
@@ -196,6 +206,55 @@ class Gone:
         if self.fd is not None:
             os.close(self.fd)
             self.fd = None
+
+
+def sweep_files(ds: Any, me: Lease) -> list[str]:
+    """CHI-999: remove the lease files of runs that are over. A run that ends normally removes its own; a killed
+    one left its file for good. A file is removed only when all of these hold: it is not ``me``'s and no run of this
+    process holds it; no ``raw_session_deleting`` marker names its run (there it is the proof that run is over,
+    and recovery uses it first); it names its own run (a run writes that only once it holds the lock, so a file
+    still being created is never touched); and its lock can be taken now (the run is over). It is unlinked while
+    the lock is held, so a later reader finds no file and falls back to the lease row. Returns the paths removed."""
+    home = getattr(ds, "home", None)
+    if home is None:
+        return []
+    d = Path(home) / "retention" / "leases"
+    if not d.is_dir():
+        return []
+    named = {(lease_of(e) or {}).get("run") for e in ds.meta.find(Event, type="raw_session_deleting")}
+    removed: list[str] = []
+    for f in sorted(d.glob("*.lease")):
+        run = f.stem
+        with _HELD_LOCK:
+            live_here = run in _HELD
+        if run == me.run or live_here or run in named:
+            continue
+        try:
+            wrote = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue  # being created, or not a lease file of a run: left alone
+        if not isinstance(wrote, dict) or wrote.get("run") != run:
+            continue
+        try:
+            fd = os.open(f, os.O_RDWR)
+        except OSError:
+            continue
+        try:  # unlinked only while the name is still the locked file and it still names its own run (F1)
+            if _flock(fd) and _names_locked(f, fd) and _own_run(fd) == run:
+                f.unlink(missing_ok=True)
+                removed.append(str(f))
+        finally:
+            os.close(fd)
+    return removed
+
+
+def _own_run(fd: int) -> str | None:
+    """The run a lease file names, read through the open (locked) ``fd``."""
+    try:
+        got = json.loads(os.pread(fd, 1 << 16, 0).decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return got.get("run") if isinstance(got, dict) and isinstance(got.get("run"), str) else None
 
 
 def lease_of(marker: Event) -> dict[str, Any] | None:

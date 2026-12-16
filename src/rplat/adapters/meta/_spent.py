@@ -25,7 +25,9 @@ class SQLSpentTokens:
     def __init__(self, engine: Any, key: str = ""):
         self.engine = engine
         self.key = key or str(id(engine))  # names the database: two stores on one database share it
-        _md.create_all(engine)
+        from rplat.adapters.meta._sql import create_tables
+
+        create_tables(engine, _md)  # safe when two first opens race (CHI-1027)
 
     @staticmethod
     def _db_now_ns(c: Any) -> Any:
