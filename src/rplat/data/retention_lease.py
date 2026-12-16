@@ -71,6 +71,16 @@ def _flock(fd: int) -> bool:
     return True
 
 
+def _names_locked(path: Path, fd: int) -> bool:
+    """Whether ``path`` still names the file open (and locked) as ``fd``: an unlink by name is bound to the file
+    whose lock is held (F1), never to whatever the name points at by then."""
+    try:
+        a, b = os.fstat(fd), os.stat(path)
+    except OSError:
+        return False
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
 def _with_data(ev: Event, **changes: Any) -> Event:
     return Event.model_validate({**ev.model_dump(), "data": {**ev.data, **changes}})
 
@@ -132,7 +142,7 @@ class Lease:
             _HELD.discard(self.run)
         if self._fd is not None:
             try:
-                if self.file is not None:
+                if self.file is not None and _names_locked(self.file, self._fd):
                     self.file.unlink(missing_ok=True)  # a later reader falls back to the released row
             finally:
                 os.close(self._fd)  # drops the flock
@@ -229,13 +239,22 @@ def sweep_files(ds: Any, me: Lease) -> list[str]:
             fd = os.open(f, os.O_RDWR)
         except OSError:
             continue
-        try:
-            if _flock(fd):
+        try:  # unlinked only while the name is still the locked file and it still names its own run (F1)
+            if _flock(fd) and _names_locked(f, fd) and _own_run(fd) == run:
                 f.unlink(missing_ok=True)
                 removed.append(str(f))
         finally:
             os.close(fd)
     return removed
+
+
+def _own_run(fd: int) -> str | None:
+    """The run a lease file names, read through the open (locked) ``fd``."""
+    try:
+        got = json.loads(os.pread(fd, 1 << 16, 0).decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return got.get("run") if isinstance(got, dict) and isinstance(got.get("run"), str) else None
 
 
 def lease_of(marker: Event) -> dict[str, Any] | None:

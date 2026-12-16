@@ -168,38 +168,38 @@ def _exceptions(ds: Datasets, workspace_id: str, sessions: Sequence[str], statio
     return out
 
 
-def _kept_key(ds: Datasets, session_id: str, key: str) -> str:
-    """The raw file key to index ``session_id`` under (CHI-981). Re-ingesting a session from another path (a copy
-    outside home/sessions) used to rewrite its ``raw_log_key`` to that path, and retention then counted the original
-    blob key as held only by other sessions. So a key a store already holds for the session (the index's copy, else
-    the meta store's) is kept whenever the blob store holds bytes under it: retention must go on seeing it as this
-    session's. The file is still read from where it was given. A stored key with no bytes in the blob store holds
-    nothing retention could delete, so ``key`` (where the file is) replaces it, as before: later commands find the
-    file there."""
+def _bind_keys(ds: Datasets, built: Any, key: str) -> None:
+    """Set the keys ``built``'s session is indexed under so each names its own bytes (CHI-981, F2). ``key`` is where
+    the file was read. A raw key a store already holds for the session (the index's copy, then the meta store's) is
+    kept only when the blob store's bytes under it hash to the ``raw_sha256`` of the file just read (retention goes
+    on seeing that key as this session's); any other stored key names other bytes or none, so ``key`` replaces it,
+    as before. A recovered copy's key is kept only when it names the copy (the copy sits at that key under home, or
+    the blob store's bytes there hash to the copy's recorded hash); else it is the copy's own path, where
+    ``recover_unsealed`` wrote it."""
+    from rplat.data.revision import blob_sha256
     from rplat.schema import Session
 
-    held: list[str] = []
+    ses = built.session
+    stored: list[str] = []
     if ds.index is not None:
         try:
-            held.append(ds.index.session(session_id).raw_log_key or "")
+            stored.append(ds.index.session(ses.id).raw_log_key or "")
         except KeyError:
             pass
-    got = ds.meta.try_get(Session, session_id)
+    got = ds.meta.try_get(Session, ses.id)
     if got is not None:
-        held.append(got.raw_log_key or "")
-    for k in held:
-        if k and k != key and _in_blob_store(ds, k):
-            return k
-    return key
-
-
-def _in_blob_store(ds: Datasets, key: str) -> bool:
-    if ds.blob is None:
-        return False
-    try:
-        return bool(ds.blob.exists(key))
-    except ValueError:  # not a key of the blob store (an absolute path)
-        return False
+        stored.append(got.raw_log_key or "")
+    raw = next((k for k in dict.fromkeys(stored) if k and k != key and ses.raw_sha256
+                and blob_sha256(ds, k) == ses.raw_sha256), key)
+    rec = ses.recovered_log_key
+    if built.recovery is not None and rec:
+        copy = Path(built.recovery.path).resolve()
+        want = built.recovery.derivation.params.get("recovered_sha256")
+        at_home = ds.home is not None and (Path(ds.home) / rec).resolve() == copy
+        if not at_home and not (want and blob_sha256(ds, rec) == want):
+            rec = str(copy)
+    if (raw, rec) != (ses.raw_log_key, ses.recovered_log_key):
+        built.session = ses.model_copy(update={"raw_log_key": raw, "recovered_log_key": rec})
 
 
 def _resolve_sources(ds: Datasets, sources: Sequence[str]) -> list[Episode]:
@@ -217,8 +217,12 @@ def _resolve_sources(ds: Datasets, sources: Sequence[str]) -> list[Episode]:
             home_sessions = (ds.home / "sessions").resolve() if ds.home else None
             # inside home/sessions: the key the index gives it; elsewhere: remember where it is
             key = f"sessions/{p.name}" if home_sessions == p.resolve().parent else str(p.resolve())
-            key = _kept_key(ds, sid, key)  # a session keeps a key that holds its bytes (CHI-981)
-            built = ds.index.ingest(p, raw_log_key=key, meta=ds.meta)
+            # read once; the keys are bound to the digest of those bytes before anything is published (F2)
+            built = ds.index._prepare(p, key)
+            _bind_keys(ds, built, key)
+            if built.recovery is not None:
+                ds.meta.put(built.recovery.derivation)
+            ds.index.publish([built])
             # a crashed file is read through its recovered copy, checked against the copy's own recorded hash
             ds.paths[sid] = built.recovery.path if built.recovery is not None else p
             ids.append(sid)

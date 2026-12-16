@@ -42,9 +42,11 @@ and change nothing: the marker stays, the fence stays. Readers (``check_revision
 view, stats, exports) refuse any revision that reads a session with a deleting or deleted event.
 
 **Exports waiting to be retracted.** ``apply`` also retries export retractions that failed or were interrupted
-(``rplat.data.export.base.retry_retractions``), reads again the permissions of every published export whose check
-after it became visible never finished (``recheck_exports``, CHI-999), and reports both; a dry run only reports
-them. An export still readable when it had to be retracted makes ``rplat retention run --apply`` exit 3, as export
+(``rplat.data.export.base.retry_retractions``), reads again the permissions of every published export against the snapshot its manifest
+binds (``recheck_exports``: one whose check after it became visible never finished, CHI-999, and one checked
+before, so a permission changed after its check voids it, F3), and reports both; a dry run only reports them. A
+retraction moves an export out of place only while its path still holds the export it checked, and a blob key is
+deleted only while it holds the bytes the session recorded (F1). An export still readable when it had to be retracted makes ``rplat retention run --apply`` exit 3, as export
 does. ``apply`` also removes the lease files of runs that are over (``retention_lease.sweep_files``), and a marker
 whose lease cannot be read is resolved only by a person (``resolve_unreadable``, ``rplat retention resolve``).
 
@@ -67,7 +69,7 @@ from rplat.data.export.base import (
     stale_partials,
 )
 from rplat.data.retention_lease import Gone, Lease, lease_of, prove_gone, sweep_files
-from rplat.data.revision import DELETING_EVENTS, Datasets, deleting_sessions
+from rplat.data.revision import DELETING_EVENTS, Datasets, blob_sha256, deleting_sessions
 from rplat.schema import (
     DatasetRevision,
     Derivation,
@@ -93,6 +95,8 @@ OWN_EVENTS = NOT_DEPENDENT_EVENTS
 KINDS = ("revision", "derivation", "held_out_set", "stats", "export")
 _NAMED = {"dataset_revision": "revision", "norm_stats": "stats"}
 UNRESOLVED = "unresolved"
+#: A blob key holds other bytes than the session being deleted recorded (or none were recorded): not deleted (F1).
+CHANGED = "changed"
 
 
 @dataclass(frozen=True)
@@ -107,7 +111,8 @@ class Rule:
 class Verdict:
     session_id: str
     keep: bool
-    reason: str  # recent, deleting, not_in_blob_store, has_dependents, unresolved, shared_key, deletable, deleted
+    reason: str  # recent, deleting, not_in_blob_store, has_dependents, unresolved, shared_key, changed, deletable,
+    # deleted
     keys: tuple[str, ...] = ()
     dependents: dict[str, list[str]] = field(default_factory=dict)
     detail: str = ""
@@ -307,8 +312,9 @@ def _partials(ds: Datasets) -> list[str]:
     return sorted(str(p) for parent in export_parents(ds) for p in stale_partials(parent))
 
 
-def plan(ds: Datasets, rule: Rule, *, now_ns: int | None = None) -> Plan:
-    """What the rule would do. Deletes nothing."""
+def plan(ds: Datasets, rule: Rule, *, now_ns: int | None = None, exports: bool = True) -> Plan:
+    """What the rule would do. Deletes nothing. ``exports=False`` leaves out the exports' retractions and re-checks
+    (``apply`` ran them already)."""
     now = _now() if now_ns is None else now_ns
     everyone = _sessions(ds)
     sessions = {sid: s for sid, s in everyone.items()
@@ -362,7 +368,7 @@ def plan(ds: Datasets, rule: Rule, *, now_ns: int | None = None) -> Plan:
                     v.detail = f"blob key {shared} is also session {kept_keys[shared]}'s, which is kept"
                     changed = True
     return Plan(rule, False, [verdicts[s] for s in sorted(verdicts)], _partials(ds),
-                retractions=[*pending_retractions(ds), *recheck_exports(ds, apply=False)])
+                retractions=[*pending_retractions(ds), *recheck_exports(ds, apply=False)] if exports else [])
 
 
 def _holders(sessions: dict[str, Session]) -> dict[str, set[str]]:
@@ -418,6 +424,44 @@ def _shared_by_others(group: set[str], keys: Iterable[str], holders: dict[str, s
     return None
 
 
+def _recorded(ds: Datasets, s: Session, key: str) -> set[str]:
+    """The sha256 ``s`` recorded for the bytes under ``key``: ``raw_sha256`` for its raw key, the recovery's
+    ``recovered_sha256`` for its recovered key."""
+    out: set[str] = set()
+    if key == s.raw_log_key and s.raw_sha256:
+        out.add(s.raw_sha256)
+    if key == s.recovered_log_key and s.recovery_derivation_id:
+        d = ds.meta.try_get(Derivation, s.recovery_derivation_id)
+        sha = d.params.get("recovered_sha256") if d is not None else None
+        if isinstance(sha, str) and sha:
+            out.add(sha)
+    return out
+
+
+def _delete_keys(ds: Datasets, keys: Iterable[str], deciders: Iterable[Session], lease: Lease
+                 ) -> tuple[list[str], str | None]:
+    """Delete each key, bound to the bytes it was decided on (F1): right before each delete (after the lease is
+    renewed), the bytes under the key are hashed and must be bytes a deciding session recorded for that key. A key
+    with no recorded hash, or other bytes now, is not deleted and the loop stops there. Returns the keys deleted and
+    why it stopped (None: all done). A key already gone is skipped."""
+    deciders = list(deciders)
+    done: list[str] = []
+    for k in keys:
+        lease.check()
+        want = set().union(*(_recorded(ds, s, k) for s in deciders if k in _keys(s)))
+        got = blob_sha256(ds, k)
+        if got is None and not _in_blob(ds, (k,)):
+            continue  # already gone: nothing to delete
+        if not want:
+            return done, f"blob key {k}: no session being deleted recorded a hash for it, so what it holds is unbound"
+        if got not in want:
+            return done, (f"blob key {k} holds other bytes than the session being deleted recorded (sha256 "
+                          f"{str(got)[:12]}, recorded {', '.join(sorted(w[:12] for w in want))}): left as is")
+        ds.blob.delete(k)
+        done.append(k)
+    return done, None
+
+
 def _delete_group(ds: Datasets, rule: Rule, group: list[Verdict], sessions: dict[str, Session],
                   lease: Lease) -> None:
     """Fence, recheck, delete, record, for one key group (see the module doc). Verdicts are updated in place. The
@@ -458,9 +502,15 @@ def _delete_group(ds: Datasets, rule: Rule, group: list[Verdict], sessions: dict
     if held:
         cancel("shared_key", f"shares a blob key with session {sorted(held)[0]}, which has dependents", held)
         return
-    for k in keys:
-        lease.check()
-        ds.blob.delete(k)
+    deleted, why = _delete_keys(ds, keys, (sessions[s] for s in sids), lease)
+    if why is not None and not deleted:  # nothing deleted: lift the fence, keep them, the next apply decides again
+        cancel(CHANGED, why)
+        return
+    if why is not None:  # some keys gone: the markers stay, and recovery aborts or finishes once this run is over
+        for v in group:
+            v.keep, v.reason = True, CHANGED
+            v.detail = f"{why}; deleted {', '.join(deleted)}; still marked deleting, resolved by a later apply"
+        return
     for v in group:
         ds.meta.update(Event, marks[v.session_id].id, type=DELETED, severity="info")
         v.reason = "deleted"
@@ -629,6 +679,15 @@ def _resolve(ds: Datasets, group: set[str], mine: dict[str, list[Event]], sessio
     if adopted is None:
         return []
     present = [k for k in keys if _in_blob(ds, (k,))]
+    deleted: list[str] = []
+    if not reason:  # finish: each key bound to the bytes the sessions recorded (F1)
+        deleted, stop = _delete_keys(ds, present, (sessions[s] for s in group if s in sessions), lease)
+        if stop is not None and deleted:  # stopped part way: the markers stay for the next apply
+            return [Verdict(s, True, CHANGED, keys_of(s), detail=f"interrupted delete left as is, still fenced: "
+                                                                 f"{stop}; deleted {', '.join(deleted)}")
+                    for s in adopted]
+        if stop is not None:
+            reason, why = CHANGED, stop
     out: list[Verdict] = []
     if reason and present:
         for s, evs in adopted.items():
@@ -651,9 +710,6 @@ def _resolve(ds: Datasets, group: set[str], mine: dict[str, list[Event]], sessio
                                   data={"dependents": deps[s]}))
             out.append(v)
         return out
-    for k in present:
-        lease.check()
-        ds.blob.delete(k)
     for s, evs in adopted.items():
         for ev in evs:
             ds.meta.update(Event, ev.id, type=DELETED, severity="info")
@@ -675,7 +731,7 @@ def _apply(ds: Datasets, rule: Rule, lease: Lease, now_ns: int | None) -> Plan:
     retractions = [*retry_retractions(ds), *recheck_exports(ds, apply=True)]
     recovered = recover(ds, lease=lease)
     swept = sweep_files(ds, lease)
-    first = plan(ds, rule, now_ns=now_ns)
+    first = plan(ds, rule, now_ns=now_ns, exports=False)
     sessions = _sessions(ds)
     holders = _holders(sessions)
     by_id = {v.session_id: v for v in first.verdicts}

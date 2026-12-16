@@ -236,12 +236,15 @@ def test_a_permission_change_that_still_allows_the_format_voids_it_too(world, tm
     assert "permissions changed" in done.retractions[0]["detail"] and not out.exists()
 
 
-def test_an_export_that_finished_its_check_is_never_re_checked(world, tmp_path):
+def test_an_export_that_finished_its_check_is_re_checked_too(world, tmp_path):
+    """D1 round 1, F3: a revoke after a normal export (checked) is caught by the next apply as well (this test said
+    the opposite before; ``test_d1_r1.py`` has the full F3 tests)."""
     rev, ids = revision(world, pattern_specs(1))
     out = tmp_path / "out"
     export_revision(world.ds, rev, "lerobot", out)
-    world.ds.meta.update(Episode, ids[0], allowed_exports=())  # a revoke after a normal export: as before
-    assert retention.apply(world.ds, RULE, now_ns=NOW).retractions == [] and out.exists()
+    world.ds.meta.update(Episode, ids[0], allowed_exports=())
+    assert [r["state"] for r in retention.apply(world.ds, RULE, now_ns=NOW).retractions] == ["retracted"]
+    assert not out.exists()
 
 
 # ---------------------------------------------------------------- CHI-999: exit 3 when still readable

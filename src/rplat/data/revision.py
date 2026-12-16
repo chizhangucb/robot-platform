@@ -269,6 +269,33 @@ class Datasets:
             self.meta.put(e)
 
 
+def blob_sha256(ds: Datasets, key: str) -> str | None:
+    """The sha256 of the bytes the blob store holds under ``key`` now, or None when it holds none (no blob store,
+    no such key, or ``key`` is not a key of the blob store, such as an absolute path). A store with local paths is
+    hashed in blocks; any other is read whole."""
+    if ds.blob is None:
+        return None
+    try:
+        if not ds.blob.exists(key):
+            return None
+    except ValueError:  # not a key of the blob store
+        return None
+    try:
+        local = Path(ds.blob.path(key))
+    except (AttributeError, NotImplementedError):  # no local path capability (Unsupported)
+        local = None
+    try:
+        if local is not None:
+            h = hashlib.sha256()
+            with open(local, "rb") as f:
+                for block in iter(lambda: f.read(1 << 20), b""):
+                    h.update(block)
+            return h.hexdigest()
+        return hashlib.sha256(ds.blob.get(key)).hexdigest()
+    except (FileNotFoundError, KeyError):
+        return None
+
+
 def root_of(ds: Datasets, episode_id: str) -> str:
     """The captured episode a derived one traces back to."""
     seen = set()
