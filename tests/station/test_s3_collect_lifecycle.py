@@ -163,6 +163,43 @@ def test_a_run_its_latched_system_0_refuses_keeps_no_session_file(tmp_path, monk
     assert files(p) == [] and Index(p.home / "index").sessions() == []
 
 
+@pytest.mark.parametrize("how", ["torque_on_fails", "pose_after_torque", "ctrl_c_in_torque_on"])
+def test_a_start_that_turned_torque_on_and_then_failed_keeps_its_file(tmp_path, monkeypatch, how):
+    """Round 1: a start that turned torque on and then failed (a bus error, or a pose problem on the reading after
+    torque on) gives no motion event, so its file was dropped with its stop latch. Past the gate it is a motion
+    attempt: the file is kept."""
+    from rplat.adapters.robot.sim6 import Sim6Arm
+    from rplat.safety.system0 import System0
+
+    p = Platform.ephemeral(tmp_path / "home")
+    monkeypatch.setattr(Sim6Arm, "CAPABILITIES", Sim6Arm.CAPABILITIES | {"torque_control"})
+    torque = []
+
+    def set_torque(self, on):
+        torque.append(on)
+        if how == "torque_on_fails":
+            raise RuntimeError("probe: bus error after torque on")
+        if how == "ctrl_c_in_torque_on" and on:
+            os.kill(os.getpid(), signal.SIGINT)  # a real Ctrl-C while torque comes on: latches, then interrupts
+            time.sleep(0.2)
+
+    monkeypatch.setattr(Sim6Arm, "set_torque", set_torque, raising=False)
+    if how == "pose_after_torque":
+        real = System0._read_pose
+
+        def read_pose(self):
+            q, problems = real(self)
+            return (q, ["probe: the arm moved as torque came on"]) if torque else (q, problems)
+        monkeypatch.setattr(System0, "_read_pose", read_pose)
+    try:
+        out = collect(p)  # a refused start may end the run as stopped, or raise: either way the file is the point
+    except BaseException as e:  # noqa: BLE001 - a Ctrl-C included
+        out = e
+    assert torque[:1] == [True], (torque, out)
+    (f,) = files(p)  # kept, with the hold System 0 recorded
+    assert any(e["type"] == "stop_latch" for e in SessionReader(f).events())
+
+
 def test_rplat_run_stopped_before_its_first_episode_keeps_no_session_file_either(tmp_path, monkeypatch):
     """The same rule for ``rplat run`` (``run_sim_session`` shares ``end_session``)."""
     p = Platform.ephemeral(tmp_path / "home")
@@ -321,7 +358,7 @@ def test_a_ctrl_c_before_indexing_then_catch_up_rebuilds_the_outcome_and_the_tel
     first = interrupted_collect(p, episode_s=3.0, seed=3)
     monkeypatch.undo()
     assert first.file_state == FILE_NOT_INDEXED and Index(p.home / "index").sessions() == []
-    assert first.stopped.startswith("interrupted while storing and indexing the session"), first.stopped
+    assert first.stopped.startswith("interrupted while storing, indexing or labelling the session"), first.stopped
     ends = [e for e in SessionReader(first.path).events() if e["type"] == "episode_end"]
     want = ends[0]["data"]["outcome_evidence"]["outcome"]
     assert want in ("success", "failure")
@@ -411,6 +448,100 @@ def test_a_ctrl_c_while_labelling_still_leaves_every_label(tmp_path, monkeypatch
     (ep,) = Index(p.home / "index").episodes(out.session_id)
     labels = [(r["key"], r["value"]) for r in Index(p.home / "index").rows("label") if r["episode_id"] == ep.id]
     assert ("label", "teleop:scripted_expert") in labels and any(k == "outcome" for k, _ in labels), labels
+
+
+# ---------------------------------------------------------------- round 1: the index-to-label window
+
+
+def label_rows(p, episode_id):
+    return [(r["key"], r["value"]) for r in Index(p.home / "index").rows("label") if r["episode_id"] == episode_id]
+
+
+def test_an_interrupt_right_after_the_index_committed_says_indexed_and_names_the_blob_key(tmp_path, monkeypatch):
+    """Round 1: an interrupt that lands after the index committed (here: as ``index_session`` returns) was reported
+    as 'sealed, not indexed' with no blob key. The state is read from the index: indexed; the stored key is named."""
+    p = Platform.ephemeral(tmp_path / "home")
+    real = L.index_session
+
+    def index_then_cut(*a, **kw):
+        real(*a, **kw)
+        raise KeyboardInterrupt("probe: cut right after the index committed")
+
+    monkeypatch.setattr(L, "index_session", index_then_cut)
+    out = interrupted_collect(p, episode_s=3.0, seed=3)
+    assert out.file_state == FILE_INDEXED, out.file_state
+    assert out.blob_key == f"sessions/{os.path.basename(out.path)}" and p.blob.exists(out.blob_key)
+
+
+@pytest.mark.parametrize("person", [False, True])
+def test_catch_up_labels_an_indexed_session_whose_run_was_cut_before_its_labels(tmp_path, monkeypatch, person):
+    """Round 1 (Codex): a run cut between its indexing and its labels left an indexed session no catch-up ever
+    labelled. The next catch-up restores them from the file, and never overrides an outcome a person set meanwhile."""
+    from rplat.station import collect as C
+
+    p = Platform.ephemeral(tmp_path / "home")
+
+    def cut(*a, **kw):
+        raise KeyboardInterrupt("probe: cut before the labels")
+
+    monkeypatch.setattr(C, "_label_and_map", cut)
+    first = interrupted_collect(p, episode_s=3.0, seed=3)
+    monkeypatch.undo()
+    assert first.file_state == FILE_INDEXED
+    (ep,) = Index(p.home / "index").episodes(first.session_id)
+    assert label_rows(p, ep.id) == []
+    evidence = next(e for e in SessionReader(first.path).events()
+                    if e["type"] == "episode_end")["data"]["outcome_evidence"]["outcome"]
+    want = evidence
+    if person:
+        want = "failure" if evidence == "success" else "success"
+        Index(p.home / "index").set_outcome(ep.id, want)
+    report: list[str] = []
+    index_pending(p, report)
+    rows = label_rows(p, ep.id)
+    assert ("label", "teleop:scripted_expert") in rows and Index(p.home / "index").episode(ep.id).outcome == want
+    assert [k for k, _ in rows].count("outcome") == 1 and report == [], (rows, report)
+    index_pending(p, report)
+    assert label_rows(p, ep.id) == rows  # labelled now: nothing added again
+
+
+def test_catch_up_never_reads_the_file_of_a_session_already_labelled(tmp_path, monkeypatch):
+    """Guard: the repair reads a session file only for a session the index shows unlabelled."""
+    p = Platform.ephemeral(tmp_path / "home")
+    collect(p)
+    calls = []
+    monkeypatch.setattr(L, "restore_labels", lambda *a, **kw: calls.append(a) or [])
+    index_pending(p, [])
+    assert calls == []
+    # an episode with no outcome evidence and no teleop adapter has nothing to restore: never read, every catch-up
+    end = {"type": "episode_end", "episode_id": "ep_a", "data": {"episode_id": "ep_a"}}
+    assert L.labels_to_restore([end], ["ep_a"], {}) == {}
+    load = {"type": "teleop_load", "episode_id": None, "data": {"adapter": "teleop_scripted_expert"}}
+    assert L.labels_to_restore([end, load], ["ep_a"], {}) == {"ep_a": [("label", "teleop:scripted_expert")]}
+
+
+@pytest.mark.parametrize("command", ["collect", "run"])
+def test_a_run_whose_file_another_catch_up_indexed_first_adds_no_label_twice(tmp_path, monkeypatch, command):
+    """Round 1: another collect's catch-up can index and label a run's sealed file before the run itself does. The
+    run then labelled it again: every label twice. It now adds only what is missing."""
+    p = Platform.ephemeral(tmp_path / "home")
+    real = L.index_session
+
+    def other_catch_up_first(platform, path):
+        index_pending(platform, [])  # another run's catch-up got there first
+        return real(platform, path)
+
+    monkeypatch.setattr(L, "index_session", other_catch_up_first)
+    if command == "collect":
+        out = collect(p, episode_s=3.0, seed=3)
+    else:
+        out = run_sim_session(p, SimWiring(control_hz=30.0), episodes=1, workspace_id=WS, policy_name="scripted",
+                              episode_s=3.0, sim_time=True, threaded=False, allow_fakes=True)
+    monkeypatch.undo()
+    (ep,) = Index(p.home / "index").episodes(out.session_id)
+    rows = label_rows(p, ep.id)
+    assert rows and len(rows) == len(set(rows)), rows
+    assert [k for k, _ in rows].count("outcome") <= 1, rows
 
 
 # ---------------------------------------------------------------- CHI-992: a failed setup reports every cleanup failure
@@ -552,6 +683,64 @@ def test_two_first_collects_at_once_enrol_once_and_share_one_snapshot(tmp_path, 
     assert not errors, errors
     assert len(inside) == 1, f"enrolled {len(inside)} times"
     (station,) = [s for s in p.meta.find(snap.Station, name="sim6")]
+    assert [s.version for s in p.meta.find(StationSnapshot, station_id=station.id)] == [1]
+
+
+def test_rplat_station_enroll_and_a_first_collect_never_enrol_at_once(tmp_path, monkeypatch):
+    """Round 1 (Codex): ``rplat station enroll`` enrolled outside the index lock, so it could run alongside a first
+    collect's enrolment and make a second version-1 snapshot. It now takes the same lock: never two at once."""
+    from typer.testing import CliRunner
+
+    from rplat.cli import build_app
+    from rplat.station import health
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("RPLAT_HOME", str(home))
+    monkeypatch.setenv("RPLAT_ALLOW_FAKES", "1")
+    p = Platform.ephemeral(home)
+    real = snap.enroll
+    active, most = [0], [0]
+    entered = threading.Event()
+
+    def enroll(*a, **kw):
+        active[0] += 1
+        most[0] = max(most[0], active[0])
+        entered.set()
+        time.sleep(0.5)  # a second enrolment comes in here, if anything lets it
+        try:
+            return real(*a, **kw)
+        finally:
+            active[0] -= 1
+
+    monkeypatch.setattr(snap, "enroll", enroll)
+
+    class Checked(Exception):
+        pass
+
+    def run_check(**kw):
+        raise Checked("stop after enrolment")
+
+    monkeypatch.setattr(health, "run_check", run_check)
+    results = []
+
+    def cli_enroll():
+        results.append(CliRunner().invoke(build_app(), ["station", "enroll", "sim6"]))
+
+    def first_collect():
+        entered.wait(10)
+        try:
+            collect(p)
+        except Checked:
+            pass
+
+    ts = [threading.Thread(target=cli_enroll), threading.Thread(target=first_collect)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(60)
+    assert results and results[0].exit_code == 0, results[0].output if results else None
+    assert most[0] == 1, f"{most[0]} enrolments at once"
+    (station,) = p.meta.find(snap.Station, name="sim6")
     assert [s.version for s in p.meta.find(StationSnapshot, station_id=station.id)] == [1]
 
 

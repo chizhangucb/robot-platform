@@ -390,5 +390,5 @@ def test_retention_calls_only_the_blob_api_to_delete():
     pat = r"\.unlink\(|os\.remove|shutil\.rmtree|\.rmdir\("
     src = (Path(retention.__file__)).read_text()
     own = inspect.getsource(retention._drop_working_copies)
-    assert len(re.findall(pat, src)) == len(re.findall(pat, own)) == 1
+    assert len(re.findall(pat, src)) == len(re.findall(pat, own)) >= 1
     assert "ds.blob.delete" in src

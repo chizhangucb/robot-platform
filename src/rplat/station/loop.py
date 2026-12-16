@@ -71,14 +71,16 @@ import functools
 import gc
 import hashlib
 import io
+import json
 import math
 import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -501,9 +503,10 @@ class ControlLoop:
         #: applied means recorded: System 0's arm writes since this loop began, against the ticks whose applied
         #: action is in the file. ``mark_whole`` checks the two agree before the file may say it is whole
         self._writes_base: int | None = getattr(system0, "arm_writes", None)
-        #: set by the first System 0 event of motion this loop is given (``MOTION_EVENTS``), never cleared: from then
-        #: on the file is a record of a motion attempt and is always kept (``ran_nothing``). A start that System 0
-        #: refuses at its gate (latched by a Ctrl-C) gives none
+        #: set by the first System 0 event of motion this loop is given (``MOTION_EVENTS``), or by a start that failed
+        #: past its gate (torque may be on: ``System0.start`` holds), never cleared: from then on the file is a record
+        #: of a motion attempt and is always kept (``ran_nothing``). A start refused at its gate (latched by a Ctrl-C)
+        #: touched nothing and sets nothing
         self._s0_moved = False
         self._applied_recorded = 0
         #: System 0's number for each recent arm write -> its control step, added before each command: a stop event
@@ -822,7 +825,16 @@ class ControlLoop:
         started = False
         self._stop_path()  # nothing armed yet: a refusal here holds nothing
         try:  # before start: whatever fails once it armed (a stop landing as it returns too), the finally stops motion
-            self.s0.start(self._token_for(index))  # a start that fails raises as before: nothing armed, no hold
+            runs = getattr(self.s0, "_run", None)  # System 0's start count: moves only once a start is past its gate
+            try:
+                self.s0.start(self._token_for(index))  # a start that fails raises as before: nothing armed, no hold
+            except BaseException:
+                # refused at its gate (latched, a spent token, a bad pose before torque) or interrupted before it, the
+                # count is as it was: nothing touched. Past the gate (torque on, then a failure or a Ctrl-C) System 0
+                # ended the start, which moves the count: a motion attempt, its file kept. Unknown count: kept
+                if not isinstance(runs, int) or getattr(self.s0, "_run", None) != runs:
+                    self._s0_moved = True
+                raise
             started = True
             if self._off_main and getattr(self.s0, "stop_scope", None) is None:
                 # armed with no handler in place (the main thread's scope ended after the check above): held below,
@@ -1416,28 +1428,49 @@ def restore_labels(index: Any, path: Any, built: Any) -> list[str]:
     from rplat.data.session import SessionReader
 
     evs = SessionReader(path).events()
+    out: list[str] = []
+    with index.locked():  # the check and the writes as one: a label a person or another catch-up adds waits
+        labels = labels_by_episode(index.rows("label"))
+        finished = [ep.id for ep in built.episodes if ep.end_reason == "finished"]
+        for ep_id, want in labels_to_restore(evs, finished, labels).items():
+            for key, value in want:
+                try:
+                    index.label_committed(ep_id, key, value)
+                except (LabelRefused, KeyError) as e:
+                    out.append(f"episode {ep_id}: {key}={value} not restored: {e}")
+    return out
+
+
+def labels_by_episode(rows: Iterable[Mapping[str, Any]]) -> dict[str, list[tuple[str, str]]]:
+    """Label rows of the index as episode id -> [(key, value), ...]."""
+    out: dict[str, list[tuple[str, str]]] = {}
+    for r in rows:
+        out.setdefault(r["episode_id"], []).append((r["key"], r["value"]))
+    return out
+
+
+def labels_to_restore(evs: Iterable[Mapping[str, Any]], finished: Sequence[str],
+                      labels: Mapping[str, list[tuple[str, str]]]) -> dict[str, list[tuple[str, str]]]:
+    """What ``restore_labels`` adds, per finished episode, from a session's events (``type``, ``episode_id``,
+    ``data``, as the file or the index's event rows hold them) and the labels it has: the outcome its
+    ``outcome_evidence`` says (``success`` or ``failure``) when none is decided, and the ``teleop:<device>`` label its
+    ``teleop_load`` names when missing. Episodes with nothing to add are left out."""
+    evs = list(evs)
     ends = {e["episode_id"]: e["data"] for e in evs if e["type"] == "episode_end" and e["episode_id"]}
     adapter = next((e["data"].get("adapter") for e in evs if e["type"] == "teleop_load"), None)
     device = adapter[len("teleop_"):] if isinstance(adapter, str) and adapter.startswith("teleop_") else ""
-    out: list[str] = []
-    with index.locked():  # the check and the writes as one: a label a person or another catch-up adds waits
-        rows = index.rows("label")
-        for ep in built.episodes:
-            if ep.end_reason != "finished":
-                continue
-            mine = [(r["key"], r["value"]) for r in rows if r["episode_id"] == ep.id]
-            want: list[tuple[str, str]] = []
-            evidence = (ends.get(ep.id) or {}).get("outcome_evidence")
-            outcome = evidence.get("outcome") if isinstance(evidence, dict) else None
-            if outcome in ("success", "failure") and not any(k == "outcome" for k, _ in mine):
-                want.append(("outcome", outcome))
-            if device and ("label", f"teleop:{device}") not in mine:
-                want.append(("label", f"teleop:{device}"))
-            for key, value in want:
-                try:
-                    index.label_committed(ep.id, key, value)
-                except (LabelRefused, KeyError) as e:
-                    out.append(f"episode {ep.id}: {key}={value} not restored: {e}")
+    out: dict[str, list[tuple[str, str]]] = {}
+    for ep in finished:
+        mine = labels.get(ep, [])
+        want: list[tuple[str, str]] = []
+        evidence = (ends.get(ep) or {}).get("outcome_evidence")
+        outcome = evidence.get("outcome") if isinstance(evidence, dict) else None
+        if outcome in ("success", "failure") and not any(k == "outcome" for k, _ in mine):
+            want.append(("outcome", outcome))
+        if device and ("label", f"teleop:{device}") not in mine:
+            want.append(("label", f"teleop:{device}"))
+        if want:
+            out[ep] = want
     return out
 
 
@@ -1463,17 +1496,37 @@ def index_pending(platform: Any, report: list[str] | None = None) -> list[str]:
     idx = Index(platform.home / "index")
     by_key = {r["raw_log_key"]: (r["session_id"], r["num_episodes"]) for r in idx.rows("session")}
     eps: dict[str, list[str]] = {}
+    ends: dict[str, list[str]] = {}
     for r in idx.rows("episode"):
         eps.setdefault(r["session_id"], []).append(r["episode_id"])
+        if r["end_reason"] == "finished":
+            ends.setdefault(r["session_id"], []).append(r["episode_id"])
+    labels = labels_by_episode(idx.rows("label"))
+    evs: dict[str, list[dict[str, Any]]] = {}  # the indexed events a label is restored from, by session
+    for r in idx.rows("event"):
+        if r["type"] in ("episode_end", "teleop_load"):
+            evs.setdefault(r["session_id"], []).append(
+                {"type": r["type"], "episode_id": r["episode_id"], "data": json.loads(r["record_json"]).get("data") or {}})
     have_ses = {s.id for s in platform.meta.find(Session)}
     have_eps = {e.id for e in platform.meta.find(Episode)}
     done = []
     for p in sorted(folder.glob("*.mcap")):
         sid, n = by_key.get(f"sessions/{p.name}", (None, None))
         mine = eps.get(sid, []) if sid is not None else []
-        if p.name.endswith(".recovered.mcap") or (
-                sid is not None and sid in have_ses and len(mine) == n and all(e in have_eps for e in mine)):
-            continue  # done: the session row, its episode rows (as many as it says) and every meta record
+        if p.name.endswith(".recovered.mcap"):
+            continue
+        if sid is not None and sid in have_ses and len(mine) == n and all(e in have_eps for e in mine):
+            # done: the session row, its episode rows (as many as it says) and every meta record. A run cut short
+            # between its indexing and its labels left some missing, as the indexed events show: restored from the
+            # file, never over a decision. A session with nothing to restore is never read
+            if labels_to_restore(evs.get(sid, []), ends.get(sid, []), labels):
+                try:
+                    lines = restore_labels(Index(platform.home / "index"), p, SimpleNamespace(episodes=idx.episodes(sid)))
+                except Exception as e:  # noqa: BLE001 - named, never stops the files after it
+                    lines = [f"outcomes and labels not restored: {type(e).__name__}: {e}"]
+                if report is not None:
+                    report += [f"labels of sessions/{p.name}: {line}" for line in lines]
+            continue
         why = recording_problem(p)
         if why is None:
             stored = store_session(platform, p)  # first: a file this indexes is never left out of the blob store
@@ -1500,6 +1553,24 @@ def index_pending(platform: Any, report: list[str] | None = None) -> list[str]:
     return done
 
 
+def fully_indexed(platform: Any, path: Any) -> bool:
+    """True when the session file at ``path`` is indexed whole: its session row (by ``raw_log_key``), as many
+    episode rows as that row says, and every meta record. False when anything is missing or cannot be read."""
+    from rplat.data.index import Index
+    from rplat.schema import Episode, Session
+
+    try:
+        idx = Index(platform.home / "index")
+        key = f"sessions/{Path(path).name}"
+        row = next((r for r in idx.rows("session") if r["raw_log_key"] == key), None)
+        if row is None or platform.meta.try_get(Session, row["session_id"]) is None:
+            return False
+        mine = [r["episode_id"] for r in idx.rows("episode") if r["session_id"] == row["session_id"]]
+        return len(mine) == row["num_episodes"] and all(platform.meta.try_get(Episode, e) is not None for e in mine)
+    except Exception:  # noqa: BLE001 - fail closed: not known to be indexed
+        return False
+
+
 def finish_run(platform: Any, out: Any, ended: Ended, interrupt: BaseException | None,
                after_index: Callable[[Any], None]) -> None:
     """The end of a recorded run once ``end_session`` returned, the same on every path (Ctrl-C included): say what
@@ -1522,18 +1593,24 @@ def finish_run(platform: Any, out: Any, ended: Ended, interrupt: BaseException |
         out.file_state = file_state_of(ended)
         if ended.indexable:
             stored = store_session(platform, out.path)
+            if stored[1] is None:
+                out.blob_key = f"sessions/{Path(out.path).name}"  # stored: said even if the indexing is cut short
+            else:
+                out.blob_problem = stored[1]
             built = index_session(platform, out.path)
             out.file_state = FILE_INDEXED
             out.blob_problem = not_stored(stored, built)
             out.blob_key = f"sessions/{Path(out.path).name}" if out.blob_problem is None else None
-            with stop_signals.held():  # indexed: its labels land with it, a Ctrl-C waits (a catch-up skips it now)
+            with stop_signals.held():  # indexed: its labels land with it, a Ctrl-C waits
                 after_index(built)
     except BaseException as e:
         if isinstance(e, Exception) and interrupt is None:
             raise
+        if ended.indexable and out.file_state != FILE_INDEXED and fully_indexed(platform, out.path):
+            out.file_state = FILE_INDEXED  # cut short after the index committed: it is indexed, the catch-up labels it
         if not isinstance(e, Exception) and out.stopped is None:
-            out.stopped = (f"interrupted while storing and indexing the session ({type(e).__name__}): it is as its "
-                           "file state says")
+            out.stopped = (f"interrupted while storing, indexing or labelling the session ({type(e).__name__}): it "
+                           "is as its file state says; the next collect or run restores what labels it lacks")
         interrupt = interrupt or e
     if interrupt is not None:
         raise_interrupt(interrupt, out)
@@ -1830,9 +1907,11 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
 
     def outcomes(built: Any) -> None:
         idx = Index(platform.home / "index")
-        for res in out.episodes:
-            if res.episode_id and res.outcome != "unknown":
-                idx.set_outcome(res.episode_id, res.outcome)
+        with idx.locked():  # one check and write: an outcome a catch-up already restored is never added twice
+            decided = {r["episode_id"] for r in idx.rows("label") if r["key"] == "outcome"}
+            for res in out.episodes:
+                if res.episode_id and res.outcome != "unknown" and res.episode_id not in decided:
+                    idx.set_outcome(res.episode_id, res.outcome)
         out.jitter = jitter(path)
 
     finish_run(platform, out, ended, interrupt, outcomes)

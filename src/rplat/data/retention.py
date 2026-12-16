@@ -475,12 +475,21 @@ def _delete_keys(ds: Datasets, keys: Iterable[str], deciders: Iterable[Session],
     return done, None
 
 
+RETIRING = ".retiring-"  # a working copy claimed for removal: ``.<file name>.retiring-<token>``, next to it
+
+
 def _drop_working_copies(ds: Datasets, keys: Iterable[str], deciders: Iterable[Session]) -> list[str]:
     """Once every blob key of a group is deleted: the working copy of each key in the home (``<home>/<key>``, where
     a station run writes its session file and stores the same bytes under the same key, CHI-980) is removed too,
     bound the same way as the blob delete (F1): only while its bytes are bytes a deciding session recorded for that
-    key. One with other bytes, or no recorded hash, or that cannot be read or removed, is left as it is and named.
-    Returns one line per copy left."""
+    key. Each copy is first claimed: renamed (atomic, same folder) to a name only this step uses, then the claimed
+    file is hashed and removed only if it holds recorded bytes, so a file put at the key meanwhile is never removed
+    unchecked. One with other bytes is put back at the key (never over a file that is there now; then it stays
+    under its claimed name, named). A claim a crashed run left is finished the same way first, by the next apply or
+    recovery. One that cannot be read or removed is named, never a stuck delete. Returns one line per copy left."""
+    import os
+    import uuid
+
     from rplat.data.session import sha256_file
 
     if ds.home is None:
@@ -489,16 +498,31 @@ def _drop_working_copies(ds: Datasets, keys: Iterable[str], deciders: Iterable[S
     left: list[str] = []
     for k in keys:
         p = ds.home / k
+        want = set().union(*(_recorded(ds, s, k) for s in deciders if k in _keys(s)))
         try:  # the blob is deleted already: a copy that cannot be read or removed is named, never a stuck delete
-            if not p.is_file():
-                continue
-            want = set().union(*(_recorded(ds, s, k) for s in deciders if k in _keys(s)))
-            got = sha256_file(p)
-            if got not in want:
-                left.append(f"working copy {p} holds other bytes than the deleted session recorded (sha256 "
-                            f"{got[:12]}): left as is")
-                continue
-            p.unlink(missing_ok=True)
+            claims = sorted(p.parent.glob(f".{p.name}{RETIRING}*")) if p.parent.is_dir() else []
+            if p.is_file():
+                claim = p.with_name(f".{p.name}{RETIRING}{uuid.uuid4().hex}")
+                os.rename(p, claim)  # from here on nothing written at the key can be this file
+                claims.append(claim)
+            for claim in claims:
+                try:
+                    got = sha256_file(claim)
+                except OSError as e:  # cannot be read: never removed unchecked, put back like other bytes
+                    got, why = None, f"not removed: {type(e).__name__}: {e}"
+                else:
+                    if got in want:
+                        claim.unlink()
+                        continue
+                    why = f"holds other bytes than the deleted session recorded (sha256 {got[:12]})"
+                try:
+                    os.link(claim, p)  # put back, never over a file that is at the key now
+                except FileExistsError:
+                    if not os.path.samefile(claim, p):  # a crash after the put back left both names: same file
+                        left.append(f"working copy {p} {why}, and a new file is at its name: kept as {claim.name}")
+                        continue
+                claim.unlink()
+                left.append(f"working copy {p} {why}: left as is")
         except OSError as e:
             left.append(f"working copy {p} not removed: {type(e).__name__}: {e}")
     return left

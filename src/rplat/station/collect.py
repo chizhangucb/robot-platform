@@ -508,26 +508,38 @@ def judge_sim6(robot: Any) -> tuple[bool, dict[str, Any]]:
 
 
 def _label_and_map(out: CollectResult, idx: Any, path: Any, name: str, tags: Sequence[str], grid: Grid) -> None:
-    """Label each finished episode (outcome, ``teleop:<name>``, tags) in one locked check-and-write each, count the
-    committed ones, run the gate and map coverage."""
+    """Label each finished episode (outcome, ``teleop:<name>``, tags), count the committed ones, run the gate and
+    map coverage. The labels already there are read and the missing ones written under one index lock: a label a
+    catch-up already restored (another run indexed this file first) is never added twice, and an outcome already
+    decided is never overridden. Each write is ``attach_label`` (checked and written in one locked step)."""
     from rplat.data.gate import gate_session
 
-    for res in out.episodes:
-        if not res.episode_id:
-            continue
-        mine: list[tuple[str, str]] = []
-        if res.end_reason == "finished" and res.outcome != "unknown":
-            mine.append(("outcome", res.outcome))
-        if res.end_reason == "finished":
-            mine += [("label", f"teleop:{name}"), *(("label", t) for t in tags)]
-        done = []
-        for key, value in mine:
-            try:
-                attach_label(idx, res.episode_id, key, value)
-                done.append([key, value])
-            except LabelRefused as e:
-                out.stopped = out.stopped or f"label refused: {e}"
-        out.labels[res.episode_id] = done
+    with idx.locked():
+        rows = idx.rows("label")
+        for res in out.episodes:
+            if not res.episode_id:
+                continue
+            mine: list[tuple[str, str]] = []
+            if res.end_reason == "finished" and res.outcome != "unknown":
+                mine.append(("outcome", res.outcome))
+            if res.end_reason == "finished":
+                mine += [("label", f"teleop:{name}"), *(("label", t) for t in tags)]
+            there = [(r["key"], r["value"]) for r in rows if r["episode_id"] == res.episode_id]
+            done = []
+            for key, value in mine:
+                if key == "outcome" and any(k == "outcome" for k, _ in there):
+                    done += [[k, v] for k, v in there if k == "outcome"][-1:]  # decided already: never overridden
+                    continue
+                if (key, value) in there:
+                    done.append([key, value])
+                    continue
+                try:
+                    attach_label(idx, res.episode_id, key, value)
+                    done.append([key, value])
+                    there.append((key, value))
+                except LabelRefused as e:
+                    out.stopped = out.stopped or f"label refused: {e}"
+            out.labels[res.episode_id] = done
     mine_eps = idx.episodes(out.session_id)
     out.committed = sum(1 for e in mine_eps if e.end_reason == "finished" and "incomplete" not in e.validity_flags)
     out.gate_passed = gate_session(path).passed

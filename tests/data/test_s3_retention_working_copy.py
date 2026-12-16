@@ -105,3 +105,104 @@ def test_a_working_copy_that_cannot_be_read_is_named_and_the_delete_is_recorded(
         assert world.platform.meta.find(Event, type="raw_session_deleted")
     finally:
         copy.chmod(0o644)
+
+
+def other_session_bytes(world):
+    """A valid session file with motion, never recorded by any session of the store."""
+    from dataset_helpers import EpSpec, record_session
+
+    src = world.home / "other-source.mcap"
+    record_session(src, [EpSpec(move=47)])
+    data = src.read_bytes()
+    src.unlink()
+    return data
+
+
+def test_a_file_put_at_the_key_after_the_copy_was_hashed_is_never_removed(world, monkeypatch):
+    """Round 1 (Codex probe): the copy was hashed, then its path unlinked, so a file put at the key in between was
+    deleted unchecked. The copy is claimed by a rename first; what is at the key afterwards is never touched."""
+    from rplat.data import session
+
+    ses, copy = station_session(world, "a")
+    other = other_session_bytes(world)
+    real = session.sha256_file
+    put = []
+
+    def hash_then_replace(path):
+        digest = real(path)
+        if not put and path.parent == copy.parent:
+            tmp = copy.with_suffix(".replacement")
+            tmp.write_bytes(other)
+            tmp.replace(copy)  # a file put at the working copy's name, right after the hash
+            put.append(path)
+        return digest
+
+    monkeypatch.setattr(session, "sha256_file", hash_then_replace)
+    p = retention.apply(world.ds, RULE, now_ns=NOW)
+    assert put and verdict(p, ses.id).reason == "deleted"
+    assert copy.read_bytes() == other, "DATA LOSS: the file put at the key was removed"
+    assert not list(copy.parent.glob(f".{copy.name}.retiring-*"))
+
+
+def test_a_copy_with_other_bytes_is_put_back_and_one_that_cannot_go_back_keeps_its_claimed_name(world, monkeypatch):
+    """A claimed copy with bytes no session recorded goes back to its name; when a new file is at that name by then,
+    neither file is lost: the claimed one stays under its claimed name, named in the verdict."""
+    import os
+
+    ses, copy = station_session(world, "a")
+    other = other_session_bytes(world)
+    copy.write_bytes(other)
+    newer = b"a file written at the key after the claim"
+    real = os.rename
+
+    def rename_then_write(a, b):
+        real(a, b)
+        if str(b).startswith(str(copy.parent / f".{copy.name}.retiring-")):
+            copy.write_bytes(newer)
+
+    monkeypatch.setattr(os, "rename", rename_then_write)
+    v = verdict(retention.apply(world.ds, RULE, now_ns=NOW), ses.id)
+    (claim,) = copy.parent.glob(f".{copy.name}.retiring-*")
+    assert copy.read_bytes() == newer and claim.read_bytes() == other
+    assert v.reason == "deleted" and claim.name in v.detail, v
+
+
+@pytest.mark.parametrize("step", ["after_claim", "after_put_back"])
+def test_a_crash_at_each_step_of_the_claim_loses_no_file_and_recovery_finishes(world, monkeypatch, step):
+    """The run dies right after the claim (recorded bytes) or right after a put back (other bytes): the delete stays
+    marked, and recovery finishes it with no file lost and no claim left."""
+    import os
+
+    from rplat.data import session
+
+    ses, copy = station_session(world, "a")
+    other = other_session_bytes(world) if step == "after_put_back" else None
+    if other is not None:
+        copy.write_bytes(other)
+    if step == "after_claim":
+        real = session.sha256_file
+
+        def die(path):
+            if ".retiring-" in path.name:
+                raise SystemExit("probe: the run dies after the claim")
+            return real(path)
+        monkeypatch.setattr(session, "sha256_file", die)
+    else:
+        real_link = os.link
+
+        def link_then_die(a, b):
+            real_link(a, b)
+            raise SystemExit("probe: the run dies after the put back")
+        monkeypatch.setattr(os, "link", link_then_die)
+    with pytest.raises(SystemExit):
+        retention.apply(world.ds, RULE, now_ns=NOW)
+    monkeypatch.undo()
+    assert world.platform.meta.find(Event, type="raw_session_deleting")
+    with Lease(world.ds) as lease:
+        out = retention.recover(world.ds, lease=lease)
+    assert [v.reason for v in out if v.session_id == ses.id] == ["deleted"]
+    assert not list(copy.parent.glob(f".{copy.name}.retiring-*"))
+    if other is None:
+        assert not copy.exists()
+    else:
+        assert copy.read_bytes() == other
