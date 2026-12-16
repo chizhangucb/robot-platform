@@ -102,6 +102,17 @@ services:
 
 The `rplat` database user is Postgres's superuser in this file, so publish Postgres only to a network you trust.
 
+## Upgrade
+
+Postgres applies `supabase/migrations` by itself only on the first start. Each file goes in one transaction with its row in `rplat_onprem_migrations`, and Postgres reports healthy only when every file in `supabase/migrations` has its row, so the server never starts on a half-made schema. After an upgrade that brings a new migration file, Postgres stays unhealthy (`docker inspect` names the file) until you apply it:
+
+```sh
+docker compose build
+docker compose up -d postgres
+docker compose exec postgres /docker-entrypoint-initdb.d/10-rplat-migrations.sh   # safe to run twice
+docker compose up -d --wait
+```
+
 ## Stop, keep, remove
 
 ```sh

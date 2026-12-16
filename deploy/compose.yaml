@@ -70,7 +70,13 @@ services:
       - ../supabase/migrations:/rplat-migrations:ro
     networks: [backend]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U rplat -d rplat -h 127.0.0.1"]
+      # up on TCP (so not the first start's socket-only setup server) and every migration file recorded as applied
+      test:
+        - CMD-SHELL
+        - >-
+          pg_isready -q -U rplat -d rplat -h 127.0.0.1 && for f in /rplat-migrations/*.sql; do
+          n=$$(basename "$$f"); [ "$$(psql -U rplat -d rplat -tAc "select 1 from rplat_onprem_migrations where name = '$$n'")" = 1 ]
+          || { echo "migration not applied: $$n"; exit 1; }; done
       <<: *health-timing
     restart: unless-stopped
 
@@ -193,12 +199,19 @@ configs:
   migrate:
     content: |
       #!/bin/sh
-      # supabase/migrations, in name order, each in one transaction (as the Supabase CLI applies them). Runs on the
-      # first start only (an empty pgdata volume). No migration file found is an error, never an empty database.
+      # supabase/migrations, in name order, each in one transaction (as the Supabase CLI applies them) together with
+      # its row in rplat_onprem_migrations, so a file is applied and recorded, or neither. Runs by itself on the first
+      # start (an empty pgdata volume); run it again after an upgrade brings a new file (deploy/README.md). Safe to run
+      # twice. No migration file found is an error, never an empty database.
       set -eu
+      psql -v ON_ERROR_STOP=1 --no-psqlrc -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" \
+        -c "create table if not exists rplat_onprem_migrations (name varchar(200) primary key, applied_at timestamptz not null default now())"
       for f in /rplat-migrations/*.sql; do
-        echo "rplat: applying $$f"
-        psql -v ON_ERROR_STOP=1 --no-psqlrc --single-transaction -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f "$$f"
+        name=$$(basename "$$f")
+        printf '%s' "$$name" | grep -Eq '^[0-9]{14}_[a-z0-9_]+[.]sql$$' || { echo "rplat: refusing $$name: not a migration name" >&2; exit 1; }
+        echo "rplat: applying $$name"
+        psql -v ON_ERROR_STOP=1 --no-psqlrc --single-transaction -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f "$$f" \
+          -c "insert into rplat_onprem_migrations (name) values ('$$name') on conflict do nothing"
       done
   garage:
     content: |

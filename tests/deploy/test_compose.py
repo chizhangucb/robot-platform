@@ -244,21 +244,60 @@ def test_garage_runs_one_node_with_no_admin_api_and_no_telemetry():
     assert cmd == ["/garage", "server", "--single-node", "--default-bucket"]
 
 
-def test_postgres_gets_every_migration_each_in_one_transaction(tmp_path):
+def _migrate(tmp_path: Path, files: dict[str, str], fail_on: str = "") -> tuple[subprocess.CompletedProcess, list]:
+    """Run the init script against ``files`` with a stub psql that logs each call (one line of args) and fails on
+    the file named ``fail_on``."""
+    mig, stub, log = tmp_path / "mig", tmp_path / "bin", tmp_path / "psql.log"
+    mig.mkdir()
+    stub.mkdir()
+    for name, sql in files.items():
+        (mig / name).write_text(sql)
+    (stub / "psql").write_text('#!/bin/sh\necho "$*" >> "$PSQL_LOG"\n'
+                               'case "$*" in *"$PSQL_FAIL"*) [ -n "$PSQL_FAIL" ] && exit 3;; esac\nexit 0\n')
+    (stub / "psql").chmod(0o755)
+    r = subprocess.run(["sh", "-c", script("migrate").replace("/rplat-migrations", str(mig))],
+                       env={"PATH": f"{stub}:{os.environ['PATH']}", "POSTGRES_USER": "u", "POSTGRES_DB": "d",
+                            "PSQL_LOG": str(log), "PSQL_FAIL": fail_on},
+                       capture_output=True, text=True, timeout=30)
+    return r, (log.read_text().splitlines() if log.exists() else [])
+
+
+def test_postgres_mounts_the_repo_migrations():
     pg = compose()["services"]["postgres"]
     assert "../supabase/migrations:/rplat-migrations:ro" in pg["volumes"]
     assert sorted((ROOT / "supabase" / "migrations").glob("*.sql")), "no migrations to apply"
-    body = script("migrate")
-    assert "--single-transaction" in body and "ON_ERROR_STOP=1" in body
-    # with no migration file, the script fails (psql is handed the unexpanded glob), never an empty database
-    stub = tmp_path / "bin"
-    stub.mkdir()
-    (stub / "psql").write_text('#!/bin/sh\nfor a; do f="$a"; done\n[ -f "$f" ] || { echo "no file $f" >&2; exit 2; }\n')
-    (stub / "psql").chmod(0o755)
-    r = subprocess.run(["sh", "-c", body.replace("/rplat-migrations", str(tmp_path / "none"))],
-                       env={"PATH": f"{stub}:{os.environ['PATH']}", "POSTGRES_USER": "u", "POSTGRES_DB": "d"},
-                       capture_output=True, text=True, timeout=30)
-    assert r.returncode != 0 and "no file" in r.stderr
+    assert "POSTGRES_HOST_AUTH_METHOD" not in pg["environment"], "never trust: every TCP login needs the password"
+
+
+def test_each_migration_and_its_record_go_in_one_transaction_in_name_order(tmp_path):
+    r, calls = _migrate(tmp_path, {"20261215000000_b.sql": "select 2;", "20261214000000_a.sql": "select 1;"})
+    assert r.returncode == 0, r.stderr
+    applied = [c for c in calls if " -f " in c]
+    assert [c.split(" -f ")[1].split()[0].rsplit("/", 1)[1] for c in applied] == [
+        "20261214000000_a.sql", "20261215000000_b.sql"]
+    for c, name in zip(applied, ("20261214000000_a.sql", "20261215000000_b.sql")):
+        assert "--single-transaction" in c and "ON_ERROR_STOP=1" in c
+        assert f"insert into rplat_onprem_migrations (name) values ('{name}') on conflict do nothing" in c
+
+
+def test_a_failed_migration_stops_the_rest_and_records_nothing_for_it(tmp_path):
+    r, calls = _migrate(tmp_path, {"20261214000000_a.sql": "", "20261215000000_b.sql": "", "20261216000000_c.sql": ""},
+                        fail_on="20261215000000_b.sql")
+    assert r.returncode != 0
+    assert not [c for c in calls if "20261216000000_c.sql" in c], "a later file ran after a failure"
+
+
+@pytest.mark.parametrize("files", [{}, {"notes.sql": ""}, {"20261214000000_x'; drop table records; --.sql": ""}])
+def test_no_migration_or_a_strange_name_is_refused_never_an_empty_database(tmp_path, files):
+    r, calls = _migrate(tmp_path, files)
+    assert r.returncode != 0 and "not a migration name" in r.stderr
+    assert not [c for c in calls if " -f " in c]
+
+
+def test_postgres_is_healthy_only_when_every_migration_is_recorded():
+    probe = compose()["services"]["postgres"]["healthcheck"]["test"][1].replace("$$", "$")
+    assert probe.startswith("pg_isready -q -U rplat -d rplat -h 127.0.0.1 && ")
+    assert "for f in /rplat-migrations/*.sql" in probe and "from rplat_onprem_migrations where name" in probe
 
 
 # ---------- the README ----------
