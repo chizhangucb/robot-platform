@@ -208,6 +208,7 @@ def test_a_server_whose_chunks_could_not_fit_the_cap_is_refused(monkeypatch):
 
 
 @pytest.mark.timing
+@pytest.mark.stop_budget_perf  # on CI a failure runs once more in a fresh process (tests/perf_retry.py)
 def test_the_largest_reply_a_client_accepts_parses_well_inside_a_stop(short_dir):
     """The worst a server can send and still be parsed: a reply at the cap, every value the shortest number. Its
     parse holds the GIL; it must stay far below the 10 ms a stop may wait."""

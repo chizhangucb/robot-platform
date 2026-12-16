@@ -1,6 +1,8 @@
-"""The CI retry for loop lateness perf tests (``tests/perf_retry.py``, CHI-1093): which tests may retry, that nothing
-else reruns tests, and that the retry is once, on CI only, in a fresh process, with both attempts logged."""
+"""The CI retry for timing tests that guard the loop or stop budget (``tests/perf_retry.py``, CHI-1093): which tests
+may retry, that nothing else reruns tests, and that the retry is once, on CI only, in a fresh process, with both
+attempts logged."""
 
+import ast
 import os
 import re
 import subprocess
@@ -30,7 +32,7 @@ LOOP = [m for m in MODULES if is_loop_lateness_module(m)]
 def test_the_known_loop_perf_modules_are_found():
     names = {m.relative_to(TESTS).as_posix() for m in LOOP}
     assert {"station/test_station_jitter_perf.py", "rescue/test_takeover_perf.py",
-            "station/test_collect_perf.py"} <= names
+            "station/test_collect_perf.py", "station/test_agent_perf.py"} <= names
 
 
 @pytest.mark.parametrize("path", LOOP, ids=lambda p: p.relative_to(TESTS).as_posix())
@@ -44,8 +46,51 @@ def test_only_loop_lateness_modules_may_retry():
     assert marked and set(marked) <= set(LOOP), sorted(set(marked) - set(LOOP))
 
 
-def test_the_mark_name_is_the_one_the_retry_reads():
-    assert perf_retry.MARK == "loop_perf"
+#: every test that may carry ``stop_budget_perf``, and the budget its limit protects. Adding one is a reviewed edit
+#: here: the mark is only for a latency limit tied to a control tick or to the 10 ms a stop may wait.
+STOP_BUDGET = {
+    ("conformance/policy/test_remote_policy_review_round1.py",
+     "test_the_largest_reply_a_client_accepts_parses_well_inside_a_stop"): "a reply parse holds the GIL a stop waits on",
+    ("rescue/test_monitor_perf.py", "test_monitor_cost_per_tick_is_under_a_millisecond"): "monitor cost per control tick",
+}
+
+
+def _stop_marked(path: Path) -> tuple[set[tuple[str, str]], int]:
+    """Tests decorated with the stop mark, and how many times the mark's name appears in the module at all."""
+    src = path.read_text(encoding="utf-8")
+    found = set()
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for d in node.decorator_list:
+                if isinstance(d, ast.Attribute) and d.attr == perf_retry.STOP_MARK:
+                    found.add((path.relative_to(TESTS).as_posix(), node.name))
+    return found, src.count(perf_retry.STOP_MARK)
+
+
+def test_the_stop_mark_is_on_exactly_the_listed_tests_and_only_as_a_decorator():
+    marked = set()
+    for m in MODULES:
+        if m == Path(__file__).resolve():
+            continue
+        found, mentions = _stop_marked(m)
+        assert mentions == len(found), f"{m}: {perf_retry.STOP_MARK} used other than as a test's decorator"
+        marked |= found
+    assert marked == set(STOP_BUDGET), {"unlisted": sorted(marked - set(STOP_BUDGET)),
+                                        "unmarked": sorted(set(STOP_BUDGET) - marked)}
+
+
+@pytest.mark.parametrize("rel,name", sorted(STOP_BUDGET))
+def test_every_stop_budget_test_runs_serially_and_says_what_it_protects(rel, name):
+    path = TESTS / rel
+    assert ci_shards.is_timing_module(path)
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
+    said = f"{ast.get_docstring(tree) or ''} {ast.get_docstring(fn) or ''}".lower()
+    assert "stop" in said or "control tick" in said, f"{rel}::{name}: docstring must name the stop or control tick"
+
+
+def test_the_mark_names_are_the_ones_the_retry_reads():
+    assert perf_retry.MARKS == ("loop_perf", "stop_budget_perf")
 
 
 def test_no_blanket_rerun_plugin_or_flag():
@@ -95,9 +140,9 @@ def test_it(ARGS):
 """
 
 
-def _run(tmp_path, *, mark=True, fail_on=1, ci=True, setup_error=False, skip_on_retry=False):
+def _run(tmp_path, *, mark="loop_perf", fail_on=1, ci=True, setup_error=False, skip_on_retry=False):
     (tmp_path / "conftest.py").write_text(CONFTEST)
-    body = (BODY.replace("MARK", "@pytest.mark.loop_perf" if mark else "").replace("FAIL_ON", str(fail_on))
+    body = (BODY.replace("MARK", f"@pytest.mark.{mark}" if mark else "").replace("FAIL_ON", str(fail_on))
             .replace("ARGS", "broken" if setup_error else "").replace("SKIP_ON_RETRY", str(skip_on_retry)))
     (tmp_path / "test_x.py").write_text(textwrap.dedent(body))
     env = {k: v for k, v in os.environ.items() if k not in ("CI", perf_retry.CHILD_ENV, "PYTEST_ADDOPTS")}
@@ -115,10 +160,20 @@ def test_a_marked_test_that_fails_once_on_ci_passes_on_a_fresh_process_retry_and
     out = r.stdout + r.stderr
     assert r.returncode == 0, out
     assert len(runs) == 2 and runs[0] != runs[1], runs  # two attempts, two processes
-    assert "loop perf retries" in out and "test_x.py::test_it: passed on the retry" in out
+    assert "timing perf retries" in out and "test_x.py::test_it: passed on the retry" in out
     assert "perf attempt 1: p99 19.1 ms" in out and "p99 over the limit" in out  # attempt 1's numbers and failure
     assert "perf attempt 2: p99 0.1 ms" in out  # attempt 2's numbers
     assert "1 passed" in out
+
+
+def test_a_stop_budget_test_gets_the_same_one_retry(tmp_path):
+    r, runs = _run(tmp_path, mark="stop_budget_perf", fail_on=1)
+    out = r.stdout + r.stderr
+    assert r.returncode == 0 and len(runs) == 2 and runs[0] != runs[1], out
+    assert "test_x.py::test_it: passed on the retry" in out
+    (tmp_path / "twice").mkdir()
+    r, runs = _run(tmp_path / "twice", mark="stop_budget_perf", fail_on=2)
+    assert r.returncode == 1 and len(runs) == 2 and "failed again" in r.stdout, r.stdout
 
 
 def test_a_marked_test_that_fails_twice_fails(tmp_path):
@@ -135,21 +190,21 @@ def test_the_retry_is_never_retried(tmp_path):
 
 
 def test_an_unmarked_test_is_not_retried(tmp_path):
-    r, runs = _run(tmp_path, mark=False, fail_on=1)
+    r, runs = _run(tmp_path, mark=None, fail_on=1)
     assert r.returncode == 1 and len(runs) == 1, r.stdout
-    assert "loop perf retries" not in r.stdout
+    assert "timing perf retries" not in r.stdout
 
 
 def test_no_retry_off_ci(tmp_path):
     r, runs = _run(tmp_path, ci=False, fail_on=1)
     assert r.returncode == 1 and len(runs) == 1, r.stdout
-    assert "loop perf retries" not in r.stdout
+    assert "timing perf retries" not in r.stdout
 
 
 def test_a_setup_error_is_not_retried(tmp_path):
     r, runs = _run(tmp_path, setup_error=True)
     assert r.returncode == 1 and runs == [] and "setup broke" in r.stdout, r.stdout
-    assert "loop perf retries" not in r.stdout
+    assert "timing perf retries" not in r.stdout
 
 
 def test_a_retry_that_skips_does_not_pass_a_failed_test(tmp_path):

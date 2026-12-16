@@ -48,19 +48,25 @@ jobs:
   test:
     name: test (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # A wall-clock cap per shard, not a test limit. timing-1 runs 16 to 22 min on its own (CHI-1093); rebalancing the
+    # shards is a follow-up.
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - shard: timing-1
             args: -m timing --shard 1/2
+            timeout: 35
           - shard: timing-2
             args: -m timing --shard 2/2
+            timeout: 25
           - shard: rest-1
             args: -m "not timing" --shard 1/2 -n auto
+            timeout: 25
           - shard: rest-2
             args: -m "not timing" --shard 2/2 -n auto
+            timeout: 25
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
