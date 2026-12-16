@@ -1,0 +1,322 @@
+# rplat on one box, for a site with no cloud access (C11). See deploy/README.md.
+#
+#   cd deploy && docker compose up -d --wait        the server, Postgres and Garage (S3-compatible)
+#   docker compose --profile demo run --rm station  a simulated station runs and syncs into it
+#
+# Secrets are files in deploy/secrets/ (git-ignored, never committed; RPLAT_SECRETS_DIR names another folder), handed
+# to the containers that need them as compose secrets at /run/secrets. No secret value is in this file, in any
+# container's environment, labels or command, or in `docker compose config`: only the files' paths. Nothing has a
+# default credential: `preflight` refuses a missing, unreadable, weak or placeholder secret before anything starts.
+# Images are pinned by version and digest. The server, Postgres and Garage sit only on the `backend` network, which has
+# no route out (internal). A network that can publish a port can also route out, so the one port the site's LAN
+# reaches is published by `gateway`, a plain TCP relay that holds no secret and runs no rplat code.
+
+name: rplat-onprem
+
+x-postgres-image: &postgres-image postgres:17.12-alpine3.25@sha256:92cf783251e15ab4849b717fed7a9ee04a1044e324113c2af1464316750855fd
+x-garage-image: &garage-image dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013
+x-nginx-image: &nginx-image nginx:1.30.9-alpine3.24@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+# Garage's own image has no shell, and Garage reads its default key only from the environment (no *_FILE setting), so
+# `garage` runs the same pinned binary on the pinned alpine image above, whose shell reads the key from /run/secrets.
+
+# probe every second while starting (so `up --wait` returns as soon as all are healthy), every 15 s after
+x-health-timing: &health-timing
+  start_period: 60s
+  start_interval: 1s
+  interval: 15s
+  timeout: 3s
+  retries: 3
+
+# what the server and the station need to reach the two stores; each secret only as the path of its file
+x-stores-env: &stores-env
+  RPLAT_PG_URL: postgresql://rplat@postgres:5432/rplat
+  RPLAT_PG_PASSWORD_FILE: /run/secrets/postgres_password
+  RPLAT_S3_BUCKET: rplat
+  RPLAT_S3_ENDPOINT: http://garage:3900
+  RPLAT_S3_PROVIDER: aws
+  RPLAT_S3_REGION: garage
+  RPLAT_S3_ADDRESSING_STYLE: path
+  RPLAT_S3_CHECKSUM: when_required
+  RPLAT_S3_ACCESS_KEY_ID_FILE: /run/secrets/s3_access_key_id
+  RPLAT_S3_SECRET_ACCESS_KEY_FILE: /run/secrets/s3_secret_access_key
+x-stores-secrets: &stores-secrets [postgres_password, s3_access_key_id, s3_secret_access_key]
+
+services:
+  # Refuses to let anything start on a missing, unreadable, short, placeholder or malformed secret file. Exits 0 when
+  # all are good. Runs as the repo image's user (the one the server runs as), so a file it can read, the server can.
+  # Its image is the repo's own Dockerfile, built as is; `server` extends it (additional_contexts below).
+  preflight:
+    image: rplat-onprem-base:local
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    network_mode: none
+    restart: "no"
+    entrypoint: ["sh", "/preflight.sh"]
+    configs:
+      - source: preflight
+        target: /preflight.sh
+    secrets: [postgres_password, garage_rpc_secret, s3_access_key_id, s3_secret_access_key]
+
+  postgres:
+    image: *postgres-image
+    depends_on:
+      preflight: {condition: service_completed_successfully}
+    environment:
+      POSTGRES_USER: rplat
+      POSTGRES_DB: rplat
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password]
+    configs:
+      - source: migrate
+        target: /docker-entrypoint-initdb.d/10-rplat-migrations.sh
+        mode: 0555
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ../supabase/migrations:/rplat-migrations:ro
+    networks: [backend]
+    healthcheck:
+      # up on TCP (so not the first start's socket-only setup server) and every migration file recorded as applied
+      test:
+        - CMD-SHELL
+        - >-
+          pg_isready -q -U rplat -d rplat -h 127.0.0.1 && for f in /rplat-migrations/*.sql; do
+          n=$$(basename "$$f"); [ "$$(psql -U rplat -d rplat -tAc "select 1 from rplat_onprem_migrations where name = '$$n'")" = 1 ]
+          || { echo "migration not applied: $$n"; exit 1; }; done
+      <<: *health-timing
+    restart: unless-stopped
+
+  # Garage: an S3-compatible store in one process. Single-node layout, the `rplat` bucket and its one key are made at
+  # start from the secret files (--single-node --default-bucket). No telemetry, no admin API. Logs warnings and
+  # errors only: at info Garage logs the access key id with every request.
+  garage:
+    image: rplat-onprem-garage:local
+    build:
+      context: ..
+      dockerfile_inline: |
+        FROM nginx:1.30.9-alpine3.24@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+        COPY --from=dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013 /garage /garage
+    entrypoint: ["sh", "/rplat-garage.sh"]
+    depends_on:
+      preflight: {condition: service_completed_successfully}
+    environment:
+      GARAGE_RPC_SECRET_FILE: /run/secrets/garage_rpc_secret
+      GARAGE_DEFAULT_BUCKET: rplat
+      RUST_LOG: garage=warn
+    secrets: [garage_rpc_secret, s3_access_key_id, s3_secret_access_key]
+    configs:
+      - source: garage
+        target: /etc/garage.toml
+      - source: garage_start
+        target: /rplat-garage.sh
+    volumes:
+      - garage-meta:/var/lib/garage/meta
+      - garage-data:/var/lib/garage/data
+    networks: [backend]
+    healthcheck:
+      # the bucket is there and Garage answers; its output (which lists the key id) is not kept in the health log
+      test: ["CMD-SHELL", "/garage bucket info rplat > /dev/null"]
+      <<: *health-timing
+    restart: unless-stopped
+
+  # The rplat server: the repo's Dockerfile plus the postgres extra (psycopg), meta in Postgres, files in Garage.
+  # No login adapter is bundled for a site with no cloud: every route but health and the sign-in pages answers 401.
+  server:
+    image: rplat-onprem:local
+    build:
+      context: ..
+      additional_contexts:
+        rplat-base: service:preflight
+      dockerfile_inline: |
+        FROM rplat-base
+        USER root
+        RUN uv sync --frozen --no-dev --extra postgres
+        USER rplat
+    depends_on:
+      postgres: {condition: service_healthy}
+      garage: {condition: service_healthy}
+    environment:
+      <<: *stores-env
+      RPLAT_HOME: /data/home
+      RPLAT_META: postgres
+      RPLAT_BLOB: s3
+      RPLAT_LOGIN: ""
+      RPLAT_ALLOW_FAKE_LOGIN: "0"
+      RPLAT_ALLOW_FAKES: "0"
+      RPLAT_QUOTA_BYTES: ${RPLAT_QUOTA_BYTES:-}
+    secrets: *stores-secrets
+    volumes:
+      - server-home:/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      <<: *health-timing
+    restart: unless-stopped
+
+  # The site's way in: relays TCP from the published port to the server, nothing else. It is the only container on
+  # `edge` (so the only one with a route out) and holds no secret. Runs as nginx's own unprivileged user.
+  gateway:
+    image: *nginx-image
+    depends_on:
+      server: {condition: service_healthy}
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    user: "101:101"
+    configs:
+      - source: gateway
+        target: /etc/nginx/nginx.conf
+    networks: [backend, edge]
+    ports:
+      - "${RPLAT_BIND:-127.0.0.1}:${RPLAT_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8000/health"]
+      <<: *health-timing
+    restart: unless-stopped
+
+  # A simulated station (sim6, scripted policy) on the backend network: runs a session, syncs it to the server's
+  # Postgres and Garage, and checks the server holds the same records and bytes. `--profile demo` only.
+  station:
+    image: rplat-onprem:local
+    profiles: [demo]
+    depends_on:
+      server: {condition: service_healthy}
+    environment:
+      <<: *stores-env
+      RPLAT_HOME: /data/station
+      RPLAT_ALLOW_FAKES: "1"
+      RPLAT_DEMO_EPISODES: ${RPLAT_DEMO_EPISODES:-3}
+    secrets: *stores-secrets
+    configs:
+      - source: server_yaml
+        target: /etc/rplat/server.yaml
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        rplat agent run --server /etc/rplat/server.yaml --station sim6 --policy scripted -n "$$RPLAT_DEMO_EPISODES"
+        --wait-s 60 && rplat agent verify --server /etc/rplat/server.yaml
+    volumes:
+      - station-home:/data
+    networks: [backend]
+
+networks:
+  backend:
+    internal: true
+  edge: {}
+
+# Each is one file holding one line, made as deploy/README.md (Secrets) says. Compose bind-mounts it read-only at
+# /run/secrets/<name>; the file's own owner and mode apply (compose ignores uid, gid and mode outside swarm).
+secrets:
+  postgres_password:
+    file: ${RPLAT_SECRETS_DIR:-./secrets}/postgres_password
+  garage_rpc_secret:
+    file: ${RPLAT_SECRETS_DIR:-./secrets}/garage_rpc_secret
+  s3_access_key_id:
+    file: ${RPLAT_SECRETS_DIR:-./secrets}/s3_access_key_id
+  s3_secret_access_key:
+    file: ${RPLAT_SECRETS_DIR:-./secrets}/s3_secret_access_key
+
+volumes:
+  pgdata: {}
+  garage-meta: {}
+  garage-data: {}
+  server-home: {}
+  station-home: {}
+
+configs:
+  preflight:
+    content: |
+      # Refuse a missing, unreadable, open, short, placeholder or malformed secret file. Prints the secret's name,
+      # never its value. Each file is read raw (no $ or quote handling): one line, at most one trailing line break.
+      fail=0
+      refuse() { echo "preflight: $$1: $$2" >&2; fail=1; }
+      # sets v to the file's value, or refuses it and returns 1
+      get() {
+        f=/run/secrets/$$1; v=
+        [ -f "$$f" ] || { refuse "$$1" "no file (make it as deploy/README.md, Secrets, says)"; return 1; }
+        [ -r "$$f" ] || { refuse "$$1" "cannot read the file (its owner or mode, see deploy/README.md)"; return 1; }
+        [ -z "$$(find "$$f" -prune \( -perm -040 -o -perm -020 -o -perm -004 -o -perm -002 \) -print)" ] ||
+          { refuse "$$1" "the file is open to others: chmod 400 it"; return 1; }
+        size=$$(wc -c < "$$f"); last=$$(tail -c 1 "$$f" | wc -l)
+        [ "$$(wc -l < "$$f")" -eq "$$last" ] || { refuse "$$1" "must be one line"; return 1; }
+        v=$$(cat "$$f")
+        [ -n "$$v" ] || { refuse "$$1" "the file is empty"; return 1; }
+        [ "$$(printf '%s' "$$v" | wc -c)" -eq $$((size - last)) ] || { refuse "$$1" "holds a byte that is not text"; v=; return 1; }
+      }
+      hex() { printf '%s' "$$2" | grep -Eq "^[0-9a-f]{$$3}$$" || refuse "$$1" "must be exactly $$3 lowercase hex characters"; }
+      varied() { n=$$(printf '%s' "$$2" | fold -w1 | sort -u | wc -l); [ "$$n" -ge 8 ] || refuse "$$1" "has only $$n distinct characters"; }
+      if get postgres_password; then
+        printf '%s' "$$v" | grep -Eq '^[A-Za-z0-9_-]{24,}$$' || refuse postgres_password "must be at least 24 of A-Z a-z 0-9 _ -"
+        varied postgres_password "$$v"
+        case "$$(printf '%s' "$$v" | tr 'A-Z' 'a-z')" in
+          *change*|*example*|*password*|*postgres*|*secret*|*default*|*rplat*) refuse postgres_password "looks like a placeholder";;
+        esac
+      fi
+      rpc=; s3=
+      if get garage_rpc_secret; then rpc=$$v; hex garage_rpc_secret "$$v" 64; varied garage_rpc_secret "$$v"; fi
+      if get s3_secret_access_key; then s3=$$v; hex s3_secret_access_key "$$v" 64; varied s3_secret_access_key "$$v"; fi
+      if get s3_access_key_id; then
+        printf '%s' "$$v" | grep -Eq '^GK[0-9a-f]{24}$$' || refuse s3_access_key_id "must be GK and 24 lowercase hex characters"
+        varied s3_access_key_id "$$v"
+      fi
+      [ -z "$$rpc" ] || [ "$$rpc" != "$$s3" ] || refuse s3_secret_access_key "must differ from garage_rpc_secret"
+      v=; rpc=; s3=
+      [ "$$fail" = 0 ] || { echo "preflight: refused; see deploy/README.md, Secrets" >&2; exit 1; }
+      echo "preflight: secrets ok"
+  migrate:
+    content: |
+      #!/bin/sh
+      # supabase/migrations, in name order, each in one transaction (as the Supabase CLI applies them) together with
+      # its row in rplat_onprem_migrations, so a file is applied and recorded, or neither. Runs by itself on the first
+      # start (an empty pgdata volume); run it again after an upgrade brings a new file (deploy/README.md). Safe to run
+      # twice. No migration file found is an error, never an empty database.
+      set -eu
+      psql -v ON_ERROR_STOP=1 --no-psqlrc -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" \
+        -c "create table if not exists rplat_onprem_migrations (name varchar(200) primary key, applied_at timestamptz not null default now())"
+      for f in /rplat-migrations/*.sql; do
+        name=$$(basename "$$f")
+        printf '%s' "$$name" | grep -Eq '^[0-9]{14}_[a-z0-9_]+[.]sql$$' || { echo "rplat: refusing $$name: not a migration name" >&2; exit 1; }
+        echo "rplat: applying $$name"
+        psql -v ON_ERROR_STOP=1 --no-psqlrc --single-transaction -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f "$$f" \
+          -c "insert into rplat_onprem_migrations (name) values ('$$name') on conflict do nothing"
+      done
+  garage:
+    content: |
+      metadata_dir = "/var/lib/garage/meta"
+      data_dir = "/var/lib/garage/data"
+      db_engine = "sqlite"
+      replication_factor = 1
+      rpc_bind_addr = "[::]:3901"
+      rpc_public_addr = "127.0.0.1:3901"
+
+      [s3_api]
+      s3_region = "garage"
+      api_bind_addr = "[::]:3900"
+  garage_start:
+    content: |
+      #!/bin/sh
+      # Garage reads GARAGE_RPC_SECRET_FILE itself. Its default key has no *_FILE setting, so read the key here and
+      # give it to Garage's own process only, never to the container's config. preflight has checked both files.
+      set -eu
+      GARAGE_DEFAULT_ACCESS_KEY=$$(cat /run/secrets/s3_access_key_id)
+      GARAGE_DEFAULT_SECRET_KEY=$$(cat /run/secrets/s3_secret_access_key)
+      export GARAGE_DEFAULT_ACCESS_KEY GARAGE_DEFAULT_SECRET_KEY
+      exec /garage server --single-node --default-bucket
+  gateway:
+    content: |
+      # TCP relay to the server. The server's address is looked up again (Docker's DNS) so a restarted server is found.
+      worker_processes 1;
+      pid /tmp/nginx.pid;
+      error_log /dev/stderr warn;
+      events { worker_connections 1024; }
+      stream {
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        server {
+          listen 8000;
+          set $$rplat_server server:8000;
+          proxy_pass $$rplat_server;
+        }
+      }
+  server_yaml:
+    content: |
+      # the server's stores, as the station syncs into them; credentials come from the files the environment names
+      meta: {adapter: postgres, config: {}}
+      blob: {adapter: s3, config: {bucket: rplat}}
