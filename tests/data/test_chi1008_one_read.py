@@ -153,6 +153,23 @@ def test_a_refusal_written_between_two_episodes_still_binds_the_next(world):
         view.episode_frames(second)
 
 
+def test_a_shared_read_never_passes_a_licence_row_written_after_it(world):
+    """Grok self-check: a pass shares one read, but ``export_decision`` reads each copy fresh. A licence row written
+    past ``add_label`` after the read was made (no record behind it) must refuse, as a fresh read does."""
+    from export_helpers import side_door_license
+
+    eid = world.rev.episode_ids[0]
+    root = world.ds.episode(eid).derived_from
+    read = R.RightsRead(world.ds)
+    assert export_decision(world.ds, eid, "lerobot", read)["allowed"]  # the read is made and used
+    side_door_license(world.index, root, "MIT", member_id="mem_someone")
+    world.ds.refresh()
+    fresh = export_decision(world.ds, eid, "lerobot")
+    shared = export_decision(world.ds, eid, "lerobot", read)
+    assert not fresh["allowed"] and "has no recorded decision" in fresh["reason"], fresh
+    assert not shared["allowed"] and shared["reason"] == fresh["reason"], shared
+
+
 def _admin(world):
     from export_helpers import admin_of
 

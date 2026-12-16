@@ -99,6 +99,46 @@ def test_a_provenance_owner_or_consent_naming_nothing_refuses(who, v):
     assert R.export_rights_problem(_ep(**{who: v}), "lerobot") == f"rights are unknown ({who} is {v!r})"
 
 
+#: Grok self-check: wholly Cyrillic look-alikes (no Latin letter at all), with letters the first table lacked
+#: (``п`` for n, ``и`` for u, ``г`` for r).
+PE, I_U = "\u043f", "\u0438"
+CYR_NONE = PE + "\u043e" + PE + "\u0435"  # none
+CYR_NA = PE + "/\u0430"  # n/a
+CYR_UNKNOWN = I_U + PE + "\u043a" + PE + "\u043e\u051d" + PE  # unknown
+CYR_NO_EXPORT = PE + "\u043e\u0435\u0445\u0440\u043e\u0433\u0442"  # noexport
+CYR_MARK = "\u04cf\u0456\u0441\u0435" + PE + "\u0455\u0435" + I_U + PE + "\u043a" + PE + "\u043e\u051d" + PE
+
+
+@pytest.mark.parametrize("lic", [CYR_NONE, CYR_NA, CYR_UNKNOWN, "\u041b\u0438\u0446\u0435\u043d\u0437\u0438\u044f",
+                                 "\u0391\u0394\u0395\u0399\u0391"], ids=repr)
+def test_a_licence_with_a_letter_of_a_look_alike_alphabet_is_unclear(lic):
+    """Not every look-alike is in the table, so a licence written in Cyrillic or Greek at all is unclear: a person
+    names it in Latin letters or a script with no look-alikes."""
+    assert clean_license(lic) is None
+    assert R.export_rights_problem(_ep(license=lic), "lerobot") == f"rights are unknown (license is {lic!r})"
+
+
+@pytest.mark.parametrize("res", [CYR_NO_EXPORT, CYR_MARK, "\u0442\u043e\u043b\u044c\u043a\u043e"], ids=repr)
+def test_a_restriction_with_a_letter_of_a_look_alike_alphabet_forbids_every_format(res):
+    for fmt in FORMATS:
+        assert R.export_rights_problem(_ep(restrictions=(res,)), fmt) is not None, fmt
+
+
+@pytest.mark.parametrize("who", ["provenance", "owner", "consent"])
+@pytest.mark.parametrize("v", [CYR_NONE, CYR_NA, CYR_UNKNOWN], ids=repr)
+def test_a_wholly_cyrillic_look_alike_of_nothing_refuses(who, v):
+    assert R.export_rights_problem(_ep(**{who: v}), "lerobot") == f"rights are unknown ({who} is {v!r})"
+
+
+def test_the_index_refuses_a_wholly_cyrillic_unknown():
+    with pytest.raises(SessionError, match="license must be non-blank text"):
+        _episode_rights({"license": CYR_UNKNOWN}, "sim", "sim", "ep_x")
+
+
+def test_an_owner_written_in_cyrillic_is_not_refused_for_it():
+    assert R.export_rights_problem(_ep(owner="\u0418\u0432\u0430\u043d"), "lerobot") is None
+
+
 def test_an_owner_whose_name_mixes_alphabets_is_not_refused_for_it():
     assert R.export_rights_problem(_ep(owner="Lab \u041c\u043e\u0441\u043a\u0432\u0430"), "lerobot") is None
 

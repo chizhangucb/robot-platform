@@ -61,15 +61,19 @@ UNCLEAR_LICENSES = UNKNOWN | frozenset({
 })
 
 #: Letters of other alphabets that look like a Latin letter (after case folding), read as that letter, so a
-#: Cyrillic ``nоne`` or a Greek ``ΝΟΝΕ`` is ``none``. A letter missing here is caught by ``_mixed_alphabets``.
+#: Cyrillic ``nоne`` or ``попе`` or a Greek ``ΝΟΝΕ`` is ``none``. The table cannot hold every look-alike, so a
+#: licence or a restriction with any letter of these alphabets is refused outright (``_lookalike_alphabet``); the
+#: table is what reads a provenance, owner or consent, where a name may be written in them.
 _LOOKALIKE = str.maketrans({
     "а": "a", "в": "b", "е": "e", "к": "k", "м": "m", "н": "h", "о": "o", "р": "p", "с": "c", "т": "t", "у": "y",
-    "х": "x", "і": "i", "ј": "j", "ѕ": "s", "ԁ": "d", "һ": "h", "ԛ": "q", "ԝ": "w", "ӏ": "l",
+    "х": "x", "і": "i", "ј": "j", "ѕ": "s", "ԁ": "d", "һ": "h", "ԛ": "q", "ԝ": "w", "ӏ": "l", "п": "n", "и": "u",
+    "г": "r", "ғ": "f", "ԍ": "g", "ь": "b", "з": "3", "ш": "w", "ц": "u",
     "α": "a", "β": "b", "ε": "e", "ζ": "z", "η": "n", "ι": "i", "κ": "k", "μ": "m", "ν": "n", "ο": "o", "ρ": "p",
-    "τ": "t", "υ": "u", "χ": "x",
+    "τ": "t", "υ": "u", "χ": "x", "π": "n", "ω": "w", "γ": "y", "ϲ": "c", "ϳ": "j", "σ": "o", "ς": "c",
+    "ո": "n", "ս": "u", "օ": "o", "հ": "h", "ց": "g", "զ": "q", "ա": "w", "ե": "t",
 })
 
-#: Alphabets with letters that pass for Latin ones: a value mixing one of them with Latin letters is a look-alike.
+#: Alphabets with letters that pass for Latin ones.
 _LOOKALIKE_ALPHABETS = frozenset({"CYRILLIC", "GREEK", "ARMENIAN", "CHEROKEE", "COPTIC"})
 
 
@@ -91,11 +95,12 @@ _UNKNOWN_KEYS = frozenset(rights_key(w) for w in UNKNOWN)
 _UNCLEAR_KEYS = frozenset(rights_key(w) for w in UNCLEAR_LICENSES)
 
 
-def _mixed_alphabets(value: str) -> bool:
-    """Whether ``value`` mixes Latin letters with letters of an alphabet that has look-alikes of them (Cyrillic,
-    Greek): text made to pass for another word, whatever it spells."""
-    alphabets = {unicodedata.name(ch, "?").split(" ")[0] for ch in _plain(value) if ch.isalpha()}
-    return "LATIN" in alphabets and bool(alphabets & _LOOKALIKE_ALPHABETS)
+def _lookalike_alphabet(value: str) -> bool:
+    """Whether ``value`` has a letter of an alphabet with look-alikes of Latin letters (Cyrillic, Greek, Armenian,
+    Cherokee, Coptic). A licence or a restriction written with one could pass for another word, whatever the
+    look-alike table holds, so it cannot be read: refused."""
+    return any(ch.isalpha() and unicodedata.name(ch, "?").split(" ")[0] in _LOOKALIKE_ALPHABETS
+               for ch in _plain(value))
 
 
 def unknown_word(value: str) -> bool:
@@ -105,9 +110,10 @@ def unknown_word(value: str) -> bool:
 
 
 def unclear_word(value: str) -> bool:
-    """Whether ``value`` names nothing: a word in ``UNCLEAR_LICENSES`` in any spelling (``rights_key``), nothing but
-    spaces and punctuation, or a look-alike (``_mixed_alphabets``). Unclear is refused."""
-    return rights_key(value) in _UNCLEAR_KEYS or _mixed_alphabets(value)
+    """Whether ``value`` names no licence: a word in ``UNCLEAR_LICENSES`` in any spelling (``rights_key``), nothing
+    but spaces and punctuation, or text with a letter of a look-alike alphabet (``_lookalike_alphabet``). Unclear is
+    refused."""
+    return rights_key(value) in _UNCLEAR_KEYS or _lookalike_alphabet(value)
 
 
 def licence_key(value: str) -> str:
@@ -152,11 +158,11 @@ def _forbids_export(res: str, fmt: str) -> bool:
     and of the formats (``rights_key``). Any other restriction that speaks of exports (``no_export:*``,
     ``no_export:all``, ``no_export:``, a list naming something that is no format, ``export:no``,
     ``do_not_export``) forbids every format: an export restriction rplat cannot read is never read as allowing. So
-    does a restriction that mixes Latin letters with look-alike ones (``_mixed_alphabets``): made to pass for
-    another word, it cannot be read."""
+    does a restriction with a letter of a look-alike alphabet (``_lookalike_alphabet``): it could pass for another
+    word, so it cannot be read."""
     from rplat.data.export import FORMATS
 
-    if _mixed_alphabets(res):
+    if _lookalike_alphabet(res):
         return True
     if "export" not in rights_key(res):
         return False
@@ -193,8 +199,8 @@ def _rights_problem(e: Episode, fmt: str) -> str | None:
     """The copy's own rights, marks aside: a licence that names no licence (``clean_license``: missing, blank, or
     any spelling of ``UNCLEAR_LICENSES``), a provenance, owner or consent that names nothing (``unclear_word``), or
     a restriction that forbids ``fmt`` (``_forbids_export``). A provenance, owner or consent names nothing when it is
-    a word of ``UNCLEAR_LICENSES`` in any spelling (``rights_key``); letters of two alphabets are not refused there,
-    as an owner's name may mix them."""
+    a word of ``UNCLEAR_LICENSES`` in any spelling (``rights_key``, look-alike letters read through its table); a
+    name in Cyrillic or Greek is not refused for its alphabet, as a licence is."""
     r = e.rights
     lic = r.license
     if clean_license(lic) is None:
@@ -445,6 +451,10 @@ def version_problem(ds: Any, store: str, e: Episode, read: RightsRead | None = N
     read = read or RightsRead(ds)
     marked = marks_problem(e)
     if store == "index":
+        if read.index_episode(e.id) != e:
+            # a copy read apart from ``read`` (after it, from another generation): its labels and licence row are
+            # not the ones ``read`` holds, so check it against a read made now, never against an older one
+            read = RightsRead(ds)
         return marked or row_problem(ds, e, read)
     lic = e.rights.license
     if lic is None:
