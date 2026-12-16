@@ -190,6 +190,13 @@ class System0:
             self._leader = _frozen(np.asarray([order.index(n) for n in names], dtype=int))
         self._leader_prev: np.ndarray | None = None
         self._leader_prev_ns = 0
+        #: one leader call at a time (``sync_leader``, ``leader_torque``); its I/O runs under this lock, never under
+        #: ``_lock``, which ``hold`` takes. Taken before ``_lock``, never after it
+        self._leader_lock = threading.Lock()
+        self._leader_gen = 0  # bumped whenever ``_leader_prev`` is dropped: a sync in flight then never restores it
+        #: the run: bumped whenever motion arms or ends (start, stop, hold). A leader call keeps the run it passed its
+        #: gate in and writes nothing once it moved (``_leader_check``)
+        self._run = 0
 
         self._armed = False
         self._trips_at_start = self.latch.trips
@@ -347,6 +354,8 @@ class System0:
                 now = self._clock_ns()
                 self._prev, self._prev_ns = q, now
                 self._leader_prev = None
+                self._leader_gen += 1
+                self._run += 1
                 self._trips_at_start = trips
                 with _ARMING:  # never while ``run_if_none_armed`` runs
                     # the stop handler it arms under, then armed, then that handler still in place: a scope ending
@@ -371,6 +380,7 @@ class System0:
         with self._lock:
             if self._armed:
                 self._armed = False
+                self._run += 1
                 self._watchdog.disarm()
                 self._event({"type": "motion_stopped", "t_ns": self._clock_ns()})
 
@@ -413,7 +423,9 @@ class System0:
         """Stop sending without touching torque. Records a hold when motion was started. Caller holds the lock."""
         was_armed = self._armed
         self._armed = False
+        self._run += 1
         self._leader_prev = None
+        self._leader_gen += 1
         self._watchdog.disarm()
         if was_armed:
             self._record_hold(reason)
@@ -611,58 +623,101 @@ class System0:
             self._prev, self._prev_ns = q, self._clock_ns()
 
     def leader_torque(self, on: bool) -> None:
-        """Power the leader arm on or off (takeover). Same latch and start rules as the arm."""
-        with self._lock:
-            self._write_gate(self._clock_ns())
-            if self.teleop is None:
-                raise SafetyError("no teleop device is attached to System 0")
-            self._leader_prev = None  # read the leader again before the next sync: a person may have moved it
-            self._aux_write("leader torque", self.teleop.torque_leader, bool(on))
+        """Power the leader arm on or off (takeover). Same latch and start rules as the arm. The leader write runs
+        outside the lock ``hold`` takes (``_leader_io``): a stalled leader never delays a stop. A stop, or a stop
+        and a new start, after the gate refuses it (``_leader_check``)."""
+        with self._leader_lock:
+            with self._lock:
+                self._write_gate(self._clock_ns())
+                if self.teleop is None:
+                    raise SafetyError("no teleop device is attached to System 0")
+                self._leader_prev = None  # read the leader again before the next sync: a person may have moved it
+                self._leader_gen += 1
+                run = (self._run, self._trips_at_start)
+            what = f"leader torque {'on' if on else 'off'}"
+            self._leader_io(run, what, "leader torque failed", self.teleop.torque_leader, bool(on))
 
     def sync_leader(self, values: Sequence[float]) -> tuple[float, ...]:
         """Move the leader toward ``values`` (its action spec order) under the arm's joint, step and speed limits.
-        Call it every control step until it arrives. Returns what was sent."""
-        with self._lock:
-            now = self._clock_ns()
-            self._write_gate(now)
-            if self.teleop is None or self._leader is None:
-                raise SafetyError("no leader arm with leader_sync is attached to System 0")
-            idx = self._leader
-            lo, hi = self._lo[idx], self._hi[idx]
-            try:
-                t = np.asarray(values)
-                ok = t.dtype.kind in "iuf" and t.shape == idx.shape and bool(np.isfinite(t).all())
-            except (TypeError, ValueError):
-                ok = False
-            if not ok:
-                raise ValueError(f"leader sync takes {len(idx)} finite numbers")
-            if self._leader_prev is None:
+        Call it every control step until it arrives. Returns what was sent.
+
+        The gate, the checks and the limits run under the lock, with no I/O; the leader read (the first sync after
+        a start or a torque change) and the write run outside it (``_leader_io``), so a stalled leader never delays
+        a hold or a stop. The call keeps the run it passed its gate in: a stop, or a stop and a new start, before the
+        read or the write, or while the read is out, refuses it and nothing of it is written (``_leader_check``)."""
+        with self._leader_lock:
+            with self._lock:
+                now = self._clock_ns()
+                self._write_gate(now)
+                if self.teleop is None or self._leader is None:
+                    raise SafetyError("no leader arm with leader_sync is attached to System 0")
+                idx = self._leader
+                lo, hi = self._lo[idx], self._hi[idx]
                 try:
-                    p = np.asarray(self.teleop.read().values, dtype=float)
-                except BaseException as e:
-                    self._hold(f"cannot read the leader: {type(e).__name__}: {e}")
-                    raise
+                    t = np.asarray(values)
+                    ok = t.dtype.kind in "iuf" and t.shape == idx.shape and bool(np.isfinite(t).all())
+                except (TypeError, ValueError):
+                    ok = False
+                if not ok:
+                    raise ValueError(f"leader sync takes {len(idx)} finite numbers")
+                prev, prev_ns, gen = self._leader_prev, self._leader_prev_ns, self._leader_gen
+                run = (self._run, self._trips_at_start)
+            if prev is None:
+                p = self._leader_io(run, "leader read", "cannot read the leader",
+                                    lambda: np.asarray(self.teleop.read().values, dtype=float))
+                self._leader_check(run, "leader read")  # before any of it is used: it may be from a run that ended
                 if p.shape != idx.shape or not np.isfinite(p).all():
-                    self._hold("leader reads the wrong shape or NaN or infinity")
+                    self.hold("leader reads the wrong shape or NaN or infinity")
                     raise StopLatched(self.latch.reason)
                 if np.any(p < lo) or np.any(p > hi):
                     # limits count from where the leader really is; never jump it to a boundary
                     raise SafetyError("leader is outside the arm's joint limits: a person moves it back first")
-                self._leader_prev, self._leader_prev_ns = _frozen(p), now
-            prev = self._leader_prev
+                prev, prev_ns = _frozen(p), now
             a = np.minimum(np.maximum(t.astype(float), lo), hi)
             ms = self._max_step[idx]
             d = np.minimum(np.maximum(a - prev, -ms), ms)
-            dt = (now - self._leader_prev_ns) * 1e-9
+            dt = (now - prev_ns) * 1e-9
             sp = self._max_speed[idx] * (dt if dt > 0 else 0.0)
             d = np.minimum(np.maximum(d, -sp), sp)
             a = np.minimum(np.maximum(prev + d, lo), hi)
             sent = tuple(float(v) for v in a)
-            t_write = self._clock_ns()
-            self._write_gate(t_write)  # again, after the leader read
-            self._aux_write("leader sync", self.teleop.sync_to, sent)
-            self._leader_prev, self._leader_prev_ns = _frozen(a), self._clock_ns()  # after the write returned
+            with self._lock:
+                self._write_gate(self._clock_ns())  # again, after the leader read
+            self._leader_io(run, "leader sync", "leader sync failed", self.teleop.sync_to, sent)
+            with self._lock:  # after the write returned; a stop, start or torque change meanwhile reads it again
+                if self._leader_gen == gen and (self._run, self.latch.trips) == run and self._armed:
+                    self._leader_prev, self._leader_prev_ns = _frozen(a), self._clock_ns()
             return sent
+
+    def _leader_io(self, run: tuple[int, int], what: str, why: str, io: Callable[..., Any], *args: Any) -> Any:
+        """One leader read or write, under ``_leader_lock`` (one leader call at a time) and never under ``_lock``:
+        ``hold`` takes that lock, so a leader stuck in its I/O would delay every stop. A stop since the gate refuses
+        it before it starts (``_leader_check``); a stop after that check finds it in flight, as for the arm's write.
+        Any failure holds the whole station, the arm too. Caller holds ``_leader_lock`` and not ``_lock``."""
+        self._leader_check(run, what)
+        try:
+            return io(*args)
+        except BaseException as e:
+            self.hold(f"{why}: {type(e).__name__}: {e}")
+            raise
+
+    def _leader_check(self, run: tuple[int, int], what: str) -> None:
+        """Refuse a leader call whose run ended: ``run`` is (run, latch trips) as its gate passed. A latch set since
+        (even if cleared and motion started again) raises ``StopLatched`` naming that stop; a stop (and maybe a new
+        start) raises ``NotStarted``. Either way nothing of the call is written. Lock free reads (the latch sets its
+        count before anything else; the run moves only under ``_lock``); ``_lock`` only to end a start a latch ended.
+        Caller holds ``_leader_lock`` and not ``_lock``."""
+        gen, trips = run
+        if self.latch.trips != trips:
+            with self._lock:
+                if self._armed and self.latch.trips != self._trips_at_start:
+                    self._end_start(self.latch.last_reason)
+            raise StopLatched(f"{what} refused: the stop latch was set since this leader call began "
+                              f"({self.latch.last_reason}); nothing was written")
+        if self._run != gen or not self._armed:
+            again = " and started again" if self._armed else ""
+            raise NotStarted(f"{what} refused: motion was stopped{again} since this leader call began; nothing "
+                             "was written")
 
     def line_output(self, signal: str, value: Any) -> None:
         """Set a line output (conveyor, clamp, gripper). Same latch and start rules as the arm."""
