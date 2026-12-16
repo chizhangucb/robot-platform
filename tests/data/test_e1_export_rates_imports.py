@@ -946,6 +946,10 @@ CRAFTED = {  # rule 1, check by check: the manifest rewritten to match (probe_ro
         "episode 1 has 0 frames|episodes \\[1\\], which rplat_export.json lists, have no frames"),
     "gr00t_edit_one": ("gr00t", _data(_cap(_edit_cap)), None),
     "gr00t_equal_pair": ("gr00t", _data(_cap(_equal_cap)), "episode 0 capture times do not strictly rise"),
+    "gr00t_short_episode": ("gr00t", _data(lambda t: [t[k].pop() for k in t]),  # Codex wrong_length: a8f5f9f took it
+                            "episode 0 has 39 frames, rplat_export.json says 40"),
+    "gr00t_unlisted_episode": ("gr00t", _data(lambda t: t.update(episode_index=[99] * len(t["episode_index"]))),
+                               "episode 99 is not one rplat_export.json lists"),
     "gr00t_episode_id": ("gr00t", _json("meta/episodes.jsonl", lambda j: j[0].__setitem__("episode_id", "ep_x")),
                          "meta/episodes.jsonl: episode 0 names rplat episode 'ep_x'"),
 }
