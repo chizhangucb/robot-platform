@@ -5,13 +5,15 @@
 #
 # Secrets come from deploy/.env (git-ignored, never committed). Nothing here has a default credential: an unset
 # secret stops compose before anything starts, and `preflight` refuses a weak or placeholder one.
-# Images are pinned by version and digest. Postgres and Garage sit on the `backend` network, which has no route out
-# (internal). Only the server is also on `edge`, the one network that can publish a port to the site's LAN.
+# Images are pinned by version and digest. The server, Postgres and Garage sit only on the `backend` network, which has
+# no route out (internal). A network that can publish a port can also route out, so the one port the site's LAN
+# reaches is published by `gateway`, a plain TCP relay that holds no secret and runs no rplat code.
 
 name: rplat-onprem
 
 x-postgres-image: &postgres-image postgres:17.12-alpine3.25@sha256:92cf783251e15ab4849b717fed7a9ee04a1044e324113c2af1464316750855fd
 x-garage-image: &garage-image dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013
+x-nginx-image: &nginx-image nginx:1.30.9-alpine3.24@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
 
 # probe every second while starting (so `up --wait` returns as soon as all are healthy), every 15 s after
 x-health-timing: &health-timing
@@ -131,11 +133,28 @@ services:
       RPLAT_QUOTA_BYTES: ${RPLAT_QUOTA_BYTES:-}
     volumes:
       - server-home:/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      <<: *health-timing
+    restart: unless-stopped
+
+  # The site's way in: relays TCP from the published port to the server, nothing else. It is the only container on
+  # `edge` (so the only one with a route out) and holds no secret. Runs as nginx's own unprivileged user.
+  gateway:
+    image: *nginx-image
+    depends_on:
+      server: {condition: service_healthy}
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    user: "101:101"
+    configs:
+      - source: gateway
+        target: /etc/nginx/nginx.conf
     networks: [backend, edge]
     ports:
       - "${RPLAT_BIND:-127.0.0.1}:${RPLAT_PORT:-8000}:8000"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8000/health"]
       <<: *health-timing
     restart: unless-stopped
 
@@ -229,6 +248,21 @@ configs:
       [s3_api]
       s3_region = "garage"
       api_bind_addr = "[::]:3900"
+  gateway:
+    content: |
+      # TCP relay to the server. The server's address is looked up again (Docker's DNS) so a restarted server is found.
+      worker_processes 1;
+      pid /tmp/nginx.pid;
+      error_log /dev/stderr warn;
+      events { worker_connections 1024; }
+      stream {
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        server {
+          listen 8000;
+          set $$rplat_server server:8000;
+          proxy_pass $$rplat_server;
+        }
+      }
   server_yaml:
     content: |
       # the server's stores, as the station syncs into them; credentials come from the environment

@@ -5,8 +5,9 @@ with the unmet requirement named. Run with ``-s --force-enable-socket`` to see t
 
 1. Build, then time ``docker compose up -d --wait`` to every service healthy. Fails above 60 s (the plan's budget).
 2. Health is 200 and another path 401 on the published port: the server started against Postgres and Garage.
-3. Take the server off ``edge``. Now every container is on the internal ``backend`` network only. Show that the
-   server, Postgres and the station cannot reach the internet (no DNS, no route to a public address).
+3. Take the gateway, the only container on ``edge``, off it. Now every container is on the internal ``backend``
+   network only. Show that the server, Postgres, the gateway and the station cannot reach the internet (no route to
+   a public address, no DNS for a public name).
 4. Run the demo station: a sim6 session synced into Postgres and Garage, then ``rplat agent verify``. Pass: exit 0,
    nothing differs, nothing unsynced. The server's Postgres holds the session.
 5. ``docker compose down -v`` on this test's own project only, whatever happened.
@@ -78,18 +79,20 @@ def test_compose_up_is_healthy_in_budget_and_the_demo_completes_with_no_route_ou
     print(f"server on the published port: GET /health {codes['/health']}, GET /sessions {codes['/sessions']}")
     assert codes == {"/health": "200", "/sessions": "401"}
 
-    server = _run([*base, "ps", "-q", "server"]).stdout.strip()
-    off = _run([docker, "network", "disconnect", f"{project}_edge", server])
+    gateway = _run([*base, "ps", "-q", "gateway"]).stdout.strip()
+    off = _run([docker, "network", "disconnect", f"{project}_edge", gateway])
     assert off.returncode == 0, off.stderr
-    nets = _run([docker, "inspect", "-f", "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", server])
-    print(f"server networks after taking it off edge: {nets.stdout.strip()}")
-    assert nets.stdout.split() == [f"{project}_backend"]
     internal = _run([docker, "network", "inspect", "-f", "{{.Internal}}", f"{project}_backend"]).stdout.strip()
     assert internal == "true"
+    for cid in _run([*base, "ps", "-q"]).stdout.split():
+        nets = _run([docker, "inspect", "-f",
+                     "{{.Name}} {{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", cid]).stdout.split()
+        print(f"networks of {nets[0].lstrip('/')}: {' '.join(nets[1:])}")
+        assert nets[1:] == [f"{project}_backend"]
 
-    for svc, cmd in (("server", ["python", "-c", PROBE]),
-                     ("postgres", ["sh", "-c", "wget -q -T 3 -O /dev/null http://1.1.1.1/ 2>&1; echo wget exit $?; "
-                                   "nslookup example.com 2>&1 | tail -1"])):
+    wget = "wget -q -T 3 -O /dev/null http://1.1.1.1/ 2>&1; echo wget exit $?; nslookup example.com 2>&1 | tail -1"
+    for svc, cmd in (("server", ["python", "-c", PROBE]), ("postgres", ["sh", "-c", wget]),
+                     ("gateway", ["sh", "-c", wget])):
         r = _run([*base, "exec", "-T", svc, *cmd], timeout=60)
         print(f"egress from {svc}: {' '.join(r.stdout.split())}")
         assert ("wget exit 0" not in r.stdout) and r.returncode == 0, r.stdout + r.stderr

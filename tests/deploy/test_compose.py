@@ -19,7 +19,7 @@ from deploy_kit import COMPOSE, DEPLOY, ROOT, SECRETS, compose, fresh_secrets, s
 
 DIGEST = re.compile(r"^(?P<name>[a-z0-9./-]+):(?P<tag>[A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}$")
 #: where each pulled image comes from: Docker's official library, or the project's own published image
-SOURCES = {"postgres": "postgres", "garage": "dxflrs/garage"}
+SOURCES = {"postgres": "postgres", "garage": "dxflrs/garage", "gateway": "nginx"}
 
 
 # ---------- images ----------
@@ -54,21 +54,33 @@ def test_built_images_come_from_the_repo_dockerfile_whose_bases_are_pinned():
 
 # ---------- networks ----------
 
-def test_the_stores_have_no_route_out_and_only_the_server_can_publish_a_port():
+def test_only_the_gateway_has_a_route_out_and_it_holds_no_secret():
     c = compose()
     assert c["networks"]["backend"] == {"internal": True}
     s = c["services"]
-    assert s["postgres"]["networks"] == ["backend"]
-    assert s["garage"]["networks"] == ["backend"]
-    assert s["station"]["networks"] == ["backend"]
+    for name in ("server", "postgres", "garage", "station"):
+        assert s[name]["networks"] == ["backend"], f"{name} may reach a network with a route out"
     assert s["preflight"]["network_mode"] == "none"
-    assert sorted(s["server"]["networks"]) == ["backend", "edge"]
-    assert [n for n, v in s.items() if "ports" in v] == ["server"]
+    assert sorted(s["gateway"]["networks"]) == ["backend", "edge"]
+    assert [n for n, v in s.items() if "edge" in v.get("networks", [])] == ["gateway"]
+    assert [n for n, v in s.items() if "ports" in v] == ["gateway"]
     assert not [n for n, v in s.items() if "network_mode" in v and v["network_mode"] != "none"]
+    gw = s["gateway"]
+    assert "environment" not in gw and "env_file" not in gw and "volumes" not in gw
+    assert "$" not in str({k: v for k, v in gw.items() if k != "ports"}), "the gateway reads nothing from deploy/.env"
+    assert gw["user"] == "101:101"
 
 
-def test_the_server_port_binds_to_this_machine_only_unless_told():
-    (port,) = compose()["services"]["server"]["ports"]
+def test_the_gateway_relays_to_the_server_and_nothing_else():
+    conf = script("gateway")
+    assert "http {" not in conf and "stream {" in conf
+    assert re.findall(r"^\s*listen\s+(\S+);", conf, re.M) == ["8000"]
+    assert "set $rplat_server server:8000;" in conf and "proxy_pass $rplat_server;" in conf
+    assert "resolver 127.0.0.11" in conf, "the server's address is looked up again after a restart"
+
+
+def test_the_port_binds_to_this_machine_only_unless_told():
+    (port,) = compose()["services"]["gateway"]["ports"]
     assert port == "${RPLAT_BIND:-127.0.0.1}:${RPLAT_PORT:-8000}:8000"
 
 

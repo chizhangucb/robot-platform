@@ -5,16 +5,18 @@
 - **server**: `rplat serve`, built from the repo's `Dockerfile` plus the `postgres` extra. Records in Postgres, files in Garage.
 - **postgres**: Postgres 17 (`postgres:17.12-alpine3.25`, Docker's official image). On first start it applies `supabase/migrations`, each file in one transaction, so the schema is the shared server's.
 - **garage**: [Garage](https://garagehq.deuxfleurs.fr) v2.6.0 (`dxflrs/garage`, the project's own image), an S3-compatible store in one process. MinIO no longer publishes community images, so it is not used.
+- **gateway**: nginx (`nginx:1.30.9-alpine3.24`, Docker's official image) as a plain TCP relay from the published port to the server. No secret, no rplat code.
 - **preflight**: checks the secrets, then exits. Nothing else starts unless it passes.
 - **station** (only with `--profile demo`): a simulated `sim6` station that runs a session and syncs it into the server's stores.
 
-Every pulled image is pinned by version and digest. Sizes as pulled: Postgres 118 MB, Garage 27 MB, the rplat image 470 MB (built here). About 0.6 GB in all.
+Every pulled image is pinned by version and digest. Sizes as pulled: Postgres 118 MB, Garage 27 MB, nginx 29 MB, the rplat image 470 MB (built here). About 0.65 GB in all.
 
 ## Networks
 
-- `backend` is `internal`: no route out, no DNS for outside names. Postgres, Garage and the demo station live only there.
-- `edge` is the one network that can publish a port. Only the server is on it, so people can open it from the site's LAN.
+- `backend` is `internal`: no route out, no DNS for outside names. The server, Postgres, Garage and the demo station live only there.
+- Docker cannot publish a port from an internal network, and a network that can publish one can also route out. So `edge` (a normal network) holds one container, `gateway`, which relays the published port to the server. It has a route out while the box has one; it holds no secret and runs nothing but the relay. The live test takes it off `edge` to show nothing else needs one.
 - Nothing in the stack calls out: no cloud login, no Garage admin API, no telemetry.
+- The server sees every request as coming from the gateway's address.
 
 ## Secrets
 
@@ -24,7 +26,7 @@ Secrets live in `deploy/.env`, which compose reads by itself. It is git-ignored:
 | --- | --- | --- |
 | `POSTGRES_PASSWORD` | the `rplat` database user's password | `openssl rand -hex 24` |
 | `GARAGE_RPC_SECRET` | Garage's internal network key | `openssl rand -hex 32` |
-| `GARAGE_ACCESS_KEY_ID` | the S3 key id rplat uses | `GK` followed by `openssl rand -hex 12` |
+| `GARAGE_ACCESS_KEY_ID` | the S3 key id rplat uses (an id, like an AWS access key id: Garage logs it when it makes the key, and `garage bucket info` shows it) | `GK` followed by `openssl rand -hex 12` |
 | `GARAGE_SECRET_ACCESS_KEY` | the S3 secret rplat uses | `openssl rand -hex 32` |
 
 Make all four at once, from the repo root:
@@ -68,7 +70,7 @@ A site with no network at all: build on a machine with one, then move the images
 
 ```sh
 docker save rplat-onprem:local rplat-onprem-base:local \
-  postgres:17.12-alpine3.25 dxflrs/garage:v2.6.0 | gzip > rplat-onprem-images.tar.gz
+  postgres:17.12-alpine3.25 dxflrs/garage:v2.6.0 nginx:1.30.9-alpine3.24 | gzip > rplat-onprem-images.tar.gz
 # on the site box:
 gunzip -c rplat-onprem-images.tar.gz | docker load
 docker compose up -d --wait --no-build
@@ -100,7 +102,7 @@ services:
     ports: ["${RPLAT_BIND:-127.0.0.1}:3900:3900"]
 ```
 
-The `rplat` database user is Postgres's superuser in this file, so publish Postgres only to a network you trust.
+The `rplat` database user is Postgres's superuser in this file, so publish Postgres only to a network you trust. On `edge`, Postgres and Garage also get a route out while the box has one.
 
 ## Upgrade
 
@@ -125,4 +127,4 @@ docker compose down -v     # stops and deletes this project's volumes: every rec
 ## Tests
 
 - `uv run pytest tests/deploy`: checks the file offline, runs `preflight` against good and bad secrets, and runs `docker compose config` when docker is installed.
-- `RPLAT_DEPLOY_LIVE=1 uv run pytest tests/deploy/test_onprem_live.py -s --force-enable-socket`: builds, starts the stack, takes the server off `edge` so nothing in the stack has a route out, shows a container cannot reach the internet, runs the demo, and removes everything it made. Fails if compose up to healthy takes over 60 s.
+- `RPLAT_DEPLOY_LIVE=1 uv run pytest tests/deploy/test_onprem_live.py -s --force-enable-socket`: builds, starts the stack, takes the gateway off `edge` so nothing in the stack has a route out, shows a container cannot reach the internet, runs the demo, and removes everything it made. Fails if compose up to healthy takes over 60 s.
