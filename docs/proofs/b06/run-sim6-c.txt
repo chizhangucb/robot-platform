@@ -1,0 +1,11 @@
+station sim6-c (sta_6w00a4sdc02s90kz)  session ses_jhaq9vc32wf5r67r  sealed and indexed
+  #0 ep_9j33md7nt8ndyzgk  finished  success
+  alert failing (error): System 0 had to change or drop 31% of the policy's last 26 rows (8 clamped or stale in 1 s)
+  ladder: operator_rescue (level 5, skipped retry, switch_skill, replan, safe_stop)
+  rescue_queued  operator_rescue
+  label ep_9j33md7nt8ndyzgk: success   finished with the ball in the tray (failing fired)
+  index ep_9j33md7nt8ndyzgk: outcome=success, label=alert:failing
+  frames that train / frames, by phase: autonomous 9001/9001
+  monitors per tick: p50 20.04 us, p99 129.92 us, max 22168.17 us (9001 ticks)
+  still waiting for a person: operator_rescue: failing: System 0 had to change or drop 31% of the policy's last 26 rows (8 clamped or stale in 1 s)
+  stopped: station waits for a person: operator_rescue: failing: System 0 had to change or drop 31% of the policy's last 26 rows (8 clamped or stale in 1 s)

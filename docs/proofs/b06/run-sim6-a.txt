@@ -1,0 +1,12 @@
+station sim6-a (sta_61ww945ke1f1j3dv)  session ses_4eqdnnd3vef7ywhk  sealed and indexed
+  #0 ep_d1p0b5egfr818ta4  finished  failure
+  alert stuck (error): no joint moved more than 0.01 for 2.00 s while the policy drove and the task is not done
+  alert failing (error): System 0 had to change or drop 33% of the policy's last 27 rows (9 clamped or stale in 1 s)
+  ladder: operator_rescue (level 5, skipped retry, switch_skill, replan, safe_stop)
+  rescue_queued  operator_rescue
+  label ep_d1p0b5egfr818ta4: failure stuck  finished without the ball in the tray (failing, stuck fired)
+  index ep_d1p0b5egfr818ta4: outcome=failure, failure_label=stuck, label=alert:failing, label=alert:stuck
+  frames that train / frames, by phase: autonomous 9001/9001
+  monitors per tick: p50 19.79 us, p99 150.38 us, max 33450.21 us (9001 ticks)
+  still waiting for a person: operator_rescue: stuck: no joint moved more than 0.01 for 2.00 s while the policy drove and the task is not done
+  stopped: station waits for a person: operator_rescue: stuck: no joint moved more than 0.01 for 2.00 s while the policy drove and the task is not done

@@ -1,0 +1,19 @@
+station sim6-b (sta_nx60c9fcjnnn91qj)  session ses_b49v44dz5axrp2b8  sealed and indexed
+  #0 ep_b4dy71scxz2ca9fd  finished  success
+  alert stuck (error): no joint moved more than 0.01 for 2.03 s while the policy drove and the task is not done
+  alert failing (error): System 0 had to change or drop 30% of the policy's last 23 rows (7 clamped or stale in 1 s)
+  ladder: operator_rescue (level 5, skipped retry, switch_skill, replan, safe_stop)
+  ladder: operator_rescue (level 5, skipped retry, switch_skill, replan, safe_stop)
+  rescue_queued  operator_rescue
+  rescue_claimed  mem_6vdeg6n566w2nb4b
+  rescue_takeover_asked  mem_6vdeg6n566w2nb4b
+  rescue_handback_asked  mem_6vdeg6n566w2nb4b
+  rescue_handed_back  mem_6vdeg6n566w2nb4b
+  rescue_resolved  mem_6vdeg6n566w2nb4b
+  rescue_queued  operator_rescue
+  label ep_b4dy71scxz2ca9fd: success   finished with the ball in the tray (failing, stuck fired)
+  index ep_b4dy71scxz2ca9fd: outcome=success, label=alert:failing, label=alert:stuck, label=rescued
+  frames that train / frames, by phase: autonomous 8734/8734, blend 0/32, correcting 193/193, handback 1/1, pause 0/31, sync 0/9, takeover_start 1/1
+  monitors per tick: p50 19.83 us, p99 119.08 us, max 77076.33 us (9001 ticks)
+  still waiting for a person: operator_rescue: failing: System 0 had to change or drop 30% of the policy's last 23 rows (7 clamped or stale in 1 s)
+  stopped: station waits for a person: operator_rescue: failing: System 0 had to change or drop 30% of the policy's last 23 rows (7 clamped or stale in 1 s)
