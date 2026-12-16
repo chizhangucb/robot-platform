@@ -33,6 +33,20 @@ PUBLIC = True
 router = APIRouter()
 log = logging.getLogger("rplat.api.web")
 
+#: the longest field each form takes. Checked in the handler, never by request validation, whose 422 would echo the
+#: field (a token, a code) back; a longer one gets the same plain page as a wrong one.
+MAX_EMAIL, MAX_CHALLENGE, MAX_CODE, MAX_TOKEN = 320, 500, 2000, 8192
+#: the forms here: a request that fails validation on one of them (a file where text belongs) gets ``malformed``
+FORMS = frozenset({"/web/login", "/web/login/code", "/web/login/link"})
+
+
+def malformed(request: Request) -> Any:
+    """A sign-in form that did not even parse as one: the plain sign-in page, nothing of what was sent, no cookie.
+    401 for the code and link steps (as a wrong code or token), 422 for the email step (as a bad address)."""
+    if request.url.path == "/web/login":
+        return _page("login.html", 422, error="That is not an email address.", email="")
+    return _page("login.html", 401, error="That code or link did not work. Ask for a new one.", email="")
+
 
 def _page(name: str, status_code: int = 200, **ctx: Any) -> Any:
     from rplat.api import web
@@ -93,12 +107,14 @@ def login_page(request: Request) -> Any:
 
 
 @router.post("/web/login")
-def start_sign_in(request: Request, email: str = Form("", max_length=320)) -> Any:
+def start_sign_in(request: Request, email: str = Form("")) -> Any:
     """Send the sign-in email (``rplat login``'s first step), then ask for its code."""
     refused = _refused(request)
     if refused is not None:
         return refused
     email = email.strip()
+    if len(email) > MAX_EMAIL:
+        return malformed(request)
     try:
         challenge = _login(request).start_email_link(email)
     except (ValueError, AuthError) as e:
@@ -109,8 +125,7 @@ def start_sign_in(request: Request, email: str = Form("", max_length=320)) -> An
 
 
 @router.post("/web/login/code")
-def finish_sign_in(request: Request, challenge: str = Form("", max_length=500), code: str = Form("", max_length=2000),
-                   email: str = Form("", max_length=320)) -> Any:
+def finish_sign_in(request: Request, challenge: str = Form(""), code: str = Form(""), email: str = Form("")) -> Any:
     """Check the code (``rplat login``'s second step), make the person's own workspace on a first sign-in, and keep
     the token as the session cookie."""
     from rplat.api import web
@@ -118,6 +133,8 @@ def finish_sign_in(request: Request, challenge: str = Form("", max_length=500), 
     refused = _refused(request)
     if refused is not None:
         return refused
+    if len(challenge) > MAX_CHALLENGE or len(code) > MAX_CODE or len(email) > MAX_EMAIL:
+        return malformed(request)
     try:
         session = _login(request).complete_email_link(challenge, code.strip())
         request.app.state.access.me(session.token)  # a first sign-in makes their own workspace (ADR 0004)
@@ -130,7 +147,7 @@ def finish_sign_in(request: Request, challenge: str = Form("", max_length=500), 
 
 
 @router.post("/web/login/link")
-def finish_link_sign_in(request: Request, access_token: str = Form("", max_length=8192)) -> Any:
+def finish_link_sign_in(request: Request, access_token: str = Form("")) -> Any:
     """The mailed link, clicked: the sign-in page posts the access token Supabase put in the fragment. It is asked
     about now, like any bearer token past the cache (a token of another project, a revoked or expired one is
     refused); a person's token then becomes the session cookie, as the code form's does. A first sign-in makes the
@@ -145,6 +162,8 @@ def finish_link_sign_in(request: Request, access_token: str = Form("", max_lengt
     try:
         if not token:
             raise AuthError("no token")
+        if len(access_token) > MAX_TOKEN:
+            raise AuthError("too long to be a token")
         access = request.app.state.access
         if access.identify(token, fresh=True).kind != "person":
             raise AuthError("not a person's sign-in")

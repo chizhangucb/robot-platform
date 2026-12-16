@@ -173,7 +173,8 @@ def test_a_token_this_server_revoked_is_refused(web, stub):
 @pytest.mark.parametrize("token", ["", "   ", "x" * 9000, "not-a-jwt"])
 def test_a_blank_huge_or_junk_token_is_refused(web, token):
     r = web.post(LINK, data={"access_token": token}, headers=POST, follow_redirects=False)
-    assert r.status_code in (401, 422) and "set-cookie" not in r.headers
+    assert r.status_code == 401 and "set-cookie" not in r.headers and "did not work" in r.text
+    _no_echo(r, token) if token.strip() else _no_echo(r)
 
 
 def test_an_agent_key_is_not_a_browser_sign_in(web, stub, monkeypatch):
@@ -215,3 +216,50 @@ def test_an_expired_link_lands_on_the_login_page_and_pasting_the_link_still_work
     r = web.post("/web/login/code", data={"challenge": ch, "code": stub.links["ann@example.com"],
                                           "email": "ann@example.com"}, headers=POST, follow_redirects=False)
     assert r.status_code == 303 and r.headers["set-cookie"].startswith("rplat_session=")
+
+
+# ---- malformed or oversized fields: never echoed, never a 422 with the input ----
+
+
+def _no_echo(r, *secrets):
+    assert "set-cookie" not in r.headers and '"detail"' not in r.text and '"input"' not in r.text
+    for s in secrets:
+        assert s not in r.text
+
+
+def test_an_oversized_token_gets_the_plain_401_page_and_is_never_echoed(web, stub):
+    ask_for_mail(web)
+    token = clicked(stub, "ann@example.com")["access_token"]
+    for field in (token + " " * (8193 - len(token)), token * 40):
+        r = web.post(LINK, data={"access_token": field}, headers=POST, follow_redirects=False)
+        assert r.status_code == 401 and r.headers["content-type"].startswith("text/html") and "did not work" in r.text
+        _no_echo(r, token)
+
+
+def test_an_oversized_code_or_challenge_gets_the_plain_401_page_and_is_never_echoed(web, stub):
+    r = ask_for_mail(web)
+    ch = re.search(r'name="challenge" value="([^"]+)"', r.text).group(1)
+    code = stub.outbox["ann@example.com"]
+    secret = "s3cret-" + "x" * 2100
+    for data in ({"challenge": ch, "code": secret}, {"challenge": ch + "y" * 600, "code": code},
+                 {"challenge": ch, "code": code, "email": "a" * 400 + "@example.com"}):
+        r = web.post("/web/login/code", data=data, headers=POST, follow_redirects=False)
+        assert r.status_code == 401 and r.headers["content-type"].startswith("text/html"), data
+        _no_echo(r, secret, "y" * 600, "a" * 400)
+
+
+def test_an_oversized_email_gets_the_sign_in_page_and_is_never_echoed(web, stub):
+    r = ask_for_mail(web, "b" * 400 + "@example.com")
+    assert r.status_code == 422 and r.headers["content-type"].startswith("text/html")
+    _no_echo(r, "b" * 400)
+    assert stub.mails_sent == 0
+
+
+@pytest.mark.parametrize("path, field", [(LINK, "access_token"), ("/web/login/code", "code"),
+                                         ("/web/login/code", "challenge"), ("/web/login", "email")])
+def test_a_file_where_a_field_belongs_is_refused_plainly(web, path, field):
+    """A multipart upload in place of a text field fails validation: the plain page, never the input."""
+    r = web.post(path, files={field: ("t.txt", b"tok-secret-bytes", "text/plain")}, headers=POST,
+                 follow_redirects=False)
+    assert r.status_code in (401, 422) and r.headers["content-type"].startswith("text/html")
+    _no_echo(r, "tok-secret-bytes", "t.txt")
