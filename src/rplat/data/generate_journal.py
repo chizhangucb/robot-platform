@@ -352,14 +352,17 @@ def finish(index: Any, meta: Any, run: Run, lines: list[str] | None = None) -> b
     from rplat.schema import Derivation
 
     drv = meta.try_get(Derivation, run.derivation_id)
-    if drv is not None and (drv.operation != "twin_generate" or drv.output_id != run.session_id):
-        out.append(f"generate run {run.run_id}: kept derivation {run.derivation_id}, it is a {drv.operation} "
-                   f"derivation of {drv.output_id}, not the twin_generate derivation of session {run.session_id}")
-    elif drv is not None:
+    if drv is None:
+        what = f"no derivation {run.derivation_id} was stored"
+    elif drv.operation != "twin_generate" or drv.output_id != run.session_id:
+        what = (f"kept derivation {run.derivation_id}, it is a {drv.operation} derivation of {drv.output_id}, not "
+                f"the twin_generate derivation of session {run.session_id}")
+    else:
         forget_derivation(meta, run.derivation_id)
+        what = f"derivation {run.derivation_id} removed"
     _drop_journal(root, run.run_id)
     out.append(f"rolled back generate run {run.run_id} (session {run.session_id} never published): its own files "
-               f"and derivation {run.derivation_id} removed")
+               f"removed, {what}")
     return True
 
 
