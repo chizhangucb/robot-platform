@@ -31,6 +31,32 @@ def _station_for(platform: Any, workspace: str, origin: str, revision: str, role
     return station, save_snapshot(platform.meta, station, snap)
 
 
+def _import_task(meta: Any, workspace: str, origin: str, revision: str, texts: list[str]) -> Any:
+    """The task recorded for one imported dataset revision, made on first use (CHI-1006): imported episodes carry
+    no task of their own, so a revision recipe needs a task id to be written for them. One per workspace, origin and
+    revision, at an id derived from them, so a re-import finds the same one. Its name and instruction are the
+    dataset's own task text when it states exactly one; it states no success rule, and says so."""
+    from rplat.schema import Task
+    from rplat.schema.ids import derived_id
+
+    tid = derived_id("task", workspace, origin, revision)
+    found = meta.try_get(Task, tid)
+    if found is not None:
+        return found
+    one = sorted({t.strip() for t in texts if t and t.strip()})
+    text = one[0] if len(one) == 1 else ""
+    task = Task(id=tid, workspace_id=workspace, key=f"import.{tid.split('_', 1)[1]}",
+                name=text or f"imported from {origin}"[:200], instruction=text,
+                success_criteria="none stated: imported data, recorded outside rplat")
+    try:
+        return meta.put(task)
+    except ValueError:  # another import of the same dataset put it first
+        found = meta.try_get(Task, tid)
+        if found is None:
+            raise
+        return found
+
+
 def _already(idx: Any, origin: str, revision: str) -> list[str]:
     """Sessions already imported from this origin and revision."""
     from rplat.data.index import IMPORT_EVENT
@@ -181,6 +207,12 @@ def _import(ctx: Any, cfg: Any, root: Path, origin: str | None, rev: str | None,
             raise typer.Exit(130) from None
         raise _refuse(f"nothing was imported: {why}") from None
     took = time.perf_counter() - t0
+    try:
+        task = _import_task(platform.meta, ws, src.origin, src.revision, [e.task for e in eps])
+    except Exception as e:  # noqa: BLE001 - the import is in; say that the task is not, and why
+        typer.echo(f"imported and committed ({len(results)} sessions), but its task could not be recorded "
+                   f"({type(e).__name__}: {e}); a revision recipe needs a task id for these episodes", err=True)
+        raise typer.Exit(1) from None
     written = [r.written for r in results]
     data_s = sum(w.data_seconds for w in written)
     failed = [r for r in results if not r.gate_passed]
@@ -188,7 +220,8 @@ def _import(ctx: Any, cfg: Any, root: Path, origin: str | None, rev: str | None,
            "license_source": src.license_source, "license_stated": prov["license_stated"],
            "units": prov["units"], "units_basis": prov["units_basis"],
            "source": prov["source"], "source_basis": prov["source_basis"], "warnings": prov["warnings"],
-           "license_conflict": prov["license_conflict"], "swept": swept,
+           "license_conflict": prov["license_conflict"], "swept": swept, "task_id": task.id, "task": task.name,
+           "fps": src.fps,
            "imported_at_ns": written and _imported_at(written[0].path),
            "episodes_imported": sum(len(w.episode_ids) for w in written),
            "episodes_refused": prov["refused_episodes"], "not_imported": prov["not_imported"]["video_or_image_features"],
@@ -223,6 +256,9 @@ def _render(d: dict, fetched: Any) -> str:
                              "licence UNKNOWN, recorded as such: no export is allowed until a workspace admin labels "
                              "the licence and then an export (ADR 0016)")]
     lines.append(f"  source {d['source']} ({d['source_basis']})")
+    lines.append(f"  rate {d['fps']:g} Hz (meta/info.json fps, stated as is by each session)")
+    lines.append(f"  task {d['task_id']} ({d['task']}): the episodes have no task of their own; a revision recipe "
+                 "with this task id picks them")
     lines.append(f"  units {d['units']} ({d['units_basis']})")
     for w in d["warnings"]:
         lines.append(f"  WARNING: {w}")

@@ -9,6 +9,8 @@ What is refused, all of it before one episode is yielded (``ImportRefused`` list
 
 - an unknown format, a missing ``action``, ``observation.state``, ``timestamp`` or ``episode_index`` column, no joint
   names (unless given), action and state names or widths that differ, a row whose width differs from the names;
+- an ``action`` or ``observation.state`` feature stating an ``fps`` that is not ``info.json``'s, and a
+  ``recorded_rates_hz`` or ``action_source`` (what an rplat export states) that cannot be read;
 - an episode with a NaN or infinite value, a missing value, a non-finite or non-increasing timestamp, fewer than two
   frames, rows that are not one run per episode, or an index that shows up in two files.
 
@@ -34,6 +36,13 @@ them says generated (a provenance starting ``sim:twin:`` is the generator's), th
 is never imported as real or sim. Markers that disagree with each other or with the caller are refused too, and so
 is a marker file that cannot be read, a per-episode file of another kind (it cannot be read for markers), and on the
 hub a per-episode file a fetch would not take. Only a dataset with no marker left takes the caller's word.
+
+Rate and action. The sessions state ``info.json``'s ``fps`` as their rate (``nominal_hz``), exactly as given, and
+keep every frame's time. An rplat export says what it holds: ``recorded_rates_hz`` (the rates its episodes were
+recorded at, when ``--fps`` took a near one, CHI-1025) and ``action_source`` (``applied``, or ``commanded`` for a
+LeRobot import it carried on, CHI-1006). Both go into the provenance as stated, and recorded rates other than
+``fps`` add a warning. The ``action`` column is always recorded as the commanded action: an export of these sessions
+labels it so.
 
 Units. The platform's joint unit is the radian and the integrity gate's motion tolerances are in radians. LeRobot
 does not say what its numbers are (SO-101 datasets use a -100..100 scale, others degrees or radians), so nothing is
@@ -397,6 +406,13 @@ class LeRobotImport(DataSource):
         missing = [k for k in ("action", "observation.state") if not isinstance(feats.get(k), dict)]
         if missing:
             problems.append(f"missing features: {missing}")
+        for k in ("action", "observation.state"):  # the sessions state info.json's rate: a feature never says another
+            own = feats.get(k).get("fps") if isinstance(feats.get(k), dict) else None
+            if own is not None and (isinstance(own, bool) or not isinstance(own, (int, float)) or own != fps):
+                problems.append(f"feature {k} states fps {own!r}, meta/info.json fps {fps!r}: the sessions would "
+                                "state one rate for frames recorded at the other")
+        self.recorded_rates = self._recorded_rates(info, problems)
+        self.action_stated = self._action_stated(info, problems)
         self.joints = self._joint_names(feats, joints, problems)
         self.files, links = _tree_files(self.root, "data")
         self.episode_tables, ep_links = _tree_files(self.root, EPISODES_DIR)
@@ -468,6 +484,31 @@ class LeRobotImport(DataSource):
             self.license_source = " and ".join(where) or "none"
         clear = len(distinct) == 1 and not (r_odd or i_odd or unreadable)
         self.license = clean_license(distinct[0]) if clear else None
+
+    def _recorded_rates(self, info: Mapping[str, Any], problems: list[str]) -> list[float] | None:
+        """The rates the episodes were recorded at, when the dataset states them (an rplat export's
+        ``recorded_rates_hz``, CHI-1025: exported at ``fps`` as asked, recorded at these). Kept in the provenance, and
+        a warning when it is not ``fps`` alone; one that cannot be read refuses the import."""
+        if "recorded_rates_hz" not in info:
+            return None
+        got = info["recorded_rates_hz"]
+        if (not isinstance(got, list) or not got or any(isinstance(x, bool) or not isinstance(x, (int, float))
+                                                        or not math.isfinite(x) or x <= 0 for x in got)):
+            problems.append(f"meta/info.json recorded_rates_hz {got!r} is not a list of rates above 0")
+            return None
+        return sorted(float(x) for x in got)
+
+    def _action_stated(self, info: Mapping[str, Any], problems: list[str]) -> str | None:
+        """What the dataset says its ``action`` is (an rplat export's ``action_source``: ``applied`` or ``commanded``,
+        CHI-1006), kept in the provenance. The import records it as the commanded action either way; a value it
+        cannot read refuses the import."""
+        if "action_source" not in info:
+            return None
+        got = info["action_source"]
+        if got not in ("applied", "commanded"):
+            problems.append(f"meta/info.json action_source {got!r} is not 'applied' or 'commanded'")
+            return None
+        return got
 
     def _source(self, info: Mapping[str, Any], given: str | None, problems: list[str]) -> tuple[str, str]:
         """real or sim, from what the dataset states or what the caller says. Never from a name. Every source marker
@@ -761,6 +802,10 @@ class LeRobotImport(DataSource):
         """Things that look wrong but are not refused. A plausibility check can warn or suggest, never decide."""
         self._read()
         out = []
+        if self.recorded_rates is not None and self.recorded_rates != [self.fps]:
+            out.append(f"meta/info.json says the episodes were recorded at {self.recorded_rates} Hz and exported at "
+                       f"{self.fps:g} fps: the sessions state {self.fps:g} Hz, with frame times as the dataset has them "
+                       "(recorded_rates_hz is kept in the provenance)")
         if self.units == "radians" and self._max_abs > RADIAN_LIMIT:
             out.append(f"units are radians but values reach {self._max_abs:.1f}: a full turn is 6.28, so these may be "
                        "degrees or a -100..100 scale (check, and pass --units degrees or raw if so)")
@@ -781,6 +826,8 @@ class LeRobotImport(DataSource):
                 "license_conflict": self.license_conflict, "source": self.source, "source_basis": self.source_basis,
                 "warnings": self.warnings(), "importer": "lerobot_import",
                 "format": self.info.get("codebase_version"), "fps": self.fps, "robot_type": self.info.get("robot_type"),
+                "recorded_rates_hz": self.recorded_rates,
+                "action_stated": self.action_stated or "not stated (the action is recorded as commanded)",
                 "units": units, "units_basis": basis, "joints": list(self.joints), "files": self.file_hashes,
                 "not_imported": {"video_or_image_features": self.video_keys,
                                  "why": "no video decoder in this build: joint states and actions only"},

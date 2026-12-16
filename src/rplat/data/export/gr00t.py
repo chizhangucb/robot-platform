@@ -5,7 +5,9 @@ NVIDIA GR00T reads a LeRobot v2.1 dataset plus ``meta/modality.json``, which say
 ``meta/episodes.jsonl``, ``meta/tasks.jsonl``, ``meta/modality.json`` and one parquet per episode. No GR00T code
 is imported (none is available offline), so ``tests/data/test_export.py`` checks it by reading it back. Timestamps are
 the real capture times (``capture_time_ns``, and ``timestamp`` as seconds from the first frame of the piece), the
-action is the applied action, and an episode with a gap is split into gap-free episodes (see ``base``). There are
+action is the applied action (or, for a LeRobot import, the commanded one, labelled: ``info.json`` ``action_source``
+and ``recorded_rates_hz`` as in the LeRobot writer), and an episode with a gap is split into gap-free episodes (see
+``base``). There are
 no video streams (the training view carries no images), so ``modality.json`` has an empty ``video`` section.
 """
 from __future__ import annotations
@@ -64,7 +66,7 @@ def write(d: ExportData, out: Path) -> dict[str, Any]:
         frame_no += n
     (out / "meta" / "episodes.jsonl").write_text(
         "".join(json.dumps({"episode_index": k, "tasks": [e.task], "length": len(e), "episode_id": e.episode_id,
-                                              "segment": e.segment})
+                            "segment": e.segment, "action_source": e.action_source, "recorded_hz": e.stated_hz})
                 + "\n" for k, e in enumerate(d.episodes)), encoding="utf-8")
     (out / "meta" / "tasks.jsonl").write_text(
         "".join(json.dumps({"task_index": i, "task": t}) + "\n" for i, t in enumerate(tasks)), encoding="utf-8")
@@ -76,6 +78,7 @@ def write(d: ExportData, out: Path) -> dict[str, Any]:
             "total_frames": frame_no, "total_tasks": len(tasks), "total_videos": 0, "total_chunks":
             (len(d.episodes) - 1) // CHUNK + 1, "chunks_size": CHUNK, "fps": d.fps,
             "splits": {"train": f"0:{len(d.episodes)}"}, "data_path": DATA_PATH, "video_path": None,
+            "action_source": d.action_source, "recorded_rates_hz": d.recorded_rates,
             "features": {"observation.state": vec(d.state_names), "action": vec(d.action_names),
                          "intervention": {"dtype": "bool", "shape": [len(d.arms)],
                                           "names": None if len(d.arms) == 1 else list(d.arms)},

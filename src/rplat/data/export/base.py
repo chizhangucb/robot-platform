@@ -55,13 +55,21 @@ Rules, all fail closed:
   ``rplat.store.integrity``): refused, nothing visible.
 - The action is the **applied** action (ADR 0008), read through the view. A step with no applied action refuses
   its episode (named, with the reason) and so the job. The applied-action spec (names, space, reference) is in
-  the manifest.
+  the manifest. One stand-in (CHI-1006): an episode none of whose steps has an applied action, in a session whose
+  own ``source_import`` event says a LeRobot import wrote it (``COMMANDED_STAND_IN``), exports its commanded action,
+  never silently: ``action_source`` is ``commanded`` in the manifest (top level and per episode) and in each
+  format's own metadata, and the spec says so. Data captured here, its copies and any other import still need
+  the applied action, and one export never mixes the two (refused by name).
 - An export has one rate (``--fps``, else the revision's stated rate), and frames are not resampled. An episode's
   rate is what its control-step streams state (``nominal_hz``, every arm states one and they agree; none means
-  refused), an exact value, never measured from its stamps: before anything is written, every episode not stated at
-  exactly the export rate is refused by name with both rates, and a revision that mixes rates says so. Without this,
-  a 30 Hz episode in a 50 Hz export had a "gap" at every step and came out as one-frame episodes. Whether the stamps
-  keep the stated rate is judged only as below (gaps and drift), as before.
+  refused), never measured from its stamps: before anything is written, every episode not stated at the export
+  rate is refused by name with both rates, and a revision that mixes rates says so. Without this, a 30 Hz episode
+  in a 50 Hz export had a "gap" at every step and came out as one-frame episodes. The rate chosen without
+  ``--fps`` is exact. A rate given by ``--fps`` also takes a stated rate within ``RATE_TOLERANCE`` (0.2 percent,
+  CHI-1025: 29.97 Hz at ``--fps 30``), and the export records every episode's stated rate (``recorded_hz`` per
+  episode, ``recorded_rates_hz`` overall). Whether the stamps keep the export rate is judged only as below (gaps
+  and drift), as before: a near rate drifts a period after ``1 / (relative difference)`` frames (about 1000 for
+  29.97 at 30) and a longer piece is refused by that rule.
 - Time is never squashed. Frames the view drops (pause, sync, blend, rewind) leave real gaps. An episode is
   **split at every gap longer than 1.5 periods into separate exported episodes**, each starting at frame 0, and the
   mapping (source episode, segment, time range) is recorded in the manifest and in the side table. A recording
@@ -119,6 +127,16 @@ CHECKED_EVENT = "export_checked"
 TAKEOVER_PHASES = frozenset({"takeover_start", "correcting", "handback"})
 #: A gap longer than this many periods between two frames of an episode splits it.
 GAP_PERIODS = 1.5
+#: What an export's ``action`` holds (CHI-1006): the applied action, or the commanded one as a stated stand-in.
+APPLIED, COMMANDED = "applied", "commanded"
+#: The importers (a session's ``source_import`` event names one) whose sessions may export the commanded action as a
+#: stated stand-in for the applied one: a LeRobot dataset records the action sent, never what a safety layer passed on.
+#: Data captured here, and copies of it (rollout, watch), still need the applied action.
+COMMANDED_STAND_IN = frozenset({"lerobot_import"})
+#: How far a stated recording rate may sit from a rate given by ``--fps`` and still be exported at it (CHI-1025):
+#: 0.2 percent of the export rate, which takes the NTSC rates (29.97 for 30, 59.94 for 60, 23.976 for 24, all
+#: 1000/1001 of it) and nothing a person would call another rate. Only a rate the caller gives; recorded per episode.
+RATE_TOLERANCE = 0.002
 
 
 class ExportRefused(RevisionRefused):
@@ -270,6 +288,10 @@ class EpisodeData:
     source: np.ndarray  # object (n, arms): the control source per arm
     step: np.ndarray  # int64 (n, arms)
     segment: int = 0
+    #: what ``action`` holds: ``applied`` (System 0's output, ADR 0008), or ``commanded`` as a stated stand-in for an
+    #: episode of a LeRobot import, which carries no applied action (CHI-1006)
+    action_source: str = APPLIED
+    stated_hz: float | None = None  # the rate the episode's control steps state (``nominal_hz``), set by ``gather``
 
     def __len__(self) -> int:
         return len(self.time_ns)
@@ -277,7 +299,7 @@ class EpisodeData:
     def piece(self, lo: int, hi: int, segment: int) -> "EpisodeData":
         return EpisodeData(self.episode_id, self.session_id, self.task, self.time_ns[lo:hi], self.state[lo:hi],
                            self.action[lo:hi], self.commanded[lo:hi], self.intervention[lo:hi], self.phase[lo:hi],
-                           self.source[lo:hi], self.step[lo:hi], segment)
+                           self.source[lo:hi], self.step[lo:hi], segment, self.action_source, self.stated_hz)
 
 
 @dataclass
@@ -293,6 +315,12 @@ class ExportData:
     decisions: list[dict[str, Any]] = field(default_factory=list)
     gaps: list[dict[str, Any]] = field(default_factory=list)
     robot_type: str = "rplat"
+    action_source: str = APPLIED  # what every episode's ``action`` holds (one export holds one, CHI-1006)
+
+    @property
+    def recorded_rates(self) -> list[float]:
+        """Every rate the exported episodes state, sorted: ``[fps]`` unless ``--fps`` took a near rate (CHI-1025)."""
+        return sorted({e.stated_hz for e in self.episodes if e.stated_hz is not None})
 
     @property
     def frames(self) -> int:
@@ -317,9 +345,11 @@ def _task_text(ds: Datasets, revision: DatasetRevision) -> str:
 
 
 def _episode_data(view: TrainingView, ep: Any, task: str, arms: tuple[str, ...],
-                  names: dict[str, tuple[tuple[str, ...], tuple[str, ...]]]) -> EpisodeData:
+                  names: dict[str, tuple[tuple[str, ...], tuple[str, ...]]], importer: str | None = None) -> EpisodeData:
     """One episode read through the view (``episode_frames``: refusal check first), arms aligned by time stamp.
-    A step with no applied action refuses the episode."""
+    A step with no applied action refuses the episode, unless no step of it has one and its session states it was
+    imported by an importer of ``COMMANDED_STAND_IN`` (``importer``, from the session's own ``source_import`` event):
+    then the commanded action is written, labelled ``commanded`` (CHI-1006)."""
     frames = view.episode_frames(ep)
     per_arm: dict[str, dict[int, Any]] = {a: {} for a in arms}
     for f in frames:
@@ -332,12 +362,19 @@ def _episode_data(view: TrainingView, ep: Any, task: str, arms: tuple[str, ...],
             raise ExportRefused([f"episode {ep.id}: the arms do not share their control steps ({a} has "
                                  f"{len(per_arm[a])} trainable frames, {arms[0]} {len(times)}), so one row would "
                                  "mix steps"])
+    missing = {a: [f.step for f in per_arm[a].values() if f.applied is None] for a in arms}
+    total = sum(len(per_arm[a]) for a in arms)
+    stand_in = importer in COMMANDED_STAND_IN and total > 0 and sum(len(m) for m in missing.values()) == total
     for a in arms:
-        missing = [f.step for f in per_arm[a].values() if f.applied is None]
-        if missing:
-            raise ExportRefused([f"episode {ep.id}: {len(missing)} step(s) of arm {a} have no applied action "
-                                 f"(first: step {min(missing)}), and an export writes the applied action "
-                                 "(ADR 0008)"])
+        if missing[a] and not stand_in:
+            why = (f"it was imported by {importer}, but {total - sum(len(m) for m in missing.values())} step(s) do "
+                   "have one, so the commanded action cannot stand in for all of them"
+                   if importer in COMMANDED_STAND_IN else
+                   f"its session was imported by {importer}, whose data may not use the commanded action in its "
+                   "place" if importer else "an export writes the applied action (ADR 0008); only a LeRobot import, "
+                   "which records no applied action, exports the commanded one in its place, labelled")
+            raise ExportRefused([f"episode {ep.id}: {len(missing[a])} step(s) of arm {a} have no applied action "
+                                 f"(first: step {min(missing[a])}): {why}"])
     n = len(times)
     state = np.empty((n, sum(len(names[a][0]) for a in arms)), dtype=np.float32)
     action = np.empty((n, sum(len(names[a][1]) for a in arms)), dtype=np.float32)
@@ -351,13 +388,13 @@ def _episode_data(view: TrainingView, ep: Any, task: str, arms: tuple[str, ...],
         for j, a in enumerate(arms):
             f = per_arm[a][t]
             s_row.extend(f.state)
-            a_row.extend(f.applied)
+            a_row.extend(f.action if stand_in else f.applied)
             c_row.extend(f.action)
             interv[i, j] = f.takeover_phase in TAKEOVER_PHASES
             phase[i, j], source[i, j], step[i, j] = f.takeover_phase, f.control_source, f.step
         state[i], action[i], cmd[i] = s_row, a_row, c_row
     return EpisodeData(ep.id, ep.session_id, task, np.array(times, dtype=np.int64), state, action, cmd, interv,
-                       phase, source, step)
+                       phase, source, step, action_source=COMMANDED if stand_in else APPLIED)
 
 
 def _check_fps(fps: Any) -> None:
@@ -398,8 +435,8 @@ def recorded_rate(ep: Any, tracks: Any, start_ns: int, end_ns: int) -> RecordedR
 
 def export_rate(rates: Sequence[RecordedRate], fps: int | None) -> float | None:
     """The export rate: ``fps`` when given, else the rate the most control steps of the revision state (ties: the
-    higher). None when no episode states one rate. It is exact: an episode stated at any other rate is not the
-    export's, however near."""
+    higher). None when no episode states one rate. Chosen here it is exact: an episode stated at any other rate is
+    not the export's, however near. Only a rate the caller gives takes a near one (``RATE_TOLERANCE``)."""
     if fps is not None:
         return float(fps)
     held: dict[float, int] = {}
@@ -409,14 +446,23 @@ def export_rate(rates: Sequence[RecordedRate], fps: int | None) -> float | None:
     return max(held, key=lambda h: (held[h], h)) if held else None
 
 
+def near_rate(hz: float, fps: float) -> bool:
+    """Whether a stated rate ``hz`` is within ``RATE_TOLERANCE`` of a whole export rate ``fps`` given by the caller."""
+    return abs(hz - fps) <= RATE_TOLERANCE * fps
+
+
 def rate_problems(ds: Datasets, rates: Sequence[RecordedRate], want: float | None, *, declared: bool) -> list[str]:
-    """Every episode not recorded at exactly the export rate ``want``, by name with both rates. An episode's recorded
-    rate is what its control-step streams state (every arm states one and they agree). Frames are not resampled, so
-    an episode at another rate cannot be one of the export's: at a higher export rate every one of its steps is a gap
+    """Every episode not recorded at the export rate ``want``, by name with both rates. An episode's recorded rate is
+    what its control-step streams state (every arm states one and they agree). Frames are not resampled, so an
+    episode at another rate cannot be one of the export's: at a higher export rate every one of its steps is a gap
     and it would be cut into one-frame episodes. An export rate is a whole number of frames per second. ``declared``:
-    ``want`` came from ``--fps``."""
+    ``want`` came from ``--fps``, and then a stated rate within ``RATE_TOLERANCE`` of it is the export's too
+    (CHI-1025: 29.97 Hz at ``--fps 30``); the export records each episode's stated rate, and the drift check still
+    judges every frame's time against ``want``. Chosen here, the rate is exact, and a refusal of a near rate names
+    the ``--fps`` that would take it."""
     out: list[str] = []
     seen: dict[float, int] = {}
+    near: set[int] = set()
     how = "given by --fps" if declared else "the rate most of the revision's control steps state"
     whole = want is not None and float(want).is_integer()
     for r in rates:
@@ -431,6 +477,10 @@ def rate_problems(ds: Datasets, rates: Sequence[RecordedRate], want: float | Non
             continue
         hz = r.stated[0]
         seen[hz] = seen.get(hz, 0) + 1
+        if declared and whole and hz != want and near_rate(hz, float(want)):
+            continue  # taken at the given rate, and recorded as stated (CHI-1025)
+        if hz != round(hz) and round(hz) >= 1 and near_rate(hz, float(round(hz))):
+            near.add(round(hz))  # a near rate (29.97): the refusal names the --fps that takes it
         if not whole:
             out.append(f"{who} was recorded at {hz:g} Hz, and an export rate is a whole number of frames per second")
         elif hz != want:
@@ -441,6 +491,10 @@ def rate_problems(ds: Datasets, rates: Sequence[RecordedRate], want: float | Non
     if out:
         out.append("frames are not resampled on export (a derivation of its own, ADR 0008): derive a revision whose "
                    "episodes were all recorded at one rate, and export it at that rate")
+        for fps in sorted(near - ({int(want)} if declared and whole else set())):
+            out.append(f"a rate within {RATE_TOLERANCE:.1%} of {fps} Hz is exported at {fps} Hz only when asked for: "
+                       f"pass --fps {fps}, and each episode's stated rate is recorded in the export (each frame's "
+                       f"time is still checked against {fps} Hz)")
     return out
 
 
@@ -513,9 +567,12 @@ def gather(ds: Datasets, revision: DatasetRevision, fmt: str, *, fps: int | None
     spaces: dict[str, str] = {}
     arms: tuple[str, ...] | None = None
     rates: list[RecordedRate] = []
+    importers: dict[str, str | None] = {}  # what each episode's session states imported it (CHI-1006)
+    cspaces: dict[str, set[str | None]] = {}  # each arm's commanded action spaces across the export
     for ep in view.episodes:  # the column layout, from the pinned raw files the view already hashed
         tr = view.source.tracks(ep.session_id)
         rates.append(recorded_rate(ep, tr, *view.source.window(ep)))
+        importers[ep.id] = tr.importer
         these = tuple(sorted(r for r in tr.arms if not ep.arms or r in ep.arms))
         if not these:
             raise ExportRefused([f"episode {ep.id} has no arm to export"])
@@ -529,6 +586,7 @@ def gather(ds: Datasets, revision: DatasetRevision, fmt: str, *, fps: int | None
             if names.setdefault(a, cols) != cols:
                 raise ExportRefused([f"episode {ep.id}: arm {a} has joints {list(cols[0])}, other episodes "
                                      f"{list(names[a][0])}: one column would mix joints"])
+            cspaces.setdefault(a, set()).add(tr.arms[a].commanded_space)
             if spaces.setdefault(a, tr.arms[a].applied_space) != tr.arms[a].applied_space:
                 raise ExportRefused([f"episode {ep.id}: arm {a} applies {tr.arms[a].applied_space}, other "
                                      f"episodes {spaces[a]}"])
@@ -540,24 +598,53 @@ def gather(ds: Datasets, revision: DatasetRevision, fmt: str, *, fps: int | None
             raise ExportRefused([again["reason"]])
         if on_episode:
             on_episode(ep.id)
-        whole.append(_episode_data(view, ep, task, arms, names))
+        whole.append(_episode_data(view, ep, task, arms, names, importers[ep.id]))
     want = export_rate(rates, fps)
     problems = rate_problems(ds, rates, want, declared=fps is not None)
-    if problems:  # one exact stated rate per export: else an episode is cut at every step (CHI-1014)
+    if problems:  # one stated rate per export: else an episode is cut at every step (CHI-1014)
         raise ExportRefused(problems)
     if not any(len(e) > 1 for e in whole):
         raise ExportRefused(["no episode has two trainable frames, so there is no frame rate to export"])
     assert want is not None
     rate = int(want)
+    stated = {r.episode_id: r.stated[0] for r in rates}  # one each: rate_problems refused every other episode
+    for e in whole:
+        e.stated_hz = stated[e.episode_id]
+    action_source = _one_action_source(ds, whole)
     gaps: list[dict[str, Any]] = []
     data = [piece for e in whole for piece in split_at_gaps(e, rate, gaps, _who(ds, e.episode_id),
                                                             declared=fps is not None)]
     multi = len(arms) > 1
     sn = tuple(f"{a}/{n}" if multi else n for a in arms for n in names[a][0])
     an = tuple(f"{a}/{n}" if multi else n for a in arms for n in names[a][1])
-    spec = {"source": "applied action as recorded in the session file (System 0's output)", "reference": "absolute",
-            "arms": {a: {"space": spaces[a], "names": list(names[a][1])} for a in arms}}
-    return ExportData(revision, fmt, rate, arms, sn, an, spec, data, decisions, gaps)
+    if action_source == COMMANDED:  # the commanded action's own space, the one it was recorded in
+        odd = [a for a, sp in cspaces.items() if len(sp) != 1 or None in sp]
+        if odd:
+            raise ExportRefused([f"arm {odd[0]}: its commanded action is not in one space across the export "
+                                 f"({sorted(str(x) for x in cspaces[odd[0]])}), so one action column would mix them"])
+        spec = {"source": "commanded action as recorded in the session file, a stated stand-in for the applied "
+                          "action: the episodes are a LeRobot import, which records no applied action (CHI-1006)",
+                "reference": "absolute", "arms": {a: {"space": next(iter(cspaces[a])), "names": list(names[a][1])}
+                                                   for a in arms}}
+    else:
+        spec = {"source": "applied action as recorded in the session file (System 0's output)",
+                "reference": "absolute", "arms": {a: {"space": spaces[a], "names": list(names[a][1])} for a in arms}}
+    return ExportData(revision, fmt, rate, arms, sn, an, spec, data, decisions, gaps, action_source=action_source)
+
+
+def _one_action_source(ds: Datasets, episodes: Sequence[EpisodeData]) -> str:
+    """The one action source of every episode, or ``ExportRefused`` naming the episodes of each: one action column
+    holds either the applied action or the commanded one, never both (CHI-1006)."""
+    by: dict[str, list[str]] = {}
+    for e in episodes:
+        by.setdefault(e.action_source, []).append(e.episode_id)
+    if len(by) == 1:
+        return next(iter(by))
+    listed = "; ".join(f"{src}: {', '.join(_who(ds, x) for x in ids[:3])}{' and more' if len(ids) > 3 else ''}"
+                       for src, ids in sorted(by.items()))
+    raise ExportRefused([f"the revision mixes episodes whose action is the applied one with LeRobot imports, which "
+                         f"export the commanded action in its place ({listed}): one action column holds one of them. "
+                         "Derive a revision of either kind and export each on its own"])
 
 
 def settle(ds: Datasets, data: ExportData, bound: Sequence[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
@@ -706,7 +793,8 @@ def _episode_manifest(ds: Datasets, index: int, episode: EpisodeData) -> dict[st
     return {"episode_index": index, "episode_id": episode.episode_id, "segment": episode.segment,
             "session_id": episode.session_id, "frames": len(episode), "start_time_ns": int(episode.time_ns[0]),
             "end_time_ns": int(episode.time_ns[-1]), "episode_source": source,
-            "provenance": rec.rights.provenance}
+            "provenance": rec.rights.provenance, "action_source": episode.action_source,
+            "recorded_hz": episode.stated_hz}
 
 
 def run_export(ds: Datasets, revision: DatasetRevision, fmt: str, out: str | Path, writer: Writer, *,
@@ -740,7 +828,12 @@ def run_export(ds: Datasets, revision: DatasetRevision, fmt: str, out: str | Pat
             "rplat_version": rplat_version(), "revision_id": revision.id, "revision_digest": revision.digest,
             "workspace_id": revision.workspace_id, "task_id": revision.task_id, "split": "train", "fps": data.fps,
             "arms": list(data.arms), "state_names": list(data.state_names), "action_names": list(data.action_names),
-            "action": "applied", "applied_action_spec": data.action_spec, "images": False,
+            "action": data.action_source, "action_source": data.action_source,
+            "applied_action_spec": data.action_spec, "images": False,
+            "recorded_rates_hz": data.recorded_rates,
+            "rate": (f"every episode states {data.fps} Hz" if data.recorded_rates == [float(data.fps)] else
+                     f"exported at {data.fps} Hz as asked (--fps); the episodes state {data.recorded_rates} Hz, each "
+                     f"within {RATE_TOLERANCE:.1%} (CHI-1025): each episode's stated rate is its recorded_hz"),
             "intervention": f"true on takeover frames only (phases {sorted(TAKEOVER_PHASES)}), per arm",
             "control_source": "its own field, per arm, next to the takeover phase",
             "timing": f"frames are not resampled; an episode is split at gaps over {GAP_PERIODS} periods; "

@@ -431,7 +431,12 @@ def test_a_hole_in_the_timestamps_fails_the_stream_rate_check(tmp_path):
 
 def test_data_slower_than_its_declared_rate_fails_the_stream_rate_check(tmp_path):
     root = write_dataset(tmp_path / "ds", episodes=1, frames=60)
-    edit_info(root, lambda d: d.__setitem__("fps", 100))  # the file says 100 Hz, the rows are 30 Hz
+    def say_100(d):  # the file says 100 Hz, the rows are 30 Hz (no feature states its own fps: that is refused, E1)
+        d["fps"] = 100
+        for k in ("action", "observation.state"):
+            d["features"][k].pop("fps")
+
+    edit_info(root, say_100)
     _, _, (r,) = do_import(root, tmp_path / "home")
     assert not r.gate_passed and "stream_rate" in r.failed_checks
 
