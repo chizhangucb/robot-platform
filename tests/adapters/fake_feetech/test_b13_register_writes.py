@@ -272,3 +272,49 @@ def test_a_second_transaction_waits_so_a_rollback_never_undoes_a_committed_write
     assert not finished_early, "a second transaction ran inside the first"
     assert errors and errors[0].rolled_back
     assert regs(fake, 1, ADDR_GOAL) == word(3000)  # the committed write stands
+
+
+# ---- B13 round 1: write_goal refuses ticks outside the calibration, and holds the bus across write and read back
+
+
+@pytest.mark.parametrize("bad", [4095, 1023, 3073, 2048.0, True, -1])
+def test_a_goal_tick_outside_the_calibrated_range_is_refused_before_anything_is_sent(bad):
+    fake = FakeFeetechBus.so101(torque=True)
+    r = SO101FakeBus(fake)
+    r.connect()
+    goal = r._arm.goal_ticks([0.0] * 6) | {1: bad}
+    sent = len(fake.log)
+    with pytest.raises(ValueError, match="outside the calibrated range"):
+        r._arm.write_goal(goal)
+    assert len(fake.log) == sent
+
+
+def test_another_bus_user_waits_until_the_goal_read_back_is_done():
+    """Deterministic: right after the goal sync write returns, a second thread asks the bus for a register and
+    gets 0.3 s to finish. Before the fix it ran between the write and its read back."""
+    import threading
+
+    from rplat.adapters.robot._feetech import SYNC_READ, SYNC_WRITE
+
+    fake = FakeFeetechBus.so101(torque=True)
+    r = SO101FakeBus(fake)
+    r.connect()
+    bus = r._arm.bus
+    sync_write, done = bus.sync_write, []
+
+    def write_then_let_another_in(*a, **k):
+        sync_write(*a, **k)
+        t = threading.Thread(target=lambda: done.append(bus.read(1, ADDR_TORQUE, 1)))
+        t.start()
+        t.join(0.3)
+        done.append("joined" if t.is_alive() is False else "waiting")
+
+    bus.sync_write = write_then_let_another_in
+    r._arm.write_goal(r._arm.goal_ticks([0.1, 0.0, 0.0, 0.0, 0.0, 0.2]))
+    for _ in range(100):
+        if len(done) == 2:
+            break
+        threading.Event().wait(0.01)
+    assert done[0] == "waiting"
+    tail = [i for i, p, s in fake.log[-3:]]
+    assert tail == [SYNC_WRITE, SYNC_READ, READ]

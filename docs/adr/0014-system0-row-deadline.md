@@ -37,3 +37,7 @@ Review of the deadline found a way a hold could hide an expired watchdog, so ver
 ## Process
 
 ADR 0010 asks for a change to a frozen surface to land in its own PR. The coordinator approved this one inside PR 26 (A06), since the loop is its only caller with a deadline and the tests that need it live there.
+
+## Later changes
+
+- 2026-12-16, PR 107 (B13) round 1, strict tightening, no shape change (the fingerprint is the same), Chi to confirm: `leader_torque` refuses anything but exactly True or False (a numpy bool too) before the gate and writes nothing (it was `bool(on)`, so `"off"` turned the leader on); a True or False among `command`'s or `sync_leader`'s numbers and a `deadline_ns` that is not a whole number are refused by name; fake or real is asked of each device itself, at build, at every gate and at every baseline (`rplat.slots.is_fake`), so a class that says `FAKE` off its fake backend is refused and a device swapped since build refuses the gate until System 0 is built again.

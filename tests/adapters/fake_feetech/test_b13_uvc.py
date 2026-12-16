@@ -81,7 +81,8 @@ def test_with_no_backend_for_this_os_the_camera_is_refused_by_name():
         default_backend()
 
 
-@pytest.mark.parametrize("uid", ["../../video0", "usb-Cam/../../../video0", "a/b", "..", ".hidden", "a\\b"])
+@pytest.mark.parametrize("uid", ["../../video0", "usb-Cam/../../../video0", "a/b", "..", ".hidden", "a\\b", "~",
+                                 "~cam", "usb\x00Cam-video-index0"])
 def test_a_unique_id_that_is_a_path_is_refused(uid):
     """Grok self-check finding: ``../../video0`` passed the index check and resolved to /dev/video0."""
     with pytest.raises(ValueError, match="unique id"):
@@ -94,3 +95,45 @@ def test_the_v4l2_backend_opens_only_a_name_it_listed(tmp_path, monkeypatch):
     monkeypatch.setattr(V4L2Backend, "BY_ID", tmp_path)
     with pytest.raises(ValueError, match="not a camera listed"):
         V4L2Backend().open("../../video0", 48, 64, 30.0)
+
+
+def cv2_stub(monkeypatch):
+    import types
+
+    opened = []
+
+    class Cap:
+        def isOpened(self):
+            return True
+
+        def set(self, *a):
+            pass
+
+    stub = types.SimpleNamespace(CAP_V4L2=200, CAP_PROP_FRAME_WIDTH=3, CAP_PROP_FRAME_HEIGHT=4, CAP_PROP_FPS=5,
+                                 VideoCapture=lambda dev, api: (opened.append(dev), Cap())[1])
+    monkeypatch.setitem(sys.modules, "cv2", stub)
+    return opened
+
+
+@pytest.mark.parametrize("target", ["/etc/hosts", "/dev/null", "../../../../../../tmp", "/dev/video0x"])
+def test_a_by_id_link_that_resolves_anywhere_but_a_v4l2_node_opens_nothing(tmp_path, monkeypatch, target):
+    """B13 round 1: the backend handed /etc/hosts or a path outside /dev to the camera library."""
+    from rplat.adapters.sensors.uvc import V4L2Backend
+
+    opened = cv2_stub(monkeypatch)
+    (tmp_path / "usb-Link-video-index0").symlink_to(target)
+    monkeypatch.setattr(V4L2Backend, "BY_ID", tmp_path)
+    with pytest.raises(ValueError, match="not a V4L2 device node"):
+        V4L2Backend().open("usb-Link-video-index0", 48, 64, 30.0)
+    assert opened == []
+
+
+def test_a_by_id_link_to_a_v4l2_node_opens_that_node(tmp_path, monkeypatch):
+    from rplat.adapters.sensors import uvc
+
+    opened = cv2_stub(monkeypatch)
+    (tmp_path / "usb-Cam-video-index0").symlink_to("/dev/video7")
+    monkeypatch.setattr(uvc.V4L2Backend, "BY_ID", tmp_path)
+    monkeypatch.setattr(uvc, "_is_char_device", lambda p: p == "/dev/video7")  # no camera on this machine
+    uvc.V4L2Backend().open("usb-Cam-video-index0", 48, 64, 30.0)
+    assert opened == ["/dev/video7"]

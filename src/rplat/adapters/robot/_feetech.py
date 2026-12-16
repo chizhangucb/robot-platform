@@ -12,8 +12,9 @@ retries: a write whose reply is lost may or may not have landed, and that is nev
 Register writes. ``FeetechBus.transact`` reads each register first, writes it, reads it back, and on any mismatch
 or fault writes the old values back (and reads those back too) before raising ``RegisterWriteRefused``, which says
 whether the rollback held. ``FeetechArm.write_goal`` does the same per control step for the goal positions, with
-one sync write and one sync read back. Torque writes are explicit (connect and disconnect never write) and every
-one is logged with what it read back. Torque off counts only when every servo reads back exactly 0 (2 is damping).
+one sync write and one sync read back, the bus held across both. Torque writes are explicit (connect and
+disconnect never write) and every one is logged with what it read back. Torque off counts only when every servo
+reads back exactly 0 (2 is damping).
 
 Nothing here opens a port on import. ``SerialTransport`` imports pyserial only when it opens, and binds the USB
 adapter by its serial number, never by an OS index or a port name.
@@ -576,9 +577,10 @@ class FeetechArm:
         return {j.servo: j.to_tick(v) for j, v in zip(self.joints, vals)}
 
     def write_goal(self, goal: Mapping[int, int]) -> None:
-        """One sync write of the goal positions, then one sync read back. A mismatch or a fault writes the last
-        verified goals back (read back too) and raises ``RegisterWriteRefused``. Needs torque on, and a goal for
-        exactly this arm's servos."""
+        """One sync write of the goal positions, then one sync read back, with the bus held for both (and for any
+        rollback), so no other write lands between them. A mismatch or a fault writes the last verified goals back
+        (read back too) and raises ``RegisterWriteRefused``. Needs torque on, a goal for exactly this arm's servos,
+        and every tick inside that joint's calibrated range; anything else is refused before anything is sent."""
         with self._lock:
             self._write_goal(goal)
 
@@ -588,15 +590,22 @@ class FeetechArm:
             raise RuntimeError(f"{self.who} torque is {self.torque}: the arm does not move")
         if sorted(goal) != sorted(self.ids):
             raise ValueError(f"{self.who} goal names servos {sorted(goal)}, this arm has {sorted(self.ids)}")
-        try:
-            bus.sync_write(ADDR_GOAL, {s: word(t) for s, t in goal.items()})
-            got = {s: unword(b) for s, b in bus.sync_read(self.ids, ADDR_GOAL, 2).items()}
-        except BusFault as e:
-            self._goal_rollback(bus, f"goal write: {type(e).__name__}: {e}", e)
-        bad = [s for s in self.ids if got[s] != goal[s]]
-        if bad:
-            s = bad[0]
-            self._goal_rollback(bus, f"servo {s} goal reads back {got[s]} after writing {goal[s]}", None)
+        cal = {j.servo: j for j in self.joints}
+        out = [(cal[s].name, t) for s, t in goal.items()
+               if isinstance(t, bool) or not isinstance(t, int) or not cal[s].lo <= t <= cal[s].hi]
+        if out:
+            raise ValueError(f"{self.who} goal ticks {out} are outside the calibrated range (joint, tick): nothing "
+                             "sent")
+        with bus._lock:  # the write, its read back and any rollback as one bus transaction
+            try:
+                bus.sync_write(ADDR_GOAL, {s: word(t) for s, t in goal.items()})
+                got = {s: unword(b) for s, b in bus.sync_read(self.ids, ADDR_GOAL, 2).items()}
+            except BusFault as e:
+                self._goal_rollback(bus, f"goal write: {type(e).__name__}: {e}", e)
+            bad = [s for s in self.ids if got[s] != goal[s]]
+            if bad:
+                s = bad[0]
+                self._goal_rollback(bus, f"servo {s} goal reads back {got[s]} after writing {goal[s]}", None)
         self.last_goal = dict(goal)
 
     def _goal_rollback(self, bus: FeetechBus, why: str, cause: BaseException | None) -> None:

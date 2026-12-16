@@ -4,7 +4,9 @@ The real adapter binds the bus by the USB adapter's serial number, reads joints 
 0..1) through a calibration, and writes goal positions with a read-back every step (``rplat.adapters.robot._feetech``).
 It is real: it never states ``FAKE``, so System 0 asks a start token from a person at the station (ADR 0005), and
 conformance never moves it. ``so101_fakebus`` runs the same code over ``FakeFeetechBus``: it states ``FAKE`` and
-takes only the fake bus, so nothing it does can reach a serial port.
+takes only the fake bus, so nothing it does can reach a serial port. Whether it still runs on that fake bus is asked
+again every time anyone asks if it is a fake (``rplat.slots.is_fake`` with the device, ``fake_bus_problem``): a bus,
+an opener or a class swapped after it was built is refused by name, never read as a fake.
 
 Connect and disconnect write nothing (the LeRobot SO-101 default turns torque off on disconnect; this does not):
 an arm left by a crash keeps holding its pose. Torque goes on and off only through ``set_torque`` (System 0), each
@@ -26,7 +28,7 @@ from rplat.adapters.robot._feetech import (
     SerialTransport,
     parse_calibration,
 )
-from rplat.slots import ArmProfile, EquipmentProfile, JointSpec, Observation, Robot, register
+from rplat.slots import ArmProfile, EquipmentProfile, JointSpec, Observation, Robot, fake_backend, register
 
 #: a cautious default control rate until the bench measures the bus (F04 found no round-trip figure)
 DEFAULT_RATE_HZ = 30.0
@@ -115,6 +117,7 @@ class SO101Robot(Robot):
 
 
 @register("robot", "so101_fakebus")
+@fake_backend(lambda dev: fake_bus_problem(dev, "_arm", _FAKE_OPENER))
 class SO101FakeBus(SO101Robot):
     """The SO-101 adapter over the in-memory Feetech bus. Tests and sim proofs only: it takes nothing but a
     ``FakeFeetechBus``, so it cannot open a port. Servos start with torque on, at 2048 ticks."""
@@ -133,3 +136,28 @@ class SO101FakeBus(SO101Robot):
 
     def _open_bus(self, on_event: Callable[[dict[str, Any]], None]) -> FeetechBus:
         return FeetechBus(self.fake_bus.reopen(), timeout_s=self.timeout_s, on_event=on_event)
+
+
+def fake_bus_problem(dev: Any, arm_attr: str, opener: Callable[..., Any]) -> str:
+    """"" when the SO-101 fake-bus adapter ``dev`` runs on its ``FakeFeetechBus`` right now, else why not: its
+    ``fake_bus`` is exactly a ``FakeFeetechBus``, its arm (``arm_attr``) is a ``FeetechArm`` that opens the bus
+    with ``opener`` (the fake class's own, bound to ``dev``), and a connected arm talks to that same fake bus.
+    Reads the instance's own attributes, never through a property or a class lookup."""
+    d = getattr(dev, "__dict__", {})
+    bus = d.get("fake_bus")
+    if type(bus) is not FakeFeetechBus:
+        return f"its bus is {type(bus).__name__}, not a FakeFeetechBus"
+    arm = d.get(arm_attr)
+    if type(arm) is not FeetechArm:
+        return f"its arm is {type(arm).__name__}, not a FeetechArm"
+    a = arm.__dict__
+    opens = a.get("_open_bus")
+    if getattr(opens, "__func__", None) is not opener or getattr(opens, "__self__", None) is not dev:
+        return "its arm opens its bus with something other than the fake bus opener"
+    live = a.get("bus")
+    if live is not None and (type(live) is not FeetechBus or live.__dict__.get("t") is not bus):
+        return "its arm is connected to something other than its fake bus"
+    return ""
+
+
+_FAKE_OPENER = SO101FakeBus.__dict__["_open_bus"]  # captured at import: a patched class method is not the opener

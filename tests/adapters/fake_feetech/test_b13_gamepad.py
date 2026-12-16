@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from rplat.adapters.teleop.gamepad import FakeGamepad, GamepadTeleop, ScriptedPad
+from rplat.adapters.teleop.gamepad import FAKE_LIMITS, FakeGamepad, GamepadTeleop, PadState, ScriptedPad
 
 
 class Clock:
@@ -104,6 +104,107 @@ def test_a_gamepad_without_a_working_deadman_cannot_be_built(kw, word):
 def test_the_real_pad_is_named_by_guid_never_by_index():
     with pytest.raises(ValueError, match="GUID"):
         GamepadTeleop()
-    g = GamepadTeleop("030000005e0400008e02000014010000")
+    g = GamepadTeleop("030000005e0400008e02000014010000", limits=FAKE_LIMITS)
     with pytest.raises(RuntimeError, match="pygame"):
         g.connect()  # nothing installed here: refused by name, nothing opened
+
+
+# ---- B13 round 1: the target stays inside the joint limits, and a pad that cannot say it is live is judged by
+# whether its state changes
+
+
+NARROW = {**FAKE_LIMITS, "shoulder_pan": (-0.2, 0.2)}
+
+
+def test_the_target_stops_at_the_joint_limit():
+    c = Clock()
+    p = ScriptedPad(c)
+    g = FakeGamepad(p, clock_ns=c, speed=1.0, limits=NARROW)
+    g.connect()
+    g.begin([0.0] * 6)
+    p.buttons["rb"] = True
+    p.axes["left_x"] = 1.0
+    assert drive(c, g, n=10).values[0] == 0.2  # 1 s at 1 rad/s, stopped at the limit
+    p.axes["left_x"] = -1.0
+    assert drive(c, g, n=10).values[0] == -0.2
+
+
+def test_a_take_that_begins_outside_the_joint_limits_is_refused():
+    g = FakeGamepad(limits=NARROW)
+    g.connect()
+    with pytest.raises(ValueError, match=r"outside the joint limits at \['shoulder_pan'\]"):
+        g.begin([0.3, 0, 0, 0, 0, 0.1])
+
+
+@pytest.mark.parametrize("limits,word", [
+    (None, "needs the arm's joint limits"),
+    ({"shoulder_pan": (-1, 1)}, "the arm has"),
+    ({**FAKE_LIMITS, "elbow_flex": (1.0, -1.0)}, "lo below hi"),
+    ({**FAKE_LIMITS, "elbow_flex": (float("nan"), 1.0)}, "two finite numbers"),
+    ({**FAKE_LIMITS, "elbow_flex": (False, 1.0)}, "two finite numbers"),
+])
+def test_a_real_gamepad_without_good_joint_limits_cannot_be_built(limits, word):
+    with pytest.raises(ValueError, match=word):
+        GamepadTeleop("030000005e0400008e02000014010000", limits=limits)
+
+
+class QuietSource:
+    """A source that cannot report freshness (as SDL): every state carries the time it was read."""
+
+    def __init__(self, clock):
+        self.clock, self.x = clock, 1.0
+
+    def __call__(self):
+        return PadState(self.clock(), {"left_x": self.x, "left_y": 0.0, "right_x": 0.0, "right_y": 0.0,
+                                       "dpad_x": 0.0, "dpad_y": 0.0}, {"rb": True})
+
+
+def quiet_pad():
+    c = Clock()
+    src = QuietSource(c)
+    g = GamepadTeleop(source=src, clock_ns=c, speed=1.0, max_age_s=0.1, limits=FAKE_LIMITS)
+    g.connect()
+    g.begin([0.0] * 6)
+    return c, src, g
+
+
+def test_a_pad_that_cannot_report_freshness_is_released_once_its_state_stops_changing():
+    c, src, g = quiet_pad()
+    assert drive(c, g, s=0.05, n=3).engaged is True  # first seen, then 0.1 s unchanged: inside the timeout
+    r = drive(c, g, s=0.05, n=1)
+    assert r.engaged is False and math.isclose(r.values[0], 0.15, abs_tol=1e-6)
+    assert drive(c, g, s=0.5, n=4).values[0] == r.values[0]  # stays released while nothing changes
+    src.x = 0.9  # any change: live again
+    assert drive(c, g, s=0.05, n=1).engaged is True
+
+
+def test_a_pad_that_reports_freshness_keeps_a_steady_hold():
+    c = Clock()
+    p = ScriptedPad(c)
+    g = FakeGamepad(p, clock_ns=c, speed=0.1)
+    g.connect()
+    g.begin([0.0] * 6)
+    p.buttons["rb"] = True
+    p.axes["left_x"] = 1.0
+    r = drive(c, g, s=0.05, n=40)  # 2 s of the same state: ScriptedPad stamps when it reported
+    assert r.engaged is True and math.isclose(r.values[0], 0.2, abs_tol=1e-6)
+
+
+def test_the_real_sdl_pad_that_stopped_reporting_counts_as_released(monkeypatch):
+    """The Opus probe: SDL kept the last state (button held, stick pushed) of a pad that went quiet, and the arm
+    kept moving at full speed."""
+    import sys
+    import types
+
+    js = types.SimpleNamespace(get_guid=lambda: "GUID-1", init=lambda: None, quit=lambda: None,
+                               get_axis=lambda n: 1.0 if n == 0 else 0.0, get_hat=lambda n: (0, 0),
+                               get_button=lambda n: 1 if n == 5 else 0)
+    monkeypatch.setitem(sys.modules, "pygame", types.SimpleNamespace(
+        joystick=types.SimpleNamespace(init=lambda: None, get_count=lambda: 1, Joystick=lambda i: js),
+        event=types.SimpleNamespace(pump=lambda: None)))
+    c = Clock()
+    g = GamepadTeleop("GUID-1", clock_ns=c, speed=0.5, max_age_s=0.1, limits=FAKE_LIMITS)
+    g.connect()
+    g.begin([0.0] * 6)
+    r = drive(c, g, s=0.01, n=100)
+    assert r.engaged is False and r.values[0] <= 0.5 * 0.11

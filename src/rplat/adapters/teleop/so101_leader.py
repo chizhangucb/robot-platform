@@ -11,7 +11,8 @@ reading is engaged unless a ``pedal`` (a callable returning a bool, such as a fo
 that returns anything but a bool is refused. Handback without a pedal comes from the console.
 
 The real adapter never states ``FAKE`` (System 0 then needs a start token, ADR 0005). ``so101_leader_fakebus``
-states it and runs only on ``FakeFeetechBus``.
+states it and runs only on ``FakeFeetechBus``, asked again whenever anyone asks if it is a fake
+(``rplat.adapters.robot.so101.fake_bus_problem``).
 """
 from __future__ import annotations
 
@@ -29,8 +30,9 @@ from rplat.adapters.robot._feetech import (
     SerialTransport,
     parse_calibration,
 )
+from rplat.adapters.robot.so101 import fake_bus_problem
 from rplat.adapters.teleop._path import Stamper
-from rplat.slots import Teleop, TeleopReading, register
+from rplat.slots import Teleop, TeleopReading, fake_backend, register
 
 
 @register("teleop", "so101_leader")
@@ -101,6 +103,7 @@ class SO101Leader(Teleop):
 
 
 @register("teleop", "so101_leader_fakebus")
+@fake_backend(lambda dev: fake_bus_problem(dev, "_leader", _FAKE_OPENER))
 class SO101LeaderFakeBus(SO101Leader):
     """The SO-101 leader adapter over the in-memory Feetech bus. Tests and sim proofs only; torque starts off."""
 
@@ -118,3 +121,6 @@ class SO101LeaderFakeBus(SO101Leader):
 
     def _open_bus(self, on_event: Callable[[dict[str, Any]], None]) -> FeetechBus:
         return FeetechBus(self.fake_bus.reopen(), timeout_s=self.timeout_s, on_event=on_event)
+
+
+_FAKE_OPENER = SO101LeaderFakeBus.__dict__["_open_bus"]  # captured at import: a patched class method is not it

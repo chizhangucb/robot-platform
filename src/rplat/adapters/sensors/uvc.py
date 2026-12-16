@@ -8,7 +8,8 @@ when the adapter is built. Two roles may not share a camera.
 Every frame is checked against its modality (shape, uint8) and every capture time must not go back; anything else
 raises, naming the camera. A backend lists cameras and opens one by unique id:
 
-- ``V4L2Backend`` (Linux): ids are the names under ``/dev/v4l/by-id``; it opens the device path that link points to.
+- ``V4L2Backend`` (Linux): ids are the names under ``/dev/v4l/by-id``; it opens the device path that link points to,
+  only when that path is a V4L2 device node, ``/dev/videoN`` (a link that resolves anywhere else is refused).
 - macOS (AVFoundation): not built. OpenCV opens AVFoundation cameras by index only, and mapping a unique id to that
   index needs an AVFoundation listing (pyobjc). Opening on macOS raises, naming this; see the B13 PR body.
 """
@@ -24,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from rplat.slots import ModalitySpec, SensorSample, Sensors, register
+from rplat.slots import ModalitySpec, SensorSample, Sensors, fake_backend, register
 
 _INDEX_LIKE = re.compile(r"^(\d+|/dev/video\d+|video\d+)$")
 
@@ -60,9 +61,12 @@ class V4L2Backend:
     def open(self, unique_id: str, rows: int, cols: int, fps: float) -> CameraHandle:
         if unique_id not in {c.unique_id for c in self.cameras()}:
             raise ValueError(f"{unique_id!r} is not a camera listed under {self.BY_ID} (bind by unique id)")
+        dev = os.path.realpath(self.BY_ID / unique_id)
+        if not _V4L2_NODE.match(dev) or not _is_char_device(dev):
+            raise ValueError(f"{unique_id!r} links to {dev!r}, not a V4L2 device node (/dev/videoN): refused, "
+                             "nothing opened")
         import cv2
 
-        dev = os.path.realpath(self.BY_ID / unique_id)
         cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
         if not cap.isOpened():
             raise RuntimeError(f"camera {unique_id!r} ({dev}) did not open")
@@ -70,6 +74,19 @@ class V4L2Backend:
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, rows)
         cap.set(cv2.CAP_PROP_FPS, fps)
         return _CvHandle(cap, cv2, unique_id)
+
+
+#: where a by-id link must land: a V4L2 camera's character device node
+_V4L2_NODE = re.compile(r"^/dev/video[0-9]+$")
+
+
+def _is_char_device(path: str) -> bool:
+    import stat
+
+    try:
+        return stat.S_ISCHR(os.stat(path).st_mode)
+    except OSError:
+        return False
 
 
 class _CvHandle:
@@ -115,9 +132,9 @@ def _cams(cameras: Mapping[str, Mapping[str, Any]]) -> tuple[_Cam, ...]:
         uid = c["unique_id"]
         if not isinstance(uid, str) or not uid.strip():
             raise ValueError(f"camera {role!r}: unique_id must be the device's unique id string, got {uid!r}")
-        if any(ch in uid for ch in "/\\") or uid.startswith("."):
+        if any(ch in uid for ch in "/\\~\0") or uid.startswith("."):
             raise ValueError(f"camera {role!r}: {uid!r} is a path, not a unique id (a unique id is one name, with no "
-                             "slash and no leading dot)")
+                             "slash, tilde or NUL and no leading dot)")
         if _INDEX_LIKE.match(uid.strip()):
             raise ValueError(f"camera {role!r}: {uid!r} is an OS index or device node, not a unique id (bind by "
                              "unique id, never by index)")
@@ -234,8 +251,10 @@ class _FakeHandle:
 
 
 @register("sensors", "uvc_fake")
+@fake_backend(lambda dev: _fake_cameras_problem(dev))
 class FakeUVCCameras(UVCCameras):
-    """The UVC adapter on ``FakeUVCBackend``: two 48x64 cameras. Tests only."""
+    """The UVC adapter on ``FakeUVCBackend``: two 48x64 cameras. Tests only: it takes nothing but a
+    ``FakeUVCBackend``, asked again whenever anyone asks if it is a fake."""
 
     FAKE = True  # stated here: FAKE is never inherited, and the real class above never states it
     REQUIRES = ()
@@ -243,9 +262,27 @@ class FakeUVCCameras(UVCCameras):
 
     def __init__(self, cameras: Mapping[str, Mapping[str, Any]] | None = None, *,
                  backend: FakeUVCBackend | None = None):
-        self.fake_backend = backend or FakeUVCBackend()
+        backend = FakeUVCBackend() if backend is None else backend
+        if type(backend) is not FakeUVCBackend:
+            raise TypeError("uvc_fake runs only on a FakeUVCBackend")
+        self.fake_backend = backend
         cams = cameras or {
             "cam_top": {"unique_id": "usb-FAKE_Cam_A-video-index0", "size": [48, 64], "fps": 30.0},
             "cam_wrist": {"unique_id": "usb-FAKE_Cam_B-video-index0", "size": [48, 64], "fps": 30.0},
         }
         super().__init__(cams, backend=self.fake_backend)
+
+
+def _fake_cameras_problem(dev: Any) -> str:
+    """"" when ``uvc_fake`` lists and opens through its ``FakeUVCBackend`` right now, and every open camera is one of
+    that backend's, else why not."""
+    d = getattr(dev, "__dict__", {})
+    b = d.get("fake_backend")
+    if type(b) is not FakeUVCBackend:
+        return f"its backend is {type(b).__name__}, not a FakeUVCBackend"
+    if d.get("_backend") is not b:
+        return "it opens cameras through something other than its FakeUVCBackend"
+    handles = d.get("_open")
+    if not isinstance(handles, dict) or any(type(h) is not _FakeHandle or h.b is not b for h in handles.values()):
+        return "it holds a camera that its FakeUVCBackend did not open"
+    return ""
