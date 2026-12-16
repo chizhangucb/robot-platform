@@ -1,0 +1,40 @@
+{# the rescue screens' own look: big tap targets for a person with their hands full, one column on a phone #}
+<style>
+[hidden] { display: none !important; }  /* a pill sets display, which would show a hidden one */
+.rs-bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; font-size: 0.9rem; }
+.rs-bar .live { color: var(--muted); }
+.rs-card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+.rs-card.waiting { border-color: #fda29b; box-shadow: inset 4px 0 0 #f04438; }
+.rs-card.claimed { border-color: #fedf89; box-shadow: inset 4px 0 0 #f79009; }
+.rs-card.yours { border-color: #a4bcfd; box-shadow: inset 4px 0 0 var(--accent); }
+.rs-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.rs-name { font-size: 1.2rem; font-weight: 700; }
+.rs-state { font-size: 1.05rem; font-weight: 650; margin: 8px 0 2px; }
+.rs-state.policy { color: var(--good); }
+.rs-state.person { color: var(--accent); }
+.rs-state.moving { color: var(--warn); }
+.rs-state.off { color: var(--muted); }
+.rs-why { color: var(--text); margin: 4px 0; overflow-wrap: anywhere; }
+.rs-meta { color: var(--muted); font-size: 0.85rem; display: flex; gap: 4px 12px; flex-wrap: wrap; }
+.rs-acts { display: grid; gap: 10px; margin-top: 12px; }
+.rs-acts form { margin: 0; }
+.rs-btn { display: block; width: 100%; min-height: 56px; font: inherit; font-size: 1.1rem; font-weight: 700;
+          border: 0; border-radius: 12px; padding: 12px 16px; cursor: pointer; text-align: center; color: #fff;
+          background: var(--accent); }
+.rs-btn:hover { filter: brightness(1.06); text-decoration: none; }
+.rs-btn.claim { background: #d92d20; }
+.rs-btn.take { background: var(--accent); }
+.rs-btn.back { background: var(--good); }
+.rs-btn.quiet { background: #fff; color: var(--text); border: 1px solid #d0d5dd; font-weight: 600; min-height: 48px; }
+.rs-btn:disabled { opacity: 0.5; cursor: default; }
+a.rs-btn { line-height: 32px; }
+.rs-labels { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0 12px; }
+.rs-labels label { display: flex; align-items: center; gap: 8px; min-height: 52px; padding: 8px 12px; margin: 0;
+                   border: 1px solid #d0d5dd; border-radius: 12px; font-size: 1rem; color: var(--text); cursor: pointer; }
+.rs-labels input { width: 22px; height: 22px; flex: none; }
+.rs-labels label:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.rs-hist { list-style: none; margin: 0; padding: 0; }
+.rs-hist li { padding: 8px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.rs-hist li:last-child { border-bottom: 0; }
+@media (min-width: 760px) { .rs-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; } .rs-grid .rs-card { margin: 0; } }
+</style>

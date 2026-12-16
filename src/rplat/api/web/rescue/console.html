@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Rescue{% endblock %}
+{% block body %}
+{% include "rescue/_style.html" %}
+<div class="head"><div>
+  <div class="crumbs">{{ ws.name }}</div>
+  <h1>Rescue</h1>
+</div><a href="{{ prefix }}/workspaces/{{ ws.id }}/failures">Failures</a></div>
+{% if error %}<div class="note bad">{{ error }}</div>{% endif %}
+<div id="live" data-src="{{ prefix }}/workspaces/{{ ws.id }}/rescue?part=board" data-every="{{ live_ms }}">
+{% include "rescue/_board.html" %}
+</div>
+{% include "rescue/_live.html" %}
+<div class="card">
+  <h2>Last closed</h2>
+  {% if view.closed %}
+  <ul class="rs-hist">{% for h in view.closed %}
+    <li><a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ h.station_id }}/rescue">{{ h.station }}</a> {{ h.rung | replace("_", " ") }}, resolved {{ h.resolved_ns | clock }} by <span class="mono">{{ h.resolved_by | short }}</span>: {{ h.how }}</li>
+  {% endfor %}</ul>
+  {% else %}<p class="empty">Nothing resolved yet.</p>{% endif %}
+</div>
+{% endblock %}

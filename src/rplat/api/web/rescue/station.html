@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Rescue {{ c.station }}{% endblock %}
+{% block body %}
+{% include "rescue/_style.html" %}
+<div class="head"><div>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/rescue">Rescue</a> / {{ c.station }}</div>
+  <h1>{{ c.station }}</h1>
+</div><a href="{{ prefix }}/workspaces/{{ ws.id }}/failures?station_id={{ c.station_id }}">Failures here</a></div>
+{% if done %}<div class="note good">{{ done }}</div>{% endif %}
+{% if error %}<div class="note bad">{{ error }}</div>{% endif %}
+
+<div id="live" data-src="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ c.station_id }}/rescue?part=panel" data-every="{{ live_ms }}">
+{% include "rescue/_panel.html" %}
+</div>
+{% include "rescue/_live.html" %}
+
+{% if c.request and c.can.resolve %}
+<div class="rs-card">
+  <h2>Label and resolve</h2>
+  <p class="small muted">What went wrong, as you saw it: pick one. Resolving closes request <span class="mono">{{ c.request.request_id | short }}</span> and gives the arm back if you still have it.</p>
+  <form method="post" action="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ c.station_id }}/rescue/resolve">
+    <input type="hidden" name="request_id" value="{{ c.request.request_id }}">
+    <div class="rs-labels">
+      {% for l in labels %}<label><input type="radio" name="label" value="{{ l }}" required>{{ l | replace("_", " ") }}</label>{% endfor %}
+    </div>
+    <div class="field"><label for="note">Note (optional)</label><input id="note" name="note" maxlength="200" placeholder="what you did"></div>
+    <div class="rs-acts"><button class="rs-btn back" type="submit">Resolve</button></div>
+  </form>
+</div>
+{% endif %}
+
+<div class="card">
+  <h2>Closed here</h2>
+  {% if c.history %}
+  <ul class="rs-hist">{% for h in c.history %}
+    <li>{{ h.rung | replace("_", " ") }}: {{ h.cause }}<br><span class="small muted">resolved {{ h.resolved_ns | clock }} by <span class="mono">{{ h.resolved_by | short }}</span>: {{ h.how }}</span></li>
+  {% endfor %}</ul>
+  {% else %}<p class="empty">Nothing resolved here yet.</p>{% endif %}
+</div>
+{% endblock %}

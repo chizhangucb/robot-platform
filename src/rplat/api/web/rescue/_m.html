@@ -1,0 +1,25 @@
+{# pieces the rescue screens share. Import with context: the forms need ws and prefix. #}
+{% macro state(c) -%}
+{% set s = c.report.state if c.report else None %}
+{% set names = {"autonomous": ("The policy drives", "policy"), "sync": ("Syncing the leader to the arm", "moving"),
+                "cued": ("Leader matched, releasing it", "moving"), "blend_in": ("Blending over to the person", "moving"),
+                "takeover_start": ("A person has the arm", "person"), "correcting": ("A person has the arm", "person"),
+                "handback": ("Handing the arm back", "moving"), "wait_policy": ("Waiting for the policy", "moving"),
+                "blend_out": ("Blending back to the policy", "moving"), "starting": ("Run starting", "off"),
+                "ended": ("Run ended", "off")} %}
+{% if s is none %}<div class="rs-state off">No run is reporting</div>
+{% else %}{% set n = names.get(s, (s | replace("_", " "), "off")) %}
+<div class="rs-state {{ n[1] }}">{% if c.yours and n[1] == "person" %}You have the arm{% else %}{{ n[0] }}{% endif %}</div>
+{% endif %}
+{%- endmacro %}
+
+{% macro actions(c) -%}
+{% set base = prefix ~ "/workspaces/" ~ ws.id ~ "/stations/" ~ c.station_id ~ "/rescue" %}
+{% set rid = c.request.request_id if c.request else "" %}
+<div class="rs-acts">
+  {% if c.can.claim %}<form method="post" action="{{ base }}/claim"><input type="hidden" name="request_id" value="{{ rid }}"><button class="rs-btn claim" type="submit">Claim {{ c.station }}</button></form>{% endif %}
+  {% if c.can.takeover %}<form method="post" action="{{ base }}/takeover"><input type="hidden" name="request_id" value="{{ rid }}"><button class="rs-btn take" type="submit">Take over</button></form>{% endif %}
+  {% if c.can.handback %}<form method="post" action="{{ base }}/handback"><input type="hidden" name="request_id" value="{{ rid }}"><button class="rs-btn back" type="submit">Hand back</button></form>{% endif %}
+  {% if c.can.release %}<form method="post" action="{{ base }}/release"><input type="hidden" name="request_id" value="{{ rid }}"><button class="rs-btn quiet" type="submit">Give the claim back</button></form>{% endif %}
+</div>
+{%- endmacro %}
