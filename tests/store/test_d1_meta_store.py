@@ -83,7 +83,7 @@ def test_two_first_opens_of_a_new_database_both_succeed(opener):
 
 
 def _no_scan(monkeypatch):
-    def refuse(self):
+    def refuse(*_a):
         raise AssertionError("the open read every event body to rebuild fences again")
 
     monkeypatch.setattr(_sql.SQLRecords, "_fence_bodies", refuse)

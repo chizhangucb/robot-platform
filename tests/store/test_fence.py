@@ -199,35 +199,78 @@ def test_upgrade_of_a_mid_delete_store_fences_and_is_idempotent(tmp_path):
     again.put(Event(workspace_id=WS, type="new_consumer", data={"session": other}))  # not fenced
 
 
-def test_a_backfill_never_puts_back_a_fence_cancelled_meanwhile(tmp_path):
+def _during_the_scan(store, write):
+    """Run ``write`` from another thread while ``store``'s backfill scans, and report whether it had to wait for
+    the backfill's transaction (it is still running a second later)."""
+    import threading
+
+    real = store._db._fence_bodies
+    seen: dict = {}
+
+    def scan(s):
+        t = threading.Thread(target=lambda: seen.setdefault("out", _try(write)))
+        t.start()
+        t.join(timeout=1.0)
+        seen["waited"], seen["thread"] = t.is_alive(), t
+        return real(s)
+
+    store._db._fence_bodies = scan
+    return seen
+
+
+def _try(fn):
+    try:
+        return fn()
+    except Exception as e:  # noqa: BLE001 - the test inspects what it was
+        return e
+
+
+def test_a_backfill_never_puts_back_a_fence_cancelled_meanwhile(two):
     """Grok round 3: the backfill read the fence events, then inserted their rows in a later transaction, so a
-    cancel landing between the two was undone (the session stayed fenced for good). The rows are checked again
-    against each event, under the write lock, in the transaction that inserts them."""
-    from sqlalchemy import func, select
+    cancel landing between the two was undone (the session stayed fenced for good). The scan now runs inside the
+    backfill's own locked transaction: a cancel sent during it waits, then lands after, and the lift is real."""
+    from sqlalchemy import delete, func, select
 
-    from rplat.adapters.meta._sql import Fence
+    from rplat.adapters.meta._sql import Fence, Upgrade
 
-    from sqlalchemy import delete
-
-    from rplat.adapters.meta._sql import Upgrade
-
-    store = SQLiteStore(str(tmp_path / "m.sqlite"))
-    ev = fence(store)
-    db = store._db
-    with store.engine.begin() as c:  # a database whose backfill has not run yet (CHI-999: it runs once)
+    a, b = two
+    ev = fence(a)
+    with a.engine.begin() as c:  # a database whose backfill has not run yet (CHI-999: it runs once)
         c.execute(delete(Upgrade))
-    real = db._fence_bodies
-
-    def cancel_meanwhile():
-        bodies = real()
-        store.update(Event, ev.id, type="raw_session_delete_cancelled")
-        return bodies
-
-    db._fence_bodies = cancel_meanwhile
-    db._backfill_fences()
-    with store.engine.connect() as c:
+    seen = _during_the_scan(a, lambda: b.update(Event, ev.id, type="raw_session_delete_cancelled"))
+    a._db._backfill_fences()
+    seen["thread"].join(60)
+    assert seen["waited"], "the cancel did not wait for the backfill's transaction"
+    assert isinstance(seen["out"], Event), seen["out"]
+    with a.engine.connect() as c:
         assert c.execute(select(func.count()).select_from(Fence)).scalar() == 0
-    store.put(dependents()["trial"])  # the lift is real
+    b.put(dependents()["trial"])  # the lift is real
+
+
+def test_an_event_written_during_the_backfill_scan_waits_for_it(two):
+    """Grok, D1 self-check: the scan ran before the backfill's transaction, so an event written in between by a
+    build from before the fences table (no fence rows of its own) was never fenced, and the mark then stopped every
+    later scan. Now such a write waits until the scan, the rows and the mark have committed together."""
+    from sqlalchemy import delete, insert
+
+    from rplat.adapters.meta._sql import Row, Upgrade
+
+    a, b = two
+    with a.engine.begin() as c:
+        c.execute(delete(Upgrade))
+    late = Event(workspace_id=WS, type="raw_session_deleted", session_id=SES, data={"fenced": [SES, EP]})
+
+    def old_build_write():
+        with b.engine.begin() as c:  # as an rplat from before the fences table wrote it: the row alone
+            c.execute(insert(Row).values(kind="event", id=late.id, created_at=late.created_at, workspace_id=WS,
+                                         session_id=SES, body=late.model_dump_json(), version=1))
+        return "written"
+
+    seen = _during_the_scan(a, old_build_write)
+    a._db._backfill_fences()
+    seen["thread"].join(60)
+    assert seen["waited"], "a write landed inside the backfill's scan"
+    assert seen["out"] == "written"
 
 
 # ---------------------------------------------------------------- CHI-985: the fence lock across two connections

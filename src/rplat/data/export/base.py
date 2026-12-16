@@ -39,7 +39,8 @@ Rules, all fail closed:
   the export start then exports or is refused (``ExportRefused.retractions``).
 - Once the read after the export became visible passes, an ``export_checked`` event says so. An export event with
   none (the process was killed between the rename and that read) is read again by ``rplat retention run --apply``
-  (``recheck_exports``): retracted if it may not stand now, else recorded as checked (CHI-999).
+  (``recheck_exports``) as that read would have: retracted if it may not stand now or its bound permission
+  snapshot changed, else recorded as checked (CHI-999).
 - The meta store refuses the export event if retention is deleting a session it names (a fence, see
   ``rplat.store.integrity``): refused, nothing visible.
 - The action is the **applied** action (ADR 0008), read through the view. A step with no applied action refuses
@@ -541,14 +542,18 @@ def settle(ds: Datasets, data: ExportData, bound: Sequence[dict[str, Any]] | Non
     ds.refresh()
     reasons, decisions = _settle_problems(ds, data.revision, data.fmt, data.source_episodes)
     if bound is not None:
-        was = {d["episode_id"]: d["chain"] for d in bound}
-        for d in decisions:
-            if d["allowed"] and was.get(d["episode_id"]) != d["chain"]:
-                reasons.append(f"{_who(ds, d['episode_id'])}: its permissions changed while the export was made "
-                               f"(bound {was.get(d['episode_id'])}, now {d['chain']})")
+        reasons += _bound_changes(ds, decisions, bound)
     if reasons:
         raise ExportRefused(list(dict.fromkeys(reasons)))
     return decisions
+
+
+def _bound_changes(ds: Datasets, decisions: Sequence[dict[str, Any]], bound: Sequence[dict[str, Any]]) -> list[str]:
+    """Each allowed episode whose permission chain differs from the one the manifest bound."""
+    was = {d.get("episode_id"): d.get("chain") for d in bound if isinstance(d, dict)}
+    return [f"{_who(ds, d['episode_id'])}: its permissions changed while the export was made "
+            f"(bound {was.get(d['episode_id'])}, now {d['chain']})"
+            for d in decisions if d["allowed"] and was.get(d["episode_id"]) != d["chain"]]
 
 
 def _settle_problems(ds: Datasets, revision: DatasetRevision, fmt: str,
@@ -921,9 +926,18 @@ def _readable_as(ev: Event) -> tuple[Path | None, str]:
     return (path, "") if holder == ev.id else (None, "")
 
 
-def _recheck_problems(ds: Datasets, ev: Event) -> list[str]:
-    """Why ``ev``'s export may not stand now (empty: it may). Anything it cannot read is a reason (fail closed)."""
+def _recheck_problems(ds: Datasets, ev: Event, path: Path) -> list[str]:
+    """Why ``ev``'s export at ``path`` may not stand now (empty: it may): the read its export process never made,
+    ``settle`` with the snapshot its manifest binds, so any permission change voids it, narrowing or not (the
+    manifest would no longer say what the permissions are). Anything it cannot read is a reason (fail closed)."""
     from rplat.schema import DatasetRevision
+
+    try:
+        bound = json.loads((path / MANIFEST).read_text(encoding="utf-8")).get("allowed_exports_decision")
+    except (OSError, ValueError, AttributeError):
+        bound = None
+    if not isinstance(bound, list) or not bound:
+        return [f"export {ev.id}: its manifest binds no permission snapshot, so it cannot be re-checked"]
 
     fmt, eps, rid = ev.data.get("format"), ev.data.get("episode_ids"), ev.data.get("revision_id")
     if (not isinstance(fmt, str) or not isinstance(eps, (list, tuple)) or not eps
@@ -934,14 +948,16 @@ def _recheck_problems(ds: Datasets, ev: Event) -> list[str]:
         return [f"export {ev.id}: its revision {rid} is in no store, so its permissions cannot be re-checked"]
     if rev.digest != ev.data.get("revision_digest"):
         return [f"export {ev.id}: revision {rid} no longer has the digest the export was made from"]
-    return _settle_problems(ds, rev, fmt, eps)[0]
+    reasons, decisions = _settle_problems(ds, rev, fmt, eps)
+    return reasons + _bound_changes(ds, decisions, bound)
 
 
 def recheck_exports(ds: Datasets, *, apply: bool) -> list[dict[str, Any]]:
     """CHI-999: read again the permissions of every published export whose check after it became visible never
     finished (the export process was killed between the rename and that check, so a permission narrowed in that
     instant went unseen). Run by ``retention run``. With ``apply``, an export that may not stand now is retracted
-    (as ``run_export`` would have), one that may is recorded as checked; a dry run only lists them. Each is
+    (as ``run_export`` would have: any change to the permission snapshot its manifest binds voids it), one that
+    may is recorded as checked; a dry run only lists them. Each is
     reported: ``rechecked``, ``retracted``, ``unfinished``, ``still readable`` (the retraction's rename failed),
     ``unchecked`` (whether its directory is this export cannot be told) or ``pending (not re-checked ...)``."""
     out: list[dict[str, Any]] = []
@@ -958,7 +974,7 @@ def recheck_exports(ds: Datasets, *, apply: bool) -> list[dict[str, Any]]:
             out.append({"export_id": ev.id, "path": str(path), "detail": "",
                         "state": "pending (not re-checked since it became visible)"})
             continue
-        problems = _recheck_problems(ds, ev)
+        problems = _recheck_problems(ds, ev, path)
         if not problems:
             ds.meta.put(Event(workspace_id=ev.workspace_id, type=CHECKED_EVENT,
                               data={"export_id": ev.id, "path": str(path), "how": "retention re-check"}))
