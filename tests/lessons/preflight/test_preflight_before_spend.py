@@ -30,7 +30,8 @@ def by_name(pf):
 def test_preflight_names_every_check_and_shows_the_cost(trained):
     pf = preflight(trained.platform, cfg(), trained.revised.revision.id, workspace_id=WS)
     assert pf.ok, pf.problems
-    assert list(by_name(pf)) == ["recipe", "revision", "stats", "audit", "model", "access", "compute", "estimate"]
+    assert list(by_name(pf)) == ["recipe", "revision", "stats", "audit", "model", "base", "access",
+                                 "compute", "estimate"]
     assert pf.estimate.amount == 0 and pf.estimate.basis == LOCAL_BASIS  # labelled with how it was made
     assert "no remote model, dataset or token" in by_name(pf)["access"].detail
     assert "0.00 USD" in pf.text().replace("estimate 0.00 USD", "0.00 USD")

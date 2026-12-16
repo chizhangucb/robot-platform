@@ -56,6 +56,9 @@ from typing import Any
 STEPS = ("baseline", "collect", "gate", "revise", "train", "compare", "advise", "promote")
 STEP_EVENT = "round_step"
 STOP_EVENT = "round_stopped"
+#: marks a trial plan (so every comparison on it) as a result set beside an upper rung's result: written when the plan
+#: is frozen, before any trial runs. Such a comparison never decides or backs a promotion (``beside_mark``)
+BESIDE_EVENT = "round_beside_comparison"
 REVISION_STEPS = ({"step": "integrity"}, {"step": "trim_idle"}, {"step": "curate"}, {"step": "stats"})
 LATENCY_CALLS = 1000
 DEFAULT_PAIRS = 30
@@ -125,6 +128,7 @@ class RoundReport:
     scripted_session_id: str | None = None  # upper rungs: the scripted baseline on the same initial conditions
     beside_plan_id: str | None = None
     beside_comparison_id: str | None = None  # upper rungs: the simpler rung (baseline) against the candidate
+    beside_error: str | None = None  # upper rungs: why a beside result is missing (informational, never a stop)
     recorded: bool = True  # False when the round's end (stopped, or promoted then cut short) could not be written
     record_error: str | None = None
     numbers: list[Number] = field(default_factory=list)
@@ -141,7 +145,7 @@ class RoundReport:
                 "baseline_id", "baseline_promotion_id", "session_id", "revision_id", "checkpoint_id", "plan_id",
                 "comparison_id", "decision", "exploratory", "exploratory_reasons", "verdict", "verdict_reasons",
                 "promotion_id", "gate_refused", "simpler_checkpoint_id", "scripted_session_id", "beside_plan_id",
-                "beside_comparison_id", "recorded", "record_error", "timings")
+                "beside_comparison_id", "beside_error", "recorded", "record_error", "timings")
         return {k: getattr(self, k) for k in keys} | {"numbers": [n.to_dict() for n in self.numbers]}
 
     def render(self) -> str:
@@ -188,6 +192,9 @@ class RoundReport:
                          f"difference {num('beside.simpler.difference', '{:+.3f}')} "
                          f"[{num('beside.simpler.ci_low', '{:+.3f}')}, {num('beside.simpler.ci_high', '{:+.3f}')}]  "
                          f"{self.beside_comparison_id}")
+        if self.beside_error:
+            lines.append(f"  beside    not complete (informational, the round decided on its comparison): "
+                         f"{self.beside_error}")
         if self.verdict:
             lines.append(f"  advise    {self.verdict}: {'; '.join(self.verdict_reasons)}")
         if self.promotion_id:
@@ -482,14 +489,44 @@ def scripted_numbers(meta: Any, session_id: str, workspace_id: str, index: Any =
             Number("beside.scripted.ci_high", hi, session_id)]
 
 
+def beside_event_id(workspace_id: str, plan_id: str) -> str:
+    """The one ``BESIDE_EVENT`` of a trial plan: derived, so it is found from any comparison on the plan."""
+    from rplat.schema import derived_id
+
+    return derived_id("ev", workspace_id, plan_id, BESIDE_EVENT)
+
+
+def mark_beside(meta: Any, plan: Any, *, round_id: str, station_id: str, candidate_id: str, simpler_id: str) -> Any:
+    """Record that trial plan ``plan`` (and so every comparison on it) is the simpler rung set beside round
+    ``round_id``'s result: an ``Event`` (no schema change: the comparison has no field for it), written before any
+    trial of the plan runs, so no such comparison is ever stored unmarked."""
+    from rplat.schema import Event
+
+    return meta.put(Event(id=beside_event_id(plan.workspace_id, plan.id), workspace_id=plan.workspace_id,
+                          station_id=station_id, type=BESIDE_EVENT,
+                          data={"plan_id": plan.id, "round_id": round_id, "role": "simpler_rung",
+                                "rung": SIMPLER_RUNG, "baseline_id": simpler_id, "candidate_id": candidate_id,
+                                "decides_promotion": False}))
+
+
+def beside_mark(meta: Any, c: Any) -> Any:
+    """The ``BESIDE_EVENT`` that marks comparison ``c`` as a result set beside a round's (its plan's mark), or None
+    when it is not one."""
+    from rplat.schema import Event
+
+    ev = meta.try_get(Event, beside_event_id(c.workspace_id, c.plan_id))
+    return ev if ev is not None and ev.type == BESIDE_EVENT and ev.data.get("plan_id") == c.plan_id else None
+
+
 def beside_step(platform: Any, wiring: Any, *, station: Any, candidate_id: str, simpler_id: str, pairs: int,
                 seed: int, episode_s: float, min_effect: float, workspace_id: str, allow_fakes: bool,
-                on_plan: Any = None) -> tuple[Any, Any, Any, Any]:
+                round_id: str, on_plan: Any = None) -> tuple[Any, Any, Any, Any]:
     """What sits beside an upper rung's result, on the main comparison's initial conditions (``pairs`` of them from
     trial seed ``seed``, the same start pose): the scripted baseline, one session of ``pairs`` episodes (episode i
     from seed ``seed + i``), and an A08 comparison of the simpler rung's checkpoint (baseline) against the
-    candidate (``compare_step``). Returns ``(scripted session, plan, result, stored comparison)``. Every scripted
-    episode must have started from its planned seed and been judged, or the step fails."""
+    candidate (``compare_step``), its plan marked as beside round ``round_id`` (``mark_beside``) before any trial
+    runs. Returns ``(scripted session, plan, result, stored comparison)``. Every scripted episode must have started
+    from its planned seed and been judged, or the step fails."""
     from rplat.safety import reset_stations
     from rplat.schema import Episode
     from rplat.station.loop import run_sim_session
@@ -508,10 +545,17 @@ def beside_step(platform: Any, wiring: Any, *, station: Any, candidate_id: str, 
                            f"comparison's {seed} to {seed + pairs - 1}: it would not sit on the same initial "
                            "conditions")
     scripted_numbers(platform.meta, ses.session_id, workspace_id, _index_of(platform))  # judged, or fail here
+
+    def marked(plan: Any) -> None:
+        mark_beside(platform.meta, plan, round_id=round_id, station_id=station.id, candidate_id=candidate_id,
+                    simpler_id=simpler_id)
+        if on_plan is not None:
+            on_plan(plan)
+
     plan, result, c = compare_step(platform, wiring, station=station, baseline_id=simpler_id,
                                    candidate_id=candidate_id, pairs=pairs, seed=seed, episode_s=episode_s,
                                    min_effect=min_effect, workspace_id=workspace_id, allow_fakes=allow_fakes,
-                                   on_plan=on_plan)
+                                   on_plan=marked)
     return ses, plan, result, c
 
 
@@ -694,16 +738,22 @@ def _numbers_from_records(meta: Any, report: RoundReport, index: Any = None) -> 
                  Number("compare.difference", c.p_candidate - c.p_baseline, c.id),
                  Number("compare.ci_level", c.ci_level, c.id), Number("compare.ci_low", c.ci_diff[0], c.id),
                  Number("compare.ci_high", c.ci_diff[1], c.id), Number("compare.p_value", c.p_value, c.id)]
-    if report.scripted_session_id:
-        nums += scripted_numbers(meta, report.scripted_session_id, report.workspace_id, index)
-    if report.beside_comparison_id:
-        c = meta.get(Comparison, report.beside_comparison_id)
-        nums += [Number("beside.simpler.pairs", c.n_candidate, c.id),
-                 Number("beside.simpler.p_baseline", c.p_baseline, c.id),
-                 Number("beside.simpler.p_candidate", c.p_candidate, c.id),
-                 Number("beside.simpler.difference", c.p_candidate - c.p_baseline, c.id),
-                 Number("beside.simpler.ci_low", c.ci_diff[0], c.id),
-                 Number("beside.simpler.ci_high", c.ci_diff[1], c.id)]
+    try:  # the beside results are informational: numbers that cannot be read are named, never a stop
+        beside: list[Number] = []
+        if report.scripted_session_id:
+            beside += scripted_numbers(meta, report.scripted_session_id, report.workspace_id, index)
+        if report.beside_comparison_id:
+            c = meta.get(Comparison, report.beside_comparison_id)
+            beside += [Number("beside.simpler.pairs", c.n_candidate, c.id),
+                       Number("beside.simpler.p_baseline", c.p_baseline, c.id),
+                       Number("beside.simpler.p_candidate", c.p_candidate, c.id),
+                       Number("beside.simpler.difference", c.p_candidate - c.p_baseline, c.id),
+                       Number("beside.simpler.ci_low", c.ci_diff[0], c.id),
+                       Number("beside.simpler.ci_high", c.ci_diff[1], c.id)]
+        nums += beside
+    except Exception as e:  # noqa: BLE001 - said in the report
+        why = f"the beside numbers could not be read: {type(e).__name__}: {e}"
+        report.beside_error = why if not report.beside_error else f"{report.beside_error}; {why}"
     report.numbers = [n for n in report.numbers if n.name.startswith("gate.")] + nums
 
 
@@ -796,14 +846,19 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
         report.checkpoint_id = ck.id
         run.update(checkpoint_id=ck.id)
         beside_ids: dict[str, Any] = {}
-        if upper:  # the simpler rung, on the same revision, sits beside the result
-            simple, _sb, sjob = train_step(platform, recipe=simpler_recipe(), revision_id=revised.revision.id,
-                                           member_id=member_id, workspace_id=workspace_id)
-            if simple.id in (ck.id, baseline_id):
-                raise RuntimeError(f"the simpler rung's checkpoint is {simple.id}, the candidate or the baseline: "
-                                   "nothing to set beside the result")
-            report.simpler_checkpoint_id = simple.id
-            beside_ids = {"simpler_checkpoint_id": simple.id, "simpler_training_job_id": sjob.training_job_id}
+        if upper:  # the simpler rung, on the same revision, sits beside the result. Informational: a failure is
+            # recorded and the round goes on to decide on its own comparison
+            try:
+                simple, _sb, sjob = train_step(platform, recipe=simpler_recipe(), revision_id=revised.revision.id,
+                                               member_id=member_id, workspace_id=workspace_id)
+                if simple.id in (ck.id, baseline_id):
+                    raise RuntimeError(f"the simpler rung's checkpoint is {simple.id}, the candidate or the "
+                                       "baseline: nothing to set beside the result")
+                report.simpler_checkpoint_id = simple.id
+                beside_ids = {"simpler_checkpoint_id": simple.id, "simpler_training_job_id": sjob.training_job_id}
+            except Exception as e:  # noqa: BLE001 - recorded on the step and the report
+                report.beside_error = f"the simpler rung did not train: {type(e).__name__}: {e}"
+                beside_ids = {"beside_error": report.beside_error[:2000]}
         run.done(checkpoint_id=ck.id, training_job_id=job.training_job_id, recipe_id=job.recipe.id if job.recipe
                  else None, estimate_id=job.estimate.id, actual_id=job.actual.id,
                  base_checkpoint_id=baseline_id if recipe.rung.needs_base else None, **beside_ids)
@@ -820,15 +875,22 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
         run.update(comparison_id=c.id)
         pairs_run = result.pairs.n + result.pairs_excluded
         beside_ids = {}
-        if upper:
-            ses, bplan, _bres, bc = beside_step(
-                platform, wiring, station=station, candidate_id=ck.id, simpler_id=report.simpler_checkpoint_id,
-                pairs=pairs_run, seed=trial_seed, episode_s=s.trial_episode_s, min_effect=s.min_effect,
-                workspace_id=workspace_id, allow_fakes=allow_fakes,
-                on_plan=lambda p: setattr(report, "beside_plan_id", p.id))
-            report.scripted_session_id, report.beside_comparison_id = ses.session_id, bc.id
-            beside_ids = {"scripted_session_id": ses.session_id, "beside_plan_id": bplan.id,
-                          "beside_comparison_id": bc.id}
+        if upper and report.simpler_checkpoint_id is not None:  # informational: a failure is recorded, the round
+            # decides on its own comparison
+            try:
+                ses, bplan, _bres, bc = beside_step(
+                    platform, wiring, station=station, candidate_id=ck.id, simpler_id=report.simpler_checkpoint_id,
+                    pairs=pairs_run, seed=trial_seed, episode_s=s.trial_episode_s, min_effect=s.min_effect,
+                    workspace_id=workspace_id, allow_fakes=allow_fakes, round_id=rec.id,
+                    on_plan=lambda p: setattr(report, "beside_plan_id", p.id))
+                report.scripted_session_id, report.beside_comparison_id = ses.session_id, bc.id
+                beside_ids = {"scripted_session_id": ses.session_id, "beside_plan_id": bplan.id,
+                              "beside_comparison_id": bc.id}
+            except Exception as e:  # noqa: BLE001 - recorded on the step and the report
+                report.beside_error = f"the beside step failed: {type(e).__name__}: {e}"
+                beside_ids = {"beside_plan_id": report.beside_plan_id, "beside_error": report.beside_error[:2000]}
+        elif upper:
+            beside_ids = {"beside_error": (report.beside_error or "no simpler rung checkpoint")[:2000]}
         run.done(plan_id=plan.id, comparison_id=c.id, trial_seed=trial_seed, pairs_run=pairs_run, **beside_ids)
 
         run.start("advise")
@@ -938,7 +1000,9 @@ def promote_over(platform: Any, checkpoint_id: str, *, baseline_id: str, station
     if c is None or c.workspace_id != workspace_id or c.candidate_id != checkpoint_id or c.baseline_id != baseline_id:
         raise pm.PromotionRefused(f"comparison {comparison_id} is not {baseline_id} against {checkpoint_id} in "
                                   f"workspace {workspace_id}")
-    why = promotion_problem(c) or rests_on_every_pair(platform.meta, c)
+    mark = beside_mark(platform.meta, c)
+    why = (f"it is the simpler rung set beside round {mark.data.get('round_id')}'s result, never a promotion's"
+           if mark is not None else None) or promotion_problem(c) or rests_on_every_pair(platform.meta, c)
     if why:
         raise pm.PromotionRefused(f"comparison {comparison_id}: {why}")
     pm.reconcile(platform.meta, station, workspace_id)

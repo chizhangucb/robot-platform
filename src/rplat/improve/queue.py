@@ -91,7 +91,8 @@ def submit(platform: Any, recipe: Any, *, revision_id: str, member_id: str, work
     if not is_id(workspace_id, "ws"):
         raise JobRefused("preflight", [f"workspace {workspace_id!r} is not a workspace id (ws_...)"])
     policy = policy or SpendPolicy.load(platform.home)
-    pf = preflight(platform, recipe, revision_id, workspace_id=workspace_id, index=index, currency=policy.currency)
+    pf = preflight(platform, recipe, revision_id, workspace_id=workspace_id, index=index, currency=policy.currency,
+                   base_checkpoint_id=base_checkpoint_id)
     if not pf.ok:
         raise JobRefused("preflight", pf.problems)
     est = pf.estimate

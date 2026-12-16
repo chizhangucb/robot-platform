@@ -136,3 +136,96 @@ class _Unjudged:
 
     def episode(self, eid):
         return self.inner.episode(eid).model_copy(update={"outcome": "unknown"})
+
+
+# ---------------------------------------------------------------- review round 1 (PR 126)
+
+
+def _round(started, tmp_path, name="dagger_weighted"):
+    from rplat.safety import reset_stations
+
+    src, member, baseline = started
+    home = tmp_path / "home"
+    shutil.copytree(src, home)
+    p = Platform.ephemeral(home)
+    reset_stations()
+    try:
+        rep = run_round(p, member_id=member, workspace_id=WS, allow_fakes=True,
+                        settings=RoundSettings(episodes=3, pairs=2, recipe=quick(name)))
+    finally:
+        reset_stations()
+    return p, member, baseline, rep
+
+
+def test_the_beside_comparison_is_marked_and_never_backs_a_promotion(started, tmp_path):
+    """Codex and the live lane: ``rplat promote --comparison <beside>`` wrote a promotion whose replaced checkpoint was
+    not the comparison's baseline, and the compare screen showed the beside comparison as made by no round."""
+    from types import SimpleNamespace
+
+    from rplat.api.routes.comparisons import comparison_list, comparison_view
+    from rplat.improve.promote import PromotionRefused, history, promote
+    from rplat.improve.round import BESIDE_EVENT, beside_mark
+    from rplat.schema import Promotion, Station, new_id
+
+    p, member, baseline, rep = _round(started, tmp_path)
+    meta = p.meta
+    beside, main = meta.get(Comparison, rep.beside_comparison_id), meta.get(Comparison, rep.comparison_id)
+    mark = beside_mark(meta, beside)
+    assert mark is not None and mark.type == BESIDE_EVENT and beside_mark(meta, main) is None
+    assert mark.data["round_id"] == rep.round_id and mark.data["decides_promotion"] is False
+    assert mark.data["plan_id"] == rep.beside_plan_id == beside.plan_id
+
+    st = next(s for s in meta.find(Station, name="sim6") if s.workspace_id == WS)
+    rows = len(history(meta, WS, st.id).rows)
+    kw = dict(member_id=member, workspace_id=WS, allow_fakes=True)
+    with pytest.raises(PromotionRefused, match="simpler rung set beside round"):
+        promote(p, rep.checkpoint_id, comparison_id=beside.id, **kw)
+    # the same numbers on an unmarked plan: still refused, its baseline is not what the station runs
+    d = beside.model_dump()
+    d.update(id=new_id("cmp"), plan_id=new_id("tp"))
+    loose = meta.put(Comparison.model_validate(d))
+    assert beside_mark(meta, loose) is None
+    with pytest.raises(PromotionRefused, match=f"is against {rep.simpler_checkpoint_id}, but station sim6 runs "
+                                               f"{baseline}"):
+        promote(p, rep.checkpoint_id, comparison_id=loose.id, **kw)
+    assert len(history(meta, WS, st.id).rows) == rows
+
+    # the stored and shown record says beside, with its round
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(platform=p)))
+    who = SimpleNamespace(workspace_id=WS)
+    view = comparison_view(req, who, beside.id)
+    assert view["beside"]["round_id"] == rep.round_id and view["beside"]["role"] == "simpler_rung"
+    assert [(r["id"], r["beside"]) for r in view["rounds"]] == [(rep.round_id, True)]
+    assert comparison_view(req, who, main.id)["beside"] is None
+    listed = {c["id"]: c["beside"] for c in comparison_list(req, who)}
+    assert listed[beside.id]["round_id"] == rep.round_id and listed[main.id] is None
+
+    # the round's own comparison still backs a promotion: its baseline is what the station runs
+    if rep.status == "not_promoted":
+        pro = promote(p, rep.checkpoint_id, comparison_id=main.id, **kw)
+        assert meta.get(Promotion, pro.id).comparison_id == main.id
+
+
+@pytest.mark.parametrize("part", ["simpler", "beside"])
+def test_a_failed_beside_result_never_stops_the_round(started, tmp_path, monkeypatch, part):
+    """A failed beside step (or simpler rung training) stopped the whole round even when the main comparison would
+    promote. The beside results are informational: the failure is recorded and the round decides on its own
+    comparison."""
+    from rplat.improve import round as rnd
+
+    def boom(*a, **k):
+        raise RuntimeError(f"{part} broke in a test")
+
+    monkeypatch.setattr(rnd, "simpler_recipe" if part == "simpler" else "beside_step", boom)
+    monkeypatch.setattr(rnd, "promotion_problem", lambda c: None)  # the main comparison would promote
+    monkeypatch.setattr(rnd, "rests_on_every_pair", lambda meta, c: None)
+    p, _, baseline, rep = _round(started, tmp_path)
+    assert rep.status == "promoted" and rep.stopped_at is None, rep.reason
+    assert f"{part} broke in a test" in rep.beside_error
+    assert rep.beside_comparison_id is None and rep.scripted_session_id is None
+    ev = {e.data["step"]: e.data for e in p.meta.find(Event, type=STEP_EVENT) if e.data.get("round_id") == rep.round_id}
+    assert set(ev) == {"baseline", "collect", "gate", "revise", "train", "compare", "advise", "promote"}
+    assert f"{part} broke in a test" in ev["compare"]["beside_error"]
+    if part == "simpler":
+        assert f"{part} broke in a test" in ev["train"]["beside_error"]
+    assert "beside    not complete" in rep.render()

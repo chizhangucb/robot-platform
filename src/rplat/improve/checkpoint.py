@@ -411,15 +411,35 @@ def _outcome(ds: Any, episode_id: str) -> str:
     return said.pop() if len(said) == 1 and next(iter(said)) in LABELS["outcome"] else "unknown"
 
 
+def _base_use_problems(ds: Any, revision: Any, base_episodes: Sequence[str], trained: set[str]) -> list[str]:
+    """The use check the training view runs on every episode it reads (``use_problem``: refusing flags on it or any
+    source, a licence nobody decided, a deleting session, a held-out lock), run over every episode a base checkpoint
+    rests on that this revision does not train (the view checks those). A residual or a distilled student carries
+    its base's data, so that data must be usable now, like data read for training. Each problem names its episode."""
+    from rplat.data.revision import use_problem
+
+    out = []
+    for e in base_episodes:
+        if e in trained:
+            continue
+        why = use_problem(ds, revision, e)
+        if why:
+            out.append(f"the base checkpoint was trained on episode {e}, which may not be used now: {why}")
+    return out
+
+
 def export_view(ds: Any, revision: Any, ns: Any, stats_art: Mapping[str, Any], dest: Path,
-                base_episodes: Sequence[str] = ()) -> ExportedView:
-    """Write the revision's training view as a labeled dataset directory for the trainer (``bc.LABELED_VERSION``:
-    each frame's control source, takeover phase and episode outcome). Everything is read through the
-    ``TrainingView``, each episode checked for use as it is read. ``base_episodes`` (a base checkpoint's training
-    episodes) have their rights read with the trained ones: any restriction refuses, any later change fails the job."""
+                base_episodes: Sequence[str] = (), labeled: bool = False) -> ExportedView:
+    """Write the revision's training view as a dataset directory for the trainer. ``labeled`` (the upper rungs, C04):
+    a labeled dataset (``bc.LABELED_VERSION``: each frame's control source, takeover phase and episode outcome);
+    otherwise (bc, and every caller from before C04) the v1 dataset bc has always read (``bc.DATASET_VERSION``), byte
+    for byte, so rung 1 and 2 checkpoints keep their ids. Everything is read through the ``TrainingView``, each episode checked for use as it is read.
+    ``base_episodes`` (a base checkpoint's training episodes) get the same use check (``_base_use_problems``) and
+    have their rights read with the trained ones: any restriction or use problem refuses, any later rights change
+    fails the job."""
     import numpy as np
 
-    from rplat.adapters.trainer.bc import DATASET_FORMAT, LABELED_VERSION, LABELS, write_dataset
+    from rplat.adapters.trainer.bc import DATASET_FORMAT, DATASET_VERSION, LABELED_VERSION, LABELS, write_dataset
     from rplat.data.loader import training_view
 
     view = training_view(ds, revision)  # check=True: a changed, held-out or flagged revision is refused here
@@ -427,8 +447,10 @@ def export_view(ds: Any, revision: Any, ns: Any, stats_art: Mapping[str, Any], d
     if not view.episodes:
         raise TrainingRefused(f"revision {revision.id} has no training episodes")
     versions: dict[str, int | None] = {}
+    trained = {ep.id for ep in view.episodes}
     watched = list(dict.fromkeys([*(ep.id for ep in view.episodes), *base_episodes]))
     problems, rights = _rights_read(ds, watched, versions)
+    problems += _base_use_problems(ds, revision, base_episodes, trained)
     if problems:
         raise TrainingRefused(problems)
     base_provenance: set[str] = set()  # data only a base saw: its provenance from every copy, as the rights read it
@@ -478,9 +500,9 @@ def export_view(ds: Any, revision: Any, ns: Any, stats_art: Mapping[str, Any], d
         if snap.id not in snaps:
             snaps.append(snap.id)
         provenance |= {view.ds.episode(ep.id).rights.provenance}
-        outcome = _outcome(ds, ep.id)
+        outcome = _outcome(ds, ep.id) if labeled else None
         for f in frames:
-            if f.control_source not in LABELS["source"] or f.takeover_phase not in LABELS["phase"]:
+            if labeled and (f.control_source not in LABELS["source"] or f.takeover_phase not in LABELS["phase"]):
                 raise TrainingRefused([f"episode {ep.id} step {f.step}: control source {f.control_source!r} or "
                                        f"takeover phase {f.takeover_phase!r} is not a known word"])
             states.append(f.state)
@@ -488,13 +510,16 @@ def export_view(ds: Any, revision: Any, ns: Any, stats_art: Mapping[str, Any], d
             eps.append(k)
             steps.append(f.step)
             weights.append(f.weight)
-            sources.append(LABELS["source"].index(f.control_source))
-            phases.append(LABELS["phase"].index(f.takeover_phase))
-            outcomes.append(LABELS["outcome"].index(outcome))
+            if labeled:
+                sources.append(LABELS["source"].index(f.control_source))
+                phases.append(LABELS["phase"].index(f.takeover_phase))
+                outcomes.append(LABELS["outcome"].index(outcome))
     # rights again, after every frame was read and before any is written: a restriction or any other rights change
     # stored while the frames were read refuses the export (validity flags are checked at each read by the view
-    # itself). ``train_checkpoint`` reads them again once the bytes are final
+    # itself, and for data only a base saw by the use check again here). ``train_checkpoint`` reads them again
+    # once the bytes are final
     problems = _rights_again(ds, watched, rights, "after the frames were read")
+    problems += [f"after the frames were read: {p}" for p in _base_use_problems(ds, revision, base_episodes, trained)]
     if problems:
         raise TrainingRefused(problems)
     if not order or [o for o in order if o.startswith(f"{arm}/")] != [f"{arm}/{j}" for j in joints]:
@@ -503,18 +528,19 @@ def export_view(ds: Any, revision: Any, ns: Any, stats_art: Mapping[str, Any], d
         norm = norm_from_stats(stats_art, arm, joints)
     except ValueError as e:
         raise TrainingRefused([str(e)]) from None
-    info = {"format": DATASET_FORMAT, "version": LABELED_VERSION, "revision_id": revision.id,
-            "revision_digest": revision.digest,
+    info = {"format": DATASET_FORMAT, "version": LABELED_VERSION if labeled else DATASET_VERSION,
+            "revision_id": revision.id, "revision_digest": revision.digest,
             "norm": {"stats_id": ns.id, "stats_digest": ns.digest, **norm},
             "arm": arm, "joints": list(joints), "units": "rad", "rate_hz": rate,
-            "episodes": [e.id for e in view.episodes], "frames": len(states), "labels": LABELS}
-    write_dataset(dest, info, {"state": np.asarray(states, dtype=np.float64),
-                               "action": np.asarray(actions, dtype=np.float64),
-                               "episode": np.asarray(eps, dtype=np.int64), "step": np.asarray(steps, dtype=np.int64),
-                               "weight": np.asarray(weights, dtype=np.float64),
-                               "source": np.asarray(sources, dtype=np.int64),
-                               "phase": np.asarray(phases, dtype=np.int64),
-                               "outcome": np.asarray(outcomes, dtype=np.int64)})
+            "episodes": [e.id for e in view.episodes], "frames": len(states)}
+    arrays = {"state": np.asarray(states, dtype=np.float64), "action": np.asarray(actions, dtype=np.float64),
+              "episode": np.asarray(eps, dtype=np.int64), "step": np.asarray(steps, dtype=np.int64),
+              "weight": np.asarray(weights, dtype=np.float64)}
+    if labeled:
+        info["labels"] = LABELS
+        arrays |= {"source": np.asarray(sources, dtype=np.int64), "phase": np.asarray(phases, dtype=np.int64),
+                   "outcome": np.asarray(outcomes, dtype=np.int64)}
+    write_dataset(dest, info, arrays)
     full = {**info, "joint_order": order, "command_space": command_space}
     return ExportedView(full, [e.id for e in view.episodes], len(states), snaps, sorted(provenance), rights,
                         versions, watched)
@@ -769,7 +795,8 @@ def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, me
     committed = None  # the checkpoint, once its record is stored: from then on the job made it
     try:
         try:
-            exported = export_view(ds, rev, ns, stats_art, data_dir, base.episodes if base is not None else ())
+            exported = export_view(ds, rev, ns, stats_art, data_dir, base.episodes if base is not None else (),
+                                   labeled=recipe.trainer != TRAINER)  # bc reads the v1 dataset, as on main
         except RevisionRefused as e:
             raise TrainingRefused(str(e)) from None
         job = meta.put(TrainingJob(id=job_id, workspace_id=rev.workspace_id, task_id=rev.task_id,
