@@ -88,15 +88,17 @@ def _count():
 MARK
 def test_it(ARGS):
     n = _count()
+    if SKIP_ON_RETRY and n > 1:
+        pytest.skip("skipped on the retry")
     print(f"perf attempt {n}: p99 {19.1 if FAIL_ON >= n else 0.1} ms")
     assert FAIL_ON < n, "p99 over the limit"
 """
 
 
-def _run(tmp_path, *, mark=True, fail_on=1, ci=True, setup_error=False):
+def _run(tmp_path, *, mark=True, fail_on=1, ci=True, setup_error=False, skip_on_retry=False):
     (tmp_path / "conftest.py").write_text(CONFTEST)
     body = (BODY.replace("MARK", "@pytest.mark.loop_perf" if mark else "").replace("FAIL_ON", str(fail_on))
-            .replace("ARGS", "broken" if setup_error else ""))
+            .replace("ARGS", "broken" if setup_error else "").replace("SKIP_ON_RETRY", str(skip_on_retry)))
     (tmp_path / "test_x.py").write_text(textwrap.dedent(body))
     env = {k: v for k, v in os.environ.items() if k not in ("CI", perf_retry.CHILD_ENV, "PYTEST_ADDOPTS")}
     env["PYTHONPATH"] = os.pathsep.join([str(TESTS), env.get("PYTHONPATH", "")])
@@ -148,3 +150,20 @@ def test_a_setup_error_is_not_retried(tmp_path):
     r, runs = _run(tmp_path, setup_error=True)
     assert r.returncode == 1 and runs == [] and "setup broke" in r.stdout, r.stdout
     assert "loop perf retries" not in r.stdout
+
+
+def test_a_retry_that_skips_does_not_pass_a_failed_test(tmp_path):
+    r, runs = _run(tmp_path, fail_on=1, skip_on_retry=True)
+    out = r.stdout + r.stderr
+    assert r.returncode == 1 and len(runs) == 2, out
+    assert "failed again" in out and "1 failed" in out
+
+
+def test_a_retry_that_times_out_fails_and_keeps_both_streams(monkeypatch, tmp_path):
+    def slow(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, perf_retry.RETRY_TIMEOUT_S, output=b"partial-out \xff", stderr=b"partial-err")
+
+    monkeypatch.setattr(perf_retry.subprocess, "run", slow)
+    passed, out = perf_retry.run_again("tests/x.py::test_it", tmp_path)
+    assert passed is False
+    assert "partial-out" in out and "partial-err" in out and "timed out" in out
