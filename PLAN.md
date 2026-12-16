@@ -21,7 +21,7 @@ Straight talk before the plan, so "done" means the same thing to both of us.
 
 - **Buildable in days (my estimate: 6 build days with parallel agents):** all the software for v0 to v2, proven end to end against simulated stations on this Mac with no network, no accounts and no spend.
 - **Not compressible by more agents:**
-  - Real-arm proof. No robot is attached to this Mac, but the SO-101 bench at Yusuke's place is reachable through the agents in the Huddo Arm Lab room. Main contact is Chi's leader (robotics), Chi's Hermes agent; Office Mac agent and Simulator worker are also there. So hardware proof runs inside the build, from Wave 1 on, not after it. Limits: bench time is shared, and every motion still needs a person at the arm giving the start.
+  - Real-arm proof. No robot is attached to this Mac, but a partner's SO-101 bench is reachable through the agents that run it. So hardware proof runs inside the build, from Wave 1 on, not after it. Limits: bench time is shared, and every motion still needs a person at the arm giving the start.
   - Real trial counts. Telling 80% from 90% takes about 200 trials per arm (proposal, "What the research says", item 5). That is robot hours, not code.
   - The proposal's v1 and v2 exit tests (a customer station passing acceptance; ten stations across two sites). Those need sites. In this build they are replaced by sim equivalents (section 9).
   - Accounts are set up before the build starts (Chi, 2026-12-13): Supabase, Cloudflare R2, one GPU cloud, a Hugging Face token, an Anthropic API key. Real adapters run their conformance tests against the real service from day one. Local fakes stay for offline CI.
@@ -208,7 +208,7 @@ Nothing here blocks the sim build. Recommendations first.
 - **Accounts:** set up now, before the build (Chi, 2026-12-13). Supabase, Cloudflare R2, one GPU cloud, Hugging Face token, Anthropic API key. Chi does sign-in, password and card; the rest is scripted.
 - **Second adapter first (real, not sim):** recommend policy via openpi, since dataset and model glue is the most reported pain in the proposal's issue count.
 - **Second arm:** settled, another SO-101 (Chi, 2026-12-13). It proves multi-station and fleet on real hardware. It does not prove hardware agnosticism, since it is the same arm; `sim7` carries that until a different real arm shows up.
-- **Bench:** Yusuke's Arm Lab station, driven through the Arm Lab agents. Need Yusuke's OK on bench hours and who gives the start.
+- **Bench:** a partner's SO-101 station, driven through its agents. Need the partner's OK on bench hours and who gives the start.
 - **"Concrete need" for outside users:** suggest a named team, a task we can scope, and their own station. Not needed for the build.
 - **Splat twins:** settled, full capture-to-splat path is in scope (Chi, 2026-12-13). Sim-proven on a rendered sim scene; real proof needs a filmed capture of the bench and a GPU job.
 - **Proposal doc:** its "Build versus reuse" and roadmap durations are stale against your decisions. Say the word and I will lay the fixes as suggestions.

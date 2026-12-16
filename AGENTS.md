@@ -5,7 +5,7 @@ Internal robot deployment platform. Read `PLAN.md` first: it is the build plan a
 ## Rules
 
 - Commit only when asked.
-- The repo is private. Never make it public.
+- The repo is public. Never commit secrets, personal details, or names and places of people outside the project.
 - Rules a machine can check live in `tests/rules/` (no em dashes, vendor SDK imports only under `rplat.adapters`, no secrets), not here.
 
 ## Agent skills
