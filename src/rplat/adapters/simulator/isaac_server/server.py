@@ -55,6 +55,9 @@ class Backend:
 
 #: seconds a new station waits for the one before it to be seen gone, before it is refused as busy
 BUSY_WAIT_S = 2.0
+#: seconds ``close`` waits for a backend call in flight before it gives up on closing the engine (and says so): a
+#: wedged backend never keeps the server from exiting
+CLOSE_WAIT_S = 10.0
 #: radians: a target or reset pose this far past a joint limit is refused; within it, clipped to the limit (the
 #: station's limits match the server's to this tolerance, checked at hello)
 LIMIT_TOL = 1e-6
@@ -131,8 +134,14 @@ class IsaacServer:
                 os.unlink(self.where)
             except FileNotFoundError:
                 pass
-        with self._phys:  # after any step in flight
-            self.backend.close()
+        if self._phys.acquire(timeout=CLOSE_WAIT_S):  # after any step in flight
+            try:
+                self.backend.close()
+            finally:
+                self._phys.release()
+        else:
+            self._event("close_abandoned", reason=f"a {self.backend.ENGINE} backend call still runs after "
+                        f"{CLOSE_WAIT_S:g} s: the engine is left to the process exit")
 
     def __enter__(self) -> "IsaacServer":
         return self.start()
@@ -296,9 +305,7 @@ class IsaacServer:
 
     def _hello(self, req: dict[str, Any]) -> dict[str, Any]:
         _only(req, ("role", "control_hz", "joints", "asset", "scene_digest"))
-        hz = wire.number(req.get("control_hz"), "control_hz")
-        if hz <= 0:
-            raise ValueError("control_hz must be > 0")
+        hz = wire.control_hz(req.get("control_hz"))
         joints = req.get("joints")
         if not isinstance(joints, list) or not joints or not all(isinstance(j, str) and j for j in joints):
             raise ValueError(f"joints must be a non-empty list of names, got {joints!r}")

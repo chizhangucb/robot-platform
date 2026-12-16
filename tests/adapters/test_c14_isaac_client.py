@@ -186,7 +186,7 @@ def test_a_server_that_stops_answering_is_a_lost_link(armed):
         try:
             with pytest.raises(IsaacLinkLost):
                 s0.command(creep(arm, 1)[0])
-            assert s0.latched and "no reply to step header within the timeout" in s0.latch.reason
+            assert s0.latched and "no whole reply to step header within the timeout" in s0.latch.reason
             with pytest.raises(IsaacLinkLost):
                 arm.observe()
         finally:
@@ -253,24 +253,45 @@ def test_a_physics_fault_on_the_server_is_a_sim_fault_until_the_cell_is_rebuilt(
         arm.observe()
     with pytest.raises(Exception, match="cannot read the arm: Sim6Fault"):  # System 0 starts on no faulted arm
         system0(arm).start()
-    arm.disconnect()  # as a station does after a sim fault: connect again, the server rebuilds the cell
-    arm.connect()
-    fresh = system0(arm)
+    arm.disconnect()  # as a station does after a sim fault: set up again, a new arm, the server rebuilds the cell
+    new = IsaacCellArm(server=srv.address, timeout_s=2.0)
+    new.connect()
+    fresh = system0(new)
     fresh.start()
     try:
-        assert arm.fault is None and srv.backend.fault is None and srv.tick == 0
-        fresh.command(creep(arm, 1)[0])
+        assert new.fault is None and srv.backend.fault is None and srv.tick == 0
+        fresh.command(creep(new, 1)[0])
         assert srv.tick == 1
     finally:
         fresh.stop()
+        new.disconnect()
 
 
-def test_a_reconnect_keeps_the_pose(armed):
+def test_a_reconnect_before_any_motion_keeps_the_pose_and_after_motion_is_refused(armed):
+    """Opening a link resets the cell outside System 0, so it is allowed only before System 0 drives the arm: no
+    caller can teleport the arm mid-session (codex, PR 116 round 1)."""
     srv, arm, s0 = armed()
+    s0.stop()
+    before = arm.observe().joints.copy()
+    arm.disconnect()
+    arm.connect()  # setup may reconnect: nothing has moved yet
+    assert np.array_equal(arm.observe().joints, before) and srv.tick == 0
+    s0 = system0(arm)
+    s0.start()
     for t in creep(arm, 10):
         s0.command(t)
-    before = arm.observe().joints.copy()
+    s0.stop()
+    builds = sum(e["event"] == "built" for e in srv.events)
+    arm.disconnect()
+    with pytest.raises(IsaacUnavailable, match="will not reconnect an arm System 0 has driven"):
+        arm.connect()
+    assert not arm.connected and sum(e["event"] == "built" for e in srv.events) == builds  # no hello, no reset
+
+
+def test_a_scene_reset_alone_also_ends_reconnects(armed):
+    srv, arm, s0 = armed()
+    s0.scene_reset({"seed": 3})
     s0.stop()
     arm.disconnect()
-    arm.connect()
-    assert np.array_equal(arm.observe().joints, before) and srv.tick == 0 and srv.held is None
+    with pytest.raises(IsaacUnavailable, match="System 0 has driven"):
+        arm.connect()

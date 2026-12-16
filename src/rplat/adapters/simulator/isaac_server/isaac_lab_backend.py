@@ -121,7 +121,9 @@ def requirement_problems(gpus: str | None = ..., has_isaaclab: bool | None = Non
     if not has_isaaclab:
         out.append("missing package isaaclab (run the server with Isaac Lab's Python: ./isaaclab.sh -p -m "
                    "rplat.adapters.simulator.isaac_server)")
-    for pkg, pip in (("yaml", "pyyaml"), ("pydantic", "pydantic")):  # the twin scene the cell's digest comes from
+    # the twin scene the cell's digest comes from: rplat.twin.scene (pyyaml, pydantic) reads the pinned MJCF with
+    # MuJoCo (Isaac Lab's own, through newton, is enough: only the model's values are read)
+    for pkg, pip in (("yaml", "pyyaml"), ("pydantic", "pydantic"), ("mujoco", "mujoco")):
         if not has(pkg):
             out.append(f"missing package {pip} in Isaac Lab's Python (./isaaclab.sh -p -m pip install {pip}): the "
                        "server computes the scene digest it reports")
@@ -149,6 +151,7 @@ class IsaacLabBackend(Backend):
 
         self._app = AppLauncher(headless=True).app  # Isaac Sim starts here, before any other isaaclab import
         self._sim = None
+        self._usd_dir: str | None = None  # this build's USD, removed at the next build and at close
         self._held = None
         self._fault = None
         self._settled = 0.0
@@ -183,7 +186,8 @@ class IsaacLabBackend(Backend):
         hz = float(hello["control_hz"])
         self._dt = 1.0 / hz
         self._sim = sim_utils.SimulationContext(sim_utils.SimulationCfg(dt=self._dt / 4, device="cuda:0"))
-        usd_dir = tempfile.mkdtemp(prefix="rplat-isaac-")
+        self._drop_usd()
+        usd_dir = self._usd_dir = tempfile.mkdtemp(prefix="rplat-isaac-")
         usd = MjcfConverter(MjcfConverterCfg(asset_path=str(path), usd_dir=usd_dir, fix_base=True,
                                              import_physics_scene=True)).usd_path
         # the importer makes the arm an articulation (base fixed) and the ball a free rigid body; table and tray are
@@ -252,8 +256,16 @@ class IsaacLabBackend(Backend):
     def hold(self, reason: str) -> None:
         self._held = reason  # no more steps: the position targets stay, the paused sim holds the arm
 
+    def _drop_usd(self) -> None:
+        d, self._usd_dir = self._usd_dir, None
+        if d is not None:
+            shutil.rmtree(d, ignore_errors=True)
+
     def close(self) -> None:
-        self._app.close()
+        try:
+            self._app.close()
+        finally:
+            self._drop_usd()
 
 
 def _version() -> str:

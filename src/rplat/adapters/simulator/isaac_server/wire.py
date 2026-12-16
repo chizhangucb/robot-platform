@@ -37,12 +37,19 @@ import json
 import math
 import socket
 import struct
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
 WIRE_VERSION = 1
 MAX_FRAME = 1 << 20  # bytes: a state is a few hundred
 _LEN = struct.Struct(">I")
+#: control rates a cell is built for (Hz): one step is 1 / control_hz of sim time, so a rate near zero is a step of
+#: hours that wedges the physics in one call
+CONTROL_HZ_RANGE = (1.0, 1000.0)
+#: radians a state's joint may sit past its limit: MuJoCo's limits are soft and its arm overshoots by under 1e-3 in
+#: the scripted runs; anything further is a cell the station cannot account for
+STATE_LIMIT_TOL = 0.02
 OPS = ("hello", "reset", "step", "state", "bye")
 STATE_KEYS = ("tick", "sim_time", "joints", "ball", "ball_speed", "tray", "settled_s", "fault", "held")
 FACT_KEYS = ("engine", "engine_version", "gpu", "asset_sha256", "scene_digest", "joints", "lo", "hi", "control_hz")
@@ -96,13 +103,21 @@ def encode(msg: dict[str, Any]) -> bytes:
     return _LEN.pack(len(body)) + body
 
 
-def _recv_exact(sock: socket.socket, n: int, what: str) -> bytes:
+def _recv_exact(sock: socket.socket, n: int, what: str, deadline: float | None) -> bytes:
+    """``n`` bytes by ``deadline`` (``time.monotonic``). The deadline is the frame's, not each read's: a peer that
+    trickles one byte at a time still runs out of time."""
     buf = bytearray()
     while len(buf) < n:
         try:
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise socket.timeout
+                sock.settimeout(left)
             chunk = sock.recv(n - len(buf))
         except socket.timeout:
-            raise WireError(f"no {what} within the timeout") from None
+            raise WireError(f"no whole {what} within the timeout"
+                            f"{' (' + str(len(buf)) + ' of ' + str(n) + ' bytes came)' if buf else ''}") from None
         except OSError as e:
             raise WireError(f"the connection failed while reading the {what}: {e}") from None
         if not chunk:
@@ -113,11 +128,20 @@ def _recv_exact(sock: socket.socket, n: int, what: str) -> bytes:
 
 
 def read_frame(sock: socket.socket, what: str = "message") -> dict[str, Any]:
-    """One message, checked: a JSON object of at most ``MAX_FRAME`` bytes with no NaN or infinity."""
-    (n,) = _LEN.unpack(_recv_exact(sock, _LEN.size, f"{what} header"))
-    if n == 0 or n > MAX_FRAME:
-        raise WireError(f"a {what} frame of {n} bytes is outside 1 to {MAX_FRAME}")
-    body = _recv_exact(sock, n, what)
+    """One message, checked: a JSON object of at most ``MAX_FRAME`` bytes with no NaN or infinity. The socket's
+    timeout bounds the whole frame, header and body together, never one read at a time."""
+    budget = sock.gettimeout()
+    deadline = None if budget is None else time.monotonic() + budget
+    try:
+        (n,) = _LEN.unpack(_recv_exact(sock, _LEN.size, f"{what} header", deadline))
+        if n == 0 or n > MAX_FRAME:
+            raise WireError(f"a {what} frame of {n} bytes is outside 1 to {MAX_FRAME}")
+        body = _recv_exact(sock, n, what, deadline)
+    finally:
+        try:
+            sock.settimeout(budget)
+        except OSError:
+            pass  # closed meanwhile: the read already failed by name
     try:
         msg = json.loads(body.decode("utf-8"), parse_constant=_reject_constant)
     except (UnicodeError, ValueError) as e:
@@ -181,9 +205,12 @@ def reason(v: Any, what: str) -> str | None:
     return v
 
 
-def check_state(state: Any, dof: int) -> dict[str, Any]:
+def check_state(state: Any, dof: int, *, lo: Any = None, hi: Any = None,
+                after: float | None = None) -> dict[str, Any]:
     """A state as the wire defines it, every field present and checked. Extra keys are refused: a field this side
-    does not know is a version mismatch, not something to ignore."""
+    does not know is a version mismatch, not something to ignore. With ``lo`` and ``hi`` (the cell's limits from
+    hello), a joint more than ``STATE_LIMIT_TOL`` past its limit is refused; with ``after`` (the sim time of the state
+    before this one), a sim time that does not move forward is refused."""
     if not isinstance(state, dict):
         raise WireError(f"state must be an object, got {type(state).__name__}")
     keys = set(state)
@@ -197,7 +224,23 @@ def check_state(state: Any, dof: int) -> dict[str, Any]:
            "fault": reason(state["fault"], "state.fault"), "held": reason(state["held"], "state.held")}
     if out["sim_time"] < 0 or out["ball_speed"] < 0 or out["settled_s"] < 0:
         raise WireError("state.sim_time, state.ball_speed and state.settled_s cannot be negative")
+    if lo is not None and hi is not None:
+        past = [f"joint {i} = {q} (limits [{a}, {b}])" for i, (q, a, b) in enumerate(zip(out["joints"], lo, hi))
+                if not a - STATE_LIMIT_TOL <= q <= b + STATE_LIMIT_TOL]
+        if past:
+            raise WireError(f"state.joints are past the cell's limits by more than {STATE_LIMIT_TOL} rad: "
+                            + "; ".join(past))
+    if after is not None and not out["sim_time"] > after:
+        raise WireError(f"state.sim_time {out['sim_time']} does not move forward from {after}")
     return out
+
+
+def control_hz(v: Any, what: str = "control_hz") -> float:
+    hz = number(v, what)
+    lo, hi = CONTROL_HZ_RANGE
+    if not lo <= hz <= hi:
+        raise WireError(f"{what} must be {lo:g} to {hi:g} Hz, got {hz:g}")
+    return hz
 
 
 def check_facts(facts: Any) -> dict[str, Any]:

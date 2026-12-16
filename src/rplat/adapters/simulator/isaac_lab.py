@@ -199,6 +199,7 @@ class IsaacCellArm(Sim6Arm):
         from rplat.adapters.simulator.isaac_server import wire
 
         self._link: _Link | None = None
+        self._driven = False  # set by the first step or scene reset System 0 sends: no reconnect after that
         self._state: dict[str, Any] | None = None
         self._facts: dict[str, Any] | None = None
         address = os.environ.get(ENV, "") if server is None else server
@@ -209,6 +210,10 @@ class IsaacCellArm(Sim6Arm):
         for what, v in (("timeout_s", timeout_s), ("hello_timeout_s", hello_timeout_s)):
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v < float("inf"):
                 raise ValueError(f"{what} must be a number > 0, got {v!r}")
+        try:
+            wire.control_hz(control_hz)  # the server refuses the same range: a rate near zero wedges its physics
+        except wire.WireError as e:
+            raise ValueError(str(e)) from None
         if engine is not None and (not isinstance(engine, str) or not engine):
             raise ValueError(f"engine must name the engine the server must be, got {engine!r}")
         self._address = str(address).strip()
@@ -247,8 +252,14 @@ class IsaacCellArm(Sim6Arm):
 
     def connect(self) -> None:
         """Mark the arm connected; a link that was closed or lost is opened again first (hello, then the cell is
-        reset to the pose the mirror holds, so a reconnect keeps the pose)."""
+        reset to the pose the mirror holds). Opening a link resets the cell outside System 0, so it is refused once
+        System 0 has driven this arm (a step or a scene reset): a session never sees its arm teleported. Station
+        setup builds a new arm to start again."""
         if self._link is None or self._link.lost is not None:
+            if self._driven:
+                raise _errors().IsaacUnavailable(
+                    f"{self.MODEL}: will not reconnect an arm System 0 has driven: opening the link resets the cell "
+                    "outside System 0; set the station up again for a new arm")
             self._open()
         self.connected = True
 
@@ -326,15 +337,22 @@ class IsaacCellArm(Sim6Arm):
 
     def _push_scene(self) -> None:
         arm, ball, tray = self._mirror_scene()
-        self._sync(self._request("reset", arm=arm, ball=ball, tray=tray)["state"], tick=0)
+        self._sync(self._reply_state(self._request("reset", arm=arm, ball=ball, tray=tray), "reset"), tick=0)
 
-    def _sync(self, raw: Any, tick: int) -> dict[str, Any]:
-        """Check a state from the server and copy it into the mirror. A state off by a tick, held, or breaking the
-        wire latches a fault: nothing goes on from a cell the station cannot account for."""
+    def _reply_state(self, reply: dict[str, Any], op: str) -> Any:
+        if "state" not in reply:
+            self.fault = f"the Isaac server's reply to {op} has no state"
+            raise _errors().IsaacCellFault(self.fault)
+        return reply["state"]
+
+    def _sync(self, raw: Any, tick: int, after: float | None = None) -> dict[str, Any]:
+        """Check a state from the server and copy it into the mirror. A state off by a tick, held, breaking the
+        wire, with a joint past its limit, or (``after``, on a step) whose sim time did not move forward latches a
+        fault: nothing goes on from a cell the station cannot account for."""
         from rplat.adapters.simulator.isaac_server import wire
 
         try:
-            s = wire.check_state(raw, self._eq.dof)
+            s = wire.check_state(raw, self._eq.dof, lo=list(self._lo), hi=list(self._hi), after=after)
         except wire.WireError as e:
             self.fault = f"the Isaac server's state breaks the wire: {e}"
             raise _errors().IsaacCellFault(self.fault) from None
@@ -381,8 +399,10 @@ class IsaacCellArm(Sim6Arm):
         target = self._np.clip(self._pose(action, "target"), self._lo, self._hi)  # servos stop at their limits
         self.sent.append(target.copy())
         assert self._state is not None
-        tick = self._state["tick"] + 1
-        s = self._sync(self._request("step", target=[float(x) for x in target], tick=tick)["state"], tick=tick)
+        tick, before = self._state["tick"] + 1, self._state["sim_time"]
+        self._driven = True  # from the request on: it may reach the cell whatever comes back
+        s = self._sync(self._reply_state(self._request("step", target=[float(x) for x in target], tick=tick), "step"),
+                       tick=tick, after=before)
         if s["fault"]:
             raise Sim6Fault(f"simulation faulted on the Isaac server: {s['fault']}")
 
@@ -390,6 +410,7 @@ class IsaacCellArm(Sim6Arm):
         """The mirror first (it checks and resolves the scene), then the server's cell, when connected."""
         super()._apply_scene(q, ball, tray)
         if getattr(self, "_link", None) is not None:
+            self._driven = True  # a scene reset after construction comes from System 0
             self._push_scene()
 
     def devices(self) -> list[dict[str, Any]]:
