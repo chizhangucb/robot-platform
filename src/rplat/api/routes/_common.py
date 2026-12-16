@@ -1,0 +1,85 @@
+"""What the screen routes share: the caller's workspace view, the page frame, and turning refusals into answers.
+
+Not a route module (its name starts with ``_``, so discovery skips it).
+"""
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from fastapi import HTTPException, Request
+
+from rplat.api.auth import Principal
+
+
+class Missing(KeyError):
+    """No such record in this workspace: the same answer as a record that exists elsewhere."""
+
+    def __str__(self) -> str:
+        return str(self.args[0]) if self.args else "not found"
+
+
+def store(request: Request, p: Principal) -> Any:
+    """The meta store, limited to the caller's workspace: nothing read through it can cross workspaces."""
+    from rplat.store.scope import scoped
+
+    return scoped(request.app.state.platform.meta, p.workspace_id)
+
+
+def get(st: Any, cls: Any, rid: str, prefix: str) -> Any:
+    """A record of this workspace by id, or ``Missing`` (also for an id that is not that kind's)."""
+    from rplat.schema import is_id
+
+    rec = st.try_get(cls, rid) if is_id(rid, prefix) else None
+    if rec is None:
+        raise Missing(f"{cls.record_kind().replace('_', ' ')} {rid} not found")
+    return rec
+
+
+def answer(fn: Callable[[], Any]) -> Any:
+    """Run a read or an operation for a route: a missing record is 404, bad input 422, a refusal 409, each with
+    the reason. The access check already ran (the route's ``requires``)."""
+    from rplat.api.auth import Forbidden, NotFound
+    from rplat.slots.base import AuthError
+
+    try:
+        return fn()
+    except (Missing, NotFound) as e:
+        raise HTTPException(404, str(e)) from None
+    except Forbidden as e:
+        raise HTTPException(403, str(e)) from None
+    except AuthError:
+        raise HTTPException(401, "login required", headers={"WWW-Authenticate": "Bearer"}) from None
+    except Refused as e:
+        raise HTTPException(409, str(e)) from None
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from None
+
+
+class Refused(RuntimeError):
+    """An operation that did not run (or stopped), with why. 409 over HTTP."""
+
+
+def frame(request: Request, p: Principal, active: str) -> dict[str, Any]:
+    """What every signed-in page shows around its content: the workspace, who you are there, and which screens
+    your roles reach (a link you cannot use is not shown; the route checks again either way)."""
+    from rplat.schema import Workspace
+
+    ws = store(request, p).try_get(Workspace, p.workspace_id)
+    return {"ws": {"id": p.workspace_id, "name": ws.name if ws is not None else p.workspace_id},
+            "you": p.to_dict(), "can": frozenset(p.permissions), "active": active}
+
+
+def round_outcome(st: Any, r: Any) -> str:
+    """How the round ended, read from the records: promoted (a promotion names its comparison and checkpoint),
+    not promoted, stopped, or still at a step."""
+    from rplat.schema import Promotion
+
+    if r.comparison_id and r.checkpoint_id and any(
+            x.checkpoint_id == r.checkpoint_id and x.action == "promote"
+            for x in st.find(Promotion, station_id=r.station_id) if x.comparison_id == r.comparison_id):
+        return "promoted"
+    if r.state == "done":
+        return "not promoted"
+    if r.state == "stopped":
+        return "stopped"
+    return f"at {r.state}"

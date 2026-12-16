@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Compare{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs">{{ ws.name }}</div>
+  <h1>Compare</h1>
+  <p class="muted">Paired, interleaved comparisons of two checkpoints on one frozen trial plan, always with the interval.</p>
+</div></div>
+<div class="card">
+  {% if comparisons %}
+  <div class="table"><table>
+    <thead><tr><th>Comparison</th><th>Baseline</th><th>Candidate</th><th class="num">Pairs</th><th class="num">Baseline</th><th class="num">Candidate</th><th>Gain (interval)</th><th>Decision</th></tr></thead>
+    <tbody>{% for c in comparisons %}
+      <tr>
+        <td><a href="{{ prefix }}/workspaces/{{ ws.id }}/comparisons/{{ c.id }}" class="rid">{{ c.id | short }}</a></td>
+        <td>{{ m.rid(c.baseline_id) }}</td><td>{{ m.rid(c.candidate_id) }}</td>
+        <td class="num">{{ c.n_candidate }}</td>
+        <td class="num">{{ c.p_baseline | pct }}</td><td class="num">{{ c.p_candidate | pct }}</td>
+        <td>{{ c.difference | signed }} <span class="muted">[{{ c.ci_low | signed }}, {{ c.ci_high | signed }}]</span></td>
+        <td>{{ m.decision(c.decision, c.exploratory) }}</td>
+      </tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}
+  <p class="empty">No comparisons yet. A round makes one at its compare step.</p>
+  {% endif %}
+</div>
+{% endblock %}

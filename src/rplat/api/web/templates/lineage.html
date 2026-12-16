@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Lineage of {{ view.id | short }}{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs">{{ ws.name }} / {{ "impact" if view.direction == "impact" else "lineage" }}</div>
+  <h1>{% if view.direction == "impact" %}What depended on{% else %}Where it came from:{% endif %} {{ view.kind | replace("_", " ") }}</h1>
+  <div class="mono muted">{{ view.id }}</div>
+</div>
+<div class="row-links">
+  {% if view.direction == "impact" %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/lineage/{{ view.id }}">What it came from</a>{% else %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/lineage/{{ view.id }}?impact=true">What depended on it</a>{% endif %}
+</div>
+</div>
+<div class="card">
+  {% if view.nodes | length > (0 if view.direction == "impact" else 1) %}
+  <ul class="tree">
+  {% for n in view.nodes %}
+    <li style="padding-left: {{ n.depth * 18 }}px">
+      <span class="kind">{{ n.kind | replace("_", " ") }}</span>
+      {% if n.found %}<a class="rid" href="{{ prefix }}/workspaces/{{ ws.id }}/lineage/{{ n.id }}" title="{{ n.id }}">{{ n.id }}</a>{% else %}<span class="rid muted">{{ n.id }}</span> <span class="pill warn">not stored</span>{% endif %}
+      {% if n.screen %}<a class="small" href="{{ prefix }}/workspaces/{{ ws.id }}/{{ n.screen }}/{{ n.id }}">open</a>{% endif %}
+      {% if n.via %}<span class="via">via {{ n.via }}</span>{% endif %}
+    </li>
+  {% endfor %}
+  </ul>
+  {% else %}
+  <p class="empty">{{ "Nothing depended on it." if view.direction == "impact" else "It names no other record." }}</p>
+  {% endif %}
+</div>
+{% endblock %}

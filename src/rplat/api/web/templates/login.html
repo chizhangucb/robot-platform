@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Sign in{% endblock %}
+{% block body %}
+<div class="signin"><div class="card">
+  <h1>Sign in to rplat</h1>
+  <p class="muted">We email you a sign-in code. A first sign-in makes your own workspace.</p>
+  {% if error %}<div class="note bad">{{ error }}</div>{% endif %}
+  <form method="post" action="{{ prefix }}/login">
+    <div><label for="email">Email</label><input id="email" name="email" type="email" autocomplete="email" required value="{{ email }}"></div>
+    <button class="primary" type="submit">Email me a code</button>
+  </form>
+</div></div>
+{% endblock %}

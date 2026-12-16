@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Enter your code{% endblock %}
+{% block body %}
+<div class="signin"><div class="card">
+  <h1>Check your email</h1>
+  <p class="muted">We sent a sign-in code to <strong>{{ email }}</strong>. Paste the code or the link from it.</p>
+  {% if error %}<div class="note bad">{{ error }}</div>{% endif %}
+  <form method="post" action="{{ prefix }}/login/code">
+    <input type="hidden" name="challenge" value="{{ challenge }}">
+    <input type="hidden" name="email" value="{{ email }}">
+    <div><label for="code">Code or link</label><input id="code" name="code" autocomplete="one-time-code" required autofocus></div>
+    <button class="primary" type="submit">Sign in</button>
+  </form>
+</div></div>
+{% endblock %}

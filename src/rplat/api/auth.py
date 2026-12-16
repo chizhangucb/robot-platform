@@ -795,11 +795,43 @@ class Access:
 # ---- FastAPI glue: every non-public route declares what it needs, and create_app refuses one that does not ----
 
 PERMISSION_MARK = "__rplat_permission__"
+#: the web app's sign-in: the same login token, kept in an HttpOnly, SameSite=Lax cookie (``rplat.api.routes.web_login``)
+SESSION_COOKIE = "rplat_session"
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def same_origin(conn: Any) -> bool:
+    """Whether a browser says this request comes from a page of this same site: ``Origin`` names this scheme and
+    host, or, with no ``Origin``, ``Sec-Fetch-Site`` says ``same-origin``. Neither header: False (fail closed)."""
+    from urllib.parse import urlsplit
+
+    host = conn.headers.get("host", "")
+    origin = conn.headers.get("origin")
+    if origin is not None:
+        o = urlsplit(origin)
+        return bool(host) and o.netloc == host and o.scheme == conn.url.scheme
+    return conn.headers.get("sec-fetch-site") == "same-origin"
 
 
 def bearer(conn: Any) -> str:
-    scheme, _, token = conn.headers.get("authorization", "").partition(" ")
-    return token.strip() if scheme.lower() == "bearer" else ""
+    """The caller's login token: ``Authorization: Bearer <token>``, else the web app's session cookie.
+
+    The cookie counts only for http (never a websocket, which has no same-site guard), only when no
+    ``Authorization`` header was sent at all, and, for any method that can change something, only from a page of
+    this same site (``same_origin``), so another site cannot post a form with the browser's sign-in. Anything else
+    is no token, which every check refuses as not signed in."""
+    header = conn.headers.get("authorization")
+    if header is not None:
+        scheme, _, token = header.partition(" ")
+        return token.strip() if scheme.lower() == "bearer" else ""
+    if conn.scope.get("type") != "http":
+        return ""
+    token = (conn.cookies.get(SESSION_COOKIE) or "").strip()
+    if not token:
+        return ""
+    if conn.scope.get("method", "GET").upper() not in SAFE_METHODS and not same_origin(conn):
+        return ""
+    return token
 
 
 def _refuse(conn: Any, status: int, detail: str) -> Exception:

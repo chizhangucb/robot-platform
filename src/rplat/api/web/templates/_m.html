@@ -1,0 +1,18 @@
+{# small pieces every screen uses. Import with context: the links need ws, can and prefix. #}
+{% macro rid(id, screen=None) -%}
+{% if not id %}<span class="muted">none</span>{% elif screen %}<a class="rid" href="{{ prefix }}/workspaces/{{ ws.id }}/{{ screen }}/{{ id }}" title="{{ id }}">{{ id | short }}</a>{% elif "data:read" in can %}<a class="rid" href="{{ prefix }}/workspaces/{{ ws.id }}/lineage/{{ id }}" title="lineage of {{ id }}">{{ id | short }}</a>{% else %}<span class="rid" title="{{ id }}">{{ id | short }}</span>{% endif %}
+{%- endmacro %}
+{% macro lineage(id, text="Lineage") -%}
+{% if id and "data:read" in can %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/lineage/{{ id }}">{{ text }}</a>{% endif %}
+{%- endmacro %}
+{% macro decision(d, exploratory=False) -%}
+{% set cls = {"candidate_better": "good", "candidate_worse": "bad", "no_difference": "", "continue": "warn"}.get(d, "") %}
+<span class="pill {{ cls }}">{{ (d or "none") | replace("_", " ") }}</span>{% if exploratory %} <span class="pill warn">exploratory</span>{% endif %}
+{%- endmacro %}
+{% macro outcome(o) -%}
+{% set cls = {"promoted": "good", "stopped": "bad", "not promoted": ""}.get(o, "accent") %}
+<span class="pill {{ cls }}">{{ o }}</span>
+{%- endmacro %}
+{% macro success(t) -%}
+{% if t is none %}<span class="muted">not run</span>{% elif t.success is none %}<span class="pill warn">unjudged</span>{% elif t.success %}<span class="pill good">success</span>{% else %}<span class="pill bad">failure</span>{% endif %}{% if t and t.excluded %} <span class="pill warn">excluded</span>{% endif %}
+{%- endmacro %}

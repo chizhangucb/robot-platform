@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Rounds{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs">{{ ws.name }}</div>
+  <h1>Rounds</h1>
+  <p class="muted">Each round: baseline, collect, gate, revise, train, compare, advise, promote.</p>
+</div></div>
+<div class="card">
+  {% if rounds %}
+  <div class="table"><table>
+    <thead><tr><th>Round</th><th>Station</th><th>Outcome</th><th class="num">Baseline</th><th class="num">Candidate</th><th>Gain (interval)</th><th>Comparison</th><th>Started</th></tr></thead>
+    <tbody>{% for r in rounds %}
+      <tr>
+        <td><a href="{{ prefix }}/workspaces/{{ ws.id }}/rounds/{{ r.id }}"><strong>round {{ r.index }}</strong></a><div class="mono muted">{{ r.id | short }}</div></td>
+        <td><a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ r.station_id }}">{{ r.station }}</a></td>
+        <td>{{ m.outcome(r.outcome) }}</td>
+        {% if r.comparison %}
+        <td class="num">{{ r.comparison.p_baseline | pct }}</td><td class="num">{{ r.comparison.p_candidate | pct }}</td>
+        <td>{{ r.comparison.difference | signed }} <span class="muted">[{{ r.comparison.ci_low | signed }}, {{ r.comparison.ci_high | signed }}]</span></td>
+        <td>{{ m.decision(r.comparison.decision, r.comparison.exploratory) }}</td>
+        {% else %}<td class="num muted">-</td><td class="num muted">-</td><td class="muted">-</td><td class="muted">none yet</td>{% endif %}
+        <td class="small muted">{{ r.created_at[:16] | replace("T", " ") }}</td>
+      </tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}
+  <p class="empty">No rounds yet. <span class="mono">rplat demo</span> or <span class="mono">rplat round</span> runs one.</p>
+  {% endif %}
+</div>
+{% endblock %}
