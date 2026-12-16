@@ -94,7 +94,7 @@ jobs:
           set +e
           uv run pytest ${{ matrix.args }} --junitxml=junit-${{ matrix.shard }}.xml
           code=$?
-          echo "$code" > exit-${{ matrix.shard }}.txt
+          echo "$code $GITHUB_RUN_ATTEMPT" > exit-${{ matrix.shard }}.txt  # the attempt: tests/fresh_retry.py
           exit "$code"
       - name: Loop lateness against this runner's calibration
         if: ${{ !cancelled() && startsWith(matrix.shard, 'timing-') }}
@@ -102,6 +102,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
+          overwrite: true  # a rerun of failed jobs replaces the shard's results from the earlier attempt (CHI-1138)
           name: junit-${{ matrix.shard }}
           path: |
             junit-${{ matrix.shard }}.xml

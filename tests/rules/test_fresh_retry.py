@@ -15,6 +15,12 @@ AGENT = "tests/station/test_agent_perf.py::test_the_sync_worker_adds_no_loop_lat
 JITTER = "tests/station/test_station_jitter_perf.py::test_loop_jitter_at_50_hz_on_sim6"
 
 
+@pytest.fixture(autouse=True)
+def _no_ci_run_attempt(monkeypatch):
+    """These tests run on CI too, where GITHUB_RUN_ATTEMPT is set: each test sets its own, or none."""
+    monkeypatch.delenv("GITHUB_RUN_ATTEMPT", raising=False)
+
+
 def case(nid, outcome="passed"):
     mod, name = nid.split("::", 1)
     body = {"passed": "", "failed": '<failure message="p99 over"/>', "error": '<error message="setup broke"/>',
@@ -28,7 +34,7 @@ def shard(root, name, code, cases=()):
     n, f = len(cases), sum(1 for c in cases if "<failure" in c)
     (d / f"junit-{name}.xml").write_text(f'<?xml version="1.0"?><testsuites><testsuite tests="{n}" failures="{f}">'
                                          + "".join(cases) + "</testsuite></testsuites>")
-    (d / f"exit-{name}.txt").write_text(f"{code}\n")
+    (d / f"exit-{name}.txt").write_text(f"{code} 1\n")  # CI writes the run attempt beside the code
 
 
 def results(tmp_path, **override):
@@ -80,7 +86,7 @@ def test_a_shard_that_left_no_results_is_refused(tmp_path, missing, match):
         fr.plan(r, SHARDS)
 
 
-@pytest.mark.parametrize("text", ["", "one", "-1", "1 2"])
+@pytest.mark.parametrize("text", ["", "one", "-1", "1 2 3", "1 x"])
 def test_an_unreadable_exit_code_is_refused(tmp_path, text):
     r = results(tmp_path, **{"timing-1": (1, [case(AGENT, "failed")])})
     (r / "junit-timing-1" / "exit-timing-1.txt").write_text(text)
@@ -247,11 +253,34 @@ def test_not_rescued_otherwise(tmp_path, verdicts, n, match):
         judge(attempts(tmp_path, *verdicts), n)
 
 
+def test_a_failed_shard_must_have_reported_in_this_run_attempt(tmp_path):
+    """A rerun shard that died before writing results leaves attempt 1's files: they rescue nothing in attempt 2."""
+    r = attempts(tmp_path, V("passed", "normal", run_attempt="2"), V("passed", "normal", run_attempt="2"))
+    with pytest.raises(fr.RetryRefused, match="timing-2: its results are from run attempt 1, this is 2"):
+        fr.judge(r, 2, SHARDS, "2")
+    with pytest.raises(fr.RetryRefused, match="from run attempt unknown"):
+        (r / "junit-timing-2" / "exit-timing-2.txt").write_text("1\n")
+        fr.plan(r, SHARDS, run_attempt="2")
+    # a shard that passed in attempt 1 and was not rerun keeps its old stamp, and that is fine
+    (r / "junit-timing-2" / "exit-timing-2.txt").write_text("1 2\n")
+    assert fr.plan(r, SHARDS, run_attempt="2") == {"timing-2": [AGENT]}
+
+
+def test_the_retry_refuses_results_from_an_earlier_attempt(tmp_path, monkeypatch, capsys):
+    r = results(tmp_path / "r", **{"timing-2": (1, [case(AGENT, "failed")])})
+    monkeypatch.setattr(fr.subprocess, "run", lambda *a, **k: pytest.fail("ran pytest on stale results"))
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    verdict = tmp_path / "verdict.json"
+    assert fr.run(r, SHARDS, verdict) == 1
+    assert json.loads(verdict.read_text())["outcome"] == "refused"
+    assert "did not report in this attempt" in capsys.readouterr().err
+
+
 def test_judge_replans_and_needs_the_run_attempt(tmp_path):
     r = attempts(tmp_path, V("passed", "normal"), V("passed", "normal"))
     with pytest.raises(fr.RetryRefused, match="no workflow run attempt"):
         fr.judge(r, 2, SHARDS, "")
-    (r / "junit-rest-1" / "exit-rest-1.txt").write_text("1\n")  # the shard results now show a non-timing failure
+    (r / "junit-rest-1" / "exit-rest-1.txt").write_text("1 1\n")  # the shard results now show a non-timing failure
     with pytest.raises(fr.RetryRefused):
         judge(r, 2)
 
@@ -274,12 +303,12 @@ def test_only_a_clean_report_of_test_failures_counts_as_failed(tmp_path, monkeyp
         return subprocess.CompletedProcess(cmd, code)
 
     monkeypatch.setattr(fr.subprocess, "run", fake_run)
-    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "3")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
     _here(tmp_path, monkeypatch, SLOW_CAL)
     verdict = tmp_path / "verdict.json"
     assert fr.run(r, SHARDS, verdict) == 1
     v = json.loads(verdict.read_text())
-    assert v["outcome"] == outcome and v["run_attempt"] == "3" and v["tests"] == [AGENT]
+    assert v["outcome"] == outcome and v["run_attempt"] == "1" and v["tests"] == [AGENT]
 
 
 def test_the_command_line(tmp_path, capsys, monkeypatch):
@@ -291,7 +320,7 @@ def test_the_command_line(tmp_path, capsys, monkeypatch):
     assert "not rescued: attempt 3 left no verdict" in capsys.readouterr().err
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
     assert fr.main(["fresh_retry.py", "judge", str(r), "2", *SHARDS]) == 1
-    assert "stale" in capsys.readouterr().err
+    assert "not rescued: timing-2: its results are from run attempt 1, this is 2" in capsys.readouterr().err
     for bad in (["fresh_retry.py"], ["fresh_retry.py", "judge", str(r)], ["fresh_retry.py", "judge", str(r), "2"],
                 ["fresh_retry.py", "judge", str(r), "two", *SHARDS], ["fresh_retry.py", "run", str(r)],
                 ["fresh_retry.py", str(r), "timing-1"]):

@@ -80,23 +80,31 @@ def failed_tests(junit: Path, root: Path = ROOT) -> tuple[list[str], int]:
     return failed, errors
 
 
-def exit_code(path: Path) -> int:
+def exit_code(path: Path) -> tuple[int, str]:
+    """The shard's pytest exit code and the workflow run attempt that wrote it (``"<code> <attempt>"``; the attempt
+    is empty in a file without one)."""
     if not path.is_file():
         raise RetryRefused(f"pytest exit code missing: {path}")
     text = path.read_text(encoding="utf-8").strip()
-    if not text.isdigit():
+    parts = text.split()
+    if not 1 <= len(parts) <= 2 or not all(p.isdigit() for p in parts):
         raise RetryRefused(f"pytest exit code unreadable: {path}: {text!r}")
-    return int(text)
+    return int(parts[0]), parts[1] if len(parts) == 2 else ""
 
 
-def plan(results: Path, shards: list[str], root: Path = ROOT) -> dict[str, list[str]]:
-    """Which tests to rerun, by the shard that failed them. Refuses unless all of the module text holds."""
+def plan(results: Path, shards: list[str], root: Path = ROOT, run_attempt: str = "") -> dict[str, list[str]]:
+    """Which tests to rerun, by the shard that failed them. Refuses unless all of the module text holds. With
+    ``run_attempt``, a shard that did not pass must have written its results in that attempt: a rerun shard that died
+    before reporting leaves the earlier attempt's files behind, and those prove nothing about this one."""
     if not shards or len(set(shards)) != len(shards):
         raise RetryRefused(f"shards must be named once each, got {shards}")
     out: dict[str, list[str]] = {}
     for shard in shards:
         d = results / f"junit-{shard}"
-        code = exit_code(d / f"exit-{shard}.txt")
+        code, wrote = exit_code(d / f"exit-{shard}.txt")
+        if code != 0 and run_attempt and wrote != run_attempt:
+            raise RetryRefused(f"{shard}: its results are from run attempt {wrote or 'unknown'!s}, this is "
+                               f"{run_attempt}: the shard did not report in this attempt")
         junit = d / f"junit-{shard}.xml"
         if not junit.is_file():
             raise RetryRefused(f"junit missing: {junit}")
@@ -174,7 +182,7 @@ def run(results: Path, shards: list[str], verdict: Path) -> int:
                                        "run_attempt": run_attempt, "why": why}, indent=1) + "\n", encoding="utf-8")
 
     try:
-        todo = plan(results, shards)
+        todo = plan(results, shards, run_attempt=run_attempt)
     except RetryRefused as e:
         say("refused", [], str(e))
         print(f"fresh-runner retry refused: {e}", file=sys.stderr)
@@ -216,7 +224,7 @@ def judge(results: Path, attempts: int, shards: list[str], run_attempt: str) -> 
         raise RetryRefused(f"need at least one attempt, got {attempts}")
     if not run_attempt:
         raise RetryRefused("no workflow run attempt to match the verdicts against")
-    want = [t for ts in plan(results, shards).values() for t in ts]
+    want = [t for ts in plan(results, shards, run_attempt=run_attempt).values() for t in ts]
     seen = []
     for i in range(1, attempts + 1):
         path = results / f"timing-retry-{i}" / "verdict.json"

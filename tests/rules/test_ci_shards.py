@@ -226,8 +226,9 @@ def test_every_timing_job_prints_its_runner_and_keeps_its_exit_code():
     assert "RPLAT_TIMING_CALIBRATION=" in cal["run"] and "RPLAT_PERF_LOG=" in cal["run"]
     assert names.index("Runner calibration") < names.index("Tests")
     run = steps[names.index("Tests")]["run"]
-    assert "set +e" in run and 'echo "$code" > exit-${{ matrix.shard }}.txt' in run and run.rstrip().endswith(
+    assert "set +e" in run and 'echo "$code $GITHUB_RUN_ATTEMPT" > exit-${{ matrix.shard }}.txt' in run and run.rstrip().endswith(
         'exit "$code"')
+    assert steps[-1]["with"]["overwrite"] is True  # a rerun of failed jobs replaces the earlier attempt's results
     up = steps[-1]["with"]["path"].splitlines()
     assert up == ["junit-${{ matrix.shard }}.xml", "exit-${{ matrix.shard }}.txt",
                   "calibration-${{ matrix.shard }}.json", "perf-${{ matrix.shard }}.log"]
@@ -243,6 +244,7 @@ def test_the_fresh_runner_retry_job_names_every_shard_and_ci_accepts_it_only_aft
     run = next(s["run"] for s in retry["steps"] if s.get("name", "").startswith("Rerun the failed timing tests"))
     assert run.split() == ["uv", "run", "python", "tests/fresh_retry.py", "run", "results", *shards]
     up = retry["steps"][-1]["with"]
+    assert up["overwrite"] is True
     assert up["name"] == "timing-retry-${{ matrix.attempt }}" and up["path"].splitlines()[0] == "verdict.json"
     steps = jobs["ci"]["steps"]
     gate = next(s["run"] for s in steps if s.get("name", "").startswith("Lint, every shard"))
