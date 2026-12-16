@@ -3,6 +3,7 @@
 The slot conformance tests (tests/conformance) run lerobot_act and lerobot_diffusion too. These add what a user of
 the trainer sees: an artifact the policy loads, trained on the training dataset directory with its norm, rows that
 never leave the expert's action range, cameras that are read, and no artifact left behind by a failed run."""
+import importlib.util
 import json
 import subprocess
 import sys
@@ -11,14 +12,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-pytest.importorskip("lerobot", reason="needs the lerobot extra: uv sync --extra lerobot")
-pytest.importorskip("torch", reason="needs the lerobot extra: uv sync --extra lerobot")
+from rplat import slots
+from rplat.adapters.policy import lerobot as lr
+from rplat.adapters.trainer import bc
+from rplat.adapters.trainer import lerobot as lt
+from rplat.slots import PolicyInput, Unsupported
 
-from rplat import slots  # noqa: E402
-from rplat.adapters.policy import lerobot as lr  # noqa: E402
-from rplat.adapters.trainer import bc  # noqa: E402
-from rplat.adapters.trainer import lerobot as lt  # noqa: E402
-from rplat.slots import PolicyInput, Unsupported  # noqa: E402
+# a mark, not a module-level skip: every test is still collected, so CI's shard count matches collection
+pytestmark = pytest.mark.skipif(not all(importlib.util.find_spec(m) for m in ("lerobot", "torch")),
+                                reason="needs the lerobot extra: uv sync --extra lerobot")
 
 JOINTS = ["a", "b", "c"]
 

@@ -4,16 +4,20 @@ LeRobot's own ``from_pretrained`` loads weights with ``strict=False``: a tensor 
 model's random init and only a log line says so. The first test shows that hazard on LeRobot itself; the rest show
 that rplat's ``preflight`` and ``load`` refuse every such artifact, naming the tensors, and never hold a half
 loaded model."""
+import importlib.util
+
 import pytest
 
-pytest.importorskip("lerobot", reason="needs the lerobot extra: uv sync --extra lerobot")
-torch = pytest.importorskip("torch", reason="needs the lerobot extra: uv sync --extra lerobot")
+from rplat import slots
+from rplat.adapters.policy import lerobot as lr
 
-from safetensors.torch import load as st_load  # noqa: E402
-from safetensors.torch import save as st_save  # noqa: E402
-
-from rplat import slots  # noqa: E402
-from rplat.adapters.policy import lerobot as lr  # noqa: E402
+HAS_EXTRA = all(importlib.util.find_spec(m) for m in ("lerobot", "torch"))
+# a mark, not a module-level skip: every test is still collected, so CI's shard count matches collection
+pytestmark = pytest.mark.skipif(not HAS_EXTRA, reason="needs the lerobot extra: uv sync --extra lerobot")
+if HAS_EXTRA:
+    import torch
+    from safetensors.torch import load as st_load
+    from safetensors.torch import save as st_save
 
 DROPPED = "model.action_head.weight"
 
