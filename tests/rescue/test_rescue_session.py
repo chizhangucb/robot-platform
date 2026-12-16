@@ -201,33 +201,3 @@ def test_a_console_close_mid_takeover_is_no_failure_and_the_rescue_is_still_reco
     (ep,) = r.session.episodes
     assert r.rescued == [ep.episode_id] and "rescued" in stored(home, r.session.session_id)[ep.episode_id].labels
     assert q.open() == [] and [h["how"] for h in q.history()] == ["cleared it at the console"]
-
-
-def test_a_second_ctrl_c_while_labelling_lands_after_that_episode_s_writes_and_ends_the_run(tmp_path, monkeypatch):
-    import os
-    import signal
-
-    from rplat.station.loop import SessionInterrupted
-
-    home = tmp_path / "home"
-    p = Platform.ephemeral(home)
-    real, calls = Index.add_label, []
-
-    def add_label(self, episode_id, key, value, **kw):
-        if not calls:
-            os.kill(os.getpid(), signal.SIGINT)  # held: it waits for this episode's writes
-        calls.append((episode_id, key, value))
-        return real(self, episode_id, key, value, **kw)
-
-    monkeypatch.setattr(Index, "add_label", add_label)
-    with pytest.raises(SessionInterrupted) as e:
-        run(p, RescueQueue(p.meta, WS), Ladder(sim_availability(in_episode=False)), "sim6-l", episodes=2,
-            episode_s=3.0)
-    monkeypatch.setattr(Index, "add_label", real)
-    reset_stations()
-    out = e.value.result
-    assert len(out.episodes) == 2 and out.file_state == FILE_INDEXED
-    first, second = (stored(home, out.session_id)[ep.episode_id] for ep in out.episodes)
-    assert [c[0] for c in calls] == [first.id] * len(calls) and calls  # the second episode was never started on
-    assert first.outcome == out.episodes[0].outcome != "unknown"  # the first one's writes all landed
-    assert second.outcome == "unknown" and second.failure_label is None

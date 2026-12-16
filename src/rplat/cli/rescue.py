@@ -158,6 +158,8 @@ def register(app: typer.Typer) -> None:
                 sim_time=sim_time, threaded=not sim_time, allow_fakes=cfg.allow_fakes)
         except SessionInterrupted as e:
             typer.echo(f"interrupted: session {e.result.path} is {e.result.file_state}", err=True)
+            if e.result.stopped and "not labelled" in e.result.stopped:  # a second Ctrl-C: say what was left
+                typer.echo(e.result.stopped, err=True)
             raise typer.Exit(130) from None
         except StationBlocked as e:
             typer.echo(f"station check did not pass, nothing moved:\n{e}", err=True)

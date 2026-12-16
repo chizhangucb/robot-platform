@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import math
 import queue as _queue
+import signal
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -334,14 +335,16 @@ class _Desk:
     def close(self, timeout_s: float = 10.0) -> bool:
         """Handle what is posted, then stop; nothing is recorded to the session after this returns."""
         ok = True
-        if self.inline:
-            self.pump()
-        elif self._thread.is_alive():
-            self._inbox.put(("stop", None))
-            self._thread.join(timeout_s)
-            ok = not self._thread.is_alive()
-        with self._lock:
-            self._closed = True
+        try:
+            if self.inline:
+                self.pump()
+            elif self._thread.is_alive():
+                self._inbox.put(("stop", None))
+                self._thread.join(timeout_s)
+                ok = not self._thread.is_alive()
+        finally:  # cut short (a second Ctrl-C): still nothing reaches the session file, which is being closed
+            with self._lock:
+                self._closed = True
         if not ok:
             self.problems.append(f"the rescue desk did not finish within {timeout_s} s")
         return ok
@@ -500,6 +503,48 @@ def _costs(ns: Sequence[int]) -> dict[str, float]:
             "p99": round(float(np.percentile(a, 99)), 2), "max": round(float(a.max()), 2)}
 
 
+class _CtrlC:
+    """SIGINT for one rescue run, on the main thread (elsewhere it changes nothing). While the episodes run a Ctrl-C
+    does what it did before (the previous handler: ``KeyboardInterrupt``). Once ``finalizing`` is set (the first
+    line of the run's finalization) the run's first Ctrl-C waits: it is noted (``deferred``), the desk close, the
+    seal, the index and the labels go on to their end, and then the run ends as interrupted. Any further Ctrl-C (the
+    run's second, counting one that ended the episodes) raises at once and sets ``again``, so a person can always
+    get out; what was not done by then is named. A held block (``rplat.stop_signals.held``) inside finalization runs
+    to its end first and then hands the signal on to this handler; Python runs a signal's handler once however many
+    times it came meanwhile, so two presses inside one held block count as one."""
+
+    def __init__(self) -> None:
+        self.finalizing = False
+        self.count = 0
+        self.deferred = False
+        self.again = False
+        self._prev: Any = None
+
+    def install(self) -> "_CtrlC":
+        if threading.current_thread() is threading.main_thread():
+            prev = signal.getsignal(signal.SIGINT)
+            if callable(prev):  # an ignored Ctrl-C stays ignored; one at SIG_DFL is left alone
+                self._prev = prev
+                signal.signal(signal.SIGINT, self._handle)
+        return self
+
+    def restore(self) -> None:
+        if self._prev is not None:
+            prev, self._prev = self._prev, None
+            signal.signal(signal.SIGINT, prev)
+
+    def _handle(self, signum: int, frame: Any) -> None:
+        self.count += 1
+        if not self.finalizing:
+            self._prev(signum, frame)
+            return
+        if self.count == 1:
+            self.deferred = True  # the writes go on; the run ends interrupted once they have landed
+            return
+        self.again = True
+        raise KeyboardInterrupt("Ctrl-C again while the session was being finished")
+
+
 def _file_facts(path: Any, rows: Sequence[Any]) -> dict[str, dict[str, Any]]:
     """Per episode of the indexed session, from the sealed file: the monitors whose alert it records for the
     episode, and whether a person took the arm over in it (a takeover reached ``correcting`` inside its span)."""
@@ -540,6 +585,9 @@ def _label_session(idx: Any, path: Any, session_id: str, task_key: str, judge: A
     except Exception as e:  # noqa: BLE001 (named; the labels still go on what this run saw itself)
         res.problems.append(f"reading the session file for labels failed: {type(e).__name__}: {e}")
         facts = {r.id: {"alerts": set(), "rescued": False} for r in rows}
+    except BaseException as e:  # a second Ctrl-C while reading: nothing labelled yet, named
+        res.problems.append(f"interrupted while labelling: episodes {[r.id for r in rows]} are not labelled")
+        return e
     labels: list[dict[str, Any]] = []
     for n, row in enumerate(rows):
         ep_id = row.id
@@ -731,102 +779,144 @@ def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: 
     def record(type_: str, data: dict[str, Any], episode_id: str | None) -> bool:
         return loop.w.call("event", type_, data, t_ns=now_ns(), episode_id=episode_id)[0]
 
+    guard = _CtrlC().install()  # from here every exit path closes the desk, seals, indexes and labels
+    caught: BaseException | None = None
     try:
-        desk.start(record)
-        meta.put(Event(workspace_id=workspace_id, station_id=station.id, type="policy_selected", data={
-            "session_id": session_id, "checkpoint_id": ck.id, "policy_adapter": ck.policy_adapter,
-            "selected_by": "explicit", "promotion_id": None}))
-        loop.setup()
-        if stuck_after_s is not None:
-            record("fault_seeded", {"fault": "stuck", "after_s": float(stuck_after_s),
-                                    "what": "the policy holds the arm where it is until its next reset"}, None)
-        for i in range(episodes):
-            ic = InitialCondition(seed=seed + i, arm_start={role: start})
-            ep = loop.run_episode(ic, source="sim", task_id=task.id, task_version=task.version)
-            out.episodes.append(ep)
-            if not desk.sync():
-                raise RuntimeError("the rescue desk did not answer within 10 s")
-            mine = sorted({a.monitor for a in tap.alerts if a.episode_id == ep.episode_id})
-            in_tray = {"success": True, "failure": False}.get(ep.outcome)
-            lab = judge.label(ep.episode_id or "ep_unknown", task.key, {"end_reason": ep.end_reason,
-                                                                         "in_tray": in_tray, "alerts": mine})
-            res.labels.append(lab.to_dict())  # for the climb now; the labels written come from the file, at the end
-            if desk.still_open():
-                out.stopped = f"station waits for a person: {desk.open.rung}: {desk.open.cause}"
-                break
-            if lab.outcome == "success":
-                ladder.reset(station.id, f"episode {ep.episode_id} succeeded")
-                continue
-            step = ladder.climb(station.id, f"episode {ep.episode_id}: {lab.tag}: {lab.cause}",
-                                sim_availability(in_episode=False))
-            res.steps.append(step.to_dict())
-            record("escalation", step.to_dict(), ep.episode_id)
-            if step.needs_person:
-                try:
-                    desk.ask(step, f"failure_judge:{lab.tag}", ep.episode_id, mid_episode=False)
-                except Exception as e:  # noqa: BLE001 (nothing moves between episodes: the run stops, named)
-                    desk.problems.append(f"the queue refused the request: {type(e).__name__}: {e}")
-                out.stopped = f"station waits for a person: {step.rung}: {step.cause}"
-                break
-    except (Stopped, StartPoseBlocked, SafetyError, PolicyError, RecordingFailed) as e:
-        out.stopped = f"{type(e).__name__}: {e}"
-    except BaseException as e:  # Ctrl-C or anything unexpected: the session is still sealed and indexed first
-        interrupt = e
-        out.stopped = f"interrupted: {type(e).__name__}: {e}".rstrip(": ")
-    finally:
-        desk.close()
-        ended = end_session(loop, writer, path, [("disconnecting the leader failed", leader.disconnect),
-                                                 ("closing the simulator failed", sim.close)])
-    interrupt = interrupt or ended.interrupt
-    if ended.problems:
-        out.stopped = out.stopped or "; ".join(ended.problems)
-    closed = ended.closed
-    if closed is not None and (closed.record_failure is not None or closed.abandoned):
-        out.stopped = out.stopped or f"recording failed: {closed.record_failure}; abandoned calls {closed.abandoned}"
-    out.file_state = FILE_NOT_INDEXED if ended.indexable else FILE_FAILED if ended.failed else FILE_UNSEALED
-    res.transitions = list(machine.log)
-    res.alerts = [a.to_dict() for a in tap.alerts]
-    res.steps = desk.steps + res.steps
-    res.desk = list(desk.events)
-    res.rescued = sorted(desk.rescued)  # with the takeovers the file holds, once it is labelled (below)
-    res.monitor_us = _costs(list(tap.costs_ns))
-    if isinstance(policy, StuckSeed):
-        res.seed = {"fault": "stuck", "after_s": float(stuck_after_s), "stuck_at_ns": policy.stuck_at_ns}
-    res.problems = list(desk.problems)
-    if desk.handled != len(tap.alerts):
-        res.problems.append(f"{len(tap.alerts)} alerts raised, {desk.handled} reached the rescue desk")
-    try:
-        if desk.claimed is not None:  # the sim person had it and did not finish: a real person must see it waiting
-            queue.release(station.id, rescuer.name, "the sim person's session ended before the rescue finished",
-                          request_id=desk.claimed.request_id)
-    except Exception as e:  # noqa: BLE001 (named in the result; the session is still indexed below)
-        res.problems.append(f"giving back the claim on {desk.claimed.request_id} failed: {type(e).__name__}: {e}")
-    try:
-        open_now = [e for e in queue.open() if e.station_id == station.id]
-        res.waiting = open_now[0].to_dict() if open_now else None
-    except Exception as e:  # noqa: BLE001 (named in the result; the session is still indexed below)
-        res.problems.append(f"reading the queue at the end failed: {type(e).__name__}: {e}")
-    try:
-        if not ended.indexable:
-            res.problems.append(f"no episode of this session is labelled: the session file is {out.file_state}")
-        else:
-            idx = Index(platform.home / "index")
-            index_session(platform, path)
-            out.file_state = FILE_INDEXED
-            # every episode the file holds, however it ended (a stop, a timeout, Ctrl-C): never only those
-            # run_episode returned
-            stop = _label_session(idx, path, session_id, task.key, judge, res,
-                                  returned={ep.episode_id: ep for ep in out.episodes if ep.episode_id},
-                                  alerts=list(tap.alerts), rescued=set(desk.rescued))
-            if stop is not None:  # a further Ctrl-C while labelling: the run ends now, the rest unlabelled
-                interrupt = interrupt or stop
+        try:
+            desk.start(record)
+            meta.put(Event(workspace_id=workspace_id, station_id=station.id, type="policy_selected", data={
+                "session_id": session_id, "checkpoint_id": ck.id, "policy_adapter": ck.policy_adapter,
+                "selected_by": "explicit", "promotion_id": None}))
+            loop.setup()
+            if stuck_after_s is not None:
+                record("fault_seeded", {"fault": "stuck", "after_s": float(stuck_after_s),
+                                        "what": "the policy holds the arm where it is until its next reset"}, None)
+            for i in range(episodes):
+                ic = InitialCondition(seed=seed + i, arm_start={role: start})
+                ep = loop.run_episode(ic, source="sim", task_id=task.id, task_version=task.version)
+                out.episodes.append(ep)
+                if not desk.sync():
+                    raise RuntimeError("the rescue desk did not answer within 10 s")
+                mine = sorted({a.monitor for a in tap.alerts if a.episode_id == ep.episode_id})
+                in_tray = {"success": True, "failure": False}.get(ep.outcome)
+                lab = judge.label(ep.episode_id or "ep_unknown", task.key, {"end_reason": ep.end_reason,
+                                                                             "in_tray": in_tray, "alerts": mine})
+                res.labels.append(lab.to_dict())  # for the climb now; the labels written come from the file, at the end
+                if desk.still_open():
+                    out.stopped = f"station waits for a person: {desk.open.rung}: {desk.open.cause}"
+                    break
+                if lab.outcome == "success":
+                    ladder.reset(station.id, f"episode {ep.episode_id} succeeded")
+                    continue
+                step = ladder.climb(station.id, f"episode {ep.episode_id}: {lab.tag}: {lab.cause}",
+                                    sim_availability(in_episode=False))
+                res.steps.append(step.to_dict())
+                record("escalation", step.to_dict(), ep.episode_id)
+                if step.needs_person:
+                    try:
+                        desk.ask(step, f"failure_judge:{lab.tag}", ep.episode_id, mid_episode=False)
+                    except Exception as e:  # noqa: BLE001 (nothing moves between episodes: the run stops, named)
+                        desk.problems.append(f"the queue refused the request: {type(e).__name__}: {e}")
+                    out.stopped = f"station waits for a person: {step.rung}: {step.cause}"
+                    break
+        except (Stopped, StartPoseBlocked, SafetyError, PolicyError, RecordingFailed) as e:
+            caught = e  # no call in these handlers: a Ctrl-C cannot land between here and the finally
+        except BaseException as e:  # Ctrl-C or anything unexpected: the session is still sealed and indexed first
+            interrupt = e
+        finally:
+            guard.finalizing = True  # first, no call before it: from here the run's first Ctrl-C waits (``_CtrlC``)
+        # Finalization. Each step catches what a second Ctrl-C raises in it and the next step still runs, up to the
+        # seal; after a second Ctrl-C the index and the labels are skipped and named.
+        try:
+            desk.close()
+        except BaseException as e:  # a second Ctrl-C: the desk is left; the file is still sealed below
+            interrupt = interrupt or e
+        ended = None
+        try:
+            ended = end_session(loop, writer, path, [("disconnecting the leader failed", leader.disconnect),
+                                                     ("closing the simulator failed", sim.close)])
+        except BaseException as e:  # end_session catches its own steps' interrupts; anything past them, named
+            interrupt = interrupt or e
+        try:
+            if caught is not None:
+                out.stopped = f"{type(caught).__name__}: {caught}"
+            elif interrupt is not None:
+                out.stopped = f"interrupted: {type(interrupt).__name__}: {interrupt}".rstrip(": ")
+            if ended is None:
+                out.file_state = FILE_UNSEALED
             else:
-                out.jitter = jitter(path)
-                res.report = handover_report(path, limits.max_step)
-    except BaseException as e:
-        if isinstance(e, Exception) and interrupt is None:
-            raise
-        interrupt = interrupt or e
-    if interrupt is not None:
-        raise_interrupt(interrupt, out)
-    return res
+                interrupt = interrupt or ended.interrupt
+                if ended.problems:
+                    out.stopped = out.stopped or "; ".join(ended.problems)
+                closed = ended.closed
+                if closed is not None and (closed.record_failure is not None or closed.abandoned):
+                    out.stopped = out.stopped or (f"recording failed: {closed.record_failure}; abandoned calls "
+                                                  f"{closed.abandoned}")
+                out.file_state = FILE_NOT_INDEXED if ended.indexable else FILE_FAILED if ended.failed else FILE_UNSEALED
+            res.transitions = list(machine.log)
+            res.alerts = [a.to_dict() for a in tap.alerts]
+            res.steps = desk.steps + res.steps
+            res.desk = list(desk.events)
+            res.rescued = sorted(desk.rescued)  # with the takeovers the file holds, once it is labelled (below)
+            res.monitor_us = _costs(list(tap.costs_ns))
+            if isinstance(policy, StuckSeed):
+                res.seed = {"fault": "stuck", "after_s": float(stuck_after_s), "stuck_at_ns": policy.stuck_at_ns}
+            res.problems = list(desk.problems)
+            if desk.handled != len(tap.alerts):
+                res.problems.append(f"{len(tap.alerts)} alerts raised, {desk.handled} reached the rescue desk")
+        except BaseException as e:  # a second Ctrl-C while summing up: named below
+            interrupt = interrupt or e
+        try:
+            if desk.claimed is not None and not guard.again:  # the sim person did not finish: a person must see it
+                queue.release(station.id, rescuer.name, "the sim person's session ended before the rescue finished",
+                              request_id=desk.claimed.request_id)
+        except Exception as e:  # noqa: BLE001 (named in the result; the session is still indexed below)
+            res.problems.append(f"giving back the claim on {desk.claimed.request_id} failed: {type(e).__name__}: {e}")
+        except BaseException as e:  # a second Ctrl-C
+            interrupt = interrupt or e
+        try:
+            if not guard.again:
+                open_now = [e for e in queue.open() if e.station_id == station.id]
+                res.waiting = open_now[0].to_dict() if open_now else None
+        except Exception as e:  # noqa: BLE001 (named in the result; the session is still indexed below)
+            res.problems.append(f"reading the queue at the end failed: {type(e).__name__}: {e}")
+        except BaseException as e:  # a second Ctrl-C
+            interrupt = interrupt or e
+        try:
+            if guard.again:  # a second Ctrl-C: out now; the file stays sealed for a later run to index
+                pass
+            elif ended is None or not ended.indexable:
+                res.problems.append(f"no episode of this session is labelled: the session file is {out.file_state}")
+            else:
+                idx = Index(platform.home / "index")
+                index_session(platform, path)
+                out.file_state = FILE_INDEXED
+                # every episode the file holds, however it ended (a stop, a timeout, Ctrl-C): never only those
+                # run_episode returned
+                stop = _label_session(idx, path, session_id, task.key, judge, res,
+                                      returned={ep.episode_id: ep for ep in out.episodes if ep.episode_id},
+                                      alerts=list(tap.alerts), rescued=set(desk.rescued))
+                if stop is not None:  # a further Ctrl-C while labelling: the run ends now, the rest unlabelled
+                    interrupt = interrupt or stop
+                else:
+                    out.jitter = jitter(path)
+                    res.report = handover_report(path, limits.max_step)
+        except BaseException as e:
+            if isinstance(e, Exception) and interrupt is None:
+                raise
+            interrupt = interrupt or e
+        left = [x for x in (ep.episode_id for ep in out.episodes) if x and x not in res.written]
+        if guard.again and (left or out.file_state != FILE_INDEXED):
+            why = (f"Ctrl-C again while the session was being finished: the file is {out.file_state}; episodes "
+                   f"{left} and any episode run_episode did not return are not labelled")
+            res.problems.append(why)
+            out.stopped = f"{out.stopped}; {why}" if out.stopped else why
+        if guard.deferred and interrupt is None:  # the first Ctrl-C waited for the writes: the run ends interrupted now
+            interrupt = KeyboardInterrupt("Ctrl-C while the session was being finished (held until it was sealed, "
+                                          "indexed and labelled)")
+            out.stopped = out.stopped or f"interrupted: {interrupt}"
+        if interrupt is not None:
+            raise_interrupt(interrupt, out)
+        return res
+    finally:
+        guard.restore()
