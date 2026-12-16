@@ -1654,7 +1654,9 @@ def finish_run(platform: Any, out: Any, ended: Ended, interrupt: BaseException |
                 out.blob_key = f"sessions/{Path(out.path).name}"  # stored: said even if the indexing is cut short
             else:
                 out.blob_problem = stored[1]
-            built = index_session(platform, out.path, lock_timeout_s=index_wait_s)
+            # the deadline only when one is set: the call is otherwise exactly as before
+            built = (index_session(platform, out.path) if index_wait_s is None else
+                     index_session(platform, out.path, lock_timeout_s=index_wait_s))
             out.file_state = FILE_INDEXED
             out.blob_problem = not_stored(stored, built)
             out.blob_key = f"sessions/{Path(out.path).name}" if out.blob_problem is None else None
