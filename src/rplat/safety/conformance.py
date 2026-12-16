@@ -1,8 +1,9 @@
 """Raw motor writes for slot conformance tests, on fakes only.
 
 Conformance checks an adapter's own contract (a wrong length is refused, torque off stops ``act``), so it calls
-the marked methods directly instead of through System 0. Each function here refuses any adapter whose class does
-not itself state ``FAKE = True`` (``rplat.slots.is_fake``), except to call the slot interface's own refusing
+the marked methods directly instead of through System 0. Each function here refuses any adapter that is not a fake
+when asked now (``rplat.slots.is_fake`` with the adapter: its class states ``FAKE = True`` and, for a hardware
+adapter's fake, it runs on its fake backend), except to call the slot interface's own refusing
 default (an undeclared capability), which moves nothing. ``tests/rules`` allows importing this module only from
 ``tests/conformance``.
 """
@@ -10,12 +11,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from rplat.slots import LineIO, Robot, Teleop, is_fake
+from rplat.slots import FakeDeviceRefused, LineIO, Robot, Teleop, is_fake
 
 
 def _fake_only(adapter: Any, interface: type, method: str) -> None:
-    if is_fake(type(adapter)):
-        return
+    try:
+        if is_fake(adapter):
+            return
+    except FakeDeviceRefused as e:
+        raise PermissionError(f"refusing a raw motor write: {e}") from None
     if getattr(type(adapter), method, None) is getattr(interface, method):
         return  # the interface's default: raises Unsupported, moves nothing
     raise PermissionError(f"refusing a raw motor write to non-fake {type(adapter).__qualname__}: real motion "
