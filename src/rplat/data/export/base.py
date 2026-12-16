@@ -773,9 +773,10 @@ def _retract(ds: Datasets, out: Path, event: Event, reason: str) -> list[str]:
     try:
         os.replace(out, hidden)
     except FileNotFoundError:
-        if out.exists() or not hidden.exists():
+        if out.exists():
             raise
-        # another process (a retention re-check, CHI-999) moved it out of place first: the published name is gone
+        # another process (a retention re-check, CHI-999) took it out of place first: nothing is readable at the
+        # published name, so it is never reported "still readable"
         return _finish_retraction(ds, hidden, event.id, reason)
     except OSError as e:
         err = f"{type(e).__name__}: {e}"
@@ -877,9 +878,11 @@ def retry_retractions(ds: Datasets, extra: Sequence[Path] = ()) -> list[dict[str
                 try:
                     os.replace(path, _hidden(path, ev.id))
                 except OSError as e:
-                    out.append({"export_id": ev.id, "path": str(path), "state": "still readable",
-                                "detail": f"{type(e).__name__}: {e}"})
-                    continue
+                    if not (isinstance(e, FileNotFoundError) and not path.exists()):
+                        out.append({"export_id": ev.id, "path": str(path), "state": "still readable",
+                                    "detail": f"{type(e).__name__}: {e}"})
+                        continue
+                    # another run took it out of place meanwhile: nothing readable there, finish below
             else:
                 reason += f" (its path now holds export {holder}, left alone: {path})"
         hidden = _hidden(path, ev.id)

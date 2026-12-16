@@ -3,6 +3,7 @@ refused export reports the retractions it retried. CHI-999: retention re-checks 
 the rename never finished, removes lease files of killed runs, and ``retention run --apply`` exits 3 when an export
 is still readable. Each test here failed on origin/main 2a11c1e."""
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -301,3 +302,43 @@ def test_a_live_or_still_needed_lease_file_is_kept(world):
         os.close(fd)
     assert done.lease_files_removed == []
     assert live.file.exists() and named.file.exists() and fresh.exists()
+
+
+def test_an_export_retracted_by_another_process_first_is_never_called_still_readable(world, tmp_path, monkeypatch):
+    """A retention re-check (another process) took the export away while the export itself was retracting it: the
+    export's own rename then finds nothing. It used to say "STILL READABLE" (RetractionFailed, exit 3) about a path
+    that holds nothing."""
+    rev, ids = revision(world, pattern_specs(1))
+    out = tmp_path / "out"
+    real = base.os.replace
+
+    def replace(src, dst):
+        got = real(src, dst)
+        if Path(dst) == out:
+            world.ds.meta.update(Episode, ids[0], allowed_exports=())
+            shutil.rmtree(out)  # the other process moved it out of place and removed it
+        return got
+
+    monkeypatch.setattr(base.os, "replace", replace)
+    with pytest.raises(ExportRefused) as e:
+        export_revision(world.ds, rev, "lerobot", out)
+    assert not isinstance(e.value, RetractionFailed) and "STILL READABLE" not in str(e.value)
+    assert not out.exists() and world.ds.meta.find(Event, type=EXPORT_EVENT) == []
+
+
+def test_a_retry_whose_export_was_taken_away_meanwhile_is_not_still_readable(world, tmp_path, monkeypatch):
+    """The same race in ``retry_retractions``: another run took the export out of place between the check and the
+    rename. Nothing is readable, so it is finished, not reported "still readable"."""
+    rev, ids, out, failed = _failed_retraction(world, tmp_path, monkeypatch)
+    real = base.os.replace
+
+    def replace(src, dst):
+        if Path(src) == out:
+            shutil.rmtree(out)
+            raise FileNotFoundError(2, "No such file or directory", str(src))
+        return real(src, dst)
+
+    monkeypatch.setattr(base.os, "replace", replace)
+    got = base.retry_retractions(world.ds)
+    assert [(r["export_id"], r["state"]) for r in got] == [(failed.id, "retracted")]
+    assert world.ds.meta.get(Event, failed.id).type == CANCELLED_EVENT
