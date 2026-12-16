@@ -55,6 +55,7 @@ def _accept(ctx, station, config, policy, suite, workspace, as_json) -> None:
     from rplat.config import Config, ConfigError
     from rplat.eval.acceptance import AcceptanceRefused, ReportNotWritten, build_report, write_report
     from rplat.platform import Platform
+    from rplat.schema import Event
     from rplat.station.discovery import require_allowed
     from rplat.station.snapshot import LOCAL_WORKSPACE_ID
 
@@ -75,6 +76,7 @@ def _accept(ctx, station, config, policy, suite, workspace, as_json) -> None:
         raise typer.Exit(2) from None
     say = (lambda m: None) if js else (lambda m: typer.echo(m, err=True))
     ws = workspace or LOCAL_WORKSPACE_ID
+    rep = None
     try:
         rep = build_report(platform, station=station, workspace_id=ws, wiring=wiring, suite=suite,
                            allow_fakes=cfg.allow_fakes, progress=say)
@@ -87,7 +89,12 @@ def _accept(ctx, station, config, policy, suite, workspace, as_json) -> None:
         typer.echo(str(e), err=True)
         raise typer.Exit(4) from None
     except KeyboardInterrupt as e:
-        typer.echo(f"interrupted: {type(e).__name__}; no report was recorded", err=True)
+        rid = getattr(rep, "report_id", None) if rep is not None else None
+        if rid is not None and platform.meta.try_get(Event, rid) is not None:
+            told = f"report {rid} is recorded as not written (no document)"
+        else:
+            told = "no report was recorded (trials the suite already ran stay recorded, with no verdict)"
+        typer.echo(f"interrupted: {type(e).__name__}; {told}", err=True)
         raise typer.Exit(stop_signals.exit_code(e)) from None
     text = "\n".join([rep.render(), f"report {Path(rep.files['md']['path'])}",
                       f"recorded as {rep.report_id}: rplat lineage {rep.report_id}"])

@@ -209,8 +209,12 @@ def test_a_document_that_cannot_be_put_in_place_is_never_visible_and_is_recorded
 
 
 def test_the_command_says_when_the_document_was_not_written(home, monkeypatch):
+    real = os.replace
+
     def replace(a, b):
-        raise OSError(28, "No space left on device")
+        if "acceptance" in str(b):
+            raise OSError(28, "No space left on device")
+        return real(a, b)
 
     monkeypatch.setattr(acc.os, "replace", replace)
     r = cli("accept", "--station", "sim6", "--min-success", "0.01", "--cases", "1", "--episode-s", "6", home=home)
@@ -276,3 +280,143 @@ def test_a_twin_whose_record_or_saved_fit_does_not_check_shows_no_number(home):
     (folder / "scene.yaml").write_text("not: [a scene")
     sec, nums = acc.twin_section(p, st, st.workspace_id)
     assert nums == [] and "cannot be read" in sec["notes"][0]
+
+
+# ---------------------------------------------------------------- found by the self-check (each failed before its fix)
+
+
+def _signed_off_world():
+    """A fake-store station whose default was promoted on a confirming comparison over a clean baseline."""
+    from types import SimpleNamespace
+
+    from rplat.adapters.meta.fake import FakeMetaStore
+    from rplat.improve.promote import promotion_id
+    from rplat.schema import Checkpoint, Comparison, DeviceBinding, Promotion, Station, StationSnapshot
+    from rplat.schema.examples import example_execution_settings
+
+    meta, ws, es, task = FakeMetaStore(), new_id("ws"), example_execution_settings(), new_id("task")
+    base = meta.put(Checkpoint(workspace_id=ws, task_id=task, policy_adapter="bc_mlp", execution=es))
+    ck = meta.put(Checkpoint(workspace_id=ws, task_id=task, policy_adapter="bc_mlp", execution=es, parent_id=base.id))
+    st = meta.put(Station(workspace_id=ws, name="sim6"))
+    snap = meta.put(StationSnapshot(workspace_id=ws, station_id=st.id, version=1,
+                                    devices=[DeviceBinding(role="cam", kind="camera", adapter="sim", serial="1")]))
+    meta.update(Station, st.id, current_snapshot_id=snap.id, live_checkpoint_id=ck.id)
+    cmp = meta.put(Comparison(workspace_id=ws, plan_id=new_id("tp"), baseline_id=base.id, candidate_id=ck.id,
+                              n_baseline=20, n_candidate=20, p_baseline=0.4, p_candidate=0.8, ci_diff=(0.2, 0.6),
+                              ci_level=0.95, p_value=0.01, decision="candidate_better", exploratory=False))
+    meta.put(Promotion(id=promotion_id(ws, st.id, 0), workspace_id=ws, station_id=st.id, checkpoint_id=base.id,
+                       approved_by=new_id("mem"), action="promote"))
+    meta.put(Promotion(id=promotion_id(ws, st.id, 1), workspace_id=ws, station_id=st.id, checkpoint_id=ck.id,
+                       previous_checkpoint_id=base.id, comparison_id=cmp.id, approved_by=new_id("mem"),
+                       action="promote"))
+    return SimpleNamespace(meta=meta, ws=ws, st=meta.get(Station, st.id), ck=ck, base=base, snap=snap)
+
+
+def _sign_off(w, monkeypatch, during):
+    from types import SimpleNamespace
+
+    from rplat.eval import regression as rg
+
+    monkeypatch.setattr("rplat.improve.round.rests_on_every_pair", lambda meta, c: None)
+    monkeypatch.setattr("rplat.improve.promote.verify_for_station", lambda *a, **k: None)
+    monkeypatch.setattr(acc, "twin_section", lambda *a, **k: (None, []))
+    monkeypatch.setattr(acc, "trace", lambda meta, ws, nums: (list(nums), {n.source_id: [] for n in nums}, []))
+    suite = RegressionSuite(cases=1, min_success=0.05)
+    result = rg.RegressionResult(new_id("ev"), new_id("tp"), w.ck.id, w.st.id, w.snap.id, suite,
+                                 rg.Verdict(1, 1, 1, 1.0, 0.8, 1.0, 0.95, "pass", ()), [])
+
+    def run_suite(platform, suite, *, station, checkpoint_id, **kw):
+        during(platform, station, checkpoint_id)
+        return result
+
+    monkeypatch.setattr("rplat.eval.regression.run_suite", run_suite)
+    monkeypatch.setattr("rplat.eval.regression.check_recorded", lambda *a: result)
+    return acc.build_report(SimpleNamespace(meta=w.meta, home=Path("/nonexistent")), station="sim6",
+                            workspace_id=w.ws, wiring=SimpleNamespace(role="follower"), suite=suite, allow_fakes=True)
+
+
+def _regressed(w, platform, station, checkpoint_id):
+    from rplat.improve.promote import append_check, promotion_id
+
+    append_check(platform.meta, workspace_id=w.ws, station_id=station.id, data={
+        "regressed": True, "checkpoint_id": checkpoint_id, "promotion_id": promotion_id(w.ws, station.id, 1),
+        "baseline_id": w.base.id, "reasons": ["recorded while the suite ran"]})
+
+
+def test_the_signed_off_world_is_accepted_when_nothing_happens(monkeypatch):
+    w = _signed_off_world()
+    rep = _sign_off(w, monkeypatch, lambda *a: None)
+    assert rep.accepted, [c.to_dict() for c in rep.checks]
+
+
+def test_a_regression_recorded_while_the_suite_runs_is_not_signed_off(monkeypatch):
+    w = _signed_off_world()
+    rep = _sign_off(w, monkeypatch, lambda *a: _regressed(w, *a))
+    by = {c.name: c for c in rep.checks}
+    assert not rep.accepted and not by["no_regression"].ok and "while the suite ran" in by["no_regression"].detail
+    assert [c.name for c in rep.checks] == list(acc.CHECKS)
+
+
+def test_a_default_that_changes_while_the_suite_runs_is_not_signed_off(monkeypatch):
+    from rplat.improve.promote import promotion_id
+    from rplat.schema import Promotion
+
+    w = _signed_off_world()
+
+    def rolled_back(platform, station, checkpoint_id):
+        platform.meta.put(Promotion(id=promotion_id(w.ws, station.id, 2), workspace_id=w.ws, station_id=station.id,
+                                    checkpoint_id=w.base.id, previous_checkpoint_id=w.ck.id,
+                                    approved_by=new_id("mem"), action="rollback"))
+
+    rep = _sign_off(w, monkeypatch, rolled_back)
+    by = {c.name: c for c in rep.checks}
+    assert not rep.accepted and not by["promoted"].ok and "while the suite ran" in by["promoted"].detail
+
+
+def test_an_unreadable_calibration_is_a_note_not_a_crash(home, monkeypatch):
+    from rplat.schema import Station
+
+    assert cli("twin", "build", "sim6", home=home, fakes=False).exit_code == 0
+    p = Platform.ephemeral(home)
+    st = p.meta.find(Station, name="sim6")[0]
+    (home / "work" / "twins" / st.workspace_id / "sim6" / "sysid.json").write_bytes(b"{}")
+    real = Path.read_bytes
+
+    def read_bytes(self):
+        if self.name == "sysid.json":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    sec, nums = acc.twin_section(p, st, st.workspace_id)
+    assert nums == [] and "cannot be read" in sec["notes"][-1] and "PermissionError" in sec["notes"][-1], sec
+
+
+@pytest.mark.parametrize("name", ["../../twins/ws_x/victim", "a/b", "..", ".", "", "sim6\x00"])
+def test_a_station_name_that_is_not_a_plain_name_is_never_used_as_a_path(home, monkeypatch, name):
+    from types import SimpleNamespace
+
+    from rplat.schema import Station, Twin
+
+    p = Platform.ephemeral(home)
+    st = p.meta.find(Station, name="sim6")[0]
+    p.meta.put(Twin(workspace_id=st.workspace_id, station_id=st.id, fidelity_level="L1", scene_digest="d"))
+    monkeypatch.setattr("rplat.twin.scene.Scene.load", lambda path: pytest.fail(f"read {path}"))
+    sec, nums = acc.twin_section(p, SimpleNamespace(id=st.id, name=name), st.workspace_id)
+    assert nums == [] and "not a plain name" in sec["notes"][0], sec
+
+
+def test_an_interrupt_after_the_report_is_recorded_says_so(home, monkeypatch):
+    real, calls = os.replace, []
+
+    def replace(a, b):
+        calls.append(b) if "acceptance" in str(b) else None
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return real(a, b)
+
+    monkeypatch.setattr(acc.os, "replace", replace)
+    r = cli("accept", "--station", "sim6", "--min-success", "0.01", "--cases", "1", "--episode-s", "6", home=home)
+    ev = [e for e in Platform.ephemeral(home).meta.find(Event) if e.type == acc.EVENT]
+    assert r.exit_code == 130 and len(ev) == 1 and ev[0].data["written"] is False
+    assert f"{ev[0].id} is recorded as not written" in r.output and "no report was recorded" not in r.output, r.output

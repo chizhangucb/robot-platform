@@ -43,6 +43,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -52,6 +53,7 @@ from typing import Any
 EVENT = "acceptance_report"
 CHECKS = ("station", "promoted", "confirmed", "no_regression", "verifies_here", "regression_suite", "lineage")
 FOUR = frozenset({"station_snapshot", "dataset_revision", "checkpoint", "trial_plan"})
+_PLAIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")  # a station name used as one folder name, never a path
 SHOWN = FOUR | {"twin", "station"}  # the kinds of a chain the document lists (``lineage`` in the JSON has all)
 #: what a number's chain must reach, by the id prefix of the record it was read from
 NEEDS: dict[str, frozenset[str]] = {
@@ -274,6 +276,9 @@ def twin_section(platform: Any, station: Any, workspace_id: str) -> tuple[dict[s
         return {"twin_id": None, "level": None, "notes": [f"{len(recs)} twin records name this station: not shown"]}, []
     rec = recs[0]
     out: dict[str, Any] = {"twin_id": rec.id, "level": None, "gates_passed": [], "notes": []}
+    if not isinstance(station.name, str) or not _PLAIN.fullmatch(station.name):
+        out["notes"].append(f"the name of station {station.id} is not a plain name: its twin folder is not read")
+        return out, []
     folder = Path(platform.home) / "work" / "twins" / workspace_id / station.name
     try:
         from rplat.twin import fidelity as fid
@@ -298,7 +303,11 @@ def twin_section(platform: Any, station: Any, workspace_id: str) -> tuple[dict[s
         return out, []
     from rplat.twin import sysid
 
-    raw = fit.read_bytes()  # read once: the bytes hashed are the bytes parsed
+    try:
+        raw = fit.read_bytes()  # read once: the bytes hashed are the bytes parsed
+    except OSError as e:
+        out["notes"].append(f"the saved calibration cannot be read: {type(e).__name__}: {' '.join(str(e).split())}")
+        return out, []
     try:
         res = sysid.SysIdResult.from_json(raw.decode("utf-8"))
     except (sysid.SysIdError, ValueError, KeyError, TypeError) as e:
@@ -317,6 +326,30 @@ def twin_section(platform: Any, station: Any, workspace_id: str) -> tuple[dict[s
     return out, [Number("twin.heldout_rms_m", float(res.heldout_rms), rec.id),
                  Number("twin.fit_rms_m", float(res.fit_rms), rec.id),
                  Number("twin.tolerance_m", float(res.tolerance), rec.id)]
+
+
+def _still_so(meta: Any, rep: AcceptanceReport, st: Any, ck_id: str, workspace_id: str, history: Any,
+              refused: type[Exception], say: Any) -> None:
+    """The history is read again after the suite: a default that moved or a regression recorded while the suite ran
+    fails the check it changes. The report is as of this read."""
+
+    def fail(name: str, detail: str) -> None:
+        i = next(i for i, c in enumerate(rep.checks) if c.name == name)
+        rep.checks[i] = Check(name, False, detail)
+        say(f"{name}: FAIL: {detail}")
+
+    try:
+        h = history(meta, workspace_id, st.id)
+    except refused as e:
+        fail("promoted", f"the promotion history cannot be read after the suite ran: {e}")
+        return
+    now, _ = h.runnable(st.name)
+    if now != ck_id:
+        fail("promoted", f"while the suite ran the station's default became {now or 'nothing runnable'} "
+                         f"(it was {ck_id}): the suite does not speak for it")
+    regs = h.regressions_of(ck_id)
+    if regs:
+        fail("no_regression", f"recorded regressed by {regs[-1].id} while the suite ran")
 
 
 def build_report(platform: Any, *, station: str, workspace_id: str, wiring: Any, suite: Any, allow_fakes: bool,
@@ -431,6 +464,7 @@ def build_report(platform: Any, *, station: str, workspace_id: str, wiring: Any,
         done("regression_suite", False, f"the recorded verdict does not read back: {e}")
         return finish()
     v = back.verdict
+    _still_so(meta, rep, st, ck_id, workspace_id, history, PromotionRefused, say)
     done("regression_suite", v.verdict == "pass",
          ("" if v.verdict == "pass" else f"{v.verdict}: ") + f"{v.successes} of {v.judged} judged ({v.planned} cases), {v.ci_level:.0%} interval "
          f"[{v.ci_low:.3f}, {v.ci_high:.3f}], bar {float(suite.min_success):g}"
