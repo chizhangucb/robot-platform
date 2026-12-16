@@ -54,6 +54,7 @@ The default everywhere is the dry run. Stale ``.partial-*`` export directories a
 """
 from __future__ import annotations
 
+import contextvars
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -312,9 +313,13 @@ def _partials(ds: Datasets) -> list[str]:
     return sorted(str(p) for parent in export_parents(ds) for p in stale_partials(parent))
 
 
-def plan(ds: Datasets, rule: Rule, *, now_ns: int | None = None, exports: bool = True) -> Plan:
-    """What the rule would do. Deletes nothing. ``exports=False`` leaves out the exports' retractions and re-checks
-    (``apply`` ran them already)."""
+#: Set while ``apply`` plans: it re-checked the exports already, so the plan leaves them out (the plan's signature
+#: stays as it is: tests wrap ``plan`` to run another apply inside it).
+_IN_APPLY: contextvars.ContextVar[bool] = contextvars.ContextVar("rplat_retention_in_apply", default=False)
+
+
+def plan(ds: Datasets, rule: Rule, *, now_ns: int | None = None) -> Plan:
+    """What the rule would do. Deletes nothing."""
     now = _now() if now_ns is None else now_ns
     everyone = _sessions(ds)
     sessions = {sid: s for sid, s in everyone.items()
@@ -368,7 +373,7 @@ def plan(ds: Datasets, rule: Rule, *, now_ns: int | None = None, exports: bool =
                     v.detail = f"blob key {shared} is also session {kept_keys[shared]}'s, which is kept"
                     changed = True
     return Plan(rule, False, [verdicts[s] for s in sorted(verdicts)], _partials(ds),
-                retractions=[*pending_retractions(ds), *recheck_exports(ds, apply=False)] if exports else [])
+                retractions=[] if _IN_APPLY.get() else [*pending_retractions(ds), *recheck_exports(ds, apply=False)])
 
 
 def _holders(sessions: dict[str, Session]) -> dict[str, set[str]]:
@@ -731,7 +736,11 @@ def _apply(ds: Datasets, rule: Rule, lease: Lease, now_ns: int | None) -> Plan:
     retractions = [*retry_retractions(ds), *recheck_exports(ds, apply=True)]
     recovered = recover(ds, lease=lease)
     swept = sweep_files(ds, lease)
-    first = plan(ds, rule, now_ns=now_ns, exports=False)
+    token = _IN_APPLY.set(True)
+    try:
+        first = plan(ds, rule, now_ns=now_ns)
+    finally:
+        _IN_APPLY.reset(token)
     sessions = _sessions(ds)
     holders = _holders(sessions)
     by_id = {v.session_id: v for v in first.verdicts}
