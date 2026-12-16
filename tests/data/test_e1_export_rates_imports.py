@@ -149,9 +149,10 @@ def test_one_export_never_mixes_applied_and_commanded_actions(world, tmp_path):
     assert not (tmp_path / "out").exists()
 
 
-def _imported_session(path, *, skip, importer="lerobot_import"):
-    """A session whose ``source_import`` event names ``importer``, with an applied action on every step but ``skip``:
-    what the sink never writes, so a raw file is the only way to get one."""
+def _imported_session(path, *, skip, importer="lerobot_import", pause=()):
+    """A session whose ``source_import`` event names ``importer``, with an applied action on every step but ``skip``,
+    and the steps in ``pause`` in the ``pause`` phase (dropped by the training view): what the sink never writes, so
+    a raw file is the only way to get one."""
     clock = Clock()
     meta = new_meta(workspace_id=new_id("ws"), station_id=new_id("sta"), started_at_ns=clock.t)
     w = SessionWriter(path, meta, clock_ns=clock)
@@ -168,7 +169,7 @@ def _imported_session(path, *, skip, importer="lerobot_import"):
         w.action_commanded(ARM, t, [p + 0.01 for p in pos])
         if i not in skip:
             w.action_applied(ARM, t + 1000, pos)
-        w.control_step(ARM, t, i, control_source="human", takeover_phase="autonomous",
+        w.control_step(ARM, t, i, control_source="human", takeover_phase="pause" if i in pause else "autonomous",
                        applied_time_ns=None if i in skip else t + 1000)
     w.end_episode(t_ns=clock.t)
     w.close()
@@ -193,6 +194,26 @@ def test_an_import_with_applied_actions_exports_them_and_a_partial_one_is_refuse
         return
     export_revision(world.ds, rev, "lerobot", tmp_path / "out")
     assert manifest(tmp_path / "out")["action_source"] == action
+
+
+@pytest.mark.parametrize("fmt", ALL)
+def test_an_applied_action_on_a_filtered_step_refuses_the_stand_in(world, tmp_path, fmt):
+    """Round 1 (Codex probe_e1_partial). Red on 83ca312: the check ran over the training frames only, so one applied
+    action on a pause frame (dropped by the view) and 11 steps without exported as ``commanded``. The partly-applied
+    check now counts every step of the episode, before any filtering."""
+    path = tmp_path / "imp.mcap"
+    ep = _imported_session(path, skip=tuple(range(1, 12)), pause=(0,))
+    world.index.ingest(path)
+    world.ds.paths[world.index.episode(ep).session_id] = path
+    world.ds.refresh()
+    world.ws = world.index.episode(ep).workspace_id
+    allow(world, [ep], license="mit")
+    rev = rev_of(world)
+    assert all(f.applied is None for f in training_view(world.ds, rev).frames())  # the view sees none of it
+    with pytest.raises(ExportRefused, match=r"11 step\(s\) of arm follower have no applied action \(first: step 1\): "
+                                            r"it was imported by lerobot_import, but 1 step\(s\) do have one"):
+        export_revision(world.ds, rev, fmt, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
 
 
 # ---------------------------------------------------------------- CHI-1006: a task for imported episodes
@@ -315,7 +336,7 @@ def test_a_long_29_97_hz_episode_is_still_refused_by_the_drift_check(world, tmp_
 
 def test_an_imported_29_97_hz_dataset_exports_at_fps_30_and_reads_back_into_an_import(world, tmp_path):
     """The two tickets together: a 29.97 Hz LeRobot import exports at --fps 30 labelled commanded and 29.97 Hz, and a
-    re-import of that export keeps both in its provenance, frame counts unchanged."""
+    re-import of that export keeps both in its provenance, frame counts unchanged, and states 29.97 Hz (round 1)."""
     imported(world, tmp_path, fps=29.97, frames=200)
     out = tmp_path / "out"
     done = export_revision(world.ds, rev_of(world), "lerobot", out, fps=30)
@@ -325,8 +346,10 @@ def test_an_imported_29_97_hz_dataset_exports_at_fps_30_and_reads_back_into_an_i
     back = LeRobotImport(out, units="radians")
     prov = back.provenance()
     assert prov["fps"] == 30.0 and prov["recorded_rates_hz"] == [29.97] and prov["action_stated"] == "commanded"
-    assert any("recorded at [29.97] Hz and exported at 30 fps" in w for w in prov["warnings"])
+    assert prov["session_rates_hz"] == [29.97] and prov["frame_times"] == "meta/rplat_frames.parquet time_ns"
+    assert prov["warnings"] == []
     assert back.source == "real" and [len(e.frames) for e in back.episodes(10)] == [200, 200]
+    assert back.rates_hz(10) == [29.97, 29.97]
 
 
 # ---------------------------------------------------------------- the import refuses a rate it cannot state
@@ -368,3 +391,221 @@ def test_two_imports_of_one_dataset_racing_for_its_task_both_get_the_one_task(tm
     meta.try_get = find_misses_once
     again = _import_task(meta, "ws_000000000000000a", "path:/d", "content-sha256:ab", ["another text"])
     assert again.id == first.id and again.name == "pick" and len(meta.find(Task)) == 1
+
+
+# ---------------------------------------------------------------- round 1: a re-import keeps the real timing
+
+
+def _reimport(world2, out, **kw):
+    """``out`` (an rplat export) imported into ``world2`` the way ``rplat import lerobot`` does: each session states
+    the rate ``rates_hz`` gives its episode. Returns the importer and the episode ids."""
+    src = LeRobotImport(out, units="radians", **kw)
+    target = Target(world2.ws or new_id("ws"), new_id("sta"), new_id("snap"), "ab" * 32, world2.home / "raw")
+    written = write_sessions(src.episodes(10**6), target, src.provenance(), nominal_hz=src.fps,
+                             episode_hz=src.rates_hz(10**6))
+    assert all(r.gate_passed for r in index_and_gate_all(written, world2.index))
+    for w in written:
+        world2.ds.paths[w.session_id] = w.path
+    world2.ds.refresh()
+    world2.ws = target.workspace_id
+    ids = [e.id for e in world2.index.episodes() if e.session_id in {w.session_id for w in written}]
+    allow(world2, ids, license="mit")
+    return src, written
+
+
+@pytest.mark.parametrize("fmt", ["lerobot", "gr00t"])
+def test_a_reimported_fps_30_export_keeps_its_capture_times_and_its_recorded_rate(world, tmp_path, fmt):
+    """Round 1 (Codex probe_e1_roundtrip, live second_gen.py). Red on 83ca312: the LeRobot path read the synthetic
+    ``timestamp`` (frame_index / 30), shifting 199 of 200 frame times, and both paths stated 30 Hz, so the next
+    export took the 29.97 Hz frames at 30 Hz with no --fps. Now every frame time is the capture time, to the
+    nanosecond, each session states 29.97 Hz, and the next export without --fps is refused naming --fps 30."""
+    from rplat.data.loader import read_tracks
+
+    imported(world, tmp_path, fps=29.97, frames=200)
+    rev = rev_of(world)
+    before = {}
+    for f in training_view(world.ds, rev).frames():
+        before.setdefault(f.episode_id, []).append(f.time_ns)
+    out = tmp_path / "out"
+    export_revision(world.ds, rev, fmt, out, fps=30)
+    order = [e["episode_id"] for e in manifest(out)["episodes"]]
+
+    for k, ep in enumerate(LeRobotImport(out, units="radians").episodes(10)):  # the times first: red on 83ca312
+        want = np.array(before[order[k]]) - before[order[k]][0]
+        np.testing.assert_array_equal(np.array([f.time_ns for f in ep.frames]), want)
+
+    world2 = World(tmp_path / "w2")
+    src, written = _reimport(world2, out)
+    assert src.rates_hz(10) == [29.97, 29.97] and src.provenance()["session_rates_hz"] == [29.97]
+    for w in written:
+        tr = read_tracks(w.path)
+        assert tr.arms[ARM].nominal_hz == 29.97
+        np.testing.assert_array_equal(np.diff(tr.arms[ARM].t), np.diff(np.array(before[order[written.index(w)]])))
+
+    rev2 = rev_of(world2)
+    with pytest.raises(ExportRefused) as e:
+        export_revision(world2.ds, rev2, fmt, tmp_path / "again")
+    assert "was recorded at 29.97 Hz, and an export rate is a whole number" in str(e.value)
+    assert "pass --fps 30" in str(e.value) and not (tmp_path / "again").exists()
+    export_revision(world2.ds, rev2, fmt, tmp_path / "again", fps=30)
+    m = manifest(tmp_path / "again")
+    assert m["recorded_rates_hz"] == [29.97] and [x["recorded_hz"] for x in m["episodes"]] == [29.97, 29.97]
+
+
+def test_a_mixed_rate_export_reimports_each_episode_at_its_own_rate(world, tmp_path):
+    """29.97 and 30 Hz episodes exported together at --fps 30 come back at 29.97 and 30 Hz, a session each; one
+    session over both rates (``group="dataset"``) is refused, never stated at one of them."""
+    from rplat.data.source_ingest import SinkRefused
+
+    a = world.add([EpSpec(lead=2, move=16, trail=2)], step_ns=NTSC, hz=29.97)
+    b = world.add([EpSpec(lead=2, move=16, trail=2)], step_ns=HZ30, hz=30.0)
+    allow(world, a + b)
+    out = tmp_path / "out"
+    export_revision(world.ds, rev_of(world), "lerobot", out, fps=30, )
+    want = {x["episode_index"]: x["recorded_hz"] for x in manifest(out)["episodes"]}
+    src = LeRobotImport(out, units="radians")
+    assert src.rates_hz(10) == [want[0], want[1]] and sorted(want.values()) == [29.97, 30.0]
+    target = Target(new_id("ws"), new_id("sta"), new_id("snap"), "ab" * 32, tmp_path / "raw")
+    with pytest.raises(SinkRefused, match=r"the episodes state the rates \[29\.97, 30\.0\] Hz, and one session"):
+        write_sessions(src.episodes(10), target, src.provenance(), nominal_hz=src.fps, group="dataset",
+                       episode_hz=src.rates_hz(10))
+    assert not list((tmp_path / "raw").glob("*.mcap"))
+
+
+def _export_29_97(world, tmp_path, fmt="lerobot"):
+    imported(world, tmp_path, fps=29.97, frames=40)
+    out = tmp_path / f"out-{fmt}"
+    export_revision(world.ds, rev_of(world), fmt, out, fps=30)
+    return out
+
+
+def _edit_episodes_table(out, fn):
+    path = next((out / "meta/episodes").rglob("*.parquet"))
+    d = pq.read_table(path).to_pydict()
+    fn(d)
+    import pyarrow as pa
+
+    pq.write_table(pa.table(d), path)
+
+
+@pytest.mark.parametrize("case", ["no_side_table", "no_episode_rates", "episode_table_disagrees",
+                                  "info_disagrees", "side_table_short", "side_table_float", "bad_rate"])
+def test_a_reimport_that_cannot_state_its_real_timing_is_refused(world, tmp_path, case):
+    """Never invent timing: an export that says its episodes were recorded at 29.97 Hz but cannot say when each
+    frame was, or which episode is at which rate, or whose places disagree, is refused by name. Red on 83ca312 (each
+    imported at 30 Hz with frame_index / 30 times, a warning at most)."""
+    out = _export_29_97(world, tmp_path)
+    match = {"no_side_table": "neither a capture_time_ns column nor meta/rplat_frames.parquet",
+             "no_episode_rates": "no per-episode file states each episode's recorded_hz",
+             "episode_table_disagrees": "says recorded_hz 29.97, .* says 29.98|says recorded_hz 29.98, .* says 29.97",
+             "info_disagrees": r"recorded_rates_hz \[29\.9\] is not the episodes' recorded_hz \[29\.97\]",
+             "side_table_short": "39 capture times",
+             "side_table_float": "rplat_frames.parquet has missing .* or ones that are not whole numbers",
+             "bad_rate": "states recorded_hz None, not a rate above 0"}[case]
+    if case == "no_side_table":
+        (out / "meta/rplat_frames.parquet").unlink()
+    elif case == "no_episode_rates":
+        _edit_episodes_table(out, lambda d: d.pop("recorded_hz"))
+        m = manifest(out)
+        for e in m["episodes"]:
+            e.pop("recorded_hz")
+        (out / "rplat_export.json").write_text(json.dumps(m))
+    elif case == "episode_table_disagrees":
+        _edit_episodes_table(out, lambda d: d.update(recorded_hz=[29.98] * len(d["recorded_hz"])))
+    elif case == "info_disagrees":
+        edit_info(out, lambda d: d.update(recorded_rates_hz=[29.9]))
+    elif case == "side_table_short":
+        side = out / "meta/rplat_frames.parquet"
+        t = pq.read_table(side)
+        pq.write_table(t.filter(np.array(t["frame_index"].to_pylist()) < 39), side)
+    elif case == "side_table_float":
+        import pyarrow as pa
+
+        side = out / "meta/rplat_frames.parquet"
+        t = pq.read_table(side)
+        pq.write_table(t.set_column(t.column_names.index("time_ns"), "time_ns",
+                                    pa.array(np.array(t["time_ns"].to_pylist(), np.float64))), side)
+    else:
+        _edit_episodes_table(out, lambda d: d.update(recorded_hz=[None] * len(d["recorded_hz"])))
+    with pytest.raises(ImportRefused, match=match):
+        src = LeRobotImport(out, units="radians")
+        list(src.episodes(10))
+
+
+@pytest.mark.parametrize("case", ["removed", "float", "both"])
+def test_a_gr00t_reimport_whose_capture_times_cannot_be_read_is_refused(world, tmp_path, case):
+    import pyarrow as pa
+
+    out = _export_29_97(world, tmp_path, "gr00t")
+    for path in (out / "data").rglob("*.parquet"):
+        t = pq.read_table(path)
+        if case == "removed":
+            t = t.drop_columns(["capture_time_ns"])
+        elif case == "float":
+            t = t.set_column(t.column_names.index("capture_time_ns"), "capture_time_ns",
+                             pa.array([float("nan")] * len(t)))
+        pq.write_table(t, path)
+    if case == "both":
+        pq.write_table(pa.table({"episode_index": pa.array([0], pa.int64()), "frame_index": pa.array([0], pa.int64()),
+                                 "time_ns": pa.array([0], pa.int64())}), out / "meta/rplat_frames.parquet")
+    match = {"removed": "neither a capture_time_ns column nor meta/rplat_frames.parquet",
+             "float": "capture_time_ns has missing capture times, or ones that are not whole nanoseconds",
+             "both": "both its capture_time_ns column and meta/rplat_frames.parquet"}[case]
+    with pytest.raises(ImportRefused, match=match):
+        list(LeRobotImport(out, units="radians").episodes(10))
+
+
+def test_a_plain_lerobot_dataset_keeps_todays_timing(tmp_path):
+    """No rplat capture times, no recorded_hz: the sessions state info.json's fps and keep the dataset's timestamp,
+    as before round 1."""
+    root = write_dataset(tmp_path / "ds", episodes=2, frames=30, fps=29.97, video=False)
+    src = LeRobotImport(root)
+    prov = src.provenance()
+    assert src.rates_hz(10) == [29.97, 29.97] and prov["frame_times"] == "timestamp"
+    assert prov["session_rates_hz"] == [29.97] and prov["warnings"] == []
+    ts = np.array(pq.read_table(next((root / "data").rglob("*.parquet"))).to_pydict()["timestamp"][:30], np.float64)
+    got = np.array([f.time_ns for f in next(src.episodes(1)).frames])
+    np.testing.assert_array_equal(got, np.rint((ts - ts[0]) * 1e9).astype(np.int64))
+
+
+@pytest.mark.parametrize("fmt", ["lerobot", "gr00t"])
+def test_the_import_command_states_each_recorded_rate_and_refuses_one_session_over_two(world, tmp_path, monkeypatch,
+                                                                                         fmt):
+    """By CLI (cli/import_.py stated info.json's fps for every session on 83ca312): the re-import of a 29.97 Hz
+    export at --fps 30 prints and states 29.97 Hz; a mixed-rate export with --group dataset is refused, nothing
+    written."""
+    from typer.testing import CliRunner
+
+    from rplat.cli import build_app
+    from rplat.data.loader import read_tracks
+
+    out = _export_29_97(world, tmp_path, fmt)
+    home = tmp_path / "home"
+    monkeypatch.setenv("RPLAT_HOME", str(home))
+    for var in ("RPLAT_TOKEN", "RPLAT_META", "RPLAT_LOGIN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    def run(*args):
+        r = CliRunner().invoke(build_app(), list(args))
+        return r.exit_code, r.output
+
+    code, got = run("--json", "import", "lerobot", str(out), "--units", "radians")
+    assert code == 0, got
+    got = json.loads(got)
+    assert {read_tracks(s["raw"]).arms["follower"].nominal_hz for s in got["sessions"]} == {29.97}
+    assert (got["fps"], got["rates_hz"], got["warnings"]) == (30.0, [29.97], [])
+    code, text = run("import", "lerobot", str(out), "--units", "radians", "--reimport")
+    assert code == 0, text
+    assert "rate 29.97 Hz: each session states its episode's recorded_hz" in text and "exported at 30 fps" in text
+
+    w3 = World(tmp_path / "w3")
+    a = w3.add([EpSpec(lead=2, move=16, trail=2)], step_ns=NTSC, hz=29.97)
+    b = w3.add([EpSpec(lead=2, move=16, trail=2)], step_ns=HZ30, hz=30.0)
+    allow(w3, a + b)
+    mixed = tmp_path / "mixed"
+    export_revision(w3.ds, rev_of(w3), fmt, mixed, fps=30)
+    before = sorted((home / "sessions").glob("*.mcap"))
+    code, text = run("import", "lerobot", str(mixed), "--units", "radians", "--group", "dataset")
+    assert code == 2 and "recorded at [29.97, 30.0] Hz (recorded_hz), and one session states one rate" in text
+    assert sorted((home / "sessions").glob("*.mcap")) == before

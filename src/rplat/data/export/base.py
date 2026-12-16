@@ -345,11 +345,15 @@ def _task_text(ds: Datasets, revision: DatasetRevision) -> str:
 
 
 def _episode_data(view: TrainingView, ep: Any, task: str, arms: tuple[str, ...],
-                  names: dict[str, tuple[tuple[str, ...], tuple[str, ...]]], importer: str | None = None) -> EpisodeData:
+                  names: dict[str, tuple[tuple[str, ...], tuple[str, ...]]], importer: str | None = None,
+                  applied_steps: int = 0) -> EpisodeData:
     """One episode read through the view (``episode_frames``: refusal check first), arms aligned by time stamp.
     A step with no applied action refuses the episode, unless no step of it has one and its session states it was
     imported by an importer of ``COMMANDED_STAND_IN`` (``importer``, from the session's own ``source_import`` event):
-    then the commanded action is written, labelled ``commanded`` (CHI-1006)."""
+    then the commanded action is written, labelled ``commanded`` (CHI-1006). "No step" is every step of the
+    episode, before any filtering: ``applied_steps`` counts the steps with an applied action over the whole window,
+    pause and other filtered frames included (``applied_steps_in``), so one applied action on a frame the view drops
+    still refuses the stand-in."""
     frames = view.episode_frames(ep)
     per_arm: dict[str, dict[int, Any]] = {a: {} for a in arms}
     for f in frames:
@@ -364,11 +368,12 @@ def _episode_data(view: TrainingView, ep: Any, task: str, arms: tuple[str, ...],
                                  "mix steps"])
     missing = {a: [f.step for f in per_arm[a].values() if f.applied is None] for a in arms}
     total = sum(len(per_arm[a]) for a in arms)
-    stand_in = importer in COMMANDED_STAND_IN and total > 0 and sum(len(m) for m in missing.values()) == total
+    stand_in = (importer in COMMANDED_STAND_IN and total > 0 and applied_steps == 0
+                and sum(len(m) for m in missing.values()) == total)
     for a in arms:
         if missing[a] and not stand_in:
-            why = (f"it was imported by {importer}, but {total - sum(len(m) for m in missing.values())} step(s) do "
-                   "have one, so the commanded action cannot stand in for all of them"
+            why = (f"it was imported by {importer}, but {applied_steps} step(s) do have one (counted over every step "
+                   "of the episode, filtered ones included), so the commanded action cannot stand in for all of them"
                    if importer in COMMANDED_STAND_IN else
                    f"its session was imported by {importer}, whose data may not use the commanded action in its "
                    "place" if importer else "an export writes the applied action (ADR 0008); only a LeRobot import, "
@@ -395,6 +400,20 @@ def _episode_data(view: TrainingView, ep: Any, task: str, arms: tuple[str, ...],
         state[i], action[i], cmd[i] = s_row, a_row, c_row
     return EpisodeData(ep.id, ep.session_id, task, np.array(times, dtype=np.int64), state, action, cmd, interv,
                        phase, source, step, action_source=COMMANDED if stand_in else APPLIED)
+
+
+def applied_steps_in(ep: Any, tracks: Any, start_ns: int, end_ns: int) -> int:
+    """How many steps of ``ep``'s arms, inside its whole window [start, end], carry an applied action (any value of
+    it), before any filtering: pause, sync, blend, rewind and every other dropped frame count too. The stand-in
+    (CHI-1006) is for an episode none of whose steps has one; a check over the training frames alone would miss one
+    on a dropped frame and write the commanded action for a partly applied episode."""
+    n = 0
+    for role, arm in tracks.arms.items():
+        if (ep.arms and role not in ep.arms) or arm.applied is None:
+            continue
+        lo, hi = arm.window(start_ns, end_ns)
+        n += int(np.isfinite(arm.applied[lo:hi]).any(axis=1).sum())
+    return n
 
 
 def _check_fps(fps: Any) -> None:
@@ -570,11 +589,13 @@ def gather(ds: Datasets, revision: DatasetRevision, fmt: str, *, fps: int | None
     arms: tuple[str, ...] | None = None
     rates: list[RecordedRate] = []
     importers: dict[str, str | None] = {}  # what each episode's session states imported it (CHI-1006)
+    applied: dict[str, int] = {}  # steps with an applied action in each episode's whole window, before filtering
     cspaces: dict[str, set[str | None]] = {}  # each arm's commanded action spaces across the export
     for ep in view.episodes:  # the column layout, from the pinned raw files the view already hashed
         tr = view.source.tracks(ep.session_id)
         rates.append(recorded_rate(ep, tr, *view.source.window(ep)))
         importers[ep.id] = tr.importer
+        applied[ep.id] = applied_steps_in(ep, tr, *view.source.window(ep))
         these = tuple(sorted(r for r in tr.arms if not ep.arms or r in ep.arms))
         if not these:
             raise ExportRefused([f"episode {ep.id} has no arm to export"])
@@ -600,7 +621,7 @@ def gather(ds: Datasets, revision: DatasetRevision, fmt: str, *, fps: int | None
             raise ExportRefused([again["reason"]])
         if on_episode:
             on_episode(ep.id)
-        whole.append(_episode_data(view, ep, task, arms, names, importers[ep.id]))
+        whole.append(_episode_data(view, ep, task, arms, names, importers[ep.id], applied[ep.id]))
     want = export_rate(rates, fps)
     problems = rate_problems(ds, rates, want, declared=fps is not None)
     if problems:  # one stated rate per export: else an episode is cut at every step (CHI-1014)

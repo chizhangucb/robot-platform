@@ -157,10 +157,14 @@ def _import(ctx: Any, cfg: Any, root: Path, origin: str | None, rev: str | None,
                             joints=[j.strip() for j in joints.split(",")] if joints else None, skip_bad=skip_bad)
         prov = src.provenance()
         eps = list(src.episodes(limit))
+        rates = src.rates_hz(limit)  # each session's stated rate: recorded_hz of an rplat export, else fps (CHI-1025)
     except ImportRefused as e:
         raise _refuse("the dataset cannot be imported: " + "; ".join(e.reasons)) from None
     if not eps:
         raise _refuse("no episodes to import")
+    if group == "dataset" and len(set(rates)) > 1:
+        raise _refuse(f"the episodes were recorded at {sorted(set(rates))} Hz (recorded_hz), and one session states "
+                      "one rate: import with --group episode")
     try:
         validate_episodes(eps)  # everything is checked before a station, a snapshot or a byte is written
     except SinkRefused as e:
@@ -178,7 +182,9 @@ def _import(ctx: Any, cfg: Any, root: Path, origin: str | None, rev: str | None,
     except ValueError as e:
         raise _refuse(str(e)) from None
     ws = workspace or LOCAL_WORKSPACE_ID
-    station, snap = _station_for(platform, ws, src.origin, src.revision, role, src.joints, src.fps, prov["units"])
+    one = sorted(set(rates))
+    station, snap = _station_for(platform, ws, src.origin, src.revision, role, src.joints,
+                                 one[0] if len(one) == 1 else src.fps, prov["units"])
     target = Target(workspace_id=ws, station_id=station.id, snapshot_id=snap.id, snapshot_digest=snap.digest,
                     raw_dir=raw_dir or cfg.home / "sessions")
     swept: list[str] = []
@@ -186,7 +192,8 @@ def _import(ctx: Any, cfg: Any, root: Path, origin: str | None, rev: str | None,
     t0 = time.perf_counter()
     try:
         results = import_sessions(eps, target, prov, idx, nominal_hz=src.fps, group=group, meta=platform.meta,
-                                  report=swept, exclusive=once, outcome=outcome)  # one index switch, or nothing
+                                  report=swept, exclusive=once, outcome=outcome,
+                                  episode_hz=rates)  # one index switch, or nothing
     except (KeyboardInterrupt, Exception) as e:  # noqa: BLE001 - say why, and whether this import is in
         stopped = isinstance(e, KeyboardInterrupt)
         why = str(e) if isinstance(e, (SinkRefused, ValueError)) else f"{type(e).__name__}: {e}"
@@ -221,7 +228,7 @@ def _import(ctx: Any, cfg: Any, root: Path, origin: str | None, rev: str | None,
            "units": prov["units"], "units_basis": prov["units_basis"],
            "source": prov["source"], "source_basis": prov["source_basis"], "warnings": prov["warnings"],
            "license_conflict": prov["license_conflict"], "swept": swept, "task_id": task.id, "task": task.name,
-           "fps": src.fps,
+           "fps": src.fps, "rates_hz": sorted(set(rates)), "frame_times": prov["frame_times"],
            "imported_at_ns": written and _imported_at(written[0].path),
            "episodes_imported": sum(len(w.episode_ids) for w in written),
            "episodes_refused": prov["refused_episodes"], "not_imported": prov["not_imported"]["video_or_image_features"],
@@ -256,7 +263,11 @@ def _render(d: dict, fetched: Any) -> str:
                              "licence UNKNOWN, recorded as such: no export is allowed until a workspace admin labels "
                              "the licence and then an export (ADR 0016)")]
     lines.append(f"  source {d['source']} ({d['source_basis']})")
-    lines.append(f"  rate {d['fps']:g} Hz (meta/info.json fps, stated as is by each session)")
+    if d["rates_hz"] == [d["fps"]] and d["frame_times"] == "timestamp":
+        lines.append(f"  rate {d['fps']:g} Hz (meta/info.json fps, stated as is by each session)")
+    else:  # an rplat export that states each episode's recorded rate (CHI-1025)
+        lines.append(f"  rate {', '.join(f'{x:g}' for x in d['rates_hz'])} Hz: each session states its episode's "
+                     f"recorded_hz with its capture times ({d['frame_times']}); exported at {d['fps']:g} fps")
     lines.append(f"  task {d['task_id']} ({d['task']}): the episodes have no task of their own; a revision recipe "
                  "with this task id picks them")
     lines.append(f"  units {d['units']} ({d['units_basis']})")

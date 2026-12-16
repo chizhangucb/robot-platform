@@ -221,7 +221,8 @@ def validate_episodes(episodes: Iterable[SourceEpisode]) -> list[tuple[SourceEpi
 
 def write_sessions(episodes: Iterable[SourceEpisode], target: Target, provenance: Mapping[str, Any], *,
                    nominal_hz: float, group: str = "episode", now_ns: Callable[[], int] = _station_clock_ns,
-                   on_session: Callable[[Written], None] | None = None) -> list[Written]:
+                   on_session: Callable[[Written], None] | None = None,
+                   episode_hz: Sequence[float] | None = None) -> list[Written]:
     """Write ``episodes`` as raw sessions under ``target.raw_dir``, as one import that is not committed yet.
     ``provenance`` is recorded in every session's ``source_import`` event; it needs ``provenance`` (a name such as
     ``hf:org/name@rev``) and may carry a ``license`` claim for the whole batch, ``restrictions`` and anything else
@@ -229,7 +230,11 @@ def write_sessions(episodes: Iterable[SourceEpisode], target: Target, provenance
 
     Returns what was written, in order. The import stays open (its lock held by this process) until
     ``index_and_gate_all`` commits it or ``abandon`` drops it. On any failure here, an interrupt included, this
-    import's files are removed; if this process dies first, the next import or rebuild sweeps them."""
+    import's files are removed; if this process dies first, the next import or rebuild sweeps them.
+
+    ``nominal_hz`` is the rate every session states, unless ``episode_hz`` gives one per episode (in order): then
+    each session states its episodes' rate, and a session of several (``group="dataset"``) needs them to be one
+    rate (an rplat export re-imported with each episode's recorded rate, CHI-1025)."""
     if group not in ("episode", "dataset"):
         raise ValueError("group is 'episode' or 'dataset'")
     if not (isinstance(nominal_hz, (int, float)) and math.isfinite(nominal_hz) and nominal_hz > 0):
@@ -239,7 +244,17 @@ def write_sessions(episodes: Iterable[SourceEpisode], target: Target, provenance
     if target.mode is not None and target.mode not in SESSION_MODES:
         raise SinkRefused(f"unknown session mode {target.mode!r}")
     checked = validate_episodes(episodes)  # all of it, before one byte is written
-    batches = [[c] for c in checked] if group == "episode" else ([checked] if checked else [])
+    hz = [float(nominal_hz)] * len(checked) if episode_hz is None else [float(x) for x in episode_hz]
+    if len(hz) != len(checked):
+        raise SinkRefused(f"{len(hz)} episode rates for {len(checked)} episodes")
+    odd = [x for x in hz if not (math.isfinite(x) and x > 0)]
+    if odd:
+        raise SinkRefused(f"episode rate {odd[0]!r} is not a positive number")
+    if group == "dataset" and len(set(hz)) > 1:
+        raise SinkRefused(f"the episodes state the rates {sorted(set(hz))} Hz, and one session states one rate: "
+                          "import them a session per episode (group 'episode')")
+    batches = ([[(c, r)] for c, r in zip(checked, hz)] if group == "episode"
+               else ([list(zip(checked, hz))] if checked else []))
     import_id = uuid.uuid4().hex
     raw = target.raw_dir
     raw.mkdir(parents=True, exist_ok=True)
@@ -250,8 +265,9 @@ def write_sessions(episodes: Iterable[SourceEpisode], target: Target, provenance
     try:
         stage = raw / f"{STAGING}{import_id}"
         stage.mkdir()
-        staged = [_write(b, target, stage, {**provenance, "import_id": import_id, "import_sessions": len(batches)},
-                         nominal_hz, now_ns) for b in batches]
+        staged = [_write([c for c, _ in b], target, stage, {**provenance, "import_id": import_id,
+                                                             "import_sessions": len(batches)}, b[0][1], now_ns)
+                  for b in batches]
         files = {w.session_id: w.path.name for w in staged}
         write_journal(raw, Journal(import_id, PENDING, files, pending_ns=journal_now_ns()))  # names every file
         # before the first one moves; an index born after this time cannot vouch that it never saw the import
@@ -490,12 +506,12 @@ def _published(index: Any, files: Mapping[str, str]) -> bool | None:
 
 def import_sessions(episodes: Iterable[SourceEpisode], target: Target, provenance: Mapping[str, Any], index: Any, *,
                     nominal_hz: float, group: str = "episode", meta: Any = None, report: list[str] | None = None,
-                    exclusive: Callable[[], None] | None = None,
-                    outcome: dict[str, Any] | None = None) -> list[IndexedSession]:
+                    exclusive: Callable[[], None] | None = None, outcome: dict[str, Any] | None = None,
+                    episode_hz: Sequence[float] | None = None) -> list[IndexedSession]:
     """Write, gate and commit one import: ``write_sessions`` then ``index_and_gate_all``, all or nothing."""
     if outcome is not None:
         outcome.update(committed=False, sessions=[])
-    written = write_sessions(episodes, target, provenance, nominal_hz=nominal_hz, group=group)
+    written = write_sessions(episodes, target, provenance, nominal_hz=nominal_hz, group=group, episode_hz=episode_hz)
     try:
         return index_and_gate_all(written, index, meta=meta, report=report, exclusive=exclusive, outcome=outcome)
     finally:
