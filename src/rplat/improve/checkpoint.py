@@ -907,11 +907,15 @@ def _outbox_holds(home: Path | None) -> Iterator[list[tuple[str, str]]]:
 
 
 def _pid_alive(pid: int) -> bool:
+    """False only when no process has this pid. Anything else (alive, another user's, a number no pid can be, an
+    error) is True: the file it names is kept."""
+    if not 0 < pid < 2**31:
+        return True  # not a pid ``put`` could have written: not known to be gone
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    except PermissionError:  # alive, another user's
+    except (OSError, OverflowError, ValueError):  # alive and another user's, or cannot be told
         return True
     return True
 
@@ -1014,7 +1018,10 @@ def collect_artifacts(platform: Any, *, apply: bool = False, min_age_s: float = 
                         for key in out.deleted if release is not None else ():
                             release(key)
                     if out.refused is None and not out.failed:
-                        _sweep_temp(out, root, apply=apply, min_age_s=min_age_s, now=t)
+                        try:
+                            _sweep_temp(out, root, apply=apply, min_age_s=min_age_s, now=t)
+                        except Exception as e:  # noqa: BLE001  (after the artifact deletes: never "refused")
+                            out.failed["partial-write files"] = f"{type(e).__name__}: {e}"
     except Exception as e:  # noqa: BLE001  (BufferBusy: a sync runs now; a lock not free in time)
         if out.deleted or out.failed or out.temp_deleted:
             raise

@@ -461,9 +461,13 @@ def test_a_put_killed_by_sigterm_leaves_a_partial_file_the_cleanup_removes(train
     rel = left[0].relative_to(root).as_posix()
     young = collect_artifacts(p, apply=True)
     assert young.stale_temp == [] and left[0].exists()  # under the minimum age
+    odd = [root / "sessions" / f".x.bin.{n}.0123abcd.rplat-tmp" for n in ("0", "99999999999999999999999", "4294967297")]
+    for f in odd:  # no pid a put could have written (Grok self-check: a huge one raised OverflowError): kept
+        f.write_bytes(b"?")
+        os.utime(f, (1, 1))
     rep = collect_artifacts(p, apply=True, min_age_s=0)
     assert rep.refused is None and rep.stale_temp == [rel] and rep.temp_deleted == [rel]
-    assert _tmp_files(root) == [live]
+    assert sorted(_tmp_files(root)) == sorted([live, *odd])
     assert p.blob.get("sessions/target.bin") == b"original"
 
 
@@ -571,3 +575,17 @@ def test_the_gc_command(trained, monkeypatch):
     assert json.loads(r.output)["deleted"] == [orphan] and not p.blob.exists(orphan)
     r = run(build_app(), ["checkpoint", "gc", "--min-age-s", "-1"])
     assert r.exit_code == 2 and "refused" in r.output
+
+
+def test_a_sweep_that_fails_after_the_deletes_says_so_and_never_says_refused(trained, monkeypatch):
+    """Failure paths end honestly: artifacts were deleted, so a later error is a failure, not a refusal."""
+    p = trained.platform
+    orphan = _orphan(p)
+
+    def broken(*a, **k):
+        raise OSError("the blob directory cannot be walked")
+
+    monkeypatch.setattr(ckm, "_stale_temp", broken)
+    rep = collect_artifacts(p, apply=True)
+    assert rep.refused is None and rep.deleted == [orphan] and not p.blob.exists(orphan)
+    assert rep.failed == {"partial-write files": "OSError: the blob directory cannot be walked"}

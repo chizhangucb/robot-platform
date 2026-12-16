@@ -293,3 +293,29 @@ def test_the_supervisor_follows_a_tokenless_child_that_ignores_sigterm_when_its_
         if o.poll() is None:
             o.kill()
             o.wait()
+
+
+def test_a_job_signalled_without_its_process_list_never_ends_as_stopped(compute, tmp_path, escaped, monkeypatch):
+    """Grok self-check: the list cannot be read when the group is signalled, and reads again after. A child that
+    left the group and lost its parent then cannot be found: the job ends failed and says the list was missing,
+    never "cancelled: process group stopped"."""
+    marker = tmp_path / "stubborn.pid"
+    jid = compute.submit(spec(_starts_stubborn(marker)))
+    _pid_from(marker, escaped)  # killed after the test by the fixture
+    real_list, real_group = local._outside_group, local._signal_group
+    state = {"signalled": False}
+
+    def listing(token, pgid):
+        if not state["signalled"]:
+            raise OSError("ps: not found")
+        return real_list(token, pgid)
+
+    def group(pgid, sig):
+        state["signalled"] = True
+        real_group(pgid, sig)
+
+    monkeypatch.setattr(local, "_outside_group", listing)
+    monkeypatch.setattr(local, "_signal_group", group)
+    st = compute.cancel(jid)
+    assert st.state == "failed", st
+    assert "could not be read when it was signalled (cannot list its processes (OSError: ps: not found))" in st.detail

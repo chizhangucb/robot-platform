@@ -219,6 +219,7 @@ class _Job:
     owner_fd: int  # write end of the supervisor's pipe: closed only once the group is gone
     token: str  # carried by every process of the job (``TOKEN_ENV``)
     seen: dict[int, bytes] = field(default_factory=dict)  # every process of the job seen outside its group -> start
+    blind: str | None = None  # why the process list could not be read when the job was signalled, if it could not
     state: str = "running"
     detail: str = ""
     returncode: int | None = None
@@ -278,7 +279,9 @@ def _job_gone(j: "_Job") -> bool:
 def _signal_job(j: "_Job", sig: int) -> None:
     """``sig`` to the job's group and to every process of the job outside it. The outside list is read first: once
     the group's processes end, a process that left the group is no longer their descendant and would not be found."""
-    outside = _outside(j)[0]
+    outside, why = _outside(j)
+    if why is not None and j.blind is None:
+        j.blind = why  # signalled without the list: a process that left the group may be missed, and the end says so
     _signal_group(j.proc.pid, sig)
     for pid in outside:
         _kill(pid, sig)
@@ -403,10 +406,14 @@ class LocalCompute(Compute):
         # what was stopped, by name: the group, and each process seen outside it (a process nobody could see is
         # not claimed: see the module doc's limit)
         stopped = "process group stopped" + (f", and {sorted(j.seen)} outside it" if j.seen else "")
+        if j.blind:
+            stopped += (f", but its process list could not be read when it was signalled ({j.blind}): a process that "
+                        "left the group may still run")
         with self._lock:
             j.returncode = rc
             if why == "cancelled":
-                j.state, j.detail = "cancelled", f"cancelled: {stopped}, exit status {rc}"
+                j.state = "failed" if j.blind else "cancelled"
+                j.detail = f"cancelled: {stopped}, exit status {rc}"
             elif why == "timed out":
                 j.state = "failed"
                 j.detail = f"timed out after {j.spec.max_seconds:g} s (its cap): {stopped}, exit status {rc}"
