@@ -97,7 +97,7 @@ class RevisionRecipe:
     def from_dict(cls, d: Mapping[str, Any]) -> "RevisionRecipe":
         if not isinstance(d, Mapping):
             raise ValueError("a recipe is a mapping")
-        unknown = sorted(set(d) - RECIPE_KEYS)
+        unknown = sorted({yamlfile.key_text(k) for k in d} - RECIPE_KEYS)
         if unknown:
             raise ValueError(f"unknown recipe key(s) {unknown}; expected {sorted(RECIPE_KEYS)}")
         for k in ("name", "task", "sessions"):
@@ -123,8 +123,12 @@ class RevisionRecipe:
         try:
             d = yamlfile.load(Path(path).read_text(encoding="utf-8"))
         except (OSError, UnicodeError, yaml.YAMLError) as e:
-            raise ValueError(f"{path}: cannot read the revision recipe: {' '.join(str(e).split())}") from None
-        return cls.from_dict(d)
+            raise ValueError(f"{path}: cannot read the revision recipe: "
+                             f"{' '.join((e.strerror or str(e) if isinstance(e, OSError) else str(e)).split())}") from None
+        try:
+            return cls.from_dict(d)
+        except ValueError as e:
+            raise ValueError(f"{path}: {e}") from None
 
 
 @dataclass

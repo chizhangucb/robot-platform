@@ -27,7 +27,7 @@ def _w(tmp_path: Path, name: str, text: str) -> Path:
     ('spend:\n  ask_above: "1.00"\n  ask_above: "500.00"\n', "spend.ask_above", (2, 3)),
     ('spend: {total_cap: "5.00", ask_above: "1.00"}\nspend: {total_cap: "500.00"}\n', "spend", (1, 2)),
     ('spend:\n  total_cap: "5.00"\n  "total_cap": "500.00"\n', "spend.total_cap", (2, 3)),  # quoted is the same key
-    ("x:\n  yes: 1\n  true: 2\n", "x.True", (2, 3)),  # both read as True
+    ("x:\n  yes: 1\n  true: 2\n", "x.true", (2, 3)),  # both read as true
     ("x:\n  1: a\n  0x1: b\n", "x.1", (2, 3)),  # both read as 1
     ("l:\n  - {k: 1, k: 2}\n", "l.[0].k", (2, 2)),
     ("x: &x {a: 1}\ny: &y {b: 2}\nz:\n  <<: *x\n  <<: *y\n", "z.<<", (4, 5)),  # two merge keys in one mapping

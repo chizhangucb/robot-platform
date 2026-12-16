@@ -381,7 +381,7 @@ def _register_datasets(grp: typer.Typer) -> None:
         try:
             rc = RevisionRecipe.load(recipe)
         except (ValueError, OSError) as e:
-            typer.echo(f"recipe {recipe}: {e}", err=True)
+            typer.echo(str(e), err=True)
             raise typer.Exit(2) from None
         ds = _datasets(index, raw_dir)
         try:

@@ -28,8 +28,15 @@ class DuplicateKey(yaml.YAMLError):
                          "replace the earlier, so neither is used; keep one")
 
 
-def _key_text(key: Any) -> str:
-    return key if isinstance(key, str) else repr(key)
+def key_text(key: Any) -> str:
+    """A key as the file wrote it: ``true`` and ``null``, not Python's ``True`` and ``None``."""
+    if isinstance(key, str):
+        return key
+    if isinstance(key, bool):
+        return "true" if key else "false"
+    if key is None:
+        return "null"
+    return repr(key)
 
 
 def _built_key(loader: yaml.SafeLoader, key_node: yaml.ScalarNode) -> Any:
@@ -55,7 +62,9 @@ def _check(loader: yaml.SafeLoader, node: yaml.Node, path: tuple[str, ...], line
                 name = "<<"
             elif isinstance(key_node, yaml.ScalarNode):
                 key = _built_key(loader, key_node)
-                name = _key_text(key)
+                name = key_text(key)
+                if key != key:  # NaN is never equal to itself: one stand-in so a repeated NaN is a duplicate
+                    key = ("nan",)
             else:  # a sequence or mapping as a key: the safe loader refuses it when it builds the mapping
                 _check(loader, value_node, (*path, "?"), line_offset, seen)
                 continue

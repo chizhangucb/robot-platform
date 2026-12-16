@@ -72,4 +72,14 @@ def build_app() -> typer.Typer:
 
 
 def main() -> None:
-    build_app()()
+    import sys
+
+    import yaml
+
+    from rplat.config import ConfigError
+
+    try:
+        build_app()()
+    except (ConfigError, yaml.YAMLError) as e:
+        typer.echo(" ".join(str(e).split()), err=True)
+        sys.exit(2)

@@ -34,6 +34,13 @@ def _cap(v: Any, what: str) -> int:
     return v
 
 
+def _shown(v: Any) -> str:
+    """A value as the file wrote it: mapping keys named as YAML reads them (``true``, ``null``)."""
+    if isinstance(v, dict):
+        return "{" + ", ".join(f"{yamlfile.key_text(k)}: {_shown(x)}" for k, x in v.items()) + "}"
+    return repr(v)
+
+
 @dataclass
 class SlotChoice:
     adapter: str
@@ -136,7 +143,7 @@ class Config:
             d = {} if d is None else d
             if not isinstance(d, dict):
                 raise ConfigError(f"{p}: must be a mapping of settings, got {type(d).__name__}")
-            unknown = set(map(str, d)) - YAML_KEYS
+            unknown = {yamlfile.key_text(k) for k in d} - YAML_KEYS
             if unknown:
                 raise ConfigError(f"{p}: unknown keys {sorted(unknown)}; known: {sorted(YAML_KEYS)}")
             if "home" in d:
@@ -152,8 +159,8 @@ class Config:
                 c.allow_fakes = d["allow_fakes"]
             if "quota" in d:
                 q = d["quota"]
-                if not isinstance(q, dict) or set(map(str, q)) - QUOTA_KEYS:
-                    raise ConfigError(f"{p}: quota must be a mapping with keys {sorted(QUOTA_KEYS)}, got {q!r}")
+                if not isinstance(q, dict) or {yamlfile.key_text(k) for k in q} - QUOTA_KEYS:
+                    raise ConfigError(f"{p}: quota must be a mapping with keys {sorted(QUOTA_KEYS)}, got {_shown(q)}")
                 if "cap_bytes" in q:
                     c.cap_bytes = _cap(q["cap_bytes"], f"{p}: quota.cap_bytes")
                 if "warn_fraction" in q:
@@ -168,7 +175,7 @@ class Config:
                     if v is not None and not (isinstance(v, dict) and isinstance(v.get("adapter"), str)
                                               and set(v) <= {"adapter", "config"}
                                               and (v.get("config") is None or isinstance(v["config"], dict))):
-                        raise ConfigError(f"{p}: {slot} must be {{adapter: <name>, config: {{...}}}}, got {v!r}")
+                        raise ConfigError(f"{p}: {slot} must be {{adapter: <name>, config: {{...}}}}, got {_shown(v)}")
                     cfg = v.get("config") if v is not None else None
                     setattr(c, slot, None if v is None else SlotChoice(v["adapter"], {} if cfg is None else cfg))
         if os.environ.get("RPLAT_QUOTA_BYTES"):
