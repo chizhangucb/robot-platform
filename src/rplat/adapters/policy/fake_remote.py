@@ -12,7 +12,8 @@ One request at a time reaches the policy (a lock), as one control loop calls it.
 the next infer only unless said otherwise: ``delay_s`` (every reply, until changed), ``fail_next`` (a status and body
 to answer instead), ``drop_next`` (close the connection without a reply). ``server_version`` and
 ``artifact_sha256`` are what ``/v1/info`` reports; every infer reply states the identity of the policy that produced
-it (``served_identity`` of ``policy`` as it is at that moment, so a test that swaps ``policy`` swaps it too).
+it (``served_identity`` of ``policy``, worked out once per policy object and artifact, so a test that swaps
+``policy`` swaps it too).
 """
 from __future__ import annotations
 
@@ -108,8 +109,7 @@ class _Handler(BaseHTTPRequestHandler):
             except Exception as e:  # noqa: BLE001 - the client hears about any failure as a 500
                 return self._error(500, f"{type(e).__name__}: {e}")
             owner.calls += 1
-            body = encode_reply(chunk, call_id=call_id,
-                                identity=served_identity(owner.policy, owner.artifact_sha256))
+            body = encode_reply(chunk, call_id=call_id, identity=owner.identity())
         self._send(200, body)
 
 
@@ -152,6 +152,7 @@ class FakeRemoteServer:
         self._serving = False
         self._closing = False
         self._dir: str | None = None
+        self._identity: tuple[Any, Any, str] | None = None
         self.url = ""
 
     def start(self) -> "FakeRemoteServer":
@@ -207,6 +208,13 @@ class FakeRemoteServer:
             if self._dir is not None:
                 shutil.rmtree(self._dir, ignore_errors=True)
                 self._dir = None
+
+    def identity(self) -> str:
+        """``served_identity`` of the policy served now (hashed once per policy object and artifact)."""
+        key = (id(self.policy), self.artifact_sha256)
+        if self._identity is None or self._identity[0] != key or self._identity[1] is not self.policy:
+            self._identity = (key, self.policy, served_identity(self.policy, self.artifact_sha256))
+        return self._identity[2]
 
     @property
     def running(self) -> bool:
