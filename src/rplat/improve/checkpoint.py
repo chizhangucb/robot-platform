@@ -21,12 +21,21 @@ Training (``train_checkpoint``, ``rplat train``):
 4. The artifact is staged under the job's own key (its staging directory, ``training/<job id>/``), checked against
    what was asked (revision digest, stats, arm, joints, horizon, rate), then committed in one atomic step: one
    ``put`` of the whole bytes to its content-addressed key (``checkpoints/<workspace>/<sha256>.bcmlp``, written
-   once: an existing key must hold the same bytes). The ``Checkpoint`` record is made with an id derived from the
-   artifact digest and its execution settings, so the same training gives the same checkpoint.
+   once: an existing key must hold the same bytes). The commit and the record are one step under the artifact lock
+   (``artifact_lock``), the lock the cleanup below takes, so a cleanup never sees a committed artifact whose record
+   is still on its way. The ``Checkpoint`` record is made with an id derived from the artifact digest and its
+   execution settings, so the same training gives the same checkpoint.
 5. Cleanup after a failure removes only the job's own staging directory. It never deletes a committed,
    content-addressed blob: another job may hold the same bytes and commit its checkpoint at any moment. A failure
    between the commit and the record can leave an unreferenced artifact blob; nothing names it, so nothing opens
    it, and a training of the same bytes reuses it.
+6. ``collect_artifacts`` (``rplat checkpoint gc``) removes such blobs: under the artifact lock it lists the
+   artifacts, reads every reference to them, and deletes only those nothing names. A dry run by default. It keeps
+   (each with its reason) any key named anywhere in any record of the meta store, any key a station's outbox has
+   not synced yet, any key younger than ``GC_MIN_AGE_S`` or whose age cannot be read, and any key not named like an
+   artifact. It refuses to run, deleting nothing, on a blob store other hosts write to (``REMOTE``: their training
+   and station syncs do not take this host's lock), on one with no local path (no lock to take), and whenever a
+   reference cannot be read.
 
 The checkpoint's frozen execution settings (ADR 0008) hold the action and observation specs, horizon, steps per
 call, ``dt`` and the norm stats id; ``extra`` adds the control rate, the arm, its joints, the station's joint order,
@@ -40,12 +49,16 @@ this host and this artifact within half the control period (``rplat.improve.late
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
+import os
+import re
 import shutil
 import sys
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -66,6 +79,11 @@ STD_FLOOR = 0.01
 RECIPE_KEYS = frozenset({"name", "trainer", "policy", "compute", "max_seconds", "execution", "train"})
 EXECUTION_KEYS = frozenset({"horizon", "steps_per_call"})
 TRAIN_KEYS = frozenset({"seed", "steps", "batch_size", "lr", "hidden"})
+#: a checkpoint artifact's key, ``checkpoints/<workspace>/<sha256>.bcmlp`` (``artifact_key``), anywhere in a string
+ARTIFACT_KEY_RE = re.compile(rf"{ARTIFACT_PREFIX}/[A-Za-z0-9_.-]+/[0-9a-f]{{64}}{re.escape(ARTIFACT_SUFFIX)}")
+#: an unreferenced artifact younger than this is kept: a writer this host's lock does not cover (another home on
+#: the same blob directory, a station's sync) has this long to store the record that names it
+GC_MIN_AGE_S = 3600.0
 THREAD_ENV = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
               "VECLIB_MAXIMUM_THREADS": "1", "NUMEXPR_NUM_THREADS": "1"}
 
@@ -519,7 +537,30 @@ def _commit_artifact(blob: Any, key: str, data: bytes, sha: str) -> None:
         raise TrainingFailed(f"blob {key} does not read back as written")
 
 
-def _record_checkpoint(ds: Any, ck: Any, exported: ExportedView, cid: str, job_id: str) -> Any:
+@contextlib.contextmanager
+def artifact_lock(blob: Any) -> Iterator[bool]:
+    """The artifact lock: an exclusive ``flock`` on the blob store's ``checkpoints`` directory, so every process on
+    this host that uses the same blob directory (any home) takes the same lock. Training holds it from the artifact's
+    commit to its record; ``collect_artifacts`` holds it from its first list to its last delete. Yields True once
+    held. A blob store with no local path has no directory to lock: yields False (training goes on; the cleanup
+    refuses to run on such a store)."""
+    import fcntl
+
+    if not blob.has("local_path"):
+        yield False
+        return
+    d = Path(blob.path(ARTIFACT_PREFIX))
+    d.mkdir(parents=True, exist_ok=True)
+    fd = os.open(d, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield True
+    finally:
+        os.close(fd)  # closing the descriptor drops the lock
+
+
+def _record_checkpoint(ds: Any, ck: Any, exported: ExportedView, cid: str, job_id: str, *, blob: Any = None,
+                       data: bytes | None = None, sha: str | None = None) -> Any:
     """Store the checkpoint record ``ck`` only if no rights record of any trained episode or source, in either copy,
     was written since training was decided on it. Returns the checkpoint already stored under ``ck``'s id (an equal
     training made it: nothing new is stored, the same check still decides the job), else ``None``.
@@ -531,18 +572,23 @@ def _record_checkpoint(ds: Any, ck: Any, exported: ExportedView, cid: str, job_i
     included, is found by the full read or the version check, and none can land between that check and the
     insert. A write found refuses
     (``TrainingFailed``, the episode named), with no record. Held for reads and one insert, never while the job
-    runs."""
-    import contextlib
+    runs.
 
+    With ``blob``, ``data`` and ``sha`` the artifact is committed here too (``_commit_artifact``), after the rights
+    read and before the insert, all under the artifact lock (``artifact_lock``): a cleanup never runs between the
+    commit and the record."""
     from rplat.schema import Checkpoint, Episode
     from rplat.store.integrity import StaleVersion
 
     when = "when the checkpoint was recorded"
-    with ds.index._locked() if ds.index is not None else contextlib.nullcontext():
+    with ds.index._locked() if ds.index is not None else contextlib.nullcontext(), \
+            artifact_lock(blob) if blob is not None else contextlib.nullcontext():
         existing = ds.meta.try_get(Checkpoint, ck.id)
         problems = _rights_again(ds, exported.episodes, exported.rights, when)
         if problems:
             raise TrainingFailed(f"training job {cid}: " + "; ".join(problems), job_id)
+        if blob is not None:
+            _commit_artifact(blob, ck.artifact_key, data, sha)
         expect = {(Episode.record_kind(), e): v for e, v in exported.versions.items()}
         try:
             ds.meta.put_if_unmoved(ck if existing is None else None, expect)
@@ -688,10 +734,9 @@ def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, me
         ex = _execution(policy, recipe, exported, sha, rev, ns)
         ck_id = checkpoint_id_for(rev.workspace_id, rev.task_id, rev.id, ex)
         key = artifact_key(rev.workspace_id, sha)
-        _commit_artifact(blob, key, data, sha)
-        # a restriction (or any rights write) that landed while the job ran: the job fails, no checkpoint record
-        # names the artifact (the blob stays unreferenced, see the module doc). Read without a lock, to name it
-        # early; ``_record_checkpoint`` makes the check that decides, under the locks
+        # a restriction (or any rights write) that landed while the job ran: the job fails, and no artifact is
+        # committed. Read without a lock, to name it early; ``_record_checkpoint`` makes the check that decides,
+        # under the locks, and commits the artifact there, right before the record
         problems = _rights_again(ds, exported.episodes, exported.rights, "after the job finished")
         if problems:
             raise TrainingFailed(f"training job {cid}: " + "; ".join(problems), job_id)
@@ -699,7 +744,7 @@ def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, me
                         execution=ex, dataset_revision_id=rev.id, training_job_id=job_id, artifact_key=key,
                         metrics={f"train/{k}": v for k, v in metrics.items()})
         try:
-            existing = _record_checkpoint(ds, ck, exported, cid, job_id)
+            existing = _record_checkpoint(ds, ck, exported, cid, job_id, blob=blob, data=data, sha=sha)
         except ValueError:
             existing = meta.try_get(Checkpoint, ck_id)  # made by a twin job at the same moment
             if existing is None:
@@ -737,6 +782,147 @@ def train_checkpoint(platform: Any, *, revision_id: str, recipe: TrainRecipe, me
         raise
     finally:
         shutil.rmtree(stage, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- cleanup of unreferenced artifacts
+
+
+@dataclass
+class ArtifactCleanup:
+    """What one ``collect_artifacts`` run found and did. ``refused`` names why it looked at nothing and deleted
+    nothing; ``failed`` names a delete that raised (the run stopped there)."""
+
+    applied: bool
+    deletable: list[str] = field(default_factory=list)  # unreferenced: deleted when applied
+    deleted: list[str] = field(default_factory=list)
+    kept: dict[str, str] = field(default_factory=dict)  # key -> why it stays
+    refused: str | None = None
+    failed: dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"applied": self.applied, "refused": self.refused, "deletable": self.deletable,
+                "deleted": self.deleted, "kept": self.kept, "failed": self.failed}
+
+
+def _strings(v: Any) -> Iterator[str]:
+    if isinstance(v, str):
+        yield v
+    elif isinstance(v, Mapping):
+        for k, x in v.items():
+            yield from _strings(k)
+            yield from _strings(x)
+    elif isinstance(v, (list, tuple)):
+        for x in v:
+            yield from _strings(x)
+
+
+def artifact_references(meta: Any) -> dict[str, str]:
+    """Every checkpoint artifact key named anywhere in any record of the meta store (any kind, any workspace, any
+    field at any depth, inside free text too) -> the first record that names it. A record that cannot be read
+    raises: the caller must not go on as if it named nothing."""
+    from rplat.schema import ALL_RECORDS
+
+    refs: dict[str, str] = {}
+    for cls in ALL_RECORDS:
+        for rec in meta.find(cls):
+            for v in _strings(rec.model_dump(mode="json")):
+                for m in ARTIFACT_KEY_RE.finditer(v):
+                    refs.setdefault(m.group(0), f"{cls.record_kind()} {rec.id}")
+    return refs
+
+
+@contextlib.contextmanager
+def _outbox_holds(home: Path | None) -> Iterator[dict[str, str]]:
+    """Holds the station's sync lock (``BufferBusy`` at once while a sync runs) and yields every blob key its outbox
+    has not synced -> why. A station's sync sends every blob of its store, unreferenced ones included: one it has
+    queued and not sent stays, or the sync would wait on it for ever. No outbox (not a syncing station): nothing
+    held, nothing yielded."""
+    from rplat.station.buffer import BLOB, SYNCED, Outbox, outbox_path
+
+    if home is None or not outbox_path(home).exists():
+        yield {}
+        return
+    box = Outbox(outbox_path(home))
+    try:
+        with box.lock():
+            holds: dict[str, str] = {}
+            for server in box.servers():
+                for row in box.rows(server):
+                    if row.item.kind == BLOB and row.state != SYNCED:
+                        holds.setdefault(row.item.ref, f"queued for sync to {server} ({row.state})")
+            yield holds
+    finally:
+        box.close()
+
+
+def collect_artifacts(platform: Any, *, apply: bool = False, min_age_s: float = GC_MIN_AGE_S,
+                      now: float | None = None) -> ArtifactCleanup:
+    """Find, and with ``apply`` delete, checkpoint artifacts nothing references. See the module doc (6).
+
+    The list, the reference reads and the deletes are one step under the artifact lock (``artifact_lock``), the
+    lock training holds from an artifact's commit to its record. Anything that cannot be told keeps the key, and
+    any reference that cannot be read refuses the whole run (``refused``), deleting nothing."""
+    out = ArtifactCleanup(applied=bool(apply))
+    if isinstance(min_age_s, bool) or not isinstance(min_age_s, (int, float)) or not (
+            math.isfinite(min_age_s) and min_age_s >= 0):
+        out.refused = f"min_age_s must be a finite number >= 0, got {min_age_s!r}"
+        return out
+    meta, blob = platform.meta, platform.blob
+    raw = getattr(blob, "_inner", blob)
+    if getattr(raw, "REMOTE", False):
+        out.refused = (f"blob store {type(raw).__name__} is shared: training and station syncs on other hosts write "
+                       "artifacts into it without this host's lock, so whether one is about to be referenced "
+                       "cannot be told here")
+        return out
+    if not blob.has("local_path"):
+        out.refused = (f"blob store {type(raw).__name__} has no local path: there is no artifact lock to hold and "
+                       "no age to read")
+        return out
+    stage = "this station's sync outbox cannot be read"
+    try:
+        with _outbox_holds(getattr(platform, "home", None)) as holds:
+            stage = "the artifact lock cannot be taken"
+            with artifact_lock(blob) as held:
+                if not held:  # never: has("local_path") was checked above. Fail closed anyway
+                    out.refused = "the artifact lock could not be taken"
+                    return out
+                try:
+                    keys = blob.list(ARTIFACT_PREFIX + "/")
+                    refs = artifact_references(meta)
+                except Exception as e:  # noqa: BLE001
+                    out.refused = f"the artifacts or the records that name them cannot be read ({type(e).__name__}: {e})"
+                    return out
+                t = time.time() if now is None else now
+                for key in keys:
+                    if ARTIFACT_KEY_RE.fullmatch(key) is None:
+                        out.kept[key] = "not named like a checkpoint artifact (checkpoints/<workspace>/<sha256>.bcmlp)"
+                    elif key in refs:
+                        out.kept[key] = f"referenced by {refs[key]}"
+                    elif key in holds:
+                        out.kept[key] = holds[key]
+                    else:
+                        try:
+                            age = t - os.stat(blob.path(key)).st_mtime
+                        except (OSError, ValueError) as e:
+                            out.kept[key] = f"its age cannot be read ({type(e).__name__}: {e})"
+                            continue
+                        if not (math.isfinite(age) and age >= min_age_s):
+                            out.kept[key] = f"written {age:.0f} s ago, under the {min_age_s:g} s minimum age"
+                        else:
+                            out.deletable.append(key)
+                if apply:
+                    for key in out.deletable:
+                        try:
+                            blob.delete(key)
+                        except Exception as e:  # noqa: BLE001
+                            out.failed[key] = f"{type(e).__name__}: {e}"
+                            break
+                        out.deleted.append(key)
+    except Exception as e:  # noqa: BLE001  (BufferBusy: a sync runs now)
+        if out.deleted or out.failed:
+            raise
+        out.refused = f"{stage} ({type(e).__name__}: {e})"
+    return out
 
 
 # ---------------------------------------------------------------- loading and starting

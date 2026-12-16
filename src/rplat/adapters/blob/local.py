@@ -36,11 +36,17 @@ class LocalBlobStore(BlobStore):
         return self.root / key
 
     def put(self, key: str, data: bytes) -> None:
+        """Write to a hidden temp file beside the key, then rename it into place. A write or rename that fails (a
+        full disk, Ctrl-C) removes the temp file: nothing of a failed put is left behind."""
         p = self._p(key)
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_name(f".{p.name}.{os.getpid()}.{secrets.token_hex(4)}{_TMP}")
-        tmp.write_bytes(bytes(data))
-        os.replace(tmp, p)
+        try:
+            tmp.write_bytes(bytes(data))
+            os.replace(tmp, p)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
     def get(self, key: str) -> bytes:
         try:

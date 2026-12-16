@@ -1,25 +1,32 @@
 """local: jobs as subprocesses on this machine, each with a time cap, its exit status recorded.
 
 Every job runs in its own process group (its own session) with its output in a log file under the adapter's root.
-A job is over only when every process in its group is gone:
+Every process of the job also carries the job's token in its environment (``RPLAT_JOB_TOKEN``). The job's processes
+are its group, every process that carries its token, and every descendant of either: a process that leaves the group
+(``setsid``, a double fork) is still the job's (``_outside_group``). A job is over only when every one is gone:
 
 - A watcher thread per job waits for it. Past ``max_seconds``, on ``cancel``, or when the job's first process exits
-  while others it started still run, it stops the whole group: SIGTERM, ``GRACE_S`` seconds, SIGKILL, then it
-  checks the group is empty. Only then does it record how the job ended, once: ``exit status N``, ``killed by signal
+  while others it started still run, it stops every process of the job: SIGTERM, ``GRACE_S`` seconds, SIGKILL,
+  then it checks none is left. Only then does it record how the job ended, once: ``exit status N``, ``killed by signal
   N``, ``timed out after S s`` or ``cancelled``. Until then ``status`` says ``running`` and names the stop in
   progress; a group that will not go stays ``running`` (SIGKILL resent each second) and says so.
 - The job's first process is a small supervisor (``SUPERVISOR``) that runs the command in the group and holds the
   read end of a pipe whose only write end is in the process that submitted the job. If that process dies by any
-  means (SIGTERM, SIGKILL, a crash), the pipe closes and the supervisor stops the group the same way. Jobs still
+  means (SIGTERM, SIGKILL, a crash), the pipe closes and the supervisor stops the job the same way. Jobs still
   running when the process exits normally are stopped by ``atexit`` too.
+- A process list that cannot be read (``ps`` missing or failing) never reads as "none left": the job stays
+  ``running`` and its status names why.
 
-Limit: a job process that leaves its group on purpose (``setsid``) is not followed. Nothing is charged: local jobs
+Limit: a process that leaves the job's group, outlives the job process that started it, and does not carry the
+job's token is not followed. That is one that cleared or replaced its environment, or, on macOS, a system binary
+(``/bin``, ``/usr/bin``) whose environment the OS does not show to other processes. Nothing is charged: local jobs
 are free, so the estimate is zero and the cap never refuses one.
 """
 from __future__ import annotations
 
 import atexit
 import contextlib
+import inspect
 import math
 import os
 import secrets
@@ -39,19 +46,94 @@ from rplat.slots import Compute, CostEstimate, JobSpec, JobStatus, OverBudget, r
 GRACE_S = 2.0  # after SIGTERM, how long a job's group has before SIGKILL
 KILL_WAIT_S = 10.0  # after SIGKILL, how long before the group is reported as not going away
 _LIVE: "weakref.WeakSet[LocalCompute]" = weakref.WeakSet()
+#: every process of a job carries ``RPLAT_JOB_TOKEN=<the job's token>`` in its environment
+TOKEN_ENV = "RPLAT_JOB_TOKEN"
+
+
+def _outside_group(token: str, pgid: int) -> set[int]:
+    """The job's live processes outside its process group ``pgid``: every process whose environment carries the
+    job's token (``RPLAT_JOB_TOKEN=<token>``, which ``setsid`` and double forks keep), and every descendant of a
+    group member or of such a process, that is not in the group. Zombies and the calling process are left out.
+
+    Reads ``/proc`` on Linux and ``ps -E`` elsewhere. Raises (``OSError``, ``subprocess.SubprocessError``,
+    ``ValueError``) when the process list cannot be read: the caller must never take that as "none". Self-contained
+    (imports inside): ``SUPERVISOR`` runs this same source in the job's first process."""
+    import os
+    import re
+    import subprocess
+    import sys
+
+    me = os.getpid()
+    procs = {}  # pid -> (ppid, pgid, carries the token)
+    if sys.platform.startswith("linux"):
+        want = ("RPLAT_JOB_TOKEN=" + token).encode()
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                with open("/proc/" + name + "/stat", "rb") as f:
+                    stat = f.read()
+            except OSError:
+                continue  # it ended meanwhile
+            fields = stat[stat.rfind(b")") + 2:].split()
+            if fields[0] in (b"Z", b"X"):
+                continue
+            try:
+                with open("/proc/" + name + "/environ", "rb") as f:
+                    has = want in f.read().split(b"\0")
+            except OSError:  # ended meanwhile, or another user's
+                has = False
+            procs[int(name)] = (int(fields[1]), int(fields[2]), has)
+    else:
+        # ``ps`` runs with an environment that holds no token, so it never names itself
+        out = subprocess.run(["ps", "-E", "-ww", "-ax", "-o", "pid=,ppid=,pgid=,stat=,command="],
+                             env={"PATH": "/bin:/usr/bin"}, stdin=subprocess.DEVNULL, capture_output=True,
+                             check=True, timeout=30).stdout
+        pat = re.compile(rb"(?:^|\s)RPLAT_JOB_TOKEN=" + re.escape(token.encode()) + rb"(?:\s|$)")
+        for line in out.splitlines():
+            parts = line.split(None, 4)
+            if len(parts) < 4 or not (parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit()):
+                continue  # not a process line (an environment value with a line break)
+            if b"Z" in parts[3]:
+                continue
+            procs[int(parts[0])] = (int(parts[1]), int(parts[2]), len(parts) == 5 and bool(pat.search(parts[4])))
+        if not procs:
+            raise ValueError("ps listed no process")
+    kids = {}
+    for pid, (ppid, _, _) in procs.items():
+        kids.setdefault(ppid, []).append(pid)
+    todo = [pid for pid, (_, pg, has) in procs.items() if pg == pgid or has]
+    seen = set(todo)
+    while todo:
+        for c in kids.get(todo.pop(), ()):
+            if c not in seen:
+                seen.add(c)
+                todo.append(c)
+    return {p for p in seen if procs[p][1] != pgid and p != me}
+
 
 #: The job's first process: runs the command in this process group and passes its exit status on. It holds the
 #: read end of a pipe from the process that submitted the job; end of file there means that process is gone, and the
 #: supervisor stops the whole group (SIGTERM, the grace, SIGKILL). It ignores the group's SIGTERM itself (a caught
 #: signal, so the command still gets the default) and waits for the command, so a cancel reaches the command.
-SUPERVISOR = r"""
+SUPERVISOR = inspect.getsource(_outside_group) + r"""
 import os, signal, subprocess, sys, threading, time
-fd, grace = int(sys.argv[1]), float(sys.argv[2])
-cmd = sys.argv[4:]
+fd, grace, token = int(sys.argv[1]), float(sys.argv[2]), sys.argv[3]
+cmd = sys.argv[5:]
 signal.signal(signal.SIGTERM, lambda *a: None)
 signal.signal(signal.SIGINT, lambda *a: None)
 child = subprocess.Popen(cmd)
 owner_gone = threading.Event()
+def signal_outside(sig):
+    try:
+        pids = _outside_group(token, os.getpgrp())
+    except Exception:
+        return
+    for p in pids:
+        try:
+            os.kill(p, sig)
+        except OSError:
+            pass
 def watch_owner():
     try:
         while os.read(fd, 64):
@@ -59,6 +141,7 @@ def watch_owner():
     except OSError:
         pass
     owner_gone.set()
+    signal_outside(signal.SIGTERM)
     try:
         os.killpg(0, signal.SIGTERM)
     except OSError:
@@ -66,6 +149,7 @@ def watch_owner():
     end = time.monotonic() + grace
     while child.returncode is None and time.monotonic() < end:
         time.sleep(0.02)
+    signal_outside(signal.SIGKILL)
     os.killpg(0, signal.SIGKILL)
 t = threading.Thread(target=watch_owner, daemon=True)
 t.start()
@@ -88,6 +172,7 @@ class _Job:
     log: Path
     started: float
     owner_fd: int  # write end of the supervisor's pipe: closed only once the group is gone
+    token: str  # carried by every process of the job (``TOKEN_ENV``)
     state: str = "running"
     detail: str = ""
     returncode: int | None = None
@@ -113,24 +198,54 @@ def _group_gone(proc: subprocess.Popen) -> bool:
     return False
 
 
-def _wait_gone(proc: subprocess.Popen, seconds: float) -> bool:
+def _outside(j: "_Job", tries: int = 3) -> tuple[set[int], str | None]:
+    """(the job's processes outside its group, why that list is unknown or None). Unknown is never "none". A read
+    that fails is tried again (``tries`` in all) before it counts as unknown."""
+    for i in range(tries):
+        try:
+            return _outside_group(j.token, j.proc.pid), None
+        except Exception as e:  # noqa: BLE001
+            why = f"cannot list its processes ({type(e).__name__}: {e})"
+            if i < tries - 1:
+                time.sleep(0.05)
+    return set(), why
+
+
+def _job_gone(j: "_Job") -> bool:
+    """True once the job's group is gone and no process of the job is left outside it (``setsid``), as far as the
+    process list shows. A process list that cannot be read is not gone."""
+    if not _group_gone(j.proc):
+        return False
+    pids, why = _outside(j)
+    return not pids and why is None
+
+
+def _signal_job(j: "_Job", sig: int) -> None:
+    """``sig`` to the job's group and to every process of the job outside it."""
+    _signal_group(j.proc.pid, sig)
+    for pid in _outside(j)[0]:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, sig)
+
+
+def _wait_gone(j: "_Job", seconds: float) -> bool:
     end = time.monotonic() + seconds
     while True:
-        if _group_gone(proc):
+        if _job_gone(j):
             return True
         if time.monotonic() >= end:
             return False
         time.sleep(0.01)
 
 
-def _stop_group(proc: subprocess.Popen) -> bool:
-    """SIGTERM to the job's whole process group, ``GRACE_S`` for it to go, then SIGKILL. True once the group is
-    confirmed empty, False if processes are still in it ``KILL_WAIT_S`` after SIGKILL."""
-    _signal_group(proc.pid, signal.SIGTERM)
-    if _wait_gone(proc, GRACE_S):
+def _stop_group(j: "_Job") -> bool:
+    """SIGTERM to every process of the job (its group and any that left it), ``GRACE_S`` for them to go, then
+    SIGKILL. True once none is left, False if any still is ``KILL_WAIT_S`` after SIGKILL."""
+    _signal_job(j, signal.SIGTERM)
+    if _wait_gone(j, GRACE_S):
         return True
-    _signal_group(proc.pid, signal.SIGKILL)
-    return _wait_gone(proc, KILL_WAIT_S)
+    _signal_job(j, signal.SIGKILL)
+    return _wait_gone(j, KILL_WAIT_S)
 
 
 @register("compute", "local")
@@ -176,11 +291,12 @@ class LocalCompute(Compute):
         d = self.root / jid
         d.mkdir(parents=True)
         log = d / "job.log"
-        env = {**os.environ, **dict(job.env)}
+        token = secrets.token_hex(12)
+        env = {**os.environ, **dict(job.env), TOKEN_ENV: token}
         r, w = os.pipe()  # both ends not inherited; only r is passed, to the supervisor
         try:
             with open(log, "wb") as out:
-                proc = subprocess.Popen([sys.executable, "-c", SUPERVISOR, str(r), repr(GRACE_S), "--",
+                proc = subprocess.Popen([sys.executable, "-c", SUPERVISOR, str(r), repr(GRACE_S), token, "--",
                                          *job.command], cwd=job.workdir or str(d), env=env, stdout=out,
                                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
                                         pass_fds=(r,))
@@ -189,7 +305,7 @@ class LocalCompute(Compute):
             raise
         finally:
             os.close(r)
-        j = _Job(job, proc, log, time.monotonic(), w)
+        j = _Job(job, proc, log, time.monotonic(), w, token)
         with self._lock:
             self._jobs[jid] = j
         threading.Thread(target=self._watch, args=(jid, j), name=f"rplat-job-{jid}", daemon=True).start()
@@ -209,20 +325,24 @@ class LocalCompute(Compute):
                 why = "timed out"
                 break
             j.stop.wait(min(0.05, left))
-        if why == "exited" and j.stop.is_set() and not _group_gone(j.proc):
+        if why == "exited" and j.stop.is_set() and not _job_gone(j):
             why = "cancelled"  # it exited, but a cancel arrived while processes it started still run
-        stragglers = why == "exited" and not _group_gone(j.proc)
+        stragglers = why == "exited" and not _job_gone(j)
+        unknown = _outside(j)[1] if stragglers and _group_gone(j.proc) else None  # left nothing it can see
         if why != "exited" or stragglers:
             with self._lock:
                 said = {"cancelled": "cancel requested", "timed out": f"past its {j.spec.max_seconds:g} s cap"}
-                j.detail = f"{'left processes running' if stragglers else said[why]}: stopping its process group"
-        gone = _group_gone(j.proc) or _stop_group(j.proc)
-        while not gone:  # never report an end while a process of the job is alive
+                what = (unknown or "left processes running") if stragglers else said[why]
+                j.detail = f"{what}: stopping its process group"
+        gone = _job_gone(j) or _stop_group(j)
+        while not gone:  # never report an end while a process of the job is alive, or while that is unknown
+            left, unknown = _outside(j)
             with self._lock:
-                j.detail = (f"{why}: process group {j.proc.pid} still has processes after SIGKILL; "
+                j.detail = (f"{why}: {unknown or 'processes of the job are still running after SIGKILL'} "
+                            f"(process group {j.proc.pid}{f', and {sorted(left)} outside it' if left else ''}); "
                             "retrying each second")
-            _signal_group(j.proc.pid, signal.SIGKILL)
-            gone = _wait_gone(j.proc, 1.0)
+            _signal_job(j, signal.SIGKILL)
+            gone = _wait_gone(j, 1.0)
         rc = j.proc.returncode
         with self._lock:
             j.returncode = rc
@@ -231,6 +351,10 @@ class LocalCompute(Compute):
             elif why == "timed out":
                 j.state = "failed"
                 j.detail = f"timed out after {j.spec.max_seconds:g} s (its cap): process group stopped, exit status {rc}"
+            elif stragglers and unknown:
+                j.state = "failed"
+                j.detail = (f"exit status {rc}, but whether processes it started were still running could not be "
+                            f"told: {unknown}")
             elif stragglers:
                 j.state = "failed"
                 j.detail = (f"exit status {rc}, but processes it started were still running: process group "
@@ -264,8 +388,8 @@ class LocalCompute(Compute):
         return self.status(job_id)
 
     def cancel(self, job_id: str) -> JobStatus:
-        """Stop the job's whole group and return its status once it is over. A job that already ended stays as it
-        ended. If the group will not go, the status returned says ``running`` and names why."""
+        """Stop every process of the job and return its status once it is over. A job that already ended stays as it
+        ended. If a process will not go, the status returned says ``running`` and names why."""
         j = self._job(job_id)
         with self._lock:
             if j.state == "running" and not j.stop.is_set():
