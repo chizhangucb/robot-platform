@@ -1,0 +1,536 @@
+"""S3: a collect's session lifecycle on every path, Ctrl-C included (CHI-1004, CHI-990, CHI-992, CHI-1002, CHI-980).
+
+Every interrupt here is a real SIGINT sent to this process (``os.kill``) at a named point of a sim6 collect in sim
+time, as the round 3 live lane's probes did (r3_sigint_points.py). Each test failed on 400b1db (main) unless its
+docstring says it is a guard.
+"""
+import hashlib
+import os
+import signal
+import threading
+import time
+
+import pytest
+from mcap.reader import make_reader
+from mcap.stream_reader import StreamReader
+
+from rplat.data.index import Index
+from rplat.data.session import SessionMeta, SessionReader, SessionWriter
+from rplat.platform import Platform
+from rplat.safety import reset_stations
+from rplat.schema import StationSnapshot, new_id
+from rplat.station import loop as L
+from rplat.station import snapshot as snap
+from rplat.station.collect import collect_sim_session
+from rplat.station.discovery import SimStation, SimWiring
+from rplat.station.loop import (
+    FILE_DROPPED,
+    FILE_FAILED,
+    FILE_INDEXED,
+    FILE_NOT_INDEXED,
+    FILE_NOT_WHOLE,
+    FILE_UNCHECKED,
+    FILE_UNSEALED,
+    Ended,
+    SessionInterrupted,
+    file_state_of,
+    index_pending,
+    run_sim_session,
+)
+
+WS = snap.LOCAL_WORKSPACE_ID
+
+
+@pytest.fixture(autouse=True)
+def _stations():
+    reset_stations()
+    yield
+    reset_stations()
+
+
+def collect(p, **kw):
+    args = dict(teleop="scripted_expert", episodes=1, episode_s=0.4, workspace_id=WS, allow_fakes=True,
+                sim_time=True, threaded=False)
+    return collect_sim_session(p, SimWiring(control_hz=30.0), **{**args, **kw})
+
+
+def sigint(where):
+    """A real SIGINT to this process, as Ctrl-C sends it."""
+    sigint.at.append(where)
+    os.kill(os.getpid(), signal.SIGINT)
+    time.sleep(0.005)  # delivered here unless held
+
+
+sigint.at = []
+
+
+def interrupted_collect(p, **kw):
+    with pytest.raises(SessionInterrupted) as got:
+        collect(p, **kw)
+    return got.value.result
+
+
+def files(p):
+    folder = p.home / "sessions"
+    return sorted(folder.glob("*.mcap")) if folder.exists() else []
+
+
+# ---------------------------------------------------------------- CHI-1004: Ctrl-C at every point says what happened
+
+
+def test_a_ctrl_c_while_the_sealed_file_is_read_back_is_reported_and_the_session_is_still_indexed(tmp_path,
+                                                                                                    monkeypatch):
+    """Live lane: Ctrl-C while ``end_session`` read the sealed file back exited 130 with no word about the session
+    (the CLI said 'interrupted before the session started'). Now the read-back runs to its end, the session is
+    indexed, and the interrupt comes out as ``SessionInterrupted`` naming the file and its state."""
+    p = Platform.ephemeral(tmp_path / "home")
+    real = L.recording_problem
+    sent = []
+
+    def recording_problem(path):
+        if not sent and path.name.startswith("ses_") and L.file_sealed(path):
+            sent.append(path)
+            sigint("recording_problem in end_session")
+        return real(path)
+
+    monkeypatch.setattr(L, "recording_problem", recording_problem)
+    out = interrupted_collect(p)
+    assert sent, "the SIGINT was never sent"
+    assert out.file_state == FILE_INDEXED, out.file_state
+    assert [s.id for s in Index(p.home / "index").sessions()] == [out.session_id]
+    assert "failed" not in (out.stopped or "")
+
+
+@pytest.mark.parametrize("point", ["setup_entry", "inside_setup", "before_the_first_episode", "warm_up"])
+def test_a_ctrl_c_before_the_first_episode_keeps_no_session_file_and_indexes_nothing(tmp_path, monkeypatch, point):
+    """Live lane: Ctrl-C during setup sealed and indexed a 0-episode session whose gate failed. Nothing moved and
+    nothing of a run was recorded: the file is removed, nothing is indexed, nothing is stored, the run says so, and
+    the next collect's catch-up has nothing to say about it."""
+    p = Platform.ephemeral(tmp_path / "home")
+    if point == "setup_entry":
+        real = L.ControlLoop.setup
+
+        def setup(self):
+            sigint(point)
+            return real(self)
+        monkeypatch.setattr(L.ControlLoop, "setup", setup)
+    elif point == "inside_setup":
+        real = SessionWriter.add_camera
+
+        def add_camera(self, *a, **kw):
+            sigint(point)
+            return real(self, *a, **kw)
+        monkeypatch.setattr(SessionWriter, "add_camera", add_camera)
+    elif point == "before_the_first_episode":
+        real = L.ControlLoop.run_episode
+
+        def run_episode(self, *a, **kw):
+            sigint(point)
+            return real(self, *a, **kw)
+        monkeypatch.setattr(L.ControlLoop, "run_episode", run_episode)
+    else:  # the first episode's warm-up: a policy call on an unrecorded reading, before System 0 is asked to arm
+        real = L.ControlLoop._warm_up
+
+        def warm_up(self, index):
+            sigint(point)
+            return real(self, index)
+        monkeypatch.setattr(L.ControlLoop, "_warm_up", warm_up)
+    out = interrupted_collect(p)
+    monkeypatch.undo()
+    assert out.file_state == FILE_DROPPED and not out.episodes
+    assert not os.path.exists(out.path) and files(p) == []
+    assert Index(p.home / "index").sessions() == [] and p.blob.list("sessions/") == []
+    reset_stations()  # a new process: the Ctrl-C's stop latch is this one's
+    nxt = collect(p)
+    assert nxt.catch_up_skipped == [] and nxt.caught_up == [] and nxt.file_state == FILE_INDEXED
+
+
+def test_a_run_its_latched_system_0_refuses_keeps_no_session_file(tmp_path, monkeypatch):
+    """A Ctrl-C in the warm-up latches System 0; a run on it in the same process is refused at the motion gate before
+    anything moves. It says so, and keeps no file (on main: a 0-episode session, sealed and indexed)."""
+    p = Platform.ephemeral(tmp_path / "home")
+    real = L.ControlLoop._warm_up
+
+    def warm_up(self, index):
+        sigint("warm-up")
+        return real(self, index)
+
+    monkeypatch.setattr(L.ControlLoop, "_warm_up", warm_up)
+    interrupted_collect(p)
+    monkeypatch.undo()
+    out = collect(p)
+    assert "stop latch is set" in out.stopped and out.file_state == FILE_DROPPED
+    assert files(p) == [] and Index(p.home / "index").sessions() == []
+
+
+def test_rplat_run_stopped_before_its_first_episode_keeps_no_session_file_either(tmp_path, monkeypatch):
+    """The same rule for ``rplat run`` (``run_sim_session`` shares ``end_session``)."""
+    p = Platform.ephemeral(tmp_path / "home")
+    real = L.ControlLoop.setup
+
+    def setup(self):
+        sigint("run setup")
+        return real(self)
+
+    monkeypatch.setattr(L.ControlLoop, "setup", setup)
+    with pytest.raises(SessionInterrupted) as got:
+        run_sim_session(p, SimWiring(control_hz=30.0), episodes=1, workspace_id=WS, policy_name="scripted",
+                        episode_s=0.3, sim_time=True, threaded=False, allow_fakes=True)
+    out = got.value.result
+    assert out.file_state == FILE_DROPPED and files(p) == [] and Index(p.home / "index").sessions() == []
+
+
+@pytest.mark.parametrize("point", ["armed", "second_tick"])
+def test_a_file_of_a_motion_attempt_is_never_dropped(tmp_path, monkeypatch, point):
+    """Guard: a Ctrl-C once System 0 was asked to arm (right as it arms, or after its first arm writes) keeps the
+    file, sealed and indexed: it records a motion attempt."""
+    from rplat.safety import System0
+
+    p = Platform.ephemeral(tmp_path / "home")
+    if point == "armed":
+        real_start = System0.start
+
+        def start(self, *a, **kw):
+            got = real_start(self, *a, **kw)
+            sigint("System0.start returned")
+            return got
+        monkeypatch.setattr(System0, "start", start)
+    else:
+        real = L.ControlLoop._tick
+        n = []
+
+        def tick(self, *a, **kw):
+            n.append(1)
+            if len(n) == 2:
+                sigint("second tick")
+            return real(self, *a, **kw)
+        monkeypatch.setattr(L.ControlLoop, "_tick", tick)
+    out = interrupted_collect(p)
+    assert out.file_state == FILE_INDEXED and os.path.exists(out.path)
+
+
+def test_a_ctrl_c_while_closing_the_loop_is_reported_as_saved_not_as_a_failed_close(tmp_path, monkeypatch):
+    """Live lane: after Ctrl-C during close, stdout said 'closing the loop failed: KeyboardInterrupt' though the
+    file was sealed and indexed. An interrupt is no failure of a step: the run says it was interrupted while
+    ending, and the file state says the session is sealed and indexed."""
+    from rplat.station import executor as E
+
+    p = Platform.ephemeral(tmp_path / "home")
+    real = E.ChunkExecutor.close
+
+    def close(self, *a, **kw):
+        sigint("ChunkExecutor.close")
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(E.ChunkExecutor, "close", close)
+    out = interrupted_collect(p)
+    assert out.file_state == FILE_INDEXED
+    assert "failed" not in out.stopped and "interrupted while ending the run" in out.stopped, out.stopped
+    assert out.committed == 1 and out.gate_passed is True
+
+
+def test_the_file_state_says_sealed_only_for_a_file_read_back_sealed():
+    """Wording: a file left unsealed is never called sealed, a sealed file that is not whole is never called
+    'left unsealed', and a file whose read-back was cut short claims nothing."""
+    assert file_state_of(Ended(None, False, False, [], None)) == FILE_UNSEALED
+    assert file_state_of(Ended(None, False, False, [], None, left_unsealed="a write failed")) == FILE_FAILED
+    assert file_state_of(Ended(None, True, False, [], None)) == FILE_NOT_WHOLE
+    assert file_state_of(Ended(None, True, True, [], None)) == FILE_NOT_INDEXED
+    assert file_state_of(Ended(None, False, False, [], None, unchecked=True)) == FILE_UNCHECKED
+    assert FILE_UNSEALED.startswith("unsealed") and FILE_FAILED.endswith("left unsealed for recover_unsealed)")
+    assert FILE_NOT_WHOLE.startswith("sealed,") and "unsealed" not in FILE_NOT_WHOLE
+
+
+def test_an_interrupt_that_is_no_signal_twice_in_the_read_back_claims_nothing_and_indexes_nothing(tmp_path,
+                                                                                                 monkeypatch):
+    """A KeyboardInterrupt raised from inside the read-back (no signal, so not held) gets one more try; cut short
+    twice, the run claims nothing about the file and does not index it; the next collect's catch-up does."""
+    p = Platform.ephemeral(tmp_path / "home")
+    real = L.recording_problem
+    n = []
+
+    def recording_problem(path):
+        if path.name.startswith("ses_") and len(n) < 2:
+            n.append(1)
+            raise KeyboardInterrupt()
+        return real(path)
+
+    monkeypatch.setattr(L, "recording_problem", recording_problem)
+    out = interrupted_collect(p)
+    monkeypatch.undo()
+    assert out.file_state == FILE_UNCHECKED and Index(p.home / "index").sessions() == []
+    nxt = collect(p)
+    assert nxt.caught_up == [out.session_id]
+
+
+def test_a_ctrl_c_inside_one_message_write_leaves_summary_counts_that_match_the_messages(tmp_path, monkeypatch):
+    """Guard (already holds on main: every session write runs held since A07 round 5). A real SIGINT inside the
+    MCAP library's add of one message, mid episode: the write finishes first, the file is sealed and indexed, and
+    the summary's message counts (total and per channel) match the messages in the file."""
+    from rplat.adapters.mcap_io import FileWriter
+
+    p = Platform.ephemeral(tmp_path / "home")
+    real = FileWriter.add
+    n = []
+
+    def add(self, *a, **kw):
+        n.append(1)
+        if len(n) == 400:
+            sigint("FileWriter.add #400")
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(FileWriter, "add", add)
+    out = interrupted_collect(p, episode_s=2.0)
+    assert out.file_state == FILE_INDEXED
+    with open(out.path, "rb") as f:
+        stats = make_reader(f).get_summary().statistics
+    counts: dict[int, int] = {}
+    with open(out.path, "rb") as f:
+        for rec in StreamReader(f, emit_chunks=False).records:
+            if type(rec).__name__ == "Message":
+                counts[rec.channel_id] = counts.get(rec.channel_id, 0) + 1
+    assert stats.message_count == sum(counts.values())
+    assert {k: v for k, v in stats.channel_message_counts.items() if v} == counts
+
+
+# ---------------------------------------------------------------- CHI-990: catch-up keeps outcomes and labels
+
+
+@pytest.mark.parametrize("point", ["index", "store"])
+def test_a_ctrl_c_before_indexing_then_catch_up_rebuilds_the_outcome_and_the_teleop_label(tmp_path, monkeypatch,
+                                                                                         point):
+    """Codex: after Ctrl-C before indexing, the next collect caught the session up with outcome unknown and no
+    teleop label, though ``outcome_evidence`` in the file said what happened. Catch-up now rebuilds both from the
+    file (and puts the file in the blob store first, ``point`` store: the Ctrl-C came during the put)."""
+    p = Platform.ephemeral(tmp_path / "home")
+    if point == "index":
+        real = Index.ingest
+
+        def ingest(self, *a, **kw):
+            sigint("Index.ingest")
+            return real(self, *a, **kw)
+        monkeypatch.setattr(Index, "ingest", ingest)
+    else:
+        real = p.blob.put
+
+        def put(key, data):
+            if key.startswith("sessions/"):
+                sigint("blob put")
+            return real(key, data)
+        monkeypatch.setattr(p.blob, "put", put)
+    first = interrupted_collect(p, episode_s=3.0, seed=3)
+    monkeypatch.undo()
+    assert first.file_state == FILE_NOT_INDEXED and Index(p.home / "index").sessions() == []
+    ends = [e for e in SessionReader(first.path).events() if e["type"] == "episode_end"]
+    want = ends[0]["data"]["outcome_evidence"]["outcome"]
+    assert want in ("success", "failure")
+
+    nxt = collect(p)
+    assert first.session_id in nxt.caught_up and nxt.catch_up_skipped == []
+    idx = Index(p.home / "index")
+    (ep,) = idx.episodes(first.session_id)
+    assert ep.outcome == want
+    labels = [(r["key"], r["value"]) for r in idx.rows("label") if r["episode_id"] == ep.id]
+    assert ("label", "teleop:scripted_expert") in labels and ("outcome", want) in labels
+    key = f"sessions/{os.path.basename(first.path)}"
+    with open(first.path, "rb") as f:
+        assert p.blob.get(key) == f.read()
+
+
+def test_catch_up_never_adds_a_label_twice_nor_overrides_a_decided_outcome(tmp_path):
+    """Guard for ``restore_labels``: run again on an episode already labelled (and an outcome a person changed),
+    it adds nothing."""
+    p = Platform.ephemeral(tmp_path / "home")
+    out = collect(p)
+    idx = Index(p.home / "index")
+    (ep,) = idx.episodes(out.session_id)
+    other = "failure" if ep.outcome == "success" else "success"
+    idx.set_outcome(ep.id, other)
+    before = idx.rows("label")
+    built = L.index_session(p, out.path)
+    assert L.restore_labels(idx, out.path, built) == []
+    assert idx.rows("label") == before and idx.episode(ep.id).outcome == other
+
+
+# ---------------------------------------------------------------- CHI-992: a failed setup reports every cleanup failure
+
+
+def test_a_failed_setup_reports_a_failed_sim_close_and_leaves_nothing_open(tmp_path, monkeypatch):
+    """Grok: when the simulator's close raised during ``abandon_setup``, the caller saw only the setup error, the
+    arm stayed connected (the cameras' close raised first) and the loop's policy worker kept running. Now the setup
+    error carries a note for the close failure, the arm is disconnected and the worker is stopped."""
+    from rplat.adapters.sensors.sim import SimSensors
+    from rplat.station import coverage
+
+    p = Platform.ephemeral(tmp_path / "home")
+    collect(p)  # enrolled, so the run's own simulator is the last one opened
+    opened = []
+    real_open = SimStation.open
+
+    def open_(self):
+        opened.append(self)
+        return real_open(self)
+
+    failing = []
+    real_close = SimSensors.close
+
+    def next_placements(self, n):
+        failing.append(1)  # from here on (the run's own simulator) the cameras' close fails
+        raise RuntimeError("probe: setup failed after the loop was built")
+
+    def close(self):
+        if failing:
+            raise RuntimeError("probe: the cameras did not close")
+        return real_close(self)
+
+    monkeypatch.setattr(SimStation, "open", open_)
+    monkeypatch.setattr(coverage.Coverage, "next_placements", next_placements)
+    monkeypatch.setattr(SimSensors, "close", close)
+    before = {t.ident for t in threading.enumerate()}
+    with pytest.raises(RuntimeError, match="setup failed after the loop was built") as got:
+        collect(p, placement="spread", threaded=True)
+    notes = getattr(got.value, "__notes__", [])
+    assert any("closing the simulator failed: RuntimeError: probe: the cameras did not close" in n for n in notes), \
+        notes
+    assert opened and opened[-1].robot.connected is False
+    workers = [t for t in threading.enumerate() if t.ident not in before and t.name == "policy-calls"]
+    assert not any(t.is_alive() for t in workers)
+    assert len(files(p)) == 1  # the first collect's: the failed setup's file is removed
+
+
+# ---------------------------------------------------------------- CHI-1002: enrolment under the index lock
+
+
+def test_two_first_collects_at_once_enrol_once_and_share_one_snapshot(tmp_path, monkeypatch):
+    """Live lane: two first collects on one home both enrolled ('enrolled' twice, two version-1 snapshots at
+    times). Enrolment now runs under the index lock: the first run enrols while the second waits, then finds the
+    snapshot. The first enrolment waits up to 1 s for a second to come in, which on main it always did."""
+    p = Platform.ephemeral(tmp_path / "home")
+    real = snap.enroll
+    inside: list[int] = []
+    came = threading.Event()
+
+    def enroll(*a, **kw):
+        inside.append(threading.get_ident())
+        if len(inside) == 1:
+            came.wait(1.0)  # a second enrolment, if anything lets it in
+        else:
+            came.set()
+        return real(*a, **kw)
+
+    monkeypatch.setattr(snap, "enroll", enroll)
+
+    class Checked(Exception):
+        pass
+
+    def run_check(**kw):
+        raise Checked("stop here: the station check comes after enrolment")
+
+    from rplat.station import health
+
+    monkeypatch.setattr(health, "run_check", run_check)
+    errors = []
+
+    def one():
+        try:
+            collect(p)
+        except Checked:
+            pass
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    ts = [threading.Thread(target=one) for _ in range(2)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(30)
+    assert not errors, errors
+    assert len(inside) == 1, f"enrolled {len(inside)} times"
+    (station,) = [s for s in p.meta.find(snap.Station, name="sim6")]
+    assert [s.version for s in p.meta.find(StationSnapshot, station_id=station.id)] == [1]
+
+
+def test_every_first_use_enrolment_goes_through_the_locked_helper():
+    """Collect, run, and both rescue runs call ``enroll_on_first_use``, never ``enroll`` unlocked."""
+    import inspect
+
+    from rplat.rescue import escalation, takeover
+    from rplat.station import collect as C
+
+    for fn in (C.collect_sim_session, L.run_sim_session, takeover.run_takeover_session,
+               escalation.run_rescue_session):
+        src = inspect.getsource(fn)
+        assert "snap.enroll(" not in src and "snap.enroll_on_first_use(" in src, fn.__name__
+
+
+def test_catch_up_names_index_rebuild_for_a_sealed_file_with_no_marker(tmp_path):
+    """A sealed file from before the ``recording_complete`` marker is skipped by catch-up with a line that names
+    ``rplat index rebuild``, which reads it."""
+    p = Platform.ephemeral(tmp_path / "home")
+    (p.home / "sessions").mkdir(parents=True)
+    sid = new_id("ses")
+    meta = SessionMeta(session_id=sid, workspace_id=WS, station_id=new_id("sta"), snapshot_id=new_id("snap"),
+                       snapshot_digest="ab" * 32, mode="teleop", planner_adapter="none", started_at_ns=1)
+    w = SessionWriter(p.home / "sessions" / f"{sid}.mcap", meta, clock_ns=lambda: 2)
+    w.close()
+    report: list[str] = []
+    assert index_pending(p, report) == []
+    assert len(report) == 1 and "rplat index rebuild" in report[0] and sid in report[0], report
+
+
+# ---------------------------------------------------------------- CHI-980: sessions reach the blob store
+
+
+def test_a_collect_puts_its_sealed_session_in_the_blob_store_under_its_index_key(tmp_path):
+    """A06 round 3: the station loop indexed the session but never stored it, so retention reported
+    ``not_in_blob_store`` for every station session. The bytes stored are the bytes indexed."""
+    p = Platform.ephemeral(tmp_path / "home")
+    out = collect(p)
+    key = f"sessions/{os.path.basename(out.path)}"
+    ses = Index(p.home / "index").session(out.session_id)
+    assert ses.raw_log_key == key and out.blob_key == key and out.blob_problem is None
+    assert hashlib.sha256(p.blob.get(key)).hexdigest() == ses.raw_sha256
+
+
+def test_rplat_run_puts_its_session_in_the_blob_store_too(tmp_path):
+    p = Platform.ephemeral(tmp_path / "home")
+    out = run_sim_session(p, SimWiring(control_hz=30.0), episodes=1, workspace_id=WS, policy_name="scripted",
+                          episode_s=0.3, sim_time=True, threaded=False, allow_fakes=True)
+    key = f"sessions/{os.path.basename(out.path)}"
+    assert out.blob_key == key and p.blob.exists(key)
+
+
+def test_a_blob_store_that_fails_never_stops_the_run_and_is_named(tmp_path, monkeypatch):
+    """Fail honestly: a put that fails leaves the session sealed and indexed locally, named in ``blob_problem``."""
+    p = Platform.ephemeral(tmp_path / "home")
+
+    real = p.blob.put
+
+    def put(key, data):
+        if key.startswith("sessions/"):
+            raise OSError("probe: disk full")
+        return real(key, data)
+
+    monkeypatch.setattr(p.blob, "put", put)
+    out = collect(p)
+    assert out.file_state == FILE_INDEXED and out.blob_key is None
+    assert "disk full" in out.blob_problem and not p.blob.exists(f"sessions/{os.path.basename(out.path)}")
+
+
+def test_retention_frees_a_station_session_and_its_working_copy(tmp_path):
+    """The ticket's check: collect a sim6 session, run retention with a short rule, and the blob and the working
+    copy in home/sessions are both gone."""
+    from rplat.data import retention
+    from rplat.data.revision import Datasets
+
+    p = Platform.ephemeral(tmp_path / "home")
+    out = collect(p)
+    ds = Datasets.from_platform(p, index=Index(p.home / "index"))
+    later = time.time_ns() + 2 * 86400 * 10**9  # sim time runs ahead of the wall clock: two days on is past its end
+    plan = retention.plan(ds, retention.Rule(older_than_days=1), now_ns=later)
+    (v,) = [v for v in plan.verdicts if v.session_id == out.session_id]
+    assert v.reason == "deletable", v
+    done = retention.apply(ds, retention.Rule(older_than_days=1), now_ns=later)
+    (v,) = [v for v in done.verdicts if v.session_id == out.session_id]
+    assert v.reason == "deleted", v
+    assert not p.blob.exists(f"sessions/{os.path.basename(out.path)}") and not os.path.exists(out.path)

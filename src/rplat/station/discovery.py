@@ -174,13 +174,21 @@ class SimStation:
                                     cameras=dict(wiring.cameras), rate_hz=wiring.control_hz, clock=clock)
 
     def open(self) -> "SimStation":
+        """Connect the arm, then open the cameras. One that fails (Ctrl-C included) leaves nothing open."""
         self.robot.connect()  # a simulation: nothing real moves
-        self.sensors.open()
+        try:
+            self.sensors.open()
+        except BaseException:
+            self.robot.disconnect()
+            raise
         return self
 
     def close(self) -> None:
-        self.sensors.close()
-        self.robot.disconnect()
+        """Close the cameras, then disconnect the arm, whatever the cameras' close raised: it is raised after."""
+        try:
+            self.sensors.close()
+        finally:
+            self.robot.disconnect()
 
     def __enter__(self) -> "SimStation":
         return self.open()

@@ -381,9 +381,14 @@ def test_the_workspace_filter_limits_candidates(world):
 
 
 def test_retention_calls_only_the_blob_api_to_delete():
+    """Raw bytes are deleted through the blob API. The one file removal is a station's working copy of a key whose
+    blob was just deleted (S3, CHI-980), bound to the recorded bytes in ``_drop_working_copies``."""
+    import inspect
     import re
     from pathlib import Path
 
+    pat = r"\.unlink\(|os\.remove|shutil\.rmtree|\.rmdir\("
     src = (Path(retention.__file__)).read_text()
-    assert not re.search(r"\.unlink\(|os\.remove|shutil\.rmtree|\.rmdir\(", src)
+    own = inspect.getsource(retention._drop_working_copies)
+    assert len(re.findall(pat, src)) == len(re.findall(pat, own)) == 1
     assert "ds.blob.delete" in src

@@ -18,8 +18,9 @@ commit, checked and written in one locked step.
 
 A run ends the same way on every path, Ctrl-C included (``rplat.station.loop.end_session``): close the loop, mark the
 recording whole (only when no write failed or was interrupted), seal the file, disconnect the device, close the
-simulator, then index the sealed file. A Ctrl-C is raised after that as
-``SessionInterrupted``, carrying where the session is and what state it is in.
+simulator, then put the sealed file in the blob store and index it (``finish_run``). A run stopped before its first
+episode moved nothing and keeps no file. A Ctrl-C is raised after that as ``SessionInterrupted``, carrying where the
+session is and what state it is in.
 """
 from __future__ import annotations
 
@@ -37,11 +38,7 @@ from rplat.slots import Policy, PolicyInput, check_input
 from rplat.station.coverage import SIM6_BALL_GRID, Coverage, Grid
 from rplat.station.executor import PolicyError
 from rplat.station.loop import (
-    FILE_FAILED,
-    FILE_INDEXED,
     FILE_NOT_ENDED,
-    FILE_NOT_INDEXED,
-    FILE_UNSEALED,
     ControlLoop,
     EpisodeResult,
     LoopSettings,
@@ -53,11 +50,10 @@ from rplat.station.loop import (
     abandon_setup,
     end_session,
     ensure_task,
+    finish_run,
     index_pending,
-    index_session,
     jitter,
     own_store,
-    raise_interrupt,
 )
 from rplat.station.startpose import StartPoseBlocked
 
@@ -338,12 +334,15 @@ class CollectResult:
     file_state: str = FILE_NOT_ENDED  # what the session file is now (``rplat.station.loop.FILE_STATES``)
     caught_up: list[str] = field(default_factory=list)  # sealed sessions an earlier run left unindexed, indexed now
     catch_up_skipped: list[str] = field(default_factory=list)  # one line per file catch-up did not index, and why
+    blob_key: str | None = None  # the blob store key the session is stored under, as indexed (``store_session``)
+    blob_problem: str | None = None  # why an indexed session is not in the blob store as indexed
 
     def to_dict(self) -> dict[str, Any]:
         return {"session_id": self.session_id, "path": self.path, "station_id": self.station_id,
                 "snapshot_id": self.snapshot_id, "teleop": self.teleop, "rate_hz": self.rate_hz,
                 "stopped": self.stopped, "enrolled": self.enrolled, "committed": self.committed,
-                "gate_passed": self.gate_passed, "file_state": self.file_state, "caught_up": self.caught_up,
+                "gate_passed": self.gate_passed, "file_state": self.file_state, "blob_key": self.blob_key,
+                "blob_problem": self.blob_problem, "caught_up": self.caught_up,
                 "catch_up_skipped": self.catch_up_skipped,
                 "jitter": self.jitter, "coverage": self.coverage, "labels": self.labels,
                 "episodes": [{"episode_id": e.episode_id, "index": e.index, "end_reason": e.end_reason,
@@ -400,12 +399,8 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
     folder = platform.workdir("stations", wiring.station)
     files = cal.CalibrationFile(folder / "calibration", station.id, workspace_id)
     device_cal = cal.SimCalibrationDevice(folder / "device")
-    enrolled = False
-    if snap.current_snapshot(meta, station) is None:
-        with SimStation(wiring.nominal(), allow_fakes) as live:
-            snap.enroll(meta, blob, station, live.found(), live.sensors, files, device_cal, wiring.control_hz,
-                        safety_profile=live.safety_profile())
-        enrolled = True
+    enrolled = snap.enroll_on_first_use(meta, blob, station, wiring, files, device_cal, allow_fakes,
+                                        Index(platform.home / "index").locked())
     expected = snap.current_snapshot(meta, station)
     with SimStation(wiring, allow_fakes) as live:
         report = health.run_check(
@@ -421,7 +416,7 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
     clock: RealClock | SimClock = SimClock() if sim_time else RealClock()
     now_ns = lambda: clock.mono_ns() + clock.offset_ns  # noqa: E731
     rate = float(expected.control_hz)
-    sim, device, writer = None, None, None
+    sim, device, writer, loop = None, None, None, None
     try:  # whatever fails while building (Ctrl-C included) leaves no live sim, no connected device, no session file
         sim = SimStation(wiring, allow_fakes, clock=clock.seconds).open()
         robot, sensors = sim.robot, sim.sensors
@@ -475,8 +470,8 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
             before = [e for e in idx.episodes() if e.station_id == station.id and e.source == "sim"]
             plan = Coverage.from_episodes(before, grid).next_placements(episodes)
     except BaseException:
-        abandon_setup(writer, sim, [("disconnecting the teleop device",
-                                     device.disconnect if device is not None else (lambda: None))])
+        abandon_setup(writer, sim, [("disconnecting the teleop device failed",
+                                     device.disconnect if device is not None else (lambda: None))], loop=loop)
         raise
     interrupt: BaseException | None = None
     try:
@@ -496,25 +491,9 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
         out.stopped = f"interrupted: {type(e).__name__}: {e}".rstrip(": ")
     finally:
         ended = end_session(loop, writer, path, [("disconnecting the teleop device failed", device.disconnect),
-                                                  ("closing the simulator failed", sim.close)])
-    interrupt = interrupt or ended.interrupt
-    closed = ended.closed
-    if ended.problems:
-        out.stopped = out.stopped or "; ".join(ended.problems)
-    if closed is not None and (closed.record_failure is not None or closed.abandoned):
-        out.stopped = out.stopped or f"recording failed: {closed.record_failure}; abandoned calls {closed.abandoned}"
-    out.file_state = FILE_NOT_INDEXED if ended.indexable else FILE_FAILED if ended.failed else FILE_UNSEALED
-    try:
-        if ended.indexable:  # a failed or unsealed recording is never indexed or labelled
-            index_session(platform, path)
-            out.file_state = FILE_INDEXED
-            _label_and_map(out, idx, path, name, tags, grid)
-    except BaseException as e:
-        if isinstance(e, Exception) and interrupt is None:
-            raise
-        interrupt = interrupt or e
-    if interrupt is not None:
-        raise_interrupt(interrupt, out)
+                                                  ("closing the simulator failed", sim.close)], drop_if_nothing_ran=True)
+    # a failed or unsealed recording is never stored, indexed or labelled
+    finish_run(platform, out, ended, interrupt, lambda built: _label_and_map(out, idx, path, name, tags, grid))
     return out
 
 

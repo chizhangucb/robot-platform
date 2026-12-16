@@ -30,7 +30,9 @@ only when every session holding it is deletable and marked deleting. For a group
    marker, a dependent that landed before the fence) cancels the whole group (``raw_session_delete_cancelled``,
    which lifts this run's fence only).
 3. deletes through the blob store API (``BlobStore.delete``; a key that is not a blob key is
-   ``not_in_blob_store`` and never touched), then turns each event into ``raw_session_deleted`` (still a fence).
+   ``not_in_blob_store`` and never touched), removes the working copy of each key in the home (``<home>/<key>``: a
+   station run's session file, stored under the same key, CHI-980) when it holds the recorded bytes, then turns each
+   event into ``raw_session_deleted`` (still a fence).
 
 **Crash recovery.** Every ``apply`` holds a lease for its whole run (``rplat.data.retention_lease``: a ``flock``
 on a lease file under the home, and a lease row in the meta store that the run renews), and each marker names it.
@@ -473,6 +475,31 @@ def _delete_keys(ds: Datasets, keys: Iterable[str], deciders: Iterable[Session],
     return done, None
 
 
+def _drop_working_copies(ds: Datasets, keys: Iterable[str], deciders: Iterable[Session]) -> list[str]:
+    """Once every blob key of a group is deleted: the working copy of each key in the home (``<home>/<key>``, where
+    a station run writes its session file and stores the same bytes under the same key, CHI-980) is removed too,
+    bound the same way as the blob delete (F1): only while its bytes are bytes a deciding session recorded for that
+    key. One with other bytes, or no recorded hash, is left as it is and named. Returns one line per copy left."""
+    from rplat.data.session import sha256_file
+
+    if ds.home is None:
+        return []
+    deciders = list(deciders)
+    left: list[str] = []
+    for k in keys:
+        p = ds.home / k
+        if not p.is_file():
+            continue
+        want = set().union(*(_recorded(ds, s, k) for s in deciders if k in _keys(s)))
+        got = sha256_file(p)
+        if got not in want:
+            left.append(f"working copy {p} holds other bytes than the deleted session recorded (sha256 {got[:12]}): "
+                        "left as is")
+            continue
+        p.unlink(missing_ok=True)
+    return left
+
+
 def _delete_group(ds: Datasets, rule: Rule, group: list[Verdict], sessions: dict[str, Session],
                   lease: Lease) -> None:
     """Fence, recheck, delete, record, for one key group (see the module doc). Verdicts are updated in place. The
@@ -522,9 +549,11 @@ def _delete_group(ds: Datasets, rule: Rule, group: list[Verdict], sessions: dict
             v.keep, v.reason = True, CHANGED
             v.detail = f"{why}; deleted {', '.join(deleted)}; still marked deleting, resolved by a later apply"
         return
+    left = _drop_working_copies(ds, keys, (sessions[s] for s in sids))
     for v in group:
         ds.meta.update(Event, marks[v.session_id].id, type=DELETED, severity="info")
         v.reason = "deleted"
+        v.detail = "; ".join(x for x in (v.detail, *left) if x)
     _late(ds, group, {sid: sessions[sid].workspace_id for sid in sids}, keys)
 
 
@@ -721,10 +750,11 @@ def _resolve(ds: Datasets, group: set[str], mine: dict[str, list[Event]], sessio
                                   data={"dependents": deps[s]}))
             out.append(v)
         return out
+    left = _drop_working_copies(ds, keys, (sessions[s] for s in group if s in sessions))
     for s, evs in adopted.items():
         for ev in evs:
             ds.meta.update(Event, ev.id, type=DELETED, severity="info")
-        out.append(Verdict(s, False, "deleted", keys_of(s), detail="interrupted delete finished"))
+        out.append(Verdict(s, False, "deleted", keys_of(s), detail="; ".join(["interrupted delete finished", *left])))
     _late(ds, out, {s: evs[0].workspace_id for s, evs in adopted.items()}, keys)
     return out
 
