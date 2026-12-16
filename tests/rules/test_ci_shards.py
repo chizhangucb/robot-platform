@@ -10,6 +10,8 @@ import shard_count as sc
 
 TESTS = Path(__file__).resolve().parents[1]
 
+NOOP = "(contains(fromJSON('[\"labeled\",\"unlabeled\"]'), github.event.action) && github.event.label.name != 'timing')"
+
 MODULES = sorted(p for p in TESTS.rglob("test_*.py"))
 
 
@@ -169,7 +171,8 @@ def test_workflow_matrix_covers_every_shard_once():
     wf = yaml.safe_load((TESTS.parent / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
     jobs = wf["jobs"]
     # the timing shards are their own job (CHI-1148), so `changes` can skip them; the rest shards always run
-    assert "if" not in jobs["test"] and jobs["test-timing"]["if"] == "${{ needs.changes.outputs.timing == 'true' }}"
+    assert jobs["test"]["if"] == f"${{{{ !{NOOP} }}}}"  # only the other-label event skips the rest shards
+    assert jobs["test-timing"]["if"] == f"${{{{ !{NOOP} && needs.changes.outputs.timing == 'true' }}}}"
     seen = []
     for name, want_timing in (("test", False), ("test-timing", True)):
         for entry in jobs[name]["strategy"]["matrix"]["include"]:
@@ -185,13 +188,13 @@ def test_workflow_matrix_covers_every_shard_once():
         n = ns.pop()
         assert sorted(k for t, k, _ in seen if t == timing) == list(range(1, n + 1))
     # the count check expects 4 shards with timing and 2 without, matching the matrices
-    steps = jobs["ci"]["steps"]
+    steps = jobs["gate"]["steps"]
     count_step = steps[-1]["run"]
     n_rest = len(jobs["test"]["strategy"]["matrix"]["include"])
     n_timing = len(jobs["test-timing"]["strategy"]["matrix"]["include"])
     assert f"python3 tests/rules/shard_count.py results {n_rest + n_timing} timing" in count_step
     assert f"python3 tests/rules/shard_count.py results {n_rest} no-timing" in count_step
-    assert jobs["ci"]["name"] == "ci" and set(jobs["ci"]["needs"]) == set(jobs) - {"ci"}
+    assert set(jobs["gate"]["needs"]) == set(jobs) - {"gate"}
     assert all(j["timeout-minutes"] == 25 for name, j in jobs.items() if name not in ("test", "test-timing"))
     # each shard's cap comes from its matrix entry: 25 min, except timing-1 at 35 (it runs 16 to 22 min alone, CHI-1093)
     assert jobs["test"]["timeout-minutes"] == jobs["test-timing"]["timeout-minutes"] == "${{ matrix.timeout }}"
@@ -204,8 +207,8 @@ def test_ci_is_never_skippable_and_gates_on_the_script():
     step that judges the other jobs is the tested script, fed every result through env."""
     import yaml
     jobs = yaml.safe_load((TESTS.parent / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]
-    ci = jobs["ci"]
-    assert ci["if"] == "${{ always() }}"
+    ci = jobs["gate"]
+    assert ci["if"] == f"${{{{ always() && !{NOOP} }}}}"  # runs always, except on the other-label event (see below)
     gate = next(s for s in ci["steps"] if "ci_gate.py" in s.get("run", ""))
     assert gate["run"] == 'python3 tests/rules/ci_gate.py "$CHANGES" "$TIMING" "$LINT" "$TEST" "$TIMING_TEST" "$POSTGRES"'
     assert gate["env"] == {
@@ -227,3 +230,34 @@ def test_collect_step_counts_both_with_and_without_timing():
     jobs = yaml.safe_load((TESTS.parent / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]
     step = next(s for s in jobs["lint"]["steps"] if s.get("name") == "Count every collected test")
     assert 'pytest --collect-only -q -m "not timing"' in step["run"]
+
+
+def noop(action, label):
+    """Python twin of NOOP: the event is a label change for a label other than `timing`."""
+    return action in ("labeled", "unlabeled") and label != "timing"
+
+
+def test_other_label_event_can_never_produce_a_ci_result():
+    """GitHub counts a skipped required check as passing and the newest run of a commit wins, so a run started by
+    some other label must not contain a check named `ci` at all, must skip every job, and must not share a
+    concurrency group with (and so cancel or be cancelled by) the real run."""
+    import yaml
+    wf = yaml.safe_load((TESTS.parent / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    jobs = wf["jobs"]
+    on = wf[True]  # YAML reads the key `on` as True
+    assert on["pull_request"]["types"] == ["opened", "synchronize", "reopened", "labeled", "unlabeled"]
+    # every job but the gate is skipped by the same condition; the gate is skipped by it too
+    for name, job in jobs.items():
+        cond = job["if"]
+        assert f"!{NOOP}" in cond, f"{name} must be skipped on the other-label event"
+    # the check named `ci` comes only from the gate, whose name is `ci` only when this is not that event
+    assert jobs["gate"]["name"] == f"${{{{ {NOOP} && 'ci (other label, not a result)' || 'ci' }}}}"
+    assert [n for n, j in jobs.items() if j.get("name") == "ci" or n == "ci"] == []  # no fallback to a job id `ci`
+    assert wf["concurrency"]["group"] == (
+        f"${{{{ {NOOP} && format('ci-label-{{0}}', github.run_id) || "
+        "format('ci-{0}', github.event.pull_request.number || github.ref) }}")
+    # the Python twin agrees with the table of events
+    for action, label, want in [("labeled", "bug", True), ("unlabeled", "bug", True), ("labeled", "timing", False),
+                                ("unlabeled", "timing", False), ("opened", None, False), ("synchronize", None, False),
+                                ("reopened", None, False), (None, None, False)]:
+        assert noop(action, label) is want

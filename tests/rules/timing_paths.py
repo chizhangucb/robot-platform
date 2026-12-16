@@ -6,7 +6,9 @@ Prints the decision and the paths that caused it, and writes ``timing=true|false
 The timing shards (about 45 runner minutes) run when:
 - the event is not a pull request (a push to main always runs them), or
 - the PR carries the ``timing`` label, or
-- any changed path is risky (RISKY below, or a timing test module, or a test kit a timing module uses), or
+- any changed path is risky: a fixed entry of RISKY below, or a file in the import closure of the timing tests (see
+  ``closure``: every rplat module a timing test module or conftest imports, directly or through other modules, plus the
+  kits and helpers under tests/ they import), or
 - anything is unclear: no base or head, a failed ``git diff``, unreadable labels. It fails toward running them.
 The required ``ci`` job still runs every other test either way; only the timing shards are conditional.
 Standard library only, so the job needs no install.
@@ -15,6 +17,7 @@ Standard library only, so the job needs no install.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -30,7 +33,8 @@ LABEL = "timing"
 
 #: (path, why). A path ending in "/" is a folder: everything under it. Otherwise it is one file.
 RISKY: tuple[tuple[str, str], ...] = (
-    # code the 50 Hz loop, System 0, takeover and teleop run in (read from what the timing tests import)
+    # Folders the loop, System 0, takeover and teleop run in. A floor under the derived closure: code reached only
+    # through a string (a registry name, a config entry) never shows up as an import.
     ("src/rplat/station/", "the control loop, collect, executor, agent: what the loop and jitter tests time"),
     ("src/rplat/safety/", "System 0, the stop latch, the watchdog: the stop budget is timed"),
     ("src/rplat/rescue/", "takeover, monitors, escalation: takeover bounds and monitor cost per tick are timed"),
@@ -40,10 +44,6 @@ RISKY: tuple[tuple[str, str], ...] = (
     ("src/rplat/adapters/sensors/", "the observation source a tick waits on"),
     ("src/rplat/slots/", "the contracts every tick passes through (Robot, Teleop, Policy)"),
     ("src/rplat/schema/", "the messages every tick builds and checks"),
-    ("src/rplat/data/session.py", "the session writer and reader the loop records through"),
-    ("src/rplat/data/index.py", "the session index the loop and takeover tests read"),
-    ("src/rplat/data/loader.py", "the session loader the loop tests read"),
-    ("src/rplat/stop_signals.py", "the stop signal System 0 listens on"),
     # how tests and CI decide what is timing
     ("tests/station/", "the timing folder: its tests and kits (loop_kit, collect_kit) are the timing tests"),
     ("tests/ci_shards.py", "decides which tests are timing and which shard runs them"),
@@ -78,36 +78,100 @@ def _table_match(path: str) -> str | None:
     return None
 
 
-def _timing_sources(tests: Path) -> dict[str, str]:
-    """Source of every timing module and every conftest.py (a conftest applies to the timing tests beside it)."""
-    out: dict[str, str] = {}
-    for p in sorted(tests.rglob("*.py")):
-        rel = p.relative_to(tests)
-        if p.name not in RISKY_NAMES and not (p.name.startswith("test_") and p.suffix == ".py"):
-            continue
-        text = p.read_text(encoding="utf-8", errors="replace")
-        if p.name in RISKY_NAMES or is_timing(rel, text):
-            out[rel.as_posix()] = text
+#: Code that loads modules by name at run time, so an import scan cannot see them. (trigger file in the closure, files
+#: it then pulls in, why). Paths are relative to the repo root.
+DYNAMIC: tuple[tuple[str, str, str], ...] = (
+    ("src/rplat/slots/registry.py", "src/rplat/adapters/*/[!_]*.py", "adapter discovery imports every public adapter module"),
+    ("src/rplat/slots/registry.py", "src/rplat/adapters/*/__init__.py", "adapter discovery imports every adapter slot package"),
+    ("src/rplat/cli/__init__.py", "src/rplat/cli/*.py", "the CLI imports every subcommand module"),
+    ("src/rplat/api/app.py", "src/rplat/api/routes/*.py", "the API imports every route module"),
+    ("src/rplat/data/export/__init__.py", "src/rplat/data/export/*.py", "export loads a format module by name"),
+)
+
+
+def _parse_imports(path: Path) -> list[tuple[int, str, list[str]]]:
+    """(level, module, names) for every import statement in the file, lazy ones inside functions included."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    out = []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            out += [(0, a.name, []) for a in n.names]
+        elif isinstance(n, ast.ImportFrom):
+            out.append((n.level, n.module or "", [a.name for a in n.names]))
     return out
 
 
-def _test_file_match(path: str, root: Path, cache: dict) -> str | None:
-    """A changed file under tests/ that the table did not name: a timing test module, or a kit a timing module uses."""
-    rel = Path(path).relative_to("tests")
-    if rel.name.startswith("test_") and rel.suffix == ".py":
-        f = root / path
-        if not f.is_file():  # deleted or renamed away (a rename lists its new name too): nothing left to time
-            return None
-        if is_timing(rel, f.read_text(encoding="utf-8", errors="replace")):
-            return f"{path}: a timing test module"
-        return None
-    if "sources" not in cache:
-        cache["sources"] = _timing_sources(root / "tests")
-    names = {rel.name, rel.stem if rel.suffix == ".py" else rel.name}
-    for mod, text in cache["sources"].items():
-        if any(re.search(rf"(?<!\w){re.escape(n)}(?!\w)", text) for n in names):
-            return f"{path}: used by tests/{mod}, a timing module or conftest"
-    return None
+def _src_module_files(src: Path, dotted: str) -> list[Path]:
+    """Files that importing ``dotted`` (under src/) loads: the module and each parent package's __init__."""
+    parts = dotted.split(".")
+    found = []
+    for k in range(1, len(parts) + 1):
+        base = src.joinpath(*parts[:k])
+        if (base / "__init__.py").is_file():
+            found.append(base / "__init__.py")
+        if k == len(parts) and base.with_suffix(".py").is_file():
+            found.append(base.with_suffix(".py"))
+    return found
+
+
+def closure(root: Path) -> dict[str, str]:
+    """Every file whose change can change what a timing test runs: {repo-relative path: why}.
+
+    Seeds: each timing test module (``is_timing``) and each conftest.py under tests/. From a file, follow its imports:
+    an ``rplat.*`` import to the module under src/ (and its parent packages' __init__), a name that is the stem of a
+    file under tests/ to that file (kits, helpers: tests/ directories are on sys.path, so a bare ``import loop_kit``
+    works). Repeat until nothing new. Static imports only; lazy imports inside functions count. A file that does not
+    parse raises, which the caller turns into running timing.
+    """
+    src, tests = root / "src", root / "tests"
+    by_stem: dict[str, list[Path]] = {}
+    for p in tests.rglob("*.py"):
+        by_stem.setdefault(p.stem, []).append(p)
+    seen: dict[Path, str] = {}
+    todo: list[Path] = []
+    for p in sorted(tests.rglob("*.py")):
+        rel = p.relative_to(tests)
+        if p.name in RISKY_NAMES:
+            seen[p] = "a conftest.py applies to the timing tests beside it"
+        elif p.name.startswith("test_") and is_timing(rel, p.read_text(encoding="utf-8", errors="replace")):
+            seen[p] = "a timing test module"
+        else:
+            continue
+        todo.append(p)
+    def add(f: Path, why: str) -> None:
+        if f not in seen:
+            seen[f] = why
+            todo.append(f)
+
+    while todo:
+        cur = todo.pop()
+        rel_cur = cur.relative_to(root).as_posix()
+        for trigger, pattern, why in DYNAMIC:
+            if rel_cur == trigger:
+                for f in sorted(root.glob(pattern)):
+                    add(f, f"{why} ({trigger} is imported by a timing test)")
+        pkg = cur.relative_to(src).parent.parts if cur.is_relative_to(src) else ()
+        for level, module, names in _parse_imports(cur):
+            cands: list[str] = []
+            if level:  # relative import inside src/
+                base = list(pkg[: len(pkg) - (level - 1)])
+                mod = ".".join(base + ([module] if module else []))
+                cands.append(mod)
+                cands += [f"{mod}.{n}" for n in names]
+            else:
+                cands.append(module)
+                cands += [f"{module}.{n}" for n in names]
+            for dotted in cands:
+                if not dotted:
+                    continue
+                for f in _src_module_files(src, dotted) if dotted.split(".")[0] == "rplat" else []:
+                    add(f, f"imported by {rel_cur}")
+                if cur.is_relative_to(tests):
+                    for comp in {dotted.split(".")[-1], dotted.split(".")[0]}:
+                        for f in by_stem.get(comp, []):
+                            if f.name != "conftest.py":
+                                add(f, f"used by {rel_cur}")
+    return {p.relative_to(root).as_posix(): why for p, why in seen.items()}
 
 
 def decide(event: str, labels: list[str] | None, changed: list[str] | None, root: Path = ROOT) -> Decision:
@@ -122,11 +186,14 @@ def decide(event: str, labels: list[str] | None, changed: list[str] | None, root
         return Decision(True, ["changed paths unreadable: running timing"])
     if not changed:
         return Decision(True, ["no changed paths found: running timing"])
-    reasons, cache = [], {}
+    reasons, derived = [], None
     for path in changed:
         why = _table_match(path)
-        if why is None and path.startswith("tests/"):
-            why = _test_file_match(path, root, cache)
+        if why is None and (path.startswith("tests/") or path.startswith("src/")) and path.endswith(".py"):
+            if derived is None:
+                derived = closure(root)
+            if path in derived:
+                why = f"{path}: {derived[path]}"
         if why:
             reasons.append(why)
     if reasons:

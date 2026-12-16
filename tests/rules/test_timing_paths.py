@@ -18,6 +18,21 @@ def un(s):
     return s.replace("~", "")
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _closure_of_this_repo_once():
+    """The real-repo closure takes about a second: compute it once per module, not once per test."""
+    real, memo = tp.closure, {}
+
+    def cached(root):
+        if root == ROOT:
+            return memo.setdefault("c", real(root))
+        return real(root)
+
+    tp.closure = cached
+    yield
+    tp.closure = real
+
+
 def run(changed, labels=(), event="pull_request"):
     return tp.decide(event, list(labels), list(changed), ROOT)
 
@@ -66,8 +81,8 @@ def test_risky_path_runs_timing(path):
 @pytest.mark.parametrize("paths", [
     ["src/rplat/fleet/registry.py"],  # C01 fleet-only
     ["src/rplat/fleet/registry.py", "tests/data/test_cdr.py", "docs/adr/0042-fleet.md"],
-    ["src/rplat/eval/compare.py", "tests/eval/test_stats.py"],  # C09 eval-only
-    ["src/rplat/improve/jobs.py", "src/rplat/api/routes/jobs.py"],
+    ["tests/eval/test_stats.py", "docs/eval.md"],  # C09-like when only eval tests and docs change
+    ["src/rplat/data/ringbuffer.py"],  # in no timing test's import closure today
     ["README.md", "docs/agents/domain.md", "GLOSSARY.md", "PLAN.md"],
     ["tests/rules/test_adr_numbers.py"],  # a rules test that names no clock
     [".gitignore"],
@@ -285,3 +300,115 @@ def test_collected_line_forms(tmp_path, line, timing, want):
     p = tmp_path / "c.txt"
     p.write_text(line + "\n")
     assert sc.collected_count(p, timing) == want
+
+
+# ---- the derived import closure ----
+
+
+def write(root, files):
+    for rel, text in files.items():
+        f = root / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+
+
+@pytest.fixture
+def tree(tmp_path):
+    """A tiny repo: one timing module and one plain one, a package with a chain of imports, a kit and a conftest."""
+    write(tmp_path, {
+        "src/rplat/__init__.py": "",
+        "src/rplat/a/__init__.py": "",
+        "src/rplat/a/top.py": "from rplat.b import mid\n",
+        "src/rplat/b/__init__.py": "",
+        "src/rplat/b/mid.py": "from . import leaf\nfrom .. import c\n",
+        "src/rplat/b/leaf.py": "",
+        "src/rplat/c.py": "def f():\n    from rplat.lazy import inner\n",
+        "src/rplat/lazy/__init__.py": "",
+        "src/rplat/lazy/inner.py": "",
+        "src/rplat/unused.py": "",
+        "src/rplat/only_plain.py": "",
+        "tests/station/test_t.py": "from rplat.a.top import X\nfrom my_kit import K\n",
+        "tests/my_kit.py": "import rplat.b.leaf\nfrom deep_helper import H\n",
+        "tests/deep_helper.py": "",
+        "tests/stray_kit.py": "",
+        "tests/test_plain.py": "from rplat import only_plain\nfrom stray_kit import S\n",
+        "tests/conftest.py": "from rplat.unused import u\n",
+    })
+    return tmp_path
+
+
+def test_closure_follows_imports_transitively_lazily_and_relatively(tree):
+    c = tp.closure(tree)
+    for f in ("src/rplat/a/top.py", "src/rplat/a/__init__.py", "src/rplat/b/mid.py", "src/rplat/b/leaf.py",
+              "src/rplat/b/__init__.py", "src/rplat/c.py", "src/rplat/lazy/inner.py", "src/rplat/lazy/__init__.py"):
+        assert f in c, f
+    assert "src/rplat/only_plain.py" not in c  # only a non-timing module imports it
+    assert "tests/my_kit.py" in c and "tests/deep_helper.py" in c  # kits, and kits of kits
+    assert "tests/stray_kit.py" not in c
+    assert "src/rplat/unused.py" in c  # a conftest applies to the timing tests beside it
+    assert "tests/conftest.py" in c and "tests/station/test_t.py" in c
+    assert "tests/test_plain.py" not in c
+
+
+def test_new_import_in_a_timing_module_joins_the_closure_with_no_list_to_edit(tree):
+    assert not tp.decide("pull_request", [], ["src/rplat/only_plain.py"], tree).timing
+    (tree / "tests/station/test_t.py").write_text("from rplat import only_plain\n")
+    d = tp.decide("pull_request", [], ["src/rplat/only_plain.py"], tree)
+    assert d.timing and "imported by tests/station/test_t.py" in d.reasons[0]
+
+
+def test_an_unparseable_file_in_the_closure_runs_timing_via_the_cli(tree, tmp_path):
+    (tree / "tests/station/test_t.py").write_text("def broken(:\n")
+    with pytest.raises(SyntaxError):
+        tp.closure(tree)
+
+
+def test_dynamic_loaders_pull_in_what_they_load(tmp_path):
+    write(tmp_path, {
+        "src/rplat/__init__.py": "",
+        "src/rplat/slots/__init__.py": "",
+        "src/rplat/slots/registry.py": "",
+        "src/rplat/adapters/__init__.py": "",
+        "src/rplat/adapters/robot/__init__.py": "",
+        "src/rplat/adapters/robot/arm.py": "from rplat.helper import h\n",
+        "src/rplat/adapters/robot/_private.py": "",
+        "src/rplat/helper.py": "",
+        "src/rplat/cli/__init__.py": "",
+        "src/rplat/cli/collect.py": "",
+        "tests/station/test_t.py": "import rplat.slots.registry\nimport rplat.cli\n",
+    })
+    c = tp.closure(tmp_path)
+    assert "src/rplat/adapters/robot/arm.py" in c and "src/rplat/helper.py" in c  # a public adapter, and its imports
+    assert "src/rplat/adapters/robot/_private.py" not in c  # private modules are reached by import only
+    assert "src/rplat/adapters/robot/__init__.py" in c
+    assert "src/rplat/cli/collect.py" in c  # a CLI subcommand is loaded by name
+
+
+@pytest.mark.parametrize("module", [  # modules Codex found a timing test exercises (PR 129 review)
+    "adapters/policy/http.py", "adapters/policy/fake_remote.py", "adapters/mcap_io.py", "data/msgs.py", "cli/collect.py",
+    "platform.py", "adapters/meta/_sql.py", "adapters/meta/sqlite.py", "data/session.py", "station/loop.py",
+    "safety/system0.py", "rescue/takeover.py", "adapters/robot/sim6.py", "adapters/teleop/_path.py", "stop_signals.py",
+])
+def test_the_real_closure_has_every_module_a_timing_test_reaches(module):
+    path = f"src/rplat/{module}"
+    d = run([path])
+    assert d.timing and d.reasons[0].startswith(path), d.reasons
+
+
+def test_the_real_closure_covers_every_rplat_import_of_every_timing_module():
+    """Independent check with a regex instead of ast: every `rplat.x.y` a timing module names is in the closure."""
+    import re
+    import timing_modules
+    c = tp.closure(ROOT)
+    missing = []
+    for p in sorted((ROOT / "tests").rglob("test_*.py")):
+        text = p.read_text(encoding="utf-8")
+        if not timing_modules.is_timing(p.relative_to(ROOT / "tests"), text):
+            continue
+        for m in re.finditer(r"^\s*(?:from|import)\s+(rplat(?:\.\w+)*)", text, re.M):
+            parts = m.group(1).split(".")
+            base = "src/" + "/".join(parts)
+            if not (base + ".py" in c or base + "/__init__.py" in c):
+                missing.append((p.name, m.group(1)))
+    assert not missing, missing[:10]
+

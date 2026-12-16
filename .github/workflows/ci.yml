@@ -4,15 +4,26 @@ on:
   push:
     branches: [main]
   pull_request:
+    # labeled and unlabeled so that adding or removing the `timing` label starts a run that enforces it (CHI-1148).
+    # A label event for any OTHER label must not touch the required `ci` check: see "Other label" below.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
 
 # A new push cancels the run it supersedes: on a PR the newer head replaces it, on main the newer commit is tested
 # with everything before it (CHI-1138).
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ (contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && github.event.label.name != 'timing') && format('ci-label-{0}', github.run_id) || format('ci-{0}', github.event.pull_request.number || github.ref) }}
   cancel-in-progress: true
 
 permissions:
   contents: read
+
+# Other label (CHI-1148). GitHub counts a skipped required check as passing and the newest run for a commit wins, so a
+# run started by, say, a `bug` label must never report a `ci` result at all. For that event (action labeled or
+# unlabeled, label other than `timing`) every job is skipped, the `ci` job is renamed (so no check called `ci` exists
+# in that run, and the earlier failing or passing `ci` of the real run stays the one that counts) and the run has its
+# own concurrency group, so it cancels nothing and nothing cancels it. The same condition, written once per job below
+# as `!(...)`, is: contains(["labeled","unlabeled"], action) && label.name != 'timing'. A `timing` label event, a
+# push, opened, reopened and synchronize all run everything and gate normally.
 
 # `changes` decides whether the timing shards run (tests/rules/timing_paths.py, CHI-1148). Lint runs once. Tests run
 # as shards (see tests/ci_shards.py):
@@ -27,6 +38,7 @@ permissions:
 jobs:
   changes:
     name: changes
+    if: ${{ !(contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && github.event.label.name != 'timing') }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     outputs:
@@ -48,6 +60,7 @@ jobs:
 
   lint:
     name: lint
+    if: ${{ !(contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && github.event.label.name != 'timing') }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -79,6 +92,7 @@ jobs:
 
   test:
     name: test (${{ matrix.shard }})
+    if: ${{ !(contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && github.event.label.name != 'timing') }}
     runs-on: ubuntu-latest
     # A wall-clock cap per shard, not a test limit.
     timeout-minutes: ${{ matrix.timeout }}
@@ -111,7 +125,7 @@ jobs:
   test-timing:
     name: test (${{ matrix.shard }})
     needs: changes
-    if: ${{ needs.changes.outputs.timing == 'true' }}
+    if: ${{ !(contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && github.event.label.name != 'timing') && needs.changes.outputs.timing == 'true' }}
     runs-on: ubuntu-latest
     # A wall-clock cap per shard, not a test limit. timing-1 runs 16 to 22 min on its own (CHI-1093); rebalancing the
     # shards is a follow-up.
@@ -146,6 +160,7 @@ jobs:
   # service container. No hosted database. Its results are not a shard: the shard count above is unchanged.
   postgres:
     name: postgres
+    if: ${{ !(contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && github.event.label.name != 'timing') }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     services:
@@ -183,9 +198,9 @@ jobs:
           n, k = int(s.get('tests')), int(s.get('skipped'));
           print(f'{n} tests, {k} skipped'); sys.exit(1 if k or not n else 0)"
 
-  ci:
-    name: ci
-    if: ${{ always() }}
+  gate:
+    name: ${{ (contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && github.event.label.name != 'timing') && 'ci (other label, not a result)' || 'ci' }}
+    if: ${{ always() && !(contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && github.event.label.name != 'timing') }}
     needs: [changes, lint, test, test-timing, postgres]
     runs-on: ubuntu-latest
     timeout-minutes: 25
