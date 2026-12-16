@@ -5,6 +5,7 @@ the same key. When retention deletes the blob it removes the working copy too, b
 the session recorded. Each test failed on 400b1db (main) unless its docstring says it is a guard.
 """
 import shutil
+import time
 from pathlib import Path
 
 import pytest
@@ -126,7 +127,7 @@ def test_a_file_put_at_the_key_after_the_copy_was_hashed_is_never_removed(world,
 
     ses, copy = station_session(world, "a")
     other = other_session_bytes(world)
-    real = session.sha256_file
+    real = session.sha256_and_state
     put = []
 
     def hash_then_replace(path):
@@ -138,7 +139,7 @@ def test_a_file_put_at_the_key_after_the_copy_was_hashed_is_never_removed(world,
             put.append(path)
         return digest
 
-    monkeypatch.setattr(session, "sha256_file", hash_then_replace)
+    monkeypatch.setattr(session, "sha256_and_state", hash_then_replace)
     p = retention.apply(world.ds, RULE, now_ns=NOW)
     assert put and verdict(p, ses.id).reason == "deleted"
     assert copy.read_bytes() == other, "DATA LOSS: the file put at the key was removed"
@@ -181,13 +182,13 @@ def test_a_crash_at_each_step_of_the_claim_loses_no_file_and_recovery_finishes(w
     if other is not None:
         copy.write_bytes(other)
     if step == "after_claim":
-        real = session.sha256_file
+        real = session.sha256_and_state
 
         def die(path):
             if ".retiring-" in path.name:
                 raise SystemExit("probe: the run dies after the claim")
             return real(path)
-        monkeypatch.setattr(session, "sha256_file", die)
+        monkeypatch.setattr(session, "sha256_and_state", die)
     else:
         real_link = os.link
 
@@ -269,3 +270,41 @@ def test_a_claim_like_file_a_run_did_not_make_is_never_moved_onto_a_session_name
     assert v.reason == "deleted" and not copy.exists(), v
     assert real.read_bytes() == data, "a kept session's working file was touched"
     assert placed.read_bytes() == b"hand placed" and placed.name in v.detail, v
+
+
+def test_a_file_named_like_a_claim_with_the_sessions_own_bytes_is_left_alone_and_named(world):
+    """Round 2 (Grok): any ``.<file>.retiring-*`` was taken as a claim, so a copy of the session's own bytes under
+    such a name was unlinked with no verdict line. Only claims of this delete (its marker's token) are acted on."""
+    ses, copy = station_session(world, "a")
+    stray = copy.with_name(f".{copy.name}.retiring-{'1' * 32}")
+    stray.write_bytes(copy.read_bytes())
+    v = verdict(retention.apply(world.ds, RULE, now_ns=NOW), ses.id)
+    assert v.reason == "deleted" and not copy.exists(), v
+    assert stray.exists() and stray.name in v.detail, v
+
+
+def test_a_claim_written_after_it_was_hashed_is_never_removed(world, monkeypatch):
+    """Round 2 (Grok): the claim was hashed and then unlinked with no check in between, so bytes written to it
+    meanwhile (through a handle opened on the working copy before the claim) were removed on a stale hash. The claim
+    is now checked unchanged (inode, size, mtime, ctime) right before the unlink."""
+    from rplat.data import session
+
+    ses, copy = station_session(world, "a")
+    wrote = []
+
+    def then_write(real):
+        def hash_then_write(path):
+            got = real(path)
+            if ".retiring-" in path.name and not wrote:
+                time.sleep(0.01)
+                with open(path, "r+b") as f:  # a writer that held the file open
+                    f.write(b"X")
+                wrote.append(path)
+            return got
+        return hash_then_write
+
+    for name in ("sha256_and_state", "sha256_file"):  # whichever the claim is hashed with
+        monkeypatch.setattr(session, name, then_write(getattr(session, name)))
+    v = verdict(retention.apply(world.ds, RULE, now_ns=NOW), ses.id)
+    assert wrote and wrote[0].exists() and wrote[0].read_bytes()[:1] == b"X", v
+    assert v.reason == "deleted" and "changed after it was hashed" in v.detail, v

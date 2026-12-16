@@ -528,8 +528,13 @@ def test_a_run_whose_file_another_catch_up_indexed_first_adds_no_label_twice(tmp
     p = Platform.ephemeral(tmp_path / "home")
     real = L.index_session
 
+    caught: list[list[str]] = []
+
     def other_catch_up_first(platform, path):
-        index_pending(platform, [])  # another run's catch-up got there first
+        if caught:  # the catch-up's own indexing, and the run's: the real one (no recursion)
+            return real(platform, path)
+        caught.append([])
+        caught[0] = index_pending(platform, [])  # another run's catch-up got there first, once
         return real(platform, path)
 
     monkeypatch.setattr(L, "index_session", other_catch_up_first)
@@ -539,6 +544,7 @@ def test_a_run_whose_file_another_catch_up_indexed_first_adds_no_label_twice(tmp
         out = run_sim_session(p, SimWiring(control_hz=30.0), episodes=1, workspace_id=WS, policy_name="scripted",
                               episode_s=3.0, sim_time=True, threaded=False, allow_fakes=True)
     monkeypatch.undo()
+    assert caught == [[out.session_id]], caught  # the other catch-up indexed (and labelled) the run's file first
     (ep,) = Index(p.home / "index").episodes(out.session_id)
     rows = label_rows(p, ep.id)
     assert rows and len(rows) == len(set(rows)), rows
