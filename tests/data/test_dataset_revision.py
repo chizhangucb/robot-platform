@@ -181,11 +181,23 @@ def test_add_makes_a_new_revision_and_leaves_the_old_one(world):
     assert len(refusals(world)) == 0
 
 
-def test_a_held_out_fraction_picks_by_session_and_the_same_seed_picks_the_same(tmp_path):
+def test_a_held_out_fraction_picks_by_session_and_the_same_seed_picks_the_same(tmp_path, monkeypatch):
+    """Session ids are fixed here (CHI-1002): with random ids the number of sessions the seeded hash puts under
+    the fraction is binomial(24, 0.25), under 2 in about 1 run of 111, so the test failed now and then. With fixed
+    ids the pick is the same every run, and it is checked exactly against the hash."""
+    import data_helpers
+
+    from rplat.data.revision import _unit
+    from rplat.schema.ids import derived_id
+
+    count = iter(range(10**6))
+    monkeypatch.setattr(data_helpers, "new_id", lambda prefix: derived_id(prefix, "a03-held-out", str(next(count))))
     w = World(tmp_path)
     ids = [w.add([EpSpec(lead=2, move=4, trail=2)])[0] for _ in range(24)]
     ws = w.ds.episode(ids[0]).workspace_id
     a = lock_held_out(w.ds, workspace_id=ws, task_id=w.task, member_id=w.member, fraction=0.25, seed=7, candidates=ids)
+    sessions = {i: w.ds.episode(i).session_id for i in ids}
+    assert set(a.episode_ids) == {i for i in ids if _unit(7, sessions[i]) < 0.25}  # by session, by the seeded hash
     assert 2 <= len(a.episode_ids) <= 12
     same = lock_held_out(w.ds, workspace_id=ws, task_id=w.task, member_id=w.member, fraction=0.25, seed=7,
                          candidates=ids)

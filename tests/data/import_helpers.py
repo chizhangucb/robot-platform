@@ -55,7 +55,7 @@ def rights_people(tmp_path: Path, admin_email: str = "alice@example.com") -> Sim
     from rplat.api.auth import Access
     from rplat.platform import Platform
 
-    plat = Platform.ephemeral(tmp_path / "people")
+    plat = Platform.ephemeral(tmp_path)  # the store of the home whose index is <tmp_path>/index (R2 round 1)
     login = FakeLogin()
     access = Access(plat.meta, login)
 

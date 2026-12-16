@@ -8,7 +8,7 @@ licence. One check (``rplat.data.rights``) serves export, the training view, sta
 """
 import pytest
 from dataset_helpers import World
-from export_helpers import admin_of, pattern_specs, revision, side_door_license
+from export_helpers import admin_of, pattern_specs, revision, side_door_grant, side_door_license
 from import_helpers import write_dataset
 
 from rplat.adapters.data_source.lerobot_import import LeRobotImport
@@ -40,8 +40,8 @@ def imported_world(tmp_path, state):
     ids = [ep.id for ep in world.index.episodes()]
     if state == "unrecorded":
         side_door_license(world.index, ids[0], "mit", member_id=admin_of(world.platform.meta, world.ws))
-        for fmt in ("lerobot", "gr00t", "rlds"):
-            world.index.add_label(ids[0], "allowed_export", fmt)
+        for fmt in ("lerobot", "gr00t", "rlds"):  # a row past the checks: the checked grant refuses this licence
+            side_door_grant(world.index, ids[0], fmt)
         world.ds.refresh()
     rev = world.revise([{"step": "curate"}]).revision  # building a revision is not a use: the decision may follow
     return world, rev, ids[0]

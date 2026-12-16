@@ -30,7 +30,9 @@ only when every session holding it is deletable and marked deleting. For a group
    marker, a dependent that landed before the fence) cancels the whole group (``raw_session_delete_cancelled``,
    which lifts this run's fence only).
 3. deletes through the blob store API (``BlobStore.delete``; a key that is not a blob key is
-   ``not_in_blob_store`` and never touched), then turns each event into ``raw_session_deleted`` (still a fence).
+   ``not_in_blob_store`` and never touched), removes the working copy of each key in the home (``<home>/<key>``: a
+   station run's session file, stored under the same key, CHI-980) when it holds the recorded bytes, then turns each
+   event into ``raw_session_deleted`` (still a fence).
 
 **Crash recovery.** Every ``apply`` holds a lease for its whole run (``rplat.data.retention_lease``: a ``flock``
 on a lease file under the home, and a lease row in the meta store that the run renews), and each marker names it.
@@ -57,6 +59,7 @@ The default everywhere is the dry run. Stale ``.partial-*`` export directories a
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -473,6 +476,82 @@ def _delete_keys(ds: Datasets, keys: Iterable[str], deciders: Iterable[Session],
     return done, None
 
 
+RETIRING = ".retiring-"  # a working copy claimed for removal: ``.<file>.retiring-<delete token>-<32 hex>``, next to it
+
+
+def claim_token(marker_ids: Iterable[str]) -> str:
+    """The token of one group's delete, derived from its deleting markers (the smallest id), so a run that finishes
+    a stopped delete names the same claims the stopped run made, and no other file."""
+    return hashlib.sha256(min(marker_ids).encode()).hexdigest()[:32]
+
+
+def _drop_working_copies(ds: Datasets, keys: Iterable[str], deciders: Iterable[Session], token: str) -> list[str]:
+    """Once every blob key of a group is deleted: the working copy of each key in the home (``<home>/<key>``, where
+    a station run writes its session file and stores the same bytes under the same key, CHI-980) is removed too,
+    bound the same way as the blob delete (F1): only while its bytes are bytes a deciding session recorded for that
+    key. Each copy is first claimed: renamed (atomic, same folder) to ``.<file>.retiring-<token>-<32 hex>``
+    (``token``: this delete's, ``claim_token``), then hashed from one open handle. A claim is removed only when its
+    own bytes are recorded bytes and it is unchanged since it was hashed (``check_unchanged``), never for any other
+    reason, so a file put at the key or written to the claim meanwhile is never removed. A copy this call claimed
+    with other bytes (or that cannot be read) is put back at its name by a hard link, never over a file there by
+    then; its claimed name stays as a second link, named. A claim of this delete a stopped run left is removed on
+    recorded bytes and otherwise never moved, only named. A file named like a claim but not this delete's is left
+    alone and named. Returns one line per copy or file left."""
+    import os
+    import re
+    import uuid
+
+    from rplat.data.session import SessionError, check_unchanged, sha256_and_state
+
+    if ds.home is None:
+        return []
+    deciders = list(deciders)
+    left: list[str] = []
+    for k in keys:
+        p = ds.home / k
+        want = set().union(*(_recorded(ds, s, k) for s in deciders if k in _keys(s)))
+        ours = re.compile(re.escape(f".{p.name}{RETIRING}{token}-") + "[0-9a-f]{32}")
+        try:  # the blob is deleted already: a copy that cannot be read or removed is named, never a stuck delete
+            found = sorted(p.parent.glob(f".{p.name}{RETIRING}*")) if p.parent.is_dir() else []
+            claims = [c for c in found if ours.fullmatch(c.name)]
+            left += [f"{c} is named like a claim but is not this delete's: left alone" for c in found if c not in claims]
+            mine = None
+            # a copy put back by a stopped run is the same file as its kept claim: left at its name, not claimed
+            # again (a file put at the name meanwhile is claimed next time; nothing is removed for this check)
+            if p.is_file() and not any(os.path.samefile(c, p) for c in claims):
+                mine = p.with_name(f".{p.name}{RETIRING}{token}-{uuid.uuid4().hex}")
+                os.rename(p, mine)  # from here on nothing written at the key can be this file
+                claims.append(mine)
+            for claim in claims:
+                try:
+                    got, state = sha256_and_state(claim)
+                except OSError as e:
+                    got, why = None, f"cannot be read ({type(e).__name__}: {e})"
+                else:
+                    if got in want:
+                        try:
+                            check_unchanged(claim, state)
+                        except SessionError:
+                            left.append(f"claimed working copy {claim} changed after it was hashed: kept as is")
+                            continue
+                        claim.unlink()  # its own bytes are the deleted session's, unchanged: the only removal
+                        continue
+                    why = f"holds other bytes than the deleted session recorded (sha256 {got[:12]})"
+                if claim != mine:  # a stopped run's claim: where it came from is not known, it is never moved
+                    left.append(f"claimed working copy {claim} {why}: kept as is")
+                    continue
+                try:
+                    os.link(claim, p)  # put back, never over a file that is at the key now
+                except FileExistsError:
+                    left.append(f"working copy {p} {why}, and a new file is at its name: kept as {claim.name}")
+                    continue
+                left.append(f"working copy {p} {why}: put back at its name ({claim.name} is a second link to it, "
+                            "kept)")
+        except OSError as e:
+            left.append(f"working copy {p} not removed: {type(e).__name__}: {e}")
+    return left
+
+
 def _delete_group(ds: Datasets, rule: Rule, group: list[Verdict], sessions: dict[str, Session],
                   lease: Lease) -> None:
     """Fence, recheck, delete, record, for one key group (see the module doc). Verdicts are updated in place. The
@@ -522,9 +601,11 @@ def _delete_group(ds: Datasets, rule: Rule, group: list[Verdict], sessions: dict
             v.keep, v.reason = True, CHANGED
             v.detail = f"{why}; deleted {', '.join(deleted)}; still marked deleting, resolved by a later apply"
         return
+    left = _drop_working_copies(ds, keys, (sessions[s] for s in sids), claim_token(m.id for m in marks.values()))
     for v in group:
         ds.meta.update(Event, marks[v.session_id].id, type=DELETED, severity="info")
         v.reason = "deleted"
+        v.detail = "; ".join(x for x in (v.detail, *left) if x)
     _late(ds, group, {sid: sessions[sid].workspace_id for sid in sids}, keys)
 
 
@@ -721,10 +802,12 @@ def _resolve(ds: Datasets, group: set[str], mine: dict[str, list[Event]], sessio
                                   data={"dependents": deps[s]}))
             out.append(v)
         return out
+    left = _drop_working_copies(ds, keys, (sessions[s] for s in group if s in sessions),
+                                claim_token(ev.id for evs in adopted.values() for ev in evs))
     for s, evs in adopted.items():
         for ev in evs:
             ds.meta.update(Event, ev.id, type=DELETED, severity="info")
-        out.append(Verdict(s, False, "deleted", keys_of(s), detail="interrupted delete finished"))
+        out.append(Verdict(s, False, "deleted", keys_of(s), detail="; ".join(["interrupted delete finished", *left])))
     _late(ds, out, {s: evs[0].workspace_id for s, evs in adopted.items()}, keys)
     return out
 

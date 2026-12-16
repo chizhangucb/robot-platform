@@ -224,12 +224,14 @@ def test_retention_records_a_published_export_that_still_may_stand(world, tmp_pa
 
 def test_a_permission_change_that_still_allows_the_format_voids_it_too(world, tmp_path, monkeypatch):
     """Grok self-check: the re-check is the read the killed export never made, ``settle`` with the snapshot the
-    manifest binds. A licence changed to another one that still allows the export voids it all the same: the
-    manifest would no longer say what the permissions are."""
-    from export_helpers import decide_license
+    manifest binds. A change that still allows the export (another format withdrawn) voids it all the same: the
+    manifest would no longer say what the permissions are. (A licence decided again is refused outright since R2:
+    the copy names a superseded decision.)"""
+    from export_helpers import admin_of
 
     rev, ids, out, ev = _export_then_kill(world, tmp_path, monkeypatch)
-    decide_license(world.index, world.platform.meta, ids[0], "CC-BY-4.0")
+    meta = world.platform.meta
+    world.index.decide_export([ids[0]], "gr00t", allow=False, member_id=admin_of(meta, world.ws), meta=meta)
     world.ds.refresh()
     done = retention.apply(world.ds, RULE, now_ns=NOW)
     assert [(r["export_id"], r["state"]) for r in done.retractions] == [(ev.id, "retracted")]

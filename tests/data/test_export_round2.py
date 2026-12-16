@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from data_helpers import Clock, new_meta
 from dataset_helpers import JOINTS, World
-from export_helpers import ALL, allow, pattern_specs, revision, side_door_license
+from export_helpers import ALL, allow, grant_export, pattern_specs, revision, side_door_license
 
 from rplat.data.export import ExportRefused, base, export_revision
 from rplat.data.export.base import export_decision
@@ -87,7 +87,7 @@ def test_any_change_to_the_bound_permissions_retracts_the_export(world, tmp_path
 
     def put(rec):
         if isinstance(rec, Event) and rec.type == "dataset_exported":
-            world.index.add_label(ids[0], "allowed_export", "gr00t")
+            grant_export(world.index, world.platform.meta, ids[0], "gr00t")
         return real(rec)
 
     monkeypatch.setattr(world.ds.meta, "put", put)

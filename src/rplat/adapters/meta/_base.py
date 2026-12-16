@@ -22,6 +22,16 @@ class SQLBackedStore(MetaStore):
     def Session(self) -> Any:  # noqa: N802 (the SQLAlchemy session factory)
         return self._db.Session
 
+    @property
+    def store_key(self) -> str:
+        """Names the database: a SQLite file by its real path, Postgres by host, port, database and schema."""
+        return self._db.key
+
+    def hold_writes(self, timeout_s: float) -> Any:
+        """A context that holds every writer of the database off and yields a function listing every stored row
+        as ``(kind, id, body)``, read under that hold. See ``SQLRecords.hold_writes``."""
+        return self._db.hold_writes(timeout_s)
+
     def put(self, record):
         return self._db.put(record)
 

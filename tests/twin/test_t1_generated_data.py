@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pyarrow.parquet as pq
 import pytest
 from rollout_sessions import record_reference
-from test_b10 import _gen, make_rig, rig  # noqa: F401  fixture for this module
+from test_b10 import _gen, grant, make_rig, rig  # noqa: F401  fixture for this module
 
 from rplat.adapters.data_source.sim_generator import FULL_STEPS, GEN_STEPS, HZ, JOINTS, full_steps
 from rplat.adapters.pipeline_step.split import Split
@@ -205,7 +205,7 @@ def _exported(rig, tmp_path, count=2):  # noqa: F811
 
     done = _gen(rig, count=count, steps=GEN_STEPS)
     for eid in done.episode_ids:
-        rig.ds.index.add_label(eid, "allowed_export", "lerobot")
+        grant(rig, eid, "lerobot")
     rig.ds.refresh()
     rev = revise(rig.ds, RevisionRecipe.from_dict({
         "name": "gen", "task": rig.task, "sessions": [done.session_id],

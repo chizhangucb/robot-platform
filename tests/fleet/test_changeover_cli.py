@@ -127,7 +127,7 @@ main()
 
 
 @pytest.mark.parametrize("sig", ["SIGTERM", "SIGINT"])
-def test_a_stop_signal_while_the_station_waits_seals_and_indexes_the_session(home, sig):
+def test_a_stop_signal_while_the_station_waits_ends_the_run_cleanly(home, sig):
     """Live lane: SIGTERM while the station waited for the line (where it spends most of its time) ended the process
     with the session unsealed and unindexed. It stops the run like a Ctrl-C: sealed, indexed, the line log stored,
     exit 128 + the signal."""
@@ -157,7 +157,8 @@ def test_a_stop_signal_while_the_station_waits_seals_and_indexes_the_session(hom
             p.kill()
             p.communicate()
     assert p.returncode == 128 + getattr(signal, sig), (p.returncode, err[-2000:])
-    assert "is sealed and indexed" in err, err[-2000:]
+    # nothing ran before the first cycle: no file is kept (S3, ``FILE_DROPPED``); the line log still is
+    assert "is removed: the run stopped before System 0 started motion" in err, err[-2000:]
     from rplat.config import Config
     from rplat.fleet.line import SIGNAL_EVENT
     from rplat.platform import Platform
@@ -182,7 +183,8 @@ def test_an_exception_inside_system0_start_is_said_by_name_never_a_traceback(hom
     r = line_run()
     assert r.exit_code == 1 and isinstance(r.exception, SystemExit), r.output
     assert "station stopped: RuntimeError: bus gone at torque on" in r.output and "Traceback" not in r.output
-    assert "sealed and indexed" in r.output  # where the session is, from the run's note
+    # where the session is, from the run's note: System 0 never started, so no file is kept (S3)
+    assert "is removed: the run stopped before System 0 started motion" in r.output
 
 
 def test_an_index_lock_that_cannot_be_taken_refuses_the_episode_by_name(home, monkeypatch):

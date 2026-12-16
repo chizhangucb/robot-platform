@@ -214,7 +214,7 @@ def test_a_changeover_opened_during_the_warm_up_holds_the_episode(tmp_path, monk
     assert plc.read("done") is False and plc.read("count") == 0  # nothing written
     stored = [dict(e.data) for e in p.meta.find(Event, type=SIGNAL_EVENT)]
     assert stored[-1]["kind"] == "ended" and stored[-1]["cycle"] == 1
-    assert r.session.file_state == "sealed and indexed"
+    assert r.session.file_state == loop_mod.FILE_DROPPED  # nothing moved: no file is kept (S3)
 
 
 def test_a_changeover_opened_mid_episode_runs_that_episode_to_done(tmp_path, monkeypatch):
@@ -381,7 +381,8 @@ def test_a_line_that_withdrew_its_start_during_the_warm_up_is_not_answered(tmp_p
 def test_a_stop_while_waiting_for_the_index_lock_ends_the_run_with_the_lock_still_held(tmp_path, monkeypatch):
     """Live lane: the lock wait was one blocking flock and the stop signals are blocked on the main thread, so a
     stopped station could not exit while another process held the index lock. The wait polls: the stop ends it at
-    once, nothing arms, and the session is left sealed for the next run to index (it does not wait for the lock)."""
+    once and nothing arms. Here cycle 1 ran, so the file is kept: it is left sealed for the next run to index, since
+    a stopped run waits at most 1 s for the lock to index it."""
     import contextlib
     import threading
 
@@ -393,21 +394,22 @@ def test_a_stop_while_waiting_for_the_index_lock_ends_the_run_with_the_lock_stil
     take, holding, release = threading.Event(), threading.Event(), threading.Event()
 
     def holder():  # another holder of the index lock (its own open file, as another process would have)
-        take.wait(60)
+        take.wait(120)
         with Index(tmp_path / "home" / "index").locked():
             holding.set()
             release.wait(60)
 
     th = threading.Thread(target=holder, daemon=True)
     th.start()
-    real, seen = LineCycle.arming, {}
+    real, seen = LineCycle.arming, {"n": 0}
 
     @contextlib.contextmanager
     def arming(self):
-        seen["cycle"] = self
-        take.set()
-        assert holding.wait(30)
-        threading.Timer(0.2, _sigint).start()  # while the station waits for the lock
+        seen["cycle"], seen["n"] = self, seen["n"] + 1
+        if seen["n"] == 2:  # cycle 2: another holds the lock, and the stop comes while the station waits for it
+            take.set()
+            assert holding.wait(30)
+            threading.Timer(0.2, _sigint).start()
         with real(self):
             yield
 
@@ -415,16 +417,22 @@ def test_a_stop_while_waiting_for_the_index_lock_ends_the_run_with_the_lock_stil
     try:
         with stop_signals.as_interrupt(), stop_signals.watching():
             with pytest.raises(SessionInterrupted) as got:
-                go(p, slots.create("line_io", "fake"), cycles=1)
+                go(p, slots.create("line_io", "fake"), cycles=2)
         held_at_exit = holding.is_set() and not release.is_set() and th.is_alive()
     finally:
         release.set()
         th.join(10)
     assert held_at_exit  # the run ended while the other holder still had the lock
     r = got.value.result
-    assert r.file_state == FILE_NOT_INDEXED and r.episodes == []
+    assert r.file_state == FILE_NOT_INDEXED and [e.end_reason for e in r.episodes] == ["finished"]
     assert "the index lock was not free within 1 s" in r.stopped
     lc = seen["cycle"]
-    assert lc.cycles == 0 and not lc.s0.armed and not any(e["type"] == "motion_started" for e in lc.s0.events)
-    assert [(e["kind"], e.get("why")) for e in _stored(p)] == [
-        ("signal", None), ("refused", "interrupted: KeyboardInterrupt"), ("ended", "interrupted: KeyboardInterrupt")]
+    assert lc.cycles == 1 and not lc.s0.armed
+    assert [e["type"] for e in lc.s0.events].count("motion_started") == 1  # cycle 1's only
+    assert [(e["kind"], e["cycle"], e.get("why")) for e in _stored(p) if e["cycle"] == 2] == [
+        ("signal", 2, None), ("refused", 2, "interrupted: KeyboardInterrupt")]
+    assert _stored(p)[-1]["kind"] == "ended"
+    # the next run's catch-up indexes it
+    from rplat.data.index import Index as I2
+    assert r.session_id not in {x["session_id"] for x in I2(tmp_path / "home" / "index").rows("session")}
+    assert r.session_id in loop_mod.index_pending(p)
