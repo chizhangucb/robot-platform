@@ -148,6 +148,43 @@ def test_a_command_that_finishes_after_its_supervisor_was_killed_is_not_dropped(
             pass
 
 
+@pytest.mark.parametrize("supervisor", ["alive", "killed"])
+def test_a_command_that_makes_its_own_session_is_still_stopped_and_tracked(tmp_path, supervisor):
+    """Grok J1 self-check: under the wrapper the command is no longer its group's leader, so it can setsid out of
+    the group a cancel signals: the cancel said done while it ran on. Its own group (cmd.pid) is followed too."""
+    c = box(tmp_path)
+    d = tmp_path / "box"
+    out = tmp_path / "escaped"
+    code = ("import os, pathlib, time\nos.setsid()\npathlib.Path(os.environ['OUT']).write_text(str(os.getpid()))\n"
+            "time.sleep(60)\n")
+    jid = c.submit(job([sys.executable, "-c", code], env={"OUT": str(out)}))
+    sup, _ = _started(d / jid)
+    end = time.monotonic() + 20
+    while not out.exists() and time.monotonic() < end:
+        time.sleep(0.02)
+    pid = int(out.read_text())
+    try:
+        if supervisor == "killed":
+            os.kill(sup, signal.SIGKILL)
+            assert c.status(jid).state == "running" and [r.state for r in c.resources()] == ["running"]
+        st = c.cancel(jid)
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError(f"the command ({pid}) still runs after cancel said {st}")
+        assert [r.state for r in c.resources()] == ["stopped"]
+    finally:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 def test_an_unknown_answer_keeps_the_job_tracked(tmp_path):
     c = box(tmp_path)
     jid = c.submit(job(["true"]))

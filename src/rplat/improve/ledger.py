@@ -421,10 +421,6 @@ def _approval_problems(meta: Any, approval: Any, request: Any, estimate: Estimat
     yet applied counts. With ``pins`` the rows read (the workspace at that version, the member, its roles) are added
     to it, for the caller's conditional write: a change to any of them between this read and the write makes the
     write fail and the caller read again."""
-    from rplat.api.auth import ROLE_PERMISSIONS
-    from rplat.api.membership_log import WorkspaceLog
-    from rplat.schema import Member, Role, Workspace
-
     pins = {} if pins is None else pins
     out = []
     d, r = approval.data, request.data
@@ -439,24 +435,34 @@ def _approval_problems(meta: Any, approval: Any, request: Any, estimate: Estimat
     for k in ("provider", "resource"):
         if r.get(k) != want[k]:
             out.append(f"request {request.id}: {k} {r.get(k)!r} is not the job's {want[k]!r}")
-    ws = request.workspace_id
+    return out + _person_problems(meta, request.workspace_id, d.get("member_id"), d.get("subject"),
+                                  f"approval {approval.id}", pins)
+
+
+def _person_problems(meta: Any, ws: str, mid: Any, subject: Any, label: str,
+                     pins: dict[tuple[str, str], int | None]) -> list[str]:
+    """Why member ``mid`` is not now a live person signed in as ``subject`` holding a role with ``train:run`` in
+    ``ws``. The rows read (the workspace's membership at a settled version, the member, its roles) go into ``pins``
+    for the caller's conditional write."""
+    from rplat.api.auth import ROLE_PERMISSIONS
+    from rplat.api.membership_log import WorkspaceLog
+    from rplat.schema import Member, Role, Workspace
+
+    out = []
     try:
         pins[(Workspace.record_kind(), ws)] = WorkspaceLog(meta).head(ws)
     except (KeyError, LookupError, RuntimeError) as e:
-        out.append(f"approval {approval.id}: the membership of workspace {ws} cannot be read settled ({e})")
-        return out
-    mid = d.get("member_id")
+        return [f"{label}: the membership of workspace {ws} cannot be read settled ({e})"]
     m, mv = None, None
     if isinstance(mid, str) and meta.try_get(Member, mid) is not None:
         m, mv = meta.get_versioned(Member, mid)
         pins[(Member.record_kind(), mid)] = mv
     if m is None or m.workspace_id != ws:
-        out.append(f"approval {approval.id}: its member is not in the workspace")
-        return out
+        return [f"{label}: its member is not in the workspace"]
     if m.kind != "person":
-        out.append(f"approval {approval.id}: member {m.id} is an agent; an agent never approves spend")
-    if m.login_subject is None or m.login_subject != d.get("subject"):
-        out.append(f"approval {approval.id}: member {m.id} is no longer signed in as the person who approved")
+        out.append(f"{label}: member {m.id} is an agent; an agent never approves spend")
+    if m.login_subject is None or m.login_subject != subject:
+        out.append(f"{label}: member {m.id} is no longer signed in as the person who approved")
     roles = []
     for x in meta.find(Role, member_id=m.id):
         if x.workspace_id == m.workspace_id:
@@ -465,7 +471,7 @@ def _approval_problems(meta: Any, approval: Any, request: Any, estimate: Estimat
             if x.member_id == m.id:
                 roles.append(x)
     if not any(APPROVE_PERMISSION in ROLE_PERMISSIONS.get(x.name, frozenset()) for x in roles):
-        out.append(f"approval {approval.id}: member {m.id} no longer holds a role with {APPROVE_PERMISSION}")
+        out.append(f"{label}: member {m.id} no longer holds a role with {APPROVE_PERMISSION}")
     return out
 
 
@@ -749,6 +755,11 @@ class Ledger:
 
         def make(st: LedgerState, seq: int, pins: dict) -> Any:
             e = find(st)
+            if who is not None:  # the person read above, read again and pinned: a role lost before the write refuses
+                problems = _person_problems(self.meta, self.workspace_id, who["member_id"], who["subject"],
+                                            "settling below the estimate", pins)
+                if problems:
+                    raise SpendRefused(problems)
             by = who["member_id"] if who else member_id
             d = {"seq": seq, "against": estimate_id, "why": f"settled by hand: {reason}",
                  "settled": {"by": by, "asked_by": member_id, "reason": reason, "estimate": _s(e.entry.amount),

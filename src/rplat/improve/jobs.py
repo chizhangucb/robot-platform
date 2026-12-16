@@ -2010,6 +2010,14 @@ def close_attempt(platform: Any, *, workspace_id: str, run_id: str, attempt: int
     runner, said = _runner_state(claim)
     if runner == "alive" and ended is None:
         raise JobsRefused("close", f"attempt {n} of run {run_id}: {said}; it ends the attempt itself (stop it first)")
+    if est is not None and not settled and approver is not None and amt < est.entry.amount:
+        who = approver.person(meta, workspace_id)  # the yes first, then the provider: nothing starts unseen between
+
+        class _Said:
+            def person(self, meta: Any, workspace_id: str) -> dict[str, Any]:
+                return who  # the ledger reads this person again, pinned, in the step that writes
+
+        approver = _Said()
     if (ended is None and (entry is not None or est is not None)) or (est is not None and not settled):
         _provider_clear(platform, h, entry, run_id, n, adapter, settings)  # a job may have started: ask the provider
     actual_id, amount_s, wrote = None, None, False
@@ -2038,10 +2046,15 @@ def close_attempt(platform: Any, *, workspace_id: str, run_id: str, attempt: int
         except Claimed:
             pass
     end_entry = None
-    if ended is None:
-        end_entry = _end_attempt(meta, workspace_id, run_id, n, state="failed", dropped=False,
+    if ended is None:  # the state the adapter said, if its runner journaled it before it stopped; else failed
+        seen = next((e for e in j.of("outcome") if e.get("attempt") == n), None) or {}
+        state = seen.get("state") if seen.get("state") in ("succeeded", "failed", "cancelled") else "failed"
+        fields = {"unmirrored": str(seen["unmirrored"])[:1000], "lost": seen.get("lost")} \
+            if seen.get("unmirrored") else {}
+        how = f"; the adapter had said it {state} ({seen.get('detail')})" if seen else ""
+        end_entry = _end_attempt(meta, workspace_id, run_id, n, state=state, dropped=False,
                                  cost_usd=float(amt), seconds=0.0, closed_by=member_id,
-                                 detail=f"closed by hand by {member_id}: {reason} ({said})"[:1000])
+                                 detail=f"closed by hand by {member_id}: {reason} ({said}){how}"[:1000], **fields)
     return Closed(run_id, n, end_entry, actual_id, amount_s, wrote, _end_closed(meta, workspace_id, run_id, n,
                                                                                member_id, reason))
 

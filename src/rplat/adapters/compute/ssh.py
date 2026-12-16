@@ -1,8 +1,8 @@
 """ssh: jobs on an on-prem box reached over ssh. Free to run (the box is ours), tracked like any other job.
 
 Each job gets a directory on the box, ``<base>/<job id>/``, holding ``checkpoints/`` (``CHECKPOINT_ENV``), ``log``,
-``env.json`` (mode 600), ``sup.pid``, ``child.pid``, ``cmd_exit.json`` once the command exits and, once it is over,
-``exit.json``. A small supervisor (``SUPERVISOR``, ``python3`` on the box) runs the command in its own session with
+``env.json`` (mode 600), ``sup.pid``, ``child.pid``, ``cmd.pid``, ``cmd_exit.json`` once the command exits and,
+once it is over, ``exit.json``. A small supervisor (``SUPERVISOR``, ``python3`` on the box) runs the command in its own session with
 the job's time cap, stops the command's whole process group on a cancel (a ``cancel`` file) or at the cap (SIGTERM,
 ``GRACE_S``, SIGKILL), and writes ``exit.json`` once, atomically, after the group is gone. The command runs under a
 small wrapper (``WRAPPER``, the group's leader) that waits for it and writes its exit status to ``cmd_exit.json``,
@@ -16,10 +16,13 @@ There is no moment where anything of the job runs and nothing on the box names i
   it exits without running anything. The supervisor makes itself the leader of its own process group (``sup.pid``
   names it);
 - the command's process is forked into that group and stays there until it has written ``child.pid`` (its own pid)
-  and made its own session (process group ``child.pid``); it execs nothing if a ``cancel`` file is already there.
+  and made its own session (process group ``child.pid``); it execs nothing if a ``cancel`` file is already there;
+- the wrapper forks the command in that group; the command writes ``cmd.pid`` (its own pid) before it execs, so a
+  command that makes its own group or session is in process group ``cmd.pid`` (a process it starts that makes yet
+  another session is not followed: the same limit as before the wrapper).
 
 So the job could still run, start or write while ``launch.pid`` (before ``sup.pid`` exists) or ``sup.pid`` runs, or
-process group ``sup.pid`` or ``child.pid`` has a member; once none does, nothing of it runs. ``exit.json``, written by
+process group ``sup.pid``, ``child.pid`` or ``cmd.pid`` has a member; once none does, nothing of it runs. ``exit.json``, written by
 the supervisor after the command's group is gone, is the job's own final record.
 
 ``submit`` does not wait for the supervisor (no time window decides anything). The job id is chosen here before the
@@ -70,19 +73,33 @@ Runner = Callable[[str, bytes], "tuple[int, bytes, bytes]"]
 #: Runs on the box as the command's process: ``python3 wrap.py <job dir> -- <command...>``. It runs the command in
 #: its own process group (the one ``child.pid`` names), waits for it, writes ``cmd_exit.json`` (``{"rc"}``, the
 #: command's status as ``Popen`` gives it) and exits the same way. SIGTERM, SIGHUP and SIGINT reach the command
-#: through the group; the wrapper only waits on, so the status is the command's own.
+#: through the group; the wrapper only waits on, so the status is the command's own. The command writes ``cmd.pid``
+#: (its own pid) before it execs: not a group leader here, it may make its own group or session, and that group (the
+#: one ``cmd.pid`` names) is checked and signalled with the other two; the wrapper passes on a signal it gets to it.
 WRAPPER = r"""
 import json, os, signal, subprocess, sys
 d, cmd = sys.argv[1], sys.argv[3:]
+p = None
+def passed(n, f):
+    try:
+        if p is not None and p.poll() is None and os.getpgid(p.pid) != os.getpgid(0):
+            os.killpg(p.pid, n)  # the command left this group: a signal to the group missed it
+    except OSError:
+        pass
 for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-    signal.signal(s, lambda n, f: None)
+    signal.signal(s, passed)
+def named():
+    tmp = os.path.join(d, ".cmd.pid")
+    with open(tmp, "w") as f:
+        f.write(str(os.getpid()))
+    os.replace(tmp, os.path.join(d, "cmd.pid"))
 def record(rc):
     tmp = os.path.join(d, ".cmd_exit.json")
     with open(tmp, "w") as f:
         json.dump({"rc": rc}, f)
     os.replace(tmp, os.path.join(d, "cmd_exit.json"))
 try:
-    p = subprocess.Popen(cmd)
+    p = subprocess.Popen(cmd, preexec_fn=named)
 except (OSError, subprocess.SubprocessError) as e:  # never started: a failed command, not a lost one
     sys.stdout.write("cannot start the command: %s\n" % e)
     sys.stdout.flush()
@@ -151,27 +168,40 @@ while child.poll() is None:
     if why != "exited":
         break
     time.sleep(0.05)
-def gone():
+def groups():
+    # child.pid's group, and the command's own if it made one (cmd.pid: the wrapper's child, which may leave it)
+    gs = [child.pid]
     try:
-        os.killpg(child.pid, 0)
-    except ProcessLookupError:
-        return child.poll() is not None
-    except PermissionError:
-        return False
-    return False
-if why != "exited" or not gone():
-    try:
-        os.killpg(child.pid, signal.SIGTERM)
-    except OSError:
+        with open(os.path.join(d, "cmd.pid")) as f:
+            g = int(f.read())
+        if g > 1 and g != child.pid:
+            gs.append(g)
+    except (OSError, ValueError):
         pass
+    return gs
+def gone():
+    for g in groups():
+        try:
+            os.killpg(g, 0)
+            return False
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            return False
+    return child.poll() is not None
+def signal_all(sig):
+    for g in groups():
+        try:
+            os.killpg(g, sig)
+        except OSError:
+            pass
+if why != "exited" or not gone():
+    signal_all(signal.SIGTERM)
     end = time.monotonic() + GRACE
     while not gone() and time.monotonic() < end:
         child.poll(); time.sleep(0.02)
     while not gone():
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        signal_all(signal.SIGKILL)
         child.poll(); time.sleep(0.05)
 finish(child.wait(), why)
 """.replace("GRACE", repr(GRACE_S))
@@ -198,7 +228,7 @@ _GROUPS = ("python3 -c 'import os, sys\n"
            "        pass\n"
            "sys.exit(0 if hit else 1)'")
 #: Shell lines, run in a job dir: ``alive`` is 1 while the launching shell or the supervisor runs, 2 while both are
-#: gone but process group ``sup.pid`` or ``child.pid`` still has a member (a command starting or running without
+#: gone but process group ``sup.pid``, ``child.pid`` or ``cmd.pid`` still has a member (a command starting or running without
 #: its supervisor), else 0. ``exit.json`` (the supervisor's own final record, written once the command's group is
 #: gone) is 0. The launching shell is checked first: it writes ``sup.pid`` before it exits, so once it is seen gone,
 #: ``sup.pid`` read next is there or never will be (checked the other way round, a launch finishing between the two
@@ -206,15 +236,15 @@ _GROUPS = ("python3 -c 'import os, sys\n"
 _ALIVE = ('alive=0\nif [ -f exit.json ]; then alive=0\n'
           'elif [ -f launch.pid ] && kill -0 "$(cat launch.pid)" 2>/dev/null; then alive=1\n'
           'elif [ -f sup.pid ] && kill -0 "$(cat sup.pid)" 2>/dev/null; then alive=1\n'
-          f'elif {_GROUPS} 0 sup.pid child.pid 2>/dev/null; then alive=2\n'
+          f'elif {_GROUPS} 0 sup.pid child.pid cmd.pid 2>/dev/null; then alive=2\n'
           'fi\n')
 #: Shell lines, run in a job dir: ask the supervisor to stop (``cancel``: a command not yet exec'd never runs). With
 #: the supervisor gone, its command's groups are stopped here: TERM, then KILL after the grace period.
 _STOP = (': > cancel\n' + _ALIVE +
-         f'if [ $alive = 2 ]; then {_GROUPS} 15 sup.pid child.pid 2>/dev/null || true; i=0\n'
-         f'while {_GROUPS} 0 sup.pid child.pid 2>/dev/null && [ $i -lt GRACE_TICKS ]; do sleep 0.1; i=$((i+1)); '
+         f'if [ $alive = 2 ]; then {_GROUPS} 15 sup.pid child.pid cmd.pid 2>/dev/null || true; i=0\n'
+         f'while {_GROUPS} 0 sup.pid child.pid cmd.pid 2>/dev/null && [ $i -lt GRACE_TICKS ]; do sleep 0.1; i=$((i+1)); '
          'done\n'
-         f'{_GROUPS} 9 sup.pid child.pid 2>/dev/null || true; fi\n').replace("GRACE_TICKS", str(int(GRACE_S * 10)))
+         f'{_GROUPS} 9 sup.pid child.pid cmd.pid 2>/dev/null || true; fi\n').replace("GRACE_TICKS", str(int(GRACE_S * 10)))
 
 
 def _ssh_runner(host: str) -> Runner:
