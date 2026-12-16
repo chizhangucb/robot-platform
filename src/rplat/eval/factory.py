@@ -231,7 +231,11 @@ def read_index(idx: Any, session_ids: Sequence[str], workspace_id: str | None = 
         ws = ws or ses.workspace_id
         if ses.workspace_id != ws:
             raise FactoryRefused(f"session {sid} is in workspace {ses.workspace_id}, not {ws}")
-        eps = sorted(idx.episodes(sid), key=lambda e: e.index)
+        # recorded order: the order their episode_start events were written (the events channel's sequence); the
+        # index numbers episodes by start time, which would hide a clock that went back between them
+        written = {e.episode_id: e.sequence for e in idx.events(sid, type="episode_start")
+                   if e.episode_id is not None and _int_ns(getattr(e, "sequence", None))}
+        eps = sorted(idx.episodes(sid), key=lambda e: (written.get(e.id, math.inf), e.index))
         takes = [e for e in idx.events(sid, type="takeover_transition")
                  if isinstance(e.data, Mapping) and e.data.get("to") == CORRECTING]
         count = {ep.id: 0 for ep in eps}

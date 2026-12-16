@@ -304,3 +304,34 @@ def test_episodes_that_overlap_or_are_out_of_order_are_named(cycles):
 
 def test_back_to_back_episodes_are_in_order():
     assert metrics([cyc(0, 0, 10), cyc(1, 10, 20)]).complete
+
+
+def test_a_clock_that_went_back_between_episodes_is_named_from_the_index(plat, idx):
+    """Live lane: the index numbers episodes by start time, so a second episode recorded with an earlier clock read
+    as two clean episodes. The order they were written in shows it."""
+    from rplat.data.session import SessionMeta, SessionWriter
+    from rplat.station.loop import index_session
+
+    sid = new_id("ses")
+    path = plat.home / "sessions" / f"{sid}.mcap"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    now = [1000 * S]
+    w = SessionWriter(path, SessionMeta(session_id=sid, workspace_id=WS, station_id=new_id("sta"),
+                                        snapshot_id=new_id("snap"), snapshot_digest="0" * 64, mode="sim",
+                                        started_at_ns=now[0]), clock_ns=lambda: now[0])
+    w.add_arm("follower", ("j0",), 50.0)
+    first, second = new_id("ep"), new_id("ep")
+    for eid, start in ((first, 1000 * S), (second, 900 * S)):  # the clock goes back between them
+        now[0] = start
+        w.begin_episode(eid, t_ns=start, source="sim")
+        for i in range(1, 11):
+            now[0] = start + i * S
+            w.joint_states("follower", now[0], [0.0], [0.0])
+        w.end_episode("finished", t_ns=now[0])
+        now[0] += S // 50
+        w.joint_states("follower", now[0], [0.0], [0.0])
+        w.poll()
+    w.close()
+    index_session(plat, path)
+    m = from_index(idx, [sid])
+    assert not m.complete and m.out_of_order == (f"{second} starts before {first} ends",)
