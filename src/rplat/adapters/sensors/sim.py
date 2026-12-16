@@ -8,17 +8,45 @@ nominal, fresh cell, which is what the station's reference check compares a live
 
 Time. ``clock`` is the station monotonic clock in seconds (``time.monotonic`` by default, the sim clock on a station
 running faster than real time). A sample's capture time is that clock when it was read, so times never go back.
+
+Where the cameras are drawn (CHI-1155). By default (``worker=False``) ``read`` draws all three on the caller's thread:
+the same state, the same pictures, every run, which a station on sim time and every test that compares two runs
+need. That drawing is most of a 50 Hz tick (8.5 of 8.8 ms on an M4 Pro, 19.5 ms on a slow CI runner), so a station on
+real time draws them the way real cameras capture, on their own clock (``worker=True``): ``read`` copies the cell's
+scene state (``Sim6Arm.scene_state``, microseconds), hands it to a worker process and returns the newest frame the
+worker has finished, never waiting for one. Each camera sample then carries the time its scene state was taken, not
+the time it was read, and ``latest_frame`` names the sim time it shows; reading the same frame twice gives the same
+sample, capture time included, so the loop records it once (``rplat.station.loop``). The worker JPEG encodes too
+(``encoded``). A worker that died or has not answered for ``WORKER_STALL_S`` fails the next read, by name. ``open``
+starts it and waits for its first frame (at most ``WORKER_READY_S``), so no read ever waits; ``close`` ends it,
+killing it if it does not end within ``WORKER_EXIT_S``. It runs in a session of its own: stop signals sent to the
+terminal's process group never reach it, and it ends when its parent closes its pipe or dies.
 """
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+import threading
 import time
+import weakref
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, Callable
 
+from rplat import stop_signals
 from rplat.adapters.robot.sim6 import CAMERAS, Sim6Arm
 from rplat.slots import ModalitySpec, SensorSample, Sensors, register
 
 DEFAULT_SIZE = (120, 160)  # rows, columns
+JPEG_QUALITY = 90  # the control loop's default (``LoopSettings.jpeg_quality``)
+#: how long ``open`` waits for the camera worker to start and finish its first frame (Python, MuJoCo and the
+#: renderer load first: about half a second on an M4 Pro)
+WORKER_READY_S = 30.0
+#: a frame asked of the worker and not back after this long fails the next read: a hung worker, never waited on
+WORKER_STALL_S = 2.0
+#: how long ``close`` gives the worker to end before it is killed
+WORKER_EXIT_S = 1.0
 
 
 def _png(img: Any) -> bytes:
@@ -29,6 +57,189 @@ def _png(img: Any) -> bytes:
     out = io.BytesIO()
     Image.fromarray(img).save(out, format="PNG")
     return out.getvalue()
+
+
+@dataclass(frozen=True)
+class Frame:
+    """One set of camera pictures the worker drew: from scene state ``n``, taken at ``capture_ns`` (the sensors'
+    clock, ns) when the cell's sim time was ``sim_time``; received by this process at ``receive_ns``."""
+
+    n: int
+    capture_ns: int
+    sim_time: float
+    receive_ns: int
+    images: tuple[Any, ...]  # one per camera role, in the order the sensors bind them
+    jpegs: tuple[bytes, ...]
+    quality: int
+    draw_s: float  # what drawing and encoding took in the worker
+
+
+def _reap(proc: subprocess.Popen, conns: list[Any]) -> None:
+    """End the worker process and close its pipes; kill it if it does not end in ``WORKER_EXIT_S``. Never raises."""
+    for c in conns:
+        try:
+            c.close()  # its input ends: the worker reads end of file and exits
+        except OSError:
+            pass
+    try:
+        proc.wait(WORKER_EXIT_S)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(WORKER_EXIT_S)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+class _CameraWorker:
+    """The worker process and the thread (``sim-cameras``) that talks to it. The caller's thread only hands over a
+    scene state (``post``) and reads ``latest``; the thread sends the newest state not yet sent, one at a time, and
+    puts each answer in ``latest``. States posted while one is drawn are replaced by the newest: the worker draws the
+    present, never a backlog."""
+
+    def __init__(self, cell: Sim6Arm, renderer: str, size: tuple[int, int], sources: list[str], quality: int,
+                 now_ns: Callable[[], int]):
+        from multiprocessing.connection import Connection
+
+        self._now_ns = now_ns
+        self._quality = quality
+        self._cv = threading.Condition()
+        self._pending: tuple[int, int, dict[str, Any]] | None = None
+        self._n = 0
+        self._sent_at: float | None = None  # time.monotonic() when the frame in flight was asked for
+        self._stopping = False
+        self.ready = threading.Event()
+        self.failure: str | None = None
+        self.latest: Frame | None = None
+        self.previous: Frame | None = None
+        c_in, p_out = os.pipe()  # parent to worker
+        p_in, c_out = os.pipe()  # worker to parent
+        try:
+            self._proc = subprocess.Popen(
+                [sys.executable, "-P", "-m", "rplat.adapters.sensors._sim_worker", str(c_in), str(c_out)],
+                pass_fds=(c_in, c_out), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                start_new_session=True)
+        except BaseException:
+            for fd in (c_in, p_out, p_in, c_out):
+                os.close(fd)
+            raise
+        os.close(c_in)
+        os.close(c_out)
+        self._tx = Connection(p_out, readable=False)
+        self._rx = Connection(p_in, writable=False)
+        self._reaper = weakref.finalize(self, _reap, self._proc, [self._tx, self._rx])
+        init = ("init", type(cell), cell.model, renderer, size, list(sources), quality)
+        self._thread = threading.Thread(target=self._run, args=(init,), name="sim-cameras", daemon=True)
+        self._thread.start()
+
+    # ---------------------------------------------------------------- the caller's side: never waits on the worker
+
+    def post(self, capture_ns: int, state: dict[str, Any]) -> int:
+        """Hand over the scene state taken at ``capture_ns``; returns its number. Replaces one not yet sent."""
+        with self._cv:
+            self._n += 1
+            self._pending = (self._n, capture_ns, state)
+            self._cv.notify_all()
+            return self._n
+
+    @property
+    def posted(self) -> int:
+        """The number of the newest scene state handed over."""
+        return self._n
+
+    def problem(self) -> str | None:
+        """Why no read may trust this worker now, or None: it failed, or a frame asked of it is overdue."""
+        if self.failure is not None:
+            return self.failure
+        sent = self._sent_at
+        if sent is not None and time.monotonic() - sent > WORKER_STALL_S:
+            return f"the camera worker has not answered for more than {WORKER_STALL_S:g} s"
+        return None
+
+    def wait_for(self, n: int, timeout_s: float) -> bool:
+        """Wait until frame ``n`` or a newer one is back (outside a control tick only). False on timeout or failure."""
+        with self._cv:
+            return self._cv.wait_for(lambda: self.failure is not None or (self.latest is not None and
+                                                                          self.latest.n >= n), timeout_s) \
+                and self.failure is None
+
+    def close(self) -> None:
+        """Stop the thread, end the worker (killed past ``WORKER_EXIT_S``) and close its pipes. Idempotent."""
+        with self._cv:
+            self._stopping = True
+            self._cv.notify_all()
+        self._thread.join(0.5)
+        if self._thread.is_alive():  # stuck in a write the worker does not read: killing it frees the write
+            self._proc.kill()
+            self._thread.join(WORKER_EXIT_S)
+        self._reaper()
+
+    # ---------------------------------------------------------------- the thread
+
+    def _fail(self, why: str) -> None:
+        with self._cv:
+            if self.failure is None:
+                self.failure = why
+            self._cv.notify_all()
+        self.ready.set()
+
+    def _recv(self, timeout_s: float | None) -> Any:
+        """The worker's next message, or None once stopping. Raises if it exits or ``timeout_s`` passes."""
+        end = None if timeout_s is None else time.monotonic() + timeout_s
+        while not self._stopping:
+            if self._rx.poll(0.05):
+                return self._rx.recv()
+            code = self._proc.poll()
+            if code is not None:
+                raise RuntimeError(f"the camera worker exited with status {code}")
+            if end is not None and time.monotonic() > end:
+                raise TimeoutError(f"the camera worker did not start within {timeout_s:g} s")
+        return None
+
+    def _run(self, init: tuple[Any, ...]) -> None:
+        stop_signals.off_this_thread()  # the stop thread takes stop signals, never this one
+        try:
+            self._tx.send(init)
+            got = self._recv(WORKER_READY_S)
+            if got is None:
+                return
+            if got != ("ready",):
+                raise RuntimeError(f"the camera worker did not start: {got[1] if got[0] == 'error' else got!r}")
+            while True:
+                with self._cv:
+                    self._cv.wait_for(lambda: self._pending is not None or self._stopping)
+                    if self._stopping:
+                        return
+                    n, capture_ns, state = self._pending
+                    self._pending, self._sent_at = None, time.monotonic()
+                self._tx.send(("frame", n, state))
+                got = self._recv(None)
+                if got is None:
+                    return
+                if got[0] == "error":
+                    raise RuntimeError(f"the camera worker failed: {got[1]}")
+                _, back, images, jpegs, took = got
+                if back != n:
+                    raise RuntimeError(f"the camera worker answered frame {back} for frame {n}")
+                frame = Frame(n, capture_ns, float(state["time"]), max(capture_ns, self._now_ns()), tuple(images),
+                              tuple(jpegs), self._quality, float(took))
+                with self._cv:
+                    self.previous, self.latest, self._sent_at = self.latest, frame, None
+                    self._cv.notify_all()
+                self.ready.set()
+        except BaseException as e:  # noqa: BLE001 (a thread's failure is the next read's, by name)
+            why = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            code = self._proc.poll()
+            if code is None and isinstance(e, (EOFError, OSError)):  # its pipe closed: it is exiting, or gone
+                try:
+                    code = self._proc.wait(WORKER_EXIT_S)
+                except subprocess.TimeoutExpired:
+                    pass
+            if code is not None and "exited" not in why:  # a pipe that broke because the worker is gone
+                why = f"the camera worker exited with status {code} ({why})"
+            self._fail(why)
+        finally:
+            self.ready.set()
 
 
 @register("sensors", "sim")
@@ -46,9 +257,18 @@ class SimSensors(Sensors):
 
     def __init__(self, robot: Sim6Arm | None = None, renderer: str = "flat", size: tuple[int, int] = DEFAULT_SIZE,
                  cameras: Mapping[str, str] | None = None, rate_hz: float = 30.0,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic, worker: bool = False,
+                 jpeg_quality: int = JPEG_QUALITY):
         from rplat import slots
 
+        if not isinstance(worker, bool):
+            raise TypeError(f"worker is True or False, got {worker!r}")
+        if isinstance(jpeg_quality, bool) or not isinstance(jpeg_quality, int) or not 1 <= jpeg_quality <= 95:
+            raise ValueError(f"jpeg_quality is a whole number from 1 to 95, got {jpeg_quality!r}")
+        self._worker_on = worker
+        self._quality = jpeg_quality
+        self._worker: _CameraWorker | None = None
+        self._renderer_name = renderer
         self._owns_robot = robot is None
         self._robot = Sim6Arm(clock=clock) if robot is None else robot
         if not isinstance(self._robot, Sim6Arm):
@@ -76,15 +296,48 @@ class SimSensors(Sensors):
                              serial=arm.serial, role=arm.role)
         return cams + (state,)
 
+    @property
+    def worker(self) -> bool:
+        """True when the cameras are drawn by a worker process (see the module docstring)."""
+        return self._worker_on
+
     def open(self) -> None:
+        if self._open:
+            return
         if self._owns_robot:
             self._robot.connect()
+        if self._worker_on:
+            try:
+                self._start_worker()
+            except BaseException:
+                if self._owns_robot:
+                    self._robot.disconnect()
+                raise
         self._open = True
+
+    def _start_worker(self) -> None:
+        """Start the camera worker and wait for its first frame, of the cell as it is now: a read never waits."""
+        w = _CameraWorker(self._robot, self._renderer_name, (self._rows, self._cols), list(self._bound.values()),
+                          self._quality, self._now_ns)
+        try:
+            n = w.post(self._now_ns(), self._robot.scene_state())
+            if not w.ready.wait(WORKER_READY_S) or not w.wait_for(n, WORKER_READY_S):
+                raise RuntimeError(f"sim cameras: the camera worker gave no frame within {WORKER_READY_S:g} s"
+                                   + (f": {w.failure}" if w.failure else ""))
+        except BaseException:
+            w.close()
+            raise
+        self._worker = w
 
     def close(self) -> None:
         self._open = False
-        if self._owns_robot:
-            self._robot.disconnect()
+        w, self._worker = self._worker, None
+        try:
+            if w is not None:
+                w.close()
+        finally:
+            if self._owns_robot:
+                self._robot.disconnect()
 
     def _now_ns(self) -> int:
         return int(self._clock() * 1e9)
@@ -94,13 +347,51 @@ class SimSensors(Sensors):
             raise RuntimeError("sensors are not open")
         t = self._now_ns()
         out: dict[str, SensorSample] = {}
-        for role, src in self._bound.items():
-            img = self._render.render(self._robot, src, self._cols, self._rows)
-            out[f"cam_{role}"] = SensorSample(f"cam_{role}", t, max(t, self._now_ns()), img)
+        if self._worker is not None:
+            w = self._worker
+            why = w.problem()
+            if why is not None:
+                raise RuntimeError(f"sim cameras: {why}")
+            w.post(t, self._robot.scene_state())
+            f = w.latest  # set before open returned; replaced whole, never changed in place
+            for i, role in enumerate(self._bound):
+                out[f"cam_{role}"] = SensorSample(f"cam_{role}", f.capture_ns, f.receive_ns, f.images[i])
+        else:
+            for role, src in self._bound.items():
+                img = self._render.render(self._robot, src, self._cols, self._rows)
+                out[f"cam_{role}"] = SensorSample(f"cam_{role}", t, max(t, self._now_ns()), img)
         arm = self._robot.equipment().arms[0]
         out[f"{arm.role}/joint_states"] = SensorSample(f"{arm.role}/joint_states", t, max(t, self._now_ns()),
                                                        self._robot.observe().joints)
         return out
+
+    @property
+    def latest_frame(self) -> Frame | None:
+        """The newest frame the worker finished (its scene state's number, capture time and sim time), or None when
+        the cameras are drawn on the caller's thread."""
+        return self._worker.latest if self._worker is not None else None
+
+    def encoded(self, key: str, sample: SensorSample, quality: int) -> bytes | None:
+        """The worker's JPEG of exactly this sample's picture at ``quality``, or None (drawn on the caller's
+        thread, another quality, or a picture this worker no longer holds): the caller encodes it then."""
+        w = self._worker
+        if w is None or quality != self._quality or not key.startswith("cam_") or key[4:] not in self._bound:
+            return None
+        i = list(self._bound).index(key[4:])
+        for f in (w.latest, w.previous):
+            if f is not None and f.images[i] is sample.data:
+                return f.jpegs[i]
+        return None
+
+    def wait_for_frame(self, timeout_s: float) -> bool:
+        """Wait until the worker has finished a frame of the newest scene state a read handed it, at most
+        ``timeout_s``: for the end of an episode, so the writer gets a frame captured after it (ADR 0007), never in
+        a control tick. False on timeout or failure, and at once when the cameras are drawn on the caller's thread
+        (there is nothing to wait for: a read draws the cell as it is)."""
+        w = self._worker
+        if w is None:
+            return False
+        return w.wait_for(w.posted, timeout_s)
 
     def reference_image(self, key: str) -> bytes:
         """PNG of this camera role's own view of the nominal cell: arm at home, ball at its nominal spot."""

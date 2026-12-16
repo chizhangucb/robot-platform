@@ -916,7 +916,7 @@ def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: 
     rate = float(expected.control_hz)
     sim, leader, writer, desk = None, None, None, None
     try:  # whatever fails while building (Ctrl-C included) leaves no live sim, no connected leader, no session file
-        sim = SimStation(wiring, allow_fakes, clock=clock.seconds).open()
+        sim = SimStation(wiring, allow_fakes, clock=clock.seconds, camera_worker=clock.real).open()
         robot, sensors = sim.robot, sim.sensors
         limits = limits_from_profile(expected.safety_profile, robot.equipment())
         role = robot.equipment().arms[0].role

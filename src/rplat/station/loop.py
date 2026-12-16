@@ -19,8 +19,12 @@ One episode, all on one tick schedule (tick ``k`` is due at ``t0 + k * period``)
 5. ``episode_start``, then policy ticks: the executor picks each tick's row (``late`` and ``stale`` flags, see
    ``rplat.station.executor``), System 0 checks and writes it, and the loop records the commanded action, the
    applied action and the control step with its control source and chunk provenance. After the command it reads
-   the arm and the cameras, records them, and starts the next policy call when one is due.
-6. ``System0.stop``, ``episode_end``, one more sensor sample so the writer can commit the episode, and a
+   the arm and the cameras, records them, and starts the next policy call when one is due. A camera on its own
+   clock (a real one; a simulated station on real time, whose cameras a worker process draws, CHI-1155) hands over
+   its newest finished frame: one read again is recorded once, under its own capture time, and one captured before
+   a frame already recorded ends the episode held. The tick never waits for a camera.
+6. ``System0.stop``, ``episode_end``, one more sensor sample so the writer can commit the episode (with the sim
+   camera worker, then its frame of that moment, at most ``FRESH_FRAME_WAIT_S``, never after a stop), and a
    ``control_loop`` event with the measured jitter.
 
 Guards sit right before what they guard, with nothing slow between:
@@ -106,6 +110,9 @@ MAX_SPIN_NS = 15_000_000  # and at most this long, however late the OS wakes us
 #: running ones to end first, at most ``THAW_WAIT_S``
 MAX_FROZEN_EPISODES = 8
 THAW_WAIT_S = 30.0
+#: after an episode ends, how long the loop waits for cameras on their own clock to finish a frame captured after
+#: the end, so the writer can commit at once (it commits anyway after ``rplat.data.session.COMMIT_WAIT_S``, 0.5 s)
+FRESH_FRAME_WAIT_S = 0.4
 
 
 class _FastSwitch:
@@ -546,6 +553,8 @@ class ControlLoop:
         self.start_pose = StartPose.from_profile(profile)
         self.arms = {a.role: [self.order.index(f"{a.role}/{j.name}") for j in a.joints] for a in eq.arms}
         self.cameras: dict[str, tuple[str, tuple[int, ...]]] = {}  # camera role -> (sensor key, shape)
+        #: camera role -> (capture time, sequence) of the last frame recorded: a frame read again is not recorded again
+        self._cam_last: dict[str, tuple[int, int]] = {}
         if sensors is not None:
             for m in sensors.modalities():
                 if m.kind == "image":
@@ -697,10 +706,23 @@ class ControlLoop:
                 s = got[key]
                 tc = s.capture_time_ns + off
                 seq = -1
-                if record:
-                    seq = self.w.image(role, tc, self._jpeg(s.data), receive_ns=max(tc, s.receive_time_ns + off))
+                last = self._cam_last.get(role)
+                if last is not None and tc < last[0]:
+                    raise RuntimeError(f"camera {role}: a frame captured at {tc} came after one captured at {last[0]}")
+                if last is not None and tc == last[0]:
+                    seq = last[1]  # the frame already recorded (a camera on its own clock, CHI-1155): never twice
+                elif record:
+                    seq = self.w.image(role, tc, self._encoded(key, s), receive_ns=max(tc, s.receive_time_ns + off))
+                    self._cam_last[role] = (tc, seq)
                 images[role] = Sample(s.data, (camera_topic(role), tc, seq))
         return joints, images
+
+    def _encoded(self, key: str, s: Any) -> bytes:
+        """The frame's JPEG: the sensors' own when they encoded exactly this frame at the loop's quality (the sim
+        camera worker), else encoded here."""
+        enc = getattr(self.sensors, "encoded", None)
+        got = enc(key, s, self.settings.jpeg_quality) if callable(enc) else None
+        return got if isinstance(got, bytes) else self._jpeg(s.data)
 
     def _jpeg(self, img: Any) -> bytes:
         from PIL import Image
@@ -1101,6 +1123,12 @@ class ControlLoop:
             self.clock.sleep_until(self.clock.mono_ns() + st.period_ns)  # a sample captured after the end
             try:
                 self._read()
+                # cameras on their own clock (the sim camera worker) give their newest finished frame, which may
+                # predate the end: wait, here and never in a tick, for the frame of the state just read, then record
+                # it. Not after a stop: a stop never waits for a camera; the commit then lists it in late_streams
+                if getattr(self.sensors, "worker", False) is True and not self.s0.latched \
+                        and self.sensors.wait_for_frame(FRESH_FRAME_WAIT_S) is True:
+                    self._read()
             except Exception:  # noqa: BLE001 (the writer commits after its wait anyway)
                 pass
             deadline = time.monotonic() + 2.0
@@ -1960,7 +1988,7 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
             hosted.close()
 
     try:  # whatever fails while building (Ctrl-C included) leaves no live sim, no policy server, no session file
-        sim = SimStation(wiring, allow_fakes, clock=clock.seconds).open()
+        sim = SimStation(wiring, allow_fakes, clock=clock.seconds, camera_worker=clock.real).open()
         robot, sensors = sim.robot, sim.sensors
         limits = limits_from_profile(expected.safety_profile, robot.equipment())
         role = robot.equipment().arms[0].role
