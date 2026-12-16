@@ -136,6 +136,10 @@ def _weak(case: str) -> tuple[dict[str, str], str]:
         "key id without GK": ("GARAGE_ACCESS_KEY_ID", "AK" + env["GARAGE_ACCESS_KEY_ID"][2:]),
         "key id of zeros": ("GARAGE_ACCESS_KEY_ID", "GK" + "0" * 24),
         "secret key equal to rpc secret": ("GARAGE_SECRET_ACCESS_KEY", env["GARAGE_RPC_SECRET"]),
+        "password with a line break": ("POSTGRES_PASSWORD", env["POSTGRES_PASSWORD"] + "\nx"),
+        "rpc secret with a line break": ("GARAGE_RPC_SECRET", env["GARAGE_RPC_SECRET"] + "\n" + "z"),
+        "key id with a line break": ("GARAGE_ACCESS_KEY_ID", env["GARAGE_ACCESS_KEY_ID"] + "\n"),
+        "secret key with a line break": ("GARAGE_SECRET_ACCESS_KEY", "\n" + env["GARAGE_SECRET_ACCESS_KEY"]),
     }[case]
     env[name] = value
     return env, name
@@ -144,7 +148,8 @@ def _weak(case: str) -> tuple[dict[str, str], str]:
 @pytest.mark.parametrize("case", [
     *(f"missing:{n}" for n in SECRETS), "short password", "placeholder password", "password with url characters",
     "low variety password", "uppercase rpc secret", "short rpc secret", "repeated secret key", "key id without GK",
-    "key id of zeros", "secret key equal to rpc secret"])
+    "key id of zeros", "secret key equal to rpc secret", "password with a line break", "rpc secret with a line break",
+    "key id with a line break", "secret key with a line break"])
 def test_preflight_refuses_a_weak_or_malformed_secret_by_name_without_printing_it(case):
     env, name = _weak(case)
     r = _preflight(env)

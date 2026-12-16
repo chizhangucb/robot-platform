@@ -181,6 +181,10 @@ configs:
       # Refuse missing, short, placeholder or malformed secrets. Prints the variable's name, never its value.
       fail=0
       refuse() { echo "preflight: $$1: $$2" >&2; fail=1; }
+      # grep matches line by line, so a value with a line break could pass on one good line: refuse it first
+      oneline() { [ "$$(printf '%s' "$$2" | wc -l)" -eq 0 ] || refuse "$$1" "must be one line"; }
+      oneline POSTGRES_PASSWORD "$${POSTGRES_PASSWORD-}"; oneline GARAGE_RPC_SECRET "$${GARAGE_RPC_SECRET-}"
+      oneline GARAGE_ACCESS_KEY_ID "$${GARAGE_ACCESS_KEY_ID-}"; oneline GARAGE_SECRET_ACCESS_KEY "$${GARAGE_SECRET_ACCESS_KEY-}"
       hex() { printf '%s' "$$2" | grep -Eq "^[0-9a-f]{$$3}$$" || refuse "$$1" "must be exactly $$3 lowercase hex characters"; }
       varied() { n=$$(printf '%s' "$$2" | fold -w1 | sort -u | wc -l); [ "$$n" -ge 8 ] || refuse "$$1" "has only $$n distinct characters"; }
       p="$${POSTGRES_PASSWORD-}"
