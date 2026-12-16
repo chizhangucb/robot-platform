@@ -58,8 +58,8 @@ def test_an_unknown_teleop_or_a_fake_without_the_switch_does_nothing(tmp_path, m
 
 
 def test_bad_grid_and_placement_are_usage_errors():
-    assert "--grid" in run("--teleop", "sim_leader", "--leader-scripted", "--grid", "0x4").output
-    assert "--placement" in run("--teleop", "sim_leader", "--leader-scripted", "--placement", "nowhere").output
+    assert "--grid" in plain(run("--teleop", "sim_leader", "--leader-scripted", "--grid", "0x4").output)
+    assert "--placement" in plain(run("--teleop", "sim_leader", "--leader-scripted", "--placement", "nowhere").output)
 
 
 # ---------------------------------------------------------------- CHI-982: the sim leader's path from the CLI
@@ -82,8 +82,8 @@ DROP = object()
 
 
 def plain(out: str) -> str:
-    """The command's output as one line of words: no panel borders, no wrapping."""
-    return " ".join(re.sub(r"[\u2500-\u257f]", " ", out).split())
+    """The command's output as one line of words: no colour codes (CI forces colour), no panel borders, no wrapping."""
+    return " ".join(re.sub(r"[\u2500-\u257f]", " ", re.sub(r"\x1b\[[0-9;]*m", "", out)).split())
 
 
 def sessions(tmp_path):
