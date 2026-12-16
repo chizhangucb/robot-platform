@@ -321,6 +321,7 @@ def test_a_ctrl_c_before_indexing_then_catch_up_rebuilds_the_outcome_and_the_tel
     first = interrupted_collect(p, episode_s=3.0, seed=3)
     monkeypatch.undo()
     assert first.file_state == FILE_NOT_INDEXED and Index(p.home / "index").sessions() == []
+    assert first.stopped.startswith("interrupted while storing and indexing the session"), first.stopped
     ends = [e for e in SessionReader(first.path).events() if e["type"] == "episode_end"]
     want = ends[0]["data"]["outcome_evidence"]["outcome"]
     assert want in ("success", "failure")

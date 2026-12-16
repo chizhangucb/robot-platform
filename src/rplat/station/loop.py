@@ -1530,6 +1530,9 @@ def finish_run(platform: Any, out: Any, ended: Ended, interrupt: BaseException |
     except BaseException as e:
         if isinstance(e, Exception) and interrupt is None:
             raise
+        if not isinstance(e, Exception) and out.stopped is None:
+            out.stopped = (f"interrupted while storing and indexing the session ({type(e).__name__}): it is as its "
+                           "file state says")
         interrupt = interrupt or e
     if interrupt is not None:
         raise_interrupt(interrupt, out)
