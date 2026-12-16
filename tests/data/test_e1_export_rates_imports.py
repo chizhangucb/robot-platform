@@ -273,8 +273,12 @@ def test_the_automatic_rate_stays_exact_and_names_the_fps_that_takes_it(world, t
     assert "pass --fps 30" in msg and not (tmp_path / "out").exists()
 
 
-@pytest.mark.parametrize(("hz", "ok"), [(29.95, True), (30.05, True), (29.93, False), (30.1, False), (31.0, False)])
-def test_only_rates_within_the_stated_tolerance_are_taken(world, tmp_path, hz, ok):
+@pytest.mark.parametrize(("hz", "fps", "ok"), [
+    (29.95, 30, True), (30.05, 30, True), (29.94, 30, True), (30.06, 30, True), (29.93, 30, False),
+    (30.1, 30, False), (31.0, 30, False),
+    # exactly 0.2 percent off is taken, though the float distance reads a hair over it (Grok pass)
+    (49.9, 50, True), (50.1, 50, True), (24.95, 25, True), (99.8, 100, True), (49.89, 50, False)])
+def test_only_rates_within_the_stated_tolerance_are_taken(world, tmp_path, hz, fps, ok):
     from rplat.data.export import base
 
     assert getattr(base, "RATE_TOLERANCE", None) == 0.002
@@ -282,11 +286,11 @@ def test_only_rates_within_the_stated_tolerance_are_taken(world, tmp_path, hz, o
     allow(world, ids)
     rev = rev_of(world)
     if ok:
-        assert export_revision(world.ds, rev, "lerobot", tmp_path / "out", fps=30).fps == 30
+        assert export_revision(world.ds, rev, "lerobot", tmp_path / "out", fps=fps).fps == fps
         assert manifest(tmp_path / "out")["episodes"][0]["recorded_hz"] == hz
         return
-    with pytest.raises(ExportRefused, match=f"was recorded at {hz:g} Hz, the export rate is 30 Hz"):
-        export_revision(world.ds, rev, "lerobot", tmp_path / "out", fps=30)
+    with pytest.raises(ExportRefused, match=f"was recorded at {hz:g} Hz, the export rate is {fps} Hz"):
+        export_revision(world.ds, rev, "lerobot", tmp_path / "out", fps=fps)
 
 
 def test_29_97_and_30_hz_episodes_export_together_at_fps_30_each_recorded(world, tmp_path):
@@ -344,3 +348,23 @@ def test_a_rate_or_action_marker_that_cannot_be_read_refuses_the_import(tmp_path
     edit_info(root, lambda d: d.update({key: value}))
     with pytest.raises(ImportRefused, match=match):
         LeRobotImport(root)
+
+
+def test_two_imports_of_one_dataset_racing_for_its_task_both_get_the_one_task(tmp_path):
+    """The task is found, else put: a second import that put it between the other's find and put leaves one task,
+    the same for both (a write-once id derived from workspace, origin and revision)."""
+    from rplat.cli.import_ import _import_task
+    from rplat.platform import Platform
+    from rplat.schema import Task
+
+    meta = Platform.ephemeral(tmp_path / "p").meta
+    first = _import_task(meta, "ws_000000000000000a", "path:/d", "content-sha256:ab", ["pick"])
+    real, finds = meta.try_get, []
+
+    def find_misses_once(cls, rid):  # the other import put it after this one's find
+        finds.append(rid)
+        return None if cls is Task and len(finds) == 1 else real(cls, rid)
+
+    meta.try_get = find_misses_once
+    again = _import_task(meta, "ws_000000000000000a", "path:/d", "content-sha256:ab", ["another text"])
+    assert again.id == first.id and again.name == "pick" and len(meta.find(Task)) == 1

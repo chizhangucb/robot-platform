@@ -447,8 +447,10 @@ def export_rate(rates: Sequence[RecordedRate], fps: int | None) -> float | None:
 
 
 def near_rate(hz: float, fps: float) -> bool:
-    """Whether a stated rate ``hz`` is within ``RATE_TOLERANCE`` of a whole export rate ``fps`` given by the caller."""
-    return abs(hz - fps) <= RATE_TOLERANCE * fps
+    """Whether a stated rate ``hz`` is within ``RATE_TOLERANCE`` of a whole export rate ``fps`` given by the caller,
+    the edge included: 49.9 Hz at 50 is 0.2 percent off, though ``50 - 49.9`` reads ``0.10000000000000142`` in
+    floating point (Grok pass), so the comparison allows one part in 10^9 of rounding."""
+    return abs(hz - fps) <= RATE_TOLERANCE * fps * (1 + 1e-9)
 
 
 def rate_problems(ds: Datasets, rates: Sequence[RecordedRate], want: float | None, *, declared: bool) -> list[str]:
