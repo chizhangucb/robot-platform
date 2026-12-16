@@ -198,9 +198,12 @@ def test_an_interrupt_inside_a_write_is_a_problem_and_the_file_is_never_marked_w
     real = getattr(FileWriter, where)
     n = []
 
+    # the 300th message lands after the arm moved: a cut during setup drops the file instead (S3, CHI-1004)
+    at = 2 if where == "close_chunk" else 300
+
     def cut(self, *a, **kw):  # cut short from inside (not a SIGINT, which is held): the write may be half done
         n.append(1)
-        if len(n) == 2:
+        if len(n) == at:
             raise KeyboardInterrupt()
         return real(self, *a, **kw)
 

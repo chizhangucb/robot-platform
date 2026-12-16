@@ -75,7 +75,8 @@ def test_the_cli_alone_allows_an_export_and_records_who_and_when(home, tmp_path)
     (owner,) = owners(world.platform.meta)
     d = json.loads(out)
     assert d == {"format": "lerobot", "action": "allowed", "member_id": owner.id, "local_owner": True,
-                 "episodes": [eid], "revise_again": [eid], "revisions": d["revisions"]}  # the revisions made before
+                 "episodes": [eid], "revise_again": [eid], "revisions": d["revisions"],  # the revisions made before
+                 "rerun_recipe_of": []}  # none holds a derived copy (CHI-1031)
     assert len(d["revisions"]) == 2  # the recipe's select revision and its curate step
     (row,) = export_rows(world, eid)
     assert row["key"] == "allowed_export" and row["value"] == "lerobot" and row["member_id"] == owner.id
@@ -94,7 +95,7 @@ def test_the_grant_says_when_an_older_revision_must_be_revised_again(home, tmp_p
     assert code == 0 and "revise" not in out, out  # no revision yet: nothing to say
     old = world.revise([{"step": "curate"}]).revision
     code, out = run("data", "allow-export", eid, "lerobot")
-    assert code == 0 and "until `rplat data revise` runs again" in out, out
+    assert code == 0 and "`rplat data revise` again with these episodes rewrites it" in out, out
     code, out = run("export", "lerobot", old.id, "--out", str(tmp_path / "old"), "--raw-dir", str(home))
     assert code == 1 and "does not allow a lerobot export in the meta" in out and "then run rplat data revise again" in out, out
 

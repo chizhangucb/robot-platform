@@ -8,7 +8,7 @@ import numpy as np
 import pyarrow.parquet as pq
 import pytest
 from dataset_helpers import EpSpec, World
-from export_helpers import allow, pattern_specs, revision
+from export_helpers import allow, decide_license, grant_export, pattern_specs, revision
 
 from rplat.data import export as exp
 from rplat.data.export import ExportRefused, export_revision
@@ -202,8 +202,12 @@ def test_a_derived_episode_needs_every_link_to_allow_it(world, tmp_path):
 
 def test_a_label_added_to_the_source_after_deriving_does_not_reach_the_derived_episode(world, tmp_path):
     ids = world.add(pattern_specs(2), name="s0")
+    for i in ids:  # the licence is decided before deriving, the grant after (R2: a grant reads the copies first)
+        decide_license(world.index, world.platform.meta, i, "internal")
     rev = world.revise([{"step": "trim_idle"}, {"step": "curate"}]).revision  # nothing allowed yet
-    allow(world, ids, ("lerobot",))
+    for i in ids:
+        grant_export(world.index, world.platform.meta, i, "lerobot")
+    world.ds.refresh()
     with pytest.raises(ExportRefused, match="does not allow a lerobot export"):  # derive again after deciding
         export_revision(world.ds, rev, "lerobot", tmp_path / "x")
 
