@@ -894,6 +894,7 @@ class Recovery:
     derivation: Derivation
     messages: int
     torn: bool
+    skipped: tuple[str, ...] = ()  # chunks left out, each with why (a message with no channel record)
 
 
 def recovered_path(src: Path) -> Path:
@@ -938,7 +939,8 @@ def recover_unsealed(src: str | Path, dst: str | Path | None = None) -> Recovery
     The result is a recorded derivation (operation ``recover_unsealed``, the sha256 of the original bytes, and in
     its params ``recovered_sha256``, the sha256 of the recovered file: what every later read of the copy is checked
     against). It is repeatable: recovery is deterministic, the derivation id comes from the digest, and an existing
-    recovered file is reused only when it holds exactly the bytes a fresh recovery gives.
+    recovered file is reused only when it holds exactly the bytes a fresh recovery gives. A chunk holding a message
+    with no channel record is left out and named (``Recovery.skipped``, ``skipped_chunks`` in the params).
     """
     src = Path(src)
     dst = Path(dst) if dst else recovered_path(src)
@@ -951,6 +953,7 @@ def recover_unsealed(src: str | Path, dst: str | Path | None = None) -> Recovery
         raise SessionError(f"{src} has no {META} record: cannot tell which session it is")
     meta = SessionMeta.from_record(meta_rec)
     count = 0
+    skipped: list[str] = []
     _clean_dead_parts(dst)
     part = dst.with_name(f"{dst.name}.{os.getpid()}.{secrets.token_hex(4)}.part")  # one per recovery
     try:
@@ -962,11 +965,15 @@ def recover_unsealed(src: str | Path, dst: str | Path | None = None) -> Recovery
         ids = {cid: fw.channel(c.topic, c.schema_name, c.schema_encoding, c.schema_data, c.message_encoding,
                                c.metadata) for cid, c in sorted(raw.channels.items())}
         by_channel = {c.topic: cid for cid, c in raw.channels.items()}
-        for m in raw.iter_messages():
-            fw.add(ids[by_channel[m.channel.topic]], m.log_time, m.publish_time, m.sequence, m.data)
-            count += 1
-            if m.channel.topic == WRITE_TIMES:
-                fw.close_chunk()  # a chunk ends with its WriteTimes record, as the writer made it
+        for chunk in raw.iter_chunks():
+            if chunk.problem is not None:  # a message with no channel record: the chunk is skipped, by name
+                skipped.append(chunk.problem)
+                continue
+            for m in chunk.messages:
+                fw.add(ids[by_channel[m.channel.topic]], m.log_time, m.publish_time, m.sequence, m.data)
+                count += 1
+                if m.channel.topic == WRITE_TIMES:
+                    fw.close_chunk()  # a chunk ends with its WriteTimes record, as the writer made it
         fw.close_chunk()
         fw.finish()
         check_unchanged(src, state)
@@ -983,7 +990,8 @@ def recover_unsealed(src: str | Path, dst: str | Path | None = None) -> Recovery
     deriv = Derivation(
         workspace_id=meta.workspace_id, id=derived_id("drv", "recover_unsealed", digest),
         created_at=datetime.fromtimestamp(meta.started_at_ns / 1e9, tz=timezone.utc), operation="recover_unsealed",
-        params={"messages": count, "torn_tail": raw.torn, "recovered_sha256": made},
+        params={"messages": count, "torn_tail": raw.torn, "recovered_sha256": made,
+                **({"skipped_chunks": list(skipped)} if skipped else {})},
         source_ids=[meta.session_id], source_digests={
             meta.session_id: digest}, output_id=meta.session_id, rplat_version=str(rplat.__version__))
-    return Recovery(dst, digest, deriv, count, raw.torn)
+    return Recovery(dst, digest, deriv, count, raw.torn, tuple(skipped))

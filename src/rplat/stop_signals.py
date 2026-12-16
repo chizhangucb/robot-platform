@@ -22,7 +22,8 @@ inherits the blocked signals too (nothing on the station path starts one).
 
 Two scopes put the handler in place, both on the main thread only (elsewhere both change nothing). Code off the
 main thread cannot put it in place: it asks ``stop_path()`` whether a main thread scope has, with the stop thread
-taking the signals, and an episode there does not arm without one (``rplat.station.loop``).
+taking the signals, and an episode there does not arm without one (``rplat.station.loop``). Code that drives System
+0 outside the control loop (a proof, a sim rollout) arms it the same way, through ``armed()``.
 
 A scope never ends under an armed System 0 that relies on it. Each time the handler is put in place it gets a new
 number (``cover``); a System 0 that arms while it is in place keeps that number. Ending the scope first marks the
@@ -42,15 +43,17 @@ gets a new number and arms as before.
 
 - ``watching()``: the handler is in place for the whole scope. The loop wraps each episode in it, from before System
   0 arms until after it disarms, so there is no armed instant without it. Outside a held block a signal's follow-ups
-  and effect run at once, right after the latch.
+  and effect run at once, right after the latch. SIGTERM and SIGHUP at their default action raise ``Terminated``
+  there, as under ``as_interrupt``: an armed run ends like a Ctrl-C (latched, then sealed), never killed part way.
 - ``held()`` wraps a block that must run to its end (a session write, a tick from its command to its records). A
   signal during it latches at once the same way; its follow-ups and effect wait until the outermost held block is
   done. Outside ``watching`` it puts the handler in place for the block and back after.
 
 A signal that was ignored (``SIG_IGN``, as under ``nohup``) stays ignored, and one whose handler was not set from
-Python is left alone (it cannot be put back). A signal whose previous handler is ``SIG_DFL`` gets the default action
-(for SIGTERM the process ends) once the held block is done. ``as_interrupt`` turns SIGTERM and SIGHUP into an
-interrupt like Ctrl-C (``Terminated``) for a command that wants every stop to end its run cleanly.
+Python is left alone (it cannot be put back). Outside ``watching`` (a held block on its own) a signal whose previous
+handler is ``SIG_DFL`` gets the default action (for SIGTERM the process ends) once the held block is done.
+``as_interrupt`` turns SIGTERM and SIGHUP into an interrupt like Ctrl-C (``Terminated``) for a command that wants
+every stop to end its run cleanly, between its armed scopes too.
 """
 from __future__ import annotations
 
@@ -70,6 +73,9 @@ from typing import Any
 STOP_SIGNALS: tuple[signal.Signals, ...] = tuple(
     getattr(signal, n) for n in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT") if hasattr(signal, n))
 _STOP_NUMS = frozenset(int(s) for s in STOP_SIGNALS)
+#: the stop signals whose default action ends the process and that ``as_interrupt`` and ``watching`` raise as
+#: ``Terminated`` instead (SIGQUIT keeps its own default action)
+_TERMINATE = frozenset(int(getattr(signal, n)) for n in ("SIGTERM", "SIGHUP") if hasattr(signal, n))
 #: while a scope is open, a thread holding the interpreter lock gives it up after at most this long when another
 #: wants it (Python's default is 5 ms), so the stop thread waits at most about this for it behind pure Python code
 #: on any thread. The control loop runs its episodes at this interval already (``rplat.station.loop``)
@@ -189,6 +195,8 @@ class _State:
         self.switch: tuple[float, float] | None = None  # (the switch interval before the scope, the one it set)
         self.gen = 0  # the handler's number: one more each time it is put in place (``cover``)
         self.stopped = 0  # the number a stop signal last came in under: nothing arms under it (``covered``)
+        #: a ``watching`` scope is open: SIGTERM and SIGHUP at their default action stop like a Ctrl-C (``Terminated``)
+        self.terminate = False
 
 
 _st = _State()
@@ -354,7 +362,10 @@ def holding() -> bool:
 def _handler(signum: int, frame: Any) -> None:
     _latch_all(signal.Signals(signum).name)  # first, before anything else: the latch (done if the stop thread was first)
     if all(s != signum for s, _ in _st.came):
-        _st.came.append((signum, _st.old.get(signum, _default(signum))))
+        prev = _st.old.get(signum, _default(signum))
+        if prev == signal.SIG_DFL and _st.terminate and signum in _TERMINATE:
+            prev = _raise_terminated  # under ``watching``: the run ends like a Ctrl-C, never killed mid scope
+        _st.came.append((signum, prev))
     if _st.blocks or _st.busy or _st.draining or _entering(frame):
         return  # a held block, or this module's own bookkeeping: the effect runs once it is done
     _drain()
@@ -438,6 +449,7 @@ def _install() -> bool:
     if not _st.draining:  # a follow-up that writes puts it back in place mid drain: what came is still to run
         _st.blocks.clear()
         _st.came.clear()
+    _st.terminate = False  # likewise no ``watching`` scope is open: one that is sets it right after this
     # a new number before the first handler goes in: a signal on it from here counts against this number, and no
     # System 0 arms under it until it is marked in place
     _st.gen += 1
@@ -561,26 +573,33 @@ def whole(fn: Callable[..., Any]) -> Callable[..., Any]:
 
 class watching:
     """The handler in place for the whole scope: a stop signal latches first, then its effect runs at once (or once
-    the held block it came in is done)."""
+    the held block it came in is done). In the scope SIGTERM and SIGHUP at their default action end the run like a
+    Ctrl-C (``Terminated``, as ``as_interrupt`` does) instead of ending the process: a run armed under it seals its
+    file and stops cleanly whether or not its command asked for that."""
 
     def __enter__(self) -> watching:
-        self._mine = False
+        self._mine = self._term = False
         if not _main():
             return self
         try:
             _st.busy = True
             self._mine = _install()
+            if not _st.terminate:
+                _st.terminate = self._term = True
         finally:
             _st.busy = False
         return self  # a signal from here to the body waits (``_WAIT_IN``): it is drained by the next block or signal
 
     def __exit__(self, *exc: Any) -> bool:
-        if not self._mine:
+        if not (self._mine or self._term):
             return False
         try:
             _st.busy = True
-            _uninstall()
+            if self._mine:
+                _uninstall()
         finally:
+            if self._term:
+                _st.terminate = False
             _st.busy = False
         if not (_st.blocks or _st.draining) and (_st.later or _st.came):
             _drain()  # not from inside a drain (a follow-up that writes): that one picks them up
@@ -599,6 +618,42 @@ def wait_in(*functions: Callable[..., Any]) -> None:
     ``__exit__`` that must not be cut in half) latches at once, as everywhere, and its interrupt waits for the next
     drain, as in a scope's own entry and exit."""
     _WAIT_IN.update(fn.__code__ for fn in functions)
+
+
+class NoStopPath(RuntimeError):
+    """Motion off the main thread with no working stop path: a stop signal would not latch its System 0. It does not
+    arm, or holds before its first write if System 0 armed with no handler in place."""
+
+
+@contextlib.contextmanager
+def armed(s0: Any, token: object = None, *, what: str = "motion") -> Iterator[Any]:
+    """Arm System 0 ``s0`` (``s0.start(token)``) for the block the way the control loop arms an episode
+    (``rplat.station.loop``), for code that drives System 0 itself (a proof, a sim rollout):
+
+    - the stop handler is in place from before ``s0`` arms until after it disarms (``watching``), so a stop signal at
+      any instant between sets the latch first, and SIGTERM and SIGHUP end the block like a Ctrl-C;
+    - off the main thread no scope can put it in place: it arms only while a main thread scope has, with the stop
+      thread taking the signals (``stop_path``), else ``NoStopPath`` before anything arms; armed with no handler in
+      place (that scope ended between the check and the start) it holds before the block runs;
+    - the block ending normally stops ``s0`` (``s0.stop()``) inside the scope; any exception, an interrupt included,
+      holds it (latch set, torque on, nothing more sent) and is raised.
+
+    Yields ``s0``. Never across a ``yield`` of a generator: the scope's end would then run wherever the generator is
+    closed, perhaps off the main thread."""
+    off = not _main()
+    with watching():
+        why = stop_path() if off else None
+        if why is not None:
+            raise NoStopPath(f"{what} off the main thread: {why}")
+        s0.start(token)  # a start that fails raises: nothing armed (one that fails after arming has held)
+        try:
+            if off and getattr(s0, "stop_scope", None) is None:
+                raise NoStopPath(f"{what} off the main thread: System 0 armed with no stop handler in place")
+            yield s0
+        except BaseException as e:
+            s0.hold(f"abnormal exit: {type(e).__name__}: {e}")
+            raise
+        s0.stop()
 
 
 class Terminated(KeyboardInterrupt):
