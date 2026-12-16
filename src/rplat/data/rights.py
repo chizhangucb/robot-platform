@@ -136,6 +136,16 @@ def unclear_word(value: str) -> bool:
     return names_nothing(value) or _foreign(value)
 
 
+def same_licence(a: object, b: object) -> bool:
+    """Whether two licence ids name one licence: spaces around and inside runs, and case, do not count (``MIT``
+    after ``mit`` is the same decision, CHI-1030). None, or anything not a string, is never the same as anything."""
+    return isinstance(a, str) and isinstance(b, str) and _licence_id(a) == _licence_id(b)
+
+
+def _licence_id(value: str) -> str:
+    return " ".join(value.split()).casefold()
+
+
 def licence_key(value: str) -> str:
     """What a licence value is compared by when asking whether it is clear (``rights_key``)."""
     return rights_key(value)
@@ -505,7 +515,7 @@ def _record_names(read: RightsRead, root_id: str, lic: str) -> bool:
     records, all naming it. A superseded decision names nothing: after MIT and then internal, a copy saying MIT is a
     copy from before the decision that stands, and an export of it would list a licence nobody holds now (CHI-1067).
     Up to R2 any past record would do with the episode in the index."""
-    return _latest_decision(read, root_id) == lic.strip()
+    return same_licence(_latest_decision(read, root_id), lic)
 
 
 def copy_problem(ds: Any, root_id: str, lic: str, read: RightsRead | None = None) -> str | None:
@@ -517,10 +527,10 @@ def copy_problem(ds: Any, root_id: str, lic: str, read: RightsRead | None = None
     lic = lic.strip()
     ep = read.index_episode(root_id)
     if ep is not None:
-        if read.license_row(root_id) is None and ep.rights.license is not None and ep.rights.license.strip() == lic:
+        if read.license_row(root_id) is None and same_licence(ep.rights.license, lic):
             return None  # nobody decided: the claim read from raw, which the index copy carries too
         decided = _latest_decision(read, root_id)
-        if decided == lic:
+        if same_licence(decided, lic):
             return None
         if decided is not None:  # an older decision may have named it: only the one that stands counts (CHI-1067)
             return (f"the latest licence decision recorded for captured episode {root_id} is {decided!r}, not "
@@ -536,10 +546,10 @@ def copy_problem(ds: Any, root_id: str, lic: str, read: RightsRead | None = None
                 "in the member store")
     latest = max(t for t, _ in found)
     values = {v for t, v in found if t == latest}
-    if len(values) != 1:
+    if len({_licence_id(v) for v in values}) != 1:
         return (f"recorded licence decisions for captured episode {root_id} tie at time {latest} with different "
                 f"licences {sorted(values)}: which one stands is unclear")
-    if values != {lic}:
+    if not same_licence(next(iter(values)), lic):
         return f"the latest recorded licence decision for captured episode {root_id} is {next(iter(values))!r}"
     return None
 
@@ -585,7 +595,7 @@ def _latest_decision(read: RightsRead, root_id: str) -> str | None:
         return None
     latest = max(t for t, _ in found)
     values = {v for t, v in found if t == latest}
-    return next(iter(values)) if len(values) == 1 else None
+    return sorted(values)[0] if len({_licence_id(v) for v in values}) == 1 else None
 
 
 def _stale(read: RightsRead, e: Episode, store: str, why: str, root: str | None = None) -> str:
@@ -597,7 +607,7 @@ def _stale(read: RightsRead, e: Episode, store: str, why: str, root: str | None 
     except (KeyError, ValueError):
         return why
     decided = _latest_decision(read, root)
-    if decided is None or decided == (e.rights.license or "").strip():
+    if decided is None or same_licence(decided, e.rights.license):
         return why
     from rplat.data.index import LICENSE_CONFLICT, LICENSE_UNKNOWN
 

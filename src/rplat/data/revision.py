@@ -1008,7 +1008,9 @@ def export_permissions(ds: Datasets, rev: DatasetRevision) -> list[dict[str, Any
     - a grant record with no row allows nothing, and is listed as ``recorded`` ``meta store only, allows nothing``;
     - a record that does not check out refuses every format of its episode: listed with action ``unclear``.
 
-    A row the index has is ``recorded`` ``index``. With no index, only the records."""
+    A row the index has is ``recorded`` ``index`` when the store holds its record; a row with none says what the
+    export makes of it (``counted_export_rows``): a member's grant with no record allows nothing, a pre-R2 grant
+    with no member counts only while no decision is recorded (R2 round 1). With no index, only the records."""
     from rplat.data.index import EXPORT_WITHDRAWN, recorded_export_decisions
 
     roots: list[str] = []
@@ -1018,10 +1020,26 @@ def export_permissions(ds: Datasets, rev: DatasetRevision) -> list[dict[str, Any
         except (KeyError, ValueError):
             continue  # an episode that cannot be traced is named by the revision's own checks
     roots = list(dict.fromkeys(roots))
-    rows = [{**r, "recorded": "index"} for r in ds.index.export_history(roots)] if ds.index is not None else []
+    found = {eid: recorded_export_decisions(ds.meta, eid) for eid in roots}
+
+    def where(r: Mapping[str, Any]) -> str:  # what the export makes of an index row (R2 round 1)
+        recs = [x for x in found[r["episode_id"]][0] if x["value"] == r["format"]]
+        key = "allowed_export" if r["action"] == "allowed" else EXPORT_WITHDRAWN
+        if r["member_id"] and (key, r["member_id"], r["time_ns"]) in {(x["key"], x["member_id"], x["time_ns"])
+                                                                        for x in recs}:
+            return "index"
+        if r["member_id"]:
+            return "index only, no record in this meta store: " + ("allows nothing" if key == "allowed_export"
+                                                                   else "still refuses")
+        if key != "allowed_export":
+            return "index only, no member or record: still refuses"
+        return ("index only, no member or record (pre-R2): a recorded decision outranks it" if recs else
+                "index only, no member or record (pre-R2): counts while no decision is recorded")
+
+    rows = [{**r, "recorded": where(r)} for r in ds.index.export_history(roots)] if ds.index is not None else []
     have = {(r["episode_id"], r["format"], r["action"], r["member_id"], r["time_ns"]) for r in rows}
     for eid in roots:
-        recs, bad = recorded_export_decisions(ds.meta, eid)
+        recs, bad = found[eid]
         for r in recs:
             action = "withdrawn" if r["key"] == EXPORT_WITHDRAWN else "allowed"
             if (eid, r["value"], action, r["member_id"], r["time_ns"]) in have:

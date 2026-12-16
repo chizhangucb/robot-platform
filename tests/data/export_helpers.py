@@ -1,6 +1,8 @@
 """Builders for the export and retention tests: a world with labelled episodes and a revision of them."""
 from __future__ import annotations
 
+from pathlib import Path
+
 from dataset_helpers import EpSpec, World
 
 ALL = ("lerobot", "gr00t", "rlds")
@@ -38,12 +40,14 @@ def grant_export(index, meta, episode_id: str, fmt: str) -> None:
 
 
 def admin_grant(index, episode_id: str, fmt: str, tmp_path, license: str | None = None):
-    """``add_label(..., "allowed_export", ...)`` by an Admin of the episode's workspace, in a member store of its own
-    under ``tmp_path`` (after deciding ``license`` there, when given): for an index that has no store, so that what
-    the grant is refused for, if anything, is the episode's rights and not who decides. Returns the store."""
+    """``add_label(..., "allowed_export", ...)`` by an Admin of the episode's workspace, in the member store of the
+    home that holds the index (``<home>/meta.db``, made when missing: a decision is recorded in the index's own home
+    store, R2 round 1), after deciding ``license`` there, when given: so that what the grant is refused for, if
+    anything, is the episode's rights and not who decides. Returns the store. ``tmp_path`` is unused, kept for the
+    callers."""
     from rplat.platform import Platform
 
-    meta = Platform.ephemeral(tmp_path / "admin-store").meta
+    meta = Platform.ephemeral(Path(index.root).resolve().parent).meta
     ws = index.episode(episode_id).workspace_id
     if license:
         index.add_label(episode_id, "license", license, member_id=admin_of(meta, ws), meta=meta)

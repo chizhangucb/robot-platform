@@ -448,13 +448,13 @@ def test_a_licence_label_with_no_store_or_no_workspace_record_is_refused(unknown
     with pytest.raises(ValueError, match="no workspace member store"):
         idx.add_label(e, "license", "mit", member_id=people.admin)
     other = rights_people(tmp_path / "elsewhere", "dora@example.com")  # a real admin, of another workspace
-    with pytest.raises(ValueError, match="no member store record"):
-        idx.add_label(e, "license", "mit", member_id=other.admin, meta=other.meta)  # another store
+    with pytest.raises(ValueError, match="is not the own store of home"):  # another home's store (R2 round 1)
+        idx.add_label(e, "license", "mit", member_id=other.admin, meta=other.meta)
     with pytest.raises(ValueError, match="is not a member"):
         idx.add_label(e, "license", "mit", member_id=other.admin, meta=people.meta)  # the right store
     from rplat.platform import Platform
 
-    with pytest.raises(ValueError, match="no member store record"):
+    with pytest.raises(ValueError, match="is not the own store of home"):
         idx.add_label(e, "license", "mit", member_id=people.admin, meta=Platform.ephemeral(tmp_path / "empty").meta)
 
 

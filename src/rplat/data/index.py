@@ -1380,6 +1380,52 @@ def export_withdrawal_problem(index: Any, meta: Any, episode_id: str, fmt: str, 
     return None
 
 
+def export_row_problem(index: Any, meta: Any, episode_id: str, fmt: str, read: Any = None) -> str | None:
+    """Why the index's grant rows for ``episode_id`` do not allow ``fmt`` (``unbacked_grant_problem``), or None. The
+    export asks it after the copies' own rights checks, so a copy refused for its rights is named for them first; the
+    rows and records are read as ``export_withdrawal_problem`` reads them (R2 round 1)."""
+    if read is not None:
+        rows = list(read.labels(episode_id))
+    else:
+        rows = [r for r in index.rows("label") if r["episode_id"] == episode_id] if index is not None else []
+    recs, bad = recorded_export_decisions(meta, episode_id)
+    return None if bad else unbacked_grant_problem(rows, recs, fmt)  # a bad record refuses by its own check
+
+
+def counted_export_rows(rows: Sequence[Mapping[str, Any]], recs: Sequence[Mapping[str, Any]],
+                        fmt: str) -> list[Mapping[str, Any]]:
+    """The export rows for ``fmt`` the export counts (R2 round 1): a row naming a member only when the meta store
+    holds its ``export_decided`` record (the same action, member and time); a row naming no member (a pre-R2 grant)
+    only while the store records no decision for the episode and format, so any recorded decision outranks it."""
+    mine = [r for r in recs if r["value"] == fmt]
+    backed = {(r["key"], r["member_id"], r["time_ns"]) for r in mine}
+    return [r for r in rows if r["value"] == fmt and r["key"] in ("allowed_export", EXPORT_WITHDRAWN) and (
+        (r.get("member_id") and (r["key"], r["member_id"], r["time_ns"]) in backed)
+        or (not r.get("member_id") and not mine))]
+
+
+def unbacked_grant_problem(rows: Sequence[Mapping[str, Any]], recs: Sequence[Mapping[str, Any]],
+                           fmt: str) -> str | None:
+    """Why the index's grant rows for ``fmt`` do not allow it, or None: the latest decision the export counts
+    (``counted_export_rows`` and the store's records) must be a grant. A grant row written past ``add_label`` (no
+    record behind it, a caller's own store holding it, or a pre-R2 row under a recorded decision) never makes the
+    export allowed, and never outranks a recorded withdrawal. With no grant row the rows decide nothing here."""
+    grants = [r for r in rows if r["key"] == "allowed_export" and r["value"] == fmt]
+    if not grants:
+        return None
+    counted = sorted([*counted_export_rows(rows, recs, fmt), *(r for r in recs if r["value"] == fmt)],
+                     key=lambda r: (r["time_ns"], r["key"] == EXPORT_WITHDRAWN))
+    if counted and counted[-1]["key"] == "allowed_export":
+        return None
+    loose = sorted({r.get("member_id") or "no member" for r in grants
+                    if not any(c is r for c in counted)})
+    head = (f"its {fmt} export was withdrawn by {counted[-1]['member_id']}, as the meta store records"
+            if counted else f"no recorded decision allows its {fmt} export")
+    return (f"{head}: the index's {fmt} grant row(s) by {', '.join(loose)} have no export_decided record in this meta "
+            "store behind them (written past rplat data allow-export, or recorded in another store), so they do not "
+            "count; a workspace admin grants with rplat data allow-export")
+
+
 class RightsRefused(ValueError):
     """A licence decision that cannot be recorded: not a clear licence, or not made by a member who may decide."""
 
@@ -1419,8 +1465,54 @@ def rights_decider(index_root: Path, workspace_id: str, member_id: str | None, m
     if not isinstance(member_id, str) or not member_id.strip():
         raise RightsRefused(f"member id {member_id!r} is blank: name a member, or none for the local owner of a plain "
                             "local home")
+    why = home_store_problem(index_root, meta)
+    if why:
+        raise RightsRefused(f"member {member_id} cannot decide for index {index_root} here: {why}; nothing was "
+                            "recorded")
     check_rights_decider(meta, workspace_id, member_id)
     return member_id, meta
+
+
+def home_store_problem(index_root: Path, meta: Any) -> str | None:
+    """Why ``meta`` is not the member store of the home that holds ``index_root``, or None (R2 round 1). A named
+    member's rights decision is checked against, and recorded in, the store of the home whose index gets the row,
+    bound as the local owner's is (``current_decider``): a caller's own store, seeded with copies of the real
+    records, never decides for another home's index. The home is the one that really holds the index (links
+    followed). Its store is its SQLite ``<home>/meta.db``, or the store its config names when the config is for this
+    home (a hosted Postgres one: the same URL and schema). Anything else, or what cannot be checked, is a problem."""
+    if meta is None:
+        return None  # no store: the member check refuses by name
+    try:
+        home = Path(index_root).resolve(strict=True).parent
+    except (OSError, RuntimeError) as e:
+        return f"index {index_root} cannot be resolved to a real path ({type(e).__name__})"
+    path = getattr(meta, "path", None)
+    if isinstance(path, str) and path != ":memory:":
+        try:
+            if Path(path).resolve(strict=True) == (home / "meta.db").resolve(strict=True):
+                return None
+        except (OSError, RuntimeError):
+            pass
+    from rplat.config import Config, ConfigError
+
+    try:
+        cfg = Config.load(create_home=False)
+    except ConfigError:
+        cfg = None
+    if cfg is not None and cfg.meta is not None and Path(cfg.home).resolve() == home:
+        conf = cfg.resolve(cfg.meta, "meta").config
+        if cfg.meta.adapter == "sqlite" and isinstance(path, str) and path != ":memory:":
+            want = Path(str(conf.get("path", ""))).expanduser()
+            if want.is_absolute() and Path(path).resolve() == want.resolve():
+                return None
+        if cfg.meta.adapter == "postgres" and type(meta).__name__ == "PostgresStore":
+            url = conf.get("url") or os.environ.get("RPLAT_PG_URL")
+            if url and getattr(meta, "url", None) == url and getattr(meta, "schema", None) == conf.get("schema"):
+                return None
+    where = path if isinstance(path, str) else type(meta).__name__
+    return (f"the member store given ({where}) is not the own store of home {home}, which holds this index "
+            f"({home / 'meta.db'}, or the store its config names): a rights decision is checked against and recorded "
+            "in the store of the home whose index it changes")
 
 
 def check_rights_decider(meta: Any, workspace_id: str, member_id: str | None) -> None:

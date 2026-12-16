@@ -18,8 +18,8 @@ import json
 
 import pytest
 from dataset_helpers import EpSpec, World
-from export_helpers import pattern_specs
-from test_b12_round4_local_owner import owners
+from export_helpers import admin_of, decide_license, grant_export, pattern_specs, side_door_grant
+from test_b12_round4_local_owner import owners, people  # noqa: F401  (people fixture)
 from test_chi1017_allow_export import _set_rights, captured, export_rows, home, run  # noqa: F401  (home fixture)
 from test_r3_rights_permission import world  # noqa: F401  (fixture)
 
@@ -421,3 +421,146 @@ def test_a_batch_withdrawal_that_clashes_on_a_later_episode_records_nothing(home
         world.index.decide_export(ids, "lerobot", allow=False, meta=world.platform.meta, time_ns=t)  # the owner
     assert _state(world.index, world.platform.meta) == before
     assert export_decision(world.ds, ids[0], "lerobot")["allowed"]
+
+
+# ---------------------------------------------------------------- round 1: rows count only with their record
+
+
+def _withdrawn(tmp_path, mode="decided"):
+    """A plain World episode with its licence decided (or, ``rawclaim``, only claimed by the raw file), granted and
+    then withdrawn by a real Admin of its own home store. Returns the world, episode and admin."""
+    w = World(tmp_path / "w")
+    (eid,) = w.add(pattern_specs(1), name="s0")
+    real = w.platform.meta
+    alice = admin_of(real, w.index.episode(eid).workspace_id)
+    if mode == "rawclaim":
+        _set_rights(w, eid, license="internal", restrictions=())
+    else:
+        decide_license(w.index, real, eid, "internal")
+    w.ds.refresh()
+    w.revise([{"step": "curate"}])
+    w.ds.refresh()
+    w.index.decide_export([eid], "lerobot", allow=True, member_id=alice, meta=real)
+    w.ds.refresh()
+    w.revise([{"step": "curate"}])  # the revision's copy carries the grant: only the withdrawal refuses now
+    w.index.decide_export([eid], "lerobot", allow=False, member_id=alice, meta=real)
+    w.ds.refresh()
+    assert not export_decision(w.ds, eid, "lerobot")["allowed"]
+    return w, eid, alice
+
+
+def test_a_row_with_no_member_or_record_never_outranks_a_recorded_withdrawal(tmp_path):
+    """Codex round 1: main exported again after an unchecked grant row landed over a recorded withdrawal."""
+    w, eid, _ = _withdrawn(tmp_path)
+    side_door_grant(w.index, eid, "lerobot")
+    w.ds.refresh()
+    d = export_decision(w.ds, eid, "lerobot")
+    assert not d["allowed"] and "do not count" in d["reason"] and "no member" in d["reason"], d
+
+
+def test_a_members_grant_row_with_no_record_allows_nothing(tmp_path):
+    w = World(tmp_path / "w")
+    (eid,) = w.add(pattern_specs(1), name="s0")
+    decide_license(w.index, w.platform.meta, eid, "internal")
+    w.ds.refresh()
+    side_door_grant(w.index, eid, "lerobot", member_id=admin_of(w.platform.meta, w.index.episode(eid).workspace_id))
+    w.revise([{"step": "curate"}])
+    w.ds.refresh()
+    d = export_decision(w.ds, eid, "lerobot")
+    assert not d["allowed"] and "no recorded decision allows its lerobot export" in d["reason"], d
+    grant_export(w.index, w.platform.meta, eid, "lerobot")  # the checked grant: recorded, so it counts
+    w.revise([{"step": "curate"}])
+    w.ds.refresh()
+    assert export_decision(w.ds, eid, "lerobot")["allowed"]
+
+
+def test_a_pre_r2_row_with_no_member_counts_while_no_decision_is_recorded(tmp_path):
+    """Chi's open call on old grants stays open: a grant row with no member and no record anywhere still allows."""
+    w = World(tmp_path / "w")
+    (eid,) = w.add(pattern_specs(1), name="s0")
+    decide_license(w.index, w.platform.meta, eid, "internal")
+    side_door_grant(w.index, eid, "lerobot")
+    w.ds.refresh()
+    w.revise([{"step": "curate"}])
+    w.ds.refresh()
+    assert export_decision(w.ds, eid, "lerobot")["allowed"]
+
+
+def _mallory(w, ws, store):
+    from rplat.schema import Member, Role, Workspace
+
+    mal = derived_id("mem", ws, "mallory")
+    if store.try_get(Workspace, ws) is None:
+        store.put(Workspace(id=ws, workspace_id=ws, name="x"))
+    store.put(Member(id=mal, workspace_id=ws, kind="person", display_name="mallory", login_subject="mallory"))
+    store.put(Role(id=derived_id("role", mal, "admin"), workspace_id=ws, member_id=mal, name="admin",
+                   granted_by=mal))
+    return mal
+
+
+@pytest.mark.parametrize("mode", ["decided", "rawclaim"])
+def test_a_store_of_ones_own_never_decides_for_another_homes_index(tmp_path, mode):
+    """Opus round 1 (foreign_meta.py): main checked the decider against whatever store the caller passed, so an
+    Admin of a store seeded with copies of the real records granted over the real Admin's withdrawal."""
+    from rplat.platform import Platform
+
+    w, eid, _ = _withdrawn(tmp_path, mode)
+    ws = w.index.episode(eid).workspace_id
+    foreign = Platform.ephemeral(tmp_path / "foreign").meta
+    for ev in w.platform.meta.find(Event):
+        foreign.put(ev)
+    mal = _mallory(w, ws, foreign)
+    before = _state(w.index, w.platform.meta)
+    for key, value in (("allowed_export", "lerobot"), ("license", "mit")):
+        with pytest.raises(RightsRefused, match="is not the own store of home"):
+            w.index.add_label(eid, key, value, member_id=mal, meta=foreign)
+    with pytest.raises(RightsRefused, match="is not the own store of home"):
+        w.index.decide_export([eid], "lerobot", allow=True, member_id=mal, meta=foreign)
+    assert _state(w.index, w.platform.meta) == before and not foreign.find(Event, type=EXPORT_DECIDED,
+                                                                             episode_id=eid)[2:]
+    # a row past every check, its record in the foreign store only: the export and the audit read the real store
+    rec = export_decision_event(ws, eid, "lerobot", True, mal, 9_000_000_000_000_000_000)
+    foreign.put(rec)
+    side_door_grant(w.index, eid, "lerobot", member_id=mal, time_ns=rec.data["time_ns"])
+    w.ds.refresh()
+    d = export_decision(w.ds, eid, "lerobot")
+    assert not d["allowed"] and f"withdrawn by {admin_of(w.platform.meta, ws)}" in d["reason"], d
+    rev = w.revise([{"step": "curate"}]).revision
+    w.ds.refresh()
+    assert not export_decision(w.ds, eid, "lerobot")["allowed"]
+    lines = "\n".join(render_exports(export_permissions(w.ds, rev)))
+    assert f"lerobot export allowed by {mal}" in lines and "no record in this meta store: allows nothing" in lines, \
+        lines
+
+
+def test_the_cli_refuses_an_index_of_another_home(home, tmp_path, people, monkeypatch):
+    """Opus round 1: ``--index`` pointed at another home's index while the signed-in Admin was checked against
+    this home's store; the row landed there with its record here."""
+    other = World(tmp_path / "other")
+    other.ws = people["ws"]
+    (eid,) = other.add(pattern_specs(1), name="s0")
+    monkeypatch.setenv("RPLAT_TOKEN", people["alice"])
+    before = (list(other.index.rows("label")), people["meta"].find(Event))
+    for args in (("license", eid, "mit"), ("allow-export", eid, "lerobot"),
+                 ("allow-export", "--withdraw", eid, "lerobot")):
+        code, out = run("data", *args, "--index", str(other.home / "index"))
+        assert code == 1 and "is not the own store of home" in out, (args, out)
+    assert (list(other.index.rows("label")), people["meta"].find(Event)) == before
+
+
+@pytest.mark.parametrize(("first", "then"), [("mit", "MIT"), ("MIT", "mit"), ("Apache-2.0", " apache-2.0 ")])
+def test_a_licence_decided_again_in_another_case_is_the_same_licence(tmp_path, first, then):
+    """CHI-1030 compares licences by case: main refused every copy after ``mit`` was decided again as ``MIT``."""
+    w = World(tmp_path / "w")
+    (eid,) = w.add(pattern_specs(1), name="s0")
+    decide_license(w.index, w.platform.meta, eid, first)
+    w.ds.refresh()
+    rev = w.revise([{"step": "curate"}]).revision
+    grant_export(w.index, w.platform.meta, eid, "lerobot")
+    w.revise([{"step": "curate"}])
+    decide_license(w.index, w.platform.meta, eid, then)
+    w.ds.refresh()
+    assert R.licence_problem(w.ds, eid) is None
+    d = export_decision(w.ds, eid, "lerobot")
+    assert d["allowed"], d
+    assert export_decision(w.ds, rev.episode_ids[0], "lerobot")["allowed"]
