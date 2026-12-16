@@ -197,6 +197,11 @@ class _State:
         self.stopped = 0  # the number a stop signal last came in under: nothing arms under it (``covered``)
         #: a ``watching`` scope is open: SIGTERM and SIGHUP at their default action stop like a Ctrl-C (``Terminated``)
         self.terminate = False
+        #: the ``Terminated`` a converted SIGTERM or SIGHUP raised, and whether Python dropped it ("Exception
+        #: ignored": its handler ran inside a ``__del__`` or a weakref callback, rplat's own hooks among them)
+        self.term_exc: BaseException | None = None
+        self.term_lost = False
+        self.unraisable: Callable[[Any], Any] = sys.unraisablehook  # the hook ``watching`` put back
 
 
 _st = _State()
@@ -364,7 +369,7 @@ def _handler(signum: int, frame: Any) -> None:
     if all(s != signum for s, _ in _st.came):
         prev = _st.old.get(signum, _default(signum))
         if prev == signal.SIG_DFL and _st.terminate and signum in _TERMINATE:
-            prev = _raise_terminated  # under ``watching``: the run ends like a Ctrl-C, never killed mid scope
+            prev = _converted  # under ``watching``: the run ends like a Ctrl-C, never killed mid scope
         _st.came.append((signum, prev))
     if _st.blocks or _st.busy or _st.draining or _entering(frame):
         return  # a held block, or this module's own bookkeeping: the effect runs once it is done
@@ -588,6 +593,10 @@ class watching:
             self._mine = self._term = _install(terminate=True)  # set before its handler goes in
             if not _st.terminate:  # under a held block's handler: from here on
                 _st.terminate = self._term = True
+            if self._term:
+                _st.term_exc, _st.term_lost = None, False
+                _st.unraisable = sys.unraisablehook
+                sys.unraisablehook = _unraisable
         finally:
             _st.busy = False
         return self  # a signal from here to the body waits (``_WAIT_IN``): it is drained by the next block or signal
@@ -602,9 +611,16 @@ class watching:
         finally:
             if self._term:
                 _st.terminate = False
+                if sys.unraisablehook is _unraisable:
+                    sys.unraisablehook = _st.unraisable
             _st.busy = False
         if not (_st.blocks or _st.draining) and (_st.later or _st.came):
             _drain()  # not from inside a drain (a follow-up that writes): that one picks them up
+        lost = _st.term_exc if self._term and _st.term_lost else None
+        if self._term:
+            _st.term_exc, _st.term_lost = None, False
+        if lost is not None and not isinstance(exc[1], Terminated):
+            raise Terminated(lost.signum)  # its handler ran inside a finalizer and Python dropped it: it ends the run
         return False
 
 
@@ -693,6 +709,21 @@ def exit_code(e: BaseException) -> int:
 
 def _raise_terminated(signum: int, frame: Any) -> None:
     raise Terminated(signum)
+
+
+def _converted(signum: int, frame: Any) -> None:
+    """A SIGTERM or SIGHUP at its default action under ``watching``: raised like a Ctrl-C, and kept, so the scope
+    can tell if Python dropped it (raised inside a finalizer) and raise it again at its end."""
+    _st.term_exc = e = Terminated(signum)
+    raise e
+
+
+def _unraisable(u: Any) -> None:
+    """``sys.unraisablehook`` while a ``watching`` scope is open: notes a dropped ``Terminated``, then reports as
+    the hook it replaced does."""
+    if u.exc_value is not None and u.exc_value is _st.term_exc:
+        _st.term_lost = True
+    _st.unraisable(u)
 
 
 @contextlib.contextmanager

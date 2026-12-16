@@ -234,3 +234,48 @@ def test_sigterm_while_the_scope_puts_its_handler_in_ends_the_run_like_a_ctrl_c(
     out = json.loads(r.stdout.strip().splitlines()[-1])
     assert out == {"ended": "Terminated", "exit_code": 128 + getattr(signal, sig), "shot": True, "latched": True,
                    "armed": False, "writes": 0}, out
+
+
+FINALIZER_SCRIPT = textwrap.dedent("""
+    import gc, json, os, signal, time
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_SETMASK, [])
+    from rplat import stop_signals
+    from rplat.safety.proof import fake_station
+
+    def busy(s):
+        t = time.perf_counter()
+        while time.perf_counter() - t < s:
+            pass
+
+    class F:
+        def __del__(self):  # the handler runs here: Python drops what a finalizer raises ("Exception ignored")
+            os.kill(os.getpid(), signal.SIGTERM)
+            busy(0.05)
+
+    robot, s0 = fake_station(2.0)
+    out = {"body_ran_on": False}
+    try:
+        with stop_signals.armed(s0, what="probe"):
+            F()
+            busy(0.2)
+            out["body_ran_on"] = True
+        out["ended"] = "returned"
+    except BaseException as e:
+        out["ended"] = type(e).__name__
+        out["exit_code"] = stop_signals.exit_code(e)
+    out.update(latched=s0.latched, armed=s0.armed)
+    print(json.dumps(out))
+""")
+
+
+def test_a_sigterm_dropped_inside_a_finalizer_still_ends_the_run_at_the_scope_end():
+    """Round 1: the converted SIGTERM raised inside a ``__del__`` (or rplat's own weakref hooks) was dropped by
+    Python, so the scope ended normally and the process lived on with rc 0 (main: killed, 143). The latch held;
+    now the scope's end raises ``Terminated`` again. Failed on 1744f71."""
+    r = subprocess.run([sys.executable, "-c", FINALIZER_SCRIPT], capture_output=True, text=True, timeout=60,
+                       cwd=Path(__file__).resolve().parents[2])
+    assert r.returncode == 0, (r.returncode, r.stderr[-2000:])
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert out == {"body_ran_on": True, "ended": "Terminated", "exit_code": 128 + signal.SIGTERM, "latched": True,
+                   "armed": False}, out

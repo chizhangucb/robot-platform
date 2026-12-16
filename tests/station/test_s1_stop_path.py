@@ -211,7 +211,8 @@ def test_episodes_starting_together_never_pass_the_frozen_bound_between_them(mon
     got, lock, all_in = [], threading.Lock(), threading.Event()
 
     def episode():
-        heap, why = loop_mod._FrozenHeap.make_room(timeout_s=0.5)
+        heap = loop_mod._FrozenHeap()
+        why = heap.make_room(timeout_s=0.5)
         with lock:
             got.append(why)
             if len(got) == n:
@@ -237,3 +238,28 @@ def test_episodes_starting_together_never_pass_the_frozen_bound_between_them(mon
     assert len(plain) <= bound, got  # one the bound already held, one after thawing it
     assert all("still ran after 0.5 s" in w for w in got if w is not None), got
     assert (loop_mod._FrozenHeap._users, loop_mod._FrozenHeap._admitted) == (0, 0)
+
+
+def test_an_interrupt_right_after_the_episode_is_counted_gives_its_place_back(tmp_path, monkeypatch):
+    """Round 1: an interrupt landing between ``make_room`` counting the episode and the ``try`` that gives the
+    place back left it counted for good; after 8 every episode waited 30 s with a wrong reason. Now the count and
+    its release are both inside the episode's scope and ``try``. Failed on 1744f71."""
+    monkeypatch.setattr(loop_mod._FrozenHeap, "_since_thaw", 0, raising=False)
+    monkeypatch.setattr(loop_mod._FrozenHeap, "_admitted", 0, raising=False)
+    real = loop_mod._FrozenHeap.make_room
+
+    def counted_then_interrupted(*a, **k):
+        real(*a, **k)
+        raise KeyboardInterrupt("landed right after the count")
+
+    monkeypatch.setattr(loop_mod._FrozenHeap, "make_room", counted_then_interrupted)
+    rig, box = round7._rig(tmp_path, "r"), {}
+    try:
+        for i in range(3):
+            round7._run(rig, box, f"r{i}")
+    finally:
+        monkeypatch.setattr(loop_mod._FrozenHeap, "make_room", real)
+        round7._close(rig)
+        gc.unfreeze()
+    assert {k: v for k, v in box.items() if not k.endswith("_msg")} == {f"r{i}": "KeyboardInterrupt" for i in range(3)}
+    assert (loop_mod._FrozenHeap._admitted, loop_mod._FrozenHeap._since_thaw, loop_mod._FrozenHeap._users) == (0, 0, 0)

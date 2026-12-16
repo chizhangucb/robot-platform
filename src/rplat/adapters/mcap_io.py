@@ -48,10 +48,12 @@ class RawMessage:
 
 @dataclass(frozen=True)
 class RawChunk:
-    """One chunk of an unsealed file (``RawFile.iter_chunks``): its messages, or none and why it cannot be used."""
+    """One chunk of an unsealed file (``RawFile.iter_chunks``): its messages on known channels and, when some had
+    no channel record, why they were left out and the log time span they cover."""
     index: int
     messages: tuple[RawMessage, ...]
     problem: str | None
+    gap: tuple[int, int] | None = None  # first and last log time of the messages left out
 
 
 class _Limited(io.RawIOBase):
@@ -261,10 +263,11 @@ class RawFile:
         return ch
 
     def iter_chunks(self) -> Iterator[RawChunk]:
-        """An unsealed file's messages chunk by chunk, in file order (for recovery). A chunk holding a message on a
-        channel with no channel record anywhere in the file comes back with no messages and ``problem`` naming it:
-        its messages cannot be told apart. A message outside any chunk comes as a chunk of its own. A chunk that does
-        not decode ends the read and sets ``torn``, as everywhere."""
+        """An unsealed file's messages chunk by chunk, in file order (for recovery). A message on a channel with no
+        channel record anywhere in the file is left out, and the chunk's ``problem`` names how many, on which
+        channels, over which log times (``gap``); every other message carries its own channel id and is kept. A
+        message outside any chunk comes as a chunk of its own. A chunk that does not decode ends the read and sets
+        ``torn``, as everywhere."""
         if self.sealed:
             raise ValueError(f"{self.path} is sealed: read it with iter_messages")
         n = 0
@@ -282,11 +285,15 @@ class RawFile:
             msgs = [m for m in inner if isinstance(m, Message)]
             if not msgs:
                 continue
-            unknown = sorted({m.channel_id for m in msgs if m.channel_id not in self.channels})
-            if unknown:
-                yield RawChunk(n, (), f"chunk {n} (first log time {msgs[0].log_time}, {len(msgs)} message(s)) has "
-                                      f"messages on channel(s) {unknown} with no channel record: skipped")
+            kept = tuple(RawMessage(self.channels[m.channel_id], m.log_time, m.publish_time, m.sequence, m.data)
+                         for m in msgs if m.channel_id in self.channels)
+            lost = [m for m in msgs if m.channel_id not in self.channels]
+            if lost:
+                first, last = min(m.log_time for m in lost), max(m.log_time for m in lost)
+                unknown = sorted({m.channel_id for m in lost})
+                yield RawChunk(n, kept, f"chunk {n}: {len(lost)} message(s) on channel(s) {unknown} with no channel "
+                                        f"record, log time {first} to {last}: skipped ({len(kept)} other(s) kept)",
+                               (first, last))
             else:
-                yield RawChunk(n, tuple(RawMessage(self.channels[m.channel_id], m.log_time, m.publish_time,
-                                                   m.sequence, m.data) for m in msgs), None)
+                yield RawChunk(n, kept, None)
             n += 1
