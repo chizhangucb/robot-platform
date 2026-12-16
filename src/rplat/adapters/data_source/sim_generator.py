@@ -20,17 +20,32 @@ ROLE = "follower"
 JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
 HZ = 50.0
 # the scripted path fits in about 500 ticks at 50 Hz (sim6.SCRIPTED_SPEED). 700 leaves time for the ball to
-# settle, so task_success can come back true. Generation uses a shorter prefix of the same policy.
+# settle, so task_success can come back true. GEN_STEPS is a short prefix of the same policy, for fast tests.
 GEN_STEPS = 40
 FULL_STEPS = 700
+#: a full episode, in seconds of control: the scripted path and the time the ball needs to settle. ``twin generate``
+#: runs this long by default, at whatever rate it stamps (``full_steps``)
+FULL_S = FULL_STEPS / HZ
 START_NS = 1_000_000_000_000
 # mean and std of commanded actions, radians. A 0.1 rad shift fails the mean; the same policy stays inside.
 MEAN_TOL_RAD = 0.05
 STD_TOL_RAD = 0.05
 
 
+# The rights every generated episode carries. One source: the generator's episodes and the session file both use
+# these.
+GEN_LICENSE = "internal"
+GEN_OWNER = "rplat"
+GEN_CONSENT = "sim-generated"
+
+
 class SimGenError(ValueError):
     """A generator setting or a rollout that cannot be used."""
+
+
+def full_steps(hz: float) -> int:
+    """Control steps of a full episode (``FULL_S``) at ``hz``."""
+    return max(1, round(FULL_S * _hz(hz)))
 
 
 def _whole(v: object, what: str, lo: int) -> int:
@@ -93,6 +108,7 @@ class RolledFrame:
     state: tuple[float, ...]
     commanded: tuple[float, ...]
     applied: tuple[float, ...]
+    velocity: tuple[float, ...] = ()  # the arm's joint velocities (rad/s), read from the model with the state
 
 
 @dataclass(frozen=True)
@@ -106,6 +122,8 @@ class Rolled:
     start: dict = field(default_factory=dict)
     scene_digest: str = ""  # the scene that ran: the one loaded and read back, with the start's tray written in
     loaded_scene_digest: str = ""  # the scene loaded and read back, before the start moved anything in it
+    # the facts the outcome was read from at the end, in one read (``rplat.station.collect.judge_sim6``)
+    end: dict = field(default_factory=dict)
 
 
 def provenance(twin_id: str, scene_digest: str, settings_digest: str) -> str:
@@ -475,6 +493,20 @@ def scene_with_start(robot: Any, start: dict, ref: str) -> Any:
     return scene
 
 
+def _joint_velocity(robot: Any) -> tuple[float, ...]:
+    """The arm's joint velocities as the model has them, one per joint, in joint order."""
+    dof = robot.model.jnt_dofadr[robot._jid]
+    return _finite(robot.data.qvel[dof], "joint velocity")
+
+
+def _judged(robot: Any) -> tuple[bool, dict]:
+    """The episode's outcome and the facts it was read from, the way a sim6 collect judges it."""
+    from rplat.station.collect import judge_sim6
+
+    ok, facts = judge_sim6(robot)
+    return bool(ok), {"outcome": "success" if ok else "failure", **facts}
+
+
 def _policy(hz: float):
     from rplat.adapters.policy.scripted import ScriptedPolicy
     from rplat.adapters.robot.sim6 import SCRIPTED_SPEED, SCRIPTED_WAYPOINTS
@@ -533,9 +565,10 @@ def iter_rollouts(seeds: Sequence[int], *, steps: int, hz: float = HZ, shift_joi
                 applied = _finite(step.applied, "applied action")
                 if len(commanded) != len(JOINTS) or len(applied) != len(JOINTS) or len(state) != len(JOINTS):
                     raise SimGenError(f"sim6 has {len(JOINTS)} joints")
-                frames.append(RolledFrame(clock.ns, state, commanded, applied))
+                frames.append(RolledFrame(clock.ns, state, commanded, applied, _joint_velocity(robot)))
             ball = _finite(robot.observe().extra["ball"][:3], "ball position")
-            yield Rolled(seed, tuple(frames), bool(robot.task_success()), ball, start, ran, ran)
+            ok, end = _judged(robot)
+            yield Rolled(seed, tuple(frames), ok, ball, start, ran, ran, end)
             if n + 1 < len(clean):
                 clock.advance(period * 4)  # a gap, so the next episode's samples do not run into this one
     finally:
@@ -727,11 +760,13 @@ def replay_actions(initial_condition: dict, actions: Sequence[Sequence[float]], 
             if len(commanded) != len(JOINTS):
                 raise SimGenError(f"an action has {len(commanded)} values, sim6 has {len(JOINTS)} joints")
             step = s0.command(commanded)
-            frames.append(RolledFrame(clock.ns, state, commanded, _finite(step.applied, "applied action")))
+            frames.append(RolledFrame(clock.ns, state, commanded, _finite(step.applied, "applied action"),
+                                      _joint_velocity(robot)))
         ball = _finite(robot.observe().extra["ball"][:3], "ball position")
         seed = initial_condition.get("seed")
+        ok, end = _judged(robot)
         return Rolled(seed if isinstance(seed, int) and not isinstance(seed, bool) else -1, tuple(frames),
-                      bool(robot.task_success()), ball, start, ran_with_start, ran)
+                      ok, ball, start, ran_with_start, ran, end)
     finally:
         try:
             s0.stop()
@@ -763,7 +798,7 @@ def _episode(rolled: Rolled, *, twin_id: str, settings_digest: str, task: str,
             control_source="scripted_skill",
             action=f.commanded))
     return SourceEpisode(source="generated", frames=tuple(frames), action_names=names, task=task,
-                         rights={"license": "internal", "origin": prov, "owner": "rplat", "consent": "sim-generated"})
+                         rights={"license": GEN_LICENSE, "origin": prov, "owner": GEN_OWNER, "consent": GEN_CONSENT})
 
 
 @register("data_source", "sim_generator")

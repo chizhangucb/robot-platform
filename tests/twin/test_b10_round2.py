@@ -11,7 +11,7 @@ from rplat.data.index import Index
 from rplat.data.session import SessionError, SessionMeta, SessionWriter, sha256_file
 from rplat.schema import new_id
 from rplat.twin.gates import TwinState
-from rplat.twin.generate import record_failure
+from rollout_sessions import record_failure
 from rplat.twin.reproduce import ReproduceRefused, actions_of, reproduce
 from rplat.twin.scene import scene_from_sim6
 

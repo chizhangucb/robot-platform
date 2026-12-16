@@ -89,6 +89,10 @@ class Fetched:
     skipped: tuple[str, ...]  # offered by the repo, not fetched (videos, code, anything else)
 
 
+#: an rplat export's manifest (``rplat.data.export.base.MANIFEST``)
+EXPORT_MANIFEST = "rplat_export.json"
+
+
 def _safe_target(root: Path, rel: str) -> Path:
     p = PurePosixPath(rel)
     if p.is_absolute() or ".." in p.parts or not FETCHABLE.match(rel):
@@ -410,13 +414,25 @@ class LeRobotImport(DataSource):
         self.license = clean_license(distinct[0]) if clear else None
 
     def _source(self, info: Mapping[str, Any], given: str | None, problems: list[str]) -> tuple[str, str]:
-        """real or sim, from what the dataset states or what the caller says. Never from a name."""
+        """real or sim, from what the dataset states or what the caller says. Never from a name. An rplat export
+        says where each episode came from (``info.json`` ``source``, and ``episode_source`` per episode in its
+        ``rplat_export.json``): one that is not the source asked for is refused, so generated episodes never come
+        back in as captured ones."""
         stated = info.get("source")
+        if stated in ("generated", "mixed"):
+            problems.append(f"info.json says source {stated!r}: expected 'real' or 'sim'. The dataset holds "
+                            "generated episodes (an rplat export), and generated data is never imported as real or sim")
+            return "real", "invalid"
         if stated is not None and stated not in ("real", "sim"):
             problems.append(f"info.json says source {stated!r}: expected 'real' or 'sim'")
             return "real", "invalid"
         if stated is not None and given is not None and stated != given:
             problems.append(f"info.json says source {stated!r} but source={given!r} was given")
+        exported = self._exported_sources(problems)
+        resolved = given if given is not None else stated
+        if resolved is not None and exported and exported != {resolved}:
+            problems.append(f"{EXPORT_MANIFEST} says its episodes are {', '.join(sorted(exported))}, not "
+                            f"{resolved!r}: an rplat export is imported only as the source it was exported as")
         if given is not None:
             return given, "stated by the importer"
         if stated is not None:
@@ -424,6 +440,29 @@ class LeRobotImport(DataSource):
         problems.append("the dataset does not say whether it is real or sim, and a name is not evidence: "
                         "pass source='real' or 'sim' (--source)")
         return "real", "unknown"
+
+    def _exported_sources(self, problems: list[str]) -> set[str]:
+        """The ``episode_source`` of every episode an rplat export's manifest lists; empty when there is no
+        manifest. A manifest that cannot be read, or an episode with no source in it, is a problem, never skipped."""
+        p = self.root / EXPORT_MANIFEST
+        if not (p.exists() or p.is_symlink()):
+            return set()
+        try:
+            body = json.loads(_read_once(self.root, EXPORT_MANIFEST))
+            episodes = body["episodes"]
+            found = {e["episode_source"] for e in episodes}
+        except ImportRefused as e:
+            problems += e.reasons
+            return set()
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            problems.append(f"{EXPORT_MANIFEST} cannot be read for its episode sources ({type(e).__name__}): an "
+                            "rplat export is imported only as the source it was exported as")
+            return set()
+        bad = sorted(str(x) for x in found if not isinstance(x, str) or not x.strip())
+        if bad or not found:
+            problems.append(f"{EXPORT_MANIFEST} names no source for some of its episodes")
+            return set()
+        return found
 
     def _units(self, info: Mapping[str, Any], feats: Mapping[str, Any], given: str | None,
                problems: list[str]) -> tuple[str, str]:

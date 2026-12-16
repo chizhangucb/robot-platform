@@ -800,7 +800,8 @@ def lineage(ds: Datasets, revision_id: str) -> dict[str, Any]:
 
     ``chain`` lists the revision first, then each parent: its derivation (operation, params, source digests) and
     whether those digests still match what is stored now. ``sessions`` lists every raw session behind the
-    revision's episodes with the raw file hash the index recorded."""
+    revision's episodes with the raw file hash the index recorded, and for a session that was made rather than
+    captured (``rplat twin generate``) the derivation that made it (``made_by``)."""
     chain = []
     cur: str | None = revision_id
     seen: set[str] = set()
@@ -835,11 +836,32 @@ def lineage(ds: Datasets, revision_id: str) -> dict[str, Any]:
         for e in chain_of(ds, eid):
             if e.derived_from is None:
                 s = ds.meta.try_get(Session, e.session_id) or ds.session(e.session_id)
-                sessions.setdefault(e.session_id, {"session_id": s.id, "raw_log_key": s.raw_log_key,
-                                                   "raw_sha256": s.raw_sha256, "sealed": s.sealed,
-                                                   "episodes": []})["episodes"].append(e.id)
+                if e.session_id not in sessions:
+                    sessions[e.session_id] = {"session_id": s.id, "raw_log_key": s.raw_log_key,
+                                              "raw_sha256": s.raw_sha256, "sealed": s.sealed, "episodes": [],
+                                              "made_by": made_by(ds, final.workspace_id, s.id)}
+                sessions[e.session_id]["episodes"].append(e.id)
     return {"revision_id": final.id, "name": final.name, "chain": chain, "sessions": list(sessions.values()),
             "exports": export_permissions(ds, final)}
+
+
+#: derivations whose output is a raw session (one made, not captured), shown with that session in lineage
+SESSION_OPERATIONS = ("twin_generate",)
+
+
+def made_by(ds: Datasets, workspace_id: str, session_id: str) -> list[dict[str, Any]]:
+    """The derivations that made raw session ``session_id`` (``SESSION_OPERATIONS``), each with its sources, the
+    generator's own record (twin, demos, settings) and whether the sources' digests still match."""
+    out = []
+    for d in ds.meta.find(Derivation, output_id=session_id):
+        if d.workspace_id != workspace_id or d.operation not in SESSION_OPERATIONS:
+            continue
+        p = d.model_dump(mode="json")["params"]
+        out.append({"id": d.id, "operation": d.operation, "source_ids": list(d.source_ids),
+                    "twin_id": p.get("twin_id"), "demo_revision": p.get("demo_revision"),
+                    "settings_digest": p.get("settings_digest"), "scene_digest": p.get("scene_digest"),
+                    "digests_ok": _digests_ok(ds, d), "rplat_version": d.rplat_version})
+    return out
 
 
 def export_permissions(ds: Datasets, rev: DatasetRevision) -> list[dict[str, Any]]:
@@ -905,5 +927,10 @@ def render_lineage(info: Mapping[str, Any]) -> str:
     for s in info["sessions"]:
         lines.append(f"  {s['session_id']}  {s['raw_log_key']}  sha256 {(s['raw_sha256'] or 'unknown')[:16]}  "
                      f"{len(s['episodes'])} episodes")
+        for d in s.get("made_by") or []:
+            ok = "" if d["digests_ok"] else "  SOURCE CHANGED"
+            lines.append(f"    made by {d['operation']}  derivation {d['id']}  twin {d['twin_id']}  demos "
+                         f"{d['demo_revision']}  from {', '.join(d['source_ids'][:4])}"
+                         + (f" and {len(d['source_ids']) - 4} more" if len(d["source_ids"]) > 4 else "") + ok)
     lines += render_exports(info.get("exports", []))
     return "\n".join(lines)
