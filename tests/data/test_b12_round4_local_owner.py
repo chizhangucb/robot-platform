@@ -72,13 +72,15 @@ def test_a_plain_local_home_decides_an_imported_licence_and_then_exports_and_tra
     d = export_decision(world.ds, ids[0], "lerobot")
     assert not d["allowed"] and LICENSE_UNKNOWN in d["reason"]
     world.index.add_label(ids[0], "license", "mit")  # no member, no store: the local owner (red on 10969c2)
-    world.index.add_label(ids[0], "allowed_export", "lerobot")
     world.ds.refresh()
     (owner,) = owners(world.platform.meta)
     row = world.index.license_row(ids[0])
     assert row["member_id"] == owner.id and license_row_recorded(world.platform.meta, LOCAL, row)
     assert owner.workspace_id == LOCAL and owner.display_name == "local owner"
     assert owner.login_subject.startswith("local:") and str(home) not in owner.login_subject
+    world.revise([{"step": "curate"}])  # the revision's copy now carries the licence: a grant is checked against it
+    world.index.add_label(ids[0], "allowed_export", "lerobot", meta=world.platform.meta)  # the local owner's (R2)
+    world.ds.refresh()
     rev = world.revise([{"step": "curate"}]).revision
     assert export_decision(world.ds, ids[0], "lerobot")["allowed"]  # the rights check passes (the fixture has no
     assert len(list(training_view(world.ds, rev).frames())) > 0      # applied action, so the live proof exports)
