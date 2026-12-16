@@ -16,9 +16,14 @@ PATH_KEYS = ("units", "joints", "speed", "waypoints")
 
 
 def _real(x: object) -> bool:
-    """A finite real number: an int or float (numpy's too), never a bool or a string, never NaN or infinite."""
-    return isinstance(x, numbers.Real) and not isinstance(x, bool) and type(x).__name__ != "bool_" \
-        and math.isfinite(float(x))
+    """A finite real number: an int or float (numpy's too), never a bool or a string, never NaN or infinite, never
+    an int too large to be a float."""
+    if not isinstance(x, numbers.Real) or isinstance(x, bool) or type(x).__name__ == "bool_":
+        return False
+    try:
+        return math.isfinite(float(x))
+    except (OverflowError, ValueError, TypeError):
+        return False
 
 
 def read_path(text: str) -> dict[str, Any]:

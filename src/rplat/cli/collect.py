@@ -135,6 +135,33 @@ def _leader_path(teleop: str, leader_path: Path | None, leader_scripted: bool) -
         raise typer.BadParameter(f"{leader_path}: {e}", param_hint="--leader-path") from None
 
 
+def _leader_for(leader: dict | None, wiring) -> dict | None:
+    """The sim leader's path checked against the arm the station config names, before the station is touched:
+    ``{}`` (``--leader-scripted``) becomes that arm's own scripted path, and a file's joints must be that arm's
+    joints by name. Refused (``ConfigError``) when the arm states no joints or no scripted path, or they differ."""
+    from rplat import slots
+    from rplat.config import ConfigError
+    from rplat.improve.round import device_kwargs
+
+    if leader is None:
+        return None
+    cls = slots.adapters("robot").get(getattr(wiring, "robot", None))
+    if leader == {}:
+        found = device_kwargs("sim_leader", wiring)
+        if found is None:
+            raise ConfigError(f"--leader-scripted: robot {getattr(wiring, 'robot', None)!r} states no scripted path; "
+                              "give --leader-path")
+        return found
+    joints = tuple(getattr(cls, "JOINTS", None) or ())
+    if not joints:
+        raise ConfigError(f"--leader-path: robot {getattr(wiring, 'robot', None)!r} states no joints to match the "
+                          "leader path's joints against; nothing was recorded")
+    if set(leader["joints"]) != set(joints):
+        raise ConfigError(f"--leader-path: the path names joints {list(leader['joints'])}, the arm's joints are "
+                          f"{list(joints)}; joints are matched by name only, nothing was recorded")
+    return leader
+
+
 def _collect(ctx, station, teleop, episodes, config, workspace, seed, episode_s, placement, grid, stall_s, sim_time,
              label, as_json, leader_path=None, leader_scripted=False) -> None:
     from rplat.config import Config, ConfigError
@@ -161,18 +188,11 @@ def _collect(ctx, station, teleop, episodes, config, workspace, seed, episode_s,
         require_allowed("robot", "sim6", cfg.allow_fakes)  # before anything is created or written
         require_allowed("teleop", teleop, cfg.allow_fakes)
         wiring = load_wiring(config)
+        leader = _leader_for(leader, wiring)  # still before anything is created or written
         platform = Platform(Config.load())
     except ConfigError as e:
         typer.echo(str(e), err=True)
         raise typer.Exit(2) from None
-    if leader == {}:  # --leader-scripted: the path of the arm this station config names
-        from rplat.improve.round import device_kwargs
-
-        leader = device_kwargs("sim_leader", wiring)
-        if leader is None:
-            typer.echo(f"--leader-scripted: robot {wiring.robot!r} states no scripted path; give --leader-path",
-                       err=True)
-            raise typer.Exit(2)
     keys = None
     if teleop == "keyboard":
         from rplat.adapters.teleop.keyboard import TerminalKeys

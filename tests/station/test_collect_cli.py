@@ -169,6 +169,29 @@ def test_a_leader_path_for_another_arms_joints_is_refused_before_any_session(tmp
     f = leader_file(tmp_path, joints=["j1", "j2", "j3", "j4", "j5", "j6"])
     r = run("--teleop", "sim_leader", "--leader-path", str(f), "-n", "1", "--episode-s", "1", "--sim-time")
     assert r.exit_code == 2 and "matched by name" in plain(r.output), r.output
+    home = tmp_path / "home"  # refused before the station is touched: no index, no store, no enrolment
+    assert sessions(tmp_path) == [] and not (home / "index").exists() and not (home / "meta.db").exists()
+    assert not (home / "work").exists() and not (home / "blobs").exists()
+
+
+def test_leader_scripted_on_an_arm_with_no_scripted_path_is_refused_before_the_station(tmp_path, monkeypatch):
+    from rplat.adapters.robot.sim6 import Sim6Arm
+
+    monkeypatch.setattr(Sim6Arm, "SCRIPTED_PATH", None)
+    r = run("--teleop", "sim_leader", "--leader-scripted", "-n", "1", "--episode-s", "1", "--sim-time")
+    assert r.exit_code == 2 and "states no scripted path" in plain(r.output), r.output
+    assert not (tmp_path / "home" / "index").exists() and not (tmp_path / "home" / "meta.db").exists()
+
+
+@pytest.mark.parametrize("where", ["speed", "waypoint"])
+def test_a_number_too_large_for_a_float_is_refused_by_name_not_a_crash(tmp_path, where):
+    from rplat.adapters.robot.sim6 import SCRIPTED_WAYPOINTS
+
+    huge = 10 ** 400
+    over = {"speed": huge} if where == "speed" else {"waypoints": [[*SCRIPTED_WAYPOINTS[0][:5], huge]]}
+    r = run("--teleop", "sim_leader", "--leader-path", str(leader_file(tmp_path, **over)), "-n", "1", "--sim-time")
+    assert r.exit_code == 2, r.output
+    assert ("speed must be" if where == "speed" else "waypoint 0 must be 6") in plain(r.output), r.output
     assert sessions(tmp_path) == []
 
 
@@ -181,6 +204,10 @@ def test_the_sim_leader_refuses_a_speed_or_waypoint_that_is_not_a_finite_number(
             SimLeader(waypoints=[(0.1,) * 5 + (bad,)])
     with pytest.raises(ValueError, match="tremor"):
         SimLeader(tremor=True)
+    with pytest.raises(ValueError, match="speed"):
+        SimLeader(waypoints=[(0.1,) * 6], speed=10 ** 400)
+    with pytest.raises(ValueError, match="waypoint"):
+        SimLeader(waypoints=[(0.1,) * 5 + (10 ** 400,)])
     assert SimLeader(waypoints=[(np.float32(0.1),) * 6], speed=np.float64(0.5)).speed == 0.5
 
 
