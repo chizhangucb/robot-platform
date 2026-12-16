@@ -31,6 +31,32 @@ def _station_for(platform: Any, workspace: str, origin: str, revision: str, role
     return station, save_snapshot(platform.meta, station, snap)
 
 
+def _import_task(meta: Any, workspace: str, origin: str, revision: str, texts: list[str]) -> Any:
+    """The task recorded for one imported dataset revision, made on first use (CHI-1006): imported episodes carry
+    no task of their own, so a revision recipe needs a task id to be written for them. One per workspace, origin and
+    revision, at an id derived from them, so a re-import finds the same one. Its name and instruction are the
+    dataset's own task text when it states exactly one; it states no success rule, and says so."""
+    from rplat.schema import Task
+    from rplat.schema.ids import derived_id
+
+    tid = derived_id("task", workspace, origin, revision)
+    found = meta.try_get(Task, tid)
+    if found is not None:
+        return found
+    one = sorted({t.strip() for t in texts if t and t.strip()})
+    text = one[0] if len(one) == 1 else ""
+    task = Task(id=tid, workspace_id=workspace, key=f"import.{tid.split('_', 1)[1]}",
+                name=text or f"imported from {origin}"[:200], instruction=text,
+                success_criteria="none stated: imported data, recorded outside rplat")
+    try:
+        return meta.put(task)
+    except ValueError:  # another import of the same dataset put it first
+        found = meta.try_get(Task, tid)
+        if found is None:
+            raise
+        return found
+
+
 def _already(idx: Any, origin: str, revision: str) -> list[str]:
     """Sessions already imported from this origin and revision."""
     from rplat.data.index import IMPORT_EVENT
@@ -131,10 +157,14 @@ def _import(ctx: Any, cfg: Any, root: Path, origin: str | None, rev: str | None,
                             joints=[j.strip() for j in joints.split(",")] if joints else None, skip_bad=skip_bad)
         prov = src.provenance()
         eps = list(src.episodes(limit))
+        rates = src.rates_hz(limit)  # each session's stated rate: recorded_hz of an rplat export, else fps (CHI-1025)
     except ImportRefused as e:
         raise _refuse("the dataset cannot be imported: " + "; ".join(e.reasons)) from None
     if not eps:
         raise _refuse("no episodes to import")
+    if group == "dataset" and len(set(rates)) > 1:
+        raise _refuse(f"the episodes were recorded at {sorted(set(rates))} Hz (recorded_hz), and one session states "
+                      "one rate: import with --group episode")
     try:
         validate_episodes(eps)  # everything is checked before a station, a snapshot or a byte is written
     except SinkRefused as e:
@@ -152,7 +182,9 @@ def _import(ctx: Any, cfg: Any, root: Path, origin: str | None, rev: str | None,
     except ValueError as e:
         raise _refuse(str(e)) from None
     ws = workspace or LOCAL_WORKSPACE_ID
-    station, snap = _station_for(platform, ws, src.origin, src.revision, role, src.joints, src.fps, prov["units"])
+    one = sorted(set(rates))
+    station, snap = _station_for(platform, ws, src.origin, src.revision, role, src.joints,
+                                 one[0] if len(one) == 1 else src.fps, prov["units"])
     target = Target(workspace_id=ws, station_id=station.id, snapshot_id=snap.id, snapshot_digest=snap.digest,
                     raw_dir=raw_dir or cfg.home / "sessions")
     swept: list[str] = []
@@ -160,7 +192,8 @@ def _import(ctx: Any, cfg: Any, root: Path, origin: str | None, rev: str | None,
     t0 = time.perf_counter()
     try:
         results = import_sessions(eps, target, prov, idx, nominal_hz=src.fps, group=group, meta=platform.meta,
-                                  report=swept, exclusive=once, outcome=outcome)  # one index switch, or nothing
+                                  report=swept, exclusive=once, outcome=outcome,
+                                  episode_hz=rates)  # one index switch, or nothing
     except (KeyboardInterrupt, Exception) as e:  # noqa: BLE001 - say why, and whether this import is in
         stopped = isinstance(e, KeyboardInterrupt)
         why = str(e) if isinstance(e, (SinkRefused, ValueError)) else f"{type(e).__name__}: {e}"
@@ -181,6 +214,12 @@ def _import(ctx: Any, cfg: Any, root: Path, origin: str | None, rev: str | None,
             raise typer.Exit(130) from None
         raise _refuse(f"nothing was imported: {why}") from None
     took = time.perf_counter() - t0
+    try:
+        task = _import_task(platform.meta, ws, src.origin, src.revision, [e.task for e in eps])
+    except Exception as e:  # noqa: BLE001 - the import is in; say that the task is not, and why
+        typer.echo(f"imported and committed ({len(results)} sessions), but its task could not be recorded "
+                   f"({type(e).__name__}: {e}); a revision recipe needs a task id for these episodes", err=True)
+        raise typer.Exit(1) from None
     written = [r.written for r in results]
     data_s = sum(w.data_seconds for w in written)
     failed = [r for r in results if not r.gate_passed]
@@ -188,7 +227,8 @@ def _import(ctx: Any, cfg: Any, root: Path, origin: str | None, rev: str | None,
            "license_source": src.license_source, "license_stated": prov["license_stated"],
            "units": prov["units"], "units_basis": prov["units_basis"],
            "source": prov["source"], "source_basis": prov["source_basis"], "warnings": prov["warnings"],
-           "license_conflict": prov["license_conflict"], "swept": swept,
+           "license_conflict": prov["license_conflict"], "swept": swept, "task_id": task.id, "task": task.name,
+           "fps": src.fps, "rates_hz": sorted(set(rates)), "frame_times": prov["frame_times"],
            "imported_at_ns": written and _imported_at(written[0].path),
            "episodes_imported": sum(len(w.episode_ids) for w in written),
            "episodes_refused": prov["refused_episodes"], "not_imported": prov["not_imported"]["video_or_image_features"],
@@ -223,6 +263,13 @@ def _render(d: dict, fetched: Any) -> str:
                              "licence UNKNOWN, recorded as such: no export is allowed until a workspace admin labels "
                              "the licence and then an export (ADR 0016)")]
     lines.append(f"  source {d['source']} ({d['source_basis']})")
+    if d["rates_hz"] == [d["fps"]] and d["frame_times"] == "timestamp":
+        lines.append(f"  rate {d['fps']:g} Hz (meta/info.json fps, stated as is by each session)")
+    else:  # an rplat export that states each episode's recorded rate (CHI-1025)
+        lines.append(f"  rate {', '.join(f'{x:g}' for x in d['rates_hz'])} Hz: each session states its episode's "
+                     f"recorded_hz with its capture times ({d['frame_times']}); exported at {d['fps']:g} fps")
+    lines.append(f"  task {d['task_id']} ({d['task']}): the episodes have no task of their own; a revision recipe "
+                 "with this task id picks them")
     lines.append(f"  units {d['units']} ({d['units_basis']})")
     for w in d["warnings"]:
         lines.append(f"  WARNING: {w}")

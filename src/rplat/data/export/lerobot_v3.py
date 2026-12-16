@@ -4,7 +4,8 @@ Layout (research note 01, ADR 0008): ``meta/info.json``, ``meta/stats.json``, ``
 style frame indexed by the task string), ``meta/episodes/chunk-000/file-000.parquet`` (episode boundaries and where
 each episode's rows are), ``data/chunk-XXX/file-XXX.parquet`` (many episodes per file, one row group each).
 
-Features: ``action`` (the APPLIED action, arms concatenated), ``observation.state``, the bool ``intervention``
+Features: ``action`` (the APPLIED action, arms concatenated, or for a LeRobot import the commanded one as a stated
+stand-in: ``info.json`` ``action_source`` says which, CHI-1006), ``observation.state``, the bool ``intervention``
 (true on takeover frames only; shape ``(1,)`` for one arm, ``(arms,)`` with the arm roles as names for several),
 ``control_source`` (its own string field, same shape) and LeRobot's own ``timestamp``, ``frame_index``,
 ``episode_index``, ``index``, ``task_index``. ``timestamp`` is ``frame_index / fps`` as LeRobot defines it, which
@@ -14,9 +15,11 @@ side table ``meta/rplat_frames.parquet`` keyed by episode, frame and arm, so sto
 no camera features: the training view carries no images.
 
 Where each episode came from travels with the data, not only in ``rplat_export.json``: the episodes table has
-``rplat_episode_id``, ``episode_source`` (real, sim or generated) and ``provenance`` per episode, and
-``info.json`` states ``source``: the one source of every episode, or ``mixed``. An importer that reads
-``source`` (``rplat import lerobot``) cannot take generated episodes back in as captured ones.
+``rplat_episode_id``, ``episode_source`` (real, sim or generated), ``provenance``, ``action_source`` and
+``recorded_hz`` (the rate the episode states) per episode, and ``info.json`` states ``source``: the one source of
+every episode, or ``mixed``, ``action_source`` and ``recorded_rates_hz`` (every stated rate; only ``fps`` unless
+``--fps`` took a near rate, CHI-1025). An importer that reads ``source`` (``rplat import lerobot``) cannot take
+generated episodes back in as captured ones.
 
 Loading it needs the optional ``lerobot`` extra, and that import lives in tests, never here.
 """
@@ -153,7 +156,9 @@ def write(d: ExportData, out: Path, *, sources: dict[str, tuple[str, str]]) -> d
             "meta/episodes/chunk_index", "meta/episodes/file_index")},
         "rplat_episode_id": pa.array([e.episode_id for e in d.episodes], pa.string()),
         "episode_source": pa.array([sources[e.episode_id][0] for e in d.episodes], pa.string()),
-        "provenance": pa.array([sources[e.episode_id][1] for e in d.episodes], pa.string())})
+        "provenance": pa.array([sources[e.episode_id][1] for e in d.episodes], pa.string()),
+        "action_source": pa.array([e.action_source for e in d.episodes], pa.string()),
+        "recorded_hz": pa.array([e.stated_hz for e in d.episodes], pa.float64())})
     ep_path = out / EPISODES_PATH.format(chunk_index=0, file_index=0)
     ep_path.parent.mkdir(parents=True, exist_ok=True)
     pq.write_table(ep_table, ep_path)
@@ -172,7 +177,8 @@ def write(d: ExportData, out: Path, *, sources: dict[str, tuple[str, str]]) -> d
             "total_frames": frame_no, "total_tasks": len(tasks), "chunks_size": CHUNK_SIZE,
             "data_files_size_in_mb": DATA_FILE_MB, "video_files_size_in_mb": VIDEO_FILE_MB, "fps": d.fps,
             "splits": {"train": f"0:{len(d.episodes)}"}, "data_path": DATA_PATH, "video_path": None,
-            "features": _features(d), "source": _dataset_source(d, sources)}
+            "features": _features(d), "source": _dataset_source(d, sources), "action_source": d.action_source,
+            "recorded_rates_hz": d.recorded_rates}
     (out / "meta" / "info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
     return {"codebase_version": CODEBASE_VERSION, "data_files": file_no + 1, "side_table": FRAMES_TABLE,
             "source_episodes": len(d.source_episodes), "split_at_gaps": len(d.gaps)}
