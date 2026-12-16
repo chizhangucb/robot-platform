@@ -47,7 +47,9 @@ from rplat.data.session import (
     episode_spans,
     recover_unsealed,
     recovered_path,
-    sha256_file,
+    FileState,
+    check_unchanged,
+    sha256_and_state,
     episode_of,
 )
 from rplat.schema import (
@@ -319,6 +321,7 @@ class Built:
     events: list[Event]
     recovery: Recovery | None = None
     generate_run: str | None = None  # the run id a ``twin generate`` marker inside the file names
+    read_as: FileState | None = None  # the state of the file whose bytes were hashed and parsed (``_prepare``)
 
 
 def build_records(reader: SessionReader, *, raw_log_key: str | None = None, raw_sha256: str | None = None,
@@ -646,7 +649,7 @@ class Index:
         from rplat.data.generate_journal import MARKER
 
         key = raw_log_key or f"sessions/{raw_path.name}"
-        digest = sha256_file(raw_path)
+        digest, state = sha256_and_state(raw_path)  # one handle; the parse below is checked to be of these bytes
         reader = SessionReader(raw_path)
         mark = reader.metadata_record(MARKER)
         run = mark.get("run_id") if mark else None
@@ -659,6 +662,8 @@ class Index:
             built = build_records(SessionReader(recovery.path), raw_log_key=key, raw_sha256=digest, original=reader,
                                   recovery=recovery, recovered_log_key=f"sessions/{recovered_path(raw_path).name}")
         built.generate_run = run
+        check_unchanged(raw_path, state)
+        built.read_as = state
         return built
 
     @staticmethod
@@ -768,12 +773,20 @@ class Index:
                 if lost:
                     raise RebuildError({}, missing={sid: self.incomplete_imports.get(sid)
                                                     or "no raw file in the folder gives it" for sid in sorted(lost)})
+            flags = self._gate_imports(builts, paths)  # gated before the sweep, so a refusal below changes nothing
+            moved: dict[str, str] = {}
+            for b in builts:  # what is switched in and gated was parsed from the very bytes hashed: still there
+                try:
+                    check_unchanged(paths[b.session.id], b.read_as)
+                except SessionError as e:
+                    moved[paths[b.session.id].name] = str(e)
+            if moved:
+                raise RebuildError(moved)
             # before the switch, against the index as it is: a published import whose journal lags is rolled forward
             # while this generation still lists it, and only what is proven never published is deleted. A Ctrl-C
             # waits for the sweep (``ctrl_c_held`` inside it), then is raised.
             self.swept = []
             sweep(raw, self, extra_files=leftovers, lines=self.swept)
-            flags = self._gate_imports(builts, paths)
             if meta is not None:
                 for b in builts:
                     if b.recovery is not None:
@@ -823,9 +836,10 @@ class Index:
                 continue
             try:
                 want = json.loads(r["record_json"]).get("raw_sha256")
+                digest, st = sha256_and_state(p)
                 reader = SessionReader(p)
                 got, sealed = reader.meta.session_id, reader.sealed
-                digest = sha256_file(p)
+                check_unchanged(p, st)
             except Exception as e:  # noqa: BLE001 - whatever is wrong with it, it is not the file indexed
                 bad[p.name] = f"session {sid} is indexed from it, and it cannot be read ({type(e).__name__}: {e})"
                 continue

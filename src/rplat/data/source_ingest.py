@@ -59,7 +59,7 @@ from rplat.data.import_journal import (
     write_journal,
 )
 from rplat.data.index import IMPORT_EVENT
-from rplat.data.session import SessionMeta, SessionWriter
+from rplat.data.session import SessionError, SessionMeta, SessionWriter, file_state
 from rplat.schema import new_id
 from rplat.schema.vocab import CONTROL_SOURCES, EPISODE_SOURCES, SESSION_MODES
 from rplat.slots import SourceEpisode
@@ -429,9 +429,14 @@ def index_and_gate_all(written: Sequence[Written], index: Any, *, meta: Any = No
     try:
         with index._locked():  # each line goes in the report as soon as it is done, even if a later step raises
             sweep(raw, index, skip=frozenset({import_id}), lines=report if report is not None else [])
+        gated = [file_state(w.path) for w in written]  # the file gated must be the very file hashed and parsed
         reports = [gate_session(w.path) for w in written]
         invalid = [e for w, r in zip(written, reports) for e in w.episode_ids if r.failed_for(e)]
         builts = [index._prepare(w.path) for w in written]
+        for w, st, b in zip(written, gated, builts):
+            if b.read_as != st:
+                raise SessionError(f"{w.path.name} changed while it was read (another file took its name, or it was "
+                                   "written) between its gate and its index read: not imported")
         sha = {b.session.id: b.session.raw_sha256 for b in builts}
 
         def still_mine() -> None:  # what is switched in is what was gated, byte for byte
