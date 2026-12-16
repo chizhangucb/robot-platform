@@ -69,11 +69,30 @@ def _decide_fixed(pairs: stats.Pairs, lo: float, hi: float) -> str:
     return "no_difference"
 
 
+def _check_judge(plan: TrialPlan, trials: Sequence[Trial], judge) -> None:
+    """A judge's verdicts count only once validated (C09): refuse the result when the standing says it does not
+    count, is for another judge, or did not check every judged trial's session."""
+    if plan.judge_id is None:
+        raise ResultError(f"a judge standing for {judge.judge_id} was given, but plan {plan.id} names no judge")
+    if judge.judge_id != plan.judge_id:
+        raise ResultError(f"the judge standing is for {judge.judge_id}, the plan's judge is {plan.judge_id}")
+    if not judge.counts:
+        raise ResultError(f"judge {plan.judge_id} does not count: {judge.reason}")
+    unchecked = sorted(t.index for t in trials if t.success is not None and t.id not in judge.trial_ids)
+    if unchecked:
+        raise ResultError(f"judged trials {unchecked[:5]} were not checked against judge {plan.judge_id}'s "
+                          "validation sessions")
+
+
 def compare(plan: TrialPlan, trials: Sequence[Trial], baseline_id: str, candidate_id: str, *,
             twin_id: str | None = None, discordance: float = sequential.DEFAULT_DISCORDANCE,
-            beta: float = sequential.DEFAULT_BETA) -> CompareResult:
+            beta: float = sequential.DEFAULT_BETA, judge=None) -> CompareResult:
     """The candidate minus the baseline over every complete, clean pair. Raises ``ValueError`` (a bad spec) or
     ``ResultError`` (results that break it).
+
+    ``judge`` is the plan's judge's standing (``rplat.eval.judge_validation.standing``). Given, a judge that does not
+    count (not validated, or validated on a session these trials ran in) is refused. ``rplat eval compare`` always
+    passes it for a plan that names a judge.
 
     ``discordance`` is the share of pairs the sequential test assumes differ between the two contenders; it turns
     ``plan.min_effect`` into the win share the test looks for. A ``no_difference`` from the sequential test means
@@ -85,6 +104,8 @@ def compare(plan: TrialPlan, trials: Sequence[Trial], baseline_id: str, candidat
     planned = _plan.check_spec(plan, baseline_id, candidate_id)
     _plan.check_settings(alpha=plan.alpha, min_effect=plan.min_effect, beta=beta, discordance=discordance)
     by_index = _check_results(plan, trials)
+    if judge is not None:
+        _check_judge(plan, trials, judge)
     level = 1 - plan.alpha
 
     ordered: list[tuple[bool, bool]] = []
@@ -177,7 +198,7 @@ def settings_of(meta, comparison_id: str) -> dict:
 
 def validate_comparison(comparison: Comparison, plan: TrialPlan, trials: Sequence[Trial] | None = None, *,
                         tol: float = 1e-9, discordance: float = sequential.DEFAULT_DISCORDANCE,
-                        beta: float = sequential.DEFAULT_BETA) -> None:
+                        beta: float = sequential.DEFAULT_BETA, judge=None) -> None:
     """Refuse a comparison that does not fit its plan: wrong plan, the same id on both sides, a side the plan does
     not run. With ``trials``, also recompute it and refuse numbers that differ. Recomputing needs the settings the
     comparison was made with: pass what ``settings_of`` gives (or what you passed to ``compare``)."""
@@ -189,7 +210,7 @@ def validate_comparison(comparison: Comparison, plan: TrialPlan, trials: Sequenc
     if trials is None:
         return
     again = compare(plan, trials, comparison.baseline_id, comparison.candidate_id, twin_id=comparison.twin_id,
-                    discordance=discordance, beta=beta).comparison
+                    discordance=discordance, beta=beta, judge=judge).comparison
     for name in ("n_baseline", "n_candidate", "decision", "exploratory", "excluded_trial_ids"):
         if getattr(again, name) != getattr(comparison, name):
             raise ResultError(f"comparison {comparison.id}: {name} is {getattr(comparison, name)!r}, "

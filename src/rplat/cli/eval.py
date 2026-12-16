@@ -26,14 +26,21 @@ def register(app: typer.Typer) -> None:
         from rplat.eval.compare import ResultError, compare, save_comparison
         from rplat.schema import Trial, TrialPlan
 
-        meta = _platform().meta
+        platform = _platform()
+        meta = platform.meta
         try:
             tp = meta.get(TrialPlan, plan)
         except KeyError:
             raise typer.BadParameter(f"no trial plan {plan}", param_hint="--plan") from None
         trials = meta.find(Trial, plan_id=plan)
+        judge = None
+        if tp.judge_id is not None:  # a named judge counts only once validated, apart from these trials' sessions
+            from rplat.data.index import Index
+            from rplat.eval.judge_validation import standing
+
+            judge = standing(meta, Index(platform.home / "index"), tp.judge_id, trials)
         try:
-            r = compare(tp, trials, baseline, candidate, discordance=discordance, beta=beta)
+            r = compare(tp, trials, baseline, candidate, discordance=discordance, beta=beta, judge=judge)
         except ResultError as e:
             typer.echo(f"refused: results break the plan: {e}", err=True)
             raise typer.Exit(1) from None
@@ -60,7 +67,10 @@ def register(app: typer.Typer) -> None:
                 "n01": r.pairs.n01, "n00": r.pairs.n00}, "pairs_planned": r.pairs_planned,
                 "pairs_pending": r.pairs_pending, "pairs_excluded": r.pairs_excluded,
                 "settings": r.settings, "difference": r.pairs.diff,
-                "exploratory_reasons": list(r.exploratory_reasons), "by_coverage": r.by_coverage, "saved": save}
+                "exploratory_reasons": list(r.exploratory_reasons), "by_coverage": r.by_coverage, "saved": save,
+                "judge": judge.to_dict() if judge is not None else None}
+        if judge is not None:
+            lines.append(f"  judge {judge.judge_id}: {judge.reason}")
         emit(data, wants_json(ctx, as_json), "\n".join(lines))
 
     app.add_typer(grp, name="eval")
