@@ -272,3 +272,27 @@ def test_match_names_every_difference(home):
                  else d for d in t.devices)
     assert any("asset files" in d for d in match(Template(workspace_id=WS, name="p", devices=pins,
                                                           safety_profile=dict(t.safety_profile)), s))
+
+
+def test_a_fleet_id_held_by_a_changed_record_is_refused_never_reused(home):
+    p = platform(home)
+    t = make_template(p)
+    done = create_fleet(p, workspace_id=WS, template=t, n=2, sites=["s1"], allow_fakes=True)
+    a, b = done.stations
+    p.meta.update(Station, a.id, template_id=None)  # no longer from the template
+    with pytest.raises(FleetRefused, match="t-01.*no longer from template"):
+        create_fleet(p, workspace_id=WS, template=t, n=2, sites=["s1"], allow_fakes=True)
+    p.meta.update(Station, a.id, template_id=t.id, name="renamed")  # its id now holds another name
+    with pytest.raises(FleetRefused, match="stored under the name 'renamed'"):
+        create_fleet(p, workspace_id=WS, template=t, n=2, sites=["s1"], allow_fakes=True)
+
+
+def test_a_site_id_held_under_another_name_is_refused(home):
+    from rplat.schema import derived_id
+
+    p = platform(home)
+    m = scoped(p.meta, WS)
+    m.put(Site(id=derived_id("site", WS, "s1"), workspace_id=WS, name="other"))
+    with pytest.raises(FleetRefused, match="stored under the name 'other'"):
+        fsite.ensure_sites(m, WS, ["s1"])
+    assert [s.name for s in m.find(Site)] == ["other"]

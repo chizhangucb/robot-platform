@@ -288,8 +288,14 @@ def create_fleet(platform: Any, *, workspace_id: str, template: Template, n: int
             for s in meta.find(Station, name=nm):
                 if s.id != want.id:
                     clash.append(f"station {nm!r} already exists ({s.id}) and was not made from this template")
-                elif s.site_id != want.site_id:
-                    clash.append(f"station {nm!r} already exists at another site ({s.site_id})")
+            held = meta.try_get(Station, want.id)  # what holds this fleet station's id, by any name
+            if held is not None:
+                if held.name != nm:
+                    clash.append(f"station {want.id} of {nm!r} is stored under the name {held.name!r}")
+                elif held.template_id != template.id:
+                    clash.append(f"station {nm!r} ({want.id}) is no longer from template {template.name}")
+                elif held.site_id != want.site_id:
+                    clash.append(f"station {nm!r} already exists at another site ({held.site_id})")
             planned.append(want)
         if clash:
             raise FleetRefused(clash)
@@ -303,15 +309,16 @@ def create_fleet(platform: Any, *, workspace_id: str, template: Template, n: int
             stations.append(old)
         # enrolled under the lock too: a second create of the same fleet waits, then finds them enrolled
         stations = [_enroll(platform, meta, s, wirings[s.name], allow_fakes) for s in stations]
-    problems = [f"{s.name}: {d}" for s in stations
-                for d in match(template, meta.try_get(StationSnapshot, s.current_snapshot_id))]
-    if problems:
-        raise FleetRefused(problems)
-    ids = [s.id for s in stations]
-    ev = Event(id=derived_id("ev", workspace_id, template.id, FLEET_EVENT, *ids), workspace_id=workspace_id,
-               type=FLEET_EVENT, data={"template_id": template.id, "station_ids": ids,
-                                       "site_ids": [s.id for s in site_recs], "names": [s.name for s in stations]})
-    ev = _insert(meta, ev)
+        # the check and the record under one lock; a later change of a snapshot is for `fleet run` to catch
+        problems = [f"{s.name}: {d}" for s in stations
+                    for d in match(template, meta.try_get(StationSnapshot, s.current_snapshot_id))]
+        if problems:
+            raise FleetRefused(problems)
+        ids = [s.id for s in stations]
+        ev = Event(id=derived_id("ev", workspace_id, template.id, FLEET_EVENT, *ids), workspace_id=workspace_id,
+                   type=FLEET_EVENT, data={"template_id": template.id, "station_ids": ids,
+                                           "site_ids": [s.id for s in site_recs], "names": [s.name for s in stations]})
+        ev = _insert(meta, ev)
     return FleetCreated(template, site_recs, stations, ev, made)
 
 

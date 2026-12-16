@@ -42,7 +42,11 @@ def site_ids(meta: Any, workspace_id: str, names: Sequence[str]) -> list[str]:
         found = [s for s in meta.find(Site, name=name) if s.workspace_id == workspace_id]
         if len(found) > 1:
             bad.append(f"{len(found)} sites are named {name!r} in workspace {workspace_id}")
-        out.append(found[0].id if found else derived_id("site", workspace_id, name))
+        sid = found[0].id if found else derived_id("site", workspace_id, name)
+        held = meta.try_get(Site, sid)
+        if not found and held is not None:
+            bad.append(f"site {sid} that {name!r} would be is stored under the name {held.name!r}")
+        out.append(sid)
     if bad:
         raise FleetRefused(bad)
     return out
