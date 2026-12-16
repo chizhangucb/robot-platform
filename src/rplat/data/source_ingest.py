@@ -33,12 +33,9 @@ from __future__ import annotations
 import math
 import os
 import shutil
-import signal
-import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -49,12 +46,13 @@ from rplat.data.import_journal import (
     COMMITTED,
     PENDING,
     STAGING,
-    UNREADABLE,
     Identity,
     ImportLock,
     Journal,
     _drop_journal,
+    ctrl_c_held as ctrl_c_held,  # here too: the import's cleanup is what it was written for (CHI-994)
     file_identity,
+    held_files,
     remove_own,
     sweep,
     now_ns as journal_now_ns,
@@ -277,55 +275,38 @@ def write_sessions(episodes: Iterable[SourceEpisode], target: Target, provenance
 
 
 def _drop(raw: Path, import_id: str, lock: ImportLock, files: Mapping[str, str],
-          moved: Mapping[str, Identity]) -> None:
+          moved: Mapping[str, Identity], report: list[str] | None = None) -> None:
     """Remove an import this process holds and has not committed: its files, staging folder, journal and lock.
     Never a file a published index row references (it is not published: nothing of it is switched in yet), and never
     a file this import did not write that sits at one of its names (CHI-1013): a file it moved into the raw folder is
-    known by its identity, one whose move a stop cut short by its own content (``remove_own``)."""
+    known by its identity, one whose move a stop cut short by its own content (``remove_own``). A file it kept is
+    named in ``report``; while anything it touched is not decided (unreadable, left aside), its journal stays and
+    the next sweep decides it."""
     with ctrl_c_held():
-        _drop_held(raw, import_id, lock, files, moved)
+        _drop_held(raw, import_id, lock, files, moved, report if report is not None else [])
 
 
 def _drop_held(raw: Path, import_id: str, lock: ImportLock, files: Mapping[str, str],
-               moved: Mapping[str, Identity]) -> None:
+               moved: Mapping[str, Identity], report: list[str]) -> None:
     _OPEN.pop(import_id, None)
     try:
-        doubt = False  # a file at one of its names that may be its own cannot be read: the journal stays for a sweep
+        doubt = False
+        kept = []
         for sid, name in files.items():
-            doubt = remove_own(raw, import_id, name, moved.get(name), sid)[1].startswith(UNREADABLE) or doubt
+            _, why, unresolved = remove_own(raw, import_id, name, moved.get(name), sid)
+            doubt = doubt or unresolved
+            if why:
+                kept.append(f"kept {name}: {why}")
+        doubt = doubt or bool(held_files(raw, import_id))
         shutil.rmtree(raw / f"{STAGING}{import_id}", ignore_errors=True)
         if not doubt:
             _drop_journal(raw, import_id)
+        if kept:
+            report.append(f"dropped import {import_id}: " + "; ".join(kept)
+                          + ("; its journal is kept for the next sweep" if doubt else ""))
     finally:
         lock.release(remove=True)
         _tidy(raw)
-
-
-@contextmanager
-def ctrl_c_held() -> Iterator[None]:
-    """A Ctrl-C (SIGINT) that comes during the block waits until the block is done, then is raised as usual. The
-    import's cleanup runs inside one, so a second Ctrl-C while an interrupted import cleans up neither stops the
-    cleanup part way nor escapes the command's own interrupt line as a bare traceback (CHI-994). Only the main thread
-    runs Python's signal handlers, so elsewhere this does nothing. Nested blocks hand a held Ctrl-C outwards."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-    held: list[int] = []
-    previous = signal.getsignal(signal.SIGINT)
-    swapped = False
-
-    def hold(signum: int, frame: Any) -> None:
-        held.append(signum)
-
-    try:
-        signal.signal(signal.SIGINT, hold)
-        swapped = True
-        yield
-    finally:
-        if swapped:
-            signal.signal(signal.SIGINT, previous if previous is not None else signal.SIG_DFL)
-        if held:
-            signal.raise_signal(signal.SIGINT)
 
 
 def _tidy(raw: Path) -> None:
@@ -336,12 +317,13 @@ def _tidy(raw: Path) -> None:
         pass  # not empty, or gone
 
 
-def abandon(written: Sequence[Written]) -> None:
-    """Drop an open import without committing it: its raw files, journal and lock go."""
+def abandon(written: Sequence[Written], report: list[str] | None = None) -> None:
+    """Drop an open import without committing it: its raw files, journal and lock go. A file it kept is named in
+    ``report``."""
     for iid in {w.import_id for w in written}:
         held = _OPEN.get(iid)
         if held is not None:
-            _drop(held[1], iid, held[0], held[2], held[3])
+            _drop(held[1], iid, held[0], held[2], held[3], report)
 
 
 def _write(batch: Sequence[tuple[SourceEpisode, _Shape]], target: Target, folder: Path,
@@ -471,7 +453,7 @@ def index_and_gate_all(written: Sequence[Written], index: Any, *, meta: Any = No
             if outcome is not None:
                 outcome.update(committed=state, sessions=sorted(files) if state else [])
             if state is False:
-                _drop(raw, import_id, lock, files, moved)
+                _drop(raw, import_id, lock, files, moved, report)
             elif state is None:
                 lock.release()  # cannot tell: keep everything; the next sweep decides with the index readable
             else:
@@ -512,4 +494,4 @@ def import_sessions(episodes: Iterable[SourceEpisode], target: Target, provenanc
     try:
         return index_and_gate_all(written, index, meta=meta, report=report, exclusive=exclusive, outcome=outcome)
     finally:
-        abandon(written)  # a no-op once committed; drops it if the commit never started
+        abandon(written, report)  # a no-op once committed; drops it if the commit never started

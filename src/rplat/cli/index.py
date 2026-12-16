@@ -12,8 +12,16 @@ What it never does on its own:
 
 - recover an unsealed file the index does not list: a run that is still recording has one too, and nothing on disk
   tells them apart. Such a file is left as it is with a line; ``--recover-unsealed`` recovers it once no run writes.
-- unlist a session whose raw file is not in the folder (moved, lost, indexed from somewhere else): it refuses, naming
-  each one; ``--unlist-missing`` unlists them (their labels are archived in ``label_dropped``, never deleted).
+- unlist a session whose raw file is not in the folder (moved, lost, indexed from somewhere else) or whose file name
+  now holds another session (a file name says where a session was, not what is there now): it refuses, naming each
+  one; ``--unlist-missing`` unlists them (their labels are archived in ``label_dropped``, never deleted), and a file
+  that took such a name is then read like any file no index lists.
+- recover or index again a file the index lists whose bytes are not the ones indexed (cut short, copied over), or
+  that is unsealed and was never recovered: it refuses, naming the file and its session; ``--recover-unsealed`` reads
+  it again. A listed file that cannot be read always refuses.
+
+Every file the index lists is checked against its row by identity (its session id and sha256) before anything is
+read, recovered, swept or switched (``Index.rebuild(check_listed=True)``), so a refusal changes nothing.
 """
 from __future__ import annotations
 
@@ -34,8 +42,9 @@ def register(app: typer.Typer) -> None:
         index: Path = typer.Option(None, "--index", help="Index directory (default: <home>/index)."),
         raw_dir: Path = typer.Option(None, "--raw-dir", help="Raw session folder (default: <home>/sessions)."),
         recover_unsealed: bool = typer.Option(False, "--recover-unsealed", help="Also recover and index unsealed "
-                                              "files no index lists (a crash left them). Only when no collect or run "
-                                              "is writing on this home: a file being written is unsealed too."),
+                                              "files no index lists (a crash left them), and read again a listed file "
+                                              "whose bytes changed. Only when no collect or run is writing on this "
+                                              "home: a file being written is unsealed too."),
         unlist_missing: bool = typer.Option(False, "--unlist-missing", help="Unlist indexed sessions whose raw file "
                                             "is not in the folder (their labels are archived, not deleted)."),
         as_json: bool = JsonOption,
@@ -65,22 +74,22 @@ def _rebuild(cfg: Any, index_dir: Path, raw: Path, *, recover_unsealed: bool, un
     idx = Index(index_dir)
     with idx.locked():  # one decision: nothing is published between the check, the rebuild and the meta records
         before = {r["session_id"]: r for r in idx.rows("session")}
-        missing = {sid: r["raw_log_key"] or "" for sid, r in before.items() if not _here(raw, r["raw_log_key"])}
-        if missing and not unlist_missing:
+        try:  # every listed file is checked by identity first (session id, sha256), never by its name alone
+            ids = idx.rebuild(raw, meta=platform.meta, recover_unsealed=recover_unsealed, check_listed=True,
+                              unlist_missing=unlist_missing)
+        except RebuildError as e:
             for line in idx.finished:  # opening the index finished stopped generate runs: said, never hidden
                 typer.echo(f"  {line}", err=True)
-            for sid, key in sorted(missing.items()):
-                typer.echo(f"  {sid}: its raw file {key or '(none recorded)'} is not in {raw}", err=True)
-            typer.echo(f"refused: the rebuild would unlist {len(missing)} indexed session(s) whose raw file is not in "
-                       f"{raw}; put the files back, or pass --unlist-missing (their labels are archived, not "
-                       "deleted). The index was not rebuilt.", err=True)
-            raise typer.Exit(2)
-        try:
-            ids = idx.rebuild(raw, meta=platform.meta, recover_unsealed=recover_unsealed)
-        except RebuildError as e:
+            for sid, why in sorted(e.missing.items()):
+                typer.echo(f"  {sid}: {why}", err=True)
             for name, why in sorted(e.bad.items()):
                 typer.echo(f"  {name}: {why}", err=True)
-            typer.echo(f"refused: {len(e.bad)} raw file(s) cannot be indexed; the index is as it was", err=True)
+            if e.missing:
+                typer.echo(f"refused: the rebuild would unlist {len(e.missing)} indexed session(s) whose raw file is "
+                           f"not in {raw} or is not the file indexed; put the files back, or pass --unlist-missing "
+                           "(their labels are archived, not deleted). The index was not rebuilt.", err=True)
+            if e.bad:
+                typer.echo(f"refused: {len(e.bad)} raw file(s) cannot be indexed; the index is as it was", err=True)
             raise typer.Exit(2) from None
         caught = [sid for sid in ids if sid not in before]
         problems: list[str] = []
@@ -95,23 +104,15 @@ def _rebuild(cfg: Any, index_dir: Path, raw: Path, *, recover_unsealed: bool, un
                       for sid in caught],
         "meta_completed": {sid: n for sid, n in sorted(stored.items()) if n and sid not in caught},
         "unlisted": [{"session_id": sid, "raw_log_key": before[sid]["raw_log_key"],
-                      "why": idx.incomplete_imports.get(sid) or "its raw file is not in the folder"}
+                      "why": idx.incomplete_imports.get(sid) or idx.unlisted_why.get(sid)
+                      or "its raw file is not in the folder"}
                      for sid in sorted(set(before) - set(ids))],
         "swept": list(idx.swept), "finished_generates": list(idx.finished),
+        "reread": dict(sorted(idx.reread.items())),
         "left_out": {**{sid: why for sid, why in sorted(idx.incomplete_imports.items()) if sid not in before},
                      **{name: why for name, why in sorted(idx.left_unsealed.items())}},
         "labels_archived": len(idx.dropped_labels),
     }
-
-
-def _here(raw: Path, key: str | None) -> bool:
-    """Whether the raw file an index row points at is in ``raw`` (where the rebuild reads)."""
-    if not key:
-        return False
-    p = Path(key)
-    if p.is_absolute():
-        return p.parent.resolve() == raw.resolve() and p.is_file()
-    return (raw / p.name).is_file()
 
 
 def _store_records(idx: Any, meta: Any, raw: Path, problems: list[str]) -> dict[str, int]:
@@ -168,6 +169,8 @@ def _render(d: dict[str, Any]) -> str:
     for c in d["caught_up"]:
         lines.append(f"  caught up {c['raw_log_key']}: session {c['session_id']}, {c['episodes']} episode(s)"
                      + (f", {c['meta_records']} meta record(s) stored" if c["meta_records"] else ""))
+    for name, why in d["reread"].items():
+        lines.append(f"  read again {name}: {why}")
     for sid, n in d["meta_completed"].items():
         lines.append(f"  session {sid}: {n} missing meta record(s) stored")
     for u in d["unlisted"]:
