@@ -13,6 +13,7 @@ from rplat.station.collect import collect_sim_session
 from rplat.station.discovery import SimWiring
 
 LIMIT_MS = 5.0
+pytestmark = pytest.mark.loop_perf  # on CI a failure runs once more in a fresh process (tests/perf_retry.py)
 
 
 @pytest.fixture(autouse=True)

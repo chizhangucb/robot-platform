@@ -1,0 +1,150 @@
+"""The CI retry for loop lateness perf tests (``tests/perf_retry.py``, CHI-1093): which tests may retry, that nothing
+else reruns tests, and that the retry is once, on CI only, in a fresh process, with both attempts logged."""
+
+import os
+import re
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import ci_shards  # tests/ is on sys.path: tests/conftest.py imports it from there
+import perf_retry
+import pytest
+
+TESTS = Path(__file__).resolve().parents[1]
+ROOT = TESTS.parent
+MODULES = sorted(TESTS.rglob("test_*.py"))
+MARK_LINE = re.compile(r"^pytestmark = pytest\.mark\.loop_perf\b", re.M)
+
+
+def is_loop_lateness_module(path: Path) -> bool:
+    """A module that asserts control loop tick lateness against a module-level limit (the A06 pattern)."""
+    src = path.read_text(encoding="utf-8")
+    return bool(re.search(r"^LIMIT_MS = ", src, re.M)) and "lateness" in src
+
+
+LOOP = [m for m in MODULES if is_loop_lateness_module(m)]
+
+
+def test_the_known_loop_perf_modules_are_found():
+    names = {m.relative_to(TESTS).as_posix() for m in LOOP}
+    assert {"station/test_station_jitter_perf.py", "rescue/test_takeover_perf.py",
+            "station/test_collect_perf.py"} <= names
+
+
+@pytest.mark.parametrize("path", LOOP, ids=lambda p: p.relative_to(TESTS).as_posix())
+def test_every_loop_lateness_module_is_marked_and_runs_serially(path):
+    assert MARK_LINE.search(path.read_text(encoding="utf-8")), f"{path}: add pytestmark = pytest.mark.loop_perf"
+    assert ci_shards.is_timing_module(path)
+
+
+def test_only_loop_lateness_modules_may_retry():
+    marked = [m for m in MODULES if "mark.loop_perf" in m.read_text(encoding="utf-8") and m != Path(__file__).resolve()]
+    assert marked and set(marked) <= set(LOOP), sorted(set(marked) - set(LOOP))
+
+
+def test_the_mark_name_is_the_one_the_retry_reads():
+    assert perf_retry.MARK == "loop_perf"
+
+
+def test_no_blanket_rerun_plugin_or_flag():
+    lock = (ROOT / "uv.lock").read_text(encoding="utf-8")
+    for pkg in ("pytest-rerunfailures", "flaky", "pytest-retry", "pytest-flakefinder"):
+        assert f'name = "{pkg}"' not in lock, pkg
+    for f in [ROOT / "pyproject.toml", *(ROOT / ".github" / "workflows").glob("*.yml")]:
+        text = f.read_text(encoding="utf-8")
+        for flag in ("--reruns", "--lf", "--last-failed", "--sw", "--stepwise"):
+            assert flag not in text, (f, flag)
+
+
+# ---- behaviour, in a scratch project that loads the same hooks ----
+
+CONFTEST = """
+import perf_retry
+from perf_retry import pytest_configure, pytest_runtest_makereport, pytest_terminal_summary  # noqa: F401
+"""
+
+BODY = """
+import os
+from pathlib import Path
+
+import pytest
+
+RUNS = Path(__file__).with_name("runs.txt")
+
+
+@pytest.fixture
+def broken():
+    raise RuntimeError("setup broke")
+
+
+def _count():
+    with RUNS.open("a") as f:
+        f.write(f"{os.getpid()}\\n")
+    return len(RUNS.read_text().split())
+
+
+MARK
+def test_it(ARGS):
+    n = _count()
+    print(f"perf attempt {n}: p99 {19.1 if FAIL_ON >= n else 0.1} ms")
+    assert FAIL_ON < n, "p99 over the limit"
+"""
+
+
+def _run(tmp_path, *, mark=True, fail_on=1, ci=True, setup_error=False):
+    (tmp_path / "conftest.py").write_text(CONFTEST)
+    body = (BODY.replace("MARK", "@pytest.mark.loop_perf" if mark else "").replace("FAIL_ON", str(fail_on))
+            .replace("ARGS", "broken" if setup_error else ""))
+    (tmp_path / "test_x.py").write_text(textwrap.dedent(body))
+    env = {k: v for k, v in os.environ.items() if k not in ("CI", perf_retry.CHILD_ENV, "PYTEST_ADDOPTS")}
+    env["PYTHONPATH"] = os.pathsep.join([str(TESTS), env.get("PYTHONPATH", "")])
+    if ci:
+        env["CI"] = "true"
+    r = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", "test_x.py"], cwd=tmp_path,
+                       env=env, capture_output=True, text=True, timeout=120)
+    runs = (tmp_path / "runs.txt").read_text().split() if (tmp_path / "runs.txt").exists() else []
+    return r, runs
+
+
+def test_a_marked_test_that_fails_once_on_ci_passes_on_a_fresh_process_retry_and_logs_both(tmp_path):
+    r, runs = _run(tmp_path, fail_on=1)
+    out = r.stdout + r.stderr
+    assert r.returncode == 0, out
+    assert len(runs) == 2 and runs[0] != runs[1], runs  # two attempts, two processes
+    assert "loop perf retries" in out and "test_x.py::test_it: passed on the retry" in out
+    assert "perf attempt 1: p99 19.1 ms" in out and "p99 over the limit" in out  # attempt 1's numbers and failure
+    assert "perf attempt 2: p99 0.1 ms" in out  # attempt 2's numbers
+    assert "1 passed" in out
+
+
+def test_a_marked_test_that_fails_twice_fails(tmp_path):
+    r, runs = _run(tmp_path, fail_on=2)
+    out = r.stdout + r.stderr
+    assert r.returncode == 1, out
+    assert len(runs) == 2 and runs[0] != runs[1], runs
+    assert "test_x.py::test_it: failed again" in out and "1 failed" in out
+
+
+def test_the_retry_is_never_retried(tmp_path):
+    r, runs = _run(tmp_path, fail_on=99)
+    assert r.returncode == 1 and len(runs) == 2, (runs, r.stdout)
+
+
+def test_an_unmarked_test_is_not_retried(tmp_path):
+    r, runs = _run(tmp_path, mark=False, fail_on=1)
+    assert r.returncode == 1 and len(runs) == 1, r.stdout
+    assert "loop perf retries" not in r.stdout
+
+
+def test_no_retry_off_ci(tmp_path):
+    r, runs = _run(tmp_path, ci=False, fail_on=1)
+    assert r.returncode == 1 and len(runs) == 1, r.stdout
+    assert "loop perf retries" not in r.stdout
+
+
+def test_a_setup_error_is_not_retried(tmp_path):
+    r, runs = _run(tmp_path, setup_error=True)
+    assert r.returncode == 1 and runs == [] and "setup broke" in r.stdout, r.stdout
+    assert "loop perf retries" not in r.stdout

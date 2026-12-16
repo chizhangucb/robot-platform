@@ -40,3 +40,4 @@ uv run pytest
 
 - Python comes from `.python-version`.
 - pytest blocks TCP and UDP sockets (`--disable-socket --allow-unix-socket` in `pyproject.toml`), so tests cannot reach outside services. Unix sockets are allowed.
+- Loop lateness perf tests (marked `loop_perf`) get one retry on CI only, in a fresh process (`tests/perf_retry.py`). The 2 vCPU hosted runners' own daemons sometimes take a whole core for a few hundred ms, and ticks in that window land a full period late (CHI-1093). A real regression fails both attempts. Limits and slack are unchanged, there is no retry locally, and the CI log prints both attempts under "loop perf retries". `tests/rules/test_loop_perf_retry.py` requires the mark on every module that asserts loop lateness against `LIMIT_MS` and allows it nowhere else.
