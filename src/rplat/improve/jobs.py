@@ -27,10 +27,14 @@ Data shape
   ``claim`` (an attempt number taken by one runner before any money is admitted for it, naming that runner's host
   and pid; a second claim of the same number is refused), ``attempt`` (number, adapter job id, ledger estimate id,
   the mirror files it resumed from, submit and start times), ``mirror`` (files mirrored: name, sha256, size, blob
-  key), ``mirror_failed`` (why, and the files known lost), ``attempt_end`` (state, detail, dropped, cost, seconds;
-  ``unmirrored`` and ``lost`` when its checkpoints were not all mirrored before its machine was stopped),
+  key), ``mirror_failed`` (why, and the files known lost), ``outcome`` (how the adapter said the job ended, written
+  as soon as the runner sees it, after the last pull: a sweep that settles the attempt of a runner killed before
+  its ``attempt_end`` keeps that state instead of calling it failed), ``attempt_end`` (state, detail, dropped, cost,
+  seconds; ``unmirrored`` and ``lost`` when its checkpoints were not all mirrored before its machine was stopped;
+  ``closed_by`` when a person closed it, ``rplat jobs close``),
   ``stopped`` (the attempt's resources the provider says stopped), ``leftover`` (those it says still bill),
-  ``actual`` (the ledger actual), ``end`` (the run's state and why).
+  ``actual`` (the ledger actual), ``end`` (the run's state and why). An attempt's ledger estimate names its run and
+  attempt in its note, so a claim whose runner died before journaling the attempt still finds its estimate.
 - **One writer per ending.** An attempt's ``attempt_end`` and ``actual``, and a run's ``end`` (per round: a resume
   starts a new one), are each written once: every writer appends them with a check, in the same step, that none is
   there yet, and whoever comes second reads the first and writes nothing.
@@ -42,8 +46,9 @@ Data shape
   judge: never a leftover here, never terminated here. A resource that still bills is a leftover when no attempt of
   any target names it, when its attempt ended, when its runner is gone, or when its attempt is past its cap plus
   ``STALE_S`` with no end (it bills past what was admitted). While an attempt (of any target) is claimed and not yet
-  named (its runner is inside ``submit``), a resource no attempt names that started after the claim is in flight,
-  not a leftover. Before a sweep terminates the machine of an attempt that has no end, it stops the job first
+  named (its runner is inside ``submit``), a resource no attempt names that started after the claim (or whose start
+  the provider cannot say) is in flight, not a leftover, for at most ``SUBMIT_S`` (or the attempt's cap, if less)
+  plus ``STALE_S`` after the claim: a submit takes no longer, so a long cap never hides a leftover for days. Before a sweep terminates the machine of an attempt that has no end, it stops the job first
   (the adapter's ``halt``, so nothing is written after the last pull) and then mirrors that machine's checkpoints,
   pulling again while the attempt's cap has room; what it cannot mirror then is journaled and alerted as lost. Each leftover raises one ``compute_leftover``
   alert (severity error, a derived id per resource, so it is raised once). Once the provider says an attempt's
@@ -53,12 +58,30 @@ Data shape
   its claim names it (host and pid) and that pid no longer runs on this machine. Time alone never proves it: a
   runner on another host, or a claim that names none, is never ended by a sweep here (said as a problem instead).
   With that proof a sweep closes a claim the runner never submitted, settles an attempt once the provider says its
-  resources stopped, and gives a run whose attempts all ended and settled its end: the last attempt's state
-  (succeeded or cancelled when its checkpoints were all mirrored, else failed).
+  resources stopped (at the state its ``outcome`` says, else failed), and gives a run whose attempts all ended and
+  settled its end: the last attempt's state (succeeded or cancelled when its checkpoints were all mirrored, else
+  failed). A process with the runner's pid that is a zombie is gone.
+- **Closed by hand** (``close_attempt``, ``rplat jobs close``): what no runner or sweep can end (a submit whose
+  outcome is unknown, a claim whose runner died before naming its job, a runner on another host, a cost the
+  provider cannot tell) a person closes, with a reason and the amount it cost. Refused while its runner still runs
+  on this machine, while the provider's list cannot be read or lists something billing that could be that
+  attempt's, or while its named job is not over. The attempt's estimate is settled in the ledger (``Ledger.settle``:
+  anything but the estimate only with a person signed in) in one write, never below what the provider says the job
+  charged (a charge above the estimate is recorded as the provider's figure, with no person), and never below the
+  estimate unless the provider lists the job's resources stopped with a known charge and its runner is proven gone
+  (a runner elsewhere may still be inside submit, a list may lag or not have priced it yet). The attempt gets its end only
+  onto the journal the close read (refused if it moved meanwhile), and the run its end once every attempt ended and
+  settled. A runner that finds its attempt closed when its submit returns journals its job under it (``closed``),
+  stops it, records what it charged, and alerts; a job that will not stop is a leftover a sweep terminates and
+  charges.
 - **A submit whose outcome is unknown** (it failed other than by refusing) is never called failed. When the adapter
   names the job anyway (``SubmitUnknown.job_id``) the attempt follows that job like any other, until the adapter says
   how it ended or that it never started. When it cannot name it, the attempt is journaled with ``submit_unknown`` and
   gets no end: its estimate stays outstanding, the run gets no end and cannot be resumed, and an alert is raised.
+- **A cancel that is not confirmed** (the runner cancels a job past its cap, or after ``STATUS_FAILURES`` unreadable
+  statuses) never ends the attempt on its own word: the attempt ends only once the adapter says the job is done
+  and the provider lists nothing of it billing, after a teardown. Otherwise it is ``unknown`` like an unknown submit
+  (no end, estimate outstanding, alerted), and a sweep settles it once its runner is gone and it stopped.
 
 Money: an attempt is admitted at its adapter's estimate for the whole cap, rounded up to the cent, and the adapter
 is given that amount as the job's ``max_cost_usd``, so the job cannot charge more than the ledger admitted. An
@@ -110,6 +133,9 @@ TEARDOWN_S = 30.0  # how long teardown waits for the provider to say a resource 
 ASK_AGAIN_S = 0.5  # while the provider still lists a terminated resource billing, ask it again this often
 MIRROR_RETRY_S = 1.0  # a sweep pulls a stopped job's checkpoints again this often while its cap has room
 STATUS_FAILURES = 20  # status reads that may fail in a row before the attempt is stopped
+#: The longest a submit takes (the ssh adapter's own call timeout): past this, plus ``STALE_S``, an open claim no
+#: longer hides a resource no attempt names.
+SUBMIT_S = 300.0
 MEASURED_RUNS = 5
 CENT = Decimal("0.01")
 _TARGET = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
@@ -628,13 +654,18 @@ class Attempt:
     lost: list[str] | None = None
     #: The adapter said the machine holding them is gone: pulling again cannot help.
     machine_gone: bool = False
+    #: Why the provider's charge for it cannot be told (its resources stopped, its cost unknown): no actual is
+    #: recorded, the estimate stays outstanding and it is alerted. Empty when the actual was recorded or not due.
+    cost_unknown: str = ""
+    #: The runner cancelled the job and nothing confirmed it stopped yet (``_follow``): it is ended only once it is.
+    unstopped: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {"attempt": self.number, "job_id": self.job_id, "estimate_id": self.estimate_id, "state": self.state,
                 "detail": self.detail, "dropped": self.dropped, "cost_usd": self.cost_usd,
                 "actual_id": self.actual_id, "leftovers": self.leftovers, "resumed_from": self.resumed_from,
                 "teardown_unconfirmed": self.teardown_unconfirmed, "unmirrored": self.unmirrored,
-                "lost": self.lost}
+                "lost": self.lost, "cost_unknown": self.cost_unknown}
 
 
 def _lost_text(a: Attempt) -> str:
@@ -820,7 +851,7 @@ def run_job(platform: Any, *, target: str, name: str, command: Sequence[str], ma
             except Claimed as e:
                 raise JobsRefused("resume", str(e)) from None
         try:
-            row = ledger.admit(est, requested_by=member_id, request=req, approval=approval)
+            row = ledger.admit(est, requested_by=member_id, request=req, approval=approval, run=(run_id, n))
         except SpendRefused as e:
             if not started:
                 raise JobsRefused("ledger", e.reasons) from None
@@ -852,6 +883,8 @@ def run_job(platform: Any, *, target: str, name: str, command: Sequence[str], ma
         if a.teardown_unconfirmed:
             left += (f"; its teardown is unconfirmed ({a.teardown_unconfirmed}): its estimate stays outstanding and "
                      "a leftover alert is raised")
+        if a.cost_unknown:
+            left += f"; {a.cost_unknown} (alert raised; rplat jobs close settles it by hand)"
         if a.unmirrored:  # never succeeded with its checkpoints lost
             return end("failed", f"attempt {n} {a.state} but {_lost_text(a)}{left}")
         if a.state == "succeeded":
@@ -930,9 +963,10 @@ def _one_attempt(platform: Any, adapter: Any, spec: Any, est: Estimate, row: Any
             if named is None:
                 a.state, a.detail = "unknown", (f"submit outcome unknown: {type(e).__name__}: {e}; the job may have "
                                                 "started and cannot be named")
-                append(meta, workspace_id, run_id, "attempt", attempt=n, job_id=None, estimate_id=row.id,
-                       max_cost_usd=str(est.amount), max_seconds=float(spec.max_seconds), submitted_at=submitted_at,
-                       started_at=time.time(), resumed_from={}, **unknown)
+                if not _journal_attempt(meta, workspace_id, run_id, n, job_id=None, estimate_id=row.id,
+                                        max_cost_usd=str(est.amount), max_seconds=float(spec.max_seconds),
+                                        submitted_at=submitted_at, started_at=time.time(), resumed_from={}, **unknown):
+                    a.detail += "; the attempt was closed (by hand) while its submit ran"
                 _alert_problem(meta, workspace_id, run_id, n, a.detail + "; its estimate stays outstanding, and a "
                                "machine it started shows as a leftover no attempt names", lead="submit outcome unknown")
                 if not isinstance(e, Exception):
@@ -940,15 +974,21 @@ def _one_attempt(platform: Any, adapter: Any, spec: Any, est: Estimate, row: Any
                 return a
             a.job_id = named  # followed like any submitted job: the adapter says how it ended, or that it never ran
             if not isinstance(e, Exception):
-                append(meta, workspace_id, run_id, "attempt", attempt=n, job_id=a.job_id, estimate_id=row.id,
-                       max_cost_usd=str(est.amount), max_seconds=float(spec.max_seconds), submitted_at=submitted_at,
-                       started_at=time.time(), resumed_from={k: known[k]["sha256"] for k in sorted(known)},
-                       **unknown)
+                if not _journal_attempt(meta, workspace_id, run_id, n, job_id=a.job_id, estimate_id=row.id,
+                                        max_cost_usd=str(est.amount), max_seconds=float(spec.max_seconds),
+                                        submitted_at=submitted_at, started_at=time.time(),
+                                        resumed_from={k: known[k]["sha256"] for k in sorted(known)}, **unknown):
+                    _closed_under(platform, adapter, a, workspace_id=workspace_id, run_id=run_id,
+                                  member_id=member_id, ledger=ledger, teardown_s=teardown_s)
                 raise
         t0 = time.time()
-        append(meta, workspace_id, run_id, "attempt", attempt=n, job_id=a.job_id, estimate_id=row.id,
-               max_cost_usd=str(est.amount), max_seconds=float(spec.max_seconds), submitted_at=submitted_at,
-               started_at=t0, resumed_from={k: known[k]["sha256"] for k in sorted(known)}, **unknown)
+        if not _journal_attempt(meta, workspace_id, run_id, n, job_id=a.job_id, estimate_id=row.id,
+                                max_cost_usd=str(est.amount), max_seconds=float(spec.max_seconds),
+                                submitted_at=submitted_at, started_at=t0,
+                                resumed_from={k: known[k]["sha256"] for k in sorted(known)}, **unknown):
+            _closed_under(platform, adapter, a, workspace_id=workspace_id, run_id=run_id, member_id=member_id,
+                          ledger=ledger, teardown_s=teardown_s)
+            return a
         st = _follow(platform, adapter, a, spec, workspace_id=workspace_id, run_id=run_id, known=known,
                      mirror_on=mirror_on, poll_s=poll_s, mirror_every_s=mirror_every_s, cap=cap,
                      margin_s=teardown_s + mirror_every_s)
@@ -964,6 +1004,41 @@ def _one_attempt(platform: Any, adapter: Any, spec: Any, est: Estimate, row: Any
         raise
     finally:
         shutil.rmtree(seed, ignore_errors=True)
+
+
+def _journal_attempt(meta: Any, workspace_id: str, run_id: str, n: int, **fields: Any) -> bool:
+    """Journal attempt ``n`` once its submit returned, unless the attempt already has its end (a person closed it
+    while the submit ran): False then. A job that submit named is journaled under it anyway, marked ``closed``,
+    before anything else is done to it: a sweep finds it by that, stops it and charges it if it will not stop."""
+    def ended(j: Journal) -> str | None:
+        return f"attempt {n} of run {run_id} already has its end" if j.attempt_end(n) is not None else None
+
+    try:
+        append(meta, workspace_id, run_id, "attempt", unless=ended, attempt=n, **fields)
+        return True
+    except Claimed:
+        if isinstance(fields.get("job_id"), str):
+            append(meta, workspace_id, run_id, "attempt", attempt=n, closed=True, **fields)
+        return False
+
+
+def _closed_under(platform: Any, adapter: Any, a: Attempt, *, workspace_id: str, run_id: str, member_id: str,
+                  ledger: Ledger, teardown_s: float) -> None:
+    """The attempt was closed (by hand) while its submit ran, and the submit started job ``a.job_id``: nothing may
+    run under a closed attempt. Cancel it, tear it down, record what the provider charged beyond the hand settlement
+    (``_record_actual``), and alert."""
+    meta = platform.meta
+    try:
+        cost = float(adapter.cancel(a.job_id).cost_usd)
+    except Exception:  # noqa: BLE001 - the teardown below says whether it stopped
+        cost = 0.0
+    a.state = "cancelled"
+    a.detail = (f"attempt {a.number} was closed by hand while its submit ran; job {a.job_id}, started by that "
+                "submit, is cancelled and torn down here")
+    append(meta, workspace_id, run_id, "leftover", attempt=a.number, resources=[], problem=a.detail)
+    _alert_problem(meta, workspace_id, run_id, a.number, a.detail, lead="a job started under a closed attempt")
+    _settle(platform, adapter, a, cost, workspace_id=workspace_id, run_id=run_id, member_id=member_id, ledger=ledger,
+            teardown_s=teardown_s)
 
 
 def _refused(a: Attempt, why: str, *, meta: Any, ledger: Ledger, workspace_id: str, run_id: str,
@@ -1007,22 +1082,25 @@ def _follow(platform: Any, adapter: Any, a: Attempt, spec: Any, *, workspace_id:
                 st = JobStatus(a.job_id, "failed", said.cost_usd if said else 0.0,
                                f"status could not be read {failures} times: {e}; cancelled"
                                + ("" if said else " (the cancel failed too)"))
+                a.unstopped = _unconfirmed(said)
                 if mirror_on:
                     a.unmirrored, a.lost, a.machine_gone = last()
                 return st
-        if mirror_on and st is not None and st.done:
-            a.unmirrored, a.lost, a.machine_gone = last()  # the last pull, after the job ended
-        elif mirror_on and (st is None or time.monotonic() - last_mirror >= mirror_every_s):
+        if st is not None and st.done:
+            if mirror_on:
+                a.unmirrored, a.lost, a.machine_gone = last()  # the last pull, after the job ended
+            _outcome(platform.meta, workspace_id, run_id, a, st)
+            return st
+        if mirror_on and (st is None or time.monotonic() - last_mirror >= mirror_every_s):
             last_mirror = time.monotonic()
             _mirror_now(platform, adapter, a, workspace_id, run_id, known,
                         max(cap.until - time.time() - margin_s, margin_s))
-        if st is not None and st.done:
-            return st
         if time.monotonic() > deadline:
             said = _try_cancel(adapter, a.job_id)
             st = JobStatus(a.job_id, "failed", said.cost_usd if said else 0.0,
                            f"still running past its cap plus {STALE_S:g} s: cancelled"
                            + (f" ({said.detail})" if said else " (the cancel failed)"))
+            a.unstopped = _unconfirmed(said)
             if mirror_on:
                 a.unmirrored, a.lost, a.machine_gone = last()
             return st
@@ -1034,6 +1112,51 @@ def _try_cancel(adapter: Any, job_id: str) -> Any:
         return adapter.cancel(job_id)
     except Exception:  # noqa: BLE001 - teardown reads the provider's own list next
         return None
+
+
+def _unconfirmed(said: Any) -> str:
+    """Why a cancel's answer does not prove the job stopped (``""``: the adapter said it is done)."""
+    if said is None:
+        return "the cancel failed, so nothing says the job stopped"
+    if not getattr(said, "done", False):
+        return f"after the cancel the adapter still says {getattr(said, 'state', None)!r}"
+    return ""
+
+
+def _outcome(meta: Any, workspace_id: str, run_id: str, a: Attempt, st: Any) -> None:
+    """Journal how the adapter said the job ended, as soon as the runner sees it (after the last pull), so a sweep
+    settling the attempt of a runner killed before its end keeps that state. Best effort: the end comes next."""
+    try:
+        append(meta, workspace_id, run_id, "outcome", attempt=a.number, state=st.state, detail=str(st.detail)[:1000],
+               cost_usd=float(st.cost_usd), unmirrored=a.unmirrored[:1000], lost=a.lost)
+    except Exception:  # noqa: BLE001 - without it a sweep settles the attempt failed, as before
+        pass
+
+
+def _confirm_stopped(adapter: Any, job_id: str, teardown_s: float) -> str:
+    """After a cancel nothing confirmed: tear the job's resources down. ``""`` once the provider lists every one of
+    them stopped (nothing of the job runs where it ran), or, when it lists none for the job (a local job), once the
+    adapter says the job is done; else why not."""
+    stopped, billing, problem = _teardown(adapter, job_id, teardown_s)
+    if billing:
+        return f"the provider still lists {[r.id for r in billing]} billing"
+    if problem:
+        return problem
+    if stopped:
+        return ""
+    end = time.monotonic() + teardown_s
+    while True:
+        try:
+            st = adapter.status(job_id)
+        except Exception as e:  # noqa: BLE001
+            why = f"its status cannot be read ({type(e).__name__}: {e})"
+        else:
+            if st.done:
+                return ""
+            why = f"the adapter still says {st.state!r}"
+        if time.monotonic() >= end:
+            return why
+        time.sleep(0.1)
 
 
 def _mirror_now(platform: Any, adapter: Any, a: Attempt, workspace_id: str, run_id: str,
@@ -1164,6 +1287,16 @@ def _finish(platform: Any, adapter: Any, a: Attempt, st: Any, t0: float, *, work
             member_id: str, ledger: Ledger, known: dict[str, dict[str, Any]], mirror_on: bool,
             teardown_s: float, cap: _Cap, mirror_every_s: float) -> None:
     meta = platform.meta
+    if a.unstopped:  # the runner's own cancel: ended only once the job is known stopped
+        why = _confirm_stopped(adapter, a.job_id, teardown_s)
+        if why:
+            a.state = "unknown"
+            a.detail = (f"{st.detail}; {a.unstopped}, and it is not confirmed stopped: {why}. It has no end and its "
+                        "estimate stays outstanding until it is (a sweep settles it once its runner is gone)")[:1000]
+            append(meta, workspace_id, run_id, "leftover", attempt=a.number, resources=[], problem=a.detail)
+            _alert_problem(meta, workspace_id, run_id, a.number, a.detail, lead="a cancelled job is not confirmed "
+                           "stopped")
+            return
     a.state, a.detail = st.state, st.detail
     if st.state != "succeeded":
         try:
@@ -1225,6 +1358,7 @@ def _settle(platform: Any, adapter: Any, a: Attempt, reported_usd: float, *, wor
         problem = f"the provider cannot say what {', '.join(unknown)} charged; its estimate stays outstanding"
         append(meta, workspace_id, run_id, "leftover", attempt=a.number, resources=[], problem=problem)
         _alert_problem(meta, workspace_id, run_id, a.number, problem, lead="its charge cannot be told")
+        a.cost_unknown = problem
         return
     cost = max([float(reported_usd)] + [sum(r.cost_usd for r in stopped)])
     row, _ = _record_actual(ledger, meta, workspace_id, run_id, a.number, a.estimate_id, cost, member_id,
@@ -1240,9 +1374,19 @@ def _interrupted(platform: Any, adapter: Any, a: Attempt, e: BaseException, *, w
     try:
         st = adapter.cancel(a.job_id)
         cost = float(st.cost_usd)
-    except BaseException:  # noqa: BLE001
-        cost = 0.0
+        said = "" if st.done else f"the adapter says {st.state!r} after the cancel"
+    except BaseException as x:  # noqa: BLE001
+        cost, said = 0.0, f"the cancel failed ({type(x).__name__}: {x})"
     try:
+        if said and (why := _confirm_stopped(adapter, a.job_id, teardown_s)):
+            # like the runner's own cancel: no end until the job is known stopped (a sweep settles it later)
+            a.state = "unknown"
+            a.detail = (f"the runner was interrupted ({type(e).__name__}: {e}); {said}, and it is not confirmed "
+                        f"stopped: {why}. It has no end and its estimate stays outstanding until it is")[:1000]
+            append(platform.meta, workspace_id, run_id, "leftover", attempt=a.number, resources=[], problem=a.detail)
+            _alert_problem(platform.meta, workspace_id, run_id, a.number, a.detail,
+                           lead="a cancelled job is not confirmed stopped")
+            return
         if mirror_on:
             a.unmirrored, a.lost, a.machine_gone = _mirror_now(platform, adapter, a, workspace_id, run_id, known,
                                                                _last_pull_s(adapter, a.job_id, cap, margin_s))
@@ -1265,15 +1409,28 @@ def _record_actual(ledger: Ledger, meta: Any, workspace_id: str, run_id: str, n:
                    member_id: str | None, why: str) -> tuple[Any, bool]:
     """Record attempt ``n``'s actual once, whoever gets there first (the runner, a sweep in another process, a sweep
     after a crash between the ledger row and its journal entry). Returns (the ledger row, whether this call wrote
-    it): the actual already recorded wins, and the journal names it once."""
+    it): the actual already recorded wins, and the journal names it once. When the provider's figure is above what is
+    recorded (an actual settled by hand while the job still billed), the difference is recorded too (a shortfall row)
+    and alerted: the ledger never holds less than the provider charged."""
     try:
         row, mine = ledger.record_actual(estimate_id, cents_up(usd), recorded_by=member_id, training_job_id=run_id,
                                          note=why[:400]), True
     except SpendRefused:
-        found = ledger.state().actual_of(estimate_id)
+        st = ledger.state()
+        found = st.actual_of(estimate_id)
         if found is None:
             raise
         row, mine = found.entry, False
+        if cents_up(usd) > st.charged(estimate_id):
+            short = ledger.record_shortfall(estimate_id, cents_up(usd), recorded_by=member_id, training_job_id=run_id,
+                                            note=f"attempt {n}: the provider charged {cents_up(usd)}, above the "
+                                                 f"{st.charged(estimate_id)} already recorded ({row.id})")
+            if short is not None:
+                append(meta, workspace_id, run_id, "shortfall", attempt=n, actual_id=short.id,
+                       amount=str(short.amount), provider_usd=float(usd))
+                _alert_problem(meta, workspace_id, run_id, n, f"the provider charged {cents_up(usd)} for attempt {n}, "
+                               f"above the {st.charged(estimate_id)} recorded as its actual ({row.id}); the difference "
+                               f"{short.amount} is recorded ({short.id})", lead="charged more than its actual")
 
     def journaled(j: Journal) -> str | None:
         return "already journaled" if j.actual(n) is not None else None
@@ -1359,8 +1516,9 @@ def _attempts_by_job(meta: Any) -> dict[str, tuple[Journal, dict[str, Any]]]:
 
 def _submits_in_progress(meta: Any, now: float) -> list[float]:
     """When each claimed attempt (of any target: accounts can be shared) that has no attempt entry yet was claimed,
-    if its runner may still be inside ``submit`` (not proven gone, and within its cap plus ``STALE_S``: past that a
-    resource it started bills past what was admitted): a resource it starts is not named by any journal yet."""
+    if its runner may still be inside ``submit`` (not proven gone, and within ``SUBMIT_S`` or its cap if less, plus
+    ``STALE_S``: no submit takes longer, and past its cap a resource it started bills past what was admitted): a
+    resource it starts is not named by any journal yet."""
     out = []
     for j in journals(meta):
         h = j.head
@@ -1371,7 +1529,8 @@ def _submits_in_progress(meta: Any, now: float) -> list[float]:
             n, at = c.get("attempt"), float(c.get("at") or 0.0)
             if n in numbered or j.attempt_end(n) is not None:
                 continue
-            if now <= at + float(h.get("max_seconds") or 0.0) + STALE_S and _runner_state(c)[0] != "gone":
+            window = min(float(h.get("max_seconds") or 0.0), SUBMIT_S) + STALE_S  # a submit takes no longer
+            if now <= at + window and _runner_state(c)[0] != "gone":
                 out.append(at)
     return out
 
@@ -1581,38 +1740,70 @@ def _settle_open(platform: Any, adapter: Any, target: str, rep: SweepReport, now
         if j.problems or h is None or h.get("target") != target:
             continue
         numbered = {a.get("attempt") for a in j.attempts()}
+        links: tuple[dict[str, Any], dict[tuple[str, int], Any], dict[str, Any]] | None = None
         for c in j.of("claim"):
             n = c.get("attempt")
-            if n in numbered or j.attempt_end(n) is not None:
+            if n in numbered:
+                continue
+            if j.attempt_end(n) is not None:  # closed with no job named: an estimate admitted for it waits for a person
+                links = links or _ledger_links(meta, j.workspace_id)
+                est = links[1].get((j.run_id, n))
+                if est is not None and est.id not in links[2]:
+                    rep.problems.append(f"run {j.run_id} attempt {n}: its runner stopped after estimate {est.id} "
+                                        f"({est.amount} {est.currency}) was admitted and before it named a job, so "
+                                        "what it cost cannot be told here (a machine it started shows as a leftover "
+                                        f"no attempt names); settle it: rplat jobs close {j.run_id} --attempt {n}")
                 continue
             runner, said = _runner_state(c)
             if runner != "gone":
                 if now > float(c.get("at") or 0.0) + float(h.get("max_seconds") or 0.0) + STALE_S:
                     rep.problems.append(f"run {j.run_id} attempt {n}: claimed past its cap with no job named; "
-                                        f"{said}, so it is not closed here")
+                                        f"{said}, so it is not closed here (a person can: rplat jobs close "
+                                        f"{j.run_id} --attempt {n})")
                 continue
             try:
                 _end_attempt(meta, j.workspace_id, j.run_id, n, state="failed", dropped=False, cost_usd=0.0,
                              seconds=0.0, detail=f"{said} before it named a job; closed by a sweep")
             except RuntimeError as e:
                 rep.problems.append(f"run {j.run_id} attempt {n}: could not be closed: {e}")
+                continue
+            links = links or _ledger_links(meta, j.workspace_id)
+            est = links[1].get((j.run_id, n))
+            if est is not None and est.id not in links[2]:
+                rep.problems.append(f"run {j.run_id} attempt {n}: closed ({said} before it named a job), but estimate "
+                                    f"{est.id} ({est.amount} {est.currency}) was admitted for it, so what it cost "
+                                    "cannot be told here (a machine it started shows as a leftover no attempt names); "
+                                    f"settle it: rplat jobs close {j.run_id} --attempt {n}")
         for a in j.attempts():
             n = a["attempt"]
-            if j.actual(n) is not None:
+            if j.actual(n) is not None:  # settled; a job that billed on past it (closed while it ran) is charged too
+                mine = by_job.get(a.get("job_id"), [])
+                cost = sum(r.cost_usd for r in mine)
+                if mine and isinstance(a.get("estimate_id"), str) and not any(r.billing or not r.cost_known
+                                                                              for r in mine) \
+                        and cents_up(cost) > _journaled_charge(j, n):
+                    try:
+                        _record_actual(Ledger(meta, j.workspace_id, SpendPolicy.load(platform.home)), meta,
+                                       j.workspace_id, j.run_id, n, a["estimate_id"], cost, h.get("member_id"),
+                                       f"attempt {n}: charged by its provider past its settlement")
+                    except (SpendRefused, RuntimeError) as e:
+                        rep.problems.append(f"run {j.run_id} attempt {n}: what it charged could not be recorded: {e}")
                 continue
             ended = j.attempt_end(n)
             said = ""
             if ended is None and not isinstance(a.get("job_id"), str):  # a submit whose outcome is unknown
                 rep.problems.append(f"run {j.run_id} attempt {n}: its submit's outcome is unknown and names no job, "
                                     "so whether it runs cannot be told: it is not ended here (a machine it started "
-                                    "shows as a leftover no attempt names)")
+                                    "shows as a leftover no attempt names; a person closes it: rplat jobs close "
+                                    f"{j.run_id} --attempt {n})")
                 continue
             if ended is None:  # only its runner ends it, unless that runner is proven gone
                 runner, said = _runner_state(_claim_of(j, n))
                 if runner != "gone":
                     if now > float(a.get("started_at") or 0.0) + float(a.get("max_seconds") or 0.0) + STALE_S:
                         rep.problems.append(f"run {j.run_id} attempt {n}: past its cap with no end; {said}, so it "
-                                            "is not ended here")
+                                            f"is not ended here (a person can: rplat jobs close {j.run_id} --attempt "
+                                            f"{n})")
                     continue
             mine = by_job.get(a.get("job_id"), [])
             if any(r.billing for r in mine):
@@ -1620,13 +1811,15 @@ def _settle_open(platform: Any, adapter: Any, target: str, rep: SweepReport, now
             if any(not r.cost_known for r in mine):
                 rep.problems.append(f"run {j.run_id} attempt {n}: the provider cannot say what "
                                     f"{', '.join(r.id for r in mine if not r.cost_known)} charged, so its estimate "
-                                    "stays outstanding")
+                                    f"stays outstanding (settle it: rplat jobs close {j.run_id} --attempt {n})")
                 continue
             if not mine and h.get("paid"):
                 rep.problems.append(f"run {j.run_id} attempt {n}: the provider lists no resource for job "
-                                    f"{a.get('job_id')}; its cost is unknown, so its estimate stays outstanding")
+                                    f"{a.get('job_id')}; its cost is unknown, so its estimate stays outstanding "
+                                    f"(settle it: rplat jobs close {j.run_id} --attempt {n})")
                 continue
-            cost = max([float((ended or {}).get("cost_usd") or 0.0), sum(r.cost_usd for r in mine)])
+            seen = next((e for e in j.of("outcome") if e.get("attempt") == n), None) if ended is None else None
+            cost = max([float((ended or seen or {}).get("cost_usd") or 0.0), sum(r.cost_usd for r in mine)])
             ledger = Ledger(meta, j.workspace_id, SpendPolicy.load(platform.home))
             try:
                 if mine:
@@ -1636,9 +1829,14 @@ def _settle_open(platform: Any, adapter: Any, target: str, rep: SweepReport, now
                     fields: dict[str, Any] = {}
                     if lost:
                         fields.update(unmirrored=str(lost[-1].get("detail") or "")[:1000], lost=lost[-1].get("lost"))
-                    _end_attempt(meta, j.workspace_id, j.run_id, n, state="failed", dropped=False, cost_usd=cost,
-                                 seconds=0.0, detail=f"{said}; settled by a sweep once the provider said its "
-                                                     "resources stopped", **fields)
+                    elif seen is not None and seen.get("unmirrored"):
+                        fields.update(unmirrored=str(seen["unmirrored"])[:1000], lost=seen.get("lost"))
+                    state, how = "failed", ""
+                    if seen is not None and seen.get("state") in ("succeeded", "failed", "cancelled"):
+                        state, how = seen["state"], f"; the adapter had said it {seen['state']} ({seen.get('detail')})"
+                    _end_attempt(meta, j.workspace_id, j.run_id, n, state=state, dropped=False, cost_usd=cost,
+                                 seconds=0.0, detail=(f"{said}; settled by a sweep once the provider said its "
+                                                      f"resources stopped{how}")[:1000], **fields)
                 row, wrote = _record_actual(ledger, meta, j.workspace_id, j.run_id, n, a["estimate_id"], cost,
                                             h.get("member_id"),
                                             f"attempt {n}: settled by a sweep once its resources stopped")
@@ -1647,6 +1845,17 @@ def _settle_open(platform: Any, adapter: Any, target: str, rep: SweepReport, now
             except (SpendRefused, RuntimeError) as e:
                 rep.problems.append(f"run {j.run_id} attempt {n}: the actual could not be recorded: {e}")
         _end_if_settled(meta, j.workspace_id, j.run_id, now, rep)
+
+
+def _journaled_charge(j: Journal, n: int) -> Decimal:
+    """What the journal says attempt ``n`` was charged: its actual and any shortfall recorded after it."""
+    total = Decimal("0")
+    for e in [j.actual(n) or {}] + [x for x in j.of("shortfall") if x.get("attempt") == n]:
+        try:
+            total += Decimal(str(e.get("amount") or "0"))
+        except ArithmeticError:
+            pass
+    return total
 
 
 def _runner_state(claim: Mapping[str, Any] | None) -> tuple[str, str]:
@@ -1672,8 +1881,21 @@ def _runner_state(claim: Mapping[str, Any] | None) -> tuple[str, str]:
     except ProcessLookupError:
         return "gone", f"its runner (pid {pid} on {host}) no longer runs"
     except PermissionError:
-        return "alive", f"a process with its runner's pid {pid} still runs"
-    return "alive", f"its runner (pid {pid}) still runs"
+        return "alive", f"a process with its runner's pid {pid} still runs (its runner, or one that took its pid)"
+    if _zombie(pid):
+        return "gone", f"its runner (pid {pid} on {host}) has exited (a zombie not yet reaped)"
+    return "alive", f"a process with its runner's pid {pid} still runs (its runner, or one that took its pid)"
+
+
+def _zombie(pid: int) -> bool:
+    """True only when ``ps`` says ``pid`` is a zombie: it exited and runs nothing. Unreadable: False (alive)."""
+    import subprocess
+
+    try:
+        out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.returncode == 0 and out.stdout.strip().upper().startswith("Z")
 
 
 def _end_if_settled(meta: Any, workspace_id: str, run_id: str, now: float, rep: SweepReport) -> None:
@@ -1693,7 +1915,8 @@ def _end_if_settled(meta: Any, workspace_id: str, run_id: str, now: float, rep: 
         return
     runner, said = _runner_state(last)
     if runner == "unknown":
-        rep.problems.append(f"run {run_id}: every attempt ended and settled and the run has no end; {said}")
+        rep.problems.append(f"run {run_id}: every attempt ended and settled and the run has no end; {said} (a "
+                            f"person ends it: rplat jobs close {run_id} --attempt <its last> --amount 0)")
     if runner != "gone":
         return
     n = max(int(x) for x in numbers if isinstance(x, int))
@@ -1716,38 +1939,399 @@ def _end_if_settled(meta: Any, workspace_id: str, run_id: str, now: float, rep: 
         rep.problems.append(f"run {run_id}: its end could not be written: {e}")
 
 
-def list_runs(platform: Any, workspace_id: str) -> list[dict[str, Any]]:
-    """Every run of the workspace: state, attempts, cost so far (recorded actuals, else the estimate as a bound)."""
+def _ledger_links(meta: Any, workspace_id: str) -> tuple[dict[str, Any], dict[tuple[str, int], Any], dict[str, Any]]:
+    """The workspace's ledger rows read as stored (a ledger that does not check out is still shown, never trusted
+    for spend): by id, each estimate a compute attempt admitted by (run, attempt), and each actual by its estimate."""
     from rplat.schema import CostEntry
 
-    rows = {e.id: e for e in platform.meta.find(CostEntry) if e.workspace_id == workspace_id}
+    rows = {e.id: e for e in meta.find(CostEntry) if e.workspace_id == workspace_id}
+    linked: dict[tuple[str, int], Any] = {}
+    actual_of: dict[str, Any] = {}
+    for e in rows.values():
+        try:
+            note = json.loads(e.note)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(note, dict):
+            continue
+        if e.kind == "estimate" and isinstance(note.get("run_id"), str) and isinstance(note.get("attempt"), int):
+            linked[(note["run_id"], note["attempt"])] = e
+        elif e.kind == "actual" and isinstance(note.get("against"), str) and note.get("adds_to") is None:
+            actual_of[note["against"]] = e  # its first actual; a shortfall adds to it (``_shortfalls``)
+    return rows, linked, actual_of
+
+
+def _shortfalls(rows: Mapping[str, Any]) -> dict[str, Decimal]:
+    """What shortfall rows (``Ledger.record_shortfall``) add to each estimate's actual."""
+    out: dict[str, Decimal] = {}
+    for e in rows.values():
+        try:
+            note = json.loads(e.note)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(note, dict) and e.kind == "actual" and isinstance(note.get("adds_to"), str) \
+                and isinstance(note.get("against"), str):
+            out[note["against"]] = out.get(note["against"], Decimal("0.00")) + e.amount
+    return out
+
+
+def list_runs(platform: Any, workspace_id: str) -> list[dict[str, Any]]:
+    """Every run of the workspace: state, attempts and cost so far (recorded actuals, else the estimate as a bound).
+    A claim whose runner died before it named its attempt shows too, with the estimate admitted for it. A run being
+    resumed (a claim newer than its end) is running, not the state its last round ended in."""
+    rows, linked, actual_of = _ledger_links(platform.meta, workspace_id)
+    extra = _shortfalls(rows)
     out = []
     for j in journals(platform.meta, workspace_id):
         h = j.head or {}
         spent, bound, att = Decimal("0.00"), Decimal("0.00"), []
-        for a in j.attempts():
-            n = a["attempt"]
+        entries = {a["attempt"]: a for a in j.attempts()}
+        numbers = sorted({x for x in [c.get("attempt") for c in j.of("claim")] + list(entries)
+                          if isinstance(x, int) and not isinstance(x, bool)})
+        for n in numbers:
+            a = entries.get(n)
             act, ae = j.actual(n), j.attempt_end(n)
-            est = rows.get(a.get("estimate_id"))
-            if act is not None:
-                spent += Decimal(act["amount"])
+            est = rows.get(a.get("estimate_id")) if a is not None else linked.get((j.run_id, n))
+            amount = act["amount"] if act is not None else None
+            if amount is None and est is not None and est.id in actual_of:  # settled in the ledger, not journaled
+                amount = str(actual_of[est.id].amount)
+            if amount is not None and est is not None and est.id in extra:  # the provider charged more
+                amount = str(Decimal(amount) + extra[est.id])
+            if amount is not None:
+                spent += Decimal(amount)
             elif est is not None:
                 bound += est.amount
-            open_state = "unknown" if a.get("submit_unknown") and not a.get("job_id") else "running"
-            att.append({"attempt": n, "job_id": a.get("job_id"), "state": (ae or {}).get("state", open_state),
-                        "dropped": (ae or {}).get("dropped", False), "actual": act["amount"] if act else None,
+            if a is None:
+                open_state = "claimed"  # its runner had not named a job yet
+            else:
+                open_state = "unknown" if a.get("submit_unknown") and not a.get("job_id") else "running"
+            att.append({"attempt": n, "job_id": (a or {}).get("job_id"), "state": (ae or {}).get("state", open_state),
+                        "dropped": (ae or {}).get("dropped", False), "actual": amount,
                         "unmirrored": (ae or {}).get("unmirrored", ""), "lost": (ae or {}).get("lost"),
                         "estimate": str(est.amount) if est is not None else None,
-                        "leftover": any(x.get("attempt") == n for x in j.of("leftover"))
-                        and act is None})
+                        "estimate_id": est.id if est is not None else None,
+                        "closed_by": (ae or {}).get("closed_by"),
+                        "leftover": any(x.get("attempt") == n for x in j.of("leftover")) and amount is None})
         end = j.end
-        state = "broken" if j.problems else (end.get("state") if end else "running")
+        claims = j.of("claim")
+        resumed = end is not None and bool(claims) and int(claims[-1].get("seq", -1)) > int(end.get("seq", -1))
+        if j.problems:
+            state, reason = "broken", ""
+        elif end is None:
+            state, reason = "running", ""
+        elif resumed:
+            state = "running"
+            reason = f"resumed at attempt {claims[-1].get('attempt')}; the round before ended {end.get('state')}"
+        else:
+            state, reason = end.get("state"), end.get("reason", "")
         out.append({"run_id": j.run_id, "name": h.get("name"), "target": h.get("target"),
-                    "adapter": h.get("adapter"), "state": state, "reason": (end or {}).get("reason", ""),
+                    "adapter": h.get("adapter"), "state": state, "reason": reason,
                     "attempts": att, "spent": str(spent), "outstanding": str(bound),
                     "mirrored": sorted(j.mirror()), "problems": j.problems,
                     "started_at": h.get("at")})
     return out
+
+
+@dataclass
+class Closed:
+    """What ``close_attempt`` did: the attempt's end (None when it had one), the ledger actual (None when there was no
+    estimate), whether this call wrote that actual, and the run's end (None when the run is not over yet)."""
+
+    run_id: str
+    attempt: int
+    attempt_end: dict[str, Any] | None
+    actual_id: str | None
+    amount: str | None
+    wrote_actual: bool
+    run_end: dict[str, Any] | None
+    #: Said to the person: an amount given that was not used (the estimate was settled already).
+    note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"run_id": self.run_id, "attempt": self.attempt, "attempt_end": self.attempt_end,
+                "actual_id": self.actual_id, "amount": self.amount, "wrote_actual": self.wrote_actual,
+                "run_end": self.run_end, "note": self.note}
+
+
+def close_attempt(platform: Any, *, workspace_id: str, run_id: str, attempt: int, amount: Any, reason: str,
+                  member_id: str, approver: Any = None, adapter: Any = None, settings: str | Path | None = None,
+                  policy: SpendPolicy | None = None) -> Closed:
+    """A person closes attempt ``attempt`` of ``run_id``: what no runner or sweep can end (see the module doc).
+
+    Refused (``JobsRefused("close", ...)``, nothing written) for: a run or attempt that does not read, an attempt
+    already ended and settled, a blank reason, a runner still running on this machine (whatever the attempt's
+    state), a provider list that cannot be read, anything on it billing that is this attempt's or that no attempt
+    names (it may be this one's machine), a named job whose status the adapter reads and is not over, or an amount
+    for an attempt with no estimate. The settlement itself is ``Ledger.settle``: any amount but the estimate needs
+    ``approver`` to name a person signed in (``ApprovalRefused`` otherwise). What is recorded is never below what
+    the provider (or the runner's journal) says the job charged, whole cents up, written once at that figure (so the
+    estimate never holds less in between), and said; a charge above the estimate is recorded as the provider's
+    figure (``record_actual``, no person). It is never below the estimate either (an amount below it is raised to
+    it, and said) when the attempt names no job, its runner was on another host, or the provider's list does not
+    show the job's resources stopped with a known charge: that runner may still be inside submit, the list may lag
+    or not have priced it, and nothing here can tell. Then the attempt's end is written (``closed_by``, its cost the ledger's), only onto the
+    journal as this close read it (anything else written meanwhile refuses the end, by name) and, once every
+    attempt of the run ended and settled, the run's end. Each step is written once, so a close that stopped part way
+    is run again to finish."""
+    from rplat.improve.ledger import money
+    from rplat.schema import is_id
+
+    bad = []
+    if not is_id(workspace_id, "ws"):
+        bad.append(f"workspace {workspace_id!r} is not a workspace id (ws_...)")
+    if not is_id(member_id, "mem"):
+        bad.append(f"member {member_id!r} is not a member id (mem_...)")
+    if not is_id(run_id, "job"):
+        bad.append(f"run {run_id!r} is not a run id (job_...)")
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+        bad.append(f"attempt must be a whole number >= 1, got {attempt!r}")
+    if not isinstance(reason, str) or not reason.strip():
+        bad.append("a close needs a reason")
+    try:
+        amt = money(amount, "amount")
+    except ValueError as e:
+        bad.append(str(e))
+    if bad:
+        raise JobsRefused("close", bad)
+    reason = " ".join(reason.split())[:400]
+    meta, n = platform.meta, attempt
+    j = journal(meta, workspace_id, run_id)
+    h = j.head
+    if j.problems or h is None:
+        raise JobsRefused("close", f"run {run_id}: " + "; ".join(j.problems or ["no such run"]))
+    claim = _claim_of(j, n)
+    entry = next((a for a in j.attempts() if a.get("attempt") == n), None)
+    if claim is None and entry is None:
+        raise JobsRefused("close", f"run {run_id} has no attempt {n}")
+    policy = policy or SpendPolicy.load(platform.home)
+    ledger = Ledger(meta, workspace_id, policy)
+    try:
+        st = ledger.state()
+    except SpendRefused as e:
+        raise JobsRefused("close", [f"the ledger does not check out: {x}" for x in e.reasons]) from None
+    if entry is not None and isinstance(entry.get("estimate_id"), str):
+        est = next((r for r in st.rows if r.entry.id == entry["estimate_id"]), None)
+        if est is None or est.entry.kind != "estimate":
+            raise JobsRefused("close", f"attempt {n} of run {run_id} names estimate {entry['estimate_id']}, which is "
+                                       "not an estimate in the ledger")
+    else:
+        est = next((r for r in st.rows if r.run_id == run_id and r.attempt == n), None)
+    ended, journaled = j.attempt_end(n), j.actual(n)
+    settled = est is not None and st.actual_of(est.entry.id) is not None
+    runner, said = _runner_state(claim)
+    if runner == "alive":  # whatever its state: it may be between its end and its teardown and actual
+        raise JobsRefused("close", f"attempt {n} of run {run_id}: {said}; it ends, tears down and settles the attempt "
+                                   "itself (stop it first)")
+    if ended is not None and (est is None or (settled and journaled is not None)):
+        if _runner_state(_claim_of(j, max(_numbers(j))))[0] != "alive":  # all settled, no end: a runner elsewhere
+            end_entry = _end_closed(meta, workspace_id, run_id, n, member_id, reason)
+            if end_entry is not None:
+                return Closed(run_id, n, None, (journaled or {}).get("actual_id"), (journaled or {}).get("amount"),
+                              False, end_entry)
+        raise JobsRefused("close", f"attempt {n} of run {run_id} already ended ({ended.get('state')}) and is settled")
+    if est is None and amt != 0:
+        raise JobsRefused("close", f"attempt {n} of run {run_id} has no estimate in the ledger (its runner stopped "
+                                   "before any money was admitted): there is nothing to settle; give the amount 0")
+    note = ""
+    named = isinstance((entry or {}).get("job_id"), str)
+    if est is not None and not settled and (runner != "gone" or not named) and amt < est.entry.amount:
+        # its runner may still be inside submit, or its job still bill: no clock here can tell, so nothing is freed
+        note = (f"attempt {n} {'names no job' if not named else 'had its runner elsewhere'} ({said}), so a close "
+                f"records at least its estimate: {est.entry.amount}, not the {amt} given")
+        amt = est.entry.amount
+    if est is not None and not settled and approver is not None and amt != est.entry.amount:
+        who = approver.person(meta, workspace_id)  # the yes first, then the provider: nothing starts unseen between
+
+        class _Said:
+            def person(self, meta: Any, workspace_id: str) -> dict[str, Any]:
+                return who  # the ledger reads this person again, pinned, in the step that writes
+
+        approver = _Said()
+    if (ended is None and (entry is not None or est is not None)) or (est is not None and not settled):
+        charged, sure = _provider_clear(platform, h, entry, run_id, n, adapter, settings)  # a job may have started
+        if not sure and est is not None and not settled and amt < est.entry.amount:
+            note = (f"the provider's list does not show the resources of job {(entry or {}).get('job_id')} stopped "
+                    "with a known charge (it may lag, or not have priced them yet), so a close records at least its "
+                    f"estimate: {est.entry.amount}, not the {amt} given")
+            amt = est.entry.amount
+        told = ended if ended is not None and not ended.get("closed_by") else \
+            next((e for e in j.of("outcome") if e.get("attempt") == n), None)
+        try:  # what its runner was told, as a sweep counts it: the larger figure, whole cents up
+            charged = max(charged, cents_up(float((told or {}).get("cost_usd") or 0.0)))
+        except (TypeError, ValueError):
+            pass
+    else:
+        charged = Decimal("0.00")
+    actual_id, amount_s, wrote = None, None, False
+    seen, mine = len(j.entries), set()  # the journal as read, and what this close writes to it
+    if est is not None:
+        found = st.actual_of(est.entry.id)
+        if found is None:  # one write, at the charge if that is more: the estimate never holds less in between
+            try:
+                if charged > max(amt, est.entry.amount):  # the provider's figure, a fact: recorded as a sweep would
+                    row = ledger.record_actual(est.entry.id, charged, recorded_by=member_id, training_job_id=run_id,
+                                               note=f"run {run_id} attempt {n} closed: {reason}; the provider says "
+                                                    f"its job {(entry or {}).get('job_id')} charged {charged}"[:400])
+                else:
+                    row = ledger.settle(est.entry.id, max(amt, charged),
+                                        reason=f"run {run_id} attempt {n} closed: {reason}", member_id=member_id,
+                                        approver=approver, run=(run_id, n) if est.run_id else None)
+                wrote = True
+                if row.amount > amt:
+                    note = "; ".join(x for x in (note, f"the provider says its job charged {charged}, more than the "
+                                                       f"{amt} given: {row.amount} is recorded") if x)
+            except SpendRefused as e:
+                again = ledger.state().actual_of(est.entry.id)  # recorded meanwhile (a sweep, the runner): theirs
+                if again is None:
+                    raise JobsRefused("close", e.reasons) from None
+                row = again.entry
+        else:
+            row = found.entry
+        if charged > ledger.state().charged(est.entry.id):  # the provider's figure, as a sweep would record it
+            short = ledger.record_shortfall(est.entry.id, charged, recorded_by=member_id, training_job_id=run_id,
+                                            note=f"run {run_id} attempt {n}: the provider says its job "
+                                                 f"{(entry or {}).get('job_id')} charged {charged}")
+            if short is not None:
+                mine.add(append(meta, workspace_id, run_id, "shortfall", attempt=n, actual_id=short.id,
+                                amount=str(short.amount), provider_usd=float(charged))["seq"])
+                note = "; ".join(x for x in (note, f"the provider says its job charged {charged}, more than the "
+                                                   f"{row.amount} settled: the difference {short.amount} is recorded "
+                                                   f"too ({short.id})") if x)
+        total = ledger.state().charged(est.entry.id)
+        actual_id, amount_s = row.id, str(total)
+        if not wrote and row.amount != amt:  # (and any charge above it is a shortfall row, above)
+            note = "; ".join(x for x in (note, f"estimate {est.entry.id} was already settled at {row.amount} ({row.id}, "
+                                                f"by {row.recorded_by}); the amount {amt} given is not used") if x)
+
+        def journaled_already(jj: Journal) -> str | None:
+            return "already journaled" if jj.actual(n) is not None else None
+
+        try:
+            mine.add(append(meta, workspace_id, run_id, "actual", unless=journaled_already, attempt=n,
+                            actual_id=row.id, amount=str(row.amount), provider_usd=None,
+                            **({"closed_by": member_id} if wrote else {}))["seq"])
+        except Claimed:
+            pass
+    end_entry = None
+    if ended is None:  # the state the adapter said, if its runner journaled it before it stopped; else failed
+        said_ = next((e for e in j.of("outcome") if e.get("attempt") == n), None) or {}
+        state = said_.get("state") if said_.get("state") in ("succeeded", "failed", "cancelled") else "failed"
+        fields = {"unmirrored": str(said_["unmirrored"])[:1000], "lost": said_.get("lost")} \
+            if said_.get("unmirrored") else {}
+        how = f"; the adapter had said it {state} ({said_.get('detail')})" if said_ else ""
+
+        def moved(jj: Journal) -> str | None:  # compare and set: the end goes only onto the journal judged above
+            new = [f"{e.get('entry')} (entry {e.get('seq')})" for e in jj.entries[seen:] if e.get("seq") not in mine]
+            return ", ".join(new) or None
+
+        try:
+            end_entry = append(meta, workspace_id, run_id, "attempt_end", unless=moved, attempt=n, state=state,
+                               dropped=False, cost_usd=float(amount_s if amount_s is not None else amt),
+                               seconds=0.0, closed_by=member_id,
+                               detail=f"closed by hand by {member_id}: {reason} ({said}){how}"[:1000], **fields)
+        except Claimed as e:
+            raise JobsRefused("close", f"attempt {n} of run {run_id}: its journal moved while this close ran ({e}), "
+                                       "so the attempt is not ended on what was judged; read it again (rplat jobs "
+                                       f"list) and run the close again{'; ' + note if note else ''}") from None
+    return Closed(run_id, n, end_entry, actual_id, amount_s, wrote, _end_closed(meta, workspace_id, run_id, n,
+                                                                               member_id, reason), note)
+
+
+def _provider_clear(platform: Any, h: Mapping[str, Any], entry: Mapping[str, Any] | None, run_id: str, n: int,
+                    adapter: Any, settings: str | Path | None) -> tuple[Decimal, bool]:
+    """Refuse a close while the provider's list cannot be read, or shows billing either this attempt's job or, when
+    the attempt names no job (its submit's outcome is unknown, or its runner died before naming it), anything no
+    attempt of any run names: that may be this attempt's machine. Returns what the provider says this attempt's job
+    charged (whole cents up; 0 when it names no job or lists nothing it can price), and whether that is the word on
+    it: False when the list does not show the job's resources stopped with a known charge (a lagging list shows
+    nothing for a job that still bills; an unpriced one counts nothing yet)."""
+    target = str(h.get("target") or "")
+    if adapter is None:
+        try:
+            targets = load_targets(platform.home, settings)
+        except JobsRefused as e:
+            raise JobsRefused("close", e.reasons) from None
+        if target not in targets:
+            raise JobsRefused("close", f"run {run_id} ran on target {target!r}, which is not configured now: its "
+                                       "provider cannot be asked")
+        try:
+            adapter, _, problems = _tracked(platform, open_target(platform, targets[target]), target)
+        except JobsRefused as e:
+            raise JobsRefused("close", e.reasons) from None
+        if problems:
+            raise JobsRefused("close", problems)
+    if not callable(getattr(adapter, "resources", None)):
+        raise JobsRefused("close", f"target {target}: its adapter cannot list its resources")
+    try:
+        resources = list(adapter.resources())
+    except Exception as e:  # noqa: BLE001
+        raise JobsRefused("close", f"target {target}: the provider's resources could not be read ({type(e).__name__}: "
+                                   f"{e}), so whether attempt {n} still bills cannot be told") from None
+    job_id = (entry or {}).get("job_id")
+    if isinstance(job_id, str):
+        mine = [r.id for r in resources if r.billing and r.job_id == job_id]
+        if mine:
+            raise JobsRefused("close", f"attempt {n} of run {run_id}: the provider lists {mine} of its job {job_id} "
+                                       "still billing; stop it first (rplat jobs sweep --terminate once it is a "
+                                       "leftover, or at the provider)")
+        try:  # a job the list does not show may still run: the adapter must say it is over, if it can name it
+            st = adapter.status(job_id)
+        except KeyError:  # an adapter opened here cannot name a job another process started: only a list that shows
+            st = None  # its resources stopped and priced says it is over
+        except Exception as e:  # noqa: BLE001
+            raise JobsRefused("close", f"attempt {n} of run {run_id}: the status of its job {job_id} cannot be read "
+                                       f"({type(e).__name__}: {e}), so whether it still runs cannot be told") from None
+        if st is not None and not st.done:
+            raise JobsRefused("close", f"attempt {n} of run {run_id}: the adapter says its job {job_id} is "
+                                       f"{st.state!r}; stop it first (rplat jobs sweep --terminate, or at the "
+                                       "provider)")
+        its = [r for r in resources if r.job_id == job_id]
+        sure = bool(its) and all(r.cost_known for r in its)  # else it may lag, or not have priced it yet
+        return cents_up(sum(float(r.cost_usd) for r in its if r.cost_known)), sure
+    named = _attempts_by_job(platform.meta)
+    stray = [r.id for r in resources if r.billing and not (r.job_id and r.job_id in named)]
+    if stray:
+        raise JobsRefused("close", f"attempt {n} of run {run_id} names no job, and target {target} lists {stray} "
+                                   "billing that no attempt names: one may be this attempt's machine; stop them first "
+                                   "(rplat jobs sweep --terminate)")
+    return Decimal("0.00"), True
+
+
+def _numbers(j: Journal) -> set[int]:
+    """Every attempt number the run claimed or journaled."""
+    return {x for x in [c.get("attempt") for c in j.of("claim")] + [a.get("attempt") for a in j.attempts()]
+            if isinstance(x, int) and not isinstance(x, bool)}
+
+
+def _end_closed(meta: Any, workspace_id: str, run_id: str, n: int, member_id: str, reason: str) -> dict[str, Any] | None:
+    """The run's end after a close, once every attempt it claimed ended and every estimate it admitted is settled,
+    and only onto the journal as judged (anything written meanwhile wins). None when it is not over, or already
+    has an end newer than its last claim."""
+    j = journal(meta, workspace_id, run_id)
+    claims = j.of("claim")
+    if j.problems or not claims:
+        return None
+    if j.end is not None and int(j.end.get("seq", -1)) > int(claims[-1].get("seq", 0)):
+        return None
+    numbers = _numbers(j)
+    if any(j.attempt_end(x) is None for x in numbers):
+        return None
+    if any(j.actual(a.get("attempt")) is None and isinstance(a.get("estimate_id"), str) for a in j.attempts()):
+        return None
+    last = j.attempt_end(max(numbers)) or {}
+    state = last.get("state") if last.get("state") in ("succeeded", "cancelled") and not last.get("unmirrored") \
+        else "failed"
+    seen = len(j.entries)
+
+    def moved(jj: Journal) -> str | None:
+        return "the journal moved" if len(jj.entries) != seen else None
+
+    try:
+        return append(meta, workspace_id, run_id, "end", unless=moved, state=state, request_id=None,
+                      reason=f"attempt {max(numbers)} {last.get('state')}; ended by hand by {member_id} (closing "
+                             f"attempt {n}): {reason}")
+    except Claimed:
+        return None
 
 
 def leftover_alerts(meta: Any, workspace_id: str | None = None) -> list[Any]:
