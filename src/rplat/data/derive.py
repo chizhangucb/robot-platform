@@ -168,6 +168,40 @@ def _exceptions(ds: Datasets, workspace_id: str, sessions: Sequence[str], statio
     return out
 
 
+def _kept_key(ds: Datasets, session_id: str, key: str) -> str:
+    """The raw file key to index ``session_id`` under (CHI-981). Re-ingesting a session from another path (a copy
+    outside home/sessions) used to rewrite its ``raw_log_key`` to that path, and retention then counted the original
+    blob key as held only by other sessions. So a key a store already holds for the session (the index's copy, else
+    the meta store's) is kept whenever the blob store holds bytes under it: retention must go on seeing it as this
+    session's. The file is still read from where it was given. A stored key with no bytes in the blob store holds
+    nothing retention could delete, so ``key`` (where the file is) replaces it, as before: later commands find the
+    file there."""
+    from rplat.schema import Session
+
+    held: list[str] = []
+    if ds.index is not None:
+        try:
+            held.append(ds.index.session(session_id).raw_log_key or "")
+        except KeyError:
+            pass
+    got = ds.meta.try_get(Session, session_id)
+    if got is not None:
+        held.append(got.raw_log_key or "")
+    for k in held:
+        if k and k != key and _in_blob_store(ds, k):
+            return k
+    return key
+
+
+def _in_blob_store(ds: Datasets, key: str) -> bool:
+    if ds.blob is None:
+        return False
+    try:
+        return bool(ds.blob.exists(key))
+    except ValueError:  # not a key of the blob store (an absolute path)
+        return False
+
+
 def _resolve_sources(ds: Datasets, sources: Sequence[str]) -> list[Episode]:
     """Index the raw files named (a path is ingested; an id must already be in the index) and return their
     captured episodes, in session then episode order."""
@@ -181,7 +215,9 @@ def _resolve_sources(ds: Datasets, sources: Sequence[str]) -> list[Episode]:
                 raise ValueError("raw files need an index to be read into: pass one")
             sid = SessionReader(p).meta.session_id
             home_sessions = (ds.home / "sessions").resolve() if ds.home else None
-            key = None if home_sessions == p.resolve().parent else str(p.resolve())  # remember where it is
+            # inside home/sessions: the key the index gives it; elsewhere: remember where it is
+            key = f"sessions/{p.name}" if home_sessions == p.resolve().parent else str(p.resolve())
+            key = _kept_key(ds, sid, key)  # a session keeps a key that holds its bytes (CHI-981)
             built = ds.index.ingest(p, raw_log_key=key, meta=ds.meta)
             # a crashed file is read through its recovered copy, checked against the copy's own recorded hash
             ds.paths[sid] = built.recovery.path if built.recovery is not None else p

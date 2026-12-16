@@ -22,9 +22,23 @@ WS, STA = new_id("ws"), new_id("sta")
 SES, EP, EP2 = new_id("ses"), new_id("ep"), new_id("ep")
 
 
-@pytest.fixture(params=["fake", "sqlite"])
+@pytest.fixture(params=["fake", "sqlite", "postgres"])
 def store(request, tmp_path):
-    return FakeMetaStore() if request.param == "fake" else SQLiteStore(str(tmp_path / "m.sqlite"))
+    """Every meta adapter. Postgres runs against a live database (CHI-985: ``RPLAT_PG_URL`` and
+    ``--force-enable-socket``, as CI's postgres job does), in a schema of its own, dropped afterwards."""
+    if request.param == "fake":
+        yield FakeMetaStore()
+    elif request.param == "sqlite":
+        yield SQLiteStore(str(tmp_path / "m.sqlite"))
+    else:
+        from rplat.adapters.meta.postgres import PostgresStore
+
+        url, schema = request.getfixturevalue("pg_schema")
+        s = PostgresStore(url, schema)
+        try:
+            yield s
+        finally:
+            s.engine.dispose()
 
 
 def fence(store, type="raw_session_deleting"):
@@ -119,7 +133,8 @@ def test_a_session_holding_a_fenced_key_is_refused_unless_it_is_the_one_being_de
 
 
 def _pre_fence(path):
-    """A store as an rplat from before the fences table left it: records and links, no fences table."""
+    """A store as an rplat from before the fences table left it: records and links, no fences table (and so no
+    ``store_upgrades`` either, which came after it)."""
     import sqlite3
 
     old = SQLiteStore(path)
@@ -127,6 +142,7 @@ def _pre_fence(path):
     old.engine.dispose()
     with sqlite3.connect(path) as c:
         c.execute("DROP TABLE fences")
+        c.execute("DROP TABLE store_upgrades")
 
 
 def _upgraded(tmp_path, *events):
@@ -191,9 +207,15 @@ def test_a_backfill_never_puts_back_a_fence_cancelled_meanwhile(tmp_path):
 
     from rplat.adapters.meta._sql import Fence
 
+    from sqlalchemy import delete
+
+    from rplat.adapters.meta._sql import Upgrade
+
     store = SQLiteStore(str(tmp_path / "m.sqlite"))
     ev = fence(store)
     db = store._db
+    with store.engine.begin() as c:  # a database whose backfill has not run yet (CHI-999: it runs once)
+        c.execute(delete(Upgrade))
     real = db._fence_bodies
 
     def cancel_meanwhile():
@@ -206,3 +228,96 @@ def test_a_backfill_never_puts_back_a_fence_cancelled_meanwhile(tmp_path):
     with store.engine.connect() as c:
         assert c.execute(select(func.count()).select_from(Fence)).scalar() == 0
     store.put(dependents()["trial"])  # the lift is real
+
+
+# ---------------------------------------------------------------- CHI-985: the fence lock across two connections
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def two(request, tmp_path):
+    """Two store instances on one database, as two processes would hold them."""
+    if request.param == "sqlite":
+        a = SQLiteStore(str(tmp_path / "m.sqlite"))
+    else:
+        from rplat.adapters.meta.postgres import PostgresStore
+
+        url, schema = request.getfixturevalue("pg_schema")
+        a = PostgresStore(url, schema)
+    b = a.reopen()
+    try:
+        yield a, b
+    finally:
+        a.engine.dispose()
+        b.engine.dispose()
+
+
+def _paused(store, when):
+    """Pause ``store``'s write transaction of a record for which ``when(record)`` holds, right after its fence
+    check and link rows, before its commit. Returns (inside, go) events."""
+    import threading
+
+    inside, go = threading.Event(), threading.Event()
+    real = store._db._set_links
+
+    def set_links(s, record):
+        real(s, record)
+        if when(record):
+            inside.set()
+            assert go.wait(30), "never released"
+
+    store._db._set_links = set_links
+    return inside, go
+
+
+def _run(fn):
+    import threading
+
+    out: list = []
+
+    def body():
+        try:
+            out.append(fn())
+        except Exception as e:  # noqa: BLE001 - the test inspects what it was
+            out.append(e)
+
+    t = threading.Thread(target=body)
+    t.start()
+    return t, out
+
+
+def test_a_dependent_written_while_a_fence_commits_waits_then_is_refused(two):
+    """The fence's transaction is open (its rows written, not committed). A trial written through another
+    connection waits for it (Postgres: its SHARE lock on fences waits for the fence's ROW EXCLUSIVE), then sees the
+    fence and is refused. Nothing is stored."""
+    a, b = two
+    inside, go = _paused(a, lambda r: getattr(r, "type", None) == "raw_session_deleting")
+    tf, fout = _run(lambda: fence(a))
+    assert inside.wait(30)
+    trial = dependents()["trial"]
+    tt, tout = _run(lambda: b.put(trial))
+    tt.join(timeout=1.0)
+    assert tt.is_alive(), f"the trial did not wait for the fence's transaction: {tout}"
+    go.set()
+    tf.join(30)
+    tt.join(60)
+    assert fout and isinstance(fout[0], Event), fout
+    assert tout and isinstance(tout[0], Fenced), tout
+    assert b.try_get(Trial, trial.id) is None and a.try_get(Trial, trial.id) is None
+
+
+def test_a_fence_written_while_a_dependent_commits_waits_and_the_dependent_lands_first(two):
+    """The other order: a trial's transaction is open past its fence check. The fence write waits for it, so the
+    trial commits first and is there for retention's recheck, which runs after the fence commits."""
+    a, b = two
+    trial = dependents()["trial"]
+    inside, go = _paused(b, lambda r: r.id == trial.id)
+    tt, tout = _run(lambda: b.put(trial))
+    assert inside.wait(30)
+    tf, fout = _run(lambda: fence(a))
+    tf.join(timeout=1.0)
+    assert tf.is_alive(), f"the fence did not wait for the dependent's transaction: {fout}"
+    go.set()
+    tt.join(30)
+    tf.join(60)
+    assert tout == [trial] and fout and isinstance(fout[0], Event), (tout, fout)
+    assert a.get(Trial, trial.id) == trial  # visible to the recheck

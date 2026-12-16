@@ -144,6 +144,35 @@ class Fence(Base):
     owner = Column(String(40), nullable=True)  # the session the fence event deletes
 
 
+class Upgrade(Base):
+    """A one-time upgrade step that has run on this database (``name``), so an open does not run it again."""
+
+    __tablename__ = "store_upgrades"
+    name = Column(String(80), primary_key=True)
+    done_at = Column(UtcDateTime, nullable=False)
+
+
+#: The fence backfill's row in ``store_upgrades`` (the Postgres migrations write it too).
+FENCE_BACKFILL = "fences_backfill"
+#: The Postgres advisory lock every table creation takes, so two first opens never race (CHI-1027).
+_DDL_LOCK = 0x72706C6174  # "rplat"
+
+
+def create_tables(engine: Any, metadata: Any) -> None:
+    """``metadata.create_all`` that two processes can run at once on a new database (CHI-1027). A plain
+    ``create_all`` checks then creates, so of two first opens one failed with "table records already exists". Here
+    the check and the create run in one transaction that first takes the database's write lock (SQLite ``BEGIN
+    IMMEDIATE``) or an advisory lock (Postgres, where DDL is transactional): the second opener waits, then finds the
+    tables and creates nothing."""
+    with engine.connect() as c:
+        if c.dialect.name == "sqlite":
+            c.exec_driver_sql("BEGIN IMMEDIATE")
+        else:
+            c.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _DDL_LOCK})
+        metadata.create_all(c)
+        c.commit()
+
+
 _ATTEMPTS = 60  # a compare-and-set that loses retries from a fresh read; this many losses in a row is a bug
 
 
@@ -157,7 +186,7 @@ class SQLRecords:
             kw["connect_args"]["check_same_thread"] = False
             kw["connect_args"].setdefault("timeout", 30)  # wait for another process's write instead of failing
         self.engine = create_engine(url, future=True, **kw)
-        Base.metadata.create_all(self.engine)
+        create_tables(self.engine, Base.metadata)
         have = {c["name"] for c in inspect(self.engine).get_columns("records")}
         if not {"version", "chain"} <= have:
             raise RuntimeError("this database has a records table from an older rplat (no version column): "
@@ -178,21 +207,27 @@ class SQLRecords:
     @whole
     def _backfill_fences(self) -> None:
         """Fence rows for every fence event already stored (ADR 0015): a database from before the ``fences`` table
-        gets them on its first open, so a session deleted or mid-delete before the upgrade stays fenced. Safe to
-        run on every open and from two processes at once (a row that exists is skipped). The Postgres migration
-        ``20261216000000_fences.sql`` does the same in SQL."""
+        gets them on its first open, so a session deleted or mid-delete before the upgrade stays fenced. It runs
+        once per database: the transaction that writes the rows also writes ``store_upgrades`` row
+        ``fences_backfill``, and an open that finds that row reads no event (CHI-999: the scan read every event
+        body, about 165 ms per open at 200k events). Every fence event written since has its rows written in its
+        own transaction, so nothing is left for a later open to find. Safe from two processes at once (a row that
+        exists is skipped). The Postgres migration ``20261216000000_fences.sql`` does the same in SQL, and
+        ``20261217000000_store_upgrades.sql`` records that it ran."""
+        if self._upgraded(FENCE_BACKFILL):
+            return
         if self._sqlite:
             from sqlalchemy.dialects.sqlite import insert as upsert
         else:
             from sqlalchemy.dialects.postgresql import insert as upsert
         events = [x for x in (Event.model_validate_json(b) for b in self._fence_bodies()) if fence_ids(x)]
         rows = [{"dst_id": d, "src_id": e.id, "owner": fence_owner(e)} for e in events for d in fence_ids(e) or ()]
-        if not rows:
-            return
+        done = upsert(Upgrade).values(name=FENCE_BACKFILL, done_at=datetime.now(timezone.utc)).on_conflict_do_nothing()
         with self._lock, self.Session.begin() as s:
             if not self._sqlite:  # waits for a fence write in flight (ROW EXCLUSIVE), as _check_fence does
                 s.execute(text("LOCK TABLE fences IN SHARE ROW EXCLUSIVE MODE"))
-            for i in range(0, len(rows), 500):  # SQLite: this first write takes the database write lock
+            s.execute(done)  # SQLite: this first write takes the database write lock
+            for i in range(0, len(rows), 500):
                 s.execute(upsert(Fence).values(rows[i:i + 500]).on_conflict_do_nothing())
             # Read again under the lock: an event cancelled (or changed) since the read above keeps only the rows
             # it fences now, so a lifted fence is never put back.
@@ -205,6 +240,11 @@ class SQLRecords:
             for src, keep in now.items():
                 s.execute(delete(Fence).where(Fence.src_id == src, Fence.dst_id.not_in(sorted(keep)))
                           if keep else delete(Fence).where(Fence.src_id == src))
+
+    def _upgraded(self, name: str) -> bool:
+        """Whether the one-time upgrade step ``name`` has run on this database (one primary key read)."""
+        with self.Session() as s:
+            return s.get(Upgrade, name) is not None
 
     def _fence_bodies(self) -> list[str]:
         like = [Row.body.like(f'%"type":"{t}"%') for t in sorted(FENCE_EVENTS)]

@@ -35,7 +35,11 @@ Rules, all fail closed:
   name is gone), then deletes the hidden copy. If the rename fails, the export is still readable: its event becomes
   ``dataset_export_retraction_failed`` with the error, ``RetractionFailed`` is raised naming the path (the CLI exits
   3). A retraction that failed or was cut short (a hidden copy left, an event not yet cancelled) is retried at the
-  next export start and by ``rplat retention run --apply``, and reported by both (``retry_retractions``).
+  next export start and by ``rplat retention run --apply``, and reported by both (``retry_retractions``), whether
+  the export start then exports or is refused (``ExportRefused.retractions``).
+- Once the read after the export became visible passes, an ``export_checked`` event says so. An export event with
+  none (the process was killed between the rename and that read) is read again by ``rplat retention run --apply``
+  (``recheck_exports``): retracted if it may not stand now, else recorded as checked (CHI-999).
 - The meta store refuses the export event if retention is deleting a session it names (a fence, see
   ``rplat.store.integrity``): refused, nothing visible.
 - The action is the **applied** action (ADR 0008), read through the view. A step with no applied action refuses
@@ -95,6 +99,9 @@ CANCELLED_EVENT = "dataset_export_cancelled"
 #: An export that had to be retracted but is still readable at its path (the rename out of place failed).
 RETRACTION_FAILED = "dataset_export_retraction_failed"
 RETRACTING = ".retracting-"
+#: Written once an export's permissions were read again after it became visible and still allow it. An export event
+#: with none was cut short in between (a crash, a kill): ``recheck_exports`` (retention apply) checks it then.
+CHECKED_EVENT = "export_checked"
 #: The takeover phases (glossary): a frame is an intervention only when it sits in one. Autonomous frames are not,
 #: whoever drove them, and pause, sync, blend and rewind frames never reach a view.
 TAKEOVER_PHASES = frozenset({"takeover_start", "correcting", "handback"})
@@ -103,7 +110,12 @@ GAP_PERIODS = 1.5
 
 
 class ExportRefused(RevisionRefused):
-    """An export that must not be made. ``reasons`` names each episode and why."""
+    """An export that must not be made. ``reasons`` names each episode and why. ``retractions``: the earlier
+    retractions this export start retried, reported whether the export was made or refused (CHI-995)."""
+
+    def __init__(self, reasons: Sequence[str], *, retractions: Sequence[dict[str, Any]] = ()):
+        super().__init__(reasons)
+        self.retractions: tuple[dict[str, Any], ...] = tuple(retractions)
 
 
 class RetractionFailed(ExportRefused):
@@ -527,20 +539,7 @@ def settle(ds: Datasets, data: ExportData, bound: Sequence[dict[str, Any]] | Non
     With ``bound`` (the snapshot a manifest holds), any change to it, narrowing or not, also voids the export:
     the manifest would no longer say what the permissions are."""
     ds.refresh()
-    reasons: list[str] = []
-    try:
-        verify_revision(ds, data.revision)
-    except RevisionRefused as e:
-        reasons.extend(e.reasons)
-    decisions = []
-    for eid in data.source_episodes:
-        why = use_problem(ds, data.revision, eid)
-        if why:
-            reasons.append(why)
-        d = export_decision(ds, eid, data.fmt)
-        decisions.append(d)
-        if not d["allowed"]:
-            reasons.append(d["reason"])
+    reasons, decisions = _settle_problems(ds, data.revision, data.fmt, data.source_episodes)
     if bound is not None:
         was = {d["episode_id"]: d["chain"] for d in bound}
         for d in decisions:
@@ -550,6 +549,27 @@ def settle(ds: Datasets, data: ExportData, bound: Sequence[dict[str, Any]] | Non
     if reasons:
         raise ExportRefused(list(dict.fromkeys(reasons)))
     return decisions
+
+
+def _settle_problems(ds: Datasets, revision: DatasetRevision, fmt: str,
+                     source_episodes: Sequence[str]) -> tuple[list[str], list[dict[str, Any]]]:
+    """Why an export of ``source_episodes`` of ``revision`` as ``fmt`` may not stand now (empty: it may), and the
+    decisions read: the revision must match its digest, and each episode must be usable and allowed."""
+    reasons: list[str] = []
+    try:
+        verify_revision(ds, revision)
+    except RevisionRefused as e:
+        reasons.extend(e.reasons)
+    decisions = []
+    for eid in source_episodes:
+        why = use_problem(ds, revision, eid)
+        if why:
+            reasons.append(why)
+        d = export_decision(ds, eid, fmt)
+        decisions.append(d)
+        if not d["allowed"]:
+            reasons.append(d["reason"])
+    return reasons, decisions
 
 
 # ---------------------------------------------------------------- writing, manifest, record
@@ -651,7 +671,8 @@ def run_export(ds: Datasets, revision: DatasetRevision, fmt: str, out: str | Pat
     sweep_partials(out.parent)
     retried = retry_retractions(ds, extra=(out.parent,))
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
-        raise ExportRefused([f"{out} exists and is not an empty directory: an export never overwrites"])
+        raise ExportRefused([f"{out} exists and is not an empty directory: an export never overwrites"],
+                            retractions=retried)
     tmp = out.with_name(f".{out.name}{PARTIAL}{os.getpid()}-{time.monotonic_ns()}")
     event: Event | None = None
     visible = False
@@ -699,6 +720,8 @@ def run_export(ds: Datasets, revision: DatasetRevision, fmt: str, out: str | Pat
         os.replace(tmp, out)
         visible = True
         settle(ds, data, bound=snapshot)  # read again now that it is visible: any change retracts it
+        ds.meta.put(Event(workspace_id=revision.workspace_id, type=CHECKED_EVENT,
+                          data={"export_id": export_id, "path": str(out.resolve()), "how": "at export"}))
     except BaseException as e:
         refused = isinstance(e, RevisionRefused)
         reason = "; ".join(e.reasons) if refused else f"{type(e).__name__}: {e}"
@@ -710,6 +733,7 @@ def run_export(ds: Datasets, revision: DatasetRevision, fmt: str, out: str | Pat
             except RetractionFailed as rf:
                 log_refusal(ds, revision.workspace_id, "; ".join(rf.reasons), operation="export", format=fmt,
                             revision=revision.id)
+                rf.retractions = tuple(retried)  # CHI-995: a refused export reports what it retried too
                 raise rf from (None if refused else e)
         else:
             _discard(ds, tmp, event, reason)
@@ -718,7 +742,7 @@ def run_export(ds: Datasets, revision: DatasetRevision, fmt: str, out: str | Pat
         reasons = [*e.reasons, *notes]
         log_refusal(ds, revision.workspace_id, "; ".join(reasons), operation="export", format=fmt,
                     revision=revision.id)
-        raise ExportRefused(reasons) from None
+        raise ExportRefused(reasons, retractions=retried) from None
     return Exported(export_id, fmt, out, revision.id, revision.digest, EXPORTER_VERSION, len(data.episodes),
                     data.frames, data.fps, time.perf_counter() - t0, len(source_ids), tuple(retried))
 
@@ -748,6 +772,11 @@ def _retract(ds: Datasets, out: Path, event: Event, reason: str) -> list[str]:
     hidden = _hidden(out, event.id)
     try:
         os.replace(out, hidden)
+    except FileNotFoundError:
+        if out.exists() or not hidden.exists():
+            raise
+        # another process (a retention re-check, CHI-999) moved it out of place first: the published name is gone
+        return _finish_retraction(ds, hidden, event.id, reason)
     except OSError as e:
         err = f"{type(e).__name__}: {e}"
         marked = ""
@@ -864,6 +893,83 @@ def retry_retractions(ds: Datasets, extra: Sequence[Path] = ()) -> list[dict[str
         notes = _finish_retraction(ds, hidden, eid, "retraction finished by a later run")
         out.append({"export_id": eid, "path": str(hidden), "state": "unfinished" if notes else "retracted",
                     "detail": "; ".join(notes)})
+    return out
+
+
+def _unchecked(ds: Datasets) -> list[Event]:
+    """Export events still standing (``dataset_exported``) with no ``export_checked`` event: the read after the
+    export became visible never finished (or the export was made before that event existed)."""
+    checked = {e.data.get("export_id") for e in ds.meta.find(Event, type=CHECKED_EVENT)}
+    return [ev for ev in ds.meta.find(Event, type=EXPORT_EVENT) if ev.id not in checked]
+
+
+def _readable_as(ev: Event) -> tuple[Path | None, str]:
+    """``(path, "")`` when ``ev``'s export is readable at its path, ``(None, "")`` when nothing is (never visible,
+    removed, or another export's directory now), ``(None, why)`` when whether it is this export cannot be told."""
+    if not isinstance(ev.data.get("path"), str) or not ev.data["path"]:
+        return None, ""
+    path = Path(ev.data["path"])
+    if not path.exists():
+        return None, ""
+    holder = _holder(path)
+    if holder is None:
+        return None, (f"its manifest {path / MANIFEST} cannot be read, so whether the directory is this export "
+                      "cannot be told: left as is")
+    return (path, "") if holder == ev.id else (None, "")
+
+
+def _recheck_problems(ds: Datasets, ev: Event) -> list[str]:
+    """Why ``ev``'s export may not stand now (empty: it may). Anything it cannot read is a reason (fail closed)."""
+    from rplat.schema import DatasetRevision
+
+    fmt, eps, rid = ev.data.get("format"), ev.data.get("episode_ids"), ev.data.get("revision_id")
+    if (not isinstance(fmt, str) or not isinstance(eps, (list, tuple)) or not eps
+            or not all(isinstance(x, str) for x in eps)):
+        return [f"export {ev.id}: its event names no format or no source episodes, so it cannot be re-checked"]
+    rev = ds.meta.try_get(DatasetRevision, rid) if isinstance(rid, str) else None
+    if rev is None:
+        return [f"export {ev.id}: its revision {rid} is in no store, so its permissions cannot be re-checked"]
+    if rev.digest != ev.data.get("revision_digest"):
+        return [f"export {ev.id}: revision {rid} no longer has the digest the export was made from"]
+    return _settle_problems(ds, rev, fmt, eps)[0]
+
+
+def recheck_exports(ds: Datasets, *, apply: bool) -> list[dict[str, Any]]:
+    """CHI-999: read again the permissions of every published export whose check after it became visible never
+    finished (the export process was killed between the rename and that check, so a permission narrowed in that
+    instant went unseen). Run by ``retention run``. With ``apply``, an export that may not stand now is retracted
+    (as ``run_export`` would have), one that may is recorded as checked; a dry run only lists them. Each is
+    reported: ``rechecked``, ``retracted``, ``unfinished``, ``still readable`` (the retraction's rename failed),
+    ``unchecked`` (whether its directory is this export cannot be told) or ``pending (not re-checked ...)``."""
+    out: list[dict[str, Any]] = []
+    todo = _unchecked(ds)
+    if todo and apply:
+        ds.refresh()  # every permission read fresh
+    for ev in todo:
+        path, why = _readable_as(ev)
+        if path is None:
+            if why:
+                out.append({"export_id": ev.id, "path": ev.data.get("path"), "state": "unchecked", "detail": why})
+            continue
+        if not apply:
+            out.append({"export_id": ev.id, "path": str(path), "detail": "",
+                        "state": "pending (not re-checked since it became visible)"})
+            continue
+        problems = _recheck_problems(ds, ev)
+        if not problems:
+            ds.meta.put(Event(workspace_id=ev.workspace_id, type=CHECKED_EVENT,
+                              data={"export_id": ev.id, "path": str(path), "how": "retention re-check"}))
+            out.append({"export_id": ev.id, "path": str(path), "state": "rechecked", "detail": "still allowed"})
+            continue
+        reason = "re-checked after it became visible: " + "; ".join(dict.fromkeys(problems))
+        try:
+            notes = _retract(ds, path, ev, reason)
+        except RetractionFailed as rf:
+            out.append({"export_id": ev.id, "path": str(path), "state": "still readable",
+                        "detail": "; ".join(rf.reasons)})
+            continue
+        out.append({"export_id": ev.id, "path": str(path), "state": "unfinished" if notes else "retracted",
+                    "detail": "; ".join([reason, *notes])})
     return out
 
 
