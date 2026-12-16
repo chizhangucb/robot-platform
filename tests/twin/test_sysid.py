@@ -4,7 +4,8 @@ import math
 
 import numpy as np
 import pytest
-from sysid_helpers import (HIDDEN_MASS, HIDDEN_ROLL, MASS, ROLL, make_trials, real, specs, toy, toy_blind_to_roll,
+from sysid_helpers import (HIDDEN_MASS, HIDDEN_ROLL, MASS, ROLL, make_trials, real, resigned, specs, toy,
+                           toy_blind_to_roll,
                            toy_extra)
 
 from rplat.twin import gates, sysid
@@ -270,7 +271,9 @@ def test_verify_catches_stored_predictions_the_simulator_does_not_give(sim6_scen
     r.verify(sim6_scene, toy)
     d = json.loads(r.to_json())
     d["heldout_predicted"][0] += 0.001
-    forged = SysIdResult.from_json(json.dumps(d))  # self-consistent, so only the simulator can tell
+    with pytest.raises(SysIdError, match="run id"):
+        SysIdResult.from_json(json.dumps(d))  # a plain edit no longer matches its run id (T3)
+    forged = resigned(d)  # run id made again: self-consistent, so only the simulator can tell
     with pytest.raises(SysIdError, match="not what the simulator gives"):
         forged.verify(sim6_scene, toy)
 

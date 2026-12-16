@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}rplat{% endblock %} · rplat</title>
+<link rel="stylesheet" href="{{ prefix }}/app.css?v={{ css }}">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%234f46e5'/%3E%3C/svg%3E">
+</head>
+<body>
+<header class="top"><div class="in">
+  <a class="brand" href="{{ prefix }}"><span class="dot"></span>rplat</a>
+  {% if ws %}
+  <span class="ws" title="{{ ws.id }}">{{ ws.name }}</span>
+  <nav class="nav">
+    {% if "station:read" in can %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/stations" class="{{ 'on' if active == 'stations' else '' }}">Stations</a>{% endif %}
+    {% if "data:read" in can %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/rounds" class="{{ 'on' if active == 'rounds' else '' }}">Rounds</a>
+    <a href="{{ prefix }}/workspaces/{{ ws.id }}/comparisons" class="{{ 'on' if active == 'compare' else '' }}">Compare</a>{% endif %}
+  </nav>
+  {% endif %}
+  {% if ws or me %}
+  <div class="who">
+    {% if ws %}<span title="{{ you.subject }}">{{ you.roles | join(", ") }}</span>{% endif %}
+    <form method="post" action="{{ prefix }}/logout"><button type="submit">Sign out</button></form>
+  </div>
+  {% endif %}
+</div></header>
+<main>
+{% block body %}{% endblock %}
+</main>
+</body>
+</html>

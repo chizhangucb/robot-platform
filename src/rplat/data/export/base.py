@@ -14,8 +14,9 @@ Rules, all fail closed:
 - The whole job is refused if any episode may not be exported in this format. There is no partial export: no
   episode is silently dropped, and a refusal names each episode and the reason. An episode may be exported only if
   every version of it and of each source it was derived from lists the format in ``allowed_exports`` (empty means
-  none), its rights are not unknown, and no restriction forbids exports (``no_export`` or ``no_export:<format>``, in
-  any case or spacing; ``rplat.data.rights.copy_export_checks``, which the grant runs on the same copies).
+  none), its rights are not unknown, and no restriction forbids exports (``no_export`` or ``no_export:<formats>`` in
+  any spelling, and any other restriction about exports that rplat cannot read; ``rplat.data.rights.copy_export_checks``,
+  which the grant runs on the same copies).
   B12's ``license_unknown`` and ``license_conflict`` marks (ADR 0016) mean unknown, named, whatever licence sits
   beside them, until a recorded licence decision names that licence (CHI-1030). A withdrawal (``rplat data allow-export --withdraw``) refuses too, read from the index's label rows
   and from the meta store's ``export_decided`` records, so it holds whatever index the export reads (CHI-1017).
@@ -164,7 +165,7 @@ def _who(ds: Datasets, episode_id: str) -> str:
     return f"episode {episode_id}" if root == episode_id else f"captured episode {root} (as derived episode {episode_id})"
 
 
-def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
+def export_decision(ds: Datasets, episode_id: str, fmt: str, read: rights.RightsRead | None = None) -> dict[str, Any]:
     """Whether ``episode_id`` may be exported as ``fmt``, read fresh from the stores. Returns the decision as
     plain data (it is written into the manifest): ``allowed``, ``reason`` when not, and each episode of the
     derivation chain with the permissions each store holds for it (``permissions``: store -> license,
@@ -173,7 +174,17 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
     (a license that is None, empty or blank included) mean not allowed. A refusal names the captured episode a
     person labels, and the derived id too when it is not that one. The licence check is ``rplat.data.rights``,
     the one training runs too, and the grant runs the same rights checks on the same copies
-    (``rplat.data.rights.copy_export_checks``)."""
+    (``rplat.data.rights.copy_export_checks``). The rights of the whole chain are read once for the call, or through
+    ``read`` when the caller decides many episodes in one pass (``rplat.data.rights.RightsRead``, CHI-1008). An
+    allow stands only at the index generation it was read at, fresh reads included (``rplat.data.rights.settled``:
+    any row written meanwhile and it decides again, and refuses if the rights never hold still)."""
+    return rights.settled(ds, read, lambda r: _export_decision(ds, episode_id, fmt, r), lambda d: d["allowed"],
+                          lambda: {"episode_id": episode_id, "format": fmt, "allowed": False,
+                                   "reason": rights.unsettled(episode_id), "chain": []})
+
+
+def _export_decision(ds: Datasets, episode_id: str, fmt: str, read: rights.RightsRead) -> dict[str, Any]:
+    """``export_decision`` read once, through ``read``."""
     chain: list[dict[str, Any]] = []
     reason: str | None = None
     who: str | None = None
@@ -206,7 +217,7 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str) -> dict[str, Any]:
         for store, e in versions:
             # every rights check, the one list the grant runs too (rights.export_problem): whether the licence is
             # decided (the check training runs) named before allowed exports, the copy's own rights after
-            undecided, own = rights.copy_export_checks(ds, store, e, fmt) if reason is None else (None, None)
+            undecided, own = rights.copy_export_checks(ds, store, e, fmt, read) if reason is None else (None, None)
             if undecided:
                 who = who or _who(ds, episode_id)
                 reason = f"{who}{where}: {undecided} in the {store}"
@@ -475,7 +486,8 @@ def gather(ds: Datasets, revision: DatasetRevision, fmt: str, *, fps: int | None
         view = training_view(ds, revision)  # check_revision runs here, always
     except RevisionRefused as e:
         raise ExportRefused(e.reasons) from None
-    decisions = [export_decision(ds, e.id, fmt) for e in view.episodes]
+    first = rights.RightsRead(ds)  # one read of the rights for this pass over every episode (CHI-1008)
+    decisions = [export_decision(ds, e.id, fmt, first) for e in view.episodes]
     refused = [d["reason"] for d in decisions if not d["allowed"]]
     if refused:
         raise ExportRefused(refused)
@@ -566,11 +578,12 @@ def _settle_problems(ds: Datasets, revision: DatasetRevision, fmt: str,
     except RevisionRefused as e:
         reasons.extend(e.reasons)
     decisions = []
+    last = rights.RightsRead(ds)  # one read of the rights for this pass (CHI-1008)
     for eid in source_episodes:
         why = use_problem(ds, revision, eid)
         if why:
             reasons.append(why)
-        d = export_decision(ds, eid, fmt)
+        d = export_decision(ds, eid, fmt, last)
         decisions.append(d)
         if not d["allowed"]:
             reasons.append(d["reason"])

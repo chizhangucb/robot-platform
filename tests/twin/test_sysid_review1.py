@@ -3,7 +3,7 @@ import json
 
 import numpy as np
 import pytest
-from sysid_helpers import MASS, ROLL, make_trials, real, specs, toy
+from sysid_helpers import MASS, ROLL, make_trials, real, resigned, specs, toy
 
 from rplat.twin import sysid
 from rplat.twin.sysid import SysIdError, SysIdRefused, SysIdResult, identify
@@ -298,4 +298,4 @@ def test_start_counts_survive_the_file_and_are_checked(sim6_scene):
     d = json.loads(r.to_json())
     d["starts_ok"] = d["scatter_n"] = 1  # claims fewer finished: still a valid file, and now not usable
     d["failures"] = d["failures"] + ["x"] * 6
-    assert not SysIdResult.from_json(json.dumps(d)).usable
+    assert not resigned(d).usable

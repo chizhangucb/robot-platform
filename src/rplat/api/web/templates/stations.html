@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Stations{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs">{{ ws.name }}</div>
+  <h1>Stations</h1>
+</div></div>
+{% if not stations %}
+<div class="card"><p class="empty">No stations in this workspace yet. A station appears when it is enrolled or first collects.</p></div>
+{% endif %}
+<div class="grid two">
+{% for s in stations %}
+  <div class="card">
+    <div class="head" style="margin-bottom:10px"><div>
+      <h2 style="margin:0"><a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ s.id }}">{{ s.name }}</a></h2>
+      <div class="mono muted">{{ s.id }}</div>
+    </div><span class="pill">{{ s.status }}</span></div>
+    <dl class="kv">
+      <dt>Runs by default</dt>
+      <dd>{% if s.default.checkpoint_id %}{{ m.rid(s.default.checkpoint_id) }}{% else %}<span class="muted">{{ s.default.problem or "nothing promoted" }}</span>{% endif %}</dd>
+      <dt>Snapshot</dt>
+      <dd>{% if s.snapshot %}v{{ s.snapshot.version }} <span class="mono muted" title="{{ s.snapshot.digest }}">{{ s.snapshot.digest[:12] }}</span>{% else %}<span class="muted">not enrolled</span>{% endif %}</dd>
+      <dt>Last round</dt>
+      <dd>{% if s.last_round %}{% if "data:read" in can %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/rounds/{{ s.last_round.id }}">round {{ s.last_round.index }}</a>{% else %}round {{ s.last_round.index }}{% endif %} {{ m.outcome(s.last_round.outcome) }}{% else %}<span class="muted">none</span>{% endif %}</dd>
+      <dt>Sessions</dt><dd>{{ s.sessions }}</dd>
+    </dl>
+    <div class="row-links" style="margin-top:12px">
+      <a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ s.id }}">Station</a>
+      <a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ s.id }}/sessions">Collect and coverage</a>
+    </div>
+  </div>
+{% endfor %}
+</div>
+{% endblock %}

@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Collect on {{ view.station.name }}{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/stations">Stations</a> / <a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ view.station.id }}">{{ view.station.name }}</a> / Collect</div>
+  <h1>Collect on {{ view.station.name }}</h1>
+</div></div>
+
+{% if done %}<div class="note good">Collected session <span class="mono">{{ done }}</span>. The map below includes it.</div>{% endif %}
+{% if error %}<div class="note bad">{{ error }}</div>{% endif %}
+
+<div class="stats" style="margin-bottom:16px">
+  <div class="stat"><div class="k">Episodes</div><div class="v">{{ view.finished }}</div><div class="s">finished, of {{ view.episodes }} collected</div></div>
+  <div class="stat"><div class="k">Succeeded</div><div class="v">{{ view.successes }}</div><div class="s">{% if view.finished %}{{ (view.successes / view.finished) | pct }} of finished{% endif %}</div></div>
+  <div class="stat"><div class="k">Cells covered</div><div class="v">{% if view.coverage %}{{ view.coverage.covered }}/{{ view.coverage.cells }}{% else %}n/a{% endif %}</div><div class="s">{% if view.coverage %}{{ view.coverage.empty | length }} empty{% endif %}</div></div>
+  <div class="stat"><div class="k">Sessions</div><div class="v">{{ view.sessions | length }}</div><div class="s">collect sessions</div></div>
+</div>
+
+<div class="grid two">
+  <div class="card">
+    <h2>Coverage map</h2>
+    {% if view.coverage %}
+    <p class="small muted">Where the {{ view.coverage.object }} really started in each finished episode, as recorded. Outlined cells are where the next {{ view.default_episodes }} episodes start it.</p>
+    <div class="cov" style="grid-template-columns: repeat({{ view.coverage.grid.nx }}, 1fr)">
+      {% for row in view.coverage.rows %}{% for c in row %}
+      <div class="cell s{{ c.shade }}{{ ' next' if c.next else '' }}" title="x {{ c.x }} m, y {{ c.y }} m: {{ c.count }} episode{{ "" if c.count == 1 else "s" }}">{{ c.count }}<small>{{ c.x }}, {{ c.y }}</small></div>
+      {% endfor %}{% endfor %}
+    </div>
+    <div class="axis"><span>x {{ view.coverage.grid.x[0] }} m</span><span>x {{ view.coverage.grid.x[1] }} m</span></div>
+    <div class="legend">
+      <span><i class="s0" style="background:#fff;border-style:dashed"></i>empty</span>
+      <span><i style="background:#e0e7ff"></i>few</span>
+      <span><i style="background:#3730a3"></i>most</span>
+      <span><i style="outline:2px solid #f79009"></i>next</span>
+      {% if view.coverage.outside or view.coverage.unplaced %}<span>{{ view.coverage.outside }} outside the grid, {{ view.coverage.unplaced }} with no placement</span>{% endif %}
+    </div>
+    {% else %}
+    <p class="empty">No coverage grid for this station.</p>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h2>Collect more</h2>
+    {% if not view.simulated %}
+    <p class="muted">This is not a simulated station. A real station collects with a person at it, from the station.</p>
+    {% elif "sim:run" in can %}
+    <p class="small muted">Runs hands free in simulation through the station check and System 0, then labels each episode and maps it. New episodes go to the emptiest cells.</p>
+    <form class="inline" method="post" action="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ view.station.id }}/sessions" onsubmit="var b=this.querySelector('button');b.disabled=true;b.textContent='Collecting...'">
+      <div class="field"><label for="episodes">Episodes</label><input id="episodes" name="episodes" type="number" min="1" max="{{ view.max_episodes }}" value="{{ view.default_episodes }}" inputmode="numeric"></div>
+      <div class="field"><label for="teleop">Teleop device</label><select id="teleop" name="teleop">{% for t in view.teleops %}<option value="{{ t }}">{{ t | replace("_", " ") }}</option>{% endfor %}</select></div>
+      <button class="primary" type="submit">Collect</button>
+    </form>
+    {% else %}
+    <p class="muted">Collecting in simulation needs the Engineer role in this workspace.</p>
+    {% endif %}
+  </div>
+</div>
+
+<div class="card">
+  <h2>Collect sessions</h2>
+  {% if view.sessions %}
+  <div class="table"><table>
+    <thead><tr><th>Session</th><th>Started</th><th>Teleop</th><th class="num">Episodes</th><th class="num">Finished</th><th class="num">Succeeded</th><th>File</th></tr></thead>
+    <tbody>{% for s in view.sessions %}
+      <tr><td>{{ m.rid(s.id) }}</td><td>{{ s.started_at_ns | when }}</td><td>{{ s.teleop | join(", ") }}</td>
+          <td class="num">{{ s.episodes }}</td><td class="num">{{ s.finished }}</td><td class="num">{{ s.successes }}</td>
+          <td>{% if s.sealed %}<span class="pill good">sealed</span>{% elif s.sealed is none %}<span class="pill">open</span>{% else %}<span class="pill bad">unsealed</span>{% endif %}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">Nothing collected on this station yet.</p>{% endif %}
+</div>
+{% endblock %}

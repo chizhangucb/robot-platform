@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Workspaces{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <h1>Your workspaces</h1>
+  <p class="muted">Signed in as {{ me.email or me.subject }}</p>
+</div></div>
+<div class="card">
+  {% if me.workspaces %}
+  <div class="table"><table>
+    <thead><tr><th>Workspace</th><th>Your roles</th><th>Stations you can start</th><th></th></tr></thead>
+    <tbody>
+    {% for w in me.workspaces %}
+      <tr>
+        <td><a href="{{ prefix }}/workspaces/{{ w.workspace_id }}/stations"><strong>{{ w.name }}</strong></a>
+            {% if w.home %}<span class="pill accent">yours</span>{% endif %}<div class="mono muted">{{ w.workspace_id }}</div></td>
+        <td>{{ w.roles | join(", ") }}</td>
+        <td>{{ w.start_station_names | join(", ") or "none" }}</td>
+        <td><a href="{{ prefix }}/workspaces/{{ w.workspace_id }}/stations">Open</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% else %}
+  <p class="empty">No workspaces yet.</p>
+  {% endif %}
+</div>
+{% endblock %}

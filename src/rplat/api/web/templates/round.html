@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% set r = round %}
+{% block title %}Round {{ r.index }} on {{ r.station }}{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/rounds">Rounds</a> / round {{ r.index }}</div>
+  <h1>Round {{ r.index }} on <a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ r.station_id }}">{{ r.station }}</a> {{ m.outcome(r.outcome) }}</h1>
+  <div class="mono muted">{{ r.id }}</div>
+</div>
+<div class="row-links">{{ m.lineage(r.id, "What it came from") }}</div>
+</div>
+
+{% if r.comparison %}
+<div class="stats" style="margin-bottom:16px">
+  <div class="stat"><div class="k">Baseline</div><div class="v">{{ r.comparison.p_baseline | pct }}</div><div class="s">success rate</div></div>
+  <div class="stat"><div class="k">Candidate</div><div class="v">{{ r.comparison.p_candidate | pct }}</div><div class="s">success rate</div></div>
+  <div class="stat"><div class="k">Gain</div><div class="v">{{ r.comparison.difference | signed(2) }}</div><div class="s">{{ r.comparison.ci_level | pct }} interval [{{ r.comparison.ci_low | signed(2) }}, {{ r.comparison.ci_high | signed(2) }}]</div></div>
+  <div class="stat"><div class="k">Decision</div><div class="v" style="font-size:1rem;margin-top:8px">{{ m.decision(r.comparison.decision, r.comparison.exploratory) }}</div><div class="s"><a href="{{ prefix }}/workspaces/{{ ws.id }}/comparisons/{{ r.comparison.id }}">Open the comparison</a></div></div>
+</div>
+{% endif %}
+
+<div class="grid two">
+  <div class="card">
+    <h2>Steps</h2>
+    <ol class="steps">
+    {% for s in r.steps %}
+      <li><span class="mark {{ s.state | replace(' ', '-') }}">{% if s.state == "done" %}&#10003;{% elif s.state == "stopped" %}!{% else %}{{ loop.index }}{% endif %}</span>
+        <div><strong>{{ s.name }}</strong> <span class="muted small">{{ s.state }}</span>
+          {% if s.ids %}<div class="ids">{% for x in s.ids %}<span>{{ x.name }}</span> {% if x.id.startswith("cmp_") %}{{ m.rid(x.id, "comparisons") }}{% else %}{{ m.rid(x.id) }}{% endif %}{% endfor %}</div>{% endif %}
+          {% if s.reason %}<div class="note bad small" style="margin:6px 0 0">{{ s.reason }}</div>{% endif %}
+          {% if s.name == "gate" and r.gate_refused %}<div class="small muted">{% for ep, why in r.gate_refused.items() %}refused {{ ep | short }}: {{ why }}<br>{% endfor %}</div>{% endif %}
+        </div></li>
+    {% endfor %}
+    </ol>
+  </div>
+  <div class="card">
+    <h2>Every number, and where it came from</h2>
+    <div class="table"><table>
+      <thead><tr><th>Number</th><th class="num">Value</th><th>Read from</th></tr></thead>
+      <tbody>{% for n in r.numbers %}
+        <tr><td>{{ n.name }}</td><td class="num">{{ n.value | val }}</td><td>{{ m.rid(n.source_id) }}</td></tr>
+      {% endfor %}</tbody>
+    </table></div>
+    {% if r.decision_reason %}<p class="small muted" style="margin-top:12px"><strong>Advisor:</strong> {{ r.decision }}. {{ r.decision_reason }}</p>{% endif %}
+  </div>
+</div>
+{% endblock %}

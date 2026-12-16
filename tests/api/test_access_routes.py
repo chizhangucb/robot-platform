@@ -47,6 +47,18 @@ def _h(token):
     return {"Authorization": f"Bearer {token}"}
 
 
+#: every route that needs no login: health, and the web app's sign-in pages (A14). Pinned: a new public route is
+#: a decision, so it fails here until it is added on purpose.
+PUBLIC = {"/health", "/web/login", "/web/login/code", "/web/logout", "/web/app.css"}
+
+
+def test_the_public_routes_are_exactly_these(app):
+    found = {r.path for r in _routes(app) if not r.perms}
+    assert found == PUBLIC
+    assert {path for _, router, public in appmod.discover_routes() if public
+            for path in (x.path for x in router.routes)} == PUBLIC
+
+
 def test_the_route_table_has_the_a13_routes(app):
     paths = {r.path for r in _routes(app)}
     assert {"/health", "/me", "/workspaces/{workspace_id}", "/workspaces/{workspace_id}/members",
@@ -54,8 +66,11 @@ def test_the_route_table_has_the_a13_routes(app):
 
 
 def test_every_route_except_health_is_401_without_login(client, app):
+    """Every route but the public ones (health and the sign-in pages, pinned above) is 401 without login."""
     walked = 0
     for r in _routes(app):
+        if r.path in PUBLIC - {"/health"}:
+            continue
         if r.ws:
             for headers in ({}, _h("nope")):
                 with pytest.raises(WebSocketDisconnect) as e, client.websocket_connect(_fill(r.path), headers=headers):
@@ -78,7 +93,7 @@ def test_every_route_except_health_is_401_without_login(client, app):
 def test_every_route_but_health_declares_a_check(app):
     for r in _routes(app):
         perms = r.perms
-        if r.path == "/health":
+        if r.path in PUBLIC:
             assert perms == []
         else:
             assert perms and set(perms) <= auth.PERMISSIONS | {auth.SELF}, r.path
@@ -97,15 +112,24 @@ def test_every_workspace_route_refuses_a_non_member_with_the_same_404(client, ap
                 assert got.json() == {"detail": f"workspace {target} not found"}
 
 
-def test_every_member_route_refuses_an_operator_with_403(client, app, people, access):
+def test_every_route_an_operator_may_not_use_refuses_with_403(client, app, people, access):
+    """An Operator gets 403 from every workspace route whose permission its role lacks (members, data, training,
+    simulation), and is let past the check on the rest (stations: A14)."""
     alice, bob, ws = people["alice"], people["bob"], people["ws"]
     access.add_member(alice, ws, email="bob@example.com", roles=["operator"], station_ids=[people["s1"]])
+    allowed = auth.ROLE_PERMISSIONS[auth.OPERATOR]
+    refused = 0
     for r in _routes(app):
-        if not r.path.startswith("/workspaces/{workspace_id}/"):
+        if "{workspace_id}/" not in r.path:
             continue
         for method in sorted(r.methods):
             got = client.request(method, _fill(r.path, ws), headers=_h(bob), json={})
-            assert got.status_code == 403, (method, r.path, got.status_code)
+            if set(r.perms) <= allowed:
+                assert got.status_code not in (401, 403), (method, r.path, got.status_code)
+            else:
+                assert got.status_code == 403, (method, r.path, got.status_code)
+                refused += 1
+    assert refused >= 6
     assert client.get(f"/workspaces/{ws}", headers=_h(bob)).json()["you"]["roles"] == ["operator"]
 
 
