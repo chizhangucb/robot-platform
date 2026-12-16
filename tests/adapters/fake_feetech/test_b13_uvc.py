@@ -79,3 +79,18 @@ def test_a_capture_time_that_goes_back_is_refused():
 def test_with_no_backend_for_this_os_the_camera_is_refused_by_name():
     with pytest.raises(RuntimeError, match="no UVC backend"):
         default_backend()
+
+
+@pytest.mark.parametrize("uid", ["../../video0", "usb-Cam/../../../video0", "a/b", "..", ".hidden", "a\\b"])
+def test_a_unique_id_that_is_a_path_is_refused(uid):
+    """Grok self-check finding: ``../../video0`` passed the index check and resolved to /dev/video0."""
+    with pytest.raises(ValueError, match="unique id"):
+        UVCCameras({"cam_top": {"unique_id": uid, "size": [48, 64], "fps": 30.0}})
+
+
+def test_the_v4l2_backend_opens_only_a_name_it_listed(tmp_path, monkeypatch):
+    from rplat.adapters.sensors.uvc import V4L2Backend
+
+    monkeypatch.setattr(V4L2Backend, "BY_ID", tmp_path)
+    with pytest.raises(ValueError, match="not a camera listed"):
+        V4L2Backend().open("../../video0", 48, 64, 30.0)

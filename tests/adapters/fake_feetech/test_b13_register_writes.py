@@ -178,3 +178,97 @@ def test_the_fake_bus_adapters_take_only_the_fake_bus():
         SO101FakeBus(NotTheFake.so101())
     with pytest.raises(TypeError):
         SO101LeaderFakeBus(object())
+
+
+def test_a_torque_write_waits_for_a_goal_write_already_past_its_torque_check():
+    """Check then act: a goal write that saw torque on finishes (written and read back) before a torque write on the
+    same arm starts. Deterministic: the goal write is held between its write and its read back."""
+    import threading
+
+    from rplat.adapters.robot._feetech import SYNC_READ, SYNC_WRITE
+
+    r = SO101FakeBus()
+    r.connect()
+    arm, fake = r._arm, r.fake_bus
+    goal = arm.goal_ticks([0.02, 0, 0, 0, 0, 0.2])
+    wrote, go, b_done = threading.Event(), threading.Event(), threading.Event()
+    real_sync_write = arm.bus.sync_write
+
+    def held_sync_write(addr, values, **kw):
+        real_sync_write(addr, values, **kw)
+        if threading.current_thread().name == "goal":
+            wrote.set()
+            go.wait(5)
+
+    arm.bus.sync_write = held_sync_write
+    a = threading.Thread(target=arm.write_goal, args=(goal,), name="goal")
+    a.start()
+    assert wrote.wait(5)
+    b = threading.Thread(target=lambda: (arm.write_torque(False), b_done.set()), name="torque")
+    b.start()
+    finished_early = b_done.wait(0.3)
+    go.set()
+    a.join(5)
+    b.join(5)
+    assert not finished_early, "the torque write ran between the goal write and its read back"
+    order = [(i, p[0] if p else None) for i, p, _ in fake.log if i in (SYNC_WRITE, SYNC_READ) or
+             (i == WRITE and p[0] == ADDR_TORQUE)]
+    goal_read_back = order.index((SYNC_READ, ADDR_GOAL), order.index((SYNC_WRITE, ADDR_GOAL)))
+    first_torque_write = order.index((WRITE, ADDR_TORQUE))
+    assert goal_read_back < first_torque_write
+    assert arm.torque == "off" and arm.last_goal == goal
+
+
+@pytest.mark.parametrize("change", ["drop", "extra"])
+def test_a_goal_for_other_servos_is_refused_before_anything_is_sent(change):
+    r = SO101FakeBus()
+    r.connect()
+    goal = r._arm.goal_ticks([0.02, 0, 0, 0, 0, 0.2])
+    if change == "drop":
+        goal.pop(6)
+    else:
+        goal[9] = 2048
+    sent = len(r.fake_bus.log)
+    with pytest.raises(ValueError, match="goal names servos"):
+        r._arm.write_goal(goal)
+    assert len(r.fake_bus.log) == sent
+
+
+def test_a_second_transaction_waits_so_a_rollback_never_undoes_a_committed_write():
+    """Grok self-check finding: the snapshot and the rollback ran outside the bus lock, so a transaction that
+    committed in between was undone by the first one's stale rollback. Deterministic: the first transaction is held
+    after its snapshot reads, before its first write."""
+    import threading
+
+    fake = FakeFeetechBus.so101()
+    bus = FeetechBus(fake)
+    held, go, b_done = threading.Event(), threading.Event(), threading.Event()
+
+    def before(servo, inst, params):
+        if threading.current_thread().name == "stale" and inst == WRITE and not held.is_set():
+            held.set()
+            go.wait(5)
+            fake.stick(2, ADDR_GOAL)  # the stale transaction fails on servo 2 and rolls back
+
+    fake.before = before
+    errors = []
+
+    def stale():
+        try:
+            bus.transact([RegWrite(s, ADDR_GOAL, word(2500)) for s in (1, 2)], what="stale")
+        except RegisterWriteRefused as e:
+            errors.append(e)
+
+    a = threading.Thread(target=stale, name="stale")
+    a.start()
+    assert held.wait(5)
+    b = threading.Thread(target=lambda: (bus.transact([RegWrite(1, ADDR_GOAL, word(3000))], what="committed"),
+                                         b_done.set()), name="committed")
+    b.start()
+    finished_early = b_done.wait(0.3)
+    go.set()
+    a.join(5)
+    b.join(5)
+    assert not finished_early, "a second transaction ran inside the first"
+    assert errors and errors[0].rolled_back
+    assert regs(fake, 1, ADDR_GOAL) == word(3000)  # the committed write stands

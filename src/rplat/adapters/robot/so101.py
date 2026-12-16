@@ -103,7 +103,7 @@ class SO101Robot(Robot):
         self._arm.write_goal(goal)
 
     def set_torque(self, on: bool) -> None:
-        self._arm.write_torque(bool(on))
+        self._arm.write_torque(on)  # refuses anything but True or False, before any write
 
     def devices(self) -> list[dict[str, Any]]:
         arm = self._eq.arms[0]

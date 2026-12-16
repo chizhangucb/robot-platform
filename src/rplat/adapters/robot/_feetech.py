@@ -210,7 +210,8 @@ class FeetechBus:
         self.t = transport
         self.timeout_s = float(timeout_s)
         self._on_event = on_event or (lambda e: None)
-        self._lock = threading.Lock()
+        #: one packet and its reply at a time; a transaction holds it from its first read to its last rollback
+        self._lock = threading.RLock()
         self.fault: str | None = None
         self.closed = False
 
@@ -312,7 +313,12 @@ class FeetechBus:
 
     def transact(self, writes: Sequence[RegWrite], *, what: str, kind: str = "register_write") -> None:
         """Write every register and read each back; any mismatch or fault rolls all of them back to what they read
-        before, then raises ``RegisterWriteRefused`` naming the first problem and whether the rollback held."""
+        before, then raises ``RegisterWriteRefused`` naming the first problem and whether the rollback held. Holds
+        the bus for the whole transaction, so no other write lands between its snapshot and its rollback."""
+        with self._lock:
+            self._transact(writes, what, kind)
+
+    def _transact(self, writes: Sequence[RegWrite], what: str, kind: str) -> None:
         before = {(w.servo, w.addr): self.read(w.servo, w.addr, len(w.data)) for w in writes}  # nothing written yet
         done: list[RegWrite] = []
         try:
@@ -467,6 +473,9 @@ class FeetechArm:
         self.bus: FeetechBus | None = None
         self.torque = "unknown"
         self.last_goal: dict[int, int] | None = None  # the goal ticks last verified on the servos
+        #: held for each connect, disconnect, torque write and goal write, so a check of ``torque`` and the writes
+        #: that rely on it happen as one step
+        self._lock = threading.RLock()
 
     def _event(self, e: dict[str, Any]) -> None:
         e = {**e, "arm": self.who}
@@ -483,6 +492,10 @@ class FeetechArm:
         return self.bus
 
     def connect(self) -> None:
+        with self._lock:
+            self._connect()
+
+    def _connect(self) -> None:
         if self.connected:
             return
         bus = self._open_bus(self._event)
@@ -509,11 +522,12 @@ class FeetechArm:
 
     def disconnect(self) -> None:
         """Close the port. Writes nothing: torque and the pose stay as they are."""
-        if self.bus is not None:
-            self.bus.close()
-            self._event({"type": "disconnected", "torque": self.torque})
-        self.bus = None
-        self.torque = "unknown"
+        with self._lock:
+            if self.bus is not None:
+                self.bus.close()
+                self._event({"type": "disconnected", "torque": self.torque})
+            self.bus = None
+            self.torque = "unknown"
 
     def ticks(self) -> dict[int, int]:
         raw = self.need().sync_read(self.ids, ADDR_PRESENT, 2)
@@ -529,6 +543,10 @@ class FeetechArm:
         exact 0 read back counts. Any failure leaves ``torque`` unknown and raises."""
         if not isinstance(on, bool):
             raise ValueError(f"torque is True or False, got {on!r}")
+        with self._lock:
+            self._write_torque(on)
+
+    def _write_torque(self, on: bool) -> None:
         bus = self.need()
         self.torque = "unknown"  # until every servo reads it back
         try:
@@ -559,10 +577,17 @@ class FeetechArm:
 
     def write_goal(self, goal: Mapping[int, int]) -> None:
         """One sync write of the goal positions, then one sync read back. A mismatch or a fault writes the last
-        verified goals back (read back too) and raises ``RegisterWriteRefused``. Needs torque on."""
+        verified goals back (read back too) and raises ``RegisterWriteRefused``. Needs torque on, and a goal for
+        exactly this arm's servos."""
+        with self._lock:
+            self._write_goal(goal)
+
+    def _write_goal(self, goal: Mapping[int, int]) -> None:
         bus = self.need()
         if self.torque != "on":
             raise RuntimeError(f"{self.who} torque is {self.torque}: the arm does not move")
+        if sorted(goal) != sorted(self.ids):
+            raise ValueError(f"{self.who} goal names servos {sorted(goal)}, this arm has {sorted(self.ids)}")
         try:
             bus.sync_write(ADDR_GOAL, {s: word(t) for s, t in goal.items()})
             got = {s: unword(b) for s, b in bus.sync_read(self.ids, ADDR_GOAL, 2).items()}

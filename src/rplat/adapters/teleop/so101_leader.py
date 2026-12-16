@@ -92,7 +92,7 @@ class SO101Leader(Teleop):
         return TeleopReading(time_ns=self._stamp.now(), values=values, engaged=engaged)
 
     def torque_leader(self, on: bool) -> None:
-        self._leader.write_torque(bool(on))
+        self._leader.write_torque(on)  # refuses anything but True or False, before any write
 
     def sync_to(self, values: tuple[float, ...]) -> None:
         goal = self._leader.goal_ticks(values)

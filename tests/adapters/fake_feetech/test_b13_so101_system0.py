@@ -127,3 +127,4 @@ def test_a_leader_bus_fault_during_auto_sync_stops_the_station_through_system_0(
     with pytest.raises(StopLatched):
         s0.command(np.zeros(6))
     assert len(bus.log) == sent and arm.torque == "on"  # the follower holds, torque on
+

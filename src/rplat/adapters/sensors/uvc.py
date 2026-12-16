@@ -58,6 +58,8 @@ class V4L2Backend:
         return [CameraInfo(p.name, p.name) for p in sorted(self.BY_ID.iterdir()) if p.name.endswith("-video-index0")]
 
     def open(self, unique_id: str, rows: int, cols: int, fps: float) -> CameraHandle:
+        if unique_id not in {c.unique_id for c in self.cameras()}:
+            raise ValueError(f"{unique_id!r} is not a camera listed under {self.BY_ID} (bind by unique id)")
         import cv2
 
         dev = os.path.realpath(self.BY_ID / unique_id)
@@ -113,6 +115,9 @@ def _cams(cameras: Mapping[str, Mapping[str, Any]]) -> tuple[_Cam, ...]:
         uid = c["unique_id"]
         if not isinstance(uid, str) or not uid.strip():
             raise ValueError(f"camera {role!r}: unique_id must be the device's unique id string, got {uid!r}")
+        if any(ch in uid for ch in "/\\") or uid.startswith("."):
+            raise ValueError(f"camera {role!r}: {uid!r} is a path, not a unique id (a unique id is one name, with no "
+                             "slash and no leading dot)")
         if _INDEX_LIKE.match(uid.strip()):
             raise ValueError(f"camera {role!r}: {uid!r} is an OS index or device node, not a unique id (bind by "
                              "unique id, never by index)")
