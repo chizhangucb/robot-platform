@@ -7,14 +7,15 @@ from rplat import slots
 from rplat.adapters.line_io._modbus_server import LocalModbusServer, ModbusStore
 from rplat.adapters.line_io.modbus import TEST_SIGNALS, ModbusLine
 from rplat.fleet import changeover as c
-from rplat.fleet.line import SIGNAL_EVENT, LineCycle, SimulatedLine, run_line_session
+from rplat.fleet.line import COUNT_MAX, SIGNAL_EVENT, LineCycle, SimulatedLine, run_line_session
 from rplat.platform import Platform
 from rplat.safety import reset_stations
 from rplat.schema import Event, Task
 from rplat.schema.ids import new_id
 from rplat.station import snapshot as snap
 from rplat.station.discovery import SimWiring
-from rplat.station.loop import run_sim_session
+from rplat.station import loop as loop_mod
+from rplat.station.loop import SessionInterrupted, run_sim_session
 
 WS = snap.LOCAL_WORKSPACE_ID
 BY = new_id("mem")
@@ -168,6 +169,139 @@ def test_a_real_line_needs_a_persons_start_even_on_a_simulated_station(tmp_path)
         line.disconnect()
         srv.stop()
         t.join(5)
-    assert lc.cycles == 1 and r.stopped and "start token" in r.stopped
+    assert lc.cycles == 0 and r.stopped and "start token" in r.stopped  # refused: never armed, never answered
     assert all(e.end_reason != "finished" for e in r.episodes)
     assert store.get("co", 0) == 0 and store.get("hr", 0) == 0  # done and count never written
+
+
+# ------------------------------------------------------------ round 1 (PR 123)
+
+
+def _other_task(p):
+    return p.meta.put(Task(workspace_id=WS, key="other", name="other", success_criteria="x"))
+
+
+def test_a_changeover_opened_during_the_warm_up_holds_the_episode(tmp_path, monkeypatch):
+    """Codex: the gate was read only at the cycle start edge. A changeover opened after it, during the policy
+    warm-up, armed and ran the episode with every step pending. The gate is read again under the index lock right
+    before System 0 starts: refused with its reason, nothing armed, nothing written to the line."""
+    p = Platform.ephemeral(tmp_path / "home")
+    sid = snap.ensure_station(p.meta, "sim6", WS).id
+    t = _other_task(p)
+    warm_up = loop_mod.ControlLoop._warm_up
+
+    def opened_meanwhile(self, index):
+        warm_up(self, index)
+        c.start(p.meta, WS, sid, t.id, BY)
+
+    monkeypatch.setattr(loop_mod.ControlLoop, "_warm_up", opened_meanwhile)
+    plc = slots.create("line_io", "fake")
+    seen = {}
+    start = loop_mod.ControlLoop.run_episode
+
+    def run_episode(self, *a, **kw):
+        seen["s0"] = self.s0
+        return start(self, *a, **kw)
+
+    monkeypatch.setattr(loop_mod.ControlLoop, "run_episode", run_episode)
+    r = go(p, plc, cycles=1)
+    assert r.cycles == 0 and r.session.episodes == []
+    assert r.ended.startswith("changeover gate: changeover ") and " is open: steps not done" in r.ended
+    assert r.session.stopped.startswith("GateRefused: motion gate refused: changeover gate: changeover ")
+    assert not any(e["type"] == "motion_started" for e in seen["s0"].events) and not seen["s0"].latched
+    assert not any(e.get("signal") == "done" for e in r.log) and "motion_started" not in [e["kind"] for e in r.log]
+    plc.connect()
+    assert plc.read("done") is False and plc.read("count") == 0  # nothing written
+    stored = [dict(e.data) for e in p.meta.find(Event, type=SIGNAL_EVENT)]
+    assert stored[-1]["kind"] == "ended" and stored[-1]["cycle"] == 1
+    assert r.session.file_state == "sealed and indexed"
+
+
+def test_a_changeover_opened_mid_episode_runs_that_episode_to_done(tmp_path, monkeypatch):
+    """Documented design, kept: once System 0 armed, the episode runs to its done; the next cycle start is held."""
+    p = Platform.ephemeral(tmp_path / "home")
+    sid = snap.ensure_station(p.meta, "sim6", WS).id
+    t = _other_task(p)
+    armed = LineCycle.armed
+
+    def opened_meanwhile(self):
+        armed(self)
+        if self.cycles == 1:
+            c.start(p.meta, WS, sid, t.id, BY)
+
+    monkeypatch.setattr(LineCycle, "armed", opened_meanwhile)
+    r = go(p, slots.create("line_io", "fake"), cycles=2)
+    assert r.cycles == 1 and [e.end_reason for e in r.session.episodes] == ["finished"]
+    # the episode ran to its done; the wait for the next start ended at the gate
+    assert kinds(r.log, 1) == ["cycle_start=True", "motion_started", "done=False", "count=1", "done=True", "ended"]
+    assert r.ended.startswith("changeover gate: changeover ") and r.session.stopped is None
+    assert [e for e in r.log if e["kind"] == "motion_started"][0]["gate_to_motion_ms"] >= 0
+
+
+def test_a_stop_latch_set_while_the_station_waits_is_no_answered_cycle(tmp_path, monkeypatch):
+    """Live lane: System 0 refused the start, nothing moved, and the cycle counted as answered."""
+    p = Platform.ephemeral(tmp_path / "home")
+    wait = LineCycle.wait
+
+    def latched_meanwhile(self, index):
+        self.s0.hold("stop button pressed while the station waited")
+        return wait(self, index)
+
+    monkeypatch.setattr(LineCycle, "wait", latched_meanwhile)
+    r = go(p, slots.create("line_io", "fake"), cycles=1)
+    assert r.cycles == 0 and r.session.episodes == [] and "stop latch is set" in r.session.stopped
+    refused = [e for e in r.log if e["kind"] == "refused"]
+    assert len(refused) == 1 and refused[0]["cycle"] == 1 and "stop latch is set" in refused[0]["why"]
+    assert not any(e.get("signal") == "done" for e in r.log)
+
+
+@pytest.mark.parametrize("how", ["ctrl_c", "index_fails"])
+def test_the_line_log_is_stored_whatever_ends_the_run(tmp_path, monkeypatch, how):
+    """Codex and the live lane: the log was stored only when the run returned, so a Ctrl-C (or a failed index) lost
+    the cycle's cycle_start, motion start and the done=False written to the PLC, though the session was sealed and
+    indexed. It is stored on every path out."""
+    p = Platform.ephemeral(tmp_path / "home")
+    if how == "ctrl_c":
+        armed = LineCycle.armed
+
+        def pressed(self):
+            armed(self)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(LineCycle, "armed", pressed)
+        with pytest.raises(SessionInterrupted) as got:
+            go(p, slots.create("line_io", "fake"), cycles=1)
+        assert got.value.result.file_state.startswith("sealed")
+    else:
+        def broken(platform, path):
+            raise OSError("index disk gone")
+
+        monkeypatch.setattr(loop_mod, "index_session", broken)
+        with pytest.raises(OSError, match="index disk gone"):
+            go(p, slots.create("line_io", "fake"), cycles=1)
+    stored = [dict(e.data) for e in p.meta.find(Event, type=SIGNAL_EVENT)]
+    got_kinds = [e["kind"] if e["kind"] != "signal" else f"{e['signal']}={e['value']}" for e in stored]
+    assert got_kinds[:3] == ["cycle_start=True", "motion_started", "done=False"]
+    if how == "ctrl_c":
+        assert got_kinds[-1] == "ended" and stored[-1]["why"] == "interrupted: KeyboardInterrupt"
+    else:
+        assert got_kinds[3:] == ["count=1", "done=True", "ended"] and "index disk gone" in stored[-1]["why"]
+    assert len({e["session_id"] for e in stored}) == 1
+
+
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_the_count_wraps_at_the_register_top_over_modbus(tmp_path):
+    """Live lane: at 65535 the next cycle wrote 65536 to a 16-bit register, the write failed and a finished episode
+    was recorded as a fault. It wraps to 0."""
+    cls = slots.adapters("line_io")["modbus_testserver"]
+    ok, why = cls.available()
+    if not ok:
+        pytest.skip(f"line_io:modbus_testserver skipped: {why}")
+    line = slots.create("line_io", "modbus_testserver")
+    line._store.set("hr", 0, COUNT_MAX)  # the PLC's count register at its top
+    r = go(Platform.ephemeral(tmp_path / "home"), line, cycles=2)
+    assert r.cycles == 2 and r.ended is None and r.session.stopped is None
+    assert [e.end_reason for e in r.session.episodes] == ["finished", "finished"]
+    assert [e["value"] for e in r.log if e.get("signal") == "count"] == [0, 1]
+    assert line._store.get("hr", 0) == 1

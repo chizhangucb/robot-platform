@@ -9,28 +9,47 @@ The handshake, from the station's side (``LineCycle``):
 2. Right at the edge, the changeover gate (``rplat.fleet.changeover.gate_problems``) for this station and the
    session's task: an open, skipped or cancelled changeover, or a changeover to another task, ends the session
    with the reason, before anything moves.
-3. The episode runs (``rplat.station.loop``). Once System 0 has armed, ``done`` is cleared (False). After the last
-   tick, still armed, ``done`` is raised (True) and ``count``, if declared, goes up by one. Every write goes through
-   System 0 (``line_output``): a real line needs a start token like the arm, and a failed write holds the station.
-4. An episode that does not finish (a stop, a fault) raises no done: System 0 is held and writes nothing more. The
+3. The episode starts (``rplat.station.loop``): the policy warms up, then, after the start token, the changeover
+   gate is read again and System 0 starts in one critical section (``arming``): under the index lock, which every
+   changeover write takes (``rplat.cli.changeover``), so none lands between that read and ``System0.start``, whose
+   torque on is the first write. A changeover opened since the edge (during the warm-up) refuses the episode there
+   with the gate's reason (``GateRefused``): nothing armed, nothing written, and the session ends. A changeover
+   written after the lock is let go was opened mid-episode: that episode runs to its done. Left open: a changeover
+   written without the lock (the library calls with ``lock=None``; the CLI always passes it).
+4. Once System 0 has armed, the cycle counts as answered (``cycles``) and ``done`` is cleared (False). After the
+   last tick, still armed, ``done`` is raised (True) and ``count``, if declared, goes up by one. Every write goes
+   through System 0 (``line_output``): a real line needs a start token like the arm, and a failed write holds the
+   station. A cycle start that never armed (the gate above, a stop latch, a refused start token) is not counted,
+   and the log says why it was refused.
+5. An episode that does not finish (a stop, a fault) raises no done: System 0 is held and writes nothing more. The
    line's own timeout sees it.
 
+``count`` is a 16-bit counter, 0 to ``COUNT_MAX`` (65535, one Modbus register, the smallest int any line I/O
+adapter holds): after 65535 it wraps to 0. A count read outside that range is not this station's counter: the
+station holds, as for any failed line step.
+
 No cycle start within ``wait_s`` ends the session (``ended``). Every signal seen or written is logged with the
-station's monotonic time and the wall time (``log``) and stored as a ``line_signal`` meta event on the station.
+station's monotonic time and the wall time (``log``) and stored as a ``line_signal`` meta event on the station,
+whatever ends the session (a Ctrl-C, SIGTERM, a failed index): ``run_line_session`` stores the rest of the log on
+every path out.
 """
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from rplat.safety.system0 import SafetyError
+from rplat.safety.system0 import GateRefused, SafetyError
 
 REQUIRED = {"cycle_start": ("in", "bool"), "done": ("out", "bool")}
 OPTIONAL = {"part_present": ("in", "bool"), "count": ("out", "int")}
 SIGNAL_EVENT = "line_signal"
 CYCLE_EVENT = "line_cycle"
+#: the count's top: one 16-bit register (Modbus), which every line I/O adapter's int holds. After it, 0
+COUNT_MAX = 0xFFFF
 
 
 class LineRefused(RuntimeError):
@@ -74,9 +93,12 @@ class LineCycle:
     poll_s: float = 0.001
     clock_ns: Callable[[], int] = time.monotonic_ns
     wall_ns: Callable[[], int] = time.time_ns
+    #: the lock every changeover write takes (``Index.locked``, made fresh per use): held from the last gate read
+    #: until System 0 has armed (``arming``). None: no lock (unit tests with a stand-in gate)
+    lock: Callable[[], Any] | None = None
     log: list[dict[str, Any]] = field(default_factory=list)
     ended: str | None = None  # why the station stopped waiting for the line, if it did
-    cycles: int = 0  # cycle starts answered
+    cycles: int = 0  # cycle starts answered: System 0 armed for them
     s0: Any = None
     task_id: str | None = None
 
@@ -88,6 +110,10 @@ class LineCycle:
         self.specs = check_line(self.line)
         self._low_seen = False  # cycle_start read False since the last answered start
         self._seen_ns: int | None = None
+        #: the cycle a start was taken for (``wait`` returned True), until System 0 arms for it (counted then) or it
+        #: is refused (never counted)
+        self._pending: int | None = None
+        self._gate_ns: int | None = None  # when ``before_arm`` last read the gate (monotonic ns)
         #: set while the station waits with cycle_start seen low (ready for a start); a simulated line waits for it
         self.ready = threading.Event()
         self._unstored: list[dict[str, Any]] = []
@@ -123,9 +149,11 @@ class LineCycle:
 
     def wait(self, index: int) -> bool:
         """Block until a cycle start this station may answer (True), or end the session (False, ``ended`` says
-        why): no start within ``wait_s``, a line read that fails, or the changeover gate."""
+        why): no start within ``wait_s``, a line read that fails, or the changeover gate. A True is not yet an
+        answered cycle: it counts once System 0 arms for it (``armed``)."""
         if self.s0 is None:
             raise LineRefused("bind first: the station does not know its System 0 and task")
+        self._pending = None
         try:
             self.flush()  # the last cycle's signals, stored before the next start is answered
         except Exception as e:  # noqa: BLE001 (an unlogged signal: no further cycle)
@@ -149,13 +177,10 @@ class LineCycle:
                 self._log("signal", signal="cycle_start", value=True, episode_index=index, cycle=self.cycles + 1)
                 if not self._part_present(index):
                     continue
-                try:
-                    why = self.gate(self.task_id)
-                except Exception as e:  # noqa: BLE001 (a gate that cannot be read is closed)
-                    why = [f"the changeover record cannot be read: {type(e).__name__}: {e}"]
+                why = self._gate_closed()
                 if why:
-                    return self._end("changeover gate: " + "; ".join(why))
-                self.cycles += 1
+                    return self._end(why)
+                self._pending = self.cycles + 1
                 return True
             if now >= deadline:
                 return self._end(f"no cycle start within {self.wait_s:g} s")
@@ -176,15 +201,66 @@ class LineCycle:
             return False
         return True
 
-    @staticmethod
-    def _not_int(n: Any) -> None:
-        raise TypeError(f"count read {n!r}, not a whole number")
+    def _gate_closed(self) -> str | None:
+        """The changeover gate for this session's task, read now: why it is closed, or None when open."""
+        try:
+            why = self.gate(self.task_id)
+        except Exception as e:  # noqa: BLE001 (a gate that cannot be read is closed)
+            why = [f"the changeover record cannot be read: {type(e).__name__}: {e}"]
+        return "changeover gate: " + "; ".join(why) if why else None
 
-    def _end(self, why: str) -> bool:
+    @staticmethod
+    def _bad_count(n: Any) -> None:
+        raise ValueError(f"count read {n!r}, not a whole number 0 to {COUNT_MAX}")
+
+    def _end(self, why: str, *, cycle: int | None = None) -> bool:
         self.ready.clear()
         self.ended = why
-        self._log("ended", why=why)
+        self._log("ended", why=why, cycle=cycle)
         return False
+
+    @contextlib.contextmanager
+    def arming(self) -> Iterator[None]:
+        """Entered by the loop around ``System0.start`` alone, after the policy warm-up and the start token: takes
+        the changeover lock, reads the gate (``before_arm``), and holds the lock until the start has returned, so no
+        changeover is written between the last check and the first write (the start's torque on)."""
+        with self.lock() if self.lock is not None else contextlib.nullcontext():
+            self.before_arm()
+            yield
+
+    def before_arm(self) -> None:
+        """The last check before the first write: the changeover gate again (inside ``arming``, under the lock).
+        Closed (a changeover opened since the cycle start), it refuses the episode with the gate's reason
+        (``GateRefused``, a refusal: nothing armed, nothing held) and ends the session (``ended``); that cycle is not
+        counted. Open, the episode is under way for the changeover: one opened from here on runs it to its done."""
+        self._gate_ns = self.clock_ns()  # before the read: gate to motion is the most this check can be stale by
+        why = (self._gate_closed() if self._pending is not None else
+               "no cycle start was taken for this episode (wait first)")
+        if why:
+            cycle, self._pending = self._pending, None
+            self._end(why, cycle=cycle)
+            raise GateRefused([why])
+
+    def unanswered(self, why: str) -> None:
+        """The session ended with a cycle start taken that System 0 never armed for (a stop latch, a refused
+        start): logged as refused with ``why``, never counted. Nothing when there is none."""
+        if self._pending is not None:
+            cycle, self._pending = self._pending, None
+            self._log("refused", signal="cycle_start", why=why, cycle=cycle)
+
+    def close(self, why: str | None, *, interrupted: bool = False) -> str | None:
+        """The end of the session, on every path out of it: a cycle start taken that never armed is logged refused
+        (``why``); a session cut short (``interrupted``: a Ctrl-C, SIGTERM, a failure after the run) logs its end
+        if nothing did; then the rest of the log is stored. Returns why storing failed (what was not stored stays
+        queued), or None."""
+        self.unanswered(why or "the session ended before System 0 armed for it")
+        if interrupted and self.ended is None:
+            self._end(why or "the session ended")
+        try:
+            self.flush()
+        except Exception as e:  # noqa: BLE001 (said by the caller, never dropped)
+            return f"storing the line log failed: {type(e).__name__}: {e}"
+        return None
 
     def _guard(self, what: str, fn: Callable[..., Any], *args: Any) -> Any:
         """One line read or System 0 line write inside the episode. Any failure holds System 0 (latch set, nothing
@@ -199,23 +275,30 @@ class LineCycle:
             raise LineFault(why) from e
 
     def armed(self) -> None:
-        """System 0 has armed for the episode: clear done, through System 0. Logs motion start's time too."""
+        """System 0 has armed for the episode: the cycle is answered (counted), and done is cleared, through System
+        0. Logs motion start's time too."""
+        if self._pending is not None:
+            self.cycles, self._pending = self._pending, None
         motion = next((e for e in reversed(getattr(self.s0, "events", [])) if e.get("type") == "motion_started"),
                       None)
         t_motion = motion.get("t_ns") if motion else None
+        timed = isinstance(t_motion, int)
         self._log("motion_started", t_motion_ns=t_motion, signal_to_motion_ms=(
-            (t_motion - self._seen_ns) / 1e6 if isinstance(t_motion, int) and self._seen_ns is not None else None))
+            (t_motion - self._seen_ns) / 1e6 if timed and self._seen_ns is not None else None),
+            gate_to_motion_ms=(t_motion - self._gate_ns) / 1e6 if timed and self._gate_ns is not None else None)
         self._guard("line output done", self.s0.line_output, "done", False)
         self._log("signal", signal="done", value=False)
 
     def finished(self) -> None:
-        """The episode's last tick went out, System 0 still armed: raise done (and count up), through System 0."""
+        """The episode's last tick went out, System 0 still armed: raise done (and count up, wrapping after
+        ``COUNT_MAX`` to 0), through System 0."""
         if "count" in self.specs:
             n = self._guard("reading count", self.line.read, "count")
-            if type(n) is not int:
-                self._guard("reading count", self._not_int, n)
-            self._guard("line output count", self.s0.line_output, "count", n + 1)
-            self._log("signal", signal="count", value=n + 1)
+            if type(n) is not int or not 0 <= n <= COUNT_MAX:
+                self._guard("reading count", self._bad_count, n)
+            n = (n + 1) % (COUNT_MAX + 1)
+            self._guard("line output count", self.s0.line_output, "count", n)
+            self._log("signal", signal="count", value=n)
         self._guard("line output done", self.s0.line_output, "done", True)
         self._log("signal", signal="done", value=True)
 
@@ -325,7 +408,9 @@ def run_line_session(platform: Any, wiring: Any, line: Any, *, cycles: int, work
     each. ``line`` is a line I/O adapter, not yet connected; it is connected here and disconnected at the end.
     ``simulate``: drive the line's side from this process too (``SimulatedLine``; needs ``inject``).
 
-    The changeover gate runs before anything is set up and again at every cycle start."""
+    The changeover gate runs before anything is set up, again at every cycle start, and again right before System 0
+    arms for each cycle's episode, under the index lock (``LineCycle.arming``). The line log is stored on every path out, a raise
+    included."""
     from rplat.data.index import Index
     from rplat.fleet import changeover
     from rplat.station import snapshot as snap
@@ -344,22 +429,47 @@ def run_line_session(platform: Any, wiring: Any, line: Any, *, cycles: int, work
         raise changeover.ChangeoverRefused("; ".join(gate(co.to_task_id)))
     line.connect()
     sim: SimulatedLine | None = None
+    cycle: LineCycle | None = None
+    r: Any = None
+    out: BaseException | None = None  # what ended the run, when it raised
+    unstored: str | None = None
     try:
         cycle = LineCycle(line, wait_s, gate=gate, record=meta_recorder(meta, workspace_id, station.id),
-                          poll_s=poll_s)
+                          poll_s=poll_s, lock=lambda: Index(platform.home / "index").locked())
         if simulate:
             sim = SimulatedLine(line, cycles, ready=cycle.ready, timeout_s=max(wait_s, episode_s * 4)).start()
         r = run_sim_session(platform, wiring, episodes=cycles, workspace_id=workspace_id, policy_name=policy_name,
                             checkpoint_id=checkpoint_id, seed=seed, episode_s=episode_s, allow_fakes=allow_fakes,
                             line_cycle=cycle)
+    except BaseException as e:
+        out = e
+        raise
     finally:
-        if sim is not None:
-            sim.stop()
-        line.disconnect()
-    ended = cycle.ended
-    try:
-        cycle.flush()
-    except Exception as e:  # noqa: BLE001 (said, never dropped: the session itself is sealed and indexed)
-        ended = f"{ended + '; ' if ended else ''}storing the line log failed: {type(e).__name__}: {e}"
+        try:
+            if sim is not None:
+                sim.stop()
+        finally:
+            try:
+                line.disconnect()
+            finally:
+                # every path out (a Ctrl-C or SIGTERM, a failed index, a failed disconnect) stores the line log: the
+                # session it belongs to is sealed and indexed whatever raised
+                if cycle is not None:
+                    unstored = cycle.close(_why(out) if out is not None else r.stopped if r is not None else None,
+                                           interrupted=out is not None)
+                    if unstored and out is not None:
+                        out.add_note(unstored)
+    ended = cycle.ended  # the try returned: the cycle was made
+    if unstored:
+        ended = f"{ended + '; ' if ended else ''}{unstored}"
     return LineSessionResult(r, cycle.cycles, ended, cycle.log, list(sim.raised) if sim else [],
                              sim.error if sim else None)
+
+
+def _why(e: BaseException) -> str:
+    """What ended a run that raised, for the line log: a Ctrl-C or SIGTERM by name (``SessionInterrupted`` carries
+    the run's result and was raised from the interrupt), anything else by its type and message."""
+    cause = e.__cause__ if isinstance(e, KeyboardInterrupt) and e.__cause__ is not None else e
+    if isinstance(cause, KeyboardInterrupt):
+        return f"interrupted: {type(cause).__name__}{': ' + str(cause) if str(cause) else ''}"
+    return f"{type(e).__name__}: {e}"

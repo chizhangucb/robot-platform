@@ -1,8 +1,11 @@
 """C03 the station side of the line handshake, unit by unit, on the fake PLC with a stand-in System 0."""
+import contextlib
+
 import pytest
 
 from rplat import slots
-from rplat.fleet.line import LineCycle, LineRefused, SimulatedLine, check_line
+from rplat.fleet.line import COUNT_MAX, LineCycle, LineFault, LineRefused, SimulatedLine, check_line
+from rplat.safety.system0 import GateRefused
 from rplat.slots import LineIO, SignalSpec
 
 TASK = "task_0000000000000000"
@@ -29,6 +32,9 @@ class StandIn:
 
     def line_output(self, signal, value):
         self.writes.append((signal, value))
+
+    def hold(self, reason):
+        self.held = reason
 
 
 @pytest.fixture
@@ -64,7 +70,8 @@ def test_a_rising_cycle_start_is_answered_and_logged(plc):
     lc = cycle(plc)
     plc.inject("part_present", True)
     script(plc, {3: [("cycle_start", True)]})
-    assert lc.wait(0) is True and lc.cycles == 1 and lc.ended is None
+    assert lc.wait(0) is True and lc.ended is None
+    assert lc.cycles == 0  # taken, not yet answered: it counts once System 0 arms for it
     e = lc.log[-1]
     assert (e["kind"], e["signal"], e["value"], e["cycle"]) == ("signal", "cycle_start", True, 1)
     assert isinstance(e["t_ns"], int) and isinstance(e["wall_ns"], int)
@@ -88,6 +95,7 @@ def test_after_a_cycle_the_start_must_drop_before_the_next(plc):
     lc = cycle(plc)
     script(plc, {2: [("cycle_start", True)]})
     assert lc.wait(0) is True
+    lc.armed()
     assert lc.wait(1) is False and lc.cycles == 1  # still high: the same start, never answered twice
 
 
@@ -95,7 +103,9 @@ def test_no_part_present_refuses_that_start_and_keeps_waiting(plc):
     lc = cycle(plc)
     script(plc, {2: [("cycle_start", True)], 6: [("cycle_start", False)], 8: [("part_present", True)],
                  10: [("cycle_start", True)]})
-    assert lc.wait(0) is True and lc.cycles == 1
+    assert lc.wait(0) is True
+    lc.armed()
+    assert lc.cycles == 1
     refused = [e for e in lc.log if e["kind"] == "refused"]
     assert len(refused) == 1 and "no part" in refused[0]["why"]
 
@@ -222,3 +232,89 @@ def test_a_gate_that_cannot_be_read_is_closed(plc):
     script(plc, {2: [("cycle_start", True)]})
     assert lc.wait(0) is False and lc.cycles == 0
     assert lc.ended == "changeover gate: the changeover record cannot be read: OSError: meta store gone"
+
+
+# ------------------------------------------------------------ round 1 (PR 123): the last check, the count, refusals
+
+
+def test_a_changeover_opened_after_the_start_was_taken_refuses_the_episode_before_it_arms(plc):
+    """Codex: the gate read at the edge only; a changeover opened during the warm-up still armed. Read again inside
+    ``arming``: closed, it refuses with the gate's reason, writes nothing and counts nothing."""
+    plc.inject("part_present", True)
+    state = {"open": False}
+    lc = cycle(plc, gate=lambda task: ["changeover ev_x is open"] if state["open"] else [])
+    script(plc, {2: [("cycle_start", True)]})
+    assert lc.wait(0) is True
+    state["open"] = True  # opened during the warm-up
+    entered = []
+    with pytest.raises(GateRefused, match="changeover gate: changeover ev_x is open"):
+        with lc.arming():
+            entered.append(True)  # System0.start would run here
+    assert entered == [] and lc.cycles == 0 and lc.s0.writes == []
+    assert lc.ended == "changeover gate: changeover ev_x is open"
+    assert lc.log[-1]["kind"] == "ended" and lc.log[-1]["cycle"] == 1
+
+
+def test_the_last_gate_read_and_the_start_run_under_the_changeover_lock(plc):
+    """The gate is read with the lock held, and the lock is let go only after the start returned."""
+    plc.inject("part_present", True)
+    trail = []
+
+    @contextlib.contextmanager
+    def lock():
+        trail.append("lock")
+        try:
+            yield
+        finally:
+            trail.append("unlock")
+
+    def gate(task):
+        trail.append("gate")
+        return []
+
+    lc = cycle(plc, gate=gate, lock=lock)
+    script(plc, {2: [("cycle_start", True)]})
+    assert lc.wait(0) is True
+    trail.clear()
+    with lc.arming():
+        trail.append("start")
+    assert trail == ["lock", "gate", "start", "unlock"]
+
+
+def test_arming_with_no_start_taken_is_refused(plc):
+    lc = cycle(plc)
+    with pytest.raises(GateRefused, match="no cycle start was taken"):
+        with lc.arming():
+            pass
+
+
+def test_a_start_that_never_armed_is_not_counted_and_is_logged_refused(plc):
+    """Live lane: a stop latch set while the station waits; System 0 refuses the start, nothing moves, and the
+    cycle was counted as answered. Now it counts only once armed, and the end of the session logs it refused."""
+    plc.inject("part_present", True)
+    lc = cycle(plc)
+    script(plc, {2: [("cycle_start", True)]})
+    assert lc.wait(0) is True
+    lc.close("GateRefused: motion gate refused: stop latch is set (stop button)")
+    assert lc.cycles == 0
+    e = lc.log[-1]
+    assert (e["kind"], e["cycle"], e["signal"]) == ("refused", 1, "cycle_start") and "stop latch" in e["why"]
+
+
+def test_the_count_wraps_after_its_top(plc):
+    """At 65535 the next count was 65536, past a Modbus register: the write failed and a finished episode was
+    recorded as a fault. It wraps to 0."""
+    plc._values["count"] = COUNT_MAX  # the PLC's register at its top (its held value, no output write)
+    lc = cycle(plc)
+    lc.finished()
+    assert lc.s0.writes == [("count", 0), ("done", True)]
+    assert [e["value"] for e in lc.log if e.get("signal") == "count"] == [0]
+
+
+@pytest.mark.parametrize("bad", [COUNT_MAX + 1, -1, 2**31 - 1])
+def test_a_count_outside_the_register_range_holds(plc, bad):
+    plc._values["count"] = bad  # what the PLC holds (no output write: only System 0 writes outputs)
+    lc = cycle(plc)
+    with pytest.raises(LineFault, match=f"reading count failed: ValueError: count read {bad}, not a whole number"):
+        lc.finished()
+    assert lc.s0.writes == [] and "reading count failed" in lc.s0.held

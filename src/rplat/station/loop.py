@@ -9,6 +9,8 @@ One episode, all on one tick schedule (tick ``k`` is due at ``t0 + k * period``)
 1. Warm the policy up (one call on a real observation, thrown away), then reset it and its observation history
    (``ChunkExecutor.reset``): nothing carries over. Motion is stopped while this runs.
 2. ``System0.start`` (a real arm needs a start token), then ``scene_reset`` to the initial condition on a sim.
+   The ``arm_guard``, if given, is entered around the start alone, after the token (a station on a line reads its
+   changeover gate there under the index lock, ``rplat.fleet.line``).
 3. Auto-home: ticks that move the arm to the start pose from the snapshot's safety profile (control source
    ``scripted_skill``), no joint faster than System 0's speed limit (``StartPose.path``), then hold there until the
    start-pose gate passes. Off the start pose with auto-home off, or still off after it, the episode does not start
@@ -25,6 +27,9 @@ One episode, all on one tick schedule (tick ``k`` is due at ``t0 + k * period``)
 
 Guards sit right before what they guard, with nothing slow between:
 
+- ``arm_guard`` (a line station's changeover gate, read under the index lock that every changeover write takes),
+  after the warm-up and the start token, in one critical section with ``System0.start``, whose torque on is the
+  first write;
 - the first call's timeout, before the reply can open the episode;
 - the start-pose gate, on a fresh reading, before the episode opens and again before its first policy row goes out
   (an opening tick that holds does not count);
@@ -423,7 +428,8 @@ class ControlLoop:
                  placement: Callable[[], Mapping[str, Any]] | None = None,
                  tick_guard: Callable[[int], None] | None = None,
                  judge: Callable[[], tuple[bool, Mapping[str, Any]]] | None = None,
-                 on_armed: Callable[[], None] | None = None, on_finished: Callable[[], None] | None = None):
+                 on_armed: Callable[[], None] | None = None, on_finished: Callable[[], None] | None = None,
+                 arm_guard: Callable[[], contextlib.AbstractContextManager[Any]] | None = None):
         if control_source not in ("policy", "human"):
             raise ValueError(f"control_source is policy or human, got {control_source!r}")
         #: who the episode's rows come from: ``human`` when the "policy" is a teleop driver (``rplat.station.collect``)
@@ -446,6 +452,11 @@ class ControlLoop:
         #: (``rplat.fleet.line``), since System 0 writes line outputs only while armed. Whatever they raise ends the
         #: episode held, as any other failure
         self._on_armed, self._on_finished = on_armed, on_finished
+        #: entered once per episode around ``System0.start`` alone (after the warm-up and the start token; the start's
+        #: torque on is the first write): a station on a line takes the index lock and reads its changeover gate
+        #: again on entry, so no changeover is written between that read and the arm (``rplat.fleet.line``). What
+        #: its entry raises (``GateRefused``) refuses the episode before anything arms: nothing held, nothing written
+        self._arm_guard = arm_guard
         self.robot, self.s0, self.policy = robot, system0, policy
         self.w = _GuardedWriter(writer, lambda: self._now())
         self.settings, self.clock, self.sensors = settings, clock, sensors
@@ -815,8 +826,11 @@ class ControlLoop:
         started = False
         self._stop_path()  # nothing armed yet: a refusal here holds nothing
         try:  # before start: whatever fails once it armed (a stop landing as it returns too), the finally stops motion
-            self.s0.start(self._token_for(index))  # a start that fails raises as before: nothing armed, no hold
-            started = True
+            token = self._token_for(index)
+            # the guard's check (a line's changeover gate) and the start as one critical section: nothing between
+            with self._arm_guard() if self._arm_guard is not None else contextlib.nullcontext():
+                self.s0.start(token)  # a start that fails raises as before: nothing armed, no hold
+                started = True
             if self._off_main and getattr(self.s0, "stop_scope", None) is None:
                 # armed with no handler in place (the main thread's scope ended after the check above): held below,
                 # before the first write. Armed under one, that scope's end latches it (``stop_signals``)
@@ -1449,7 +1463,9 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
     ``line_cycle`` (C03, ``rplat.fleet.line.LineCycle``): a station that waits for the line. Its ``line`` is given to
     System 0 (the only writer of line outputs); ``bind(s0, task_id)`` runs once System 0 and the task are known;
     ``wait(index)`` runs before each episode and returns False to end the session there (no cycle start, a blocked
-    changeover); ``armed()`` and ``finished()`` run inside each episode while System 0 is armed."""
+    changeover); ``arming()`` is entered around each episode's ``System0.start`` (the changeover gate again, under
+    the index lock: what it raises refuses the episode, nothing armed); ``armed()`` and ``finished()`` run inside
+    each episode while System 0 is armed."""
     from rplat.data.index import Index
     from rplat.data.session import SessionMeta, SessionWriter
     from rplat.safety import System0
@@ -1578,7 +1594,8 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
                            settings=settings, clock=clock, checkpoint=ck, sensors=sensors, instruction=task.instruction,
                            threaded=threaded, sim_latency_s=sim_latency_s,
                            on_armed=line_cycle.armed if line_cycle is not None else None,
-                           on_finished=line_cycle.finished if line_cycle is not None else None)
+                           on_finished=line_cycle.finished if line_cycle is not None else None,
+                           arm_guard=line_cycle.arming if line_cycle is not None else None)
         holder["loop"] = loop
         if line_cycle is not None:
             line_cycle.bind(s0, task.id)

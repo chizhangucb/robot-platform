@@ -109,3 +109,60 @@ def test_a_line_adapter_whose_package_is_missing_is_refused_by_name(monkeypatch)
     monkeypatch.setattr(cls, "REQUIRES", ("pkg:no_such_package_c03",))
     r = rplat("line", "run", "--station", "sim6", "--line", "modbus_testserver", "--cycles", "1")
     assert r.exit_code == 2 and "missing package no_such_package_c03" in r.output
+
+
+_RUNNER = '''
+import os, sys
+from pathlib import Path
+from rplat.fleet import line as LN
+_wait = LN.LineCycle.wait
+def wait(self, index):
+    Path(os.environ["C03_MARK"]).write_text(str(index))
+    return _wait(self, index)
+LN.LineCycle.wait = wait
+from rplat.cli import main
+sys.argv = ["rplat", *sys.argv[1:]]
+main()
+'''
+
+
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGINT"])
+def test_a_stop_signal_while_the_station_waits_seals_and_indexes_the_session(home, sig):
+    """Live lane: SIGTERM while the station waited for the line (where it spends most of its time) ended the process
+    with the session unsealed and unindexed. It stops the run like a Ctrl-C: sealed, indexed, the line log stored,
+    exit 128 + the signal."""
+    import os
+    import signal
+    import subprocess
+    import sys
+    import threading
+    import time
+
+    runner, mark = home.parent / "runner.py", home.parent / "waiting"
+    runner.write_text(_RUNNER)
+    env = {**os.environ, "RPLAT_HOME": str(home), "RPLAT_ALLOW_FAKES": "1", "C03_MARK": str(mark)}
+    p = subprocess.Popen([sys.executable, str(runner), "line", "run", "--station", "sim6", "--line", "fake",
+                          "--cycles", "1", "--wait-s", "120", "--episode-s", "0.4"], env=env, cwd=str(home.parent),
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        pause, deadline = threading.Event(), time.time() + 120  # no wall time asserted: polls only
+        while not mark.exists() and p.poll() is None and time.time() < deadline:
+            pause.wait(0.01)
+        assert mark.exists(), p.communicate(timeout=30)
+        pause.wait(0.3)  # inside the wait's poll loop
+        p.send_signal(getattr(signal, sig))
+        out, err = p.communicate(timeout=120)
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.communicate()
+    assert p.returncode == 128 + getattr(signal, sig), (p.returncode, err[-2000:])
+    assert "is sealed and indexed" in err, err[-2000:]
+    from rplat.config import Config
+    from rplat.fleet.line import SIGNAL_EVENT
+    from rplat.platform import Platform
+    from rplat.schema import Event
+
+    stored = [dict(e.data) for e in Platform(Config.load()).meta.find(Event, type=SIGNAL_EVENT)]
+    name = "Terminated: SIGTERM" if sig == "SIGTERM" else "KeyboardInterrupt"
+    assert [(e["kind"], e["why"]) for e in stored] == [("ended", f"interrupted: {name}")]

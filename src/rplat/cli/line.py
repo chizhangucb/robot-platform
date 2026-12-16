@@ -63,7 +63,7 @@ def register(app: typer.Typer) -> None:
             workspace: str = typer.Option(None, "--workspace", help="Workspace id (default: the local one)."),
             as_json: bool = JsonOption) -> None:
         """Run STATION on the line: each cycle start answered with one episode and a done."""
-        from rplat import slots, yamlfile
+        from rplat import slots, stop_signals, yamlfile
         from rplat.config import Config, ConfigError
         from rplat.fleet.changeover import ChangeoverRefused
         from rplat.fleet.line import LineRefused, run_line_session
@@ -104,13 +104,17 @@ def register(app: typer.Typer) -> None:
             typer.echo(f"line {line}: {e}", err=True)
             raise typer.Exit(2) from None
         try:
-            r = run_line_session(platform, wiring, adapter, cycles=cycles, workspace_id=workspace or LOCAL_WORKSPACE_ID,
-                                 wait_s=wait_s, allow_fakes=cfg.allow_fakes, simulate=simulate_line,
-                                 policy_name=None if checkpoint else policy, checkpoint_id=checkpoint,
-                                 episode_s=episode_s)
+            # SIGTERM and SIGHUP stop the run like a Ctrl-C (sealed, indexed, the line log stored), the station
+            # waiting for the line included, and the stop handler is in place for the whole run
+            with stop_signals.as_interrupt(), stop_signals.watching():
+                r = run_line_session(platform, wiring, adapter, cycles=cycles,
+                                     workspace_id=workspace or LOCAL_WORKSPACE_ID, wait_s=wait_s,
+                                     allow_fakes=cfg.allow_fakes, simulate=simulate_line,
+                                     policy_name=None if checkpoint else policy, checkpoint_id=checkpoint,
+                                     episode_s=episode_s)
         except SessionInterrupted as e:
             typer.echo(f"interrupted: session {e.result.path} is {e.result.file_state}", err=True)
-            raise typer.Exit(130) from None
+            raise typer.Exit(stop_signals.exit_code(e)) from None
         except (ChangeoverRefused, StationBlocked) as e:
             typer.echo(f"station blocked, nothing moved:\n{e}", err=True)
             raise typer.Exit(1) from None
