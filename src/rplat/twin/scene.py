@@ -33,9 +33,13 @@ measurement before a gate compares it (``check_value``).
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
-from collections.abc import Mapping
+import os
+import secrets
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -329,11 +333,77 @@ class Scene(BaseModel):
             raise SceneError(f"cannot read {path}: {e}") from None
 
 
+#: ``replace_scene`` with this as ``expected``: the scene file must not exist yet
+ABSENT = "absent"
+#: ``replace_scene`` with this as ``expected``: replace whatever is there (``twin build --force``)
+ANY = "any"
+
+
+@contextlib.contextmanager
+def scene_lock(scene_path: Path) -> Iterator[None]:
+    """The twin's one writer lock (``.scene.lock`` beside the scene). Every writer of a twin's scene holds it from its
+    digest check to its last write, so a check and the write it allows cannot be split by another writer."""
+    scene_path = Path(scene_path)
+    scene_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(scene_path.parent / ".scene.lock", "a+") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        yield
+
+
+def check_scene(scene_path: Path, expected: str) -> None:
+    """Under ``scene_lock``: refuse unless the scene on disk is the one the caller read (its digest), or absent, or
+    ``ANY``. A scene that cannot be read is refused too: nothing is written over what cannot be checked."""
+    scene_path = Path(scene_path)
+    if expected == ANY:
+        return
+    if expected == ABSENT:
+        if scene_path.exists():
+            raise SceneError(f"{scene_path} exists")
+        return
+    now = Scene.load(scene_path).digest()
+    if now != expected:
+        raise SceneError(f"the twin's scene changed since it was read (it was {expected[:12]}, it is {now[:12]}); "
+                         "run it again")
+
+
+def write_whole(path: Path, data: bytes) -> None:
+    """``data`` at ``path`` whole or not at all: a temp file beside it, then one rename."""
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def replace_scene(scene_path: Path, expected: str, scene: Scene) -> None:
+    """Write ``scene`` whole, under ``scene_lock``, only while ``check_scene(expected)`` holds."""
+    with scene_lock(scene_path):
+        check_scene(scene_path, expected)
+        write_whole(scene_path, scene.to_yaml().encode("utf-8"))
+
+
 def scene_from_sim6() -> Scene:
     """The L1 scene of sim6, read from its pinned MJCF: geometry and cameras tagged ``asset``, physics tagged ``default``."""
     from rplat.adapters.robot._sim6_scene import raw_scene_values
 
     return Scene.build("sim6", raw_scene_values())
+
+
+def camera_poses(scene: Scene) -> dict[str, tuple[Any, Any, float]]:
+    """The twin's calibrated cameras in the station frame, read from ``scene`` alone: ``name -> (centre (3,),
+    rotation (3, 3) with the camera's axes as columns, fovy degrees)``, posed by the station's pinned model with the
+    arm at its home pose. A station with no camera model, or a scene that cannot place a camera, is refused
+    (``SceneError``)."""
+    if scene.twin_of != "sim6":
+        raise SceneError(f"no camera model for station {scene.twin_of!r}: its cameras cannot be placed from the scene")
+    from rplat.adapters.robot._sim6_scene import camera_poses as sim6_camera_poses
+
+    try:
+        return sim6_camera_poses({k: v.value for k, v in scene.values.items()})
+    except (ValueError, KeyError) as e:
+        raise SceneError(f"the scene's cameras cannot be placed: {e}") from None
 
 
 def _shape(value: Any) -> int:
