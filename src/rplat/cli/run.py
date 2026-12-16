@@ -38,6 +38,8 @@ def _text(r) -> str:
         flags = "  ".join(f"{k} {v}" for k, v in sorted(e.flags.items())) or "no flags"
         lines.append(f"  #{e.index} {e.episode_id}  {e.end_reason}  {e.outcome}  {e.ticks} ticks "
                      f"({e.home_ticks} home)  {flags}")
+    if r.blob_problem:
+        lines.append(f"  not in the blob store: {r.blob_problem}")
     if r.stopped:
         lines.append(f"  stopped: {r.stopped}")
     return "\n".join(lines)
@@ -66,7 +68,7 @@ def register(app: typer.Typer) -> None:
         from rplat.platform import Platform
         from rplat.station.discovery import load_wiring, require_allowed
         from rplat.station.executor import LoadRefused
-        from rplat.station.loop import SessionInterrupted, StationBlocked, run_sim_session
+        from rplat.station.loop import SessionInterrupted, StationBlocked, run_sim_session, with_notes
         from rplat.station.snapshot import LOCAL_WORKSPACE_ID
 
         if station not in STATIONS:
@@ -87,15 +89,15 @@ def register(app: typer.Typer) -> None:
             r = run_sim_session(platform, wiring, episodes=episodes, workspace_id=workspace or LOCAL_WORKSPACE_ID,
                                 policy_name=policy, seed=seed, episode_s=episode_s, steps_per_call=steps_per_call,
                                 horizon=horizon, allow_fakes=cfg.allow_fakes, checkpoint_id=checkpoint)
-        except SessionInterrupted as e:  # Ctrl-C: the session is sealed and indexed first; say where it is
+        except SessionInterrupted as e:  # Ctrl-C: the session is ended first; say what state its file is in
             emit(e.result.to_dict(), wants_json(ctx, as_json), _text(e.result))
             typer.echo(f"interrupted: session {e.result.path} is {e.result.file_state}", err=True)
             raise typer.Exit(130) from None
         except StationBlocked as e:
-            typer.echo(f"station check did not pass, nothing moved:\n{e}", err=True)
+            typer.echo(f"station check did not pass, nothing moved:\n{with_notes(e)}", err=True)
             raise typer.Exit(1) from None
         except (LoadRefused, ConfigError, ValueError) as e:
-            typer.echo(str(e), err=True)
+            typer.echo(with_notes(e), err=True)
             raise typer.Exit(2) from None
         emit(r.to_dict(), wants_json(ctx, as_json), _text(r))
         if r.stopped:

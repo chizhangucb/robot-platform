@@ -534,3 +534,69 @@ def test_retention_frees_a_station_session_and_its_working_copy(tmp_path):
     (v,) = [v for v in done.verdicts if v.session_id == out.session_id]
     assert v.reason == "deleted", v
     assert not p.blob.exists(f"sessions/{os.path.basename(out.path)}") and not os.path.exists(out.path)
+
+
+# ---------------------------------------------------------------- the CLI says it (follow-ups once K2 merged)
+
+
+@pytest.fixture
+def cli_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("RPLAT_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("RPLAT_ALLOW_FAKES", "1")
+    return tmp_path / "home"
+
+
+def cli(*args):
+    from typer.testing import CliRunner
+
+    from rplat.cli import build_app
+
+    return CliRunner().invoke(build_app(), list(args))
+
+
+@pytest.mark.parametrize("command", ["collect", "run"])
+def test_the_cli_names_a_session_not_in_the_blob_store(cli_home, monkeypatch, command):
+    """``rplat collect`` and ``rplat run`` print why an indexed session is not in the blob store."""
+    from rplat.adapters.blob.local import LocalBlobStore
+
+    real = LocalBlobStore.put
+
+    def put(self, key, data):
+        if key.startswith("sessions/"):
+            raise OSError("probe: disk full")
+        return real(self, key, data)
+
+    monkeypatch.setattr(LocalBlobStore, "put", put)
+    args = (["collect", "--station", "sim6", "--teleop", "scripted_expert"] if command == "collect" else
+            ["run", "--station", "sim6", "--policy", "scripted"])
+    r = cli(*args, "-n", "1", "--episode-s", "0.4")
+    assert "sealed and indexed" in r.output, r.output
+    assert "not in the blob store: putting sessions/" in r.output and "disk full" in r.output, r.output
+
+
+def test_the_cli_prints_every_cleanup_failure_of_a_failed_setup(cli_home, monkeypatch):
+    """A setup that fails, then a simulator close that fails while abandoning it: the command prints both."""
+    from rplat.adapters.sensors.sim import SimSensors
+    from rplat.station import coverage
+
+    assert cli("collect", "--station", "sim6", "--teleop", "scripted_expert", "-n", "1", "--episode-s", "0.4",
+               "--sim-time").exit_code == 0  # enrolled: the next run's simulator is its own
+    failing = []
+    real_close = SimSensors.close
+
+    def next_placements(self, n):
+        failing.append(1)
+        raise ValueError("probe: no placement")
+
+    def close(self):
+        if failing:
+            raise RuntimeError("probe: the cameras did not close")
+        return real_close(self)
+
+    monkeypatch.setattr(coverage.Coverage, "next_placements", next_placements)
+    monkeypatch.setattr(SimSensors, "close", close)
+    r = cli("collect", "--station", "sim6", "--teleop", "scripted_expert", "-n", "1", "--episode-s", "0.4",
+            "--sim-time", "--placement", "spread")
+    assert r.exit_code == 2, r.output
+    assert "probe: no placement" in r.output
+    assert "closing the simulator failed: RuntimeError: probe: the cameras did not close" in r.output, r.output

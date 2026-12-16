@@ -1834,6 +1834,14 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
     return out
 
 
+def with_notes(e: BaseException) -> str:
+    """An error as a command prints it: its message, then each note added to it (``abandon_setup`` adds one per
+    cleanup step that failed while abandoning the run), one per line."""
+    lines = [f"{e}" or type(e).__name__]
+    lines += [f"  {n}" for n in getattr(e, "__notes__", None) or ()]
+    return "\n".join(lines)
+
+
 def abandon_setup(writer: Any, sim: Any, release: Sequence[tuple[str, Callable[[], Any]]] = (), *,
                   loop: Any = None) -> None:
     """A run whose setup failed (Ctrl-C included): no episode ran, so the loop's policy worker is stopped (when the
