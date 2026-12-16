@@ -189,3 +189,69 @@ def test_every_registered_fake_of_a_hardware_adapter_has_a_live_backend_check():
                 seen.append(name)
                 assert cls in _FAKE_BACKENDS, name
     assert {"so101_fakebus", "so101_leader_fakebus", "gamepad_fake", "uvc_fake"} <= set(seen)
+
+
+# ---- Grok self-check on the round 1 fix
+
+
+def test_a_forged_opener_that_only_looks_like_the_fake_one_is_refused():
+    arm = SO101FakeBus()
+    real_opener = SO101FakeBus.__dict__["_open_bus"]
+
+    class Forged:
+        def __call__(self, on_event):
+            raise AssertionError("never called")
+
+    forged = Forged()
+    forged.__func__, forged.__self__ = real_opener, arm
+    arm._arm._open_bus = forged
+    with pytest.raises(FakeDeviceRefused, match="opens its bus with something other than the fake bus opener"):
+        is_fake(arm)
+
+
+@pytest.mark.parametrize("where,name", [("fake_bus", "write"), ("fake_bus", "reopen"), ("_arm", "write_goal"),
+                                        ("bus", "_send"), ("bus", "sync_read")])
+def test_a_method_replaced_on_the_fake_bus_the_arm_or_the_bus_wrapper_is_refused(where, name):
+    arm = SO101FakeBus()
+    arm.connect()
+    target = {"fake_bus": arm.fake_bus, "_arm": arm._arm, "bus": arm._arm.bus}[where]
+    setattr(target, name, lambda *a, **k: None)
+    with pytest.raises(FakeDeviceRefused, match="replaced on the instance|connected to something other"):
+        is_fake(arm)
+
+
+def test_a_swap_after_motion_started_holds_at_the_next_write_and_sends_nothing():
+    from rplat.adapters.robot._feetech import ADDR_GOAL
+    from rplat.safety import StopLatched
+
+    arm = SO101FakeBus()
+    arm.connect()
+    s0 = System0(arm, lim(arm))
+    s0.start()
+    s0.command([0.01, 0, 0, 0, 0, 0.06])
+    other = FakeFeetechBus.so101(torque=True)
+    arm._arm.bus.t = other  # the arm now talks to a bus that is not its own fake bus
+    with pytest.raises(StopLatched, match="not the fake it was at build"):
+        s0.command([0.02, 0, 0, 0, 0, 0.06])
+    assert other.writes(ADDR_GOAL) == 0 and s0.latched
+
+
+def test_a_swap_during_the_motion_gate_is_caught_before_torque_on():
+    from rplat.adapters.robot._feetech import ADDR_TORQUE
+
+    bus = FakeFeetechBus.so101(torque=False)
+    arm = SO101FakeBus(bus)
+    arm.connect()
+    s0 = System0(arm, lim(arm))
+    other = FakeFeetechBus.so101(torque=False)
+    observe = arm.observe
+
+    def observe_then_swap():
+        q = observe()
+        arm._arm.bus.t = other
+        return q
+
+    object.__setattr__(arm, "observe", observe_then_swap)  # the gate's pose read runs caller code
+    with pytest.raises(GateRefused, match="connected to something other than its fake bus"):
+        s0.start()
+    assert bus.writes(ADDR_TORQUE) == other.writes(ADDR_TORQUE) == 0 and not s0.armed

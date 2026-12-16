@@ -318,3 +318,30 @@ def test_another_bus_user_waits_until_the_goal_read_back_is_done():
     assert done[0] == "waiting"
     tail = [i for i, p, s in fake.log[-3:]]
     assert tail == [SYNC_WRITE, SYNC_READ, READ]
+
+
+class Shifty(dict):
+    """A goal map whose items change on the second walk (Grok self-check)."""
+
+    def __init__(self, first, later):
+        super().__init__(first)
+        self.later, self.walks = later, 0
+
+    def items(self):
+        self.walks += 1
+        return dict.items(self) if self.walks == 1 else dict(self.later).items()
+
+
+def test_the_goal_sent_is_the_goal_checked():
+    fake = FakeFeetechBus.so101(torque=True)
+    r = SO101FakeBus(fake)
+    r.connect()
+    ok = r._arm.goal_ticks([0.0] * 6)
+    r._arm.write_goal(Shifty(ok, ok | {1: 4095}))
+    assert fake.goals()[-1] == ok and r._arm.last_goal == ok
+
+
+def test_two_bus_wrappers_on_one_transport_share_one_lock():
+    fake = FakeFeetechBus.so101(torque=True)
+    assert FeetechBus(fake)._lock is FeetechBus(fake)._lock
+    assert FeetechBus(fake)._lock is not FeetechBus(FakeFeetechBus.so101())._lock

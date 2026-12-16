@@ -208,3 +208,11 @@ def test_the_real_sdl_pad_that_stopped_reporting_counts_as_released(monkeypatch)
     g.begin([0.0] * 6)
     r = drive(c, g, s=0.01, n=100)
     assert r.engaged is False and r.values[0] <= 0.5 * 0.11
+
+
+def test_a_reading_before_a_take_begins_is_refused():
+    """Grok self-check: the target started at zeros, outside narrow limits, and the clamp jumped it to a limit."""
+    g = FakeGamepad(limits=NARROW)
+    g.connect()
+    with pytest.raises(RuntimeError, match="begin a take"):
+        g.read()

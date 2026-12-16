@@ -15,6 +15,7 @@ write read back and logged in ``events``. Any bus fault raises out of ``act`` or
 from __future__ import annotations
 
 import time
+import types
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -142,22 +143,34 @@ def fake_bus_problem(dev: Any, arm_attr: str, opener: Callable[..., Any]) -> str
     """"" when the SO-101 fake-bus adapter ``dev`` runs on its ``FakeFeetechBus`` right now, else why not: its
     ``fake_bus`` is exactly a ``FakeFeetechBus``, its arm (``arm_attr``) is a ``FeetechArm`` that opens the bus
     with ``opener`` (the fake class's own, bound to ``dev``), and a connected arm talks to that same fake bus.
-    Reads the instance's own attributes, never through a property or a class lookup."""
+    No method of the fake bus, the arm or the bus wrapper is replaced on the instance. Reads the instance's own
+    attributes, never through a property or a class lookup. The fake bus's ``before`` hook is its fault-injection
+    seam and is not inspected: code that forwards packets from it is deliberate."""
     d = getattr(dev, "__dict__", {})
     bus = d.get("fake_bus")
     if type(bus) is not FakeFeetechBus:
         return f"its bus is {type(bus).__name__}, not a FakeFeetechBus"
+    if set(vars(bus)) & _METHODS[FakeFeetechBus]:
+        return f"its fake bus has {sorted(set(vars(bus)) & _METHODS[FakeFeetechBus])} replaced on the instance"
     arm = d.get(arm_attr)
     if type(arm) is not FeetechArm:
         return f"its arm is {type(arm).__name__}, not a FeetechArm"
     a = arm.__dict__
+    if set(a) & _METHODS[FeetechArm]:
+        return f"its arm has {sorted(set(a) & _METHODS[FeetechArm])} replaced on the instance"
     opens = a.get("_open_bus")
-    if getattr(opens, "__func__", None) is not opener or getattr(opens, "__self__", None) is not dev:
+    if type(opens) is not types.MethodType or opens.__func__ is not opener or opens.__self__ is not dev:
         return "its arm opens its bus with something other than the fake bus opener"
     live = a.get("bus")
-    if live is not None and (type(live) is not FeetechBus or live.__dict__.get("t") is not bus):
+    if live is not None and (type(live) is not FeetechBus or live.__dict__.get("t") is not bus
+                             or set(vars(live)) & _METHODS[FeetechBus]):
         return "its arm is connected to something other than its fake bus"
     return ""
+
+
+#: the methods of the classes the fake check trusts: none may be replaced on an instance (read at import)
+_METHODS = {c: frozenset(n for n, v in vars(c).items() if callable(v) or isinstance(v, (property, staticmethod, classmethod)))
+            for c in (FakeFeetechBus, FeetechArm, FeetechBus)}
 
 
 _FAKE_OPENER = SO101FakeBus.__dict__["_open_bus"]  # captured at import: a patched class method is not the opener

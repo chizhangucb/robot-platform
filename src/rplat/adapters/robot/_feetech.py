@@ -25,6 +25,7 @@ import logging
 import math
 import threading
 import time
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -192,6 +193,23 @@ class SerialTransport:
 # ---------------------------------------------------------------- the bus
 
 
+_TRANSPORT_LOCKS: weakref.WeakKeyDictionary[Any, threading.RLock] = weakref.WeakKeyDictionary()
+_TRANSPORT_LOCKS_GUARD = threading.Lock()
+
+
+def _transport_lock(transport: Any) -> threading.RLock:
+    """The one lock every ``FeetechBus`` on ``transport`` shares (a fresh one for a transport that cannot be held
+    weakly)."""
+    with _TRANSPORT_LOCKS_GUARD:
+        try:
+            lock = _TRANSPORT_LOCKS.get(transport)
+            if lock is None:
+                lock = _TRANSPORT_LOCKS[transport] = threading.RLock()
+        except TypeError:
+            lock = threading.RLock()
+        return lock
+
+
 @dataclass(frozen=True)
 class RegWrite:
     servo: int
@@ -211,8 +229,9 @@ class FeetechBus:
         self.t = transport
         self.timeout_s = float(timeout_s)
         self._on_event = on_event or (lambda e: None)
-        #: one packet and its reply at a time; a transaction holds it from its first read to its last rollback
-        self._lock = threading.RLock()
+        #: one packet and its reply at a time; a transaction holds it from its first read to its last rollback. One
+        #: lock per transport, so two wrappers on one port (a reconnect, a second opener) still take turns
+        self._lock = _transport_lock(transport)
         self.fault: str | None = None
         self.closed = False
 
@@ -585,6 +604,7 @@ class FeetechArm:
             self._write_goal(goal)
 
     def _write_goal(self, goal: Mapping[int, int]) -> None:
+        goal = dict(goal)  # read once: what is checked is what is sent and what the read back is compared to
         bus = self.need()
         if self.torque != "on":
             raise RuntimeError(f"{self.who} torque is {self.torque}: the arm does not move")

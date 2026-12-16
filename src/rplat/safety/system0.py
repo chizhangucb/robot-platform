@@ -479,6 +479,9 @@ class System0:
             if token is not None and not self.ledger.consume(token.id, token.expires_at_ns, self._wall_ns()):
                 raise GateRefused(["start token was already used"])
             try:
+                real, why = self._devices_now()  # again, right before the first write: the gate's checks ran code
+                if why or (real and token is None):
+                    raise GateRefused(why or ["a real device needs a start token from a person at the station"])
                 if self.robot.has("torque_control"):
                     self.robot.set_torque(True)
                 q, problems = self._read_pose()  # again, after torque on: the arm may have settled
@@ -602,9 +605,15 @@ class System0:
 
         Refuses when the latch tripped since start or motion is not started; holds when the watchdog thread is not
         running or when the last arm command is older than the watchdog time, even if the thread has not woken yet.
+        On a fake rig it also holds when a device is not the fake it was at build (``is_fake`` asked now).
         """
         if self.latch.trips != self._trips_at_start or not self._armed:
             self._refuse()
+        if not self.real:  # a fake rig: every write asks its devices again, so a swap since the gate is caught here
+            real, why = self._devices_now()
+            if real or why:
+                self._hold("a device is not the fake it was at build: " + "; ".join(why or ["it is real now"]))
+                raise StopLatched(self.latch.reason)
         if not self._watchdog.alive:
             self._hold("watchdog is not running")
             raise StopLatched(self.latch.reason)
