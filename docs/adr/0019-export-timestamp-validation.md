@@ -1,0 +1,169 @@
+# Export timestamps: every exported frame lies in its own export period
+
+Status: proposed (E2 design, CHI-1022). Code follows E1 (PR 105), which owns the export rate.
+
+## Context
+
+An export never resamples: every exported frame is one recorded control step. LeRobot's `timestamp` is `frame_index / fps`, and GR00T and RLDS readers step through frames by index at the stated fps, so the frame index is the time axis every consumer trains on. What has to be true is how far a frame's real capture time may sit from the time its index claims, and what the export does when a recording breaks that.
+
+Main judges stamps alone (`split_at_gaps` in `src/rplat/data/export/base.py`): it cuts wherever two frames are more than 1.5 periods apart, then refuses a piece in which any frame sits more than one period from `t0 + i * period`, where `t0` is the piece's first frame. CHI-1022 and the PR 75 reviews found it wrong both ways:
+
+- **Off-rate data slips through.** Stated 50 Hz, stamped 31 / 29 ms apart: every 31 ms step is a "gap", so it exports as 11 fragments. Same for a 50 Hz stretch followed by a 30 Hz stretch (rows 9 and 10 below).
+- **Honest loaded recordings are refused.** When a late or stalled tick is followed by the loop catching up, the piece is anchored on the late frame, so the on-time frames after it read early, and past a period the drift check refuses the whole export: field episode `ep_mrr2`, 3 of 26 sim6 episodes measured below, rows 6 and 17.
+- **What it exports can be a period off, and in pieces for nothing.** A skipped tick right after a late one is under 1.5 periods away, so it is not cut, and every later frame of that piece is exported one tick early: 579 of 1500 frames of a real export at load 67 to 165 (one 232 frame piece spans 1.27 periods), and row 20. Any tick more than half a period late cuts an episode where nothing was lost: 63 pieces from 3 episodes at load 195 to 226, 22 of them one frame long.
+
+PR 75 round 1 tried a schedule grid (lateness spread up to 2 periods, re-anchored at every step over 1.5 periods whose step number did not skip). The re-anchoring let the 31 / 29 ms case through, and a 2 period allowance says nothing about what `frame_index / fps` claims. Round 2 dropped it.
+
+What the control loop guarantees (`src/rplat/station/loop.py`), and main ignores:
+
+- Tick `k` of an episode is due at `t0 + k * period`. `sleep_until` never wakes early, so a tick is never issued early.
+- `step - first_step` is the tick index. A tick that finishes a period or more late makes the loop skip the ticks it missed, and the step number skips with them.
+- A frame's stamp is when its command was issued. The watchdog stops the episode after 0.5 s with no command (station default), so no stall inside a finished episode is longer than that.
+
+So each frame carries two facts: which tick it belongs to (its step number) and when it really happened (its stamp). This decision reads both.
+
+## Decision
+
+### 1. What an exported timestamp means
+
+For every exported episode (a whole source episode, or a piece of one) at export rate `fps`, with `P = 1 / fps`:
+
+> There is one time `grid_t0` such that frame `j`'s real capture time lies in `[grid_t0 + j * P, grid_t0 + (j + 1) * P)`.
+
+Frame `j` was captured during its own export period, the `j`-th after the exported episode starts, and `frame_index / fps` is when that period starts. No two frames share a period, no frame sits in a neighbour's, and frames are never moved, merged or invented. `grid_t0_ns` is written for every exported episode, so the claim can be checked from the export alone.
+
+| format | the frame index means | real capture time | change |
+|---|---|---|---|
+| LeRobot v3 | `timestamp = frame_index / fps` (LeRobot's own definition) | `time_ns` in `meta/rplat_frames.parquet` | none to columns; the contract now holds |
+| GR00T (LeRobot v2.1 layout) | `timestamp = frame_index / fps`, as the layout defines it | `capture_time_ns` | `timestamp` today is real seconds from the piece's first frame; it becomes `frame_index / fps` |
+| RLDS | step order at `fps` in `rlds_features.json` | `capture_time_ns` | none |
+| `rplat_export.json` | per exported episode: `grid_t0_ns`, `period_ns` | `start_time_ns`, `end_time_ns` | new keys, `gaps` kinds, `excluded` list (section 5) |
+
+### 2. The rule
+
+Per source episode, over its trainable frames in order (arms already share their control steps). `h` is the episode's stated rate (`nominal_hz`, E1's `recorded_hz`), `P_s = 1 / h`; `P = 1 / fps` is the export period.
+
+1. **Order.** Step numbers and stamps strictly increase. Otherwise refused by name.
+2. **Schedule, at the stated rate.** Tick `k_i = step_i - step_0`. Lateness `late_i = (t_i - k_i * P_s - a) / P_s` periods, where `a = min over the episode of (t_j - k_j * P_s)`: the least late frame anchors the schedule, since a loop tick is never early. Every lateness is 0 or more.
+   - `late < 1`: on its tick (jitter). Kept, whatever its lateness.
+   - `late >= 1`: captured in a later tick's period (a stall). A run of at most **2** late frames in a row is **excluded**: not exported, listed in the manifest with its step and lateness, and the episode is cut there.
+   - A run of **3 or more** late frames in a row: **refused**. The stamps do not keep the stated schedule: another rate, a rate change, a pause the step numbers do not count, or step numbers that skip where the stamps do not. The refusal names the episode, the step range, the rate the stamps keep over it, the stated rate, and the way out (trim around those steps, or record again).
+3. **Gaps, from step numbers.** The episode is cut wherever two kept frames are not on consecutive ticks: a tick the loop skipped (no control step has that number), frames the view dropped (pause, sync, blend, rewind) or an excluded late frame. Never on stamps alone. Each cut is recorded with its kind and how many ticks it spans.
+4. **The contract, at the export rate.** For each piece, `v_j = t_j - j * P`, and `max(v) - min(v) < P`; then `grid_t0 = min(v)`. When the stated rate is the export rate, step 2 already guarantees it (a piece's spread is at most its largest lateness, under one period). It binds when E1's `--fps` took a near rate, and it is the net under everything above. Otherwise refused, with E1's way out (derive pieces of at most N frames, N from the measured slip).
+
+Constants: `LATE_PERIODS = 1.0` and `STALL_RUN = 2` replace `GAP_PERIODS = 1.5`.
+
+**Jitter, drift and gaps, in these terms.** Jitter is lateness under a period: kept in place, never a cut. A gap is a tick with no exported frame (skipped, dropped, excluded): always a cut, never bridged. Drift is stamps that leave the stated schedule for good: a long run of late frames, refused. A stall is the one thing between: a frame or two a period or more late, after which the loop is back on schedule. Those frames are dropped and named, not exported at a time they did not happen, and they do not cost the episode.
+
+**Why these numbers.**
+
+- *One period, not 1.5 or 2.* It is the contract: a frame under a period late is still inside its own tick's period. Half a period would cut honest recordings where nothing was lost (measured: 285 of 19712 frames, 196 of them in one 3000 frame 100 Hz session).
+- *Exclude a stalled frame, do not keep or move it.* Kept at its own tick it is labelled a period or more before it happened. Moved to the tick it fell in, it carries the policy row and observation pairing of the tick it was due at, and it can share that period with the catch-up tick the loop issues right after it (1 of the 4 measured stalls). Excluding costs one frame per stall: 4 in 19712 measured frames.
+- *Runs of 2.* Two late frames in a row need two stalls back to back; all 4 measured stalls were alone. Three are what every off-schedule shape in the table produces, and it leaves room for one more stall than was seen.
+- *Anchor on the least late frame.* The loop is never early, so this is its real schedule start (measured: 0.0004 to 0.0012 periods after the loop's recorded `t0`). An import with a frame stamped early fails closed: every other frame reads late.
+
+### 3. With E1's `--fps` and `recorded_hz`
+
+- E1 chooses the export rate and lets `--fps N` take a stated rate within 0.2 percent of N. E2 judges each episode's schedule at its own stated rate (step 2), so a 29.97 Hz loop's jitter is judged against its 29.97 Hz ticks, and the contract at the export rate (step 4).
+- A near rate slips `|1 - h / fps|` periods per frame against the export grid, so a piece holds at most about `(1 - lateness spread) / |1 - h / fps|` frames: 999 for a clean 29.97 Hz piece at `--fps 30`, 499 at the 0.2 percent edge, fewer with jitter (row 14). That is E1's "about 1000 frames", now from the contract instead of main's drift check.
+- E1's `recorded_hz` per episode and `recorded_rates_hz` stay. `grid_t0_ns` and `period_ns` sit next to them.
+- E1 round 1 re-imports keep real capture times and state each episode's recorded rate, one imported episode per exported one with consecutive step numbers. Every exported piece already meets steps 2 and 4, so exporting a re-import gives the same frames and pieces again.
+
+### 4. ADR 0008's "resampled" line
+
+ADR 0008 says "Time is resampled to the export fps (LeRobot time is `frame_index / fps`, note 01)". Nothing has ever resampled. This PR replaces that sentence with one that is true on main and after E2: time is not resampled, each exported frame is one recorded control step, and this ADR says what `frame_index / fps` claims about its capture time. E1's amendment (PR 105) calls the old sentence stale; once both merge, that note can go (one line, whichever lands second). Resampling stays a derivation of its own (CHI-979): it would export actions the arm never applied.
+
+### 5. What changes in code (for the builder)
+
+- `base.py`: `split_at_gaps` becomes the rule above. It needs, per source episode, the trainable frames' step numbers (already in `EpisodeData.step`) and the window's raw step numbers (`view.source.tracks(...)`), to tell a skipped tick from a dropped frame. `_drift_cause` becomes the step 2 and step 4 refusal texts. Module docstring rewritten.
+- Manifest: per exported episode `grid_t0_ns` and `period_ns`; each `gaps` entry gains `kind` (`skipped`, `dropped`, `late`) and `ticks`; a new top-level `excluded` list (episode, step, `time_ns`, lateness in periods); the `timing` text. `EXPORTER_VERSION` becomes `"2"`.
+- `gr00t.py`: `timestamp = frame_index / fps`. `rlds.py`, `lerobot_v3.py`: no column changes.
+- Step numbers must mean ticks for every writer of control steps. The loop's do. `data/source_ingest.py` (imports), `twin/generate.py` and `adapters/data_source/_recorded.py` number frames consecutively, which is right only while their stamps have no skipped tick in them: a copy of a loaded recording renumbered that way is refused by step 2 (row 22). The builder checks each and says which holds.
+- No frozen contract changes (`SCHEMA_VERSION`, `SLOTS_VERSION`, `SYSTEM0_API_VERSION`).
+
+## Measured on sim6
+
+Real `rplat run --station sim6 --policy scripted` sessions, each in its own throwaway `RPLAT_HOME` under `.tmp/`, read back from the sealed files. The Mac's 1 minute load was whatever other agents made it (12 cores); it is given before and after each run. Lateness is against the loop's recorded `t0` and in periods of the stated rate. "Main" pieces are what main's exporter makes (checked once against the real CLI: 63 pieces from 3 episodes for the r1 50 Hz session).
+
+| session | load before / after | episodes | frames | ticks skipped | lateness p50 / p99 / max | frames 0.5 to 1 late | frames 1+ late | main | E2 |
+|---|---|---|---|---|---|---|---|---|---|
+| 30 Hz | 89 / 67 | 3 | 900 | 0 | 0.002 / 0.54 / 0.70 | 7 | 0 | 8 pieces | 3 pieces |
+| 50 Hz | 67 / 165 | 3 | 1500 | 49 | 0.003 / 0.76 / 10.08 | 22 | 1 | 25 pieces (4 one-frame); 579 frames at an index that is not their tick, one 232 frame piece spans 1.27 periods | 20 pieces (3 one-frame), 1 excluded |
+| 50 Hz | 195 / 226 | 3 | 3000 | 127 | 0.003 / 0.79 / 2.69 | 37 | 1 | 63 pieces (22 one-frame) | 44 pieces (12 one-frame), 1 excluded |
+| 30 Hz | 226 / 82 | 3 | 1800 | 0 | 0.002 / 0.004 / 0.60 | 1 | 0 | 3 pieces | 3 pieces |
+| 50 Hz | 82 / 36 | 3 | 3000 | 1 | 0.003 / 0.01 / 0.53 | 1 | 0 | 5 pieces | 4 pieces |
+| 30 Hz | 36 / 22 | 3 (1 ended by the watchdog, 0.503 s stall) | 1712 | 19 | 0.002 / 0.43 / 0.86 | 7 | 0 | 8 pieces (2 one-frame); 36 frames off their tick | 7 pieces (1 one-frame) |
+| 50 Hz | 22 / 15 | 3 | 3000 | 6 | 0.003 / 0.28 / 1.15 | 7 | 1 | **1 episode refused** | 8 pieces, 1 excluded |
+| 30 Hz | 15 / 14 | 3 | 1800 | 4 | 0.002 / 0.39 / 1.05 | 3 | 1 | 6 pieces | 5 pieces, 1 excluded |
+| 100 Hz | 14 / 12 | 2 | 3000 | 41 | 0.007 / 0.89 / 0.99 | 196 | 0 | **both episodes refused** | 40 pieces (4 one-frame) |
+
+Totals: 26 episodes, 19712 frames, 247 skipped ticks. 285 frames sat half a period or more late, 4 a period or more (each alone: no two in a row). Main refuses 3 of the 26 honest episodes; E2 refuses none and excludes 4 frames. Every lateness is 0 or more, and the least late frame of each episode sits 0.0004 to 0.0012 periods after the loop's recorded `t0`. The 4 stalls: 10.08 periods late (next frame on tick +18), 2.69 (+5), 1.05 (+4), and 1.15 with the next frame on the very next tick, 0.53 periods later, inside the same period.
+
+Read off: at low load lateness stays near 0.002 periods and nothing changes. Under load, ticks run up to just under a period late and catch up, which main cuts and E2 keeps whole; now and then a tick stalls for several periods and the loop skips the ticks it missed, which costs E2 one frame. Earlier evidence agrees (CHI-1022): lateness spread 0.014 periods at load about 6, 0.98 at 13 to 30, 1.99 to 4.13 at 35 to 54. A first attempt at load 17 never opened its episode: the watchdog stopped it after a 0.679 s stall.
+
+## Worked table
+
+Computed with a reference model of both rules (the builder's tests pin the same outcomes on the real exporter). 50 Hz stated and exported unless the row says otherwise; "late x" is x periods after the frame's tick.
+
+| # | input | E2 | why | main today |
+|---|---|---|---|---|
+| 1 | 100 frames on schedule | export, 1 piece | all on their ticks | export, 1 piece |
+| 2 | 30 Hz, 300 frames, three ticks late 0.70, 0.54, 0.30 (measured at load 89) | export, 1 piece | jitter: each under a period | export, 3 pieces (cut at the two late ticks, nothing lost) |
+| 3 | one tick 0.95 late, then on time | export, 1 piece | jitter | export, 2 pieces |
+| 4 | Codex catch-up: stamps 0, 32, 64, 68, 88 ms, then every 20 ms, consecutive steps, 60 frames | export 59 frames, 2 pieces; step 2 excluded | step 2 is 1.2 late, alone: a stall; steps 3 on are back on schedule | export 60 frames, 3 pieces, labels up to 0.8 periods off |
+| 5 | one tick skipped (step number skips), all on time | export, 2 pieces | a gap | export, 2 pieces |
+| 6 | stall: step 50 issued 10.08 late, loop skips 9 ticks, next frame 0.34 later | export 99 frames, 2 pieces; step 50 excluded | stall alone; the rest on schedule | **refused** (drift 1.08 periods) |
+| 7 | two stalls back to back (1.3, 1.2), then 0.25 | export 98 frames, 2 pieces; 2 excluded | run of 2 | **refused** |
+| 8 | three late in a row (1.3, 1.25, 1.2) | **refused**: 3 late frames from step 40 | run of 3: not a stall | refused |
+| 9 | Codex alternating: 20 steps 31 / 29 ms apart inside 100, consecutive steps | **refused**: 58 late frames from step 42 | the stamps leave the 50 Hz schedule for good | export, **11 fragments** |
+| 10 | 20 steps at 50 Hz then 10 at 30 Hz, consecutive steps | **refused**: 9 late frames from step 22 | a rate change | export, **11 fragments** |
+| 11 | stated 30 Hz, stamped 32 Hz, 48 frames | **refused**: 31 late frames from step 0 | another rate (the early frames read late against the last ones) | refused |
+| 12 | 29.97 Hz at `--fps 30`, 900 frames, clean | export, 1 piece | step 4 spread 0.90 periods | export |
+| 13 | 29.97 Hz at `--fps 30`, 1200 frames | **refused**: spread 1.20 periods; way out: pieces of at most 999 frames | the contract at the export rate | refused |
+| 14 | as 12, plus frame 890 0.2 late | **refused**: spread 1.09 periods | jitter eats into the near-rate allowance | refused |
+| 15 | step numbers skip 2 at step 50, stamps do not | **refused**: 50 late frames from step 0 | step numbers and stamps disagree | export, 1 piece |
+| 16 | stamps jump 2 s at frame 50, step numbers do not | **refused**: 50 late frames from step 50 | a pause the step numbers do not count | export, 2 pieces |
+| 17 | stall 4.13 late (the top of CHI-1022's load 35 to 54 range), loop skips 3 ticks | export 99 frames, 2 pieces; 1 excluded | stall alone | **refused** (drift 1.13 periods) |
+| 18 | one frame stamped 0.6 early (an import, never the loop) | export, 1 piece | the anchor moves to it; every other frame reads 0.6 late, under a period | export, 2 pieces |
+| 19 | pause: the view drops steps 40 to 59 | export, 2 pieces; gap `dropped`, 20 ticks | a gap | export, 2 pieces |
+| 20 | Codex skip catch-up: step 23 lands 80 ms after step 20 (ticks 21, 22 skipped), step 24 1 ns later | export 99 frames, 2 pieces; step 23 excluded | step 23 is 1.0 late: a stall | export 100 frames, 2 pieces, every frame after the skip labelled **1.0 period** off |
+| 21 | one tick 0.999 late | export, 1 piece | under a period | export, 2 pieces |
+| 22 | a dropped tick faked by the clock alone: one 40 ms step, consecutive step numbers | **refused**: 49 late frames from step 51 | the loop never records this (it skips the step number) | export, 2 pieces |
+
+## Tests a builder must write
+
+Each through `export_revision` in all three formats unless it says otherwise, with sessions whose step numbers behave as the loop's do: a dropped tick skips its step number. The test helpers that fake a dropped tick by moving the clock alone (`clock_with` with consecutive steps) describe a recording the loop never makes and are now refused (row 22): those tests move to `record_shaped(..., shift=...)`.
+
+1. Every row of the worked table, its decision, frame and piece counts, and for refusals the named step and rate. Plus the 4 measured stall shapes: 10.08 late with the next frame 18 ticks on, 2.69 with 5, 1.05 with 4, and 1.15 with the next tick 0.53 periods later.
+2. The contract on every successful export: for every exported episode, every frame's real time (side table `time_ns`, GR00T and RLDS `capture_time_ns`) lies in `[grid_t0_ns + j * period_ns, grid_t0_ns + (j + 1) * period_ns)`. One helper, run after every export test in `tests/data/` that makes one.
+3. The boundaries: a frame `0.999` periods late is kept, one exactly `1.0` late (then an on-time catch-up) is excluded; a run of 2 late frames exports, 3 refuses; an empty or one-frame episode still behaves as today.
+4. Late, gap and stall outcomes are recorded: `gaps` entries with `kind` and `ticks`, `excluded` with step and lateness, `grid_t0_ns` and `period_ns` per episode; `EXPORTER_VERSION` is `"2"`.
+5. GR00T `timestamp` equals `frame_index / fps` exactly; `capture_time_ns` is unchanged.
+6. E1: a clean 29.97 Hz piece at `--fps 30` exports at 999 frames and refuses at 1001 with the way out (1000 sits exactly on the boundary, where integer ns stamps decide: stay off it); 49.9 Hz at `--fps 50` exports at 499 and refuses at 501; jitter shortens it (row 14).
+7. Round trip: export, re-import (E1 round 1 path, both LeRobot and GR00T), export again: same frames, same pieces, same `grid_t0_ns`.
+8. Live proof (standing orders, not a unit test): record sim6 sessions at load, export them on main and on the branch, and paste per episode the pieces, one-frame pieces, excluded frames and refusals, with the load, as the table under Measured does. No honest episode may be refused, and test 2's check must pass on every export.
+9. Re-pinned old tests: the round 2 Codex probes (`AS_MAIN` in `test_export_rate_timing.py`) move to E2's outcomes (rows 4, 9, 20); `test_late_ticks_and_dropped_ticks_on_the_loop_grid_still_export` and the dropped-tick tests skip step numbers; `test_export_round2.py` and `test_export_round3.py` drift tests keep their refusals with the new texts.
+10. Refusal texts name the episode (and its captured source for a derived one), the step range, the measured rate and the way out, and nothing is written.
+
+## Considered options
+
+- **Keep main's rule.** Wrong both ways, as above.
+- **PR 75's grid (2 periods of lateness, re-anchored at uncounted gaps).** Re-anchoring is the hole the alternating case went through; one schedule per episode closes it. Two periods also break the contract.
+- **Keep a stalled frame at its own tick.** Labels it a period or more before it happened.
+- **Move a stalled frame to the tick it fell in.** Misdates its action (it is the row due at its own tick) and can collide with the catch-up frame (1 of 4 measured stalls).
+- **Refuse any episode with a stalled frame.** Refuses honest loaded recordings (4 of 26 measured episodes) to save one frame each.
+- **Half a period as the late limit.** Cuts episodes where nothing was lost.
+- **Resample.** Not an export's job (ADR 0008, CHI-979).
+
+## Consequences
+
+- Loaded recordings export whole between real gaps: fewer, longer pieces, none refused for jitter or a short stall.
+- Off-schedule recordings are refused instead of cut into fragments.
+- A stalled frame is not in the export; the manifest names it.
+- Exports of the same revision change shape (fewer pieces, an excluded frame or two), hence `EXPORTER_VERSION` 2.
+- BC's `export_view` (`src/rplat/improve/checkpoint.py`) trains frames in order at `rate_hz` without looking at stamps; the same contract applies there and is a follow-up.
+
+## Open questions
+
+- **A floor on lost ticks.** Should an export refuse an episode that lost many ticks (skipped plus excluded), such as the measured episode at load 195 to 226 that missed 92 of its 1092 ticks (8 percent)? Recommended: no. Every exported frame meets the contract and the loss is named per episode; whether such data is worth training on is a curation choice (a recipe filter on skipped ticks), not a timestamp one.
+- **One-frame pieces.** Exported as today. A minimum piece length is a curation choice too.
