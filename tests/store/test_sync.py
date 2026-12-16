@@ -4,7 +4,7 @@ import os
 import sqlite3
 
 import pytest
-from sync_kit import SERVER, Rig, assert_same, server_view, sha
+from sync_kit import SERVER, Rig, assert_same, lose_station_copies, server_view, sha, station_copies
 
 from rplat.safety import reset_stations
 from rplat.schema import Episode, Event, Promotion, Session, Station, Task, Workspace
@@ -166,7 +166,7 @@ def test_a_crash_between_a_send_and_its_mark_is_sent_once(tmp_path):
 def test_the_server_storage_cap_holds_during_sync(tmp_path):
     probe = Rig(tmp_path / "probe")
     probe.run(episodes=1)
-    total = sum(len(probe.station.blob.get(k)) for k in probe.station.blob.list())
+    total = sum(len(probe.station.blob.get(k)) for k in probe.station.blob.list() if not k.startswith("sessions/"))
     ses = probe.station.meta.find(Session)[0]
     raw = len((probe.station.home / ses.raw_log_key).read_bytes())
 
@@ -267,9 +267,10 @@ def test_a_session_retention_deleted_on_the_server_is_not_sent_back(tmp_path):
 def test_a_session_file_changed_after_indexing_is_refused_and_its_session_waits(tmp_path):
     rig = Rig(tmp_path)
     r = rig.run(episodes=1)
-    os.chmod(r.path, 0o644)  # a sealed file is read-only; something changed it anyway
-    with open(r.path, "ab") as f:
-        f.write(b"x")
+    for p in station_copies(rig, r.path, f"sessions/{r.session_id}.mcap"):
+        os.chmod(p, 0o644)  # a sealed file is read-only; something changed it anyway
+        with open(p, "ab") as f:
+            f.write(b"x")
     rep = rig.syncer.drain(0)
     assert rep.exit_code == 3
     state, reason = why(rig, f"blob:sessions/{r.session_id}.mcap")
@@ -416,9 +417,10 @@ def test_a_key_the_server_holds_with_other_bytes_is_never_overwritten(tmp_path):
 def test_a_session_that_cannot_be_sent_leaves_none_of_its_records_on_the_server(tmp_path):
     rig = Rig(tmp_path)
     r = rig.run(episodes=2)
-    os.chmod(r.path, 0o644)
-    with open(r.path, "ab") as f:
-        f.write(b"x")  # the file no longer hashes to the session: it and so the session are never sent
+    for p in station_copies(rig, r.path, f"sessions/{r.session_id}.mcap"):
+        os.chmod(p, 0o644)
+        with open(p, "ab") as f:
+            f.write(b"x")  # the file no longer hashes to the session: it and so the session are never sent
     rep = rig.syncer.drain(0)
     assert rep.exit_code == 3 and rep.refused == 1, rep.to_dict()  # the session's records stay buffered
     assert rig.server.meta.try_get(Session, r.session_id) is None
@@ -437,8 +439,7 @@ def test_a_file_put_back_after_it_went_missing_is_sent(tmp_path):
     key = f"sessions/{r.session_id}.mcap"
     rig.syncer.scan()
     data = open(r.path, "rb").read()
-    os.chmod(r.path, 0o644)
-    os.unlink(r.path)
+    lose_station_copies(rig, r.path, key)
     rep = rig.syncer.drain(0)
     assert rep.exit_code == 3
     state, reason = why(rig, f"blob:{key}")

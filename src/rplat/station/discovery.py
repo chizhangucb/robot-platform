@@ -174,13 +174,35 @@ class SimStation:
                                     cameras=dict(wiring.cameras), rate_hz=wiring.control_hz, clock=clock)
 
     def open(self) -> "SimStation":
-        self.robot.connect()  # a simulation: nothing real moves
-        self.sensors.open()
+        """Connect the arm, then open the cameras. One that fails (Ctrl-C included, a connect that failed part way
+        too) leaves nothing open: the arm is disconnected, and a disconnect that fails is a note on the error."""
+        try:
+            self.robot.connect()  # a simulation: nothing real moves
+            self.sensors.open()
+        except BaseException as e:
+            try:
+                self.robot.disconnect()
+            except BaseException as d:  # noqa: BLE001 - the open's error is the one raised; this one is said
+                e.add_note(f"disconnecting the arm failed: {type(d).__name__}: {d}")
+            raise
         return self
 
     def close(self) -> None:
-        self.sensors.close()
-        self.robot.disconnect()
+        """Close the cameras, then disconnect the arm, whatever the cameras' close raised. The first failure is
+        raised; a second one is a note on it, never in its place."""
+        first: BaseException | None = None
+        try:
+            self.sensors.close()
+        except BaseException as e:  # noqa: BLE001 - raised below, after the arm's disconnect
+            first = e
+        try:
+            self.robot.disconnect()
+        except BaseException as e:
+            if first is None:
+                raise
+            first.add_note(f"disconnecting the arm failed too: {type(e).__name__}: {e}")
+        if first is not None:
+            raise first
 
     def __enter__(self) -> "SimStation":
         return self.open()

@@ -521,9 +521,13 @@ def test_the_outcome_label_can_be_checked_from_the_raw_file(tmp_path):
         assert idx.episode(e["episode_id"]).outcome == ev["outcome"]  # the label is what the file says
 
 
-def test_with_defaults_an_a06_episode_end_records_nothing_new(tmp_path):
+def test_with_defaults_an_a06_episode_end_records_nothing_new_but_its_outcome_evidence(tmp_path):
+    """S3 round 2: ``rplat run`` records the outcome it reads (``task_success()``) as ``outcome_evidence``, so a run
+    cut before its outcomes reach the index gets them back from catch-up. Nothing else new is recorded."""
     out = run_sim_session(Platform.ephemeral(tmp_path / "home"), SimWiring(control_hz=50.0), episodes=1,
                           policy_name="scripted", episode_s=0.3, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, sim_time=True,
                           threaded=False)
     data = [e["data"] for e in SessionReader(out.path).events() if e["type"] == "episode_end"]
-    assert data and all(set(d) == {"episode_id", "reason"} for d in data)
+    assert data and all(set(d) <= {"episode_id", "reason", "outcome_evidence"} for d in data)
+    assert all(d["outcome_evidence"] == {"outcome": o.outcome} for d, o in zip(data, out.episodes)
+               if "outcome_evidence" in d)
