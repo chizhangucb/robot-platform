@@ -12,7 +12,7 @@ import pytest
 
 from rplat.config import Config
 from rplat.fleet import compare as fc
-from rplat.fleet.template import create_fleet, save_template, template_from_wiring, wiring_for
+from rplat.fleet.template import create_fleet, save_template, station_dir, template_from_wiring, wiring_for
 from rplat.platform import Platform
 from rplat.station import snapshot as snap
 from rplat.station.discovery import SimWiring
@@ -35,6 +35,7 @@ def test_ten_stations_side_by_side_within_three_times_one(tmp_path):
     task, ck = fc.scripted_checkpoint(p, WS, wiring_for(t, alone.name), True)
     kw = {"episodes": TRIALS, "workspace_id": WS, "seed": 0, "episode_s": 12.0, "sim_time": True, "threaded": False,
           "allow_fakes": True, "policy_name": "scripted", "sim_latency_s": 0.0}
+    kw["station_dir"] = station_dir(p, WS, alone.id)
     t0 = time.monotonic()
     with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
         result, error, _ = pool.submit(fc._run_one, p.config, wiring_for(t, alone.name), kw).result()

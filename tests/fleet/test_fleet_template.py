@@ -229,6 +229,29 @@ def test_workspaces_stay_isolated(home):
     assert {s.id for s in scoped(p.meta, other).find(Station)} == {s.id for s in b.stations}
 
 
+def test_a_same_named_station_in_another_workspace_never_adopts_its_calibration(home):
+    # round 1 (Codex): the sim calibration device folder was keyed by station name only, so workspace B's t-01
+    # enrolled with workspace A's t-01 offsets
+    from rplat.fleet.template import station_dir
+    from rplat.station.calibration import SimCalibrationDevice
+
+    p = platform(home)
+    a, b = new_id("ws"), new_id("ws")
+    sa = create_fleet(p, workspace_id=a, template=make_template(p, ws=a), n=1, sites=["s"],
+                      allow_fakes=True).stations[0]
+    odd = {"joint_offsets": [0.123] * 6, "gripper_scale": 0.789}
+    for folder in (p.workdir("stations", sa.name), station_dir(p, a, sa.id)):  # by name (before) and its own
+        SimCalibrationDevice(folder / "device").write_calibration("follower", odd)
+    sb = create_fleet(p, workspace_id=b, template=make_template(p, ws=b), n=1, sites=["s"],
+                      allow_fakes=True).stations[0]
+    assert sb.name == sa.name and sb.id != sa.id
+    values = dict(p.meta.get(StationSnapshot, sb.current_snapshot_id).calibrations[0].values)
+    assert values["gripper_scale"] != 0.789 and list(values["joint_offsets"]) != odd["joint_offsets"]
+    assert station_dir(p, a, sa.id) != station_dir(p, b, sb.id)
+    with pytest.raises(TemplateError, match="ws_ and a sta_ id"):
+        station_dir(p, "t-01", sb.id)
+
+
 def test_sites_are_shared_by_name_and_ambiguity_is_refused(home):
     p = platform(home)
     m = scoped(p.meta, WS)

@@ -79,17 +79,19 @@ def test_a_seeded_bad_station_stands_out():
 
 
 def test_a_uniformly_low_fleet_is_the_policy_not_a_station():
-    f = Fleet()
+    f = Fleet(trials=60)  # enough trials to rule out a station effect of 0.25
     r = f.compare(lambda i, p: p % 5 == 0, target=0.8)
-    assert r.flagged == [] and r.diagnosis == "policy"
+    assert r.flagged == [] and r.diagnosis == "policy" and not r.exploratory
     assert "the policy, not a station" in r.reasons[0]
     r = f.compare(lambda i, p: p % 5 == 0)
     assert r.diagnosis == "consistent"
-    assert r.fleet.k == 40 and r.fleet.n == 200 and r.fleet.ci[0] < 0.2 < r.fleet.ci[1]
+    assert r.fleet.k == 120 and r.fleet.n == 600 and r.fleet.ci[0] < 0.2 < r.fleet.ci[1]
+    # the same fleet with 20 trials could not have seen a station effect of 0.25: no claim either way
+    assert Fleet().compare(lambda i, p: p % 5 == 0, target=0.8).diagnosis == "inconclusive"
 
 
 def test_a_fleet_that_meets_its_target_is_consistent():
-    r = Fleet().compare(lambda i, p: p != 3, target=0.5)
+    r = Fleet(trials=60).compare(lambda i, p: p != 3, target=0.5)
     assert r.diagnosis == "consistent" and "not shown below the target" in r.reasons[0]
 
 
@@ -142,6 +144,70 @@ def test_station_flags_use_the_bonferroni_level():
     r = Fleet().compare(baseline, alpha=0.05)
     assert math.isclose(r.station_level, 1 - 0.05 / 10)
     assert math.isclose(r.site_level, 1 - 0.05 / 2)
+
+
+def test_two_stations_per_site_flag_only_the_bad_one():
+    # round 1: with one mate the site test is symmetric, so the good mate was flagged "better" and the site went to 0/0
+    r = Fleet(n=4, sites=2, trials=100).compare(lambda i, p: i != 0)
+    assert r.diagnosis == "station" and r.flagged == ["t-01"]
+    assert r.stations[0].flag == "worse" and r.stations[0].vs == "fleet"  # one mate is too few: against the fleet
+    assert r.stations[1].flag is None
+    assert r.sites[0].n == 100 and r.sites[0].notes == ()  # site-1 is still compared, through t-02
+
+
+def test_three_stations_per_site_at_a_high_rate_flag_only_the_bad_one():
+    r = Fleet(n=6, sites=2, trials=100).compare(lambda i, p: i != 0)
+    assert r.flagged == ["t-01"]
+    assert [s.flag for s in r.sites] == [None, None] and all(s.n for s in r.sites)
+
+
+def test_a_station_flagged_against_its_site_must_also_differ_from_the_fleet():
+    f = Fleet(n=9, sites=3, trials=60)
+    # site-1: t-01 at 0.5 between mates at 0.2; the fleet runs at 0.5, so t-01 is only unlike its own site
+    r = f.compare(lambda i, p: (p % 2 == 0) if i == 0 else (p % 5 == 0) if i < 3 else (p % 2 == 0))
+    assert r.stations[0].vs == "site" and r.stations[0].diff_ci[0] > 0  # better than its site ...
+    assert r.stations[0].fleet_diff_ci[0] <= 0 <= r.stations[0].fleet_diff_ci[1]  # ... not than the fleet
+    assert r.stations[0].flag is None
+
+
+def test_a_site_whose_every_station_is_worse_is_a_site_problem():
+    r = Fleet(n=4, sites=2, trials=100).compare(lambda i, p: i >= 2)
+    assert r.flagged == [] and r.diagnosis == "site"
+    assert [s.flag for s in r.sites] == ["worse", "better"] and r.sites[0].n == 200
+
+
+def test_a_site_left_with_no_station_says_so():
+    f = Fleet(n=4, sites=2, trials=100)
+    r = f.compare(lambda i, p: i != 0, mismatches={f.stations[1].id: ["control rate 50 Hz, the template's is 30 Hz"]})
+    assert r.flagged == ["t-01", "t-02"] and r.sites[0].n == 0
+    assert r.sites[0].notes and "not compared" in r.sites[0].notes[0]
+    assert any("site-1" in x and "not compared" in x for x in r.reasons)
+
+
+def test_two_stations_that_differ_are_not_told_apart():
+    r = Fleet(n=2, sites=1, trials=100).compare(lambda i, p: i != 0)
+    assert r.diagnosis == "station" and r.flagged == ["t-01", "t-02"]
+    assert {s.flag for s in r.stations} == {"differs"}
+    assert any("cannot say which" in x for x in r.reasons)
+
+
+def test_missing_outcomes_never_move_a_verdict_onto_a_station():
+    # round 1 (Codex): identical outcomes on every shared seed; t-01's failures are unjudged. Unmatched, t-01 looked
+    # better and its mate worse. On matched judged seeds nothing differs, and the run is incomplete.
+    r = Fleet(n=4, sites=2, trials=100).compare(lambda i, p: (p < 50) if i != 0 else (True if p < 50 else None))
+    assert r.flagged == [] and r.diagnosis == "incomplete"
+    assert r.stations[0].pairs == 50 and r.stations[0].diff == 0
+    assert r.stations[1].diff == 0 and r.stations[1].pairs == 50
+
+
+def test_too_few_trials_to_see_a_difference_are_inconclusive_never_consistent():
+    # round 1: 0/5 against 3/5 is not flagged at this power, and said "it is the policy's"
+    r = Fleet(n=2, sites=1, trials=5).compare(lambda i, p: False if i == 0 else p < 3)
+    assert r.flagged == [] and r.diagnosis == "inconclusive"
+    assert "policy" not in " ".join(r.reasons) and r.exploratory
+    r = Fleet(n=4, sites=1, trials=5).compare(lambda i, p: False if i == 0 else p < 3, target=0.9)
+    assert r.flagged == [] and r.diagnosis == "inconclusive"
+    assert any("below the target" in x and "not ruled out" in x for x in r.reasons)
 
 
 @pytest.mark.parametrize("kw", [{"level": float("nan")}, {"alpha": 0}, {"alpha": True}, {"target": 1.5},

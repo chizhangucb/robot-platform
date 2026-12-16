@@ -77,6 +77,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -1421,10 +1422,11 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
                     horizon: int | None = None, auto_home: bool = True, sim_time: bool = False, threaded: bool = True,
                     sim_latency_s: float | Callable[[int], float] = 0.0, allow_fakes: bool = False,
                     on_episode: Callable[[EpisodeResult], None] | None = None,
-                    checkpoint_id: str | None = None) -> SessionResult:
+                    checkpoint_id: str | None = None, station_dir: Any = None) -> SessionResult:
     """Check the station, then run ``episodes`` episodes of a policy on a simulated station into one session file,
     index it and store its records. A station never enrolled is enrolled first (nominal wiring), which only a
-    simulated station allows.
+    simulated station allows. ``station_dir``: the folder of its calibration file and sim device (default
+    ``work/stations/<name>``; a fleet station's is keyed by workspace and station id, ``rplat.fleet.template``).
 
     What runs: ``checkpoint_id`` if given; else the scripted baseline if ``policy_name`` is ``"scripted"``; else
     (no policy given at all) the station's promoted checkpoint (``rplat.improve.promote.start_selection``), refused
@@ -1466,7 +1468,7 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
         selected_by = "promotion"
     station = snap.ensure_station(meta, wiring.station, workspace_id, Index(platform.home / "index").locked())
     own_store(meta, station.id)
-    folder = platform.workdir("stations", wiring.station)
+    folder = platform.workdir("stations", wiring.station) if station_dir is None else Path(station_dir)
     files = cal.CalibrationFile(folder / "calibration", station.id, workspace_id)
     device = cal.SimCalibrationDevice(folder / "device")
     enrolled = False

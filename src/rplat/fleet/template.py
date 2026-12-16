@@ -22,7 +22,8 @@ from typing import Any
 from rplat.schema import DeviceBinding, Event, Site, Station, StationSnapshot, Template, derived_id, is_id
 
 __all__ = ["TemplateError", "FleetRefused", "FLEET_EVENT", "template_from_wiring", "save_template", "find_template",
-           "wiring_for", "settings_of", "match", "station_names", "create_fleet", "fleet_stations", "FleetCreated"]
+           "wiring_for", "settings_of", "match", "station_names", "station_dir", "create_fleet", "fleet_stations",
+           "FleetCreated"]
 
 FLEET_EVENT = "fleet_created"
 #: a template's camera binding carries how the simulated camera is rendered
@@ -73,14 +74,25 @@ def template_from_wiring(workspace_id: str, name: str, wiring: Any, allow_fakes:
         raise TemplateError("a template's cameras are the nominal ones: each camera plugged into its own place")
     if dict(wiring.policy or {}):
         raise TemplateError("a template cannot carry a policy runtime (policy:) yet: leave it out of the config")
+    from rplat.slots.base import is_fake
+
     try:
-        require_allowed("robot", wiring.robot, allow_fakes)
+        cls = require_allowed("robot", wiring.robot, allow_fakes)
+    except ConfigError as e:
+        raise TemplateError(str(e)) from None
+    if not is_fake(cls):  # never built here: a real arm is not a simulated station
+        raise TemplateError(f"robot {wiring.robot!r} is a real arm: a template is made from a simulated station config")
+    try:
         with SimStation(wiring.nominal(), allow_fakes) as live:
             found, profile = live.found(), live.safety_profile()
             back = make_profile(live.robot.equipment(), {"safe_pose": tuple(live.robot.home_pose),
                                                          **settings_of(profile)})
     except (ConfigError, ProfileError) as e:
         raise TemplateError(str(e)) from None
+    except Exception as e:  # noqa: BLE001 (a config the simulated station cannot be built from is refused by name)
+        raise TemplateError(f"a template cannot hold this station config (robot {wiring.robot!r}, renderer "
+                            f"{wiring.renderer!r}, role {wiring.role!r}): {type(e).__name__}: "
+                            f"{' '.join(str(e).split())}") from None
     if back != profile:
         raise TemplateError("the safety settings do not read back from their profile: no template is made, since a "
                             "station built from it would not match it")
@@ -322,6 +334,14 @@ def create_fleet(platform: Any, *, workspace_id: str, template: Template, n: int
     return FleetCreated(template, site_recs, stations, ev, made)
 
 
+def station_dir(platform: Any, workspace_id: str, station_id: str) -> Any:
+    """A fleet station's folder (its calibration file and sim calibration device), keyed by workspace and station
+    id, so a station of the same name in another workspace never shares it. Every fleet run uses the same."""
+    if not is_id(workspace_id, "ws") or not is_id(station_id, "sta"):
+        raise TemplateError(f"a fleet station folder needs a ws_ and a sta_ id, got {workspace_id!r}, {station_id!r}")
+    return platform.workdir("fleet-stations", workspace_id, station_id)
+
+
 def _enroll(platform: Any, meta: Any, station: Station, wiring: Any, allow_fakes: bool) -> Station:
     """Enroll a simulated station with its nominal wiring, the way its first run would. Already enrolled: as is."""
     from rplat.station import calibration as cal
@@ -330,7 +350,7 @@ def _enroll(platform: Any, meta: Any, station: Station, wiring: Any, allow_fakes
 
     if snap.current_snapshot(meta, station) is not None:
         return meta.get(Station, station.id)
-    folder = platform.workdir("stations", wiring.station)
+    folder = station_dir(platform, station.workspace_id, station.id)
     files = cal.CalibrationFile(folder / "calibration", station.id, station.workspace_id)
     device = cal.SimCalibrationDevice(folder / "device")
     with SimStation(wiring.nominal(), allow_fakes) as live:

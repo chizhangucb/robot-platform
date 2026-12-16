@@ -8,7 +8,7 @@ from rplat.cli import build_app
 from rplat.config import Config
 from rplat.fleet import compare as fc
 from rplat.platform import Platform
-from rplat.schema import Event, InitialCondition, Station, Trial, TrialPlan, new_id
+from rplat.schema import Event, InitialCondition, Station, Template, Trial, TrialPlan, new_id
 from rplat.station import snapshot as snap
 
 WS = snap.LOCAL_WORKSPACE_ID
@@ -65,7 +65,7 @@ def test_a_seeded_bad_station_stands_out_from_the_command_line(home):
 def test_stations_run_side_by_side_in_worker_processes(home):
     fleet(n=2, sites=1)
     d = js("fleet", "run", "-t", "t", "-n", "1", "--workers", "2")
-    assert d["timing"]["workers"] == 2 and d["diagnosis"] == "consistent"
+    assert d["timing"]["workers"] == 2 and d["diagnosis"] == "inconclusive"  # one trial each shows nothing
     assert d["fleet"]["judged"] == 2 and d["fleet"]["pending"] == 0
 
 
@@ -156,6 +156,20 @@ def test_a_template_config_with_a_station_name_is_refused(home, tmp_path):
     assert r.exit_code == 2 and "names no station" in r.output
 
 
+@pytest.mark.parametrize("config, words", [
+    ("robot: fake\n", "cannot hold this station config"), ("robot: kinematic\n", "cannot hold"),
+    ("robot: so101_fakebus\n", "cannot hold"), ("robot: so101\n", "is a real arm"),
+    ("renderer: bogus\n", "cannot hold"), ("renderer: splat\n", "cannot hold"), ("role: a/b\n", "cannot hold")])
+def test_a_template_config_the_template_cannot_hold_is_refused_by_name(home, tmp_path, config, words):
+    # round 1: `fleet template -c` crashed with a TypeError (or KeyError, ValueError) for these
+    cfg = tmp_path / "s.yaml"
+    cfg.write_text(config)
+    r = cli("fleet", "template", "t", "-c", str(cfg))
+    assert r.exit_code == 2 and isinstance(r.exception, SystemExit), r.output
+    assert words in r.output and "Traceback" not in r.output
+    assert store(home).find(Template) == []
+
+
 def test_trials_are_judged_only_on_what_the_plan_says(home):
     meta = store(home)
     ck, st = new_id("ck"), [new_id("sta"), new_id("sta")]
@@ -194,3 +208,48 @@ def test_bad_run_settings_are_refused_before_anything_runs(home, args):
     r = cli("fleet", "run", "-t", "t", "-n", "1", *args)
     assert r.exit_code == 2, r.output
     assert store(home).find(TrialPlan) == []
+
+
+def _alive(pid):
+    import os
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_a_killed_fleet_run_leaves_no_worker_running():
+    # round 1: SIGKILL of `fleet run` left its spawned workers running, storing episodes no trial names
+    import os
+    import select
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    script = ("import sys, time\n"
+              "from rplat.fleet import compare as fc\n"
+              "with fc._worker_pool(2) as pool:\n"
+              "    fs = [pool.submit(time.sleep, 120) for _ in range(2)]\n"
+              "    time.sleep(1.0)\n"
+              "    print(' '.join(str(p) for p in pool._processes), flush=True)\n"
+              "    [f.result() for f in fs]\n")
+    parent = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+    workers = []
+    try:
+        ready, _, _ = select.select([parent.stdout], [], [], 60)
+        assert ready, "the pool never started"
+        workers = [int(x) for x in parent.stdout.readline().split()]
+        assert len(workers) == 2 and all(_alive(p) for p in workers)
+    finally:
+        os.kill(parent.pid, signal.SIGKILL)  # only the process this test started
+        parent.wait()
+    deadline = time.monotonic() + 10
+    while any(_alive(p) for p in workers) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    left = [p for p in workers if _alive(p)]
+    for p in left:  # clean up this test's own orphans before failing
+        os.kill(p, signal.SIGKILL)
+    assert left == [], "workers outlived the killed fleet run"
