@@ -549,3 +549,33 @@ def test_the_real_backend_computes_the_scene_digest_it_reports():
     src = inspect.getsource(real.IsaacLabBackend.build)
     assert '"scene_digest": digest' in src and 'digest != hello["scene_digest"]' in src
     assert 'hello["scene_digest"], "joints"' not in src
+
+
+def test_a_step_already_sent_when_the_link_is_cut_never_runs(served, monkeypatch):
+    """CI found this on Linux: a request already in the socket buffer at the cut was still read and stepped. Here
+    the shutdown delivers nothing (as Linux delivers buffered data anyway) so the test does not lean on the OS."""
+    import socket
+
+    monkeypatch.setattr(socket.socket, "shutdown", lambda self, how: None)
+    st = Station(served.address)
+    st.hello()
+    st.reset()
+    sent = threading.Event()
+
+    def cut_after_the_next_step_is_queued(tick):
+        if tick == 2:
+            assert sent.wait(5)
+            served.cut("test: link dropped")
+
+    served.after_step = cut_after_the_next_step_is_queued
+    for t in (1, 2):
+        assert st.ask("step", target=list(HOME), tick=t)["ok"]
+    wire.send_frame(st.sock, {"wire": 1, "seq": 99, "op": "step", "target": list(HOME), "tick": 3})
+    sent.set()
+    with pytest.raises(wire.WireError):
+        wire.read_frame(st.sock)
+    for _ in range(200):
+        if served.held:
+            break
+        threading.Event().wait(0.01)
+    assert served.tick == 2 and served.backend.steps == 2 and "tick 2" in served.held

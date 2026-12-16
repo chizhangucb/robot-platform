@@ -73,6 +73,7 @@ class IsaacServer:
         self._idle_s = float(idle_timeout_s)
         self._lock = threading.Lock()
         self._active: socket.socket | None = None
+        self._cut: socket.socket | None = None  # a cut connection: nothing it sent after the cut is handled
         self._listener: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stopping = threading.Event()
@@ -143,6 +144,7 @@ class IsaacServer:
         """Drop the station's connection now, as a broken link would (tests, shutdown)."""
         with self._lock:
             s = self._active
+            self._cut = s
         if s is not None:
             self._event("cut", reason=why)
             try:
@@ -202,6 +204,11 @@ class IsaacServer:
                     req = wire.read_frame(conn, "request")
                 except wire.WireError as e:
                     why = str(e)
+                    break
+                with self._lock:
+                    cut = self._cut is conn
+                if cut:  # a request already in the socket buffer when it was cut (Linux still delivers it)
+                    why = "the connection was cut"
                     break
                 reply, done = self._handle(req)
                 try:
