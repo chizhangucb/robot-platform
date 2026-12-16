@@ -49,7 +49,7 @@ def full_steps(hz: float) -> int:
 
 
 def _whole(v: object, what: str, lo: int) -> int:
-    if isinstance(v, bool) or not isinstance(v, int) or isinstance(v, bool) or v < lo:
+    if isinstance(v, bool) or not isinstance(v, int) or v < lo:
         raise SimGenError(f"{what} must be a whole number >= {lo}, got {v!r}")
     return v
 
@@ -161,21 +161,29 @@ def _scene_value(values: Any, key: str) -> Any:
     return item.value if hasattr(item, "value") else item
 
 
-def _fit_step(hold_s: float, scene_dt: float) -> tuple[int, float]:
+def _fit_step(hold_s: float, scene_dt: float, *, finer_ok: bool = False) -> tuple[int, float]:
     """``hold_s`` of sim time as whole steps near ``scene_dt``. The gap is exact; the step stays within
-    ``TIMESTEP_FIT_ATOL_S`` of the scene, or the scene is refused."""
+    ``TIMESTEP_FIT_ATOL_S`` of the scene, or the scene is refused.
+
+    ``finer_ok`` (a recorded gap being replayed): a gap that whole scene steps do not fit, such as a late tick and
+    the catch-up tick after it, runs as the fewest equal steps no longer than the scene's. The integrator then steps
+    finer than the scene for that gap, never coarser."""
     if not (math.isfinite(hold_s) and hold_s > 0 and math.isfinite(scene_dt) and scene_dt > 0):
         raise SimGenError(f"physics.timestep_s {scene_dt} s cannot be applied across {hold_s} s")
     n = max(1, int(round(hold_s / scene_dt)))
     dt = hold_s / n
-    if abs(dt - scene_dt) > TIMESTEP_FIT_ATOL_S:
-        raise SimGenError(f"physics.timestep_s {scene_dt} s cannot be applied across {hold_s:.6f} s "
-                          f"(nearest step {dt:.6f} s, limit {TIMESTEP_FIT_ATOL_S} s)")
-    return n, dt
+    if abs(dt - scene_dt) <= TIMESTEP_FIT_ATOL_S:
+        return n, dt
+    if finer_ok:
+        n = max(1, math.ceil(hold_s / scene_dt - 1e-9))
+        return n, hold_s / n
+    raise SimGenError(f"physics.timestep_s {scene_dt} s cannot be applied across {hold_s:.6f} s "
+                      f"(nearest step {dt:.6f} s, limit {TIMESTEP_FIT_ATOL_S} s)")
 
 
 def _set_hold(robot: Any, hold_ns: int) -> None:
-    n, dt = _fit_step(hold_ns / 1e9, float(robot._scene_dt))
+    """Hold the next command for ``hold_ns`` of sim time: a recorded gap, which may be any length (``finer_ok``)."""
+    n, dt = _fit_step(hold_ns / 1e9, float(robot._scene_dt), finer_ok=True)
     robot.model.opt.timestep = dt
     robot._substeps = n
 
@@ -719,9 +727,9 @@ def replay_actions(initial_condition: dict, actions: Sequence[Sequence[float]], 
                    start_ref: str = "replayed start") -> Rolled:
     """Replay commanded actions from ``initial_condition`` through System 0. One episode, one seed or ball pose.
 
-    With ``times_ns``, each action is held for its recorded gap. Without them, every action is held for one
-    period of ``hz``. ``Rolled.start`` is the start read back after the reset. A start the loaded scene cannot
-    hold (one body inside another) is refused before anything moves. ``Rolled.scene_digest`` names the scene that
+    With ``times_ns``, each action is held for its recorded gap, and the first is issued one period of ``hz`` after
+    the reset. Without them, every action is held for one period of ``hz``. ``Rolled.start`` is the start read back
+    after the reset. A start the loaded scene cannot hold (one body inside another) is refused before anything moves. ``Rolled.scene_digest`` names the scene that
     ran: the loaded one, with the start's tray written in under ``start_ref`` when it moved the tray;
     ``Rolled.loaded_scene_digest`` is the scene as loaded.
     """
@@ -752,11 +760,16 @@ def replay_actions(initial_condition: dict, actions: Sequence[Sequence[float]], 
         frames = []
         for i, (raw, hold) in enumerate(zip(actions, holds)):
             # The hold is how long this command is simulated. The clock moves by the previous hold, so this
-            # command is issued at its recorded time and System 0's speed limit sees that same gap.
+            # command is issued at its recorded time and System 0's speed limit sees that same gap. The first
+            # command comes one nominal period after the reset, as a recording's first command did: issued at the
+            # reset time itself, System 0's speed limit would hold it at the start and the replay would lag the
+            # recording from its first step.
             if times_ns is None:
                 clock.advance(int(hold))
             elif i:
                 clock.advance(int(holds[i - 1]))
+            else:
+                clock.advance(period)
             if times_ns is not None:
                 _set_hold(robot, int(hold))
             obs = robot.observe()
