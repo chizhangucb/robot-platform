@@ -99,6 +99,25 @@ def test_the_texture_is_faint():
     assert np.abs(near_floor / floor - 1).max() <= 0.06 + 1.5 / 140  # plus rounding to whole levels
 
 
+@pytest.mark.parametrize("cam_z", [0.2, 0.999, 3.0])
+def test_texture_hit_points_are_in_front_of_the_camera(cam_z):
+    """Grok self-check: from inside a sphere the hit was the surface behind the camera. Every hit is at t >= 0 along
+    its ray, on the part's surface."""
+    from rplat.adapters.renderer.flat import _hit_box, _hit_sphere
+
+    cam = np.array([0.0, 0.0, cam_z])
+    d = np.array([[0.0, 0.0, -1.0], [0.0, 0.2, -0.98]], dtype=np.float32)
+    d /= np.linalg.norm(d, axis=1, keepdims=True)  # both rays meet the unit sphere from every camera height here
+    ball = {"kind": "sphere", "pos": np.zeros(3), "size": np.array([1.0, 0.0, 0.0])}
+    box = {"kind": "box", "pos": np.zeros(3), "mat": np.eye(3), "size": np.array([1.0, 1.0, 1.0])}
+    for p, hit in ((ball, _hit_sphere), (box, _hit_box)):
+        h = hit(p, cam, d, np)
+        t = ((h - cam) * d).sum(axis=1)
+        assert (t >= -1e-5).all(), (p["kind"], h, t)
+    h = _hit_sphere(ball, cam, d, np)
+    assert np.allclose(np.linalg.norm(h, axis=1), 1.0, atol=1e-4)  # on the shell
+
+
 # ---------------------------------------------------------------- CHI-1019 item 2: rate shortfall named
 
 T0 = 1_800_000_000_000_000_000

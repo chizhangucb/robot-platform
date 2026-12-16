@@ -109,11 +109,12 @@ def _hit_box(p: dict[str, Any], cam_pos: Any, d: Any, np: Any):
 
 
 def _hit_sphere(p: dict[str, Any], cam_pos: Any, d: Any, np: Any):
-    """Where each ray (N x 3, unit, world) first meets the sphere; a ray that misses, at its closest approach."""
+    """Where each ray (N x 3, unit, world) first meets the sphere in front of the camera (from inside it: where the
+    ray leaves); a ray that misses, at its closest approach."""
     o = (cam_pos - p["pos"]).astype(np.float32)
     b = d @ o
-    disc = b * b - (o @ o - float(p["size"][0]) ** 2)
-    t = -b - np.sqrt(np.maximum(disc, 0.0))
+    root = np.sqrt(np.maximum(b * b - (o @ o - float(p["size"][0]) ** 2), 0.0))
+    t = np.where(-b - root > 0, -b - root, -b + root)
     return cam_pos.astype(np.float32) + d * t[:, None]
 
 
