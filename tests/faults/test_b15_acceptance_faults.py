@@ -519,3 +519,54 @@ def test_a_workspace_that_is_not_a_workspace_id_is_refused(home, ws):
     with pytest.raises(acc.AcceptanceRefused, match="not a workspace id"):
         acc.build_report(Platform.ephemeral(home), station="sim6", workspace_id=ws, wiring=None, suite=SUITE,
                          allow_fakes=True)
+
+
+# ---------------------------------------------------------------- found in review round 2 (failed on 061ff18)
+
+
+def test_an_interrupt_just_after_the_written_mark_commits_never_undoes_the_documents(home, monkeypatch):
+    """The mark is in the store, then an interrupt lands before ``update`` returns, then a kill hits the first file
+    the cleanup touches. The record and the documents must still agree."""
+    p, rep = _small(home)
+    real_update, real_unlink = p.meta.update, Path.unlink
+
+    def update(kind, rid, **kw):
+        out = real_update(kind, rid, **kw)
+        if (kw.get("data") or {}).get("written") is True:
+            raise KeyboardInterrupt
+        return out
+
+    def unlink(self, *a, **k):
+        if self.suffix in (".md", ".json") and not self.name.startswith("."):
+            real_unlink(self, *a, **k)
+            raise _Killed
+        return real_unlink(self, *a, **k)
+
+    monkeypatch.setattr(p.meta, "update", update)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises((KeyboardInterrupt, _Killed)):
+        acc.write_report(p, rep)
+    monkeypatch.undo()
+    fresh = Platform.ephemeral(home)
+    ev = fresh.meta.get(Event, rep.report_id)
+    there = {k: Path(v["path"]).exists() for k, v in ev.data["files"].items()}
+    assert ev.data["written"] is True and there == {"md": True, "json": True}, (ev.data["written"], there)
+    acc.read_report(fresh, rep.report_id)  # it reads back whole
+
+
+def test_a_store_error_while_marking_written_still_takes_the_documents_away_when_the_mark_did_not_land(home,
+                                                                                                         monkeypatch):
+    p, rep = _small(home)
+    real_update = p.meta.update
+
+    def update(kind, rid, **kw):
+        if (kw.get("data") or {}).get("written") is True:
+            raise OSError(28, "database or disk is full")
+        return real_update(kind, rid, **kw)
+
+    monkeypatch.setattr(p.meta, "update", update)
+    with pytest.raises(acc.ReportNotWritten, match="disk is full"):
+        acc.write_report(p, rep)
+    ev = Platform.ephemeral(home).meta.get(Event, rep.report_id)
+    assert ev.data["written"] is False and "disk is full" in ev.data["write_error"]
+    assert list(acc.report_dir(home, rep.station_id).iterdir()) == []

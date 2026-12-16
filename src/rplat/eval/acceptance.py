@@ -506,10 +506,12 @@ PENDING = "not finished: the documents were being put in place when this was rec
 def write_report(platform: Any, rep: AcceptanceReport) -> AcceptanceReport:
     """Record ``rep`` (an ``acceptance_report`` event) and put its documents in place, in three steps: the event is
     stored saying ``written`` false (pending), both documents are written and renamed into place, then the event is
-    marked written. A failure or an interrupt between them takes the documents away and leaves the event saying not
-    written (a kill leaves the pending record), so ``read_report`` refuses it by name. A station that cannot be named
-    has no id to file under: refused (``AcceptanceRefused``), nothing recorded. ``ReportNotWritten`` for an
-    ``OSError`` on the way (disk full, no rights): the report then says not written, here and in the store."""
+    marked written. Until the mark is in the store the record says not written, so ``read_report`` refuses it by name
+    whatever happens to the files (a kill can leave a document behind a record that says not written, never the
+    other way). A failure or an interrupt before the mark lands takes the documents away and notes why. Once the mark
+    is in the store nothing is undone: an interrupt after it re-raises and the record and the documents agree. A
+    station that cannot be named has no id to file under: refused (``AcceptanceRefused``), nothing recorded.
+    ``ReportNotWritten`` for an ``OSError`` before the mark (disk full, no rights)."""
     from rplat.schema import Event, new_id
 
     if rep.station_id is None:
@@ -528,6 +530,7 @@ def write_report(platform: Any, rep: AcceptanceReport) -> AcceptanceReport:
     rep.written = False
     platform.meta.put(Event(id=rep.report_id, workspace_id=rep.workspace_id, station_id=rep.station_id, type=EVENT,
                             severity="warn", data={**data, "written": False, "write_error": PENDING}))
+    stage = "files"
     try:
         folder.mkdir(parents=True, exist_ok=True)
         for dst, body in ((md, body_md), (js, body_js)):
@@ -537,11 +540,22 @@ def write_report(platform: Any, rep: AcceptanceReport) -> AcceptanceReport:
                 os.fsync(f.fileno())
         os.replace(tmp[js], js)
         os.replace(tmp[md], md)
+        stage = "marking"
         platform.meta.update(Event, rep.report_id, severity="info" if rep.accepted else "warn",
                              data={**data, "written": True})
+        stage = "marked"
         rep.written = True
-    except BaseException as e:  # a failed write, rename or mark, or an interrupt: no document stays
-        for p in (md, js, *tmp.values()):
+    except BaseException as e:
+        landed = stage == "marked" or (stage == "marking" and _says_written(platform, rep.report_id) is not False)
+        if landed:  # the mark is in the store (or cannot be told): the documents stay, nothing is undone
+            for p in tmp.values():
+                p.unlink(missing_ok=True)
+            rep.written = stage == "marked" or _says_written(platform, rep.report_id) is True
+            if isinstance(e, OSError):
+                raise ReportNotWritten(rep, f"whether report {rep.report_id} was marked written cannot be read: "
+                                            f"{type(e).__name__}: {' '.join(str(e).split())}") from None
+            raise
+        for p in (md, js, *tmp.values()):  # the record says not written: the documents go
             p.unlink(missing_ok=True)
         rep.written = False
         why = f"{type(e).__name__}: {' '.join(str(e).split())}".rstrip(": ")
@@ -554,6 +568,17 @@ def write_report(platform: Any, rep: AcceptanceReport) -> AcceptanceReport:
             raise ReportNotWritten(rep, why) from None
         raise
     return rep
+
+
+def _says_written(platform: Any, report_id: str) -> bool | None:
+    """What the stored report event says of ``written`` now: True, False, or None when it cannot be read."""
+    from rplat.schema import Event
+
+    try:
+        ev = platform.meta.try_get(Event, report_id)
+    except Exception:  # noqa: BLE001 (unknown is not False: the caller then leaves the documents alone)
+        return None
+    return None if ev is None else ev.data.get("written") is True
 
 
 def read_report(platform: Any, report_id: str) -> tuple[Any, bytes]:
