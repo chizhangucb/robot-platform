@@ -92,7 +92,7 @@ import numpy as np
 
 from rplat.safety import StopLatched
 from rplat.station.blend import Blend, step_cap, tick_cap, toward
-from rplat.station.collect import TeleopRefused, reading_time_ns, teleop_joints
+from rplat.station.collect import TeleopRefused, reading_time_ns, reading_values, teleop_joints
 from rplat.station.executor import LoadRefused, Pick, PolicyError
 from rplat.station.loop import ControlLoop
 
@@ -500,12 +500,7 @@ class Takeover:
         n = len(self._idx)
         if not isinstance(vals, (tuple, list)) or len(vals) != n:
             raise TeleopRefused("wrong_shape", f"leader reading is not {n} values: {vals!r}")
-        try:
-            v = np.asarray([float(x) for x in vals], dtype=float)
-        except (TypeError, ValueError):
-            raise TeleopRefused("not_finite", f"leader reading is not numbers: {list(vals)}") from None
-        if not np.isfinite(v).all():
-            raise TeleopRefused("not_finite", f"leader reading is not {n} finite values: {list(vals)}")
+        v = reading_values(vals)  # finite real numbers only: a bool or a string is refused
         engaged = getattr(r, "engaged", None)
         if not isinstance(engaged, (bool, np.bool_)):
             raise TeleopRefused("wrong_shape", f"engaged is {engaged!r}, not a bool")

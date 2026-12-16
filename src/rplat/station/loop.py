@@ -10,8 +10,9 @@ One episode, all on one tick schedule (tick ``k`` is due at ``t0 + k * period``)
    (``ChunkExecutor.reset``): nothing carries over. Motion is stopped while this runs.
 2. ``System0.start`` (a real arm needs a start token), then ``scene_reset`` to the initial condition on a sim.
 3. Auto-home: ticks that move the arm to the start pose from the snapshot's safety profile (control source
-   ``scripted_skill``), then hold there until the start-pose gate passes. Off the start pose with auto-home off, or
-   still off after it, the episode does not start (``StartPoseBlocked``).
+   ``scripted_skill``), no joint faster than System 0's speed limit (``StartPose.path``), then hold there until the
+   start-pose gate passes. Off the start pose with auto-home off, or still off after it, the episode does not start
+   (``StartPoseBlocked``).
 4. The first policy call, with the arm held still at the start pose; hold ticks continue until it is back. The
    start pose is checked again on a fresh reading right before the first policy command: an arm pushed off it while
    the call ran blocks the episode.
@@ -827,7 +828,9 @@ class ControlLoop:
             self.observer.push(joints, images)
             self._applied = self._q.copy()
             t0 = clock.mono_ns() + period
-            path = self.start_pose.path(self._q, st.home_speed, self.period_s) if st.auto_home else []
+            lim = self.s0.limits  # the home move asks for nothing System 0 would clamp
+            path = self.start_pose.path(self._q, st.home_speed, self.period_s, max_speed=lim.max_speed,
+                                        max_step=lim.max_step) if st.auto_home else []
             if not st.auto_home:
                 self.start_pose.check(self._q)
             if path:

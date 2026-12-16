@@ -95,6 +95,17 @@ def reading_time_ns(t: Any, last_ns: int | None) -> int:
     return ns
 
 
+def reading_values(vals: Sequence[Any]) -> np.ndarray:
+    """A reading's joint values as floats, refused (``TeleopRefused``, ``not_finite``) unless every one is a finite
+    real number. A bool or a string is not a joint position, even where ``float`` would take it."""
+    if any(isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, float, np.integer, np.floating)) for x in vals):
+        raise TeleopRefused("not_finite", f"reading is not numbers: {list(vals)!r}")
+    v = np.asarray([float(x) for x in vals], dtype=float)
+    if not np.isfinite(v).all():
+        raise TeleopRefused("not_finite", f"reading is not {len(v)} finite values: {list(vals)}")
+    return v
+
+
 def teleop_joints(spec: Any, arm: str, joints: Sequence[str]) -> tuple[str, ...]:
     """The joint names of a teleop device's action spec, in its own order, checked against the arm's ``joints``:
     one absolute joint position part (rad) for ``arm`` that names every joint of the arm exactly once. Anything else
@@ -116,6 +127,27 @@ def teleop_joints(spec: Any, arm: str, joints: Sequence[str]) -> tuple[str, ...]
     return names
 
 
+def _per_joint(limit: Any, names: Sequence[str], what: str) -> np.ndarray:
+    """One finite value > 0 per joint name, from a name -> value mapping; anything else refused (``ValueError``)."""
+    out = []
+    for j in names:
+        s = limit.get(j) if isinstance(limit, Mapping) else None
+        if isinstance(s, bool) or not isinstance(s, (int, float)) or not math.isfinite(s) or s <= 0:
+            raise ValueError(f"{what} for joint {j!r} must be finite and > 0, got {s!r}")
+        out.append(float(s))
+    return np.asarray(out)
+
+
+def motion_bound(max_speed: np.ndarray, max_step: np.ndarray, steps_per_call: int, call_s: float,
+                 elapsed_s: float) -> np.ndarray:
+    """How far a teleop target may move from the last accepted one, per joint (rad): the arm's max speed over the
+    real time since that target, never more than one call (``call_s``) of it, and never more than System 0's max step
+    over the ticks of one call. A gap that is not a finite number >= 0 counts as no time at all."""
+    e = float(elapsed_s)
+    e = min(e, float(call_s)) if math.isfinite(e) and e >= 0 else 0.0
+    return np.minimum(max_speed * e, max_step * steps_per_call)
+
+
 # ---------------------------------------------------------------- the driver
 
 
@@ -133,38 +165,52 @@ class TeleopDriver(Policy):
     order, and the executor maps the chunk to the robot by name.
 
     Every reading is checked before the arm may follow it. Its time is a finite whole number of ns, strictly after
-    the last (``reading_time_ns``); it has one finite value per joint; and an engaged reading lies within
-    ``bound[j] = max_step[j] * steps_per_call`` of the last target on every joint j (rad): the farthest System 0 lets
-    joint j move in the ticks between two reads. The first engaged reading of a take is held to the same bound from
-    the follower's pose at ``begin``. Anything else is a ``TeleopRefused`` with a named reason: the call fails, the
-    loop holds and the episode ends aborted, so it is never labelled a demo.
+    the last (``reading_time_ns``); it has one finite value per joint; and an engaged reading lies within the motion
+    bound of the last accepted target on every joint j (rad, ``motion_bound``)::
+
+        bound[j] = min(max_speed[j] * min(elapsed_s, call_s), max_step[j] * steps_per_call)
+
+    ``max_speed`` and ``max_step`` are System 0's own limits. ``elapsed_s`` is the real time on the station clock
+    since the last target was accepted, read after the device answered; ``call_s`` is ``steps_per_call * dt``, the
+    time one target is followed for. So the target never runs ahead of what the arm's speed limit allows in the time
+    that really passed: a bursty read (two reads close together) gets a smaller bound, and a late or stalled read
+    gets no more than one call's worth, however long the gap. A step count alone never sets the bound. The first
+    engaged reading of a take is held to one call's worth (``budget``) from the follower's pose at ``begin``, where
+    the arm is at rest. Anything else is a ``TeleopRefused`` with a named reason: the call fails, the loop holds and
+    the episode ends aborted, so it is never labelled a demo. System 0 still checks every row of every chunk.
+
+    Slow drift is expected operator behaviour, not capped here: many small readings, each inside the bound, walk
+    the arm anywhere inside its joint limits at up to its max speed, as a person's hand would. Only the joint limits
+    (System 0) bound where it ends up.
     """
 
     CAPABILITIES = frozenset({"chunks"})
 
     def __init__(self, device: Any, *, arm: str, joints: Sequence[str], horizon: int, dt: float,
-                 clock_ns: Callable[[], int], max_step: Mapping[str, float], steps_per_call: int,
-                 stall_s: float = 0.5):
+                 clock_ns: Callable[[], int], max_step: Mapping[str, float], max_speed: Mapping[str, float],
+                 steps_per_call: int, stall_s: float = 0.5):
         if not (isinstance(stall_s, (int, float)) and math.isfinite(stall_s) and stall_s > 0):
             raise ValueError(f"stall_s must be finite and > 0, got {stall_s!r}")
         if isinstance(steps_per_call, bool) or not isinstance(steps_per_call, int) or steps_per_call < 1:
             raise ValueError(f"steps_per_call must be a whole number >= 1, got {steps_per_call!r}")
+        if isinstance(dt, bool) or not isinstance(dt, (int, float)) or not (math.isfinite(dt) and dt > 0):
+            raise ValueError(f"dt must be finite and > 0, got {dt!r}")
         self.device, self.arm, self.joints = device, arm, tuple(joints)
         self._spec = device.action_spec()  # read once: the names checked here are the names every chunk carries
         self.names = teleop_joints(self._spec, arm, self.joints)  # the device's joint order
-        steps = []
-        for j in self.names:
-            s = max_step.get(j) if isinstance(max_step, Mapping) else None
-            if isinstance(s, bool) or not isinstance(s, (int, float)) or not math.isfinite(s) or s <= 0:
-                raise ValueError(f"max_step for joint {j!r} must be finite and > 0, got {s!r}")
-            steps.append(float(s))
-        self.bound = np.asarray(steps) * steps_per_call  # rad per read, device order
+        self.max_step = _per_joint(max_step, self.names, "max_step")  # rad per tick, device order
+        self.max_speed = _per_joint(max_speed, self.names, "max_speed")  # rad/s, device order
+        self.steps_per_call = steps_per_call
+        self.call_s = steps_per_call * float(dt)  # how long one target is followed for
+        #: the most one accepted target may move from the last, per joint: one call's worth (``motion_bound``)
+        self.budget = motion_bound(self.max_speed, self.max_step, steps_per_call, self.call_s, self.call_s)
         self._to_device = np.asarray([self.joints.index(j) for j in self.names])  # equipment index per device joint
         self.horizon, self.dt = horizon, dt
         self.stall_s = float(stall_s)
         self._clock = clock_ns
         self._begun = False
         self._target = np.zeros(0)
+        self._accepted_ns: int | None = None  # station time the last engaged target was accepted
         self._last_read_ns: int | None = None
         self._last_time_ns: int | None = None
         self.reads = 0
@@ -194,6 +240,7 @@ class TeleopDriver(Policy):
         moving)."""
         with self._take:
             self._begun, self._target, self._last_read_ns, self._last_time_ns = False, np.zeros(0), None, None
+            self._accepted_ns = None
             self.reads_engaged = 0
 
     def infer(self, inp: PolicyInput):
@@ -217,28 +264,31 @@ class TeleopDriver(Policy):
         if vals is None or len(vals) != len(self.names):
             raise TeleopRefused("wrong_shape", f"reading is not {len(self.names)} values {list(self.names)}: "
                                 f"{r.values!r}")
-        try:
-            v = np.asarray([float(x) for x in vals], dtype=float)
-        except (TypeError, ValueError):
-            raise TeleopRefused("not_finite", f"reading is not numbers: {list(vals)}") from None
-        if not np.isfinite(v).all():
-            raise TeleopRefused("not_finite", f"reading is not {len(self.names)} finite values: {list(vals)}")
+        v = reading_values(vals)
         if not isinstance(r.engaged, (bool, np.bool_)):
             raise TeleopRefused("wrong_shape", f"engaged is {r.engaged!r}, not a bool")
+        now = int(self._clock())  # after the device answered: a slow read is time that really passed
+        if self._accepted_ns is not None and now < self._accepted_ns:
+            raise TeleopRefused("time_not_increasing", f"the station clock reads {now}, before the last accepted "
+                                f"target at {self._accepted_ns}: no time can be counted as motion budget")
         if r.engaged:
-            off = np.abs(v - self._target) - self.bound
+            first = self.reads_engaged == 0 or self._accepted_ns is None
+            elapsed_s = self.call_s if first else max(0, now - self._accepted_ns) / 1e9
+            bound = motion_bound(self.max_speed, self.max_step, self.steps_per_call, self.call_s, elapsed_s)
+            off = np.abs(v - self._target) - bound
             if (off > 1e-9).any():
-                first = self.reads_engaged == 0
                 j = int(np.argmax(off))
                 raise TeleopRefused(
                     "off_pose" if first else "jump",
-                    f"{self.names[j]} {'is' if first else 'moves'} {abs(v[j] - self._target[j]):.3f} rad from "
-                    f"{'the follower pose' if first else 'the last target'} (bound {self.bound[j]:.3f} rad = "
-                    f"System 0 max step x ticks per call)")
+                    f"{self.names[j]} {'is' if first else 'moves'} {abs(v[j] - self._target[j]):.4f} rad from "
+                    f"{'the follower pose' if first else 'the last target'} (bound {bound[j]:.4f} rad: max speed "
+                    f"{self.max_speed[j]:g} rad/s over {min(elapsed_s, self.call_s):.4f} s, at most max step x "
+                    f"{self.steps_per_call} ticks)")
             self._target = v
+            self._accepted_ns = now
             self.reads_engaged += 1
         self._last_time_ns = t
-        self._last_read_ns = self._clock()
+        self._last_read_ns = now
         self.reads += 1
         return ActionChunk(names=self._spec.names, horizon=self.horizon, dt=self.dt,
                            data=tuple(float(x) for _ in range(self.horizon) for x in self._target))
@@ -386,10 +436,11 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
         else:
             device = teleop
         device.connect()
-        max_step = {n.split("/", 1)[1]: float(s) for n, s in zip(limits.joint_order, limits.max_step)
-                    if n.startswith(f"{role}/")}  # System 0's own limits, by joint name
+        max_step, max_speed = ({n.split("/", 1)[1]: float(s) for n, s in zip(limits.joint_order, lim)
+                                if n.startswith(f"{role}/")} for lim in (limits.max_step, limits.max_speed))
         driver = TeleopDriver(device, arm=role, joints=[j.name for j in arm.joints], horizon=horizon, dt=1.0 / rate,
-                              clock_ns=now_ns, max_step=max_step, steps_per_call=steps_per_call, stall_s=stall_s)
+                              clock_ns=now_ns, max_step=max_step, max_speed=max_speed, steps_per_call=steps_per_call,
+                              stall_s=stall_s)  # System 0's own limits, by joint name
         ck = teleop_checkpoint(driver, name, steps_per_call, task_id=task.id, workspace_id=workspace_id)
         session_id = new_id("ses")
         path = platform.home / "sessions" / f"{session_id}.mcap"
