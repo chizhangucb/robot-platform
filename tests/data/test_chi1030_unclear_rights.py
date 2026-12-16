@@ -193,7 +193,8 @@ def test_the_local_owner_upgrade_skips_an_odd_case_marked_episode():
                  rights=Rights(restrictions=("LICENSE_UNKNOWN",)))
     snap = {"episode": [{"episode_id": ep.id, "record_json": ep.model_dump_json()}],
             "label": [{"workspace_id": LOCAL, "session_id": ep.session_id, "episode_id": ep.id, "key": "license",
-                       "value": "internal", "member_id": None, "time_ns": 5}]}
+                       "value": "internal", "member_id": None, "time_ns": 5}],
+            "event": []}  # R3 (CHI-1011): the plan reads captured-here from the session's events
     covered, skipped = _plan(snap, None)
     assert covered == [] and skipped == {"marked": 1}
 
