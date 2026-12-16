@@ -537,23 +537,38 @@ class System0:
     def hold(self, reason: str) -> None:
         """Stop sending, keep torque on, set the latch. Safe from any thread, any number of times.
 
-        If the lock stays busy (a write or a start stuck in bus I/O), only the latch is set and the watchdog
-        stopped, both lock free. The lock holder checks the latch's trip count after its I/O and before any
-        further write, so no write starts after the stop, and none races one."""
-        if self._lock.acquire(timeout=max(self.limits.watchdog_s / 4, 0.01)):
-            try:
-                self._hold(reason)
-            finally:
-                self._lock.release()
-            return
-        self._set_latch(reason)
-        self._watchdog.disarm()
-        if self._armed:
-            self._record_hold(reason)
+        The latch is set first, lock free and with no I/O, as a stop signal sets it (``_stop_signal``): a caller
+        commanding back to back holds the command lock almost all the time, and a stop that waited for it waited
+        up to a quarter of the watchdog time while thousands of writes went out (CHI-1130). Every write checks the
+        latch's trip count at its final gate, so none starts after this set. The listeners (the session file's
+        ``stop_latch`` event) are told next, still before the lock, so the event is in the file as soon as it can be.
+        Then the lock, to end the start, even if a listener raised (an interrupt while the event is written); if the
+        lock stays busy (a write or a start stuck in bus I/O, or commands still coming), the watchdog is stopped
+        lock free and the lock holder ends the start itself when it next checks the latch."""
+        tell = self.latch._trip(reason, "system0")
+        try:
+            if tell is not None:
+                tell()
+        finally:
+            if self._lock.acquire(timeout=max(self.limits.watchdog_s / 4, 0.01)):
+                try:
+                    self._end_start(reason)
+                finally:
+                    self._lock.release()
+            else:
+                self._watchdog.disarm()
+                if self._armed:
+                    self._record_hold(reason)
 
     def _hold(self, reason: str) -> None:
-        self._set_latch(reason)
-        self._end_start(reason)
+        """``hold`` for a caller that holds the lock: the latch, the listeners, then the end of the start, which
+        runs even if a listener raised (an interrupt while the event is written), so the start never stays armed."""
+        tell = self.latch._trip(reason, "system0")
+        try:
+            if tell is not None:
+                tell()
+        finally:
+            self._end_start(reason)
 
     def _end_start(self, reason: str) -> None:
         """Stop sending without touching torque. Records a hold when motion was started. Caller holds the lock."""
