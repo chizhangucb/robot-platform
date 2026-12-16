@@ -36,10 +36,74 @@ def motor_write_methods(interface: type) -> tuple[str, ...]:
     return tuple(sorted(n for n, f in vars(interface).items() if getattr(f, MOTOR_WRITE, False)))
 
 
-def is_fake(cls: type) -> bool:
-    """True only when the class itself says ``FAKE = True``. Never inherited: a real adapter that reuses a fake's
-    code by subclassing it is not a fake, so it cannot skip the ``hardware:`` rule or be moved by tests."""
-    return isinstance(cls, type) and cls.__dict__.get("FAKE") is True
+class FakeDeviceRefused(RuntimeError):
+    """A class states ``FAKE = True`` but runs a hardware adapter's code on something that is not that adapter's
+    known fake backend. Never read as "real" and never as "fake": refused, naming what it runs on."""
+
+
+#: exact fake class -> its check: ``check(device)`` is "" when the device runs on its fake backend right now, else
+#: why not. Filled by ``fake_backend`` at import of the adapter module; a class is never matched by inheritance
+_FAKE_BACKENDS: dict[type, Callable[[Any], str]] = {}
+
+
+def fake_backend(check: Callable[[Any], str]) -> Callable[[type], type]:
+    """Class decorator: names ``check`` as the live backend check of the fake class it decorates (one that runs a
+    hardware adapter's code over an in-memory backend). Put it under ``@register``, so the class has its check
+    before it is registered. ``check(device)`` is "" when the device runs on its fake backend right now, else why
+    not."""
+    def deco(cls: type) -> type:
+        if not isinstance(cls, type) or cls.__dict__.get("FAKE") is not True or cls in _FAKE_BACKENDS:
+            raise ValueError(f"{getattr(cls, '__qualname__', cls)!r} is not a fake class, or already has a backend "
+                             "check")
+        _FAKE_BACKENDS[cls] = check
+        return cls
+    return deco
+
+
+def _hardware_lineage(cls: type) -> list[str]:
+    """The ``hardware:`` requirements any class ``cls`` derives from states for itself (its own ``REQUIRES``)."""
+    out = []
+    for k in cls.__mro__:
+        reqs = k.__dict__.get("REQUIRES", ())
+        if isinstance(reqs, (list, tuple)):
+            out += [r for r in reqs if isinstance(r, str) and r.startswith("hardware:")]
+    return out
+
+
+def is_fake(obj: Any) -> bool:
+    """Is this a fake? ``obj`` is a class or a device (an adapter instance).
+
+    A class is a fake only when it says ``FAKE = True`` itself. Never inherited: a real adapter that reuses a fake's
+    code by subclassing it is not a fake, so it cannot skip the ``hardware:`` rule or be moved by tests.
+
+    A class that says ``FAKE`` and runs a hardware adapter's code (any class it derives from requires
+    ``hardware:...``) is a fake only if it is that adapter's own fake class, decorated with ``fake_backend``; any other
+    (``class Liar(SO101Robot): FAKE = True``, or ``FAKE`` set on the real class) raises ``FakeDeviceRefused``.
+
+    A device is a fake only when its class is, and, for a hardware adapter's fake, when its backend is the known
+    fake type right now (``fake_backend``): asked at every call, never remembered, so a backend swapped after the
+    device was built, or a ``__class__`` reassigned, is caught where it is asked. A fake class on anything else
+    raises ``FakeDeviceRefused``. Ask it with the device wherever a device is at hand (System 0 does)."""
+    cls = obj if isinstance(obj, type) else type(obj)
+    if cls.__dict__.get("FAKE") is not True:
+        return False
+    hw = _hardware_lineage(cls)
+    if not hw:
+        return True
+    check = _FAKE_BACKENDS.get(cls)
+    if check is None:
+        raise FakeDeviceRefused(f"{cls.__qualname__} states FAKE but runs hardware adapter code ({', '.join(hw)}) "
+                                "and is not that adapter's own fake: refused, neither fake nor real")
+    if obj is cls:
+        return True
+    try:
+        why = check(obj)
+    except Exception as e:  # noqa: BLE001 (a check that cannot tell is a refusal, never a pass)
+        why = f"its backend check failed: {type(e).__name__}: {e}"
+    if why != "":
+        why = why if isinstance(why, str) and why else f"its backend check gave {why!r}, not a pass"
+        raise FakeDeviceRefused(f"{cls.__qualname__} states FAKE but {why}: refused, neither fake nor real")
+    return True
 
 
 class Unsupported(NotImplementedError):

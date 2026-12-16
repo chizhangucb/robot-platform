@@ -15,7 +15,17 @@ from __future__ import annotations
 
 from typing import Iterable
 
-from rplat.slots.base import Adapter, AuthError, LoginUnavailable, Manifest, Unsupported, is_fake, unmet
+from rplat.slots.base import (
+    Adapter,
+    AuthError,
+    FakeDeviceRefused,
+    LoginUnavailable,
+    Manifest,
+    Unsupported,
+    fake_backend,
+    is_fake,
+    unmet,
+)
 from rplat.slots.data import DataSource, PipelineStep, SourceEpisode, SourceFrame, StepOutput
 from rplat.slots.hardware import (
     ArmProfile,
@@ -109,7 +119,7 @@ def iter_available(slot: str) -> Iterable[tuple[str, type, bool, str]]:
 
 
 __all__ = [
-    "Adapter", "ArmProfile", "AuthError", "LoginUnavailable", "is_fake", "BlobStore", "Compute", "CostEstimate", "DataSource", "ENTRY_POINT_GROUP",
+    "Adapter", "ArmProfile", "AuthError", "FakeDeviceRefused", "LoginUnavailable", "fake_backend", "is_fake", "BlobStore", "Compute", "CostEstimate", "DataSource", "ENTRY_POINT_GROUP",
     "EquipmentProfile", "Evidence", "INTERFACES", "Identity", "JOB_STATES", "JobSpec", "JobStatus", "JointSpec",
     "Judge", "LineIO", "Login", "LoginSession", "Manifest", "MetaStore", "Metrics", "ModalitySpec", "Observation",
     "OverBudget", "PipelineStep", "PlanStep", "Planner", "Policy", "PolicyInput", "RegistryError", "Renderer",

@@ -391,7 +391,7 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
     name = teleop if isinstance(teleop, str) else getattr(type(teleop), "ADAPTER_NAME", "") or type(teleop).__name__
     if isinstance(teleop, str):
         require_allowed("teleop", teleop, allow_fakes)
-    elif slots.is_fake(type(teleop)) and allow_fakes is not True:
+    elif slots.is_fake(teleop) and allow_fakes is not True:
         raise ConfigError(f"teleop: {name!r} is a fake (tests only); set allow_fakes to use it")
     meta, blob = platform.meta, platform.blob
     station = snap.ensure_station(meta, wiring.station, workspace_id, Index(platform.home / "index").locked())
