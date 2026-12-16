@@ -209,7 +209,7 @@ def test_a_seeded_failure_reproduces(rig):
     from rplat.twin.reproduce import actions_of
     recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
     result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
-                       times_ns=recorded.times_ns, station_id=rig.station.id)
+                       times_ns=recorded.times_ns, station_id=rig.station.id, states=recorded.states)
     assert result.reproduced is True
     assert result.replay_succeeded is False
     assert result.seed == FAIL_SEED
@@ -229,7 +229,7 @@ def test_a_success_labeled_as_failure_does_not_count(rig):
     from rplat.twin.reproduce import actions_of
     recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
     result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
-                       times_ns=recorded.times_ns, station_id=rig.station.id)
+                       times_ns=recorded.times_ns, station_id=rig.station.id, states=recorded.states)
     assert result.reproduced is False
     assert "succeeded" in result.reason
 
@@ -246,7 +246,7 @@ def test_unknown_outcome_and_blank_condition_are_refused(rig):
     recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
     with pytest.raises(ReproduceRefused, match="outcome is 'unknown'"):
         reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
-                  times_ns=recorded.times_ns, station_id=rig.station.id)
+                  times_ns=recorded.times_ns, station_id=rig.station.id, states=recorded.states)
 
 
 def test_a_provenance_that_does_not_name_the_twin_is_refused():
@@ -363,7 +363,7 @@ def test_replay_uses_the_recorded_rate(rig):
     recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
     assert recorded.hz == pytest.approx(25.0)
     result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
-                       times_ns=recorded.times_ns, station_id=rig.station.id)
+                       times_ns=recorded.times_ns, station_id=rig.station.id, states=recorded.states)
     assert result.reproduced is True
     assert result.replay_succeeded is False
 
