@@ -1,0 +1,5 @@
+# Station config: the sim6 ball into tray cell simulated on an Isaac server (Isaac Lab on an NVIDIA RTX GPU, or the
+# fake server with MuJoCo behind it). Set RPLAT_ISAAC_SERVER to the server's address (tcp://127.0.0.1:8900 through an
+# ssh tunnel). Against sim6.yaml this file changes the station name and the robot adapter, nothing else.
+station: sim6-isaac
+robot: sim6_isaac

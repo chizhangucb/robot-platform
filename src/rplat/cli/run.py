@@ -9,6 +9,8 @@ checkpoint (A10), or with neither given the station's promoted checkpoint (A11),
 no runnable promoted checkpoint refuses the start (exit 2 naming why). A trained checkpoint starts only after its
 artifact, norm stats, execution settings and a latency result on this host are verified (exit 2 naming why). A station never enrolled is enrolled on first use; a station that fails
 its check does not move (exit 1). The loop rate is the station's ``control_hz`` (set it in the station config).
+``--sim-time`` runs the loop in sim time, as fast as the simulator answers: the same seeds give the same episodes
+whatever the link's delay (a station on a remote Isaac server, ``--config .../sim6-isaac.yaml``).
 """
 from __future__ import annotations
 
@@ -60,6 +62,9 @@ def register(app: typer.Typer) -> None:
                                                     "runs its own)."),
             horizon: int = typer.Option(None, "--horizon", min=2,
                                         help="Rows per chunk (scripted default 10; a checkpoint has its own)."),
+            sim_time: bool = typer.Option(False, "--sim-time",
+                                          help="Run in sim time: each tick waits for the simulator, so a slow link "
+                                               "(a remote Isaac server) slows the run and never changes it."),
             as_json: bool = JsonOption) -> None:
         """Run POLICY on STATION for some episodes, recorded as one session (indexed, with the station snapshot)."""
         from rplat.config import Config, ConfigError
@@ -86,7 +91,8 @@ def register(app: typer.Typer) -> None:
         try:
             r = run_sim_session(platform, wiring, episodes=episodes, workspace_id=workspace or LOCAL_WORKSPACE_ID,
                                 policy_name=policy, seed=seed, episode_s=episode_s, steps_per_call=steps_per_call,
-                                horizon=horizon, allow_fakes=cfg.allow_fakes, checkpoint_id=checkpoint)
+                                horizon=horizon, allow_fakes=cfg.allow_fakes, checkpoint_id=checkpoint,
+                                sim_time=sim_time, threaded=not sim_time)
         except SessionInterrupted as e:  # Ctrl-C: the session is sealed and indexed first; say where it is
             emit(e.result.to_dict(), wants_json(ctx, as_json), _text(e.result))
             typer.echo(f"interrupted: session {e.result.path} is {e.result.file_state}", err=True)
