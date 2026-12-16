@@ -1,0 +1,180 @@
+"""Register writes are transactional and read back; a failed or mismatched read-back rolls back and refuses by name.
+Torque writes are explicit (connect and disconnect write nothing) and logged with what they read back."""
+import pytest
+
+from rplat.adapters.robot._fake_feetech import FAKE_CALIBRATION, FakeFeetechBus
+from rplat.adapters.robot._feetech import (
+    ADDR_GOAL,
+    ADDR_TORQUE,
+    READ,
+    WRITE,
+    FeetechBus,
+    RegisterWriteRefused,
+    RegWrite,
+    parse_calibration,
+    unword,
+    word,
+)
+from rplat.adapters.robot.so101 import SO101FakeBus
+from rplat.adapters.teleop.so101_leader import SO101LeaderFakeBus
+
+
+def regs(fake, servo, addr, n=2):
+    return bytes(fake.servos[servo].regs[addr:addr + n])
+
+
+def test_a_mismatched_read_back_rolls_every_register_back_and_refuses_by_name():
+    fake = FakeFeetechBus.so101()
+    b = FeetechBus(fake)
+    fake.stick(3, ADDR_GOAL)
+    before = {s: regs(fake, s, ADDR_GOAL) for s in (1, 2, 3)}
+    with pytest.raises(RegisterWriteRefused, match="servo 3 register 42 reads back .* rolled back") as e:
+        b.transact([RegWrite(s, ADDR_GOAL, word(2500)) for s in (1, 2, 3)], what="test")
+    assert e.value.rolled_back is True
+    assert {s: regs(fake, s, ADDR_GOAL) for s in (1, 2, 3)} == before
+
+
+def goal_writes(fake, servo):
+    return sum(1 for i, p, s in fake.log if i == WRITE and s == servo and p[0] == ADDR_GOAL)
+
+
+def test_a_read_back_that_never_comes_rolls_back_and_refuses():
+    fake = FakeFeetechBus.so101()
+    seen = []
+    b = FeetechBus(fake, on_event=seen.append)
+
+    def before_(servo, inst, params):  # the first read-back of servo 2's goal is lost
+        if servo == 2 and inst == READ and params[0] == ADDR_GOAL and goal_writes(fake, 2) == 1:
+            fake.mute(1)
+
+    fake.before = before_
+    before = regs(fake, 1, ADDR_GOAL)
+    with pytest.raises(RegisterWriteRefused, match="BusTimeout") as e:
+        b.transact([RegWrite(s, ADDR_GOAL, word(2500)) for s in (1, 2)], what="test")
+    assert e.value.rolled_back is True, str(e.value)
+    assert regs(fake, 1, ADDR_GOAL) == before and regs(fake, 2, ADDR_GOAL) == before
+    assert [x["type"] for x in seen].count("rollback") == 2 and "bus_fault" in [x["type"] for x in seen]
+
+
+def test_a_rollback_that_cannot_land_says_the_state_is_unknown():
+    fake = FakeFeetechBus.so101()
+    b = FeetechBus(fake)
+    fake.stick(2, ADDR_GOAL)
+
+    def before_(servo, inst, params):  # the rollback's write to servo 2 finds the port gone
+        if servo == 2 and inst == WRITE and params[0] == ADDR_GOAL and goal_writes(fake, 2) == 1:
+            fake.lose()
+
+    fake.before = before_
+    with pytest.raises(RegisterWriteRefused, match="ROLLBACK FAILED") as e:
+        b.transact([RegWrite(s, ADDR_GOAL, word(2500)) for s in (1, 2)], what="test")
+    assert e.value.rolled_back is False
+
+
+def test_connect_and_disconnect_write_nothing():
+    r = SO101FakeBus()
+    r.connect()
+    r.observe()
+    r.disconnect()
+    assert [i for i, _, _ in r.fake_bus.log if i not in (0x01, 0x02, 0x82)] == []  # ping, read, sync read only
+    assert [e["type"] for e in r.events] == ["connected", "disconnected"]
+
+
+def test_torque_writes_are_read_back_and_logged():
+    r = SO101FakeBus(FakeFeetechBus.so101(torque=False))
+    log = []
+    r._arm._user = log.append
+    r.connect()
+    assert r.torque == "off"
+    r._arm.write_torque(True)  # in use only System 0 calls this, through the robot's torque method
+    writes = [e for e in r.events if e["type"] == "torque_write"]
+    assert [(e["servo"], e["value"], e["read_back"], e["ok"]) for e in writes] == [
+        (s, "01", "01", True) for s in range(1, 7)]
+    assert r.torque == "on" and log[-1] == {"type": "torque", "on": True, "arm": "so101 follower"}
+
+
+def test_torque_on_sets_each_goal_to_where_the_servo_is_first():
+    fake = FakeFeetechBus.so101(torque=False)
+    fake.servos[2].regs[ADDR_GOAL:ADDR_GOAL + 2] = word(3000)  # a stale goal from an earlier run
+    r = SO101FakeBus(fake)
+    r.connect()
+    r._arm.write_torque(True)
+    assert fake.ticks()[2] == 2048  # it did not jump to the stale goal
+    assert unword(regs(fake, 2, ADDR_GOAL)) == 2048
+
+
+def test_torque_off_counts_only_an_exact_zero():
+    fake = FakeFeetechBus.so101(torque=True)
+    r = SO101FakeBus(fake)
+    r.connect()
+    fake.servos[4].regs[ADDR_TORQUE] = 2  # damping, and it stays there
+    fake.stick(4, ADDR_TORQUE)
+    with pytest.raises(RegisterWriteRefused, match="servo 4 register 40 reads back 02"):
+        r._arm.write_torque(False)
+    assert r.torque == "unknown"
+    assert all(fake.servos[s].regs[ADDR_TORQUE] == 1 for s in (1, 2, 3, 5, 6))  # rolled back: still holding
+
+
+def test_a_goal_that_does_not_read_back_rolls_back_to_the_last_verified_goal():
+    fake = FakeFeetechBus.so101(torque=True)
+    r = SO101FakeBus(fake)
+    r.connect()
+    goal = r._arm.goal_ticks([0.1, 0.0, 0.0, 0.0, 0.0, 0.2])
+    r._arm.write_goal(goal)
+    fake.stick(5, ADDR_GOAL)
+    with pytest.raises(RegisterWriteRefused, match="servo 5 goal reads back .* rolled back to the last verified"):
+        r._arm.write_goal(r._arm.goal_ticks([0.2, 0.0, 0.0, 0.0, 0.3, 0.2]))
+    assert {s: unword(regs(fake, s, ADDR_GOAL)) for s in range(1, 7)} == goal
+
+
+def test_a_reconnect_reads_the_torque_state_the_servos_hold():
+    fake = FakeFeetechBus.so101(torque=True)
+    fake.servos[3].regs[ADDR_TORQUE] = 0
+    r = SO101FakeBus(fake)
+    r.connect()
+    assert r.torque == "mixed"
+    with pytest.raises(RuntimeError, match="torque is mixed"):
+        r._arm.write_goal(r._arm.goal_ticks([0.0] * 6))
+
+
+def test_connect_refuses_a_servo_with_another_model_number():
+    fake = FakeFeetechBus.so101()
+    fake.servos[2].regs[3:5] = word(1540)
+    with pytest.raises(Exception, match="servo 2 reads model number 1540, expected 777"):
+        SO101FakeBus(fake).connect()
+    assert fake.closed
+
+
+@pytest.mark.parametrize("change,word_", [
+    (lambda c: c["joints"].pop(), "names joints"),
+    (lambda c: c["joints"][1].update(id=1), "repeats a servo id"),
+    (lambda c: c["joints"][0].update(lo=3000, hi=1000), "below hi"),
+    (lambda c: c["joints"][0].update(zero=4096), "0..4095"),
+    (lambda c: c["joints"][0].update(sign=True), "sign must be 1 or -1"),
+    (lambda c: c["joints"][0].pop("zero"), "missing \\['zero'\\]"),
+    (lambda c: c["joints"][0].update(offset=1), "unknown \\['offset'\\]"),
+])
+def test_a_calibration_that_is_missing_or_ambiguous_is_refused(change, word_):
+    import copy
+
+    cal = copy.deepcopy(FAKE_CALIBRATION)
+    change(cal)
+    with pytest.raises(ValueError, match=word_):
+        parse_calibration(cal)
+
+
+def test_a_target_outside_the_calibrated_range_is_refused_not_clipped():
+    r = SO101FakeBus()
+    r.connect()
+    with pytest.raises(ValueError, match="shoulder_pan.*outside its calibrated range"):
+        r._arm.goal_ticks([2.0, 0, 0, 0, 0, 0.5])
+
+
+def test_the_fake_bus_adapters_take_only_the_fake_bus():
+    class NotTheFake(FakeFeetechBus):
+        pass
+
+    with pytest.raises(TypeError):
+        SO101FakeBus(NotTheFake.so101())
+    with pytest.raises(TypeError):
+        SO101LeaderFakeBus(object())
