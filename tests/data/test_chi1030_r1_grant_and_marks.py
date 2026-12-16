@@ -107,9 +107,9 @@ def test_the_grant_and_the_export_run_one_list_of_checks(home, tmp_path, monkeyp
     world, (eid,) = captured(home)
     seen, real = [], R.copy_export_checks
 
-    def spy(ds, store, e, fmt):
+    def spy(ds, store, e, fmt, *read):  # ``read``: the call's one read of the stores (CHI-1008)
         seen.append(store)
-        return ("rights refused by the one list", None) if store in refuse else real(ds, store, e, fmt)
+        return ("rights refused by the one list", None) if store in refuse else real(ds, store, e, fmt, *read)
 
     refuse = {"index", "meta"}
 
@@ -164,7 +164,9 @@ def test_a_held_source_copy_reached_only_through_the_index_link_is_read():
         derived_from=src).model_dump_json()}]
     rev = SimpleNamespace(episode_ids=(der,))
     meta = SimpleNamespace(find=lambda cls: [rev] if cls is DatasetRevision else [], try_get=lambda cls, i: None)
-    ds = SimpleNamespace(meta=meta, index=SimpleNamespace(rows=lambda t: index_rows))
+    tables = {"episode": index_rows, "label": []}  # the index as ``RightsRead`` reads it: one snapshot
+    ds = SimpleNamespace(meta=meta, index=SimpleNamespace(rows=lambda t: tables[t],
+                                                          snapshot=lambda ts: {t: tables[t] for t in ts}))
     assert R.revision_copies(ds) == {der, src}
 
 

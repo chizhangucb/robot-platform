@@ -101,7 +101,7 @@ def test_a_restriction_on_another_format_or_another_use_leaves_lerobot(res):
 def test_an_odd_case_mark_is_still_a_mark(mark):
     e = _ep(restrictions=(mark,))
     assert R.marks_problem(e) is not None and R.export_rights_problem(e, "lerobot") == R.marks_problem(e)
-    assert exports_blocked(e) == (R.restriction_key(mark) == LICENSE_UNKNOWN)
+    assert exports_blocked(e) == R.is_restriction(mark, LICENSE_UNKNOWN)
 
 
 def test_the_normal_form_is_what_the_key_reads():
