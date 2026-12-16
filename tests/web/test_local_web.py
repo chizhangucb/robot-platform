@@ -220,6 +220,38 @@ def test_a_grant_that_fails_signs_nobody_in(local, monkeypatch):
     assert WS not in _person_roles(local.plat, "chi@example.com")
 
 
+def test_an_address_another_sign_in_claimed_is_refused_not_granted_to_that_sign_in(local):
+    """Found by the self-check's Grok pass: the address resolved to another login's member, which got Admin, while
+    the console sign-in got nothing and still went through."""
+    from rplat.schema import Member
+    from rplat.slots import Identity
+
+    access = local.app.state.access
+    owner = next(m for m in local.plat.meta.find(Member) if (m.login_subject or "").startswith("local:"))
+    with local.login.owner_token(owner.login_subject) as tok:
+        access.add_member(tok, WS, email="chi@example.com", roles=["engineer"])
+    other = Identity(subject="user:chi@example.com", kind="person", email="chi@example.com")
+    assert WS in access._memberships(other, fresh=True)  # another login claimed the address
+    before = _roles_by_subject(local.plat, "user:chi@example.com")
+    c = local.browser()
+    r = local.sign_in(c, "chi@example.com")
+    assert r.status_code == 401 and "set-cookie" not in r.headers
+    assert "already a member of the local workspace through another sign-in" in r.text
+    assert _roles_by_subject(local.plat, "user:chi@example.com") == before == {WS: {"engineer"}}
+    assert WS not in _person_roles(local.plat, "chi@example.com")
+    assert c.get("/web", headers=HTML).status_code == 401
+
+
+def _roles_by_subject(plat, subject):
+    from rplat.schema import Member, Role
+
+    out: dict[str, set] = {}
+    for m in plat.meta.find(Member):
+        if m.login_subject == subject:
+            out.setdefault(m.workspace_id, set()).update(r.name for r in plat.meta.find(Role) if r.member_id == m.id)
+    return out
+
+
 def test_simulated_stations_need_the_sim_name_a_snapshot_and_fake_arms(local, monkeypatch):
     from rplat import slots
     from rplat.api.local_web import simulated_stations
@@ -301,6 +333,28 @@ def test_a_request_naming_another_host_is_refused(local, host):
     r = c.post("/web/login", data={"email": "x@example.com"}, headers={**HTML, "host": host, "origin": f"http://{host}"})
     assert r.status_code == 403 and "Host" in r.json()["detail"]
     assert local.lines == []
+
+
+def test_on_port_80_a_browser_leaves_the_port_out_and_is_still_this_server(seeded_home, tmp_path, monkeypatch):
+    """Found by the self-check's Grok pass: on port 80 a browser sends ``Host: 127.0.0.1``, which was refused."""
+    from rplat.api.local_web import allowed_hosts, build_app
+
+    assert allowed_hosts("127.0.0.1", 80) == {"127.0.0.1:80", "localhost:80", "127.0.0.1", "localhost"}
+    assert allowed_hosts("127.0.0.1", 8765) == {"127.0.0.1:8765", "localhost:8765"}
+    assert allowed_hosts("::1", 8765) == {"[::1]:8765", "localhost:8765"}
+    home = tmp_path / "home"
+    shutil.copytree(seeded_home, home)
+    monkeypatch.setenv("RPLAT_HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    lines: list[str] = []
+    app = build_app(home, port=80, say=lines.append)
+    from fastapi.testclient import TestClient
+
+    c = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
+    r = c.post("/web/login", data={"email": "x@example.com"}, headers={**HTML, "origin": "http://127.0.0.1"})
+    assert r.status_code == 200 and len(lines) == 1
+    r = c.post("/web/login", data={"email": "x@example.com"}, headers={**HTML, "host": "evil.example"})
+    assert r.status_code == 403
 
 
 def test_localhost_by_name_is_this_server_too(local):

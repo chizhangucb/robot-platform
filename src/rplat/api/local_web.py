@@ -64,9 +64,10 @@ def url_of(host: str, port: int) -> str:
 
 
 def allowed_hosts(host: str, port: int) -> frozenset[str]:
-    """The ``Host`` headers this server answers: its own loopback address and port, by number or as localhost."""
+    """The ``Host`` headers this server answers: its own loopback address and port, by number or as localhost. On
+    port 80 a browser leaves the port out, so the bare names count too."""
     names = {f"[{host}]" if ":" in host else host, "localhost"}
-    return frozenset(f"{n}:{port}" for n in names)
+    return frozenset({f"{n}:{port}" for n in names} | (names if port == 80 else set()))
 
 
 def _loopback_peer(scope: dict) -> bool:
@@ -130,10 +131,14 @@ def simulated_stations(meta: Any) -> tuple[str, ...]:
 def first_sign_in(access: Any, login: Any, owner_subject: str, meta: Any) -> Callable[[Any], None]:
     """The console login's ``on_sign_in``: a person who is not yet a live member of the local workspace is added
     there by the local owner (Admin, Engineer, Operator on its simulated stations). Raises on any failure, which
-    refuses the sign-in."""
+    refuses the sign-in.
+
+    An address that another sign-in already claimed there (a member bound to another login subject, found the way
+    ``Access.add_member`` finds a person) is refused by name: adding it would grant that other login, not this one."""
     import threading
 
     from rplat.api.auth import NotFound
+    from rplat.store.scope import scoped
 
     once = threading.Lock()  # the check and the add are one step: two first sign-ins at once add one member
 
@@ -144,8 +149,14 @@ def first_sign_in(access: Any, login: Any, owner_subject: str, meta: Any) -> Cal
                 return  # a member already: a first sign-in grants, a later one leaves their roles as they are
             except NotFound:
                 pass
+            email = session.identity.email
+            other = access._find_person(scoped(meta, LOCAL_WORKSPACE_ID), email)  # the person add_member would grant
+            if other:
+                raise PermissionError(f"{email} is already a member of the local workspace through another sign-in "
+                                      f"({other[0].login_subject}); rplat web will not grant that sign-in from here. "
+                                      "Sign in with another address")
             with login.owner_token(owner_subject) as tok:
-                access.add_member(tok, LOCAL_WORKSPACE_ID, email=session.identity.email, roles=FIRST_SIGN_IN_ROLES,
+                access.add_member(tok, LOCAL_WORKSPACE_ID, email=email, roles=FIRST_SIGN_IN_ROLES,
                                   station_ids=simulated_stations(meta))
     return grant
 
