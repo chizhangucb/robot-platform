@@ -1410,7 +1410,7 @@ def restore_labels(index: Any, path: Any, built: Any) -> list[str]:
     ``failure``; nothing else, and nothing for an episode with no evidence), and for a teleop session (its
     ``teleop_load`` names the adapter ``teleop_<device>``) the ``teleop:<device>`` label. Tags given to the command
     (``--label``) are not in the file and are not rebuilt. An outcome already decided for an episode, or the same
-    label, is never added again. Each write is ``Index.label_committed`` (checked and written in one locked step).
+    label, is never added again. The check and every write run under the index lock (``Index.locked``).
     Returns one line per label refused."""
     from rplat.data.index import LabelRefused
     from rplat.data.session import SessionReader
@@ -1419,24 +1419,25 @@ def restore_labels(index: Any, path: Any, built: Any) -> list[str]:
     ends = {e["episode_id"]: e["data"] for e in evs if e["type"] == "episode_end" and e["episode_id"]}
     adapter = next((e["data"].get("adapter") for e in evs if e["type"] == "teleop_load"), None)
     device = adapter[len("teleop_"):] if isinstance(adapter, str) and adapter.startswith("teleop_") else ""
-    rows = index.rows("label")
     out: list[str] = []
-    for ep in built.episodes:
-        if ep.end_reason != "finished":
-            continue
-        mine = [(r["key"], r["value"]) for r in rows if r["episode_id"] == ep.id]
-        want: list[tuple[str, str]] = []
-        evidence = (ends.get(ep.id) or {}).get("outcome_evidence")
-        outcome = evidence.get("outcome") if isinstance(evidence, dict) else None
-        if outcome in ("success", "failure") and not any(k == "outcome" for k, _ in mine):
-            want.append(("outcome", outcome))
-        if device and ("label", f"teleop:{device}") not in mine:
-            want.append(("label", f"teleop:{device}"))
-        for key, value in want:
-            try:
-                index.label_committed(ep.id, key, value)
-            except (LabelRefused, KeyError) as e:
-                out.append(f"episode {ep.id}: {key}={value} not restored: {e}")
+    with index.locked():  # the check and the writes as one: a label a person or another catch-up adds waits
+        rows = index.rows("label")
+        for ep in built.episodes:
+            if ep.end_reason != "finished":
+                continue
+            mine = [(r["key"], r["value"]) for r in rows if r["episode_id"] == ep.id]
+            want: list[tuple[str, str]] = []
+            evidence = (ends.get(ep.id) or {}).get("outcome_evidence")
+            outcome = evidence.get("outcome") if isinstance(evidence, dict) else None
+            if outcome in ("success", "failure") and not any(k == "outcome" for k, _ in mine):
+                want.append(("outcome", outcome))
+            if device and ("label", f"teleop:{device}") not in mine:
+                want.append(("label", f"teleop:{device}"))
+            for key, value in want:
+                try:
+                    index.label_committed(ep.id, key, value)
+                except (LabelRefused, KeyError) as e:
+                    out.append(f"episode {ep.id}: {key}={value} not restored: {e}")
     return out
 
 

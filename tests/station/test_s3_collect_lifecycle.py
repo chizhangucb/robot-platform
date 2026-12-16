@@ -352,6 +352,43 @@ def test_catch_up_never_adds_a_label_twice_nor_overrides_a_decided_outcome(tmp_p
     assert idx.rows("label") == before and idx.episode(ep.id).outcome == other
 
 
+def test_a_person_s_outcome_set_during_a_catch_up_is_never_overridden(tmp_path, monkeypatch):
+    """Self-check (check then act): a person sets the outcome right after the catch-up read the labels. The catch-up
+    holds the index lock from its read to its last write, so the person's write lands after it, and wins."""
+    p = Platform.ephemeral(tmp_path / "home")
+    real_ingest = Index.ingest
+
+    def ingest(self, *a, **kw):
+        sigint("Index.ingest")
+        return real_ingest(self, *a, **kw)
+
+    monkeypatch.setattr(Index, "ingest", ingest)
+    first = interrupted_collect(p, episode_s=3.0, seed=3)
+    monkeypatch.undo()
+    built = L.index_session(p, first.path)
+    (ep,) = built.episodes
+    evidence = next(e for e in SessionReader(first.path).events()
+                    if e["type"] == "episode_end")["data"]["outcome_evidence"]["outcome"]
+    person = "failure" if evidence == "success" else "success"
+    idx = Index(p.home / "index")
+    real_rows = Index.rows
+    done = threading.Event()
+
+    def rows(self, table, *a, **kw):
+        got = real_rows(self, table, *a, **kw)
+        if table == "label" and self is idx and not done.is_set():
+            t = threading.Thread(target=lambda: (Index(p.home / "index").set_outcome(ep.id, person), done.set()))
+            t.start()
+            done.wait(0.5)  # without the lock the person's write lands here, between the read and the write
+        return got
+
+    monkeypatch.setattr(Index, "rows", rows)
+    assert L.restore_labels(idx, first.path, built) == []
+    assert done.wait(10)
+    monkeypatch.undo()
+    assert Index(p.home / "index").episode(ep.id).outcome == person
+
+
 # ---------------------------------------------------------------- CHI-992: a failed setup reports every cleanup failure
 
 
