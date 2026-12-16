@@ -1,6 +1,6 @@
 """Lesson: an OS index moves when a cable is replugged, so two cameras can trade places and every frame still looks
 like a camera. Bind by unique id and check the picture against a reference."""
-from conftest import SWAP
+from _helpers.station_world import SWAP
 
 from rplat.station.discovery import SimWiring
 

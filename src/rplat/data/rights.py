@@ -516,10 +516,52 @@ def copy_problem(ds: Any, root_id: str, lic: str, read: RightsRead | None = None
     return None
 
 
+#: the fix a refusal of a revision's stale copy names; a refusal holding it needs no "decide the licence" after it
+REVISE_FIX = "run rplat data revise again with the episode"
+
+
 #: What clears a refusal of a copy outside the index: deciding again does not rewrite it, a revise does.
 _STALE_COPY = ("; this copy is the one the latest rplat data revise holding the episode wrote, and a licence decision "
-               "does not rewrite it: once a workspace admin has decided the licence (rplat data license), run rplat "
-               "data revise again with the episode")
+               f"does not rewrite it: once a workspace admin has decided the licence (rplat data license), {REVISE_FIX}")
+
+
+def _latest_decision(read: RightsRead, root_id: str) -> str | None:
+    """The licence of the latest recorded decision for captured episode ``root_id``, or None when none is recorded
+    or the latest ones disagree: the index copy's licence row when its record stands, else the latest
+    ``license_decided`` records, all naming one licence."""
+    ep = read.index_episode(root_id) or read.meta_episode(root_id)
+    if ep is None or read.ds.meta is None:
+        return None
+    row = read.license_row(root_id)
+    if row is not None and isinstance(row.get("value"), str) and read.row_is_decision(ep.workspace_id, row):
+        return row["value"].strip()
+    found = read.decisions(ep.workspace_id, root_id)
+    if not found:
+        return None
+    latest = max(t for t, _ in found)
+    values = {v for t, v in found if t == latest}
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def _stale(read: RightsRead, e: Episode, store: str, why: str, root: str | None = None) -> str:
+    """The refusal of a copy outside the index, ``why``, unless a licence decision is recorded for the captured
+    episode that this copy does not carry: then it says the copy was written before that decision and names the
+    fix (``rplat data revise``), never that nobody decided (CHI-1011)."""
+    try:
+        root = root or read.root_of(e.id)
+    except (KeyError, ValueError):
+        return why
+    decided = _latest_decision(read, root)
+    if decided is None or decided == (e.rights.license or "").strip():
+        return why
+    from rplat.data.index import LICENSE_CONFLICT, LICENSE_UNKNOWN
+
+    marks = [m for m in (LICENSE_UNKNOWN, LICENSE_CONFLICT) if has_restriction(e, m)] or [
+        f"restriction {r!r} rplat cannot read" for r in e.rights.restrictions if _maybe_mark(r)]
+    return (f"rights are unknown ({', '.join([*marks, f'license {e.rights.license!r}'])}) on the {store} store copy "
+            f"of episode {e.id}: the rplat data revise holding it wrote it before the licence decision {decided!r} "
+            f"recorded for captured episode {root}; a licence decision does not rewrite a revision's copy: "
+            f"{REVISE_FIX}")
 
 
 def version_problem(ds: Any, store: str, e: Episode, read: RightsRead | None = None) -> str | None:
@@ -540,17 +582,20 @@ def version_problem(ds: Any, store: str, e: Episode, read: RightsRead | None = N
     marked = marks_problem(e)
     lic = e.rights.license
     if lic is None:
-        return f"{marked}{_STALE_COPY}" if marked else None
+        return _stale(read, e, store, f"{marked}{_STALE_COPY}") if marked else None
     try:
         root = read.root_of(e.id)
     except (KeyError, ValueError) as err:
         return f"rights are unknown (licence {lic!r} copied in the {store} store: {err.args[0] if err.args else err})"
     if marked:
-        return None if _record_names(read, root, lic) else f"{marked}{_STALE_COPY}"
+        return None if _record_names(read, root, lic) else _stale(read, e, store, f"{marked}{_STALE_COPY}", root)
     why = copy_problem(ds, root, lic, read)
     if why:
+        decided = None if "latest recorded licence decision" in why else _latest_decision(read, root)
+        later = (f"; the latest licence decision recorded for captured episode {root} is {decided!r}, which this copy "
+                 "does not carry" if decided is not None and decided != lic else "")  # CHI-1011: name it
         return (f"rights are unknown (licence {lic!r} copied in the {store} store has no decision behind it: {why}; "
-                f"a copied licence is never a decision by itself){_STALE_COPY}")
+                f"a copied licence is never a decision by itself{later}){_STALE_COPY}")
     return None
 
 

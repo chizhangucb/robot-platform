@@ -38,6 +38,9 @@ class SimSensors(Sensors):
     a camera serial."""
 
     CAPABILITIES = frozenset({"reference_image"})
+    #: it reads a simulation and nothing real (it needs a sim6 cell), as the sim arms it reads say of themselves.
+    #: System 0 counts it when it decides whether every device on a station is a fake (``System0.rig_fake``)
+    FAKE = True
     REQUIRES = ("pkg:mujoco", "pkg:PIL")
     BLOCKS = "simulated station cameras"
 

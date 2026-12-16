@@ -1,6 +1,6 @@
 """Devices are bound by unique id; a fake robot is refused unless fakes are allowed."""
 import pytest
-from conftest import SWAP
+from _helpers.station_world import SWAP
 
 from rplat.config import ConfigError
 from rplat.station.discovery import Found, SimStation, SimWiring, check_identity, load_wiring, require_allowed

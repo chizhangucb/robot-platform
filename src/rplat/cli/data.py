@@ -286,13 +286,22 @@ def _decision_target(targets: list[str], index: Path | None):
     """``(index, meta, episodes, member id or None)`` for ``rplat data license`` and ``allow-export``. The member is the signed-in one's in
     the episodes' workspace; None with no login state at all, so ``add_label`` lets the system pick the local owner
     (or refuses). Login state that cannot be used is refused, never read as signed out."""
-    from rplat.api.local_owner import SIGNED_IN, login_state, upgrade_older_licence_rows
-    from rplat.data.index import Index
+    from rplat.api.local_owner import SIGNED_IN, home_problem, login_state, upgrade_older_licence_rows
+    from rplat.config import Config
+    from rplat.data.index import Index, IndexCorrupt
     from rplat.platform import Platform
 
-    platform = Platform()
+    cfg = Config.load()
+    why = home_problem(cfg.home, index)  # before any store is opened: named, never a sqlite traceback (CHI-1011)
+    if why:
+        raise _Refused(f"home {cfg.home} cannot be used: {why}; fix its permissions, nothing was recorded")
+    platform = Platform(cfg)
     idx = Index(index or platform.home / "index")
-    upgrade_older_licence_rows(idx, platform.meta)
+    try:
+        upgrade_older_licence_rows(idx, platform.meta)
+        idx.episodes()  # an index this build cannot read (another format, CHI-993) is refused here, by name
+    except IndexCorrupt as e:
+        raise _Refused(f"{e}; nothing was recorded") from None
     eps = []
     for target in dict.fromkeys(targets):  # every target is found before anything is recorded
         if target.startswith("ses_"):
@@ -339,8 +348,8 @@ def _signed_in_member(spaces: list[str], how: str, meta) -> str:
     except AuthError:
         raise _Refused("your sign-in is not valid any more: run `rplat login`") from None
     except (NotFound, Forbidden):
-        raise _Refused(f"you are not a member of workspace {spaces[0]}: only its Admin decides a licence "
-                       "there") from None
+        raise _Refused(f"you are not a member of workspace {spaces[0]}: only a member there holding rights:decide "
+                       "(an Admin) decides a licence there") from None
 
 
 # ---------------------------------------------------------------- dataset revisions (A03)
@@ -381,7 +390,7 @@ def _register_datasets(grp: typer.Typer) -> None:
         try:
             rc = RevisionRecipe.load(recipe)
         except (ValueError, OSError) as e:
-            typer.echo(f"recipe {recipe}: {e}", err=True)
+            typer.echo(str(e), err=True)
             raise typer.Exit(2) from None
         ds = _datasets(index, raw_dir)
         try:
