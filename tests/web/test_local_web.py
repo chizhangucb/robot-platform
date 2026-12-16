@@ -902,3 +902,66 @@ def test_the_sign_in_pages_say_the_code_is_in_the_terminal_and_a_mailing_login_s
     assert "We email you a sign-in code" in page and "terminal" not in page
     r = other.post("/web/login", data={"email": "x@example.com"}, headers={**HTML, "origin": KIT_ORIGIN})
     assert "Check your email" in r.text and "terminal" not in r.text
+
+
+def _real_arm_on(meta, station_id):
+    """Make ``station_id``'s current snapshot one whose arms are on ``real_arm`` (a robot adapter that is not a
+    fake), as a new snapshot written outside the membership log."""
+    from rplat.schema import Station, StationSnapshot
+
+    cur = meta.get(Station, station_id)
+    old = meta.get(StationSnapshot, cur.current_snapshot_id)
+    nxt = meta.put(StationSnapshot(workspace_id=WS, station_id=station_id, version=old.version + 1,
+                                   devices=tuple(d.model_copy(update={"adapter": "real_arm"}) if d.kind == "arm"
+                                                 else d for d in old.devices)))
+    meta.update(Station, station_id, current_snapshot_id=nxt.id)
+
+
+def test_a_station_made_real_while_the_grant_runs_is_not_granted(local, monkeypatch):
+    """Grok, round 2 (K2), probe_real_station_during_grant: sim6 had a fake arm when the grant read it, and a real
+    one by the time the grant committed (a snapshot is written outside the membership log). Admin and Operator
+    kept sim6, and a start token on it was issued."""
+    import rplat.api.local_web as lw
+    from rplat import slots
+    from rplat.api.auth import Forbidden, NotFound
+
+    real_adapters, real_sim, flipped = slots.adapters, lw.simulated_stations, []
+
+    class RealArm:  # a registered robot adapter that does not state FAKE: it moves a real arm
+        pass
+
+    monkeypatch.setattr(slots, "adapters", lambda slot: {**real_adapters(slot),
+                                                         **({"real_arm": RealArm} if slot == "robot" else {})})
+
+    def between(meta):  # after the grant has read sim6 as simulated, before it commits
+        ids = real_sim(meta)
+        if ids and not flipped:
+            flipped.append(ids[0])
+            _real_arm_on(meta, ids[0])
+        return ids
+
+    monkeypatch.setattr(lw, "simulated_stations", between)
+    c = local.browser()
+    assert local.sign_in(c, "chi@example.com").status_code == 303
+    (sim6,) = flipped
+    assert real_sim(local.plat.meta) == ()  # sim6 is not simulated now
+    names, stations = _person_roles(local.plat, "chi@example.com")[WS]
+    assert names == {"admin", "engineer", "operator"}
+    assert all(sim6 not in s for s in stations.values()), stations
+    with pytest.raises((Forbidden, NotFound)):  # no start on it
+        local.app.state.access.issue_start_token(c.cookies.get("rplat_session"), WS, sim6, method="station_button")
+    assert any(f"stations {sim6} changed during the grant" in x for x in local.lines), local.lines
+    assert "can assign them" in c.get("/web", headers=HTML).text
+
+
+def test_a_station_left_alone_while_the_grant_runs_is_granted(local):
+    import rplat.api.local_web as lw
+
+    (sim6,) = lw.simulated_stations(local.plat.meta)
+    c = local.browser()
+    assert local.sign_in(c, "chi@example.com").status_code == 303
+    names, stations = _person_roles(local.plat, "chi@example.com")[WS]
+    assert stations["admin"] == stations["operator"] == {sim6}
+    assert local.app.state.access.issue_start_token(c.cookies.get("rplat_session"), WS, sim6,
+                                                    method="station_button").id
+    assert not any("changed during the grant" in x for x in local.lines)

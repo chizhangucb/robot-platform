@@ -25,6 +25,9 @@ most once per home and address, ever, and only to the member it creates:
   record, at an id derived from the address). So after a removal or a role change a later sign-in grants nothing.
 - A refused grant still signs the person in, with whatever they already hold (often nothing there), and says why
   in the terminal and on the workspaces page. Any other failure refuses the sign-in.
+- A station whose snapshot changed while the grant ran (its row version moved between the read and the commit)
+  is taken off the new roles again before the sign-in finishes, so the grant never leaves a role on a station
+  that was not simulated when it committed.
 
 Refused by name, before anything is served: a home that does not exist, or one that is not a plain local home
 (``local_owner.plain_local_home``: no sync, its own sqlite store, a config that describes it). The grant gives Admin,
@@ -172,18 +175,34 @@ def _added_as(store: Any, event: Any) -> str | None:
     return _email_key(m.display_name) if m is not None and m.kind == "person" and m.display_name else None
 
 
-def grant_once(access: Any, owner_token: str, email: str, meta: Any) -> str:
+def _station_versions(meta: Any) -> dict[str, int]:
+    """The row version of every station in the local workspace. Snapshots are write-once, so a station's current
+    snapshot changes only by an update of its row: the same version, the same current snapshot."""
+    from rplat.schema import Station
+
+    return {s.id: meta.get_versioned(Station, s.id)[1] for s in meta.find(Station)
+            if s.workspace_id == LOCAL_WORKSPACE_ID}
+
+
+def grant_once(access: Any, owner_token: str, email: str, meta: Any) -> tuple[str, tuple[str, ...]]:
     """Make the member ``console:<email>`` in the local workspace with Admin, Engineer and Operator, as the local
-    owner (``owner_token``), and record that it was granted; the new member's id. One change through the
-    workspace's membership log: the checks below are read at the version it commits at, and it commits only if no
-    other change took that version (else it runs again on what that change left). ``GrantRefused`` when the address
-    already has a member there, was ever bound or invited there, or was granted before."""
+    owner (``owner_token``), and record that it was granted; the new member's id and the stations withdrawn again
+    (below). One change through the workspace's membership log: the checks below are read at the version it
+    commits at, and it commits only if no other change took that version (else it runs again on what that change
+    left). ``GrantRefused`` when the address already has a member there, was ever bound or invited there, or was
+    granted before.
+
+    Stations are not part of that compare-and-set (a new snapshot is written outside the log), so their row
+    versions are read before ``simulated_stations`` and again once the grant has committed. A station whose row
+    moved in between may have stopped being simulated by the commit: it is taken off the new roles by a second
+    change before this returns (so before the sign-in hands out a token), and comes back in the second value."""
     from rplat.api.auth import ADMIN, STATION_ROLES, _email_key
     from rplat.adapters.login._console import SUBJECT_PREFIX
     from rplat.schema import Event, Member, Role
 
     subject, key, gid = f"{SUBJECT_PREFIX}{email}", _email_key(email), grant_record_id(email)
     roles = FIRST_SIGN_IN_ROLES
+    read: dict[str, Any] = {}  # the last run's station versions and stations: the run that committed
 
     def run(plan: Any, store: Any) -> Callable[[int], Any]:
         p = access._admin(owner_token, LOCAL_WORKSPACE_ID, "member:write")
@@ -209,7 +228,8 @@ def grant_once(access: Any, owner_token: str, email: str, meta: Any) -> str:
         if any(_added_as(store, e) == key for e in store.find(Event, type="member_added")):
             raise GrantRefused(f"{email} was invited to the local workspace before (removed since), so rplat web "
                                "grants it nothing; an Admin there decides its roles")
-        stations = simulated_stations(meta)
+        read["versions"] = _station_versions(meta)  # before the snapshots are read
+        stations = read["stations"] = simulated_stations(meta)
         m = plan.create(Member(workspace_id=LOCAL_WORKSPACE_ID, kind="person", display_name=email,
                                login_subject=subject))
         for role in roles:
@@ -224,9 +244,31 @@ def grant_once(access: Any, owner_token: str, email: str, meta: Any) -> str:
         return lambda v: m.id
 
     try:
-        return access._change(LOCAL_WORKSPACE_ID, GRANT_EVENT, run)
+        mid = access._change(LOCAL_WORKSPACE_ID, GRANT_EVENT, run)
+        now = _station_versions(meta)
+        moved = tuple(s for s in read["stations"] if now.get(s) != read["versions"].get(s))
+        if moved:
+            _withdraw_stations(access, mid, moved)
+        return mid, moved
     finally:
         access.invalidate()
+
+
+def _withdraw_stations(access: Any, member_id: str, station_ids: tuple[str, ...]) -> None:
+    """Take ``station_ids`` off every role of ``member_id`` in the local workspace, as one change of membership.
+    Taking stations away grants nothing, so it needs no further check."""
+    from rplat.schema import Role
+
+    def run(plan: Any, store: Any) -> Callable[[int], Any]:
+        for r in store.find(Role):
+            if r.member_id == member_id and set(r.station_ids) & set(station_ids):
+                cur, ver = store.get_versioned(Role, r.id)
+                plan.set(cur, ver, station_ids=tuple(s for s in cur.station_ids if s not in station_ids))
+        plan.event("console_grant_stations_withdrawn", member_id=member_id, station_ids=list(station_ids),
+                   why="the station changed while rplat web granted it")
+        return lambda v: None
+
+    access._change(LOCAL_WORKSPACE_ID, "console_grant_stations_withdrawn", run)
 
 
 def first_sign_in(access: Any, login: Any, owner_subject: str, meta: Any,
@@ -239,7 +281,7 @@ def first_sign_in(access: Any, login: Any, owner_subject: str, meta: Any,
         email, subject = session.identity.email, session.identity.subject
         try:
             with login.owner_token(owner_subject) as tok:
-                grant_once(access, tok, email, meta)
+                _, moved = grant_once(access, tok, email, meta)
         except GrantRefused as e:
             if not e.quiet:
                 login.notes[subject] = f"rplat web granted this address no roles in the local workspace: {e}."
@@ -247,6 +289,10 @@ def first_sign_in(access: Any, login: Any, owner_subject: str, meta: Any,
             return
         login.notes.pop(subject, None)
         say(f"{email} signed in for the first time: Admin, Engineer and Operator of the local workspace")
+        if moved:
+            login.notes[subject] = (f"Stations {', '.join(moved)} changed while rplat web granted them, so they were "
+                                    "not given; an Admin of the local workspace can assign them.")
+            say(f"stations {', '.join(moved)} changed during the grant to {email}, so they were not given")
     return grant
 
 
