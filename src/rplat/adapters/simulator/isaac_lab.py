@@ -47,7 +47,6 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from rplat.adapters.robot.sim6 import Sim6Arm, Sim6Fault
-from rplat.safety.system0 import SafetyError
 from rplat.slots import Observation, Robot, Simulator, register
 
 ENV = "RPLAT_ISAAC_SERVER"
@@ -57,22 +56,47 @@ LIMIT_TOL = 1e-6  # radians: the server's joint limits must be the station's
 SCENE_KEYS = frozenset({"robot", "arm", "control_hz"})
 
 
-class IsaacServerError(RuntimeError):
-    """The Isaac server refused, or said something the wire does not allow. The message names why."""
+ERRORS = ("IsaacServerError", "IsaacCellFault", "IsaacLinkLost", "IsaacUnavailable")
 
 
-class IsaacCellFault(IsaacServerError, SafetyError):
-    """While the arm was in use, the server refused a step or reset, or sent a state the station cannot account for
-    (off by a tick, held, breaking the wire). Raised from a motor write, it is what System 0 held on (latch set,
-    nothing more sent), so it is a ``SafetyError``: a run stops on it as on any safety stop, the reason named."""
+@functools.lru_cache(maxsize=None)
+def _errors() -> Any:
+    """The four errors, made on first use: ``IsaacCellFault`` is a ``SafetyError``, and ``rplat.safety`` is too slow to
+    import during adapter discovery (its budget is 200 ms). Import them by name from this module as usual.
+
+    - ``IsaacServerError``: the Isaac server refused, or said something the wire does not allow.
+    - ``IsaacCellFault`` (a ``SafetyError``): while the arm was in use, the server refused a step or reset, or sent a
+      state the station cannot account for (off by a tick, held, breaking the wire). Raised from a motor write, it is
+      what System 0 held on, so a run stops on it as on any safety stop, the reason named.
+    - ``IsaacLinkLost`` (an ``IsaacCellFault``): the link failed (closed, timed out, broken). Lost for good.
+    - ``IsaacUnavailable`` (a ``ValueError``): no usable Isaac server at connect. Nothing moved.
+    """
+    import types
+
+    from rplat.safety.system0 import SafetyError
+
+    class IsaacServerError(RuntimeError):
+        """The Isaac server refused, or said something the wire does not allow. The message names why."""
+
+    class IsaacCellFault(IsaacServerError, SafetyError):
+        """While the arm was in use the server refused, or sent a state the station cannot account for."""
+
+    class IsaacLinkLost(IsaacCellFault):
+        """The link to the Isaac server failed (closed, timed out, broken). Lost for good: connect again to go on."""
+
+    class IsaacUnavailable(IsaacServerError, ValueError):
+        """No usable Isaac server at connect: unreachable, refused, or its cell is not this station's."""
+
+    made = {c.__name__: c for c in (IsaacServerError, IsaacCellFault, IsaacLinkLost, IsaacUnavailable)}
+    for c in made.values():
+        c.__module__, c.__qualname__ = __name__, c.__name__
+    return types.SimpleNamespace(**made)
 
 
-class IsaacLinkLost(IsaacCellFault):
-    """The link to the Isaac server failed (closed, timed out, broken). Lost for good: connect again to go on."""
-
-
-class IsaacUnavailable(IsaacServerError, ValueError):
-    """No usable Isaac server at connect: unreachable, refused, or its cell is not this station's. Nothing moved."""
+def __getattr__(name: str) -> Any:
+    if name in ERRORS:
+        return getattr(_errors(), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @functools.lru_cache(maxsize=4)
@@ -98,13 +122,13 @@ class _Link:
         try:
             self._sock = wire.connect(address, timeout_s)
         except wire.WireError as e:
-            raise IsaacLinkLost(str(e)) from None
+            raise _errors().IsaacLinkLost(str(e)) from None
 
     def request(self, op: str, timeout_s: float | None = None, **fields: Any) -> dict[str, Any]:
         w = self.wire
         with self._lock:
             if self.lost:
-                raise IsaacLinkLost(f"the link to the Isaac server at {self.address} is lost: {self.lost}")
+                raise _errors().IsaacLinkLost(f"the link to the Isaac server at {self.address} is lost: {self.lost}")
             self._seq += 1
             seq = self._seq
             try:
@@ -116,19 +140,19 @@ class _Link:
                                       f"{w.WIRE_VERSION}")
                 if reply.get("seq") is None and reply.get("ok") is False:  # refused before reading (busy)
                     self._lose(f"{op}: refused: {reply.get('error')}")
-                    raise IsaacServerError(f"the Isaac server refused {op}: {reply.get('error')}")
+                    raise _errors().IsaacServerError(f"the Isaac server refused {op}: {reply.get('error')}")
                 if reply.get("seq") != seq:
                     raise w.WireError(f"the reply to {op} answers request {reply.get('seq')!r}, not {seq}")
             except (w.WireError, ValueError) as e:
                 self._lose(f"{op}: {e}")
-                raise IsaacLinkLost(f"the link to the Isaac server at {self.address} is lost: {self.lost}") from None
+                raise _errors().IsaacLinkLost(f"the link to the Isaac server at {self.address} is lost: {self.lost}") from None
             except BaseException:  # Ctrl-C mid-request: the reply would be read by the next request; drop the link
                 if self.lost is None:
                     self._lose(f"{op}: interrupted mid-request")
                 raise
             if reply.get("ok") is not True:
                 err = reply.get("error")
-                raise IsaacServerError(f"the Isaac server refused {op}: "
+                raise _errors().IsaacServerError(f"the Isaac server refused {op}: "
                                        f"{err if isinstance(err, str) and err else 'no reason given'}")
             return reply
 
@@ -214,12 +238,12 @@ class IsaacCellArm(Sim6Arm):
             raise RuntimeError("robot is not connected")
         try:
             return self._link.request(op, **fields)
-        except IsaacCellFault as e:
+        except _errors().IsaacCellFault as e:
             self.fault = str(e)  # latched: observe and act refuse until the link is opened again
             raise
-        except IsaacServerError as e:
+        except _errors().IsaacServerError as e:
             self.fault = str(e)
-            raise IsaacCellFault(str(e)) from None
+            raise _errors().IsaacCellFault(str(e)) from None
 
     def connect(self) -> None:
         """Mark the arm connected; a link that was closed or lost is opened again first (hello, then the cell is
@@ -233,8 +257,8 @@ class IsaacCellArm(Sim6Arm):
         station's arm, then the cell reset to the mirror's scene. Any failure leaves no link open."""
         try:
             self._open_link()
-        except IsaacServerError as e:
-            raise IsaacUnavailable(str(e)) from None
+        except _errors().IsaacServerError as e:
+            raise _errors().IsaacUnavailable(str(e)) from None
 
     def _open_link(self) -> None:
         self._drop_link(say_bye=False)
@@ -250,7 +274,7 @@ class IsaacCellArm(Sim6Arm):
             try:
                 facts = wire.check_facts(reply.get("facts"))
             except wire.WireError as e:
-                raise IsaacServerError(f"the Isaac server's hello facts break the wire: {e}") from None
+                raise _errors().IsaacServerError(f"the Isaac server's hello facts break the wire: {e}") from None
             self._check_facts(facts, sha, digest)
         except BaseException:
             link.close(say_bye=False)
@@ -281,7 +305,7 @@ class IsaacCellArm(Sim6Arm):
         if abs(facts["control_hz"] - self.control_hz) > 1e-9:
             problems.append(f"the server runs {facts['control_hz']} Hz, the station {self.control_hz} Hz")
         if problems:
-            raise IsaacServerError("the Isaac server's cell is not this station's: " + "; ".join(problems))
+            raise _errors().IsaacServerError("the Isaac server's cell is not this station's: " + "; ".join(problems))
 
     def _drop_link(self, say_bye: bool) -> None:
         link, self._link = self._link, None
@@ -313,13 +337,13 @@ class IsaacCellArm(Sim6Arm):
             s = wire.check_state(raw, self._eq.dof)
         except wire.WireError as e:
             self.fault = f"the Isaac server's state breaks the wire: {e}"
-            raise IsaacCellFault(self.fault) from None
+            raise _errors().IsaacCellFault(self.fault) from None
         if s["tick"] != tick:
             self.fault = f"the Isaac server is at tick {s['tick']}, the station expected {tick}"
-            raise IsaacCellFault(self.fault)
+            raise _errors().IsaacCellFault(self.fault)
         if s["held"] is not None:
             self.fault = f"the Isaac server holds the arm: {s['held']}"
-            raise IsaacCellFault(self.fault)
+            raise _errors().IsaacCellFault(self.fault)
         d, m = self.data, self.model
         d.qpos[self._qadr] = s["joints"]
         d.qpos[self._ball_adr:self._ball_adr + 7] = s["ball"]
@@ -337,7 +361,7 @@ class IsaacCellArm(Sim6Arm):
 
     def _need_ready(self) -> None:
         if self._link is not None and self._link.lost is not None:
-            raise IsaacLinkLost(f"the link to the Isaac server at {self._address} is lost: {self._link.lost}")
+            raise _errors().IsaacLinkLost(f"the link to the Isaac server at {self._address} is lost: {self._link.lost}")
         super()._need_ready()
         if self._link is None or self._state is None:
             raise RuntimeError("robot is not connected")

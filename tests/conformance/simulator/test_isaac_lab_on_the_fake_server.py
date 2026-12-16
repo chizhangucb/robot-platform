@@ -113,3 +113,16 @@ def test_the_cameras_draw_the_cell_as_the_server_has_it():
             assert np.array_equal(r.render(local, cam, 80, 60), now)
             assert not np.array_equal(now, start[cam])
         remote.disconnect()
+
+
+def test_discovering_the_isaac_adapters_stays_light():
+    """Adapter discovery has a 200 ms budget (tests/conformance/test_registry.py): the Isaac adapters must not pull
+    in rplat.safety (CI measured 305 ms when its errors imported SafetyError at the top)."""
+    import subprocess
+    import sys
+
+    probe = ("import sys; from rplat import slots; slots.discover(); "
+             "import rplat.adapters.simulator.isaac_lab, rplat.adapters.simulator.fake_isaac; "
+             "print(sorted(m for m in sys.modules if m == 'rplat.safety' or m.startswith('rplat.safety.')))")
+    out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "[]", out.stdout
