@@ -382,3 +382,92 @@ def test_a_person_ends_a_settled_run_whose_runner_was_on_another_host(cli, monke
     assert cli("jobs", "list").stdout.rstrip().endswith("nothing")
     cli("jobs", "close", run_["run_id"], "--attempt", "1", "--amount", "0", "--reason", "again", "--member", MEM,
         code=2)
+
+
+# ---------------------------------------------------------------- Grok self-check findings
+
+
+def _orphan_claim(p, rid, *, attempt_entry: bool, est_amount: str = "1.00"):
+    """A paid run on gpu whose runner, on another host, left attempt 1 with no end; its estimate linked to it."""
+    import time
+
+    est = Ledger(p.meta, WS, policy()).admit(_estimate(est_amount), requested_by=MEM, run=(rid, 1))
+    jobs.append(p.meta, WS, rid, "run", target="gpu", adapter="fake_cloud", name="fit", command=["true"],
+                command_digest="d", max_seconds=60.0, max_attempts=1, mirror=False, paid=True, member_id=MEM)
+    jobs.append(p.meta, WS, rid, "claim", attempt=1, runner={"host": "other-host", "pid": 4242})
+    if attempt_entry:
+        jobs.append(p.meta, WS, rid, "attempt", attempt=1, job_id="fc-settled", estimate_id=est.id,
+                    max_cost_usd=est_amount, max_seconds=60.0, submitted_at=time.time(), started_at=time.time(),
+                    resumed_from={})
+    return est
+
+
+class _Listed:
+    def __init__(self, rs=()):
+        self.rs = list(rs)
+
+    def resources(self):
+        return list(self.rs)
+
+
+def test_a_hand_close_keeps_the_state_the_adapter_said(tmp_path):
+    """A runner on another host died after the adapter said succeeded: jobs close wrote the attempt and the run
+    failed, and a failed run resumes, so the job was paid for again."""
+    p, rid = home(tmp_path), "job_00000000000000c1"
+    _orphan_claim(p, rid, attempt_entry=True)
+    jobs.append(p.meta, WS, rid, "outcome", attempt=1, state="succeeded", detail="exit status 0", cost_usd=0.01,
+                unmirrored="", lost=None)
+    done = jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="1.00", reason="its host died",
+                              member_id=MEM, adapter=_Listed(), policy=policy())
+    assert done.attempt_end["state"] == "succeeded" and "had said it succeeded" in done.attempt_end["detail"]
+    assert done.run_end["state"] == "succeeded" and jobs.journal(p.meta, WS, rid).end["state"] == "succeeded"
+
+
+def test_settling_below_the_estimate_reads_its_person_again_in_the_step_that_writes(tmp_path):
+    """The person was read once, before the ledger write, and not pinned: a role removed in between still freed
+    money under the cap."""
+    from a11_kit import people
+
+    from rplat.schema import Role, derived_id
+
+    p = home(tmp_path)
+    ppl = people(p.meta, WS)
+    led = Ledger(p.meta, WS, policy())
+    est = led.admit(_estimate("2.00"), requested_by=MEM)
+    role = p.meta.get(Role, derived_id("role", ppl.alice_member, "engineer"))
+    led._before_commit = lambda: p.meta.put(role.model_copy(update={"name": "operator"}))
+    with pytest.raises(SpendRefused, match="no longer holds a role with train:run"):
+        led.settle(est.id, "0.50", reason="cost from the bill", member_id=MEM,
+                   approver=SignedInApprover(ppl.access, ppl.alice))
+    assert _outstanding(p) == Decimal("2.00")
+
+
+def test_a_close_below_the_estimate_asks_its_person_before_it_reads_the_provider(tmp_path):
+    """The provider was read, then the yes: a machine that started billing in between was missed and the estimate
+    settled at 0.00. The yes comes first now; a stand-in approver that is no member is refused at the write."""
+    import time
+
+    from rplat.adapters.compute._paid import Resource
+
+    p, rid = home(tmp_path), "job_00000000000000c2"
+    _orphan_claim(p, rid, attempt_entry=False, est_amount="2.00")
+    listed = _Listed()
+
+    class YesThenBill:
+        def person(self, meta, workspace_id):
+            if not listed.rs and not getattr(self, "billed", False):
+                self.billed = True
+                listed.rs.append(Resource(id="i-late", job_id=None, state="running", usd_per_hour=36.0, cost_usd=0.0,
+                                          started_at=time.time()))
+            return {"member_id": MEM, "subject": "alice", "roles": ["engineer"]}
+
+    yes = YesThenBill()
+    with pytest.raises(jobs.JobsRefused, match="i-late"):
+        jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="0.00", reason="nothing listed",
+                           member_id=MEM, approver=yes, adapter=listed, policy=policy())
+    assert _outstanding(p) == Decimal("2.00")
+    listed.rs.clear()
+    with pytest.raises(jobs.JobsRefused, match="settling below the estimate"):  # no signed-in person here
+        jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="0.00", reason="nothing listed",
+                           member_id=MEM, approver=yes, adapter=listed, policy=policy())
+    assert _outstanding(p) == Decimal("2.00")
