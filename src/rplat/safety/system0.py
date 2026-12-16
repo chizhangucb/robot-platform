@@ -279,6 +279,9 @@ class System0:
         self._armed = False
         self._trips_at_start = self.latch.trips
         self._held_trips = -1
+        #: a hold's record: the check that this stop is not recorded yet and the record, as one step. A hold that
+        #: could not take ``_lock`` records without it while the lock holder may record the same stop
+        self._record_lock = threading.Lock()
         self._prev = _frozen(np.zeros(self._shape))
         self._prev_ns = 0
         self.holds: list[dict[str, Any]] = []
@@ -467,8 +470,9 @@ class System0:
     def start(self, token: object = None) -> None:
         """Run the motion gate. On pass, spend the token, turn torque on and arm the watchdog.
 
-        A stop that lands at any point during start (set from another thread, a button, a hold that could not
-        take the lock) cancels it: start raises StopLatched and nothing is armed. Anything failing after the token
+        A stop that lands at any point during start (set from another thread, a button, a hold, which never waits
+        for the lock) cancels it: start raises StopLatched and nothing is armed; one before the torque write
+        writes nothing. Anything failing after the token
         is spent (a bus error, an event listener) holds and re-raises.
         """
         with self._lock:
@@ -482,6 +486,8 @@ class System0:
                 real, why = self._devices_now()  # again, right before the first write: the gate's checks ran code
                 if why or (real and token is None):
                     raise GateRefused(why or ["a real device needs a start token from a person at the station"])
+                if self.latch.trips != trips:  # a stop since the gate (a hold no longer waits for this lock)
+                    raise StopLatched(f"stop during start: {self.latch.last_reason}; nothing written")
                 if self.robot.has("torque_control"):
                     self.robot.set_torque(True)
                 q, problems = self._read_pose()  # again, after torque on: the arm may have settled
@@ -545,8 +551,9 @@ class System0:
         Then the lock, to end the start, even if a listener raised (an interrupt while the event is written); if the
         lock stays busy (a write or a start stuck in bus I/O, or commands still coming), the watchdog is stopped
         lock free and the lock holder ends the start itself when it next checks the latch."""
-        tell = self.latch._trip(reason, "system0")
-        try:
+        tell = None
+        try:  # an interrupt as the latch is set (it sets its flag first) still ends the start below
+            tell = self.latch._trip(reason, "system0")
             if tell is not None:
                 tell()
         finally:
@@ -563,8 +570,9 @@ class System0:
     def _hold(self, reason: str) -> None:
         """``hold`` for a caller that holds the lock: the latch, the listeners, then the end of the start, which
         runs even if a listener raised (an interrupt while the event is written), so the start never stays armed."""
-        tell = self.latch._trip(reason, "system0")
+        tell = None
         try:
+            tell = self.latch._trip(reason, "system0")
             if tell is not None:
                 tell()
         finally:
@@ -582,13 +590,14 @@ class System0:
             self._record_hold(reason)
 
     def _record_hold(self, reason: str) -> None:
-        trips = self.latch.trips
-        if trips == self._held_trips:
-            return  # this stop is recorded already
-        self._held_trips = trips
-        now = self._clock_ns()
-        self.holds.append({"reason": reason, "t_ns": now, "last_command_ns": self._prev_ns,
-                           "silence_s": (now - self._prev_ns) / 1e9, "torque": "on"})
+        with self._record_lock:
+            trips = self.latch.trips
+            if trips == self._held_trips:
+                return  # this stop is recorded already
+            self._held_trips = trips
+            now = self._clock_ns()
+            self.holds.append({"reason": reason, "t_ns": now, "last_command_ns": self._prev_ns,
+                               "silence_s": (now - self._prev_ns) / 1e9, "torque": "on"})
 
     def _watchdog_trip(self, silence_s: float) -> None:
         if math.isnan(silence_s):
@@ -636,6 +645,19 @@ class System0:
             silence = now - self._watchdog.last_ns
             self._hold(f"watchdog: no command for {silence / 1e9:.3f} s (limit {self.limits.watchdog_s} s)")
             raise StopLatched(self.latch.reason)
+
+    def _final_gate(self) -> None:
+        """The latch, read again as the last step before a scene reset or a line write (the arm's write has its own,
+        ``command``): a hold sets the latch without waiting for the lock, so a stop since ``_write_gate`` refuses
+        here and nothing is written. Caller holds the lock."""
+        if self.latch.trips != self._trips_at_start:
+            self._refuse()
+
+    def _end_if_stopped(self) -> None:
+        """After a write: a latch set while it ran ends the start now, as ``command`` does, so a hold that could not
+        take the lock never leaves System 0 armed behind a call that returned. Caller holds the lock."""
+        if self._armed and self.latch.trips != self._trips_at_start:
+            self._end_start(self.latch.last_reason)
 
     def _as_target(self, target: Any) -> np.ndarray:
         try:
@@ -780,6 +802,7 @@ class System0:
             raise SafetyError("a real arm is not reset by teleport; move it with commands or by hand")
         with self._lock:
             self._write_gate(self._clock_ns())
+            self._final_gate()
             try:
                 self.robot.reset_scene(initial_condition)
                 q, problems = self._read_pose()
@@ -790,6 +813,7 @@ class System0:
                 self._hold("after reset: " + "; ".join(problems))
                 raise StopLatched(self.latch.reason)
             self._prev, self._prev_ns = q, self._clock_ns()
+            self._end_if_stopped()
 
     def leader_torque(self, on: bool) -> None:
         """Power the leader arm on or off (takeover). Same latch and start rules as the arm. The leader write runs
@@ -898,7 +922,9 @@ class System0:
             self._write_gate(self._clock_ns())
             if self.line is None:
                 raise SafetyError("no line I/O is attached to System 0")
+            self._final_gate()
             self._aux_write(f"line output {signal!r}", self.line.write_output, signal, value)
+            self._end_if_stopped()
 
     def _aux_write(self, what: str, write: Callable[..., None], *args: Any) -> None:
         """A leader or line write. Any failure holds the whole station: the arm stops too. A refused value
