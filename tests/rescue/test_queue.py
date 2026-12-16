@@ -1,0 +1,188 @@
+"""The rescue queue in the meta store: order across five stations, one request per station, one claimant per
+request, every change a compare-and-set (two writers interleaved by hand), and a store without compare-and-set or a
+row nobody can read refused by name. On the in-memory store and on SQLite (two store instances, as two processes)."""
+import itertools
+
+import pytest
+
+from rplat import slots
+from rplat.platform import Platform
+from rplat.rescue.queue import QueueRefused, RescueQueue, order
+from rplat.schema import Event
+from rplat.schema.ids import derived_id
+
+WS = "ws_000000000000000a"
+STATIONS = [f"sta_00000000000000{i:02d}" for i in range(1, 6)]
+
+
+@pytest.fixture(params=["fake", "sqlite"])
+def meta(request, tmp_path):
+    if request.param == "fake":
+        return slots.create("meta", "fake")
+    return Platform.ephemeral(tmp_path / "home").meta
+
+
+def clock(start=10**18, step=10**9):
+    c = itertools.count(start, step)
+    return lambda: next(c)
+
+
+def test_queue_order_across_five_stations(meta):
+    q = RescueQueue(meta, WS, clock_ns=clock())
+    asks = [(STATIONS[0], "safe_stop"), (STATIONS[1], "operator_rescue"), (STATIONS[2], "safe_stop"),
+            (STATIONS[3], "line_stop"), (STATIONS[4], "operator_rescue")]
+    for sid, rung in asks:  # each one second after the one before
+        q.request(sid, station=sid[-2:], rung=rung, cause="stuck", monitor="stuck")
+    want = [STATIONS[3], STATIONS[1], STATIONS[4], STATIONS[0], STATIONS[2]]  # rung first, then longest wait
+    assert [e.station_id for e in q.waiting()] == want
+    q.claim(STATIONS[1], "pat")
+    assert [e.station_id for e in q.waiting()] == [s for s in want if s != STATIONS[1]]
+    assert [e.station_id for e in q.open()] == want  # claimed ones stay listed, in place
+
+
+def test_ties_are_broken_by_station_id_whatever_order_the_store_returns(meta):
+    q = RescueQueue(meta, WS, clock_ns=lambda: 10**18)  # every request at the same instant
+    for sid in reversed(STATIONS):
+        q.request(sid, station="s", rung="operator_rescue", cause="c", monitor="stuck")
+    got = q.waiting()
+    assert [e.station_id for e in got] == STATIONS
+    assert order(list(reversed(got))) == got
+
+
+def test_one_request_per_station_a_higher_rung_raises_it_and_keeps_its_place(meta):
+    q = RescueQueue(meta, WS, clock_ns=clock())
+    e1, made1 = q.request(STATIONS[0], station="a", rung="safe_stop", cause="first", monitor="stuck")
+    e2, made2 = q.request(STATIONS[0], station="a", rung="safe_stop", cause="again", monitor="failing")
+    assert made1 and not made2 and e2 == e1
+    e3, made3 = q.request(STATIONS[0], station="a", rung="line_stop", cause="worse", monitor="failing")
+    assert not made3 and e3.rung == "line_stop" and e3.request_id == e1.request_id
+    assert e3.requested_ns == e1.requested_ns and len(q.waiting()) == 1
+
+
+def test_claim_resolve_release_and_who_may_do_what(meta):
+    q = RescueQueue(meta, WS, clock_ns=clock())
+    with pytest.raises(QueueRefused, match="not waiting"):
+        q.claim(STATIONS[0], "pat")
+    q.request(STATIONS[0], station="a", rung="operator_rescue", cause="stuck", monitor="stuck")
+    with pytest.raises(QueueRefused, match="claim it before"):
+        q.resolve(STATIONS[0], "pat", "done")
+    q.claim(STATIONS[0], "pat")
+    assert q.claim(STATIONS[0], "pat").claimed_by == "pat"  # asking again is no change
+    with pytest.raises(QueueRefused, match="already claimed by pat"):
+        q.claim(STATIONS[0], "sam")
+    with pytest.raises(QueueRefused, match="claimed by pat"):
+        q.resolve(STATIONS[0], "sam", "done")
+    with pytest.raises(QueueRefused):
+        q.release(STATIONS[0], "sam", "not mine")
+    back = q.release(STATIONS[0], "pat", "called away")
+    assert back.state == "waiting" and "called away" in back.cause
+    q.claim(STATIONS[0], "sam")
+    done = q.resolve(STATIONS[0], "sam", "cleared the jam")
+    assert done["resolved_by"] == "sam" and done["how"] == "cleared the jam"
+    assert q.open() == [] and q.history()[0]["request_id"] == done["request_id"]
+    with pytest.raises(QueueRefused, match="no open request"):
+        q.resolve(STATIONS[0], "sam", "again")
+
+
+@pytest.mark.parametrize("bad", [{"rung": "retry"}, {"cause": " "}, {"station": ""}, {"monitor": None}])
+def test_a_request_with_a_missing_or_wrong_field_is_refused(meta, bad):
+    kw = {"station": "a", "rung": "operator_rescue", "cause": "stuck", "monitor": "stuck", **bad}
+    with pytest.raises(ValueError):
+        RescueQueue(meta, WS).request(STATIONS[0], **kw)
+
+
+def test_requests_are_per_workspace(meta):
+    a = RescueQueue(meta, WS, clock_ns=clock())
+    b = RescueQueue(meta, "ws_000000000000000b", clock_ns=clock())
+    a.request(STATIONS[0], station="a", rung="operator_rescue", cause="c", monitor="stuck")
+    assert b.waiting() == [] and len(a.waiting()) == 1
+
+
+def interleave(q, other, fn):
+    """Run ``fn`` on ``q`` with ``other``'s change landing right after ``q`` read the row: the compare-and-set must
+    see it and go round again."""
+    real, done = q._read, []
+
+    def read(station_id):
+        got = real(station_id)
+        if not done:
+            done.append(True)
+            other()
+        return got
+
+    q._read = read
+    return fn()
+
+
+def test_two_monitors_asking_at_once_leave_one_request(meta):
+    q1, q2 = RescueQueue(meta, WS, clock_ns=clock()), RescueQueue(meta, WS, clock_ns=clock())
+    first = []
+    second = interleave(q1, lambda: first.append(q2.request(STATIONS[0], station="a", rung="operator_rescue",
+                                                            cause="one", monitor="stuck")),
+                        lambda: q1.request(STATIONS[0], station="a", rung="operator_rescue", cause="two",
+                                           monitor="failing"))
+    (e1, made1), (e2, made2) = first[0], second
+    assert made1 and not made2 and e2.request_id == e1.request_id and len(q1.waiting()) == 1
+
+
+def test_two_people_claiming_at_once_leave_one_claimant(meta):
+    q1, q2 = RescueQueue(meta, WS, clock_ns=clock()), RescueQueue(meta, WS, clock_ns=clock())
+    q1.request(STATIONS[0], station="a", rung="operator_rescue", cause="stuck", monitor="stuck")
+    with pytest.raises(QueueRefused, match="already claimed by sam"):
+        interleave(q1, lambda: q2.claim(STATIONS[0], "sam"), lambda: q1.claim(STATIONS[0], "pat"))
+    assert q1.open()[0].claimed_by == "sam"
+
+
+def test_a_resolve_racing_a_new_request_loses_neither(meta):
+    q1, q2 = RescueQueue(meta, WS, clock_ns=clock()), RescueQueue(meta, WS, clock_ns=clock())
+    q1.request(STATIONS[0], station="a", rung="safe_stop", cause="stuck", monitor="stuck")
+    q1.claim(STATIONS[0], "pat")
+    interleave(q1, lambda: q2.request(STATIONS[0], station="a", rung="line_stop", cause="worse", monitor="failing"),
+               lambda: q1.resolve(STATIONS[0], "pat", "done"))
+    # the raise landed first, then the resolve closed that same request: nothing is left half done
+    assert q1.open() == [] and q1.history()[0]["rung"] == "line_stop"
+
+
+def test_the_queue_works_across_store_instances(tmp_path):
+    meta = Platform.ephemeral(tmp_path / "home").meta
+    q1, q2 = RescueQueue(meta, WS), RescueQueue(meta.reopen(), WS)
+    q1.request(STATIONS[0], station="a", rung="operator_rescue", cause="stuck", monitor="stuck")
+    assert [e.station_id for e in q2.waiting()] == [STATIONS[0]]
+    q2.claim(STATIONS[0], "pat")
+    with pytest.raises(QueueRefused, match="already claimed"):
+        q1.claim(STATIONS[0], "sam")
+
+
+def test_a_store_without_compare_and_set_is_refused():
+    class Plain:
+        def put(self, r):
+            return r
+
+        def find(self, cls, **kw):
+            return []
+
+    with pytest.raises(QueueRefused, match="compare-and-set"):
+        RescueQueue(Plain(), WS)
+
+
+def test_an_unreadable_row_is_refused_not_skipped(meta):
+    q = RescueQueue(meta, WS, clock_ns=clock())
+    q.request(STATIONS[0], station="a", rung="operator_rescue", cause="stuck", monitor="stuck")
+    meta.put(Event(id=derived_id("ev", "rescue_queue", WS, STATIONS[1]), workspace_id=WS, station_id=STATIONS[1],
+                   type="rescue_queue", data={"open": {"station_id": STATIONS[1], "rung": "nap"}, "history": []}))
+    with pytest.raises(QueueRefused, match="unreadable"):
+        q.waiting()
+
+
+@pytest.mark.parametrize("bad", ["not a map", {"station_id": STATIONS[0], "rung": "operator_rescue"}, None])
+def test_an_unreadable_open_request_is_refused_on_every_change(meta, bad):
+    q = RescueQueue(meta, WS, clock_ns=clock())
+    meta.put(Event(id=derived_id("ev", "rescue_queue", WS, STATIONS[0]), workspace_id=WS, station_id=STATIONS[0],
+                   type="rescue_queue", data={"open": bad, "history": []}))
+    if bad is None:  # nothing open: a fresh request is fine
+        assert q.request(STATIONS[0], station="a", rung="safe_stop", cause="c", monitor="stuck")[1]
+        return
+    for change in (lambda: q.request(STATIONS[0], station="a", rung="safe_stop", cause="c", monitor="stuck"),
+                   lambda: q.claim(STATIONS[0], "pat"), lambda: q.waiting()):
+        with pytest.raises(QueueRefused, match="unreadable"):
+            change()

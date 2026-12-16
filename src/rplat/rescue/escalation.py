@@ -1,0 +1,724 @@
+"""The escalation ladder: what a station does when a monitor fires or an episode fails, one rung higher each time.
+
+Six rungs, cheapest first (the spec's order):
+
+==================  ===========================================================================  ================
+rung                what it means                                                                needs a person
+==================  ===========================================================================  ================
+``retry``           try the attempt again                                                        no
+``switch_skill``    try a different skill                                                        no
+``replan``          ask the planner for a new plan                                               no
+``safe_stop``       System 0 holds the station (a stop a person clears)                          yes
+``operator_rescue`` a person takes the arm over (``rplat.rescue.takeover``)                      yes
+``line_stop``       stop the line the station sits on                                            yes
+==================  ===========================================================================  ================
+
+Every report (a monitor alert, a failed episode) climbs one rung from where the station stands, to the next rung that
+is available at that moment. A rung that is not available is skipped, and the skip names why (no planner on this
+station, no retry in the middle of an episode). Availability is stated for every rung, every time: a missing or
+unclear entry is refused, never read as available. At the top rung the ladder stays there and says it is exhausted.
+A success, or a person resolving the station's rescue, puts the station back at the bottom.
+
+The ladder only decides. The station runner carries the rung out (``run_rescue_session``): the rungs that need a
+person put the station in the rescue queue (``rplat.rescue.queue``).
+"""
+from __future__ import annotations
+
+import math
+import queue as _queue
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+RUNGS = ("retry", "switch_skill", "replan", "safe_stop", "operator_rescue", "line_stop")
+#: the rungs a person must act on: the station waits in the rescue queue
+PERSON_RUNGS = frozenset({"safe_stop", "operator_rescue", "line_stop"})
+
+
+class LadderError(ValueError):
+    """An availability map that does not state every rung plainly."""
+
+
+def check_available(available: Mapping[str, Any]) -> dict[str, bool | str]:
+    """Every rung stated: ``True`` (available) or a non-blank reason it is not. Anything else is refused by name."""
+    if not isinstance(available, Mapping):
+        raise LadderError(f"availability must map each rung to True or a reason, got {type(available).__name__}")
+    unknown = sorted(set(map(str, available)) - set(RUNGS))
+    if unknown:
+        raise LadderError(f"unknown rungs {unknown}; the rungs are {list(RUNGS)}")
+    out: dict[str, bool | str] = {}
+    for r in RUNGS:
+        if r not in available:
+            raise LadderError(f"availability does not say whether {r} is available")
+        v = available[r]
+        if v is True:
+            out[r] = True
+        elif isinstance(v, str) and v.strip():
+            out[r] = v.strip()
+        else:
+            raise LadderError(f"{r}: give True or a reason it is not available, got {v!r}")
+    return out
+
+
+@dataclass(frozen=True)
+class Step:
+    """One climb: the rung reached (its 1-based ``level``), the rungs passed over and why, whether the ladder was
+    already at its top (``exhausted``), and the report that made it climb."""
+
+    station_id: str
+    rung: str
+    level: int
+    cause: str
+    skipped: tuple[tuple[str, str], ...] = ()
+    exhausted: bool = False
+
+    @property
+    def needs_person(self) -> bool:
+        return self.rung in PERSON_RUNGS
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"station_id": self.station_id, "rung": self.rung, "level": self.level, "cause": self.cause,
+                "skipped": [list(s) for s in self.skipped], "exhausted": self.exhausted,
+                "needs_person": self.needs_person}
+
+
+class NoRungLeft(RuntimeError):
+    """Nothing at or above the station's rung is available, and the station stands on no rung that is."""
+
+
+class Ladder:
+    """Per station: how far up the ladder it is. Thread-safe: a monitor's worker and the episode loop share it.
+
+    ``available``: the default availability for every report (``check_available``); a report may pass its own,
+    for what the station can do at that moment."""
+
+    def __init__(self, available: Mapping[str, Any]):
+        self.available = check_available(available)
+        self._lock = threading.Lock()
+        self._level: dict[str, int] = {}  # station id -> 1-based level reached, 0 at the bottom
+        self.log: list[dict[str, Any]] = []  # every climb and reset, oldest first
+
+    def level(self, station_id: str) -> int:
+        with self._lock:
+            return self._level.get(station_id, 0)
+
+    def climb(self, station_id: str, cause: str, available: Mapping[str, Any] | None = None) -> Step:
+        """One rung up from where the station stands, to the next rung available now. At the top, or with nothing
+        available above, the station stays on the highest available rung at or below its own and the step says
+        ``exhausted``. Nothing available at all: ``NoRungLeft``."""
+        if not isinstance(station_id, str) or not station_id.strip():
+            raise LadderError(f"station_id must be a non-blank string, got {station_id!r}")
+        if not isinstance(cause, str) or not cause.strip():
+            raise LadderError("a climb names its cause")
+        av = self.available if available is None else check_available(available)
+        with self._lock:
+            at = self._level.get(station_id, 0)
+            skipped: list[tuple[str, str]] = []
+            for i in range(at, len(RUNGS)):
+                r = RUNGS[i]
+                if av[r] is True:
+                    self._level[station_id] = i + 1
+                    step = Step(station_id, r, i + 1, cause.strip(), tuple(skipped))
+                    break
+                skipped.append((r, str(av[r])))
+            else:
+                below = [i for i in range(at - 1, -1, -1) if av[RUNGS[i]] is True]
+                if not below:
+                    raise NoRungLeft(f"station {station_id}: no rung is available ({'; '.join(f'{r}: {w}' for r, w in skipped)})")
+                i = below[0]
+                step = Step(station_id, RUNGS[i], i + 1, cause.strip(), tuple(skipped), exhausted=True)
+            self.log.append({"climb": step.to_dict()})
+            return step
+
+    def reset(self, station_id: str, why: str) -> None:
+        """Back to the bottom: the station succeeded, or a person resolved its rescue."""
+        with self._lock:
+            self._level.pop(station_id, None)
+            self.log.append({"reset": {"station_id": station_id, "why": why}})
+
+
+# ---------------------------------------------------------------- a monitored session on a simulated station
+
+NOT_MID_EPISODE = "an episode in progress is not retried: the control loop has no retry verb (retry runs between episodes)"
+NO_SKILLS = "no skills adapter on this station"
+NO_PLANNER = "no planner on this station (planner none)"
+NO_LINE = "no line I/O on this station"
+
+
+def sim_availability(*, in_episode: bool) -> dict[str, bool | str]:
+    """What a simulated sim6 station with a leader arm can do: between episodes it retries (the next episode), stops
+    safely or asks a person; in an episode a person takes the arm over, and the takeover holds the follower from its
+    first tick, so the safe stop is part of the rescue."""
+    return {"retry": NOT_MID_EPISODE if in_episode else True, "switch_skill": NO_SKILLS, "replan": NO_PLANNER,
+            "safe_stop": ("a person can take the arm over here, and the takeover holds the follower from its first "
+                          "tick") if in_episode else True,
+            "operator_rescue": True, "line_stop": NO_LINE}
+
+
+class StuckSeed:
+    """A seeded fault for sim runs and tests: the wrapped policy drives normally, then ``after_s`` (station time,
+    from its first call after a reset) into an episode it holds the arm where it is, until the next reset (a takeover
+    resets the policy at handback). Once: after the reset that ends it, it never sticks again."""
+
+    def __init__(self, inner: Any, after_s: float):
+        if isinstance(after_s, bool) or not isinstance(after_s, (int, float)) or not (math.isfinite(after_s)
+                                                                                      and after_s >= 0):
+            raise ValueError(f"after_s must be a finite number >= 0, got {after_s!r}")
+        self._inner, self.after_ns = inner, round(after_s * 1e9)
+        self._t0: int | None = None
+        self.stuck = False
+        self.spent = False
+        self.stuck_at_ns: int | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def reset(self) -> None:
+        if self.stuck:
+            self.stuck, self.spent = False, True
+        self._t0 = None
+        self._inner.reset()
+
+    def infer(self, inp: Any) -> Any:
+        import numpy as np
+
+        from rplat.schema import ActionChunk
+        from rplat.slots import check_input
+
+        check_input(self._inner.observation_spec(), inp)
+        if not self.spent and not self.stuck:
+            self._t0 = inp.time_ns if self._t0 is None else self._t0
+            if inp.time_ns - self._t0 >= self.after_ns:
+                # one pose for the whole spell: re-reading the arm each call would let it sag under gravity
+                self._pose = np.asarray(inp.observations[self._inner.state_key], dtype=float).copy()
+                self.stuck, self.stuck_at_ns = True, int(inp.time_ns)
+        if not self.stuck:
+            return self._inner.infer(inp)
+        q = self._pose
+        h = self._inner.horizon
+        return ActionChunk(names=self._inner.action_spec().names, horizon=h, dt=self._inner.dt,
+                           data=tuple(float(x) for x in np.tile(q, h)))
+
+
+@dataclass
+class ScriptedRescuer:
+    """The sim person at a station: ``claim_after_s`` (station time) after the station was queued for them, they
+    claim it, take the arm over, correct for ``correct_s`` and hand back. Their claim is ``name`` in the queue."""
+
+    name: str = "sim-person"
+    claim_after_s: float = 1.0
+    correct_s: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("a rescuer has a name")
+        for what in ("claim_after_s", "correct_s"):
+            v = getattr(self, what)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not (math.isfinite(v) and v >= 0):
+                raise ValueError(f"{what} must be a finite number >= 0, got {v!r}")
+
+
+class _RescueOperator:
+    """The takeover machine's operator (polled on the control loop's thread, every tick): it never asks for the arm
+    on its own; the desk tells it a person is on the way (``coming``), it says when they arrive (``arrived`` to the
+    desk, which claims in the queue off this thread), takes the arm once the claim holds (``claimed``), hands back
+    after ``correct_s`` and tells the desk once the policy drives again (``back``)."""
+
+    def __init__(self, rescuer: ScriptedRescuer | None, desk: "_Desk"):
+        self.rescuer, self.desk = rescuer, desk
+        self._lock = threading.Lock()
+        self._coming: Any = None  # the request a person walks to
+        self._claimed: Any = None  # the request whose claim holds: take the arm on the next autonomous tick
+        self._walk_from: float | None = None
+        self._taken: Any = None  # the request whose takeover is on
+        self._handed_back = False
+
+    def coming(self, entry: Any) -> None:
+        with self._lock:
+            self._coming, self._walk_from = entry, None
+
+    def claimed(self, entry: Any) -> None:
+        with self._lock:
+            self._claimed = entry
+
+    def reset(self) -> None:
+        """A new episode: a person still walking keeps walking (the station waits in the queue); a take on or a
+        claim not yet acted on ends with the episode it was for (the runner gives the claim back)."""
+        with self._lock:
+            self._claimed, self._taken, self._handed_back, self._walk_from = None, None, False, None
+
+    def poll(self, state: str, episode_s: float, in_state_s: float) -> str | None:
+        from rplat.rescue.takeover import AUTONOMOUS, CORRECTING
+
+        self.desk.pump()  # inline (sim time): the desk's work happens here, before this tick's row
+        with self._lock:
+            if self._taken is not None:
+                if state == CORRECTING and not self._handed_back and in_state_s >= self.rescuer.correct_s:
+                    self._handed_back = True
+                    return "handback"
+                if state == AUTONOMOUS and self._handed_back:
+                    done, self._taken, self._handed_back = self._taken, None, False
+                    self.desk.post("back", done)
+                return None
+            if self._claimed is not None and state == AUTONOMOUS:
+                self._taken, self._claimed = self._claimed, None
+                return "takeover"
+            if self._coming is not None:
+                if self._walk_from is None:
+                    self._walk_from = episode_s
+                if self.rescuer is not None and episode_s - self._walk_from >= self.rescuer.claim_after_s:
+                    arrived, self._coming = self._coming, None
+                    self.desk.post("arrived", arrived)
+            return None
+
+
+class _Desk:
+    """Off the control loop's thread: takes alerts and the person's comings and goings, climbs the ladder, writes the
+    queue and records each step in the session file. Whatever fails here while a person is needed holds System 0
+    (a safe stop a person clears): an alert never goes unanswered."""
+
+    def __init__(self, *, queue: Any, ladder: Ladder, station_id: str, station: str, session_id: str,
+                 rescuer: ScriptedRescuer | None, hold: Callable[[str], None], inline: bool = False):
+        self.queue, self.ladder = queue, ladder
+        self.station_id, self.station, self.session_id = station_id, station, session_id
+        self.rescuer, self.hold = rescuer, hold
+        #: inline (sim time): what is posted is handled when the loop's thread calls ``pump`` (the takeover's
+        #: operator poll, before the tick's row), so a run in sim time is the same every time; the store's I/O costs
+        #: no sim time. Otherwise a thread of its own handles it, so the store's I/O never delays a tick.
+        self.inline = inline
+        self.operator: _RescueOperator | None = None
+        self._inbox: _queue.SimpleQueue = _queue.SimpleQueue()
+        self._record: Callable[[str, dict[str, Any], str | None], bool] | None = None
+        self._lock = threading.Lock()
+        self.steps: list[dict[str, Any]] = []
+        self.events: list[dict[str, Any]] = []
+        self.problems: list[str] = []
+        self.handled = 0
+        self.open: Any = None  # this station's open request, as this desk last saw it
+        self.claimed: Any = None  # the request this desk's person claimed and has not resolved
+        self.rescued: set[str] = set()  # episodes a person took over and handed back in
+        self._thread = threading.Thread(target=self._run, name=f"rescue-desk-{station}", daemon=True)
+        self._closed = False
+
+    def start(self, record: Callable[[str, dict[str, Any], str | None], bool]) -> None:
+        self._record = record
+        if not self.inline:
+            self._thread.start()
+
+    def post(self, kind: str, item: Any) -> None:
+        self._inbox.put((kind, item))
+
+    def pump(self) -> None:
+        """Inline only: handle everything posted so far, here."""
+        if not self.inline:
+            return
+        while True:
+            try:
+                kind, item = self._inbox.get_nowait()
+            except _queue.Empty:
+                return
+            self._handle(kind, item)
+
+    def sync(self, timeout_s: float = 10.0) -> bool:
+        """Wait until everything posted before this call is handled. False if it did not finish in time."""
+        if self.inline:
+            self.pump()
+            return True
+        ev = threading.Event()
+        self._inbox.put(("sync", ev))
+        return ev.wait(timeout_s)
+
+    def close(self, timeout_s: float = 10.0) -> bool:
+        """Handle what is posted, then stop; nothing is recorded to the session after this returns."""
+        ok = True
+        if self.inline:
+            self.pump()
+        elif self._thread.is_alive():
+            self._inbox.put(("stop", None))
+            self._thread.join(timeout_s)
+            ok = not self._thread.is_alive()
+        with self._lock:
+            self._closed = True
+        if not ok:
+            self.problems.append(f"the rescue desk did not finish within {timeout_s} s")
+        return ok
+
+    def _note(self, type_: str, data: dict[str, Any], episode_id: str | None = None) -> None:
+        self.events.append({"type": type_, **data})
+        with self._lock:
+            if self._closed or self._record is None:
+                return
+            if not self._record(type_, data, episode_id):
+                self.problems.append(f"{type_} could not be recorded in the session file")
+
+    def _run(self) -> None:
+        while True:
+            kind, item = self._inbox.get()
+            if kind == "stop":
+                return
+            if kind == "sync":
+                item.set()
+                continue
+            self._handle(kind, item)
+
+    def _handle(self, kind: str, item: Any) -> None:
+        try:
+            if kind == "alert":
+                self._alert(item)
+            elif kind == "arrived":
+                self._arrived(item)
+            elif kind == "back":
+                self._back(item)
+        except Exception as e:  # noqa: BLE001 (named, and the station held: a person must look)
+            why = f"rescue desk: {kind} failed: {type(e).__name__}: {e}"
+            self.problems.append(why)
+            try:
+                self.hold(why)
+            except Exception as h:  # noqa: BLE001
+                self.problems.append(f"holding System 0 after that failed too: {type(h).__name__}: {h}")
+        finally:
+            self.handled += kind == "alert"
+
+    def _alert(self, a: Any) -> None:
+        self._note("monitor_alert", a.to_dict(), a.episode_id)
+        if a.severity != "error":
+            return  # a warning (drift): recorded for the failures inbox, nothing climbs
+        if self.still_open():
+            return  # this station already waits for a person: one request per station
+        step = self.ladder.climb(self.station_id, f"{a.monitor}: {a.cause}", sim_availability(in_episode=True))
+        self.steps.append(step.to_dict())
+        self._note("escalation", step.to_dict(), a.episode_id)
+        if step.needs_person:
+            self.ask(step, a.monitor, a.episode_id, mid_episode=True)
+
+    def still_open(self) -> bool:
+        """Whether this station's request is still open in the queue (a person elsewhere may have closed it)."""
+        if self.open is None:
+            return False
+        now = [e for e in self.queue.open() if e.station_id == self.station_id]
+        self.open = now[0] if now else None
+        return self.open is not None
+
+    def ask(self, step: Step, monitor: str, episode_id: str | None, *, mid_episode: bool) -> Any:
+        """Put the station in the queue at ``step``'s rung, and send the sim person (a mid-episode rescue) or hold
+        (a safe stop mid-episode). The queue refusing holds System 0, by the caller's handler."""
+        entry, made = self.queue.request(self.station_id, station=self.station, rung=step.rung, cause=step.cause,
+                                         monitor=monitor, session_id=self.session_id, episode_id=episode_id)
+        self.open = entry
+        self._note("rescue_queued", {"request_id": entry.request_id, "rung": entry.rung, "cause": entry.cause,
+                                     "new": made}, episode_id)
+        if mid_episode and step.rung == "safe_stop":
+            self.hold(f"safe stop: {step.cause}")
+        elif mid_episode and step.rung == "operator_rescue" and self.operator is not None and self.rescuer is not None:
+            self.operator.coming(entry)
+        return entry
+
+    def _arrived(self, entry: Any) -> None:
+        from rplat.rescue.queue import QueueRefused
+
+        try:
+            got = self.queue.claim(self.station_id, self.rescuer.name)
+        except QueueRefused as e:
+            self._note("rescue_claim_refused", {"request_id": entry.request_id, "by": self.rescuer.name,
+                                                "why": str(e)}, entry.episode_id)
+            return
+        self.claimed = got
+        self._note("rescue_claimed", {"request_id": got.request_id, "by": got.claimed_by}, entry.episode_id)
+        if self.operator is not None:
+            self.operator.claimed(got)
+
+    def _back(self, entry: Any) -> None:
+        done = self.queue.resolve(self.station_id, self.rescuer.name, "took the arm over and handed it back")
+        self.claimed, self.open = None, None
+        self.ladder.reset(self.station_id, f"rescue {done['request_id']} resolved by {done['resolved_by']}")
+        if entry.episode_id:
+            self.rescued.add(entry.episode_id)
+        self._note("rescue_resolved", {"request_id": done["request_id"], "by": done["resolved_by"],
+                                       "how": done["how"]}, entry.episode_id)
+
+
+@dataclass
+class RescueResult:
+    session: Any  # ``rplat.station.loop.SessionResult``
+    station: str = ""
+    transitions: list[dict[str, Any]] = field(default_factory=list)
+    report: dict[str, Any] = field(default_factory=dict)  # ``handover_report`` of the session file
+    alerts: list[dict[str, Any]] = field(default_factory=list)
+    steps: list[dict[str, Any]] = field(default_factory=list)  # ladder climbs, in-episode and between episodes
+    desk: list[dict[str, Any]] = field(default_factory=list)  # what the desk recorded, in order
+    labels: list[dict[str, Any]] = field(default_factory=list)  # the failure judge's label per episode
+    written: dict[str, list[str]] = field(default_factory=dict)  # episode id -> labels written to the index
+    rescued: list[str] = field(default_factory=list)  # episodes a person took over and handed back in
+    waiting: dict[str, Any] | None = None  # the station's open request at the end, if it still needs a person
+    monitor_us: dict[str, float] = field(default_factory=dict)  # the monitors' cost per tick
+    seed: dict[str, Any] = field(default_factory=dict)  # the seeded fault, and when it took hold (station ns)
+    problems: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**self.session.to_dict(), "station": self.station, "transitions": self.transitions,
+                "handover": self.report, "alerts": self.alerts, "steps": self.steps, "desk": self.desk,
+                "labels": self.labels, "written": self.written, "rescued": self.rescued, "waiting": self.waiting,
+                "monitor_us": self.monitor_us, "seed": self.seed, "problems": self.problems}
+
+
+def _costs(ns: Sequence[int]) -> dict[str, float]:
+    if not ns:
+        return {}
+    import numpy as np
+
+    a = np.asarray(ns, dtype=float) / 1e3
+    return {"ticks": float(len(a)), "p50": round(float(np.percentile(a, 50)), 2),
+            "p99": round(float(np.percentile(a, 99)), 2), "max": round(float(a.max()), 2)}
+
+
+def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: Any, ladder: Ladder,
+                       rescuer: ScriptedRescuer | None, settings: Any, stuck_after_s: float | None = None,
+                       monitors: Callable[[Any], Sequence[Any]] | None = None, episodes: int = 1, seed: int = 0,
+                       episode_s: float = 12.0, steps_per_call: int = 5, leader_waypoints: Sequence[Sequence[float]] = (),
+                       leader_speed: float = 0.8, sim_time: bool = False, threaded: bool = True,
+                       allow_fakes: bool = False) -> RescueResult:
+    """Check the station, then run ``episodes`` episodes of the scripted baseline on a simulated station with the
+    monitors watching every tick, into one session file. A monitor alert climbs ``ladder``; a rung that needs a
+    person puts the station in ``queue``, and ``rescuer`` (the sim person) claims it and takes the arm over through
+    the takeover machine (``rplat.rescue.takeover``, unchanged). Between episodes the failure judge labels each one,
+    a failure climbs the ladder (the next episode is the retry) and a rung that needs a person stops the run with the
+    station waiting. ``stuck_after_s`` seeds a stuck arm (``StuckSeed``). ``monitors(robot)`` builds the monitors
+    (default ``default_monitors`` with the robot's own success signal as ``done``).
+
+    The file is sealed and indexed, the failure labels are written to the index, and the handover is read back from
+    the file (``handover_report``). A request still open at the end stays in the queue: claimed by the sim person
+    but not resolved, it is given back (``release``) so a real person sees it waiting."""
+    from rplat import slots
+    from rplat.data.index import Index
+    from rplat.data.session import SessionMeta, SessionWriter
+    from rplat.rescue.failure import FailureJudge, record_label
+    from rplat.rescue.monitors import MonitorTap, default_monitors
+    from rplat.rescue.takeover import Takeover, TakeoverLoop, TakeoverSettings, handover_report
+    from rplat.safety import SafetyError, System0
+    from rplat.schema import Event, InitialCondition, new_id
+    from rplat.station import calibration as cal
+    from rplat.station import health
+    from rplat.station import snapshot as snap
+    from rplat.station.discovery import SimStation, require_allowed
+    from rplat.station.executor import PolicyError
+    from rplat.station.limits import limits_from_profile
+    from rplat.station.loop import (
+        FILE_FAILED,
+        FILE_INDEXED,
+        FILE_NOT_INDEXED,
+        FILE_UNSEALED,
+        LoopSettings,
+        RealClock,
+        RecordingFailed,
+        SessionResult,
+        SimClock,
+        StationBlocked,
+        Stopped,
+        abandon_setup,
+        end_session,
+        ensure_checkpoint,
+        ensure_task,
+        index_pending,
+        index_session,
+        jitter,
+        own_store,
+        raise_interrupt,
+        scripted_policy,
+    )
+    from rplat.station.startpose import StartPoseBlocked
+
+    if isinstance(episodes, bool) or not isinstance(episodes, int) or episodes < 1:
+        raise ValueError("episodes must be a whole number >= 1")
+    if not isinstance(settings, TakeoverSettings):
+        raise ValueError("settings must be a TakeoverSettings")
+    if not isinstance(ladder, Ladder):
+        raise ValueError("ladder must be a Ladder")
+    if rescuer is not None and not isinstance(rescuer, ScriptedRescuer):
+        raise ValueError("rescuer must be a ScriptedRescuer or None (nobody comes: the station waits in the queue)")
+    if getattr(queue, "workspace_id", None) != workspace_id:
+        raise ValueError(f"the queue is for workspace {getattr(queue, 'workspace_id', None)!r}, the run for "
+                         f"{workspace_id!r}")
+    require_allowed("robot", "sim6", allow_fakes)
+    require_allowed("teleop", "sim_leader", allow_fakes)
+    meta, blob = platform.meta, platform.blob
+    station = snap.ensure_station(meta, wiring.station, workspace_id, Index(platform.home / "index").locked())
+    own_store(meta, station.id)
+    folder = platform.workdir("stations", wiring.station)
+    files = cal.CalibrationFile(folder / "calibration", station.id, workspace_id)
+    device_cal = cal.SimCalibrationDevice(folder / "device")
+    enrolled = False
+    if snap.current_snapshot(meta, station) is None:
+        with SimStation(wiring.nominal(), allow_fakes) as live:
+            snap.enroll(meta, blob, station, live.found(), live.sensors, files, device_cal, wiring.control_hz,
+                        safety_profile=live.safety_profile())
+        enrolled = True
+    expected = snap.current_snapshot(meta, station)
+    with SimStation(wiring, allow_fakes) as live:
+        report = health.run_check(
+            station=wiring.station, expected=expected, found=live.found(), sensors=live.sensors, blob=blob, files=files,
+            device=device_cal, live_snapshot=lambda: snap.live_snapshot(
+                meta, blob, station, live.found(), device_cal, wiring.control_hz, expected.version,
+                safety_profile=live.safety_profile()))
+    if not report.passed:
+        raise StationBlocked(report)
+
+    skipped: list[str] = []
+    caught_up = index_pending(platform, skipped)
+    clock: RealClock | SimClock = SimClock() if sim_time else RealClock()
+    now_ns = lambda: clock.mono_ns() + clock.offset_ns  # noqa: E731
+    rate = float(expected.control_hz)
+    sim, leader, writer, desk = None, None, None, None
+    try:  # whatever fails while building (Ctrl-C included) leaves no live sim, no connected leader, no session file
+        sim = SimStation(wiring, allow_fakes, clock=clock.seconds).open()
+        robot, sensors = sim.robot, sim.sensors
+        limits = limits_from_profile(expected.safety_profile, robot.equipment())
+        role = robot.equipment().arms[0].role
+        leader = slots.create("teleop", "sim_leader", arm=role, waypoints=leader_waypoints, speed=leader_speed,
+                              seed=seed, clock_ns=now_ns)
+        leader.connect()
+        lo, hi = np.asarray(limits.lo), np.asarray(limits.hi)
+        own = [i for i, n in enumerate(limits.joint_order) if n.startswith(f"{role}/")]
+        start_pose = np.asarray(expected.safety_profile["start_pose"], dtype=float)[own]
+        leader.begin(np.clip(start_pose, lo[own] + 0.02, hi[own] - 0.02).tolist())
+        task = ensure_task(meta, workspace_id, Index(platform.home / "index").locked())
+        base = scripted_policy(role, rate, 10)
+        ck = ensure_checkpoint(meta, task, base, "scripted", steps_per_call, Index(platform.home / "index").locked())
+        policy = base if stuck_after_s is None else StuckSeed(base, stuck_after_s)
+        session_id = new_id("ses")
+        path = platform.home / "sessions" / f"{session_id}.mcap"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        smeta = SessionMeta(session_id=session_id, workspace_id=workspace_id, station_id=station.id,
+                            snapshot_id=expected.id, snapshot_digest=expected.digest, mode="sim",
+                            planner_adapter="none", started_at_ns=now_ns())
+        writer = SessionWriter(path, smeta, clock_ns=now_ns)
+        out = SessionResult(session_id, str(path), station.id, expected.id, expected.digest, ck.id, rate,
+                            enrolled=enrolled, caught_up=caught_up, catch_up_skipped=skipped)
+        holder: dict[str, Any] = {}
+        kw: dict[str, Any] = {} if clock.real else {"clock_ns": clock.mono_ns}
+        s0 = System0(robot, limits, station_id=station.id, workspace_id=workspace_id, session_id=session_id,
+                     teleop=leader, on_event=lambda e: holder["loop"].on_system0_event(e) if "loop" in holder else None,
+                     **kw)
+        desk = _Desk(queue=queue, ladder=ladder, station_id=station.id, station=wiring.station, session_id=session_id,
+                     rescuer=rescuer, hold=s0.hold, inline=sim_time)
+        operator = _RescueOperator(rescuer, desk)  # with no rescuer it never takes the arm; it still pumps the desk
+        desk.operator = operator
+        mons = list(monitors(robot) if monitors is not None else default_monitors(done=robot.task_success))
+        tap = MonitorTap(writer, mons, role, lambda a: desk.post("alert", a))
+        machine = Takeover(leader, settings, operator=operator)
+        loop = TakeoverLoop(robot=robot, system0=s0, policy=policy, writer=tap, profile=expected.safety_profile,
+                            settings=LoopSettings(rate_hz=rate, steps_per_call=steps_per_call, episode_s=episode_s),
+                            clock=clock, checkpoint=ck, sensors=sensors, instruction=task.instruction,
+                            threaded=threaded, takeover=machine)
+        holder["loop"] = loop
+        start = [x for r, x in zip(limits.joint_order, loop.start_pose.pose) if r.startswith(f"{role}/")]
+    except BaseException:
+        abandon_setup(writer, sim, [("disconnecting the leader", leader.disconnect if leader is not None
+                                     else (lambda: None))])
+        raise
+    res = RescueResult(out, station=wiring.station)
+    judge = FailureJudge()
+    labels: list[Any] = []
+    interrupt: BaseException | None = None
+
+    def record(type_: str, data: dict[str, Any], episode_id: str | None) -> bool:
+        return loop.w.call("event", type_, data, t_ns=now_ns(), episode_id=episode_id)[0]
+
+    try:
+        desk.start(record)
+        meta.put(Event(workspace_id=workspace_id, station_id=station.id, type="policy_selected", data={
+            "session_id": session_id, "checkpoint_id": ck.id, "policy_adapter": ck.policy_adapter,
+            "selected_by": "explicit", "promotion_id": None}))
+        loop.setup()
+        if stuck_after_s is not None:
+            record("fault_seeded", {"fault": "stuck", "after_s": float(stuck_after_s),
+                                    "what": "the policy holds the arm where it is until its next reset"}, None)
+        for i in range(episodes):
+            ic = InitialCondition(seed=seed + i, arm_start={role: start})
+            ep = loop.run_episode(ic, source="sim", task_id=task.id, task_version=task.version)
+            out.episodes.append(ep)
+            if not desk.sync():
+                raise RuntimeError("the rescue desk did not answer within 10 s")
+            mine = sorted({a.monitor for a in tap.alerts if a.episode_id == ep.episode_id})
+            in_tray = {"success": True, "failure": False}.get(ep.outcome)
+            lab = judge.label(ep.episode_id or "ep_unknown", task.key, {"end_reason": ep.end_reason,
+                                                                         "in_tray": in_tray, "alerts": mine})
+            labels.append(lab)
+            res.labels.append(lab.to_dict())
+            if desk.still_open():
+                out.stopped = f"station waits for a person: {desk.open.rung}: {desk.open.cause}"
+                break
+            if lab.outcome == "success":
+                ladder.reset(station.id, f"episode {ep.episode_id} succeeded")
+                continue
+            step = ladder.climb(station.id, f"episode {ep.episode_id}: {lab.tag}: {lab.cause}",
+                                sim_availability(in_episode=False))
+            res.steps.append(step.to_dict())
+            record("escalation", step.to_dict(), ep.episode_id)
+            if step.needs_person:
+                try:
+                    desk.ask(step, f"failure_judge:{lab.tag}", ep.episode_id, mid_episode=False)
+                except Exception as e:  # noqa: BLE001 (nothing moves between episodes: the run stops, named)
+                    desk.problems.append(f"the queue refused the request: {type(e).__name__}: {e}")
+                out.stopped = f"station waits for a person: {step.rung}: {step.cause}"
+                break
+    except (Stopped, StartPoseBlocked, SafetyError, PolicyError, RecordingFailed) as e:
+        out.stopped = f"{type(e).__name__}: {e}"
+    except BaseException as e:  # Ctrl-C or anything unexpected: the session is still sealed and indexed first
+        interrupt = e
+        out.stopped = f"interrupted: {type(e).__name__}: {e}".rstrip(": ")
+    finally:
+        desk.close()
+        ended = end_session(loop, writer, path, [("disconnecting the leader failed", leader.disconnect),
+                                                 ("closing the simulator failed", sim.close)])
+    interrupt = interrupt or ended.interrupt
+    if ended.problems:
+        out.stopped = out.stopped or "; ".join(ended.problems)
+    closed = ended.closed
+    if closed is not None and (closed.record_failure is not None or closed.abandoned):
+        out.stopped = out.stopped or f"recording failed: {closed.record_failure}; abandoned calls {closed.abandoned}"
+    out.file_state = FILE_NOT_INDEXED if ended.indexable else FILE_FAILED if ended.failed else FILE_UNSEALED
+    res.transitions = list(machine.log)
+    res.alerts = [a.to_dict() for a in tap.alerts]
+    res.steps = desk.steps + res.steps
+    res.desk = list(desk.events)
+    res.rescued = sorted(desk.rescued)
+    res.monitor_us = _costs(list(tap.costs_ns))
+    if isinstance(policy, StuckSeed):
+        res.seed = {"fault": "stuck", "after_s": float(stuck_after_s), "stuck_at_ns": policy.stuck_at_ns}
+    res.problems = list(desk.problems)
+    if desk.handled != len(tap.alerts):
+        res.problems.append(f"{len(tap.alerts)} alerts raised, {desk.handled} reached the rescue desk")
+    try:
+        if desk.claimed is not None:  # the sim person had it and did not finish: a real person must see it waiting
+            queue.release(station.id, rescuer.name, "the sim person's session ended before the rescue finished")
+        open_now = [e for e in queue.open() if e.station_id == station.id]
+        res.waiting = open_now[0].to_dict() if open_now else None
+    except Exception as e:  # noqa: BLE001 (named in the result; the session is still indexed below)
+        res.problems.append(f"reading the queue at the end failed: {type(e).__name__}: {e}")
+    try:
+        if ended.indexable:
+            idx = Index(platform.home / "index")
+            index_session(platform, path)
+            out.file_state = FILE_INDEXED
+            for ep in out.episodes:
+                if ep.episode_id and ep.outcome != "unknown":
+                    idx.set_outcome(ep.episode_id, ep.outcome)
+            for lab in labels:
+                if lab.episode_id in {ep.episode_id for ep in out.episodes}:
+                    try:
+                        res.written[lab.episode_id] = record_label(idx, lab,
+                                                                   rescued=lab.episode_id in desk.rescued)
+                    except Exception as e:  # noqa: BLE001 (named; the other episodes are still labelled)
+                        res.problems.append(f"labelling {lab.episode_id} failed: {type(e).__name__}: {e}")
+            out.jitter = jitter(path)
+            res.report = handover_report(path, limits.max_step)
+    except BaseException as e:
+        if isinstance(e, Exception) and interrupt is None:
+            raise
+        interrupt = interrupt or e
+    if interrupt is not None:
+        raise_interrupt(interrupt, out)
+    return res
