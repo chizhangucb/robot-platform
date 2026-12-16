@@ -55,6 +55,7 @@ class ConsoleLogin(Login):
     SLOT = "login"
     ADAPTER_NAME = "console"
     CAPABILITIES = frozenset({"email_link"})
+    CODE_IN_TERMINAL = True  # the sign-in pages say the code is in the terminal, not an email
 
     def __init__(self, say: Callable[[str], None], clock: Callable[[], float] = time.time):
         self._say = say

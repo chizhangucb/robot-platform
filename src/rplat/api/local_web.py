@@ -20,8 +20,9 @@ most once per home and address, ever, and only to the member it creates:
   compare-and-set on the workspace record in the store. Its checks and its writes land at one version or not at
   all, against every other change of membership from any process (an invite, a claim, a removal).
 - It is refused when the address already has any member there (invited, claimed by any login, or this one), has
-  ever been bound there (a ``member_bound`` event), or was granted before (its ``console_first_sign_in`` record,
-  at an id derived from the address). So after a removal or a role change a later sign-in grants nothing.
+  ever been bound there (a ``member_bound`` event), was ever invited there (a ``member_added`` event naming it,
+  so an invite removed before anyone claimed it counts), or was granted before (its ``console_first_sign_in``
+  record, at an id derived from the address). So after a removal or a role change a later sign-in grants nothing.
 - A refused grant still signs the person in, with whatever they already hold (often nothing there), and says why
   in the terminal and on the workspaces page. Any other failure refuses the sign-in.
 
@@ -156,12 +157,27 @@ def grant_record_id(email: str) -> str:
     return derived_id("ev", GRANT_EVENT, LOCAL_WORKSPACE_ID, _email_key(email))
 
 
+def _added_as(store: Any, event: Any) -> str | None:
+    """The ``email:`` key a ``member_added`` event added, kept whatever became of the member since. An event
+    written before the address was recorded on it: the display name of the member it names (``add_member``
+    defaults that to the address). Events exist only for committed changes, so an add that lost its commit counts
+    for nothing."""
+    from rplat.api.auth import _email_key
+    from rplat.schema import Member
+
+    if isinstance(event.data.get("email"), str):
+        return _email_key(event.data["email"])
+    mid = event.data.get("member_id")
+    m = store.try_get(Member, mid) if isinstance(mid, str) else None
+    return _email_key(m.display_name) if m is not None and m.kind == "person" and m.display_name else None
+
+
 def grant_once(access: Any, owner_token: str, email: str, meta: Any) -> str:
     """Make the member ``console:<email>`` in the local workspace with Admin, Engineer and Operator, as the local
     owner (``owner_token``), and record that it was granted; the new member's id. One change through the
     workspace's membership log: the checks below are read at the version it commits at, and it commits only if no
     other change took that version (else it runs again on what that change left). ``GrantRefused`` when the address
-    already has a member there, was ever bound there, or was granted before."""
+    already has a member there, was ever bound or invited there, or was granted before."""
     from rplat.api.auth import ADMIN, STATION_ROLES, _email_key
     from rplat.adapters.login._console import SUBJECT_PREFIX
     from rplat.schema import Event, Member, Role
@@ -190,6 +206,9 @@ def grant_once(access: Any, owner_token: str, email: str, meta: Any) -> str:
             raise GrantRefused(f"{email} was a member of the local workspace before (bound to "
                                f"{bound[0].data.get('subject')}), so rplat web grants it nothing; an Admin there "
                                "decides its roles")
+        if any(_added_as(store, e) == key for e in store.find(Event, type="member_added")):
+            raise GrantRefused(f"{email} was invited to the local workspace before (removed since), so rplat web "
+                               "grants it nothing; an Admin there decides its roles")
         stations = simulated_stations(meta)
         m = plan.create(Member(workspace_id=LOCAL_WORKSPACE_ID, kind="person", display_name=email,
                                login_subject=subject))
@@ -201,7 +220,7 @@ def grant_once(access: Any, owner_token: str, email: str, meta: Any) -> str:
                                 "station_ids": list(stations), "by": p.member_id}))
         plan.event("member_bound", member_id=m.id, email=email, subject=subject)
         plan.event("member_added", by=p.member_id, member_id=m.id, roles=list(roles), station_ids=list(stations),
-                   via="rplat web first sign-in")
+                   email=email, via="rplat web first sign-in")
         return lambda v: m.id
 
     try:

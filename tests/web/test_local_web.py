@@ -8,6 +8,7 @@ import shutil
 
 import pytest
 from web_kit import HTML, WS
+from web_kit import ORIGIN as KIT_ORIGIN
 
 PORT = 8765
 ORIGIN = f"http://127.0.0.1:{PORT}"
@@ -836,3 +837,68 @@ def test_two_first_sign_ins_at_once_add_one_member(local, monkeypatch):
                 if m.workspace_id == WS and m.login_subject == "console:chi@example.com"]) == 1
     assert len(local.plat.meta.find(Event, type="console_first_sign_in")) == 1
     assert _person_roles(local.plat, "chi@example.com")[WS][0] == {"admin", "engineer", "operator"}
+
+
+# ---------------------------------------------------------------- round 2: an address ever invited is never granted
+
+
+def _owner_does(local, fn):
+    from rplat.schema import Member
+
+    owner = next(m for m in local.plat.meta.find(Member) if (m.login_subject or "").startswith("local:"))
+    with local.login.owner_token(owner.login_subject) as tok:
+        return fn(local.app.state.access, tok)
+
+
+def test_an_invite_removed_before_anyone_claimed_it_is_not_granted_on_a_console_sign_in(local):
+    """Coordinator round 2, probe_grant_cases case 6: an Admin invited an address, changed its roles and removed it
+    before anyone claimed it; a console sign-in for that address then got Admin, Engineer and Operator. Removing an
+    unclaimed invite clears its only trace of the address but the ``member_added`` event, which now names it."""
+    added = _owner_does(local, lambda a, t: a.add_member(t, WS, email=" Chi@Example.com ", roles=["operator"]))
+    mid = added["member_id"]
+    _owner_does(local, lambda a, t: a.grant_role(t, WS, mid, "engineer"))
+    _owner_does(local, lambda a, t: a.assign_stations(t, WS, mid, "operator", []))
+    _owner_does(local, lambda a, t: a.remove_member(t, WS, mid))
+    c = local.browser()
+    assert local.sign_in(c, "chi@example.com").status_code == 303
+    assert WS not in _person_roles(local.plat, "chi@example.com")
+    _says_no_roles(local, c, "chi@example.com", "was invited to the local workspace before")
+
+
+def test_an_invite_recorded_before_member_added_named_the_address_still_counts(local):
+    """A home written before ``member_added`` carried the address: the invite's member, removed, still names it."""
+    from rplat.schema import Event
+
+    added = _owner_does(local, lambda a, t: a.add_member(t, WS, email="chi@example.com", roles=["operator"]))
+    _owner_does(local, lambda a, t: a.remove_member(t, WS, added["member_id"]))
+    for e in local.plat.meta.find(Event, type="member_added"):
+        if e.data.get("email") == "chi@example.com":
+            local.plat.meta.update(Event, e.id, data={k: v for k, v in e.data.items() if k != "email"})
+    c = local.browser()
+    assert local.sign_in(c, "chi@example.com").status_code == 303
+    assert WS not in _person_roles(local.plat, "chi@example.com")
+    _says_no_roles(local, c, "chi@example.com", "was invited to the local workspace before")
+
+
+def test_another_address_invited_and_removed_does_not_block_a_first_sign_in(local):
+    added = _owner_does(local, lambda a, t: a.add_member(t, WS, email="someone@example.com", roles=["operator"]))
+    _owner_does(local, lambda a, t: a.remove_member(t, WS, added["member_id"]))
+    assert local.sign_in(local.browser(), "chi@example.com").status_code == 303
+    assert _person_roles(local.plat, "chi@example.com")[WS][0] == {"admin", "engineer", "operator"}
+
+
+def test_the_sign_in_pages_say_the_code_is_in_the_terminal_and_a_mailing_login_still_says_email(local, site):
+    c = local.browser()
+    page = c.get("/web/login", headers=HTML).text
+    assert "terminal running rplat web" in page and "We email you" not in page and "Email me" not in page
+    r = c.post("/web/login", data={"email": "chi@example.com"}, headers=POST)
+    assert "Check the terminal" in r.text and "Check your email" not in r.text and "We sent" not in r.text
+    ch = re.search(r'name="challenge" value="([^"]+)"', r.text).group(1)
+    r = c.post("/web/login/code", data={"challenge": ch, "code": "WRONG-WRONG", "email": "chi@example.com"},
+               headers=POST)
+    assert r.status_code == 401 and "terminal running rplat web" in r.text
+    other = site.client()
+    page = other.get("/web/login", headers=HTML).text
+    assert "We email you a sign-in code" in page and "terminal" not in page
+    r = other.post("/web/login", data={"email": "x@example.com"}, headers={**HTML, "origin": KIT_ORIGIN})
+    assert "Check your email" in r.text and "terminal" not in r.text
