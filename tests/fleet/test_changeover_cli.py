@@ -100,3 +100,12 @@ def test_no_cycle_start_ends_the_run_with_exit_1():
               "--episode-s", "0.4")
     assert r.exit_code == 1
     assert json.loads(r.output)["ended"] == "no cycle start within 0.2 s"
+
+
+def test_a_line_adapter_whose_package_is_missing_is_refused_by_name(monkeypatch):
+    from rplat import slots
+
+    cls = slots.adapters("line_io")["modbus_testserver"]
+    monkeypatch.setattr(cls, "REQUIRES", ("pkg:no_such_package_c03",))
+    r = rplat("line", "run", "--station", "sim6", "--line", "modbus_testserver", "--cycles", "1")
+    assert r.exit_code == 2 and "missing package no_such_package_c03" in r.output

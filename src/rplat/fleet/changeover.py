@@ -5,7 +5,9 @@ finished only when every step is done. Until then the station runs no line cycle
 ``rplat.fleet.line`` at every cycle start).
 
 Records. No new schema: a changeover is an append-only list of meta ``Event`` rows on the station, each carrying
-the changeover id (the id of its ``changeover_started`` event) and a sequence number:
+the changeover id (the id of its ``changeover_started`` event), its number within the changeover (``seq``) and its
+number among the station's changeover events (``station_seq``, 0, 1, 2, ...). Events are read in ``station_seq`` order,
+never in store time order, which can tie or step back; a gap or a repeat is a broken record that blocks:
 
 - ``changeover_started``: the task it moves to, the task it moves from (the last finished changeover's, or none),
   the checklist (step names and what each one asks), who started it.
@@ -145,9 +147,25 @@ def _events(meta: Any, workspace_id: str, station_id: str) -> list[Any]:
 def history(meta: Any, workspace_id: str, station_id: str) -> list[Changeover]:
     """Every changeover of the station, oldest first. An event that does not fit (an unknown changeover, a sequence
     out of order, an unknown step or state) is refused, never skipped: the record is broken and nothing may run."""
+    return _fold(meta, workspace_id, station_id)[0]
+
+
+def _ordered(events: list[Any]) -> list[Any]:
+    """The station's changeover events in the order they were written: by their station sequence number (0, 1, 2,
+    ...), never by store time, which can tie or step back. A gap, a repeat or a missing number is a broken record."""
+    nums = [dict(e.data).get("station_seq") for e in events]
+    if any(type(n) is not int for n in nums) or sorted(nums) != list(range(len(events))):
+        raise ChangeoverRefused(f"the station's changeover events are numbered {sorted(nums, key=str)!r}, not 0 to "
+                                f"{len(events) - 1}: the changeover record is broken")
+    return [e for _, e in sorted(zip(nums, events), key=lambda p: p[0])]
+
+
+def _fold(meta: Any, workspace_id: str, station_id: str) -> tuple[list[Changeover], int]:
+    """(every changeover, oldest first; how many changeover events the station has)."""
     out: dict[str, Changeover] = {}
     order: list[str] = []
-    for e in _events(meta, workspace_id, station_id):
+    events = _ordered(_events(meta, workspace_id, station_id))
+    for e in events:
         d = dict(e.data)
         if e.type == STARTED:
             co = Changeover(id=e.id, station_id=station_id, workspace_id=workspace_id, to_task_id=d.get("to_task_id"),
@@ -181,7 +199,7 @@ def history(meta: Any, workspace_id: str, station_id: str) -> list[Changeover]:
         else:
             co.state = "finished" if e.type == FINISHED else "cancelled"
             co.ended_by = d.get("by")
-    return [out[i] for i in order]
+    return [out[i] for i in order], len(events)
 
 
 def current(meta: Any, workspace_id: str, station_id: str) -> Changeover | None:
@@ -214,19 +232,22 @@ def gate_problems(meta: Any, workspace_id: str, station_id: str, task_id: str | 
 # ------------------------------------------------------------ writing (each check and its write under ``lock``)
 
 
-def _put(meta: Any, co_or_ws: Any, station_id: str, type_: str, data: dict[str, Any]) -> Any:
+def _put(meta: Any, workspace_id: str, station_id: str, n: int, type_: str, data: dict[str, Any]) -> Any:
+    """Write the station's changeover event number ``n`` (``station_seq``). Caller holds the lock and read ``n``
+    under it."""
     from rplat.schema import Event
 
-    ws = co_or_ws if isinstance(co_or_ws, str) else co_or_ws.workspace_id
-    return meta.put(Event(workspace_id=ws, station_id=station_id, type=type_, data=data))
+    return meta.put(Event(workspace_id=workspace_id, station_id=station_id, type=type_,
+                          data={**data, "station_seq": n}))
 
 
-def _open(meta: Any, workspace_id: str, station_id: str) -> Changeover:
-    co = current(meta, workspace_id, station_id)
-    if co is None or co.state != "open":
+def _open(meta: Any, workspace_id: str, station_id: str) -> tuple[Changeover, int]:
+    """The open changeover and the station's changeover event count."""
+    h, n = _fold(meta, workspace_id, station_id)
+    if not h or h[-1].state != "open":
         raise ChangeoverRefused(f"station {station_id} has no open changeover (start one with `rplat changeover "
                                 "start`)")
-    return co
+    return h[-1], n
 
 
 def _lock(lock: Any) -> Any:
@@ -244,12 +265,12 @@ def start(meta: Any, workspace_id: str, station_id: str, task_id: str, by: str,
     if task is None or task.workspace_id != workspace_id:
         raise ChangeoverRefused(f"task {task_id!r} is not a task in workspace {workspace_id}")
     with _lock(lock):
-        h = history(meta, workspace_id, station_id)
+        h, n = _fold(meta, workspace_id, station_id)
         if h and h[-1].state == "open":
             raise ChangeoverRefused(f"changeover {h[-1].id} is still open on this station: finish or cancel it first")
         done = [c for c in h if c.state == "finished"]
         from_task = done[-1].to_task_id if done else None
-        e = _put(meta, workspace_id, station_id, STARTED, {
+        e = _put(meta, workspace_id, station_id, n, STARTED, {
             "seq": 0, "to_task_id": task_id, "from_task_id": from_task, "by": by,
             "steps": [{"name": s.name, "asks": s.asks} for s in steps]})
     co = current(meta, workspace_id, station_id)
@@ -261,13 +282,13 @@ def mark_done(meta: Any, workspace_id: str, station_id: str, step: str, by: str,
     """Confirm one step. Refused when it is unknown, already done, or an earlier step is still pending."""
     _member(by, "a changeover step")
     with _lock(lock):
-        co = _open(meta, workspace_id, station_id)
+        co, n = _open(meta, workspace_id, station_id)
         _check_step(co, step)
         if co.step_state[step] == DONE:
             raise ChangeoverRefused(f"step {step!r} is already done")
-        _put(meta, co, station_id, STEP, {"changeover_id": co.id, "seq": co.seq + 1, "step": step, "state": DONE,
+        _put(meta, workspace_id, station_id, n, STEP, {"changeover_id": co.id, "seq": co.seq + 1, "step": step, "state": DONE,
                                           "by": by})
-    return _open(meta, workspace_id, station_id)
+    return _open(meta, workspace_id, station_id)[0]
 
 
 def skip(meta: Any, workspace_id: str, station_id: str, step: str, by: str, reason: str,
@@ -280,15 +301,16 @@ def skip(meta: Any, workspace_id: str, station_id: str, step: str, by: str, reas
     if not isinstance(reason, str) or not reason.strip():
         raise ChangeoverRefused("a skip needs a reason")
     with _lock(lock):
-        co = _open(meta, workspace_id, station_id)
+        co, n = _open(meta, workspace_id, station_id)
         _check_step(co, step)
         if co.step_state[step] != PENDING:
             raise ChangeoverRefused(f"step {step!r} is already {co.step_state[step]}")
         exc = meta.put(CheckException(workspace_id=workspace_id, check=f"{KIND}:{step}", skipped_by=by,
                                       reason=reason.strip(), station_id=station_id))
-        _put(meta, co, station_id, STEP, {"changeover_id": co.id, "seq": co.seq + 1, "step": step, "state": SKIPPED,
+        _put(meta, workspace_id, station_id, n, STEP, {"changeover_id": co.id, "seq": co.seq + 1, "step": step,
+                                                        "state": SKIPPED,
                                           "by": by, "reason": reason.strip(), "exception_id": exc.id})
-    return _open(meta, workspace_id, station_id)
+    return _open(meta, workspace_id, station_id)[0]
 
 
 def _check_step(co: Changeover, step: str) -> None:
@@ -304,11 +326,11 @@ def finish(meta: Any, workspace_id: str, station_id: str, by: str, lock: Any = N
     """Close the changeover. Refused while any step is skipped or pending."""
     _member(by, "finishing a changeover")
     with _lock(lock):
-        co = _open(meta, workspace_id, station_id)
+        co, n = _open(meta, workspace_id, station_id)
         why = co.blockers()
         if why:
             raise ChangeoverRefused(f"changeover {co.id} cannot finish: {'; '.join(why)}")
-        _put(meta, co, station_id, FINISHED, {"changeover_id": co.id, "seq": co.seq + 1, "by": by})
+        _put(meta, workspace_id, station_id, n, FINISHED, {"changeover_id": co.id, "seq": co.seq + 1, "by": by})
     out = current(meta, workspace_id, station_id)
     assert out is not None
     return out
@@ -320,8 +342,8 @@ def cancel(meta: Any, workspace_id: str, station_id: str, by: str, reason: str, 
     if not isinstance(reason, str) or not reason.strip():
         raise ChangeoverRefused("a cancel needs a reason")
     with _lock(lock):
-        co = _open(meta, workspace_id, station_id)
-        _put(meta, co, station_id, CANCELLED, {"changeover_id": co.id, "seq": co.seq + 1, "by": by,
+        co, n = _open(meta, workspace_id, station_id)
+        _put(meta, workspace_id, station_id, n, CANCELLED, {"changeover_id": co.id, "seq": co.seq + 1, "by": by,
                                                "reason": reason.strip()})
     out = current(meta, workspace_id, station_id)
     assert out is not None

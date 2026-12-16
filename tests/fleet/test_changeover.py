@@ -170,8 +170,36 @@ def test_a_broken_record_blocks_and_is_never_skipped(world):
 def test_an_event_for_an_unknown_changeover_blocks(world):
     meta, sid, a, b = world
     meta.put(Event(workspace_id=WS, station_id=sid, type=c.FINISHED,
-                   data={"changeover_id": new_id("ev"), "seq": 1, "by": BY}))
+                   data={"changeover_id": new_id("ev"), "seq": 1, "by": BY, "station_seq": 0}))
     assert "has no start" in c.gate_problems(meta, WS, sid, b)[0]
+
+
+@pytest.mark.parametrize("nums", [[0, 0], [0, 2], [1, 2], [0, None], [0, "1"], [0, True]])
+def test_station_event_numbers_with_a_gap_or_a_repeat_block(world, nums):
+    meta, sid, a, b = world
+    co = c.start(meta, WS, sid, b, BY)
+    first = c.history(meta, WS, sid)
+    assert first and first[0].id == co.id
+    ev = meta.get(Event, co.id)
+    meta.put(ev.model_copy(update={"data": {**dict(ev.data), "station_seq": nums[0]}}))
+    meta.put(Event(workspace_id=WS, station_id=sid, type=c.STEP,
+                   data={"changeover_id": co.id, "seq": 1, "step": STEPS[0], "state": "done", "by": BY,
+                         "station_seq": nums[1]}))
+    assert "record is broken" in c.gate_problems(meta, WS, sid, b)[0]
+
+
+def test_events_are_read_in_the_order_written_not_store_time(world, monkeypatch):
+    """Store time can tie or step back (a clock set back, two writes in one tick): the fold must not care."""
+    meta, sid, a, b = world
+    c.start(meta, WS, sid, b, BY)
+    walk(meta, sid)
+    c.finish(meta, WS, sid, BY)
+    c.start(meta, WS, sid, a, BY)
+    find = meta.find
+    monkeypatch.setattr(meta, "find", lambda cls, **w: list(reversed(find(cls, **w))))
+    h = c.history(meta, WS, sid)
+    assert [co.state for co in h] == ["finished", "open"] and h[-1].to_task_id == a and h[-1].from_task_id == b
+    assert c.mark_done(meta, WS, sid, STEPS[0], BY).step_state[STEPS[0]] == "done"
 
 
 def test_another_workspace_is_not_seen(world):

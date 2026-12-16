@@ -211,3 +211,14 @@ def test_bad_waits_are_refused(plc, kw):
 def test_a_simulated_line_needs_inject():
     with pytest.raises(LineRefused, match="inject"):
         SimulatedLine(_Line(()), 1)
+
+
+def test_a_gate_that_cannot_be_read_is_closed(plc):
+    def broken(task):
+        raise OSError("meta store gone")
+
+    plc.inject("part_present", True)
+    lc = cycle(plc, gate=broken)
+    script(plc, {2: [("cycle_start", True)]})
+    assert lc.wait(0) is False and lc.cycles == 0
+    assert lc.ended == "changeover gate: the changeover record cannot be read: OSError: meta store gone"

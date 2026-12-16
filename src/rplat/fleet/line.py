@@ -149,7 +149,10 @@ class LineCycle:
                 self._log("signal", signal="cycle_start", value=True, episode_index=index, cycle=self.cycles + 1)
                 if not self._part_present(index):
                     continue
-                why = self.gate(self.task_id)
+                try:
+                    why = self.gate(self.task_id)
+                except Exception as e:  # noqa: BLE001 (a gate that cannot be read is closed)
+                    why = [f"the changeover record cannot be read: {type(e).__name__}: {e}"]
                 if why:
                     return self._end("changeover gate: " + "; ".join(why))
                 self.cycles += 1

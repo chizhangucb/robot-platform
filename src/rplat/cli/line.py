@@ -92,6 +92,12 @@ def register(app: typer.Typer) -> None:
         except (ConfigError, OSError) as e:
             typer.echo(str(e), err=True)
             raise typer.Exit(2) from None
+        from rplat.slots import unmet
+
+        missing = [unmet(r) for r in slots.adapters("line_io")[line].REQUIRES if r.startswith("pkg:") and unmet(r)]
+        if missing:  # a hardware need is the operator's to meet; a missing package is refused here, by name
+            typer.echo(f"line {line}: {'; '.join(missing)} (install the extra that has it)", err=True)
+            raise typer.Exit(2)
         try:
             adapter = slots.create("line_io", line, **settings)
         except (TypeError, ValueError) as e:
