@@ -9,7 +9,10 @@ Running a plan is one recorded session of one episode on the simulated station, 
 ``PlanDriver`` where a policy would sit: each call it steps the running skill, starts the next when one finishes,
 and once the plan is done, or a skill ends not ok or fails, holds at the last command System 0 let through (the
 rest of the plan is skipped, never run past a failure). Never at a row a skill proposed: only some rows of each
-chunk run, so a proposed row can be ahead of the arm. Frames are recorded with control source ``planner``; the episode and the ``planner_load``
+chunk run, so a proposed row can be ahead of the arm. The driver steps each skill and decides that the plan has
+ended under the loop's halt lock (``rplat.station.executor.Halt``) and sets the halt before letting it go, and the
+loop writes a row only under that lock: from the instant a skill fails no row is written again, whichever thread
+stalls where, and the loop holds the command it last applied itself. Frames are recorded with control source ``planner``; the episode and the ``planner_load``
 event name the planner config, and no checkpoint (ADR 0011). The outcome is the station's own judgement (the sim's
 success signal), never the planner's. What each skill did is returned and recorded as an ``agent_plan_result``
 event.
@@ -140,12 +143,17 @@ class PlanDriver:
     CAPABILITIES = frozenset({"chunks"})
 
     def __init__(self, skills: Any, plan: Sequence[Mapping[str, Any]], *, horizon: int, dt: float,
-                 applied: Callable[[], Mapping[str, float] | None] | None = None):
+                 applied: Callable[[], Mapping[str, float] | None] | None = None, halt: Any = None):
+        from rplat.station.executor import Halt
+
         self.skills, self.horizon, self.dt = skills, horizon, dt
-        #: the last command System 0 let through, by joint name (``ControlLoop.applied``): where the plan holds once
-        #: it ends. Only some rows of each chunk run (``steps_per_call`` of ``horizon``), so a row the driver proposed
-        #: is never a hold target: holding at one moves the arm on after the plan has stopped
+        #: the last command System 0 let through, by joint name (``ControlLoop.applied``): what the hold reply records.
+        #: The loop never runs that reply: once the plan ends it holds its own last applied command (``halt``)
         self.applied = applied
+        #: the loop's halt (``ControlLoop.executor.halt``): taken around every skill start and step and the decision
+        #: that the plan has ended, and set by that decision, so from the instant a skill fails (or the plan ends) no
+        #: row is written again, whatever thread stalls where. Its own one when the driver runs outside a loop
+        self.halt = halt if halt is not None else Halt()
         self.plan = [dict(s) for s in plan]
         if not self.plan:
             raise PlanRefused("the plan has no steps")
@@ -180,10 +188,10 @@ class PlanDriver:
         return all(r.state == "ok" for r in self.results)
 
     def _hold(self, inp: Any):
-        """Every row at the last applied command (what System 0 last let through), so nothing moves once the plan
-        has ended. With no applied command to read (nothing sent yet, or a driver run outside a loop) it holds where
-        the arm reads. A command that does not name every column, or a value that is not finite, raises: the loop
-        then holds through System 0 (``PolicyError``), never at a guess."""
+        """The reply once the plan has ended: every row at the last applied command (what System 0 last let
+        through), else, with none to read (nothing sent yet, or a driver run outside a loop), where the arm reads. A
+        record only: the loop has halted (``halt``) and holds its own last applied command, never a row of this. A
+        command that does not name every column, or a value that is not finite, raises (a failed call)."""
         from rplat.schema import ActionChunk
 
         names = self._act.names
@@ -217,31 +225,55 @@ class PlanDriver:
                            data=tuple(x for r in rows for x in r))
 
     def infer(self, inp: Any):
+        """The next chunk of the running skill, or, once the plan has ended (every step ok, a skill not ok or
+        failed), the hold reply. The skill's work and the decision run under the loop's halt lock, and an end sets
+        the halt before the lock is let go: no row is being written while a skill decides, and none is written
+        after it failed. Never call it from inside the loop's ``_send`` (the lock is not reentrant)."""
         with self._lock:
-            while self._i < len(self.plan):
-                r = self.results[self._i]
+            halt = self.halt
+            with halt.lock:
                 try:
-                    if not self._started:
-                        self.skills.start(r.skill, dict(r.args))
-                        self._started, r.state = True, "running"
-                    st = self.skills.step(inp)
-                except Exception as e:  # a skill that raises ends the plan here, held
-                    r.state, r.error = "failed", f"{type(e).__name__}: {e}"
-                    self._i = len(self.plan)
-                    break
-                if st.done:
-                    r.state = "ok" if st.ok is True else "not ok"
-                    self._started = False
-                    self._i = self._i + 1 if r.state == "ok" else len(self.plan)
-                    continue
-                r.steps += 1
-                try:
-                    return self._fit(st.chunk)
-                except Exception as e:  # a chunk the station cannot run: the plan ends here, held
-                    r.state, r.error = "failed", f"{type(e).__name__}: {e}"
-                    self._i = len(self.plan)
-                    break
-            return self._hold(inp)
+                    chunk = self._next(inp)
+                except BaseException as e:  # the driver itself failed: the plan ends here all the same
+                    halt.set(f"the plan driver failed: {type(e).__name__}: {e}")
+                    raise
+                if chunk is None:
+                    halt.set(self._ended())
+            return chunk if chunk is not None else self._hold(inp)
+
+    def _ended(self) -> str:
+        bad = next((r for r in self.results if r.state in ("failed", "not ok")), None)
+        if bad is None:
+            return "the plan finished" if self.finished else "the plan ended"
+        return f"skill {bad.skill!r} {bad.state}" + (f": {bad.error}" if bad.error else "")
+
+    def _next(self, inp: Any):
+        """Step the plan: the running skill's next chunk in the station's shape, or None once the plan has ended
+        (the rest of the plan is never run past a skill that ended not ok or failed). Caller holds the halt lock."""
+        while self._i < len(self.plan):
+            r = self.results[self._i]
+            try:
+                if not self._started:
+                    self.skills.start(r.skill, dict(r.args))
+                    self._started, r.state = True, "running"
+                st = self.skills.step(inp)
+            except Exception as e:  # a skill that raises ends the plan here, held
+                r.state, r.error = "failed", f"{type(e).__name__}: {e}"
+                self._i = len(self.plan)
+                return None
+            if st.done:
+                r.state = "ok" if st.ok is True else "not ok"
+                self._started = False
+                self._i = self._i + 1 if r.state == "ok" else len(self.plan)
+                continue
+            r.steps += 1
+            try:
+                return self._fit(st.chunk)
+            except Exception as e:  # a chunk the station cannot run: the plan ends here, held
+                r.state, r.error = "failed", f"{type(e).__name__}: {e}"
+                self._i = len(self.plan)
+                return None
+        return None
 
 
 @dataclass
@@ -393,7 +425,8 @@ def run_plan_session(platform: Any, wiring: Any, *, plan: Sequence[Mapping[str, 
                              control_source="planner",
                              record_checkpoint=False, planner_config_id=planner_config.id)
         holder["loop"] = loop
-        driver.applied = loop.applied  # the plan holds at what System 0 last let through, never a proposed row
+        driver.applied = loop.applied  # what the hold reply records
+        driver.halt = loop.executor.halt  # a plan that ends halts the loop's rows at once (Halt)
         start = [x for r, x in zip(limits.joint_order, loop.start_pose.pose) if r.startswith(f"{role}/")]
         ic = initial_condition if initial_condition is not None else InitialCondition(seed=seed,
                                                                                      arm_start={role: start})

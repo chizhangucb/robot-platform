@@ -17,7 +17,8 @@ One episode, all on one tick schedule (tick ``k`` is due at ``t0 + k * period``)
    start pose is checked again on a fresh reading right before the first policy command: an arm pushed off it while
    the call ran blocks the episode.
 5. ``episode_start``, then policy ticks: the executor picks each tick's row (``late`` and ``stale`` flags, see
-   ``rplat.station.executor``), System 0 checks and writes it, and the loop records the commanded action, the
+   ``rplat.station.executor``), System 0 checks and writes it (under the policy's halt lock, from the last look at
+   the halt through the write: a policy that halted gets a hold instead), and the loop records the commanded action, the
    applied action and the control step with its control source and chunk provenance. After the command it reads
    the arm and the cameras, records them, and starts the next policy call when one is due.
 6. ``System0.stop``, ``episode_end``, one more sensor sample so the writer can commit the episode, and a
@@ -788,6 +789,28 @@ class ControlLoop:
             self._record_step(t_issue, commanded, (step.applied, t_applied), source, call_id, offset, flags)
         return t_issue
 
+    def _send(self, pick: Any) -> int:
+        """One policy tick: the picked row through ``_tick``, under the policy's halt lock (``executor.halt``) from
+        the last look at the halt through System 0's write. A policy that halted while this row was being picked
+        (a skill of a plan failed) gets a hold instead: the command System 0 last applied, as this thread holds it.
+        The lock is waited for no longer than the row's own deadline less System 0's margin (a skill still deciding
+        past that): then the tick holds, flagged ``stale``, as for any row whose time passed before it went out.
+        A hold (no row) needs no lock: it moves nothing."""
+        kw: dict[str, Any] = {"source": self.control_source, "call_id": pick.call_id, "offset": pick.offset}
+        if pick.target is None:
+            return self._tick(None, flags=pick.flags, **kw)
+        halt = self.executor.halt
+        with stop_signals.held():  # taken means released: a stop's interrupt waits for the release
+            wait_ns = 0 if pick.deadline_ns is None else pick.deadline_ns - self._margin_ns - self._now()
+            if not halt.lock.acquire(timeout=max(0.0, wait_ns / 1e9)):
+                return self._tick(None, flags=tuple(f for f in pick.flags if f != "late") + ("stale",), **kw)
+            try:
+                if halt.reason is not None:
+                    return self._tick(None, source=self.control_source)
+                return self._tick(pick.target, flags=pick.flags, deadline_ns=pick.deadline_ns, **kw)
+            finally:
+                halt.lock.release()
+
     def system0_margin_ns(self) -> int:
         """How long ``System0.command`` takes from the call to the end of the write: the 95th percentile of the
         last 100 ticks (the median while there are fewer than 20). A single slow call does not hold every row after
@@ -963,9 +986,7 @@ class ControlLoop:
                         c = pick.stale_call
                         self._event("chunk_stale", {"policy_call_id": c.call_id, "offset": pick.offset,
                                                     "horizon": c.chunk.horizon}, episode_id=result.episode_id)
-                    t_issue = self._tick(pick.target, source=self.control_source, call_id=pick.call_id,
-                                         offset=pick.offset,
-                                         flags=pick.flags, deadline_ns=pick.deadline_ns)
+                    t_issue = self._send(pick)
                     for f in self._last_flags:
                         result.flags[f] = result.flags.get(f, 0) + 1
                     n_policy += 1
