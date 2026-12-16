@@ -1195,7 +1195,7 @@ def file_state_of(ended: Ended) -> str:
 def _steps(steps: Sequence[tuple[str, Callable[[], Any]]], problems: list[str],
            caught: list[BaseException]) -> list[Any]:
     """Run every step, each one in a ``finally`` of the one before, whatever it raises (Ctrl-C included). A step
-    that raised an exception is a problem (``<what>: <error>``); an interrupt (Ctrl-C, a stop signal) is no failure
+    that raised an exception is a problem (``<what>: <error>``, then its notes); an interrupt (Ctrl-C, a stop signal) is no failure
     of the step and is only kept in ``caught``, to raise once everything is done."""
     out: list[Any] = [None] * len(steps)
 
@@ -1206,8 +1206,8 @@ def _steps(steps: Sequence[tuple[str, Callable[[], Any]]], problems: list[str],
         try:
             out[i] = fn()
         except BaseException as e:  # noqa: BLE001 - every step runs; the first interrupt is raised later
-            if isinstance(e, Exception):
-                problems.append(f"{what}: {type(e).__name__}: {e}")
+            if isinstance(e, Exception):  # with its notes: a step that failed twice says both
+                problems.append("; ".join([f"{what}: {type(e).__name__}: {e}", *(getattr(e, "__notes__", None) or ())]))
             caught.append(e)
         finally:
             run(i + 1)
@@ -1526,7 +1526,8 @@ def finish_run(platform: Any, out: Any, ended: Ended, interrupt: BaseException |
             out.file_state = FILE_INDEXED
             out.blob_problem = not_stored(stored, built)
             out.blob_key = f"sessions/{Path(out.path).name}" if out.blob_problem is None else None
-            after_index(built)
+            with stop_signals.held():  # indexed: its labels land with it, a Ctrl-C waits (a catch-up skips it now)
+                after_index(built)
     except BaseException as e:
         if isinstance(e, Exception) and interrupt is None:
             raise

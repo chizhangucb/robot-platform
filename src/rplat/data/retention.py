@@ -479,7 +479,8 @@ def _drop_working_copies(ds: Datasets, keys: Iterable[str], deciders: Iterable[S
     """Once every blob key of a group is deleted: the working copy of each key in the home (``<home>/<key>``, where
     a station run writes its session file and stores the same bytes under the same key, CHI-980) is removed too,
     bound the same way as the blob delete (F1): only while its bytes are bytes a deciding session recorded for that
-    key. One with other bytes, or no recorded hash, is left as it is and named. Returns one line per copy left."""
+    key. One with other bytes, or no recorded hash, or that cannot be read or removed, is left as it is and named.
+    Returns one line per copy left."""
     from rplat.data.session import sha256_file
 
     if ds.home is None:
@@ -488,15 +489,18 @@ def _drop_working_copies(ds: Datasets, keys: Iterable[str], deciders: Iterable[S
     left: list[str] = []
     for k in keys:
         p = ds.home / k
-        if not p.is_file():
-            continue
-        want = set().union(*(_recorded(ds, s, k) for s in deciders if k in _keys(s)))
-        got = sha256_file(p)
-        if got not in want:
-            left.append(f"working copy {p} holds other bytes than the deleted session recorded (sha256 {got[:12]}): "
-                        "left as is")
-            continue
-        p.unlink(missing_ok=True)
+        try:  # the blob is deleted already: a copy that cannot be read or removed is named, never a stuck delete
+            if not p.is_file():
+                continue
+            want = set().union(*(_recorded(ds, s, k) for s in deciders if k in _keys(s)))
+            got = sha256_file(p)
+            if got not in want:
+                left.append(f"working copy {p} holds other bytes than the deleted session recorded (sha256 "
+                            f"{got[:12]}): left as is")
+                continue
+            p.unlink(missing_ok=True)
+        except OSError as e:
+            left.append(f"working copy {p} not removed: {type(e).__name__}: {e}")
     return left
 
 

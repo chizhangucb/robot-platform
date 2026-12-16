@@ -390,6 +390,29 @@ def test_a_person_s_outcome_set_during_a_catch_up_is_never_overridden(tmp_path, 
     assert Index(p.home / "index").episode(ep.id).outcome == person
 
 
+def test_a_ctrl_c_while_labelling_still_leaves_every_label(tmp_path, monkeypatch):
+    """Grok self-check: a Ctrl-C while the run labelled its indexed episodes left them unlabelled, and a catch-up
+    skips an indexed file. The labelling now runs with stop signals held: the Ctrl-C waits for the last label."""
+    from rplat.station import collect as C
+
+    p = Platform.ephemeral(tmp_path / "home")
+    real = C.attach_label
+    sent = []
+
+    def attach_label(*a, **kw):
+        if not sent:
+            sent.append(1)
+            sigint("first label")
+        return real(*a, **kw)
+
+    monkeypatch.setattr(C, "attach_label", attach_label)
+    out = interrupted_collect(p, episode_s=3.0, seed=3)
+    assert sent and out.file_state == FILE_INDEXED
+    (ep,) = Index(p.home / "index").episodes(out.session_id)
+    labels = [(r["key"], r["value"]) for r in Index(p.home / "index").rows("label") if r["episode_id"] == ep.id]
+    assert ("label", "teleop:scripted_expert") in labels and any(k == "outcome" for k, _ in labels), labels
+
+
 # ---------------------------------------------------------------- CHI-992: a failed setup reports every cleanup failure
 
 
@@ -434,6 +457,50 @@ def test_a_failed_setup_reports_a_failed_sim_close_and_leaves_nothing_open(tmp_p
     workers = [t for t in threading.enumerate() if t.ident not in before and t.name == "policy-calls"]
     assert not any(t.is_alive() for t in workers)
     assert len(files(p)) == 1  # the first collect's: the failed setup's file is removed
+
+
+def test_a_sim_station_whose_connect_fails_part_way_is_left_disconnected(monkeypatch):
+    """Grok self-check: a connect that marked the arm connected and then failed (Ctrl-C) left it connected."""
+    from rplat.adapters.robot.sim6 import Sim6Arm as Sim6
+
+    real = Sim6.connect
+
+    def connect(self):
+        real(self)
+        raise KeyboardInterrupt("probe: Ctrl-C after the arm connected")
+
+    monkeypatch.setattr(Sim6, "connect", connect)
+    st = SimStation(SimWiring(control_hz=30.0), allow_fakes=True)
+    with pytest.raises(KeyboardInterrupt):
+        st.open()
+    assert st.robot.connected is False
+
+
+def test_a_sim_station_close_that_fails_twice_raises_the_first_and_names_the_second(monkeypatch):
+    """Grok self-check: the arm's disconnect failing replaced the cameras' close failure; the setup error then named
+    only one. The first is raised, the second is a note on it, and a failed setup's note carries both."""
+    from rplat.adapters.robot.sim6 import Sim6Arm as Sim6
+    from rplat.adapters.sensors.sim import SimSensors
+
+    st = SimStation(SimWiring(control_hz=30.0), allow_fakes=True).open()
+
+    def close(self):
+        raise RuntimeError("probe: the cameras did not close")
+
+    def disconnect(self):
+        raise RuntimeError("probe: arm bus stuck")
+
+    monkeypatch.setattr(SimSensors, "close", close)
+    monkeypatch.setattr(Sim6, "disconnect", disconnect)
+    with pytest.raises(RuntimeError, match="cameras did not close") as got:
+        st.close()
+    assert any("disconnecting the arm failed too: RuntimeError: probe: arm bus stuck" in n
+               for n in got.value.__notes__)
+    caught: list[BaseException] = []
+    problems: list[str] = []
+    L._steps([("closing the simulator failed", st.close)], problems, caught)
+    assert problems == ["closing the simulator failed: RuntimeError: probe: the cameras did not close; "
+                        "disconnecting the arm failed too: RuntimeError: probe: arm bus stuck"], problems
 
 
 # ---------------------------------------------------------------- CHI-1002: enrolment under the index lock

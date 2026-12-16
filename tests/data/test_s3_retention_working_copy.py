@@ -85,3 +85,23 @@ def test_a_run_stopped_between_the_blob_delete_and_the_working_copy_is_finished_
         out = retention.recover(world.ds, lease=lease)
     assert [v.reason for v in out if v.session_id == ses.id] == ["deleted"]
     assert not copy.exists()
+
+
+def test_a_working_copy_that_cannot_be_read_is_named_and_the_delete_is_recorded(world):
+    """Grok self-check: an unreadable working copy raised after the blob delete, so the delete was never recorded
+    and every later recovery raised again on the same file. It is now named in the verdict and the delete lands."""
+    import os
+
+    ses, copy = station_session(world, "a")
+    copy.chmod(0)
+    try:
+        if os.access(copy, os.R_OK):
+            pytest.skip("this user reads a file with no permissions (root)")
+        p = retention.apply(world.ds, RULE, now_ns=NOW)
+        v = verdict(p, ses.id)
+        assert v.reason == "deleted" and "not removed: PermissionError" in v.detail, v
+        assert not world.ds.blob.exists(ses.raw_log_key) and copy.exists()
+        assert not world.platform.meta.find(Event, type="raw_session_deleting")
+        assert world.platform.meta.find(Event, type="raw_session_deleted")
+    finally:
+        copy.chmod(0o644)
