@@ -408,3 +408,163 @@ def test_hosting_pins_the_checkpoint_and_records_where_it_ran(served):
         with pytest.raises(ServerRefused, match="key_map"):
             OpenpiPolicy.host(p, checkpoint=ck3, config={"url": server.url, "keys": KEYS}, rate_hz=30,
                               allow_fakes=False)
+
+
+# ---------------------------------------------------------------- a scripted raw server (self-check findings)
+
+IDENT = "settings:" + "ab" * 32
+
+
+def _read_frame(conn) -> bytes:
+    data = b""
+    while len(data) < 2:
+        data += conn.recv(65536)
+    n, i = data[1] & 0x7F, 2
+    if n >= 126:
+        i = 4 if n == 126 else 10
+        while len(data) < i:
+            data += conn.recv(65536)
+        n = int.from_bytes(data[2:i], "big")
+    while len(data) < i + 4 + n:
+        data += conn.recv(65536)
+    mask = data[i:i + 4]
+    return bytes(b ^ mask[j % 4] for j, b in enumerate(data[i + 4:i + 4 + n]))
+
+
+def _scripted_server(d, script):
+    """A unix socket websocket server that runs ``script(conn)`` after the upgrade."""
+    import base64
+    import hashlib
+
+    path = str(d / "s.sock")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    srv.listen(1)
+
+    def serve():
+        with contextlib.suppress(OSError):
+            conn, _ = srv.accept()
+            with conn:
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    buf += conn.recv(4096)
+                key = [ln.split(b":", 1)[1].strip() for ln in buf.split(b"\r\n")
+                       if ln.lower().startswith(b"sec-websocket-key")][0]
+                accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+                conn.sendall(OK_HEAD.replace(b"{accept}", accept) + b"\r\n")
+                script(conn)
+
+    threading.Thread(target=serve, daemon=True).start()
+    return srv, f"unix://{path}"
+
+
+def _reply(call_id, ident, value, rows=10, cols=6):
+    return frame(openpi.pack({"actions": np.full((rows, cols), value), "rplat/call_id": call_id,
+                              "rplat/identity": ident}))
+
+
+def test_a_reply_sent_ahead_for_the_next_call_is_never_taken_as_its_answer(short_dir):
+    """The server answers call 1, then, before call 2 is sent, a frame carrying the id call 2 would get if ids
+    counted up. Call 2 must not return it."""
+    import time
+
+    def script(conn):
+        conn.sendall(frame(openpi.pack({"rplat/identity": IDENT})))
+        cid = openpi.unpack(_read_frame(conn), max_len=64, what="r")["rplat/call_id"]
+        head, _, tail = cid.rpartition("-")
+        guess = f"{head}-{int(tail) + 1}" if tail.isdigit() else f"{head}-2"
+        conn.sendall(_reply(cid, IDENT, 0.0))
+        time.sleep(0.1)
+        conn.sendall(_reply(guess, IDENT, 0.77))
+        time.sleep(0.5)
+
+    srv, url = _scripted_server(short_dir, script)
+    c = _connect(url)
+    try:
+        assert c.infer(state()).data[0] == 0.0
+        import time as _t
+
+        _t.sleep(0.2)
+        with pytest.raises(WrongReply):
+            c.infer(state(0.2))
+    finally:
+        c.close()
+        srv.close()
+
+
+def test_call_ids_cannot_be_predicted_from_earlier_ones(served, client):
+    import rplat.adapters.policy._vendor as vendor
+
+    ids = []
+    real = OpenpiPolicy._call
+    try:
+        OpenpiPolicy._call = lambda self, inp, call_id, deadline: (ids.append(call_id), real(self, inp, call_id,
+                                                                                            deadline))[1]
+        for _ in range(3):
+            client.infer(state())
+    finally:
+        OpenpiPolicy._call = real
+    tails = [i.rpartition("-")[2] for i in ids]
+    assert len(set(ids)) == 3 and not all(t.isdigit() for t in tails), ids
+    assert all(len(i) <= vendor.MAX_CALL_ID for i in ids)
+
+
+@pytest.mark.parametrize("ident", [IDENT + "\n", " " + IDENT, IDENT.upper()])
+def test_an_identity_with_anything_around_it_is_refused(short_dir, ident):
+    def script(conn):
+        conn.sendall(frame(openpi.pack({"rplat/identity": ident})))
+        import time
+
+        time.sleep(0.3)
+
+    srv, url = _scripted_server(short_dir, script)
+    try:
+        with pytest.raises(ServerRefused, match="rplat/identity"):
+            _connect(url)
+    finally:
+        srv.close()
+    with pytest.raises(ValueError, match="identity"):
+        OpenpiPolicy("unix:///tmp/x.sock", **{**settings(scripted()), "identity": ident})
+
+
+def test_b01s_identity_and_sha_checks_take_no_trailing_newline():
+    from rplat.adapters.policy import http
+
+    assert not http._IDENTITY.match(IDENT + "\n") and not http._SHA.match("ab" * 32 + "\n")
+    with pytest.raises(ValueError, match="identity"):
+        http.HttpPolicy(url="http://127.0.0.1:1", identity=IDENT + "\n")
+
+
+@pytest.mark.parametrize("version", [" ", "\n", "v1\n", " v1", "v\x001"])
+def test_a_blank_or_padded_server_version_is_refused(short_dir, version):
+    def script(conn):
+        conn.sendall(frame(openpi.pack({"rplat/identity": IDENT, "rplat/server_version": version})))
+        import time
+
+        time.sleep(0.3)
+
+    srv, url = _scripted_server(short_dir, script)
+    try:
+        with pytest.raises(ServerRefused, match="server_version"):
+            _connect(url)
+    finally:
+        srv.close()
+    with pytest.raises(ValueError, match="server_version"):
+        OpenpiPolicy("unix:///tmp/x.sock", **{**settings(scripted()), "server_version": version})
+
+
+@pytest.mark.parametrize("instruction", [float("nan"), None, b"go", 3])
+def test_an_instruction_that_is_not_text_is_refused_before_anything_is_sent(instruction):
+    p = slots.create("policy", "fake_futures")
+    keys = {"follower/joint_states": "s", "cam_top": "i", "instruction": "prompt"}
+    with FakeOpenpiServer(p, keys) as server:
+        c = OpenpiPolicy.connect(server.url, observation_spec=p.observation_spec(), action_spec=p.action_spec(),
+                                 horizon=4, dt=0.05, keys=keys)
+        try:
+            obs = {"follower/joint_states": np.zeros((2, 6), np.float32),
+                   "cam_top": np.zeros((48, 64, 3), np.uint8)}
+            with pytest.raises(ValueError, match="instruction"):
+                c.infer(PolicyInput(observations=obs, instruction=instruction))
+            assert server.calls == 0
+        finally:
+            c.close()

@@ -100,6 +100,11 @@ def array_from(raw: Any, dtype_str: Any, shape: Any, what: str) -> Any:
     return np.frombuffer(bytes(raw), dtype=dt).reshape(tuple(shape))
 
 
+def plain_text(v: Any, limit: int = 200) -> bool:
+    """Text a person can read, as stated: not blank, no space around it, nothing unprintable, at most ``limit``."""
+    return isinstance(v, str) and 0 < len(v) <= limit and v == v.strip() and v.isprintable()
+
+
 def capabilities_for(observation_spec: Sequence[Any]) -> frozenset[str]:
     """What a client for these specs can honestly state: chunks and remote, plus language and history from the
     observation spec. Never predicted futures, which neither vendor wire carries."""
@@ -174,8 +179,8 @@ class VendorPolicy(Policy):
         self.dt = _seconds(dt, "dt")
         if identity is not None and not (isinstance(identity, str) and _IDENTITY.match(identity)):
             raise ValueError(f"identity must be artifact:<sha256> or settings:<sha256>, got {str(identity)[:80]!r}")
-        if server_version is not None and (not isinstance(server_version, str) or not server_version):
-            raise ValueError(f"server_version must be text, got {server_version!r}")
+        if server_version is not None and not plain_text(server_version):
+            raise ValueError(f"server_version must be printable text with no space around it, got {server_version!r}")
         caps = capabilities_for(obs)
         if frozenset(type(self).CAPABILITIES) != caps:
             raise ValueError(f"this client class states {sorted(type(self).CAPABILITIES)}, these specs need "
@@ -188,7 +193,6 @@ class VendorPolicy(Policy):
         self._loaded: dict[str, Any] | None = None  # the handshake facts the session loaded
         self._session = False  # the current connection passed the handshake checks
         self._nonce = secrets.token_hex(8)
-        self._seq = 0
         self.calls = 0
 
     # ------------------------------------------------------------ transport hooks
@@ -263,8 +267,9 @@ class VendorPolicy(Policy):
             raise refuse(f"{where}: its handshake states no {IDENTITY_KEY} (artifact:<sha256> or settings:<sha256>), "
                          f"got {str(ident)[:80]!r}: it does not speak {PROFILE} (see docs/NEEDS.md), so its replies "
                          "cannot be tied to what it serves")
-        if version is not None and (not isinstance(version, str) or not version):
-            raise refuse(f"{where}: its {VERSION_KEY} {str(version)[:80]!r} is not text")
+        if version is not None and not plain_text(version):
+            raise refuse(f"{where}: its {VERSION_KEY} {str(version)[:80]!r} is not printable text with no space "
+                         "around it")
         if self.expect_identity is not None and ident != self.expect_identity:
             raise refuse(f"{where}: it serves identity {ident[:21]}, {self.expect_identity[:21]} is pinned")
         if self.expect_version is not None and version != self.expect_version:
@@ -317,11 +322,13 @@ class VendorPolicy(Policy):
 
     def infer(self, inp: PolicyInput):
         check_input(self._obs, inp)  # refused here, as in process, before anything is sent
+        if any(p.kind == "language" for p in self._obs) and not isinstance(inp.instruction, str):
+            raise ValueError(f"the instruction must be text, got {type(inp.instruction).__name__} "
+                             f"{str(inp.instruction)[:80]!r}")  # "" is PolicyInput's own "no instruction"
         with self._lock:
             self.loaded  # noqa: B018
             deadline = time.monotonic() + self.timeout_s
-            self._seq += 1
-            call_id = f"{self._nonce}-{self._seq}"
+            call_id = f"{self._nonce}-{secrets.token_hex(8)}"  # never predictable from earlier ones
             try:
                 self._ensure(deadline)
                 echo, ident, rows = self._call(inp, call_id, deadline)

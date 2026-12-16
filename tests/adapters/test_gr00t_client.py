@@ -298,3 +298,33 @@ def test_ctrl_c_during_the_handshake_closes_the_socket(served, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         Gr00tPolicy.connect(served.url, **settings(served.policy))
     assert made and made[0]._sock is None and made[0]._ctx is None
+
+
+# ---------------------------------------------------------------- self-check findings
+
+IDENT = "settings:" + "ab" * 32
+
+
+def test_an_identity_or_version_with_anything_around_it_is_refused():
+    for ident, version in ((IDENT + "\n", "v"), (IDENT, " "), (IDENT, "\n"), (IDENT, "v1\n")):
+        with FakeGr00tServer(scripted(), KEYS, ACTION_KEYS, server_version=version) as server:
+            server.identity = ident
+            with pytest.raises(ServerRefused, match="rplat/identity|server_version"):
+                Gr00tPolicy.connect(server.url, **settings(server.policy))
+            assert server.calls == 0
+
+
+@pytest.mark.parametrize("instruction", [float("nan"), None, 3])
+def test_an_instruction_that_is_not_text_is_refused_before_anything_is_sent(instruction):
+    p = slots.create("policy", "fake")
+    keys = {"follower/joint_states": "state.arm", "cam_top": "video.top", "instruction": "language.task"}
+    with FakeGr00tServer(p, keys, ACTION_KEYS) as server:
+        c = Gr00tPolicy.connect(server.url, **{**settings(p, keys), "horizon": 4, "dt": 0.05})
+        try:
+            inp = PolicyInput(observations={"follower/joint_states": np.zeros(6, np.float32),
+                                            "cam_top": np.zeros((48, 64, 3), np.uint8)}, instruction=instruction)
+            with pytest.raises(ValueError, match="instruction"):
+                c.infer(inp)
+            assert server.calls == 0
+        finally:
+            c.close()

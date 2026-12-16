@@ -98,8 +98,8 @@ FUTURES_LIMIT = 64 * 1024  # predicted states and frames, only when the server s
 CHUNK_FRAMING = 1024  # chunk size lines and trailers of a chunked body, on top of its limit
 MAX_REPLY_BYTES = 128 * 1024  # no infer limit is larger: a server whose chunks could not fit is refused at load
 MAX_CALL_ID = 64
-_SHA = re.compile(r"^[0-9a-f]{64}$")
-_IDENTITY = re.compile(r"^(artifact|settings):[0-9a-f]{64}$")
+_SHA = re.compile(r"^[0-9a-f]{64}\Z")  # \Z: "$" also matches before a final newline
+_IDENTITY = re.compile(r"^(artifact|settings):[0-9a-f]{64}\Z")
 
 
 class RemotePolicyError(RuntimeError):
