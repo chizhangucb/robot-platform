@@ -7,7 +7,9 @@ are *old enough to be candidates*. Whether one may go is decided by its dependen
 stored record that names the session or any of its episodes, at any depth of the record (a revision, a derivation
 including ``recover_unsealed``, a stored derived episode, a held-out set, a stats artifact, an export event, a
 trial, a feature's hardware proof, anything added later). Only the session's own records are not dependents: its
-captured episodes, its streams, and the events read from its file. Anything else that names it keeps it.
+captured episodes, its streams, and the events read from its file. Anything else that names it keeps it. On a
+station that syncs (B07), a session whose record or files are not yet synced to every server its outbox lists is
+kept too (``unsynced``, ``rplat.store.sync.sync_holds``), on every path that deletes.
 
 **Fail closed.** A session is kept, with the reason ``unresolved``, when a reference cannot be resolved: no episode
 index, a revision, held-out set, stats or export naming an episode no store holds, an export event naming no
@@ -279,6 +281,10 @@ def dependents(ds: Datasets, session_ids: Iterable[str] | None = None) -> dict[s
         for ref in _ids_in(fs.model_dump(mode="json")):
             if ref in owner:
                 out[owner[ref]].setdefault("feature_status", set()).add(fs.id)
+    from rplat.store.sync import sync_holds  # B07: a station's session not yet on its server is kept
+
+    for sid, why in sync_holds(ds.home, {s: sessions[s] for s in want if s in sessions}).items():
+        out[sid].setdefault("unsynced", set()).update(why)
     bad = _unresolved(ds, eps)
     for sid in want:
         ws = sessions[sid].workspace_id if sid in sessions else None
