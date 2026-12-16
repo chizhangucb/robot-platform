@@ -274,8 +274,11 @@ def test_the_arm_binding_carries_the_pinned_asset_hashes_and_a_changed_pin_chang
 
     arm = next(d for d in world.enrolled.devices if d.kind == "arm")
     assert dict(arm.params["asset_pins"]) == assets.pins()
+    real = assets.pins()
+    # pins.json changed before the live arm is built (an arm records the pins it checked its cell against, B01):
+    # its own cell still matches, another pinned file changed
+    monkeypatch.setattr(assets, "pins", lambda: {**real, "other_cell.xml": "0" * 64})
     with world.live() as live:
-        monkeypatch.setattr(assets, "pins", lambda: {"sim6_cell.xml": "0" * 64})  # after the cell was built
         changed = snap.live_snapshot(world.platform.meta, world.platform.blob, world.station, live.found(), world.device,
                                      30.0, 1)
     assert changed.digest != world.enrolled.digest
