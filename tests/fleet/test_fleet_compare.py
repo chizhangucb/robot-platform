@@ -10,13 +10,16 @@ WS = new_id("ws")
 
 
 class Fleet:
-    def __init__(self, n=10, sites=2, trials=20, ws=WS):
+    def __init__(self, n=10, sites=2, trials=20, ws=WS, sizes=None):
+        """``n`` stations over ``sites`` (the last site takes what is left), or ``sizes`` stations at each site."""
         self.ws = ws
-        self.sites = {new_id("site"): f"site-{i + 1}" for i in range(sites)}
-        site_ids = list(self.sites)
-        per = n // sites
-        self.stations = [Station(workspace_id=ws, name=f"t-{i + 1:02d}", site_id=site_ids[min(i // per, sites - 1)])
-                         for i in range(n)]
+        if sizes is None:
+            per = n // sites
+            sizes = [per] * (sites - 1) + [n - per * (sites - 1)]
+        self.sites = {new_id("site"): f"site-{i + 1}" for i in range(len(sizes))}
+        site_ids = [sid for sid, size in zip(self.sites, sizes) for _ in range(size)]
+        self.stations = [Station(workspace_id=ws, name=f"t-{i + 1:02d}", site_id=site_ids[i])
+                         for i in range(len(site_ids))]
         self.ck = new_id("ck")
         specs, index = [], 0
         for p in range(trials):
@@ -95,10 +98,16 @@ def test_a_fleet_that_meets_its_target_is_consistent():
     assert r.diagnosis == "consistent" and "not shown below the target" in r.reasons[0]
 
 
-def test_a_station_alone_at_its_site_is_compared_with_the_fleet():
+def test_a_bad_station_alone_at_its_site_cannot_be_told_from_its_site():
+    # round 2: a site of one station that is worse is a site problem, the reason says it cannot tell the two apart
     f = Fleet(n=3, sites=2, trials=30)  # site-1 holds t-01, site-2 holds t-02 and t-03
     r = f.compare(lambda i, p: False if i == 0 else baseline(i, p))
-    assert r.stations[0].vs == "fleet" and r.stations[0].rest_n == 60 and r.flagged == ["t-01"]
+    assert r.flagged == [] and r.diagnosis == "site"
+    assert [s.flag for s in r.sites] == ["worse", None] and r.sites[0].test.rest_n == 60
+    assert any("one station compared (t-01)" in x and "cannot tell the site from that station" in x
+               for x in r.reasons)
+    # its mates at the other site are compared only with each other: nothing is put on them
+    assert r.stations[1].fleet_test.rest == ("t-03",) and r.stations[1].flag is None
 
 
 def test_a_bad_site_stands_out_when_no_single_station_does():
@@ -106,7 +115,7 @@ def test_a_bad_site_stands_out_when_no_single_station_does():
     r = f.compare(lambda i, p: (p % 10 < 2) if i >= 5 else (p % 10 < 8))
     assert r.flagged == []
     assert r.diagnosis == "site"
-    assert [s.flag for s in r.sites] == ["better", "worse"]
+    assert [s.flag for s in r.sites] == [None, "worse"]  # never "better" against a site problem
 
 
 def test_unjudged_trials_make_it_incomplete_never_consistent():
@@ -173,15 +182,24 @@ def test_a_station_flagged_against_its_site_must_also_differ_from_the_fleet():
 def test_a_site_whose_every_station_is_worse_is_a_site_problem():
     r = Fleet(n=4, sites=2, trials=100).compare(lambda i, p: i >= 2)
     assert r.flagged == [] and r.diagnosis == "site"
-    assert [s.flag for s in r.sites] == ["worse", "better"] and r.sites[0].n == 200
+    assert [s.flag for s in r.sites] == ["worse", None] and r.sites[0].n == 200
 
 
 def test_a_site_left_with_no_station_says_so():
     f = Fleet(n=4, sites=2, trials=100)
-    r = f.compare(lambda i, p: i != 0, mismatches={f.stations[1].id: ["control rate 50 Hz, the template's is 30 Hz"]})
-    assert r.flagged == ["t-01", "t-02"] and r.sites[0].n == 0
+    r = f.compare(lambda i, p: "skip" if i == 0 else True,
+                  mismatches={f.stations[1].id: ["control rate 50 Hz, the template's is 30 Hz"]})
+    assert r.flagged == ["t-02"] and r.sites[0].n == 0
     assert r.sites[0].notes and "not compared" in r.sites[0].notes[0]
     assert any("site-1" in x and "not compared" in x for x in r.reasons)
+
+
+def test_a_site_whose_one_compared_station_is_worse_is_a_site_problem():
+    # site-1: t-02 is off the template, so t-01 is the only station of site-1 that can be compared
+    f = Fleet(n=4, sites=2, trials=100)
+    r = f.compare(lambda i, p: i != 0, mismatches={f.stations[1].id: ["control rate 50 Hz, the template's is 30 Hz"]})
+    assert r.flagged == ["t-02"] and r.diagnosis == "site+station"
+    assert r.sites[0].flag == "worse" and "one station compared here (t-01)" in r.sites[0].notes[0]
 
 
 def test_two_stations_that_differ_are_not_told_apart():
@@ -256,3 +274,153 @@ def test_a_plan_that_is_not_a_fleet_plan_is_refused():
         check_fleet_plan(two)
     with pytest.raises(ResultError, match="not given"):
         compare_fleet(f.plan, [], f.stations[:2], f.sites)
+
+
+# ---------------------------------------------------------------- round 2: sites first, every fleet shape
+#
+# The rule: a good station is never flagged, and a problem of a whole site is diagnosed as the site's. Good stations
+# run the baseline (11 of 20 seeds, shifted per station so good stations agree in rate, not seed by seed), bad
+# stations never succeed.
+
+
+def shifted(i, p):
+    return baseline(0, p + 3 * i)
+
+
+def test_a_good_site_next_to_a_bad_one_flags_no_station():
+    # round 2 (Codex): two good stations at site-1, three bad at site-2. Site-1 had too few stations for a site
+    # comparison, so the fleet comparison alone called t-01 and t-02 "better" and the diagnosis "station".
+    r = Fleet(n=5, sites=2, trials=100).compare(lambda i, p: i < 2)
+    assert r.flagged == [] and r.diagnosis == "site"
+    assert [s.flag for s in r.sites] == [None, "worse"]
+    assert all(s.flag is None for s in r.stations)
+    # the good stations are compared only with each other, never with the bad site
+    assert r.stations[0].fleet_test.rest == ("t-02",)
+    assert any("site site-2 is worse than the rest of the fleet" in x for x in r.reasons)
+
+
+def _site_ranges(sizes):
+    out, start = [], 0
+    for size in sizes:
+        out.append(range(start, start + size))
+        start += size
+    return out
+
+
+def _shapes():
+    """``(sizes, bad station indexes)``: 1 to 3 sites of 1 to 4 stations (and some uneven ones), each good, with one
+    bad station, all bad, a whole site bad, two sites bad, and a whole site bad plus one more station."""
+    seen = []
+    uniform = [(per,) * k for k in (1, 2, 3) for per in (1, 2, 3, 4)]
+    uneven = [(2, 3), (3, 2), (2, 1), (1, 2), (3, 1), (4, 1), (2, 2, 1), (4, 3, 3)]
+    for sizes in uniform + uneven:
+        n = sum(sizes)
+        if n < 2:
+            continue
+        ranges = _site_ranges(sizes)
+        cases = [set(), {0}, {n - 1}, set(range(n)), set(ranges[0]), set(ranges[-1])]
+        if len(sizes) > 2:
+            cases.append(set(ranges[0]) | set(ranges[1]))
+        if len(sizes) > 1 and sizes[-1] > 2:
+            cases.append(set(ranges[0]) | {n - 1})
+        for bad in cases:
+            if (sizes, bad) not in seen:
+                seen.append((sizes, bad))
+    return seen
+
+
+def _expected(sizes, bad):
+    """``(station flags, site flags, diagnosis)`` the rule asks for, at enough trials."""
+    n = sum(sizes)
+    if not bad or len(bad) == n:
+        return {}, {}, "consistent"
+    if n == 2:  # two stations that differ: the comparison cannot say which
+        return {0: "differs", 1: "differs"}, {}, "station"
+    ranges = _site_ranges(sizes)
+    whole = [s for s, rg in enumerate(ranges) if all(i in bad for i in rg)] if len(sizes) > 1 else []
+    stations = {i: "worse" for i in bad if not any(i in ranges[s] for s in whole)}
+    sites = {s: "worse" for s in whole}
+    return stations, sites, ("site+station" if stations and sites else "station" if stations else "site")
+
+
+def _label(shape):
+    sizes, bad = shape
+    return "+".join(map(str, sizes)) + "-bad-" + ("".join(str(i + 1) for i in sorted(bad)) or "none")
+
+
+@pytest.mark.parametrize("shape", _shapes(), ids=_label)
+def test_every_fleet_shape_flags_only_bad_stations_and_whole_bad_sites(shape):
+    sizes, bad = shape
+    want_st, want_si, want_diag = _expected(sizes, bad)
+    for trials in (100, 20):
+        r = Fleet(sizes=sizes, trials=trials).compare(lambda i, p: False if i in bad else shifted(i, p))
+        got_st = {i: s.flag for i, s in enumerate(r.stations) if s.flag}
+        got_si = {i: s.flag for i, s in enumerate(r.sites) if s.flag}
+        assert got_st == want_st and got_si == want_si, (trials, r.text())
+        assert r.diagnosis == want_diag or (want_diag == "consistent" and trials == 20
+                                            and r.diagnosis == "inconclusive"), (trials, r.text())
+
+
+def test_a_single_station_fleet_is_refused():
+    with pytest.raises(ResultError, match="two or more stations"):
+        Fleet(sizes=(1,), trials=5).compare(baseline)
+
+
+@pytest.mark.parametrize("shape", [((2, 3), {2, 3, 4}), ((3, 2), {0, 1, 2}), ((4,), {0, 1}),
+                                   ((2, 2, 2), {0, 1, 2, 3}), ((2, 1), {2}), ((2, 2), {0, 1})], ids=_label)
+def test_noisy_fleets_never_flag_good_stations_or_a_bad_site_as_stations(shape):
+    # random outcomes, good stations at 0.55, bad ones at 0.15, 20 trials: on 96b452a these flagged a good station
+    # (or the stations of a bad site) in 18 to 84 of every 100 runs; what is left is the stated false-flag rate
+    import random
+
+    sizes, bad = shape
+    rng = random.Random(7)
+    f = Fleet(sizes=sizes, trials=20)
+    whole = [rg for rg in _site_ranges(sizes) if all(i in bad for i in rg)] if len(sizes) > 1 else []
+    wrong = 0
+    for _ in range(100):
+        r = f.compare(lambda i, p, draws={}: draws.setdefault((i, p), rng.random() < (0.15 if i in bad else 0.55)))
+        flags = [s.flag for s in r.stations]
+        wrong += any(flags[i] for i in range(len(flags)) if i not in bad) or any(
+            flags[i] == "worse" for rg in whole for i in rg)
+    assert wrong <= 3
+
+
+def test_a_station_is_not_flagged_by_what_one_other_site_alone_makes():
+    # site-1 runs at 0.9, t-04 at site-2 is broken, the other four stations run at 0.55. Against the whole fleet the
+    # 0.55 stations look worse, but only because of site-1: without it they match. Only t-04 is flagged.
+    def outcome(i, p):
+        return p % 10 != 0 if i < 3 else (False if i == 3 else shifted(i, p))
+
+    r = Fleet(sizes=(3, 3, 2), trials=100).compare(outcome)
+    assert r.flagged == ["t-04"] and r.diagnosis == "station"
+    t07 = r.stations[6]
+    assert t07.fleet_test.direction == "worse" and t07.flag is None
+    assert any(c.vs == "fleet without site-1" and c.direction is None for c in t07.checks)
+    assert any("t-07: worse than the rest of the fleet, but not fleet without site-1" in x for x in r.reasons)
+    # and no site is flagged for site-1 being better; site-1 is noted, never flagged
+    assert [s.flag for s in r.sites] == [None, None, None]
+    assert any("site site-1 is better than the other sites" in x for x in r.reasons)
+
+
+def test_a_higher_rate_is_noted_never_flagged():
+    # one site of four, two stations at 0.15 and two at 0.55: on 96b452a a good station was flagged "better" when the
+    # bad ones were not singled out
+    r = Fleet(sizes=(4,), trials=100).compare(lambda i, p: (p % 20 < 3) if i < 2 else shifted(i, p))
+    assert all(s.flag in (None, "worse") for s in r.stations)
+    assert all(r.stations[i].flag is None for i in (2, 3))
+    r = Fleet(sizes=(4,), trials=100).compare(lambda i, p: (p % 10 != 0) if i == 0 else shifted(i, p))
+    assert r.flagged == [] and r.diagnosis == "inconclusive"
+    assert any("t-01 is better than the rest" in x and "never flagged" in x for x in r.reasons)
+
+
+def test_a_bad_site_and_a_bad_station_elsewhere_are_both_said():
+    r = Fleet(sizes=(3, 3), trials=60).compare(lambda i, p: False if i in (0, 1, 2, 5) else shifted(i, p))
+    assert r.diagnosis == "site+station" and r.flagged == ["t-06"]
+    assert [s.flag for s in r.sites] == ["worse", None]
+    assert r.stations[5].fleet_test.rest == ("t-04", "t-05")  # site-1 is left out of every station's rest
+
+
+def test_a_site_problem_stands_with_trials_pending():
+    r = Fleet(n=5, sites=2, trials=100).compare(lambda i, p: None if (i == 0 and p == 0) else i < 2)
+    assert r.diagnosis == "site" and r.flagged == [] and r.fleet.pending == 1

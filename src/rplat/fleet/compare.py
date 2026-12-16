@@ -6,32 +6,40 @@ station). Every trial links to its episode, so every number traces to snapshot, 
 
 Each comparison is a difference in success rate with Newcombe's hybrid score interval for two independent proportions
 (Newcombe 1998, Stat Med 17:873, method 10), at the Bonferroni level ``1 - alpha / stations`` for stations and
-``1 - alpha / sites`` for sites, so ten looks do not buy a false flag. The rules (C01 round 1):
+``1 - alpha / sites`` for sites, so ten looks do not buy a false flag. The rule (C01 round 2): a good station is
+never flagged, and a problem of a whole site is the site's, not its stations'. So:
 
 - Matched pairs. A comparison counts only the pairs (initial conditions) judged at the station and at every station
   of its rest, so a seed judged on one side only never moves a difference. Unjudged trials make the run incomplete.
-- Rests. A station's rest is the other stations of the fleet that ran on the template and have a judged trial. It is
-  compared with the rest of its site when that holds at least ``MIN_REST`` (two) stations, and always with the rest
-  of the fleet; it is flagged only when every comparison made says the same (worse, or better). So a whole bad site
-  of three or more flags no station (its stations match each other), and a station unlike its own site but not
-  unlike the fleet is not flagged. A site with one other station is too few: that test is symmetric.
-- Worse first. Worse stations are found step by step: each step compares the stations not yet found with rests that
-  hold none of those found, until no new one is; a worse station keeps the comparison it was found by. So one bad
-  station never makes a good mate look ``better``: "better" is only ever said against rests with no worse station.
+- Sites first. A site is a site problem when it is worse than the rest of the fleet and consistently so: every
+  station of it is below that rest and none stands out from its own mates. Whatever its size: a site of one station
+  is a site problem too, and the reason says it cannot tell that station from its site. Found step by step, each
+  step against a rest that holds no site found before. A site and its rest of one station each are two stations,
+  never two sites.
+- Then stations, against a rest that never holds a station of a site problem nor a station already found worse
+  (found step by step too). A station is compared with the rest of the fleet, with the rest of its site when that
+  holds at least ``MIN_REST`` (two) stations, and with the rest of the fleet with each other site left out in turn,
+  so a difference that one other site alone makes is never put on this station. It is flagged only when every one
+  of these comparisons says the same.
+- Only worse is a flag. A station or site with a higher rate than the rest is noted, never flagged: the rest may
+  hold worse stations these trials could not single out. Stations that differ only upward make the result
+  ``inconclusive``.
 - Two left. A station whose rest holds one station is not told apart from it: if they differ, both are flagged
   ``differs`` and the reason says the comparison cannot say which.
-- Whole site. A site of two or more stations that are all worse is a site problem: they are not flagged as stations
-  and are counted in the site comparison.
-- Sites. Each site is compared with the other sites on matched pairs, its worse and off-template stations left out
-  (its ``better`` ones kept). A site left with no station is shown as not compared, with the reason, never as 0/0.
+- Whole site, again. A site whose every station was found worse is a site problem too, not each station's.
+- Sites in the table. A site problem keeps the comparison it was found by. Every other site is compared with the
+  other sites that are not site problems, its worse and off-template stations left out. A site left with no
+  station is shown as not compared, with the reason, never as 0/0.
 
 What it says:
 
-- ``station``: one or more stations stand out (or ran on a snapshot that does not match the template).
-- ``incomplete``: no station stands out and some trials have no judged outcome, so nothing more is claimed.
-- ``site``: no station stands out, but a site does.
-- ``inconclusive``: nothing stands out, but some interval does not rule out a difference of ``min_effect``: these
-  trials could not have shown one, so neither ``consistent`` nor ``policy`` is claimed.
+- ``station``: one or more stations stand out (worse, ``differs``, or ran on a snapshot that does not match the
+  template), and no site does.
+- ``site``: a site stands out (worse) and no station does.
+- ``site+station``: both: a site problem, and a station elsewhere that stands out on its own.
+- ``incomplete``: nothing stands out and some trials have no judged outcome, so nothing more is claimed.
+- ``inconclusive``: nothing stands out, but a station or site is better than the rest, or some interval does not
+  rule out a difference of ``min_effect``: neither ``consistent`` nor ``policy`` is claimed.
 - ``policy``: nothing stands out, every interval rules out ``min_effect``, and the fleet's interval lies below the
   target asked for: the rate is the policy's.
 - ``consistent``: nothing stands out and every interval rules out ``min_effect`` (no target, or the fleet is not
@@ -304,7 +312,8 @@ class Test:
     """One comparison with a rest, counted on matched pairs: the pairs (initial conditions) judged at this side and
     at every station of the rest, so a seed judged on one side only never moves the difference."""
 
-    vs: str  # "site" (the other stations of its site), "fleet" (the other stations of the fleet), "sites" (a site)
+    vs: str  # "site" (the other stations of its site), "fleet" (the other stations of the fleet), "sites" (a site),
+    # "fleet without <site>" (the fleet comparison with that site left out)
     k: int
     n: int
     rest_k: int
@@ -341,10 +350,11 @@ class Row:
     pending: int
     ci: tuple[float, float]
     site: str | None = None
-    flag: str | None = None  # worse, better, differs (two stations, cannot say which), mismatch
+    flag: str | None = None  # worse, differs (two stations, cannot say which), mismatch; a site: worse
     notes: tuple[str, ...] = ()
     site_test: Test | None = None  # against the other stations of its site (a site row: against the other sites)
     fleet_test: Test | None = None  # against the other stations of the fleet
+    checks: tuple[Test, ...] = ()  # the fleet comparison with each other site left out; a flag needs them all
 
     @property
     def test(self) -> Test | None:
@@ -391,7 +401,8 @@ class Row:
                 "rest_judged": self.rest_n, "rest_is": self.vs, "pairs": self.pairs, "flag": self.flag,
                 "notes": list(self.notes),
                 "vs_site": self.site_test.to_dict() if self.site_test else None,
-                "vs_fleet": self.fleet_test.to_dict() if self.fleet_test else None}
+                "vs_fleet": self.fleet_test.to_dict() if self.fleet_test else None,
+                "checks": [t.to_dict() for t in self.checks]}
 
 
 @dataclass
@@ -506,9 +517,10 @@ def compare_fleet(plan: TrialPlan, trials: Sequence[Trial], stations: Sequence[S
                   *, level: float = 0.95, alpha: float = 0.05, min_effect: float = 0.25, target: float | None = None,
                   mismatches: Mapping[str, Sequence[str]] | None = None,
                   injected: Mapping[str, float] | None = None) -> FleetComparison:
-    """Compare every station with the rest of its site and of the fleet, then every site with the others, and say
-    which (the rules are in the module docstring). ``sites`` maps site id to name; ``mismatches`` maps station id to
-    how the snapshot it ran on differs from the template (such a station is flagged and in no one else's rest)."""
+    """Find site problems, then compare every station with the rest of its site and of the fleet, then every site
+    with the others, and say which (the rules are in the module docstring). ``sites`` maps site id to name;
+    ``mismatches`` maps station id to how the snapshot it ran on differs from the template (such a station is
+    flagged and in no one else's rest)."""
     from rplat.eval.stats import wilson
 
     for name, v in (("level", level), ("alpha", alpha), ("min_effect", min_effect)):
@@ -529,10 +541,14 @@ def compare_fleet(plan: TrialPlan, trials: Sequence[Trial], stations: Sequence[S
         res[spec.station_id][spec.pair] = None if t is None else t.success
     name_of = {sid: known[sid].name for sid in order}
     site_of = {sid: known[sid].site_id for sid in order}
+    site_name = {s: sites.get(s, s) for s in site_of.values() if s is not None}
     counts = {sid: _counts(res[sid]) for sid in order}
     # who can be compared: on the template and with a judged trial
     comparable = [sid for sid in order if sid not in mismatches and counts[sid][1]]
     s_level = 1 - alpha / len(order)
+    site_ids = list(dict.fromkeys(site_of[sid] for sid in order if site_of[sid] is not None))
+    n_sites = len(site_ids)
+    si_level = 1 - alpha / max(1, n_sites)
 
     def test(side: Sequence[str], rest: Sequence[str], vs: str, lvl: float) -> Test:
         pairs = [p for p in range(n_pairs) if all(res[o][p] is not None for o in (*side, *rest))]
@@ -542,64 +558,122 @@ def compare_fleet(plan: TrialPlan, trials: Sequence[Trial], stations: Sequence[S
         d, lo, hi = diff_interval(k, n, rk, rn, lvl)
         return Test(vs, k, n, rk, rn, tuple(name_of[o] for o in rest), len(pairs), d, (lo, hi))
 
-    def judge(sid: str, out: set[str]) -> tuple[Test | None, Test | None, str | None]:
-        fleet_rest = [o for o in comparable if o != sid and o not in out]
-        site_rest = [o for o in fleet_rest if site_of[sid] is not None and site_of[o] == site_of[sid]]
+    def at(site: str | None, pool: Sequence[str]) -> list[str]:
+        return [o for o in pool if site is not None and site_of[o] == site]
+
+    # 1. Sites first. A site is a site problem when it is worse than the rest of the fleet (sites already found
+    # left out) and consistently so: every station of it is below that rest, and none stands out from its mates.
+    # Found step by step, like worse stations; a site and its rest of one station each is two stations, not a site.
+    def site_problem(site: str, found: Mapping[str, Test]) -> Test | None:
+        mine = at(site, comparable)
+        ref = [o for o in comparable if site_of[o] != site and site_of[o] not in found]
+        if not mine or not ref or len(mine) + len(ref) <= MIN_REST:
+            return None
+        t = test(mine, ref, "sites", si_level)
+        if t.direction != "worse":
+            return None
+        for x in mine:
+            alone = test([x], ref, "fleet", s_level)
+            if not alone.n or not alone.rest_n or alone.diff >= 0:
+                return None  # one of its stations is not below the rest: not the whole site
+            mates = [o for o in mine if o != x]
+            if mates and test([x], mates, "site", s_level).direction is not None:
+                return None  # a station stands out from its own site: that is a station, not the site
+        return t
+
+    bad_sites: dict[str, Test] = {}
+    while True:
+        new_sites = {s: t for s in site_ids if s not in bad_sites and (t := site_problem(s, bad_sites)) is not None}
+        if not new_sites:
+            break
+        bad_sites.update(new_sites)
+
+    # 2. Stations, against the stations left: never a station of a site problem, never a station found worse.
+    pool = [o for o in comparable if site_of[o] not in bad_sites]
+
+    def judge(sid: str, out: set[str]) -> tuple[Test | None, Test | None, tuple[Test, ...], str | None]:
+        ref = [o for o in pool if o != sid and o not in out]
+        if not ref:
+            return None, None, (), None
+        site_rest = at(site_of[sid], ref)
         st = test([sid], site_rest, "site", s_level) if len(site_rest) >= MIN_REST else None
-        ft = test([sid], fleet_rest, "fleet", s_level) if fleet_rest else None
-        if ft is None:
-            return st, ft, None
-        ways = {t.direction for t in (st, ft) if t is not None}
+        ft = test([sid], ref, "fleet", s_level)
+        # the same comparison with each other site left out: a difference that one other site alone makes is that
+        # site's, never this station's
+        checks = []
+        for other in dict.fromkeys(site_of[o] for o in ref if site_of[o] not in (None, site_of[sid])):
+            left = [o for o in ref if site_of[o] != other]
+            if left and left != site_rest:
+                checks.append(test([sid], left, f"fleet without {site_name[other]}", s_level))
+            elif left and st is None:
+                checks.append(test([sid], left, "site", s_level))
+        ways = {t.direction for t in (st, ft, *checks) if t is not None}
         if len(ways) != 1 or None in ways:
-            return st, ft, None  # flagged only when it differs from its site (if compared there) and from the fleet
-        return st, ft, ways.pop() if len(fleet_rest) >= MIN_REST else "differs"
+            return st, ft, tuple(checks), None  # flagged only when every comparison made says the same
+        return st, ft, tuple(checks), ways.pop() if len(ref) >= MIN_REST else "differs"
 
     # Worse stations are found step by step: each step compares every station not yet found with a rest that holds
     # none of those found, until no new one is. A worse station keeps the comparison it was found by.
-    worse: dict[str, tuple[Test | None, Test | None, str | None]] = {}
+    worse: dict[str, tuple[Test | None, Test | None, tuple[Test, ...], str | None]] = {}
     while True:
-        now = {sid: judge(sid, set(worse)) for sid in comparable if sid not in worse}
-        new = {sid: j for sid, j in now.items() if j[2] == "worse"}
+        now = {sid: judge(sid, set(worse)) for sid in pool if sid not in worse}
+        new = {sid: j for sid, j in now.items() if j[3] == "worse"}
         if not new:
             break
         worse.update(new)
-    # a site whose every station (two or more) is worse is a site problem, not each station's
-    whole: set[str] = set()
-    for site in dict.fromkeys(site_of[s] for s in comparable if site_of[s] is not None):
-        members = [s for s in comparable if site_of[s] == site]
-        if len(members) >= MIN_REST and all(s in worse for s in members):
-            whole.update(members)
+    # a site whose every station is worse is a site problem too, whatever its size, not each station's
+    whole: dict[str, None] = {}
+    for site in site_ids:
+        mine = at(site, comparable)
+        if site not in bad_sites and mine and all(s in worse for s in mine):
+            whole[site] = None
+    as_site = set(bad_sites) | set(whole)
 
     out_rows: list[Row] = []
+    higher: list[str] = []  # stations and sites with a higher rate than the rest: they differ, but nothing is off
+    clean = [o for o in pool if o not in worse]
     for sid in order:
         k, n, pend = counts[sid]
         notes = tuple(mismatches.get(sid, ()))
         st = ft = flag = None
+        checks: tuple[Test, ...] = ()
         if sid in mismatches:
             flag = "mismatch"
+        elif site_of[sid] in as_site and sid in comparable:
+            mates = [o for o in at(site_of[sid], comparable) if o != sid]
+            st = test([sid], mates, "site", s_level) if mates else None
+            rest = [o for o in clean if site_of[o] != site_of[sid]]
+            ft = test([sid], rest, "fleet", s_level) if rest else None
+            notes = (*notes, f"its site {site_name[site_of[sid]]} is worse as a whole: counted as a site problem")
         elif sid in worse:
-            st, ft, flag = worse[sid]
-            if sid in whole:
-                flag, notes = None, (*notes, "every station of its site is worse: counted as a site problem")
+            st, ft, checks, flag = worse[sid]
         elif sid in now:
-            st, ft, flag = now[sid]
-        site_name = sites.get(site_of[sid], site_of[sid]) if site_of[sid] else None
-        out_rows.append(Row(sid, name_of[sid], k, n, pend, wilson(k, n, level), site_name, flag, notes, st, ft))
+            st, ft, checks, flag = now[sid]
+            if flag == "better":  # a flag says something is off; a higher rate says only that the stations differ
+                flag, notes = None, (*notes, f"better than the rest of the {'site' if st else 'fleet'}: not flagged, "
+                                             "a station is flagged only when it is worse")
+                higher.append(f"{name_of[sid]} is better than the rest of the {'site' if st else 'fleet'}: "
+                              f"{_said(st or ft)}")
+            elif flag is None and ft is not None and ft.direction is not None:
+                held = [t.vs for t in (st, *checks) if t is not None and t.direction != ft.direction]
+                notes = (*notes, f"{ft.direction} than the rest of the fleet, but not {', '.join(held)}: not flagged")
+        out_rows.append(Row(sid, name_of[sid], k, n, pend, wilson(k, n, level),
+                            site_name.get(site_of[sid]) if site_of[sid] else None, flag, notes, st, ft, checks))
 
     reasons: list[str] = []
-    # sites, each against the others: worse and off-template stations left out (not "better" ones, and not a
-    # whole bad site's), on the pairs judged at every station counted
+    # 3. Sites in the table. A site problem keeps the comparison it was found by. Every other site is compared with
+    # the other sites that are not site problems, its worse and off-template stations left out (its better ones
+    # kept), so a site is never compared with a site problem. A site left with no station says so, never 0/0.
     left_out = {sid: "off the template" for sid in mismatches}
-    left_out.update({sid: "worse" for sid in worse if sid not in whole})
+    left_out.update({sid: "worse" for sid in worse if site_of[sid] not in as_site})
     left_out.update({sid: "no judged trial" for sid in order if not counts[sid][1] and sid not in left_out})
     used = [sid for sid in order if sid not in left_out]
-    site_ids = list(dict.fromkeys(site_of[sid] for sid in order if site_of[sid] is not None))
-    n_sites = len(site_ids)
-    si_level = 1 - alpha / max(1, n_sites)
     site_rows: list[Row] = []
+    pairwise: set[str] = set()  # sites with nothing to be compared with as a site: two stations in all, or the
+    # only other sites are site problems
     for site in site_ids:
-        name = sites.get(site, site)
-        mine = [sid for sid in used if site_of[sid] == site]
+        name = site_name[site]
+        mine = at(site, used)
         k, n, pend = _counts([x for sid in mine for x in res[sid]])
         if not mine:
             gone = ", ".join(f"{name_of[sid]} {left_out[sid]}" for sid in order if site_of[sid] == site)
@@ -607,10 +681,42 @@ def compare_fleet(plan: TrialPlan, trials: Sequence[Trial], stations: Sequence[S
             site_rows.append(Row(site, name, 0, 0, 0, wilson(0, 0, level), None, None, (note,)))
             reasons.append(f"site {name} is {note}")
             continue
-        rest = [sid for sid in used if site_of[sid] != site]
+        if site in as_site:
+            t = bad_sites.get(site)
+            if t is None:
+                rest = [o for o in clean if site_of[o] != site]
+                t = test(mine, rest, "sites", si_level) if rest else None
+            one = len(mine) == 1
+            notes = ((f"one station compared here ({name_of[mine[0]]}): a fault of that station is not ruled out",)
+                     if one else ("its stations are all worse: counted here, not as stations",))
+            site_rows.append(Row(site, name, k, n, pend, wilson(k, n, level), None, "worse", notes, t))
+            continue
+        rest = [o for o in used if site_of[o] not in (site, *as_site)]
+        if n_sites > 1 and rest and len(mine) + len(rest) <= MIN_REST:  # two stations: their own comparison says it
+            pairwise.add(site)
+            site_rows.append(Row(site, name, k, n, pend, wilson(k, n, level), None, None,
+                                 ("two stations in all: compared as stations, not as sites",)))
+            continue
+        if n_sites > 1 and not rest and as_site:
+            site_rows.append(Row(site, name, k, n, pend, wilson(k, n, level), None, None,
+                                 ("not compared: every other site is a site problem",)))
+            pairwise.add(site)
+            continue
         t = test(mine, rest, "sites", si_level) if n_sites > 1 and rest else None
-        notes = ("its stations are all worse: counted here, not as stations",) if set(mine) & whole else ()
-        site_rows.append(Row(site, name, k, n, pend, wilson(k, n, level), None, t.direction if t else None, notes, t))
+        checks = []  # as for stations: the same comparison with each other site left out must agree
+        for other in dict.fromkeys(site_of[o] for o in rest):
+            left = [o for o in rest if site_of[o] != other]
+            if left:
+                checks.append(test(mine, left, f"sites without {site_name[other]}", si_level))
+        ways = {c.direction for c in (t, *checks) if c is not None}
+        flag, notes = (ways.pop() if len(ways) == 1 else None), ()
+        if t is not None and t.direction is not None and flag is None:
+            held = [c.vs for c in checks if c.direction != t.direction]
+            notes = (f"{t.direction} than the other sites, but not {', '.join(held)}: not flagged",)
+        if flag == "better":
+            flag, notes = None, ("better than the other sites: not flagged, a site is flagged only when it is worse",)
+            higher.append(f"site {name} is better than the other sites: {_said(t)}")
+        site_rows.append(Row(site, name, k, n, pend, wilson(k, n, level), None, flag, notes, t, None, tuple(checks)))
     k, n, pend = _counts([x for sid in order for x in res[sid]])
     fleet = Row(None, "fleet", k, n, pend, wilson(k, n, level))
 
@@ -626,11 +732,26 @@ def compare_fleet(plan: TrialPlan, trials: Sequence[Trial], stations: Sequence[S
             if r.site_test is not None and r.fleet_test is not None:
                 said += f"; and than the rest of the fleet: {_said(r.fleet_test)}"
             reasons.append(said)
-    if whole:
-        for site in dict.fromkeys(site_of[s] for s in order if s in whole):
-            names = [name_of[s] for s in order if s in whole and site_of[s] == site]
-            reasons.append(f"every station of site {sites.get(site, site)} ({', '.join(names)}) is worse than the "
-                           "rest of the fleet: counted as a site problem, not as each station's")
+    for site, t in bad_sites.items():
+        names = ", ".join(name_of[s] for s in at(site, comparable))
+        said = f"site {site_name[site]} is worse than the rest of the fleet: {_said(t)}; "
+        if len(at(site, comparable)) == 1:
+            said += (f"it has one station compared ({names}), so this cannot tell the site from that station; "
+                     "counted as a site problem")
+        else:
+            said += (f"each of its stations ({names}) is below the rest and none stands out from the others there: "
+                     "counted as a site problem, not as each station's")
+        reasons.append(said)
+    for site in whole:
+        names = [name_of[s] for s in at(site, comparable)]
+        reasons.append(f"every station of site {site_name[site]} ({', '.join(names)}) is worse than the rest of the "
+                       "fleet: counted as a site problem, not as each station's")
+    if bad_sites or whole:
+        reasons.append("stations are compared only with stations of the other sites: "
+                       + ", ".join(f"site {site_name[s]}" for s in (*bad_sites, *whole)) + " left out")
+    for r in (*out_rows, *site_rows):
+        reasons += [f"{'site ' if r.site is None and r.id in site_name else ''}{r.name}: {x}" for x in r.notes
+                    if x.endswith("not flagged") and not x.startswith("better")]
     no_data = [r.name for r in out_rows if r.n == 0]
     if pend:
         pending_at = [f"{r.name} ({r.pending})" for r in out_rows if r.pending]
@@ -643,25 +764,37 @@ def compare_fleet(plan: TrialPlan, trials: Sequence[Trial], stations: Sequence[S
         reasons.append(f"no judged trial at {', '.join(no_data)}")
 
     # power: what these trials could not have shown, for every station and site that is not flagged
-    tests = [t for r in out_rows if r.flag != "mismatch" for t in (r.site_test, r.fleet_test) if t is not None]
-    reach = [r.name for r in out_rows if r.id in comparable and not r.flag and r.id not in whole and (
-        r.fleet_test is None or any(t.reaches(min_effect) for t in (r.site_test, r.fleet_test) if t is not None))]
+    tests = [t for r in out_rows if r.flag != "mismatch" for t in (r.site_test, r.fleet_test, *r.checks)
+             if t is not None]
+    judged = [r for r in out_rows if r.id in comparable and not r.flag and site_of[r.id] not in as_site]
+    reach = [r.name for r in judged if r.fleet_test is None or any(
+        t.reaches(min_effect) for t in (r.site_test, r.fleet_test, *r.checks) if t is not None)]
     if n_sites > 1:
-        reach += [f"site {r.name}" for r in site_rows if not r.flag and (r.test is None or r.test.reaches(min_effect))]
+        reach += [f"site {r.name}" for r in site_rows if not r.flag and r.n and r.id not in pairwise and (
+            r.test is None or r.test.reaches(min_effect))]
     exploratory = []
     if reach:
         width = max(((t.ci[1] - t.ci[0]) / 2 for t in tests), default=1.0)
         exploratory.append(f"with these trials a station must differ from the rest by about {width:.2f} to stand "
                            f"out; differences of {min_effect:.2f} are not ruled out at {', '.join(reach)}")
     site_flags = [r for r in site_rows if r.flag]
+    station_flags = [r for r in out_rows if r.flag]
     below = target is not None and fleet.n > 0 and fleet.ci[1] < target
-    if any(r.flag for r in out_rows):
+    reasons += [f"site {r.name} is {r.flag} than the other sites: {_said(r.test)}" for r in site_flags
+                if r.id not in as_site and r.test is not None]
+    reasons += [f"{x} (a higher rate is noted, never flagged)" for x in higher]
+    if station_flags and site_flags:
+        diagnosis = "site+station"
+    elif station_flags:
         diagnosis = "station"
-    elif pend:
-        diagnosis = "incomplete"
     elif site_flags:
         diagnosis = "site"
-        reasons += [f"site {r.name} is {r.flag} than the other sites: {_said(r.test)}" for r in site_flags]
+    elif pend:
+        diagnosis = "incomplete"
+    elif higher:
+        diagnosis = "inconclusive"
+        reasons.append("the stations differ, but none is shown worse than the rest: a higher rate is not flagged, "
+                       "since the rest may hold worse stations these trials could not single out; run more trials")
     elif reach:
         diagnosis = "inconclusive"
         said = (f"no station or site stands out, but these trials could not have shown a difference of "
