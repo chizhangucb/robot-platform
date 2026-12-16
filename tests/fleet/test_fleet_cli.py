@@ -1,5 +1,6 @@
 """`rplat fleet` end to end on simulated stations: create from a template, run the same trials, compare."""
 import json
+import re
 
 import pytest
 from typer.testing import CliRunner
@@ -14,12 +15,23 @@ from rplat.station import snapshot as snap
 WS = snap.LOCAL_WORKSPACE_ID
 
 
-#: plain error text whatever the terminal: CI forces color, and rich would split option names with escape codes
+#: CI (GITHUB_ACTIONS) makes rich style its errors, splitting option names with escape codes; read plain text
 PLAIN = {"FORCE_COLOR": None, "NO_COLOR": "1", "COLUMNS": "200"}
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+class Plain:
+    """A CLI result whose ``output`` has the terminal styling removed."""
+
+    def __init__(self, r):
+        self._r, self.output = r, ANSI.sub("", r.output)
+
+    def __getattr__(self, name):
+        return getattr(self._r, name)
 
 
 def cli(*args):
-    return CliRunner().invoke(build_app(), list(args), env=PLAIN)
+    return Plain(CliRunner().invoke(build_app(), list(args), env=PLAIN))
 
 
 def js(*args, code=0):
