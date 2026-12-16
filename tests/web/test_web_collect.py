@@ -150,3 +150,69 @@ def test_a_command_that_runs_too_long_gets_a_ctrl_c_and_is_refused(fresh_site, m
     assert mark.read_text() == "sealed"  # it was asked to stop like a person would, so it can seal its session
     assert sessions._RUNNING.acquire(blocking=False)
     sessions._RUNNING.release()
+
+
+def test_a_command_stopped_at_its_timeout_names_the_session_it_sealed(fresh_site, monkeypatch):
+    """Grok A14 #2: past the timeout the command is asked to stop, seals its session and says which; the refusal
+    names it, as the fast-failure path does."""
+    from rplat.api.routes import sessions
+
+    _fake_command(monkeypatch, "import json, sys, threading\n"
+                  "try:\n    threading.Event().wait(30)\n"
+                  "except KeyboardInterrupt:\n"
+                  "    print(json.dumps({'session_id': 'ses_abcdefghjkmnpqrt'}))\n"
+                  "    print('interrupted: sealed', file=sys.stderr)\n    sys.exit(130)\n")
+    monkeypatch.setattr(sessions, "COLLECT_TIMEOUT_S", 1.0)
+    r = fresh_site.client("eng").post(f"/workspaces/{WS}/stations/{fresh_site.station_id}/sessions",
+                                      json={"episodes": 1}, headers={"origin": ORIGIN})
+    assert r.status_code == 409
+    detail = r.json()["detail"]
+    assert "was stopped" in detail and "ses_abcdefghjkmnpqrt is kept" in detail, detail
+
+
+def test_the_command_runs_on_the_servers_home_and_fakes_setting_whatever_the_cwd_says(seeded_home, tmp_path,
+                                                                                      monkeypatch):
+    """Grok A14 #3: ``rplat collect`` reads ``rplat.yaml`` from its cwd, which must not move it to another home or
+    turn fakes on for a server that refuses them."""
+    import shutil
+
+    from rplat.api.routes import sessions
+    from web_kit import build_site
+
+    home = tmp_path / "home"
+    shutil.copytree(seeded_home, home)
+    s = build_site(home, allow_fakes=False)
+    elsewhere = tmp_path / "cwd"
+    elsewhere.mkdir()
+    (elsewhere / "rplat.yaml").write_text(f"home: {tmp_path / 'other-home'}\nallow_fakes: true\n")
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setattr(sessions, "collect_command", lambda **kw: [
+        sys.executable, "-c", "import sys; from rplat.config import Config; c = Config.load(create_home=False); "
+        "print(f'home={c.home} fakes={c.allow_fakes}', file=sys.stderr); sys.exit(1)"])
+    r = s.client("eng").post(f"/workspaces/{WS}/stations/{s.station_id}/sessions", json={"episodes": 1},
+                             headers={"origin": ORIGIN})
+    assert r.status_code == 409
+    assert f"home={home} fakes=False" in r.json()["detail"], r.json()["detail"]
+
+
+def test_the_outlined_cells_are_where_the_next_collection_puts_the_ball(fresh_site):
+    """Grok A14 #4: ``rplat collect --placement spread`` places from every sim episode on the station (trials
+    too); the outlines must be the cells it really uses, in the number the form sends by default."""
+    from rplat.data.index import Index
+    from rplat.api.routes import sessions
+
+    c = fresh_site.client("eng")
+    sid = fresh_site.station_id
+    view = c.get(f"/workspaces/{WS}/stations/{sid}/sessions").json()
+    grid = sessions.grid_of("sim6")
+    outlined = [(cell["i"], cell["j"]) for row in view["coverage"]["rows"] for cell in row if cell["next"]]
+    assert view["coverage"]["next"] and len(view["coverage"]["next"]) == sessions.DEFAULT_EPISODES
+    before = {s.id for s in Index(fresh_site.home / "index").sessions()}
+    r = c.post(f"/workspaces/{WS}/stations/{sid}/sessions", json={"episodes": sessions.DEFAULT_EPISODES},
+               headers={"origin": ORIGIN})
+    assert r.status_code == 201, r.text
+    new = [e for e in Index(fresh_site.home / "index").episodes(r.json()["session_id"])]
+    assert r.json()["session_id"] not in before
+    placed = [grid.cell(*e.initial_condition.objects["ball"][:2]) for e in sorted(new, key=lambda e: e.index)]
+    assert placed == [tuple(x) for x in view["coverage"]["next"]]
+    assert set(placed) == set(outlined)

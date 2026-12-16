@@ -21,7 +21,7 @@
   <div class="card">
     <h2>Coverage map</h2>
     {% if view.coverage %}
-    <p class="small muted">Where the {{ view.coverage.object }} really started in each finished episode, as recorded. Outlined cells are where the next collection puts it.</p>
+    <p class="small muted">Where the {{ view.coverage.object }} really started in each finished episode, as recorded. Outlined cells are where the next {{ view.default_episodes }} episodes start it.</p>
     <div class="cov" style="grid-template-columns: repeat({{ view.coverage.grid.nx }}, 1fr)">
       {% for row in view.coverage.rows %}{% for c in row %}
       <div class="cell s{{ c.shade }}{{ ' next' if c.next else '' }}" title="x {{ c.x }} m, y {{ c.y }} m: {{ c.count }} episode{{ "" if c.count == 1 else "s" }}">{{ c.count }}<small>{{ c.x }}, {{ c.y }}</small></div>
@@ -47,7 +47,7 @@
     {% elif "sim:run" in can %}
     <p class="small muted">Runs hands free in simulation through the station check and System 0, then labels each episode and maps it. New episodes go to the emptiest cells.</p>
     <form class="inline" method="post" action="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ view.station.id }}/sessions" onsubmit="var b=this.querySelector('button');b.disabled=true;b.textContent='Collecting...'">
-      <div class="field"><label for="episodes">Episodes</label><input id="episodes" name="episodes" type="number" min="1" max="{{ view.max_episodes }}" value="5" inputmode="numeric"></div>
+      <div class="field"><label for="episodes">Episodes</label><input id="episodes" name="episodes" type="number" min="1" max="{{ view.max_episodes }}" value="{{ view.default_episodes }}" inputmode="numeric"></div>
       <div class="field"><label for="teleop">Teleop device</label><select id="teleop" name="teleop">{% for t in view.teleops %}<option value="{{ t }}">{{ t | replace("_", " ") }}</option>{% endfor %}</select></div>
       <button class="primary" type="submit">Collect</button>
     </form>
