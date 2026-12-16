@@ -56,6 +56,9 @@ CLAMPS = ("joint", "step", "speed", "workspace")
 #: torque goes off only on a pose read this recently (``Observation.t``, seconds on the station monotonic clock)
 MAX_POSE_AGE_S = 0.25
 
+#: the most joint limit slack a simulated arm may state (``JOINT_LIMIT_SLACK``, joint units); more is refused
+MAX_SIM_LIMIT_SLACK = 0.02
+
 
 @dataclass(frozen=True, slots=True)
 class Step:
@@ -101,6 +104,24 @@ def run_if_none_armed(fn: Callable[[], None]) -> bool:
         return True
 
 
+def grant_sim_slack(s0: "System0", rig: Sequence[object]) -> float:
+    """Let ``s0`` adopt a baseline up to its simulated arm's stated ``JOINT_LIMIT_SLACK`` past a joint limit, only
+    when every device on the station is a fake: the robot, teleop and line ``s0`` writes to, and ``rig``, every other
+    device the caller has attached (sensors, a teleop device System 0 does not write to). Anything else (a real
+    device, ``rig`` not a list or tuple, a None in it) leaves the slack 0. Only before motion starts. Returns the
+    slack now in force. ``real`` (start tokens, clocks) is never changed by it.
+
+    A station path that builds System 0 calls this with its whole rig; one that does not gets no slack."""
+    with s0._lock:
+        if s0._armed:
+            raise SafetyError("the joint limit slack is set before motion starts, never during it")
+        own = [d for d in (s0.robot, s0.teleop, s0.line) if d is not None]
+        whole = isinstance(rig, (list, tuple)) and all(d is not None and is_fake(type(d)) for d in (*own, *rig))
+        s0.rig_fake = whole
+        s0.limit_slack = s0._stated_slack if whole and not s0.real else 0.0
+        return s0.limit_slack
+
+
 class System0:
     """The only object that writes to a station's motors: robot, leader arm and line outputs.
 
@@ -109,6 +130,9 @@ class System0:
     the real clocks (a custom ``clock_ns`` or ``wall_ns`` is for fakes and sim time only).
     A station's stop latch and start token ledger come from ``station_parts(station_id)``, so every System 0 at
     one station shares them. Without a station id (fakes only) the latch is this object's own.
+    A simulated arm's joint limit slack is 0 until ``grant_sim_slack`` is given every other device on the station
+    and finds the whole rig fake (``rig_fake``). That never changes ``real``, which is about the devices System 0
+    writes to (start tokens, clocks).
 
     Use: ``start(token)`` runs the motion gate, then ``command(target)`` per control step returns a ``Step``.
     ``running(token)`` does both and holds on any exception. Hold means: latch set, torque stays on, nothing
@@ -146,6 +170,13 @@ class System0:
         if self.real and wall_ns is not _WALL_NS:
             # start token expiry is read on this clock: a fake one would let an expired token start a real arm
             missing.append("the wall clock (a real device is attached: a custom wall_ns is for fakes only)")
+        stated = 0.0
+        if isinstance(robot, Robot) and is_fake(type(robot)):
+            stated = getattr(type(robot), "JOINT_LIMIT_SLACK", 0.0)
+            if isinstance(stated, bool) or not isinstance(stated, (int, float)) or not (
+                    math.isfinite(stated) and 0 <= stated <= MAX_SIM_LIMIT_SLACK):
+                missing.append(f"a joint limit slack in [0, {MAX_SIM_LIMIT_SLACK}] (the simulated arm states "
+                               f"{stated!r})")
         if missing:
             raise SafetyPartMissing("System 0 will not run without: " + ", ".join(missing))
         limits.check_within(robot.equipment())
@@ -176,6 +207,13 @@ class System0:
         self._hi = _frozen(np.asarray(limits.hi, dtype=float))
         self._max_step = _frozen(np.asarray(limits.max_step, dtype=float))
         self._max_speed = _frozen(np.asarray(limits.max_speed, dtype=float))
+        #: the slack a fake arm's class states (``JOINT_LIMIT_SLACK``), checked above; 0 for any other arm
+        self._stated_slack = float(stated) if is_fake(type(robot)) else 0.0
+        #: every device on the station is a fake: set only by ``grant_sim_slack``, from the whole rig
+        self.rig_fake = False
+        #: how far past a joint limit the arm may read and still be adopted as a baseline (``_read_pose``): 0 until
+        #: ``grant_sim_slack`` finds every device on the station fake. Commands are never given it
+        self.limit_slack = 0.0
         self._shape = (len(limits.joint_order),)
         if limits.workspace is not None:
             self._ws_lo = np.asarray(limits.workspace[0], dtype=float)
@@ -284,24 +322,46 @@ class System0:
     def _read_pose(self) -> tuple[np.ndarray | None, list[str]]:
         """The arm's joints, and why System 0 cannot adopt them as its baseline ([] when it can): readable, inside
         the joint limits, and inside the workspace when one is set. Every baseline (start, after torque on, after a
-        scene reset) comes from here, so the workspace fallback "keep the last pose" never keeps an outside pose."""
+        scene reset) comes from here, so the workspace fallback "keep the last pose" never keeps an outside pose.
+
+        A simulated arm (every device on the station fake, ``rig_fake``) may read up to ``limit_slack`` past a joint
+        limit and still pass: its physics settles a hair past a hard stop when an episode ends with a joint commanded
+        to its limit (sim6 and sim7: a few mrad), and the next episode's motion gate must not refuse it for that. The
+        slack is the arm's own stated ``JOINT_LIMIT_SLACK``, at most ``MAX_SIM_LIMIT_SLACK``; with any real device it
+        is 0, so a real arm's limits are never loosened. The baseline is the pose clipped onto the limits (the stop
+        the joint rests against), so the step and speed limits count from a pose inside them and the final clip never
+        adds motion past ``max_speed``; nothing is ever sent past a limit, a stale hold included.
+
+        The baseline itself passes every pose check the gate makes, on that exact pose: inside the joint limits with
+        no slack, and inside the workspace. Clipping can move a pose out of the workspace (the workspace fallback
+        then keeps it and sends it), so a clipped baseline outside it is refused by name, as is the reading."""
         try:
             q = np.array(self.robot.observe().joints, dtype=float)
         except Exception as e:  # noqa: BLE001 (any failure to read the arm keeps it still)
             return None, [f"cannot read the arm: {type(e).__name__}: {e}"]
         if q.shape != self._shape or not np.all(np.isfinite(q)):
             return None, [f"arm reads {q.shape} values or NaN or infinity, limits need {self._shape}"]
-        if np.any(q < self._lo) or np.any(q > self._hi):
-            bad = [n for n, v, lo, hi in zip(self.limits.joint_order, q, self._lo, self._hi) if not lo <= v <= hi]
-            return None, [f"arm is outside its joint limits at {bad}: a person moves it back first"]
+        past = np.maximum(self._lo - q, q - self._hi)
+        if np.any(past > self.limit_slack):
+            bad = [n for n, p in zip(self.limits.joint_order, past) if p > self.limit_slack]
+            slack = f" (more than the simulated arm's slack {self.limit_slack})" if self.limit_slack else ""
+            return None, [f"arm is outside its joint limits at {bad}{slack}: a person moves it back first"]
+        base = np.minimum(np.maximum(q, self._lo), self._hi)  # the pose adopted; equal to q with no slack
+        if not (np.all(np.isfinite(base)) and np.all(base >= self._lo) and np.all(base <= self._hi)):
+            return None, ["the baseline (the reading clipped onto the joint limits) is not inside them"]
         if self._fk is not None:
-            try:
-                inside = self._in_workspace(q)
-            except Exception as e:  # noqa: BLE001
-                return None, [f"forward kinematics failed: {type(e).__name__}: {e}"]
-            if not inside:
-                return None, ["arm is outside the workspace: a person moves it back first"]
-        return _frozen(q), []
+            checks = [(q, "arm is outside the workspace: a person moves it back first")]
+            if np.any(base != q):
+                checks.append((base, "the baseline System 0 would adopt (the reading clipped onto the joint limits) "
+                                     "is outside the workspace: a person moves the arm back first"))
+            for pose, why in checks:
+                try:
+                    inside = self._in_workspace(pose)
+                except Exception as e:  # noqa: BLE001
+                    return None, [f"forward kinematics failed: {type(e).__name__}: {e}"]
+                if not inside:
+                    return None, [why]
+        return _frozen(base), []
 
     def gate_problems(self, token: object = None) -> list[str]:
         """Every reason motion cannot start now; [] when the gate passes. Changes nothing, spends nothing."""

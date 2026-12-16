@@ -55,6 +55,10 @@ REST_SPEED = 0.01  # m/s: slower than this the ball is at rest
 SETTLE_S = 0.2  # sim seconds the ball must stay in the tray at rest before it counts
 MAX_JOINT_RATE = 3.0  # rad/s the servos are stated to manage (the profile's max_velocity)
 MAX_SPEED_SANITY = 200.0  # rad/s or m/s: faster than this anywhere is a diverged simulation
+#: rad. MuJoCo's joint limits are soft constraints: a joint held at its limit (a gripper opened all the way) settles a
+#: few mrad past it (measured up to 7 mrad on sim6 and sim7). System 0 lets a fake arm read this far past a limit at
+#: its motion gate, so the next episode of a session starts (CHI-983); commands are still clipped to the limits
+JOINT_LIMIT_SLACK = 0.01
 
 #: The scripted baseline for ball into tray: lower a closed gripper behind the ball, sweep it round the base so the
 #: ball rolls ahead of it over the tray's low wall (the jaw tip passes above the wall), lift, go home. Found by inverse
@@ -114,6 +118,8 @@ class Sim6Arm(Robot):
     #: what an arm in this cell is, stated by the class: another arm in the same cell (``sim7``) states its own
     MODEL = "sim6"
     ASSET_FILE = ASSET
+    #: how far past a joint limit this arm's physics may settle (``JOINT_LIMIT_SLACK``): read by System 0, fakes only
+    JOINT_LIMIT_SLACK = JOINT_LIMIT_SLACK
     JOINTS: tuple[str, ...] = SO101_JOINTS
     HOME_POSE: tuple[float, ...] = HOME
     #: the scripted ball into tray path and its speed (the baseline, and the simulated leader arm's path)
