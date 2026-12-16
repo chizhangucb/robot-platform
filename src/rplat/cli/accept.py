@@ -103,8 +103,13 @@ def _accept(ctx, station, config, policy, suite, workspace, as_json) -> None:
             told = "no report was recorded (trials the suite already ran stay recorded, with no verdict)"
         typer.echo(f"interrupted: {type(e).__name__}; {told}", err=True)
         raise typer.Exit(stop_signals.exit_code(e)) from None
-    text = "\n".join([rep.render(), f"report {Path(rep.files['md']['path'])}",
-                      f"recorded as {rep.report_id}: rplat lineage {rep.report_id}"])
-    emit(rep.to_dict() | {"config": used}, js, text)
+    try:
+        text = "\n".join([rep.render(), f"report {Path(rep.files['md']['path'])}",
+                          f"recorded as {rep.report_id}: rplat lineage {rep.report_id}"])
+        emit(rep.to_dict() | {"config": used}, js, text)
+    except KeyboardInterrupt as e:  # the report is recorded and written: say so, even if the rest was cut
+        typer.echo(f"interrupted: {type(e).__name__}; report {rep.report_id} is recorded and written "
+                   f"({rep.verdict}): rplat lineage {rep.report_id}", err=True)
+        raise typer.Exit(stop_signals.exit_code(e)) from None
     if not rep.accepted:
         raise typer.Exit(1)

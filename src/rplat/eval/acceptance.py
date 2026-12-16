@@ -555,15 +555,21 @@ def write_report(platform: Any, rep: AcceptanceReport) -> AcceptanceReport:
                 raise ReportNotWritten(rep, f"whether report {rep.report_id} was marked written cannot be read: "
                                             f"{type(e).__name__}: {' '.join(str(e).split())}") from None
             raise
-        for p in (md, js, *tmp.values()):  # the record says not written: the documents go
-            p.unlink(missing_ok=True)
         rep.written = False
         why = f"{type(e).__name__}: {' '.join(str(e).split())}".rstrip(": ")
-        try:
+        for p in tmp.values():
+            p.unlink(missing_ok=True)
+        try:  # the record first, then the documents: a kill between leaves a record that says not written
             platform.meta.update(Event, rep.report_id, severity="warn",
                                  data={**data, "written": False, "write_error": why})
-        except BaseException:  # noqa: BLE001 (the pending record already says not written)
-            pass
+        except Exception as reset:  # the record still says pending, not written; the documents are left to it
+            why = (f"{why}; then noting it on the record failed ({type(reset).__name__}: "
+                   f"{' '.join(str(reset).split())}): the record still says not written, the documents are left")
+            if isinstance(e, Exception):
+                raise ReportNotWritten(rep, why) from reset
+            raise
+        for p in (md, js):
+            p.unlink(missing_ok=True)
         if isinstance(e, OSError):
             raise ReportNotWritten(rep, why) from None
         raise

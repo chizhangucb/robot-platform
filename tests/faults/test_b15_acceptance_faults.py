@@ -480,17 +480,22 @@ def test_a_disk_full_store_after_a_failed_rename_still_says_not_written(home, mo
     assert list(acc.report_dir(home, rep.station_id).iterdir()) == []
 
 
-def test_marking_written_that_fails_takes_the_documents_away(home, monkeypatch):
+def test_marking_written_that_fails_with_a_failed_note_leaves_the_documents_to_a_record_saying_not_written(
+        home, monkeypatch):
     p, rep = _small(home)
 
     def full(*a, **k):
         raise OSError(28, "database or disk is full")
 
     monkeypatch.setattr(p.meta, "update", full)
-    with pytest.raises(acc.ReportNotWritten, match="disk is full"):
+    with pytest.raises(acc.ReportNotWritten, match="noting it on the record failed") as e:
         acc.write_report(p, rep)
-    assert Platform.ephemeral(home).meta.get(Event, rep.report_id).data["written"] is False
-    assert list(acc.report_dir(home, rep.station_id).iterdir()) == []
+    assert "disk is full" in str(e.value) and e.value.report.written is False
+    fresh = Platform.ephemeral(home)
+    assert fresh.meta.get(Event, rep.report_id).data["written"] is False
+    with pytest.raises(ValueError, match="was not written"):
+        acc.read_report(fresh, rep.report_id)
+    assert not [f for f in acc.report_dir(home, rep.station_id).iterdir() if f.name.startswith(".")]  # no temps
 
 
 def test_a_written_report_reads_back_as_written(home):
@@ -570,3 +575,43 @@ def test_a_store_error_while_marking_written_still_takes_the_documents_away_when
     ev = Platform.ephemeral(home).meta.get(Event, rep.report_id)
     assert ev.data["written"] is False and "disk is full" in ev.data["write_error"]
     assert list(acc.report_dir(home, rep.station_id).iterdir()) == []
+
+
+def test_a_failure_before_the_mark_notes_the_record_before_any_document_goes(home, monkeypatch):
+    """Round 2 (live lane): the record is reset before the documents are unlinked, so a kill between them leaves a
+    record that says not written."""
+    p, rep = _small(home)
+    real_update, order = p.meta.update, []
+
+    def update(kind, rid, **kw):
+        d = kw.get("data") or {}
+        if d.get("written") is True:
+            raise OSError(28, "database or disk is full")
+        order.append("record")
+        return real_update(kind, rid, **kw)
+
+    real_unlink = Path.unlink
+
+    def unlink(self, *a, **k):
+        if self.suffix in (".md", ".json") and not self.name.startswith("."):
+            order.append("document")
+        return real_unlink(self, *a, **k)
+
+    monkeypatch.setattr(p.meta, "update", update)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(acc.ReportNotWritten):
+        acc.write_report(p, rep)
+    assert order and order[0] == "record" and order.count("document") == 2, order
+
+
+def test_an_interrupt_while_the_written_report_is_shown_says_it_is_recorded(home, monkeypatch):
+    from rplat.cli import accept as cli_accept
+
+    def boom(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_accept, "emit", boom)
+    r = cli("accept", "--station", "sim6", "--min-success", "0.01", "--cases", "1", "--episode-s", "6", home=home)
+    (ev,) = [e for e in Platform.ephemeral(home).meta.find(Event) if e.type == acc.EVENT]
+    assert r.exit_code == 130 and f"report {ev.id} is recorded and written" in r.output, r.output
+    assert ev.data["written"] is True
