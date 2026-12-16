@@ -153,11 +153,12 @@ def test_b02_live_proof(tmp_path, monkeypatch):
     l0 = settle()
     t0 = time.perf_counter()
     run = run_sim_session(p, SimWiring(control_hz=RATE), episodes=1, workspace_id=ws, checkpoint_id=ck.id,
-                          seed=1000, episode_s=12.0)
+                          allow_fakes=True, seed=1000, episode_s=12.0)
     e = run.episodes[0]
     report["episode"] = {"session": run.session_id, "checkpoint": run.checkpoint_id, "file_state": run.file_state,
                          "stopped": run.stopped, "outcome": e.outcome, "ticks": e.ticks, "skipped": e.skipped,
-                         "flags": dict(e.flags), "tick_lateness_ms": run.jitter.get("lateness_ms") if run.jitter else None,
+                         "flags": dict(e.flags),
+                         "tick_lateness_ms": run.jitter.get("lateness_ms") if run.jitter else None,
                          "wall_s": round(time.perf_counter() - t0, 2), "clock": "real", "load_before": l0,
                          "load_after": load()}
     report["host_load_at_end"] = load()
