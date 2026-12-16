@@ -289,3 +289,60 @@ def test_test_helpers_are_not_in_production_code():
     import rplat.twin.generate as gen
 
     assert not hasattr(gen, "record_reference") and not hasattr(gen, "record_failure")
+
+
+# ---------------------------------------------------------------- self-check findings (Grok pass)
+
+
+def test_a_generated_episode_is_never_held_out(rig):  # noqa: F811
+    from rplat.schema import HeldOutSet, new_id
+
+    done = _gen(rig, count=2, steps=GEN_STEPS)
+    second = _add_demos(rig, "real2", (5, 6), GEN_STEPS)
+    demos = sorted({rig.ds.episode(e).session_id for e in rig.rev.episode_ids})
+    recipe = {"name": "held", "task": rig.task, "sessions": [*demos, second, done.session_id],
+              "steps": [{"step": "split", "params": {"eval_fraction": 0.0}}]}
+    with pytest.raises(ValueError, match=f"episode {done.episode_ids[0]} is generated data, which never scores"):
+        revise(rig.ds, RevisionRecipe.from_dict({**recipe, "held_out": {"episodes": [done.episode_ids[0]]}}),
+               member_id=new_id("mem"))
+    # a set locked before this rule (straight into the store) still never puts generated data in eval
+    rig.ds.meta.put(HeldOutSet(workspace_id=rig.ws, name="old", task_id=rig.task, episode_ids=done.episode_ids,
+                               locked_by=new_id("mem")))
+    out = revise(rig.ds, RevisionRecipe.from_dict({**recipe, "name": "after"}), member_id=new_id("mem"))
+    assert not set(out.revision.episodes_in("eval")) & set(done.episode_ids)
+    assert not set(out.revision.episode_ids) & set(done.episode_ids)
+
+
+def test_the_recorded_velocity_is_the_one_read_with_the_state():
+    from rplat.adapters.data_source.sim_generator import iter_rollouts
+
+    [rolled] = iter_rollouts([1], steps=3)
+    first = rolled.frames[0]
+    assert first.state == (0.0, 0.0, 1.4, 0.3, 0.0, 0.0)  # the home pose, at rest before the first command
+    assert all(abs(v) < 1e-9 for v in first.velocity), first.velocity
+    assert any(abs(v) > 1e-3 for v in rolled.frames[1].velocity)
+
+
+def test_a_mixed_export_is_refused_for_mixing_not_for_generated_data(tmp_path):
+    from rplat.adapters.data_source._lerobot_fixture import write_dataset
+    from rplat.adapters.data_source.lerobot_import import ImportRefused, LeRobotImport
+
+    root = write_dataset(tmp_path / "ds", episodes=1, frames=10, source="real")
+    info = json.loads((root / "meta" / "info.json").read_text())
+    info["source"] = "mixed"
+    (root / "meta" / "info.json").write_text(json.dumps(info))
+    with pytest.raises(ImportRefused, match="mixes sources") as e:
+        LeRobotImport(root, source="real", units="radians")
+    assert "generated" not in str(e.value)
+
+
+def test_a_held_out_draw_never_takes_a_generated_session(rig):  # noqa: F811
+    from rplat.data.revision import held_out_sessions, lock_held_out
+    from rplat.schema import new_id
+
+    done = _gen(rig, count=2, steps=GEN_STEPS)
+    demo = rig.rev.episode_ids[0]
+    held = lock_held_out(rig.ds, workspace_id=rig.ws, task_id=rig.task, member_id=new_id("mem"), fraction=1.0,
+                         candidates=[demo, *done.episode_ids])
+    assert held is not None and not set(held.episode_ids) & set(done.episode_ids)
+    assert done.session_id not in held_out_sessions(rig.ds, rig.ws)

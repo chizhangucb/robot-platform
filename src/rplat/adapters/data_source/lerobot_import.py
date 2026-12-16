@@ -419,9 +419,14 @@ class LeRobotImport(DataSource):
         ``rplat_export.json``): one that is not the source asked for is refused, so generated episodes never come
         back in as captured ones."""
         stated = info.get("source")
-        if stated in ("generated", "mixed"):
+        if stated == "generated":
             problems.append(f"info.json says source {stated!r}: expected 'real' or 'sim'. The dataset holds "
                             "generated episodes (an rplat export), and generated data is never imported as real or sim")
+            return "real", "invalid"
+        if stated == "mixed":
+            problems.append(f"info.json says source {stated!r}: expected 'real' or 'sim'. The dataset mixes "
+                            "sources (an rplat export, whose rplat_export.json names each episode's), and one import "
+                            "states one source: export each source on its own")
             return "real", "invalid"
         if stated is not None and stated not in ("real", "sim"):
             problems.append(f"info.json says source {stated!r}: expected 'real' or 'sim'")

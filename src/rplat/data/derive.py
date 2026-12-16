@@ -240,6 +240,8 @@ def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None
             dropped[e.id] = f"failed the integrity gate: {why}"
         elif e.task_id is not None and e.task_id != recipe.task:
             dropped[e.id] = f"for task {e.task_id}, the recipe is for {recipe.task}"  # held out or not: never here
+        elif e.session_id in held_sess and e.source == "generated":
+            dropped[e.id] = "generated, in a held-out session: generated data never scores, and held out never trains"
         elif e.session_id in held_sess:
             held.append(e)  # scored only: goes to the eval split
         else:

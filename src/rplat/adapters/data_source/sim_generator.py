@@ -556,6 +556,7 @@ def iter_rollouts(seeds: Sequence[int], *, steps: int, hz: float = HZ, shift_joi
                 clock.advance(period)
                 obs = robot.observe()
                 state = _finite(obs.joints, "joint state")
+                velocity = _joint_velocity(robot)  # read with the state, before this step moves the arm
                 chunk = policy.infer(PolicyInput({f"{ROLE}/joint_states": obs.joints}, time_ns=clock.ns))
                 target = list(chunk.row(0))
                 if index is not None:
@@ -565,7 +566,7 @@ def iter_rollouts(seeds: Sequence[int], *, steps: int, hz: float = HZ, shift_joi
                 applied = _finite(step.applied, "applied action")
                 if len(commanded) != len(JOINTS) or len(applied) != len(JOINTS) or len(state) != len(JOINTS):
                     raise SimGenError(f"sim6 has {len(JOINTS)} joints")
-                frames.append(RolledFrame(clock.ns, state, commanded, applied, _joint_velocity(robot)))
+                frames.append(RolledFrame(clock.ns, state, commanded, applied, velocity))
             ball = _finite(robot.observe().extra["ball"][:3], "ball position")
             ok, end = _judged(robot)
             yield Rolled(seed, tuple(frames), ok, ball, start, ran, ran, end)
@@ -756,12 +757,12 @@ def replay_actions(initial_condition: dict, actions: Sequence[Sequence[float]], 
                 _set_hold(robot, int(hold))
             obs = robot.observe()
             state = _finite(obs.joints, "joint state")
+            velocity = _joint_velocity(robot)  # read with the state, before this step moves the arm
             commanded = _finite(raw, "commanded action")
             if len(commanded) != len(JOINTS):
                 raise SimGenError(f"an action has {len(commanded)} values, sim6 has {len(JOINTS)} joints")
             step = s0.command(commanded)
-            frames.append(RolledFrame(clock.ns, state, commanded, _finite(step.applied, "applied action"),
-                                      _joint_velocity(robot)))
+            frames.append(RolledFrame(clock.ns, state, commanded, _finite(step.applied, "applied action"), velocity))
         ball = _finite(robot.observe().extra["ball"][:3], "ball position")
         seed = initial_condition.get("seed")
         ok, end = _judged(robot)

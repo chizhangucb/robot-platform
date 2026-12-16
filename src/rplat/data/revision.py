@@ -440,17 +440,22 @@ def lock_held_out(ds: Datasets, *, workspace_id: str, task_id: str, member_id: s
     """Lock sessions away from training for ``task_id``. The unit is the raw session: the new set holds every
     captured episode of the sessions of the named ``episode_ids`` and of the ``candidates`` sessions a seeded hash
     puts under ``fraction``, plus every episode of the earlier sets of this task. With nothing new it returns the
-    latest set unchanged, or None when nothing was ever locked."""
+    latest set unchanged, or None when nothing was ever locked. Generated data is never held out (it never
+    scores): a named generated episode is refused, and a session holding one is never drawn."""
     if not 0.0 <= fraction <= 1.0:
         raise ValueError("fraction is between 0 and 1")
     prior = held_out_sets(ds, workspace_id, task_id)
     have = {ds.episode(e).session_id for h in prior for e in h.episode_ids} | held_out_sessions(ds, workspace_id)
+    generated = {e.session_id for e in ds.captured().values() if e.source == "generated"}
     new: set[str] = set()
     for e in episode_ids:
-        new.add(ds.episode(root_of(ds, e)).session_id)
+        root = ds.episode(root_of(ds, e))
+        if root.source == "generated" or root.session_id in generated:
+            raise ValueError(f"episode {e} is generated data, which never scores: it is not held out")
+        new.add(root.session_id)
     for e in candidates:
         sid = ds.episode(root_of(ds, e)).session_id
-        if sid not in have and _unit(seed, sid) < fraction:
+        if sid not in have and sid not in generated and _unit(seed, sid) < fraction:
             new.add(sid)
     new -= have
     if not new:
