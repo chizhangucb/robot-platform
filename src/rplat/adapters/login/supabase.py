@@ -14,8 +14,8 @@ Talks plain HTTP to Supabase's Auth and REST endpoints (httpx, imported when fir
   access and start tokens use it, so a sign-out or a deleted account counts at once.
 - Agent keys are ours, not Supabase users: ``rpk_<key id>_<secret>``. Only the sha256 of the secret is kept,
   in the ``rplat_agent_keys`` table (``supabase/migrations``), reached with the service role key.
-- Anything Supabase refuses is ``AuthError``. Supabase being down or answering garbage is ``LoginUnavailable``
-  (not an AuthError), which the API logs and still refuses.
+- Anything Supabase refuses is ``AuthError``. Supabase being down, rate limiting (429, ``rate_limited``) or
+  answering garbage is ``LoginUnavailable`` (the slot's, not an AuthError), which the API logs and still refuses.
 
 Google sign-in is not declared: it waits for Chi to approve the OAuth client (``docs/build-plan.md``, gates).
 """
@@ -36,17 +36,13 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import parse_qs, urlsplit
 
-from rplat.slots import AuthError, Identity, Login, LoginSession, register
+from rplat.slots import AuthError, Identity, Login, LoginSession, LoginUnavailable, register
 
 AGENT_KEY_PREFIX = "rpk_"
 MAX_TOKEN_LEN = 8192
 _KEY_RE = re.compile(r"^rpk_([0-9a-f]{16})_([A-Za-z0-9_-]{43})$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 KEYS_TABLE = "rplat_agent_keys"
-
-
-class LoginUnavailable(RuntimeError):
-    """Supabase could not be asked (network, 5xx, an answer that does not parse). Never a pass."""
 
 
 def _sha(s: str) -> str:
@@ -113,7 +109,7 @@ class SupabaseLogin(Login):
         except httpx.HTTPError as e:
             raise LoginUnavailable(f"supabase {method} {path}: {type(e).__name__}") from None
         if r.status_code >= 500 or r.status_code == 429:
-            raise LoginUnavailable(f"supabase {method} {path}: HTTP {r.status_code}")
+            raise LoginUnavailable(f"supabase {method} {path}: HTTP {r.status_code}", rate_limited=r.status_code == 429)
         return r
 
     @staticmethod

@@ -5,9 +5,22 @@
   <h1>Sign in to rplat</h1>
   <p class="muted">We email you a sign-in code. A first sign-in makes your own workspace.</p>
   {% if error %}<div class="note bad">{{ error }}</div>{% endif %}
+  <div class="note bad" id="link-error" hidden></div>
   <form method="post" action="{{ prefix }}/login">
     <div><label for="email">Email</label><input id="email" name="email" type="email" autocomplete="email" required value="{{ email }}"></div>
     <button class="primary" type="submit">Email me a code</button>
   </form>
+  <form id="link-form" method="post" action="{{ prefix }}/login/link" hidden><input type="hidden" name="access_token"></form>
 </div></div>
+<script>
+(function () {
+  // The mailed link, clicked, lands here with the session (or an error) in the fragment: clear it, then use it.
+  var h = location.hash.slice(1), p = new URLSearchParams(h);
+  if (!h) return;
+  history.replaceState(null, "", location.pathname + location.search);
+  var t = p.get("access_token"), e = p.get("error_description") || p.get("error");
+  if (t) { var f = document.getElementById("link-form"); f.elements.access_token.value = t; f.submit(); }
+  else if (e) { var n = document.getElementById("link-error"); n.textContent = "That sign-in link did not work: " + e + ". Ask for a new one."; n.hidden = false; }
+})();
+</script>
 {% endblock %}
