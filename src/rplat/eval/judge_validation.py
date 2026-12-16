@@ -11,16 +11,21 @@ Data shape:
 - Validation runs the judge and the reference over every episode of the named sessions, from the evidence the index
   holds (``evidence_from_index``): the episode's end reason, the outcome facts its file recorded at the end
   (``outcome_evidence``), the monitors that fired and the outcome a named person gave it. The judge never sees the
-  reference's own facts (``REFERENCE_ONLY_FACTS``). An episode the reference cannot call is left out and counted; one
-  the judge cannot call (or raises on) counts as a disagreement.
+  reference's own facts (``REFERENCE_ONLY_FACTS``). The reference sees only its own truth (its adapter's
+  ``TRUTH_FACTS``: sim truth the physics' positions, never the station's ``in_tray`` flag a judge reads), so whether
+  it can call an episode never depends on what the judge was shown. An episode the reference cannot call is left out
+  and counted; one the judge cannot call (or raises on) counts as a disagreement. An episode listed twice is refused.
 - It passes when the reference saw both outcomes, the lower end of the Wilson interval of the agreement is at least
-  ``min_agreement``, and on each outcome the judge agrees at least that often. The whole report, with its digest,
-  is written into the judge record (``validation_evidence``) in one conditional write, then logged as a
-  ``judge_validation`` event for history.
+  ``min_agreement``, and on each outcome the judge agrees at least that often. The bar has a floor
+  (``MIN_AGREEMENT_FLOOR`` 0.9 at ``LEVEL_FLOOR`` 0.95): a lower bar is refused, and ``standing`` checks the stored
+  report against the floor again. The whole report, with its digest, is written into the judge record
+  (``validation_evidence``) in one conditional write, then logged as a ``judge_validation`` event for history.
 - ``standing`` is what a comparison asks: does this judge count for these trials? A judge counts when it is a
-  reference, or its stored validation passed, still matches its record (adapter, config, the adapter's code and the
-  reference's code, by digest) and none of the trials it scored ran in a session it was validated on. Validation
-  refuses, the other way round, sessions holding trials this judge already scored.
+  reference, or its stored validation passed at the floor or above, still matches its record (adapter, config, the
+  adapter's code and the reference's code, by digest) and none of the trials it scored ran in a session it was
+  ever validated on: every session of every validation of it, the stored report's, the earlier ones it carries
+  (``earlier_session_ids``) and every ``judge_validation`` event's. Validation refuses, the other way round
+  (``record``), sessions holding trials or episode outcomes this judge already scored.
 """
 from __future__ import annotations
 
@@ -32,9 +37,10 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-__all__ = ["REFERENCE_KINDS", "REFERENCE_ONLY_FACTS", "EVENT", "ValidationRefused", "Item", "ValidationReport",
-           "JudgeStanding", "adapter_for", "judge_digest", "adapter_digest", "evidence_from_index", "measure",
-           "validate", "record", "standing", "sessions_scored_by", "parse_evidence"]
+__all__ = ["REFERENCE_KINDS", "REFERENCE_ONLY_FACTS", "EVENT", "MIN_AGREEMENT_FLOOR", "LEVEL_FLOOR",
+           "ValidationRefused", "Item", "ValidationReport", "JudgeStanding", "adapter_for", "judge_digest",
+           "adapter_digest", "evidence_from_index", "measure", "validate", "record", "standing",
+           "sessions_scored_by", "validation_sessions", "parse_evidence", "truth_facts"]
 
 REFERENCE_KINDS = frozenset({"ground_truth", "person"})
 #: facts only a reference may read: a person's label and the station's own verdict
@@ -42,6 +48,10 @@ REFERENCE_ONLY_FACTS = ("human_label", "labeler", "outcome")
 EVENT = "judge_validation"
 DEFAULT_MIN_AGREEMENT = 0.9
 DEFAULT_LEVEL = 0.95
+#: the lowest bar a validation may pass at, and that ``standing`` accepts in a stored report: a judge validated at
+#: 0.5 is not one validated at 0.9 (C09 round 1). A stricter bar is allowed.
+MIN_AGREEMENT_FLOOR = 0.9
+LEVEL_FLOOR = 0.95
 SHOWN_DISAGREEMENTS = 20
 
 
@@ -240,22 +250,48 @@ class ValidationReport:
         return "\n".join(lines)
 
 
+def truth_facts(reference: Any) -> tuple[str, ...]:
+    """The facts a reference decides from (its adapter's ``TRUTH_FACTS``). Refused when it names none."""
+    got = getattr(reference, "TRUTH_FACTS", None)
+    if not isinstance(got, (tuple, frozenset)) or not got or not all(isinstance(k, str) and k for k in got):
+        raise ValidationRefused(f"reference {getattr(reference, 'ADAPTER_NAME', reference)!r} names no TRUTH_FACTS: "
+                                "the facts it decides from must be stated, so it never sees what the judge sees")
+    return tuple(got)
+
+
+def _check_bar(min_agreement: Any, level: Any) -> None:
+    for name, v, floor in (("min_agreement", min_agreement, MIN_AGREEMENT_FLOOR), ("level", level, LEVEL_FLOOR)):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not 0 < v < 1:
+            raise ValidationRefused(f"{name} must be a number strictly between 0 and 1, got {v!r}")
+        if v < floor:
+            raise ValidationRefused(f"{name} {v:g} is under the floor {floor:g}: a judge validated at a lower bar "
+                                    "would count the same as one validated at the floor")
+
+
 def measure(judge: Any, reference: Any, items: Sequence[Item], *, min_agreement: float = DEFAULT_MIN_AGREEMENT,
             level: float = DEFAULT_LEVEL) -> dict[str, Any]:
-    """Run both over the items and count. Pure: returns the numbers, the pass decision and its reasons."""
+    """Run both over the items and count. Pure: returns the numbers, the pass decision and its reasons.
+
+    The reference sees only its own truth (``truth_facts``), the judge everything but the reference-only facts. An
+    episode listed twice is refused: it would count twice."""
     from dataclasses import replace
 
     from rplat.eval.stats import wilson
 
-    for name, v in (("min_agreement", min_agreement), ("level", level)):
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v < 1:
-            raise ValidationRefused(f"{name} must be a number strictly between 0 and 1, got {v!r}")
+    _check_bar(min_agreement, level)
+    own = truth_facts(reference)
+    seen: set[str] = set()
+    for it in items:
+        if it.episode_id in seen:
+            raise ValidationRefused(f"episode {it.episode_id} is listed twice: each episode counts once")
+        seen.add(it.episode_id)
     n_scored = n_agree = n_judge_unknown = n_ref_unknown = 0
     per = {"success": {"n": 0, "agree": 0}, "failure": {"n": 0, "agree": 0}}
     disagree: list[dict[str, str]] = []
     for it in items:
+        truth = {k: v for k, v in it.evidence.facts.items() if k in own}
         try:
-            ref = reference.judge(it.evidence).outcome
+            ref = reference.judge(replace(it.evidence, facts=truth)).outcome
         except Exception:  # noqa: BLE001 (a reference that cannot call it leaves the episode out, counted)
             ref = "unknown"
         if ref not in ("success", "failure"):
@@ -312,6 +348,7 @@ def validate(rec: Any, reference_name: str, items: Sequence[Item], *, session_di
                                 f"{' or '.join(sorted(REFERENCE_KINDS))}")
     if ref_cls.ADAPTER_NAME == rec.adapter:
         raise ValidationRefused(f"judge {rec.id} is the reference itself ({reference_name})")
+    truth_facts(ref_cls)
     reference = ref_cls()
     sids = tuple(dict.fromkeys(it.session_id for it in items))
     if set(sids) != set(session_digests):
@@ -325,33 +362,63 @@ def validate(rec: Any, reference_name: str, items: Sequence[Item], *, session_di
 
 
 def sessions_scored_by(meta: Any, idx: Any, judge_id: str) -> dict[str, list[str]]:
-    """Session id -> the trials in it that a plan judged by ``judge_id`` scored."""
+    """Session id -> what ``judge_id`` scored in it: trials that name it (their own ``judge_id``, or their plan's)
+    and episodes the index holds an outcome of it for (a ``judge_id`` label), by id."""
     from rplat.schema import Trial, TrialPlan
 
     out: dict[str, list[str]] = {}
+    trials = {t.id: t for t in meta.find(Trial, judge_id=judge_id)}
     for plan in meta.all(TrialPlan):
-        if plan.judge_id != judge_id:
+        if plan.judge_id == judge_id:
+            trials.update((t.id, t) for t in meta.find(Trial, plan_id=plan.id))
+    for t in trials.values():
+        if t.episode_id is None:
             continue
-        for t in meta.find(Trial, plan_id=plan.id):
-            if t.episode_id is None:
-                continue
-            try:
-                sid = idx.episode(t.episode_id).session_id
-            except KeyError:
-                continue  # not in the index: so in no session validation can read either
-            out.setdefault(sid, []).append(t.id)
+        try:
+            sid = idx.episode(t.episode_id).session_id
+        except KeyError:
+            continue  # not in the index: so in no session validation can read either
+        out.setdefault(sid, []).append(t.id)
+    for row in idx.rows("label"):
+        if row.get("key") == "judge_id" and row.get("value") == judge_id and row.get("session_id"):
+            got = out.setdefault(row["session_id"], [])
+            if row.get("episode_id") and row["episode_id"] not in got:
+                got.append(row["episode_id"])
     return out
 
 
-def record(meta: Any, rec_version: tuple[Any, int | None], report: ValidationReport) -> tuple[Any, Any, str]:
+def validation_sessions(meta: Any, rec: Any) -> frozenset[str]:
+    """Every session judge ``rec`` was ever validated on, passed or not: its stored report's, the earlier ones the
+    report carries and every ``judge_validation`` event's for it. A session read only adds: never fewer."""
+    from rplat.schema import Event
+
+    out: set[str] = set()
+    data = parse_evidence(rec.validation_evidence)
+    if data is not None:
+        out.update(data.get("session_ids") or ())
+        out.update(data.get("earlier_session_ids") or ())
+    for e in meta.find(Event, type=EVENT):
+        d = e.data if isinstance(e.data, Mapping) else {}
+        if d.get("judge_id") == rec.id:
+            out.update(s for s in (d.get("session_ids") or ()) if isinstance(s, str))
+            out.update(s for s in (d.get("earlier_session_ids") or ()) if isinstance(s, str))
+    return frozenset(out)
+
+
+def record(meta: Any, rec_version: tuple[Any, int | None], report: ValidationReport, *,
+           index: Any) -> tuple[Any, Any, str]:
     """Set the judge's standing from the report in one write: the whole report, with its digest, goes into the
     record's ``validation_evidence`` and ``validated`` is set from it (a failed validation clears it). The write lands
     only if nobody changed the record since it was read (``rec_version`` from ``get_versioned``; ``StaleVersion``
     otherwise, and nothing is written). A version of None is a judge not stored yet: it is stored with its report,
     so a judge made for a validation that is then refused leaves no record (``StaleVersion`` if one with its id
-    appeared meanwhile). After it lands, a ``judge_validation`` event logs the report for history; the record, not
-    the event, is what ``standing`` reads, so a failed log write leaves the standing whole and is returned as a
-    problem. Returns (judge record, event or None, problem or "")."""
+    appeared meanwhile).
+
+    Refused (``ValidationRefused``, nothing written) when a session it was validated on holds anything this judge
+    scored (``sessions_scored_by`` over ``index``). The stored report carries every session of the judge's earlier
+    validations (``earlier_session_ids``), so a new validation never forgets them. After it lands, a
+    ``judge_validation`` event logs the report for history; a failed log write leaves the standing whole and is
+    returned as a problem. Returns (judge record, event or None, problem or "")."""
     from rplat.schema import Event, Judge
 
     rec, version = rec_version
@@ -359,7 +426,16 @@ def record(meta: Any, rec_version: tuple[Any, int | None], report: ValidationRep
         raise ValidationRefused(f"report is for {report.judge_id}, not {rec.id}")
     if judge_digest(rec) != report.config_digest:
         raise ValidationRefused(f"judge {rec.id} is not the judge the report measured (its config differs)")
-    data = {**report.to_dict(), "digest": report.digest}
+    if index is None:
+        raise ValidationRefused("no index to show the validation sessions hold nothing this judge scored")
+    scored = sessions_scored_by(meta, index, rec.id)
+    clash = [s for s in report.session_ids if s in scored]
+    if clash:
+        raise ValidationRefused(f"validation and scoring must use separate sessions: session {clash[0]} holds "
+                                f"trials or outcomes judge {rec.id} scored ({', '.join(scored[clash[0]][:3])})")
+    earlier = sorted(validation_sessions(meta, rec) - set(report.session_ids))
+    body = {**report.to_dict(), "earlier_session_ids": earlier}
+    data = {**body, "digest": _digest(body)}
     new = Judge.model_validate({**rec.model_dump(), "validated": report.passed,
                                 "validation_evidence": json.dumps(data, sort_keys=True, separators=(",", ":"))})
     if version is None:  # one conditional insert: refused (StaleVersion) if any writer stored this id meanwhile
@@ -395,28 +471,57 @@ def parse_evidence(text: Any) -> dict[str, Any] | None:
 
 @dataclass(frozen=True)
 class JudgeStanding:
-    """Whether a judge's verdicts count for a set of trials, and why. Built by ``standing``; a comparison takes it."""
+    """Whether a judge's verdicts count for a set of trials, and why. Built by ``standing``; ``compare`` builds one
+    per judge that scored its trials."""
 
     judge_id: str
     counts: bool
     reason: str
     basis: str = ""  # reference | validated
     validation_digest: str | None = None  # the digest of the report it stands on
-    validation_sessions: frozenset[str] = frozenset()
+    validation_sessions: frozenset[str] = frozenset()  # every session it was ever validated on
     trial_ids: frozenset[str] = frozenset()  # the trials whose sessions were checked
+    min_agreement: float | None = None  # the bar its report passed at
+    level: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {"judge_id": self.judge_id, "counts": self.counts, "reason": self.reason, "basis": self.basis,
                 "validation_digest": self.validation_digest,
-                "validation_sessions": sorted(self.validation_sessions)}
+                "validation_sessions": sorted(self.validation_sessions), "min_agreement": self.min_agreement,
+                "level": self.level}
 
 
 def _no(judge_id: str, why: str) -> JudgeStanding:
     return JudgeStanding(judge_id, False, why)
 
 
+def _bar_problem(data: Mapping[str, Any]) -> str | None:
+    """Why a stored report does not clear the floor, or its own bar, by its own numbers (None when it does)."""
+    ma, level, interval, per = data.get("min_agreement"), data.get("level"), data.get("interval"), data.get("per_class")
+    for name, v, floor in (("min_agreement", ma, MIN_AGREEMENT_FLOOR), ("level", level, LEVEL_FLOOR)):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            return f"its report states no {name}"
+        if v < floor:
+            return f"it was validated at {name} {v:g}, under the floor {floor:g}"
+    if (not isinstance(interval, (list, tuple)) or len(interval) != 2
+            or not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in interval)):
+        return "its report states no agreement interval"
+    if interval[0] < ma:
+        return f"its report's interval lower end {interval[0]:.3f} is under its bar {ma:g}"
+    if not isinstance(per, Mapping):
+        return "its report states no per-outcome agreement"
+    for c in ("success", "failure"):
+        got = per.get(c)
+        n, k = (got.get("n"), got.get("agree")) if isinstance(got, Mapping) else (None, None)
+        if not (isinstance(n, int) and isinstance(k, int)) or n <= 0 or k / n < ma:
+            return f"its report's agreement on {c} episodes does not reach its bar {ma:g}"
+    return None
+
+
 def standing(meta: Any, idx: Any, judge_id: str, trials: Iterable[Any] = ()) -> JudgeStanding:
-    """Does judge ``judge_id`` count for ``trials``? Never raises for a judge that does not: the standing says why."""
+    """Does judge ``judge_id`` count for ``trials``? Never raises for a judge that does not: the standing says why.
+    ``idx`` (the index) shows which session each judged trial ran in; None means a validated judge with judged
+    trials does not count (its sessions cannot be shown apart)."""
     from rplat.schema import Judge
 
     trials = list(trials)
@@ -444,6 +549,9 @@ def standing(meta: Any, idx: Any, judge_id: str, trials: Iterable[Any] = ()) -> 
         return _no(judge_id, f"the validation report judge {judge_id} holds is not a passed validation of it")
     if data.get("config_digest") != judge_digest(rec):
         return _no(judge_id, f"judge {judge_id}'s adapter or config changed since it was validated")
+    bar = _bar_problem(data)
+    if bar is not None:
+        return _no(judge_id, f"judge {judge_id}'s validation does not clear the bar: {bar}")
     try:
         if data.get("adapter_digest") != adapter_digest(type(judge)):
             return _no(judge_id, f"the code of adapter {rec.adapter} changed since judge {judge_id} was validated")
@@ -454,11 +562,14 @@ def standing(meta: Any, idx: Any, judge_id: str, trials: Iterable[Any] = ()) -> 
             return _no(judge_id, f"the code of reference {ref} changed since judge {judge_id} was validated")
     except (ValidationRefused, KeyError) as e:
         return _no(judge_id, f"judge {judge_id}'s validation cannot be checked: {e}")
-    vsess = frozenset(data.get("session_ids") or ())
+    vsess = validation_sessions(meta, rec)
     clash: dict[str, list[int]] = {}
     for t in trials:
         if t.success is None:
             continue
+        if idx is None:
+            return _no(judge_id, f"trial {t.index} was judged but no index was given: its session cannot be shown "
+                                 "to be apart from the validation sessions")
         if t.episode_id is None:
             return _no(judge_id, f"trial {t.index} was judged but names no episode: its session cannot be shown "
                                  "to be apart from the validation sessions")
@@ -473,4 +584,6 @@ def standing(meta: Any, idx: Any, judge_id: str, trials: Iterable[Any] = ()) -> 
         sid, idxs = sorted(clash.items())[0]
         return _no(judge_id, f"validation and scoring must use separate sessions: session {sid} validated judge "
                              f"{judge_id} and holds scored trials {idxs[:5]}")
-    return JudgeStanding(judge_id, True, f"validated (report sha256:{eid})", "validated", data["digest"], vsess, ids)
+    ma, level = float(data["min_agreement"]), float(data["level"])
+    return JudgeStanding(judge_id, True, f"validated at agreement {ma:g}, level {level:g} (report sha256:{eid})",
+                         "validated", data["digest"], vsess, ids, ma, level)

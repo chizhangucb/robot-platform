@@ -25,6 +25,10 @@ class SimTruthJudge(Judge):
 
     CAPABILITIES = frozenset({"confidence"})
     KIND = "ground_truth"
+    #: the facts that are its own truth: the physics' positions and rest. Validating another judge against it
+    #: (``rplat.eval.judge_validation``) shows it only these, never ``in_tray``: the station's flag is what a judge
+    #: reads, and a reference that saw it would go unknown exactly where the flag (and so the judge) is wrong.
+    TRUTH_FACTS = ("ball_pos", "tray_pos", "ball_radius", "ball_speed", "settled_s")
 
     def example_evidence(self) -> list[tuple[Evidence, str]]:
         ok = {"ball_pos": [0.14, 0.16, 0.024], "tray_pos": [0.141, 0.162, 0.0], "ball_radius": BALL_RADIUS,

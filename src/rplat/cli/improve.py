@@ -259,10 +259,13 @@ def register(app: typer.Typer) -> None:
                    target: float = typer.Option(None, "--target", help="Success rate that is good enough to stop."),
                    as_json: bool = JsonOption) -> None:
         """Recommend continue, climb or stop from a stored comparison. Only a recommendation: nothing is started."""
+        from rplat.data.index import Index
         from rplat.improve.advisor import AdviceRefused, advise_stored
 
+        platform = _platform()
         try:
-            a = advise_stored(_platform().meta, comparison, rung_of_candidate=rung, target=target)
+            a = advise_stored(platform.meta, comparison, rung_of_candidate=rung, target=target,
+                              index=Index(platform.home / "index"))
         except AdviceRefused as e:
             _refuse(str(e))
         emit(a.to_dict(), wants_json(ctx, as_json),

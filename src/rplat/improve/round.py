@@ -412,7 +412,7 @@ def compare_step(platform: Any, wiring: Any, *, station: Any, baseline_id: str, 
             raise RuntimeError(f"pair {pair}: trial {unjudged[0]} has no judged outcome ({judged} of {len(planned)} "
                                "pairs judged before it): no comparison is saved and no decision rests on it")
         trials += got
-        result = compare(plan, trials, baseline_id, candidate_id)
+        result = compare(plan, trials, baseline_id, candidate_id, meta=meta)
         if result.comparison.decision != "continue":
             break
     if result is None:
@@ -704,7 +704,8 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
                  pairs_run=result.pairs.n + result.pairs_excluded)
 
         run.start("advise")
-        advice = advise_stored(meta, c.id, rung_of_candidate=recipe.rung.number, target=s.target)
+        advice = advise_stored(meta, c.id, rung_of_candidate=recipe.rung.number, target=s.target,
+                               index=_index(platform))
         report.verdict, report.verdict_reasons = advice.verdict, list(advice.reasons)
         run.done(comparison_id=c.id, verdict=advice.verdict, reasons=list(advice.reasons))
 
@@ -739,10 +740,11 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
         raise
 
 
-def rests_on_every_pair(meta: Any, c: Any) -> str | None:
+def rests_on_every_pair(meta: Any, c: Any, index: Any = None) -> str | None:
     """Why the stored comparison's decision does not rest on every pair its plan's stored trials judged (None when
     it does): the comparison is made again from its stored plan and trials with the settings it was saved with
-    (A08 ``validate_comparison``) and must match, and a sequential decision must have used every judged pair. A08
+    (A08 ``validate_comparison``) and must match, every judge that scored them must count now (C09, read from
+    ``meta`` and ``index``), and a sequential decision must have used every judged pair. A08
     keeps a sequential test's first boundary while its interval covers every pair, so trials run past the boundary
     could leave a decision the interval contradicts."""
     from rplat.eval.compare import compare, settings_of, validate_comparison
@@ -754,8 +756,9 @@ def rests_on_every_pair(meta: Any, c: Any) -> str | None:
     trials = [t for t in meta.find(Trial, plan_id=plan.id) if t.workspace_id == c.workspace_id]
     settings = settings_of(meta, c.id)
     try:
-        validate_comparison(c, plan, trials, **settings)
-        again = compare(plan, trials, c.baseline_id, c.candidate_id, twin_id=c.twin_id, **settings)
+        validate_comparison(c, plan, trials, **settings, meta=meta, index=index)
+        again = compare(plan, trials, c.baseline_id, c.candidate_id, twin_id=c.twin_id, **settings, meta=meta,
+                        index=index)
     except ValueError as e:  # ResultError too
         return f"it does not reproduce from its stored plan and trials: {e}"
     sq = again.sequential
@@ -763,6 +766,15 @@ def rests_on_every_pair(meta: Any, c: Any) -> str | None:
         return (f"its decision {sq.decision} rests on the first {sq.pairs_used} of the {again.pairs.n} pairs its "
                 "trials judged, not on all of them")
     return None
+
+
+def _index(platform: Any) -> Any:
+    """The platform's index: where a judge's trials show which session they ran in. None with no home: then a
+    validated judge's trials cannot be shown apart from its validation sessions, and are refused."""
+    from rplat.data.index import Index
+
+    home = getattr(platform, "home", None)
+    return Index(home / "index") if home is not None else None
 
 
 def landed(fn: Any) -> tuple[Any, str | None]:
@@ -800,7 +812,7 @@ def promote_over(platform: Any, checkpoint_id: str, *, baseline_id: str, station
     if c is None or c.workspace_id != workspace_id or c.candidate_id != checkpoint_id or c.baseline_id != baseline_id:
         raise pm.PromotionRefused(f"comparison {comparison_id} is not {baseline_id} against {checkpoint_id} in "
                                   f"workspace {workspace_id}")
-    why = promotion_problem(c) or rests_on_every_pair(platform.meta, c)
+    why = promotion_problem(c) or rests_on_every_pair(platform.meta, c, _index(platform))
     if why:
         raise pm.PromotionRefused(f"comparison {comparison_id}: {why}")
     pm.reconcile(platform.meta, station, workspace_id)

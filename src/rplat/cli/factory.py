@@ -3,7 +3,8 @@
   rplat factory --session ses_a --session ses_b --takt 15
 
 Exit 0 with the metrics. Exit 1 when they are incomplete (an episode with no start or end time, left out of every
-rate) or refused (an end before its start, sessions in two workspaces). Exit 2 for a session not in the index.
+rate; a session with no episodes; episodes that overlap or are out of time order) or refused (an end before its
+start, sessions in two workspaces). Exit 2 for a session not in the index.
 """
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ def register(app: typer.Typer) -> None:
         """Factory metrics: cycle time, throughput and interventions per hour."""
         from rplat.config import Config
         from rplat.data.index import Index
-        from rplat.eval.factory import FactoryRefused, cycles_from_index, metrics
+        from rplat.eval.factory import FactoryRefused, from_index
 
         idx = Index(index if index is not None else Config.load().home / "index")
         for sid in dict.fromkeys(session):
@@ -35,7 +36,7 @@ def register(app: typer.Typer) -> None:
                 typer.echo(f"no session {sid} in the index {idx.root}", err=True)
                 raise typer.Exit(2) from None
         try:
-            m = metrics(cycles_from_index(idx, session), takt_s=takt)
+            m = from_index(idx, session, takt_s=takt)
         except FactoryRefused as e:
             typer.echo(f"refused: {e}", err=True)
             raise typer.Exit(1) from None

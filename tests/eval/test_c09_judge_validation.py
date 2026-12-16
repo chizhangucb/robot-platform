@@ -36,7 +36,7 @@ def run(plat, idx, rec, sids, reference="sim_truth", **kw):
     items = jv.evidence_from_index(idx, sids, WS, meta=plat.meta)
     digests = {s: idx.session(s).raw_sha256 for s in sids}
     report = jv.validate(rec, reference, items, session_digests=digests, **kw)
-    saved, _, problem = jv.record(plat.meta, plat.meta.get_versioned(Judge, rec.id), report)
+    saved, _, problem = jv.record(plat.meta, plat.meta.get_versioned(Judge, rec.id), report, index=idx)
     assert problem == ""
     return report, saved
 
@@ -68,7 +68,9 @@ def test_rule_judge_validates_against_sim_truth(plat, idx):
     assert report.passed and report.n_scored == 50 and report.n_agree == 50
     assert report.interval[0] >= 0.9 and report.session_ids == (sid,)
     assert saved.validated is True
-    assert jv.parse_evidence(saved.validation_evidence)["digest"] == report.digest
+    stored = jv.parse_evidence(saved.validation_evidence)
+    assert {k: v for k, v in stored.items() if k not in ("digest", "earlier_session_ids")} == jv._plain(
+        report.to_dict())
 
 
 def test_a_judge_that_cannot_call_counts_as_a_disagreement(plat, idx):
@@ -199,7 +201,7 @@ def test_an_unvalidated_judge_does_not_count_and_a_comparison_refuses_it(plat, i
     st = jv.standing(plat.meta, idx, rec.id, trials)
     assert not st.counts and "not validated" in st.reason
     with pytest.raises(ResultError, match="does not count"):
-        compare(plan, trials, a, b, judge=st)
+        compare(plan, trials, a, b, meta=plat.meta, index=idx)
 
 
 def test_a_reference_judge_counts_without_validation(plat, idx):
@@ -207,7 +209,7 @@ def test_a_reference_judge_counts_without_validation(plat, idx):
     plan, trials, a, b = scored(plat, idx, rec.id)
     st = jv.standing(plat.meta, idx, rec.id, trials)
     assert st.counts and st.basis == "reference"
-    assert compare(plan, trials, a, b, judge=st).pairs.n == 4
+    assert compare(plan, trials, a, b, meta=plat.meta, index=idx).pairs.n == 4
 
 
 def test_a_validated_judge_counts_on_other_sessions(plat, idx):
@@ -218,7 +220,7 @@ def test_a_validated_judge_counts_on_other_sessions(plat, idx):
     plan, trials, a, b = scored(plat, idx, rec.id, ep_ids=score_eps)
     st = jv.standing(plat.meta, idx, rec.id, trials)
     assert st.counts and st.basis == "validated" and st.validation_sessions == {vsid}
-    assert compare(plan, trials, a, b, judge=st).pairs.n == 4
+    assert compare(plan, trials, a, b, meta=plat.meta, index=idx).pairs.n == 4
 
 
 def test_scoring_on_a_validation_session_is_refused(plat, idx):
@@ -229,7 +231,7 @@ def test_scoring_on_a_validation_session_is_refused(plat, idx):
     st = jv.standing(plat.meta, idx, rec.id, trials)
     assert not st.counts and "separate sessions" in st.reason and vsid in st.reason
     with pytest.raises(ResultError, match="separate sessions"):
-        compare(plan, trials, a, b, judge=st)
+        compare(plan, trials, a, b, meta=plat.meta, index=idx)
 
 
 def test_validating_on_a_session_already_scored_is_found(plat, idx):
@@ -304,7 +306,7 @@ def test_a_judge_changed_while_validating_is_refused_and_nothing_is_written(plat
     report = jv.validate(rec, "sim_truth", items, session_digests={sid: idx.session(sid).raw_sha256})
     plat.meta.update(Judge, rec.id, name="renamed meanwhile")  # another writer lands between read and write
     with pytest.raises(StaleVersion):
-        jv.record(plat.meta, read, report)
+        jv.record(plat.meta, read, report, index=idx)
     now = plat.meta.get(Judge, rec.id)
     assert now.validated is False and now.validation_evidence == "" and now.name == "renamed meanwhile"
     assert plat.meta.find(Event, type=jv.EVENT) == []
@@ -313,20 +315,33 @@ def test_a_judge_changed_while_validating_is_refused_and_nothing_is_written(plat
 def test_the_history_event_holds_the_same_report(plat, idx):
     sid, _ = write_session(plat, MIXED)
     rec = judge_rec(plat)
-    report, _ = run(plat, idx, rec, [sid])
+    _, saved = run(plat, idx, rec, [sid])
     (ev,) = plat.meta.find(Event, type=jv.EVENT)
-    assert ev.data["digest"] == report.digest and ev.data["judge_id"] == rec.id
+    stored = jv.parse_evidence(saved.validation_evidence)
+    assert jv._plain(ev.data) == stored and ev.data["judge_id"] == rec.id and stored["earlier_session_ids"] == []
 
 
-def test_compare_refuses_a_standing_for_another_judge_or_unchecked_trials(plat, idx):
-    rec = judge_rec(plat, "sim_truth", "ground_truth")
-    plan, trials, a, b = scored(plat, idx, rec.id)
-    other = jv.standing(plat.meta, idx, judge_rec(plat, "human", "person").id, trials)
-    with pytest.raises(ResultError, match="standing is for"):
-        compare(plan, trials, a, b, judge=other)
-    partial = jv.standing(plat.meta, idx, rec.id, trials[:2])
-    with pytest.raises(ResultError, match="were not checked"):
-        compare(plan, trials, a, b, judge=partial)
+def test_compare_checks_every_judge_a_trial_names_not_only_the_plans(plat, idx):
+    """C09 round 1: compare checked the plan's judge only when the CLI passed it, and never a trial's own judge."""
+    ref = judge_rec(plat, "sim_truth", "ground_truth")
+    plan, trials, a, b = scored(plat, idx, ref.id)
+    assert compare(plan, trials, a, b, meta=plat.meta, index=idx).pairs.n == 4
+    with pytest.raises(ResultError, match=f"judge {ref.id} scored trials .* no meta store"):
+        compare(plan, trials, a, b)  # the library path, with nothing to read the standing from: refused
+    rule = judge_rec(plat)  # unvalidated, on a plan that names no judge
+    a2, b2 = new_id("ck"), new_id("ck")
+    bare = plat.meta.put(build_plan(workspace_id=WS, task_id=new_id("task"), task_version=1, station_id=new_id("sta"),
+                                    initial_conditions=[InitialCondition(seed=i) for i in range(4)],
+                                    checkpoint_ids=[a2, b2]))
+    mixed = [plat.meta.put(Trial(workspace_id=WS, plan_id=bare.id, index=s.index, checkpoint_id=s.checkpoint_id,
+                                 station_id=s.station_id, initial_condition=s.initial_condition,
+                                 success=s.contender == b2, judge_id=rule.id if s.index == 3 else None))
+             for s in bare.trials]
+    with pytest.raises(ResultError, match=f"judge {rule.id} does not count: .*not validated"):
+        compare(bare, mixed, a2, b2, meta=plat.meta, index=idx)
+    sim = [t.model_copy(update={"judge_id": None}) for t in mixed]
+    r = compare(bare, sim, a2, b2, meta=plat.meta, index=idx)
+    assert r.pairs.n == 4 and r.judges == () and "the simulator's own outcome" in r.judging[0]
 
 
 def test_a_judge_in_another_workspace_does_not_count(plat, idx):
@@ -346,11 +361,11 @@ def test_a_new_judge_is_stored_only_with_its_report_and_a_racing_creator_is_refu
     assert plat.meta.try_get(Judge, rec.id) is None
     plat.meta.put(rec.model_copy(update={"name": "made by another run"}))  # lands between read and write
     with pytest.raises(StaleVersion):
-        jv.record(plat.meta, (rec, None), report)
+        jv.record(plat.meta, (rec, None), report, index=idx)
     assert plat.meta.get(Judge, rec.id).name == "made by another run" and plat.meta.find(Event, type=jv.EVENT) == []
     fresh = Judge(workspace_id=WS, name="rule", kind="rule", adapter="rule")
     report = jv.validate(fresh, "sim_truth", items, session_digests={sid: idx.session(sid).raw_sha256})
-    saved, _, _ = jv.record(plat.meta, (fresh, None), report)
+    saved, _, _ = jv.record(plat.meta, (fresh, None), report, index=idx)
     assert saved.validated and jv.standing(plat.meta, idx, fresh.id).counts
 
 
@@ -364,7 +379,7 @@ def test_a_new_judge_insert_is_one_conditional_write(plat, idx, monkeypatch):
     plat.meta.put(rec.model_copy(update={"name": "the other writer"}))  # same id and created_at
     monkeypatch.setattr(type(plat.meta), "try_get", lambda self, cls, id: None)  # the check races and misses it
     with pytest.raises(StaleVersion):
-        jv.record(plat.meta, (rec, None), report)
+        jv.record(plat.meta, (rec, None), report, index=idx)
     monkeypatch.undo()
     kept = plat.meta.get(Judge, rec.id)
     assert kept.name == "the other writer" and kept.validated is False

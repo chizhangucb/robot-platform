@@ -48,9 +48,11 @@ class _Clock:
 
 def write_session(platform, kinds, *, workspace_id: str = LOCAL_WORKSPACE_ID, frames: int = 5,
                   start_ns: int = 1_000_000_000_000, gap_ns: int = 0, alerts: dict | None = None,
-                  takeovers: dict | None = None, task_id: str | None = None) -> tuple[str, list[str]]:
+                  takeovers: dict | None = None, task_id: str | None = None,
+                  between: dict | None = None) -> tuple[str, list[str]]:
     """One sealed, indexed session with an episode per kind. ``alerts`` and ``takeovers``: episode number ->
     monitor names / number of takeovers reaching ``correcting``. ``gap_ns`` is idle time between episodes.
+    ``between``: episode number -> takeovers reaching ``correcting`` in the idle gap after it, in no episode.
     Returns (session id, episode ids)."""
     from rplat.station.loop import index_session
 
@@ -88,6 +90,9 @@ def write_session(platform, kinds, *, workspace_id: str = LOCAL_WORKSPACE_ID, fr
         clock.t = t
         w.joint_states("follower", t, [0.0, 0.0], [0.0, 0.0])
         w.poll()
+        for _ in range((between or {}).get(n, 0)):
+            w.event("takeover_transition", {"arm": "follower", "from": "takeover_start", "to": "correcting",
+                                            "why": "test"}, t_ns=t + max(gap_ns // 2, 1))
         t += gap_ns
     w.close()
     index_session(platform, path)

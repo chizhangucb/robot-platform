@@ -23,6 +23,7 @@ def register(app: typer.Typer) -> None:
                     discordance: float = typer.Option(0.5, help="Share of pairs the sequential test assumes differ."),
                     beta: float = typer.Option(0.2, help="Miss rate the sequential test is designed for.")) -> None:
         """The candidate minus the baseline under a plan, with its interval and decision."""
+        from rplat.data.index import Index
         from rplat.eval.compare import ResultError, compare, save_comparison
         from rplat.schema import Trial, TrialPlan
 
@@ -33,14 +34,9 @@ def register(app: typer.Typer) -> None:
         except KeyError:
             raise typer.BadParameter(f"no trial plan {plan}", param_hint="--plan") from None
         trials = meta.find(Trial, plan_id=plan)
-        judge = None
-        if tp.judge_id is not None:  # a named judge counts only once validated, apart from these trials' sessions
-            from rplat.data.index import Index
-            from rplat.eval.judge_validation import standing
-
-            judge = standing(meta, Index(platform.home / "index"), tp.judge_id, trials)
-        try:
-            r = compare(tp, trials, baseline, candidate, discordance=discordance, beta=beta, judge=judge)
+        try:  # every judge that scored a trial counts only once validated, apart from these trials' sessions
+            r = compare(tp, trials, baseline, candidate, discordance=discordance, beta=beta, meta=meta,
+                        index=Index(platform.home / "index"))
         except ResultError as e:
             typer.echo(f"refused: results break the plan: {e}", err=True)
             raise typer.Exit(1) from None
@@ -68,9 +64,8 @@ def register(app: typer.Typer) -> None:
                 "pairs_pending": r.pairs_pending, "pairs_excluded": r.pairs_excluded,
                 "settings": r.settings, "difference": r.pairs.diff,
                 "exploratory_reasons": list(r.exploratory_reasons), "by_coverage": r.by_coverage, "saved": save,
-                "judge": judge.to_dict() if judge is not None else None}
-        if judge is not None:
-            lines.append(f"  judge {judge.judge_id}: {judge.reason}")
+                "judges": [j.to_dict() for j in r.judges], "judging": list(r.judging)}
+        lines += [f"  {x}" for x in r.judging]
         emit(data, wants_json(ctx, as_json), "\n".join(lines))
 
     app.add_typer(grp, name="eval")

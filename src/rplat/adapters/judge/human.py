@@ -15,6 +15,8 @@ class HumanJudge(Judge):
     a blank labeller or a label outside those two words, is unknown, never read as either."""
 
     KIND = "person"
+    #: the facts that are its own truth: validation shows it only these
+    TRUTH_FACTS = HUMAN_FACTS
 
     def example_evidence(self) -> list[tuple[Evidence, str]]:
         ep = "ep_000000000000000{}"

@@ -6,7 +6,9 @@
 
 ``<judge>`` is a judge record id (``jdg_...``) or a judge adapter name; an adapter name uses the workspace's judge
 record for that adapter with no config, made on first use and stored only with its first validation report. Exit 0: validated. Exit 1: not validated, or refused
-(a session already scored by this judge, a judge changed meanwhile). Exit 2: an unknown judge, reference or session.
+(a session already scored by this judge, a judge changed meanwhile, a bar under the floor of 0.9 agreement at 0.95
+level). Exit 2: an unknown judge, reference or session. A judge never scores a session it was ever validated on, in
+this validation or an earlier one.
 """
 from __future__ import annotations
 
@@ -79,8 +81,9 @@ def register(app: typer.Typer) -> None:
                                                  "labels) or sim_truth (the simulator's positions)."),
                      min_agreement: float = typer.Option(0.9, "--min-agreement", help="The agreement interval's "
                                                          "lower end must reach this, and so must each outcome's "
-                                                         "agreement."),
-                     level: float = typer.Option(0.95, "--level", help="Confidence level of the interval."),
+                                                         "agreement. At least 0.9 (the floor)."),
+                     level: float = typer.Option(0.95, "--level", help="Confidence level of the interval. At "
+                                                 "least 0.95 (the floor)."),
                      workspace: str = typer.Option(None, "--workspace", help="Workspace id (default: the local one)."),
                      allow_fakes: bool = typer.Option(False, "--allow-fakes", help="Allow fake judges (tests only)."),
                      as_json: bool = JsonOption) -> None:
@@ -109,11 +112,11 @@ def register(app: typer.Typer) -> None:
                 typer.echo(f"no session {sid} in the index {idx.root}", err=True)
                 raise typer.Exit(2) from None
         rec, version = _resolve(meta, judge, ws, allow_fakes)
-        scored = jv.sessions_scored_by(meta, idx, rec.id)
+        scored = jv.sessions_scored_by(meta, idx, rec.id)  # before reading anything; ``record`` checks it again
         clash = [s for s in sessions if s in scored]
         if clash:
             typer.echo(f"refused: validation and scoring must use separate sessions: session {clash[0]} holds "
-                       f"trials judge {rec.id} scored ({', '.join(scored[clash[0]][:3])})", err=True)
+                       f"trials or outcomes judge {rec.id} scored ({', '.join(scored[clash[0]][:3])})", err=True)
             raise typer.Exit(1)
         try:
             items = jv.evidence_from_index(idx, sessions, rec.workspace_id, meta=meta)
@@ -126,7 +129,7 @@ def register(app: typer.Typer) -> None:
                 digests[sid] = raw
             report = jv.validate(rec, against, items, session_digests=digests, min_agreement=min_agreement,
                                  level=level)
-            saved, event, problem = jv.record(meta, (rec, version), report)
+            saved, event, problem = jv.record(meta, (rec, version), report, index=idx)
         except jv.ValidationRefused as e:
             typer.echo(f"refused: {e}", err=True)
             raise typer.Exit(1) from None

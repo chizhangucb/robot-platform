@@ -36,10 +36,10 @@ def test_scoring_in_a_validation_session_is_refused(plat):
     rec = plat.meta.put(Judge(workspace_id=WS, name="rule", kind="rule", adapter="rule"))
     report = jv.validate(rec, "sim_truth", jv.evidence_from_index(idx, [sid], WS),
                          session_digests={sid: idx.session(sid).raw_sha256})
-    jv.record(plat.meta, plat.meta.get_versioned(Judge, rec.id), report)
+    jv.record(plat.meta, plat.meta.get_versioned(Judge, rec.id), report, index=idx)
     plan, trials, a, b = _scored(plat, rec.id, eps[:4])
     with pytest.raises(ResultError, match="separate sessions"):
-        compare(plan, trials, a, b, judge=jv.standing(plat.meta, idx, rec.id, trials))
+        compare(plan, trials, a, b, meta=plat.meta, index=idx)
 
 
 def test_validating_in_a_scored_session_is_found_first(plat):
@@ -48,3 +48,8 @@ def test_validating_in_a_scored_session_is_found_first(plat):
     rec = plat.meta.put(Judge(workspace_id=WS, name="rule", kind="rule", adapter="rule"))
     _scored(plat, rec.id, eps[:4])
     assert sid in jv.sessions_scored_by(plat.meta, idx, rec.id)
+    report = jv.validate(rec, "sim_truth", jv.evidence_from_index(idx, [sid], WS),
+                         session_digests={sid: idx.session(sid).raw_sha256})
+    with pytest.raises(jv.ValidationRefused, match="separate sessions"):  # the library refuses it, not only the CLI
+        jv.record(plat.meta, plat.meta.get_versioned(Judge, rec.id), report, index=idx)
+    assert plat.meta.get(Judge, rec.id).validated is False

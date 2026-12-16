@@ -48,8 +48,14 @@ def test_an_excepted_session_goes_on_and_is_listed(tmp_path):
 
 class World:
     def __init__(self):
+        from rplat.adapters.meta.fake import FakeMetaStore
+        from rplat.schema import Judge
+
         self.ws, self.task, self.station = new_id("ws"), new_id("task"), new_id("sta")
-        self.judge, self.a, self.b = new_id("jdg"), new_id("ck"), new_id("ck")
+        self.meta = FakeMetaStore()  # a real, stored judge: sim truth is a reference, its verdicts count as they are
+        self.judge = self.meta.put(Judge(workspace_id=self.ws, name="sim_truth", kind="ground_truth",
+                                         adapter="sim_truth")).id
+        self.a, self.b = new_id("ck"), new_id("ck")
 
     def plan(self, n):
         ics = [InitialCondition(arm_start={"follower": [0.01 * i] * 6}, seed=i) for i in range(n)]
@@ -72,13 +78,13 @@ def test_a_gate_exception_leaves_its_trials_out_of_a_clean_comparison(tmp_path):
     w = World()
     plan = w.plan(10)
     trials = w.trials(plan, {0: e1, 1: e2})  # trials 0 and 1 are pair 0
-    clean = compare(plan, trials, w.a, w.b)
+    clean = compare(plan, trials, w.a, w.b, meta=w.meta)
     assert clean.pairs.n == 10 and clean.pairs_excluded == 0
     exc = exc_for(bad, "frame_age", session_id=bad.session_id)
     report = gate_session(path, exceptions=[exc])
     linked = trials_with_exceptions(trials, [exc], {bad.session_id: report}, {e1: bad.session_id, e2: bad.session_id})
     assert [t.index for t in linked if t.exception_ids] == [0, 1] and linked[0].exception_ids == (exc.id,)
-    r = compare(plan, linked, w.a, w.b)
+    r = compare(plan, linked, w.a, w.b, meta=w.meta)
     assert r.pairs.n == 9 and r.pairs_excluded == 1
     assert set(r.comparison.excluded_trial_ids) == {linked[0].id, linked[1].id}
 

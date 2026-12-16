@@ -73,9 +73,9 @@ def test_a_comparison_whose_numbers_do_not_recompute_is_refused():
     b = better()
     forged = b.c.model_copy(update={"decision": "no_difference"})
     with pytest.raises(AdviceRefused, match="does not check out"):
-        advise(forged, rung_of_candidate=1, plan=b.plan, trials=b.trials)
+        advise(forged, rung_of_candidate=1, plan=b.plan, trials=b.trials, meta=b.meta)
     with pytest.raises(AdviceRefused, match="does not check out"):
-        advise(b.c, rung_of_candidate=1, plan=b.plan, trials=b.trials[:-2])
+        advise(b.c, rung_of_candidate=1, plan=b.plan, trials=b.trials[:-2], meta=b.meta)
 
 
 def test_guards():

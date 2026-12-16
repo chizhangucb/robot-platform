@@ -2,8 +2,11 @@
 
 ``compare`` takes the plan and the trials that ran under it. Before it counts anything it checks every trial
 against the plan's spec (same plan, same contender, station and initial condition at that index, the plan's judge),
-and refuses a result that breaks it. ``validate_comparison`` checks a stored comparison the same way: its sides
-against its plan, and its numbers against the trials.
+and refuses a result that breaks it. A judge's verdicts count only after validation (C09): every judge that scored a
+trial (the plan's, or a trial's own ``judge_id``) must count for those trials (``judge_validation.standing``, read
+from ``meta`` and ``index``), or the result is refused naming it. A trial with no judge holds the simulator's own
+outcome and counts as it is; the result says so. ``validate_comparison`` checks a stored comparison the same way:
+its sides against its plan, its judge's standing, and its numbers against the trials.
 """
 from __future__ import annotations
 
@@ -14,7 +17,8 @@ from rplat.eval import plan as _plan
 from rplat.eval import sequential, stats
 from rplat.schema import Comparison, Event, Trial, TrialPlan
 
-__all__ = ["compare", "validate_comparison", "save_comparison", "settings_of", "CompareResult", "ResultError"]
+__all__ = ["compare", "validate_comparison", "save_comparison", "settings_of", "check_judges", "CompareResult",
+           "ResultError"]
 
 SETTINGS_EVENT = "comparison_settings"
 
@@ -34,6 +38,8 @@ class CompareResult:
     sequential: sequential.SprtResult | None
     exploratory_reasons: tuple[str, ...]
     by_coverage: dict = field(default_factory=dict)  # "in" | "out" | "untagged" -> {"pairs", "diff"}
+    judging: tuple[str, ...] = ()  # who scored the trials: each judge's standing, and trials with no judge
+    judges: tuple = ()  # the JudgeStanding of every judge that scored a trial
 
 
 def _check_results(plan: TrialPlan, trials: Sequence[Trial]) -> dict[int, Trial]:
@@ -69,30 +75,42 @@ def _decide_fixed(pairs: stats.Pairs, lo: float, hi: float) -> str:
     return "no_difference"
 
 
-def _check_judge(plan: TrialPlan, trials: Sequence[Trial], judge) -> None:
-    """A judge's verdicts count only once validated (C09): refuse the result when the standing says it does not
-    count, is for another judge, or did not check every judged trial's session."""
-    if plan.judge_id is None:
-        raise ResultError(f"a judge standing for {judge.judge_id} was given, but plan {plan.id} names no judge")
-    if judge.judge_id != plan.judge_id:
-        raise ResultError(f"the judge standing is for {judge.judge_id}, the plan's judge is {plan.judge_id}")
-    if not judge.counts:
-        raise ResultError(f"judge {plan.judge_id} does not count: {judge.reason}")
-    unchecked = sorted(t.index for t in trials if t.success is not None and t.id not in judge.trial_ids)
-    if unchecked:
-        raise ResultError(f"judged trials {unchecked[:5]} were not checked against judge {plan.judge_id}'s "
-                          "validation sessions")
+def check_judges(plan: TrialPlan, trials: Sequence[Trial], meta, index) -> tuple[tuple, tuple[str, ...]]:
+    """A judge's verdicts count only once validated (C09). Every judge that scored a trial here (the plan's judge,
+    and each judged trial's own ``judge_id``) must count for the trials it scored, by its standing read from ``meta``
+    and ``index``; else ``ResultError`` naming the judge and why. Returns (standings, lines saying who scored)."""
+    from rplat.eval.judge_validation import standing
+
+    judged = [t for t in trials if t.success is not None]
+    names = ({plan.judge_id} if plan.judge_id is not None else set()) | {t.judge_id for t in judged if t.judge_id}
+    lines: list[str] = []
+    out = []
+    for jid in sorted(names):
+        mine = [t for t in judged if t.judge_id == jid]
+        if meta is None:
+            raise ResultError(f"judge {jid} scored trials {[t.index for t in mine][:5]} of plan {plan.id}: its "
+                              "verdicts count only after validation, and no meta store was given to read its "
+                              "standing")
+        st = standing(meta, index, jid, mine)
+        if not st.counts:
+            raise ResultError(f"judge {jid} does not count: {st.reason}")
+        out.append(st)
+        lines.append(f"judge {jid}: {st.reason}")
+    bare = sorted(t.index for t in judged if t.judge_id is None)
+    if bare:
+        lines.append(f"{len(bare)} judged trial(s) name no judge: the simulator's own outcome, counted as it is")
+    return tuple(out), tuple(lines)
 
 
 def compare(plan: TrialPlan, trials: Sequence[Trial], baseline_id: str, candidate_id: str, *,
             twin_id: str | None = None, discordance: float = sequential.DEFAULT_DISCORDANCE,
-            beta: float = sequential.DEFAULT_BETA, judge=None) -> CompareResult:
+            beta: float = sequential.DEFAULT_BETA, meta=None, index=None) -> CompareResult:
     """The candidate minus the baseline over every complete, clean pair. Raises ``ValueError`` (a bad spec) or
     ``ResultError`` (results that break it).
 
-    ``judge`` is the plan's judge's standing (``rplat.eval.judge_validation.standing``). Given, a judge that does not
-    count (not validated, or validated on a session these trials ran in) is refused. ``rplat eval compare`` always
-    passes it for a plan that names a judge.
+    ``meta`` and ``index`` are where every judge that scored a trial is read (``check_judges``): a judge that does
+    not count (not stored, not validated, validated below the floor or on a session these trials ran in, changed
+    since) is refused. Trials with no judge (the simulator's own outcome) need neither.
 
     ``discordance`` is the share of pairs the sequential test assumes differ between the two contenders; it turns
     ``plan.min_effect`` into the win share the test looks for. A ``no_difference`` from the sequential test means
@@ -104,8 +122,7 @@ def compare(plan: TrialPlan, trials: Sequence[Trial], baseline_id: str, candidat
     planned = _plan.check_spec(plan, baseline_id, candidate_id)
     _plan.check_settings(alpha=plan.alpha, min_effect=plan.min_effect, beta=beta, discordance=discordance)
     by_index = _check_results(plan, trials)
-    if judge is not None:
-        _check_judge(plan, trials, judge)
+    judges, judging = check_judges(plan, trials, meta, index)
     level = 1 - plan.alpha
 
     ordered: list[tuple[bool, bool]] = []
@@ -175,7 +192,7 @@ def compare(plan: TrialPlan, trials: Sequence[Trial], baseline_id: str, candidat
             split[name] = {"pairs": pc.n, "diff": pc.diff}
     return CompareResult(comparison, pairs, planned, pending, excluded_pairs,
                          {"discordance": discordance, "beta": beta, "no_difference_means": note}, sprt,
-                         tuple(reasons), split)
+                         tuple(reasons), split, judging, judges)
 
 
 def save_comparison(meta, result: CompareResult):
@@ -198,19 +215,22 @@ def settings_of(meta, comparison_id: str) -> dict:
 
 def validate_comparison(comparison: Comparison, plan: TrialPlan, trials: Sequence[Trial] | None = None, *,
                         tol: float = 1e-9, discordance: float = sequential.DEFAULT_DISCORDANCE,
-                        beta: float = sequential.DEFAULT_BETA, judge=None) -> None:
+                        beta: float = sequential.DEFAULT_BETA, meta=None, index=None) -> None:
     """Refuse a comparison that does not fit its plan: wrong plan, the same id on both sides, a side the plan does
-    not run. With ``trials``, also recompute it and refuse numbers that differ. Recomputing needs the settings the
-    comparison was made with: pass what ``settings_of`` gives (or what you passed to ``compare``)."""
+    not run, a plan judge that does not count now (read from ``meta`` and ``index``, as ``compare`` does). With
+    ``trials``, also recompute it (every judge that scored them must still count) and refuse numbers that differ.
+    Recomputing needs the settings the comparison was made with: pass what ``settings_of`` gives (or what you passed
+    to ``compare``)."""
     if comparison.plan_id != plan.id:
         raise ResultError(f"comparison {comparison.id} is for plan {comparison.plan_id}, not {plan.id}")
     if comparison.workspace_id != plan.workspace_id:
         raise ResultError(f"comparison {comparison.id} is in another workspace than plan {plan.id}")
     _plan.check_spec(plan, comparison.baseline_id, comparison.candidate_id)
     if trials is None:
+        check_judges(plan, (), meta, index)
         return
     again = compare(plan, trials, comparison.baseline_id, comparison.candidate_id, twin_id=comparison.twin_id,
-                    discordance=discordance, beta=beta, judge=judge).comparison
+                    discordance=discordance, beta=beta, meta=meta, index=index).comparison
     for name in ("n_baseline", "n_candidate", "decision", "exploratory", "excluded_trial_ids"):
         if getattr(again, name) != getattr(comparison, name):
             raise ResultError(f"comparison {comparison.id}: {name} is {getattr(comparison, name)!r}, "

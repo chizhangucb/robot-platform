@@ -19,10 +19,12 @@ def test_an_unvalidated_judge_is_refused_by_a_comparison(world, tmp_path, monkey
     plat.meta.put(Judge(id=world.judge, workspace_id=world.ws, name=adapter, kind=kind, adapter=adapter))
     plan = world.plan(10)
     trials = world.trials(plan, lambda c, p: c == world.b)
-    st = jv.standing(plat.meta, Index(plat.home / "index"), world.judge, trials)
-    assert not st.counts
+    idx = Index(plat.home / "index")
+    assert not jv.standing(plat.meta, idx, world.judge, trials).counts
     with pytest.raises(ResultError, match="does not count"):
-        compare(plan, trials, world.a, world.b, judge=st)
+        compare(plan, trials, world.a, world.b, meta=plat.meta, index=idx)
+    with pytest.raises(ResultError, match="no meta store"):  # every path: the library call with no store too
+        compare(plan, trials, world.a, world.b)
 
 
 @pytest.mark.parametrize("adapter,kind", [("human", "person"), ("sim_truth", "ground_truth")])

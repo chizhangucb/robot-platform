@@ -803,7 +803,7 @@ def check_regression(platform: Any, *, station: str = "sim6", member_id: str, wo
                                    checkpoint_ids=[baseline, cur.checkpoint_id], sequential=False))
     trials = (runner or run_plan)(platform, plan, wiring=wiring, workspace_id=workspace_id, allow_fakes=allow_fakes,
                                   episode_s=rule.episode_s)
-    r = compare(plan, trials, baseline, cur.checkpoint_id)
+    r = compare(plan, trials, baseline, cur.checkpoint_id, meta=meta)
     c = save_comparison(meta, r)
     if r.pairs_pending or r.pairs.n + r.pairs_excluded != r.pairs_planned or r.pairs.n == 0:
         return verdict(None, [f"{r.pairs.n} of {r.pairs_planned} pairs judged ({r.pairs_pending} pending, "

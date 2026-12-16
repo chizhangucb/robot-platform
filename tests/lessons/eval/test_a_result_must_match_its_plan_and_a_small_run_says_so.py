@@ -12,7 +12,7 @@ def test_a_trial_that_ran_another_checkpoint_is_rejected(world):
     t = trials[0].model_dump()
     t["checkpoint_id"] = trials[1].checkpoint_id
     with pytest.raises(ResultError, match="plan says"):
-        compare(plan, [Trial.model_validate(t), *trials[1:]], world.a, world.b)
+        compare(plan, [Trial.model_validate(t), *trials[1:]], world.a, world.b, meta=world.meta)
 
 
 def test_a_trial_from_a_different_start_is_rejected(world):
@@ -20,11 +20,11 @@ def test_a_trial_from_a_different_start_is_rejected(world):
     trials = world.trials(plan, lambda c, p: True)
     t = {**trials[2].model_dump(), "initial_condition": InitialCondition(seed=123)}
     with pytest.raises(ResultError, match="initial condition"):
-        compare(plan, [*trials[:2], Trial.model_validate(t), *trials[3:]], world.a, world.b)
+        compare(plan, [*trials[:2], Trial.model_validate(t), *trials[3:]], world.a, world.b, meta=world.meta)
 
 
 def test_a_small_run_is_exploratory_whatever_it_shows(world):
     plan = world.plan(8, sequential=False)
-    r = compare(plan, world.trials(plan, lambda c, p: c == world.b), world.a, world.b)
+    r = compare(plan, world.trials(plan, lambda c, p: c == world.b), world.a, world.b, meta=world.meta)
     assert r.comparison.p_candidate == 1.0 and r.comparison.p_baseline == 0.0
     assert r.comparison.exploratory

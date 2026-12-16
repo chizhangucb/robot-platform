@@ -203,7 +203,7 @@ def test_a_drop_of_exactly_max_drop_is_not_a_regression(monkeypatch):
         class pairs:
             n = 10
 
-    def fake_compare(plan, trials, a, b):
+    def fake_compare(plan, trials, a, b, **kw):
         return R
 
     def fake_save(meta_, r):
