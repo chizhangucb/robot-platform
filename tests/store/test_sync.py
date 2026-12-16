@@ -41,9 +41,10 @@ def test_a_network_cut_mid_session_loses_nothing(tmp_path):
 
     def between_episodes(res):
         seen.append(res.episode_id)
-        if len(seen) == 1:  # the server is up: what exists so far goes now
+        if len(seen) == 1:  # the server is up: what exists so far goes now, but not the session's own records
             rep = rig.syncer.drain(0)
-            assert rep.exit_code == 0 and rep.records >= 4, rep.to_dict()
+            assert rep.records >= 4 and rep.blobs >= 4 and rep.stopped is None, rep.to_dict()
+            assert rig.server.meta.try_get(Episode, res.episode_id) is None
             rig.net.up = False  # the network drops mid-session
         elif len(seen) == 2:  # a pass while it is down: nothing is lost, nothing more is marked sent
             synced = counts(rig)[SYNCED]
@@ -406,3 +407,97 @@ def test_a_key_the_server_holds_with_other_bytes_is_never_overwritten(tmp_path):
     assert rig.syncer.drain(0).exit_code == 4
     assert rig.server.blob.get("shared/notes.bin") == b"server bytes"
     assert why(rig, "blob:shared/notes.bin")[0] == REFUSED
+
+
+# ---------------------------------------------------------------- self-check findings (Grok pass)
+
+
+def test_a_session_that_cannot_be_sent_leaves_none_of_its_records_on_the_server(tmp_path):
+    rig = Rig(tmp_path)
+    r = rig.run(episodes=2)
+    os.chmod(r.path, 0o644)
+    with open(r.path, "ab") as f:
+        f.write(b"x")  # the file no longer hashes to the session: it and so the session are never sent
+    rep = rig.syncer.drain(0)
+    assert rep.exit_code == 3 and rep.refused == 1, rep.to_dict()  # the session's records stay buffered
+    assert rig.server.meta.try_get(Session, r.session_id) is None
+    from rplat.schema import PolicyCall, Stream
+
+    for cls in (Episode, Stream, PolicyCall, Event):
+        assert rig.server.meta.find(cls, session_id=r.session_id) == [], cls
+    for e in r.episodes:
+        state, reason = why(rig, f"rec:episode:{e.episode_id}")
+        assert state == PENDING and f"names session {r.session_id}" in reason, reason
+
+
+def test_a_file_put_back_after_it_went_missing_is_sent(tmp_path):
+    rig = Rig(tmp_path)
+    r = rig.run(episodes=1)
+    key = f"sessions/{r.session_id}.mcap"
+    rig.syncer.scan()
+    data = open(r.path, "rb").read()
+    os.chmod(r.path, 0o644)
+    os.unlink(r.path)
+    rep = rig.syncer.drain(0)
+    assert rep.exit_code == 3
+    state, reason = why(rig, f"blob:{key}")
+    assert state == PENDING and "gone from this station" in reason, reason
+    with open(r.path, "wb") as f:  # restored from a backup
+        f.write(data)
+    assert rig.syncer.drain(0).exit_code == 0
+    assert rig.server.blob.get(key) == data
+    assert_same(rig.station, rig.server)
+
+
+def _fence_lands_after_the_check(rig, session_id, method):
+    """Deterministic interleaving: retention on the server fences the session right after the sync's fence check
+    reads "not fenced" (inside the server call ``method``, which runs between that check and the write)."""
+    real = getattr(rig.server.blob._inner, method)
+    armed = {"on": True}
+
+    def then_fence(key, *a):
+        if armed["on"] and key == f"sessions/{session_id}.mcap":
+            armed["on"] = False
+            rig.server.meta.put(Event(workspace_id=WS, type="raw_session_deleted", session_id=session_id,
+                                      data={"keys": [key]}))
+        return real(key, *a)
+
+    setattr(rig.server.blob._inner, method, then_fence)
+    return armed
+
+
+@pytest.mark.parametrize("method", ["exists", "put"])
+def test_a_fence_that_lands_during_the_upload_takes_the_upload_back(tmp_path, method):
+    rig = Rig(tmp_path)
+    r = rig.run(episodes=1)
+    key = f"sessions/{r.session_id}.mcap"
+    armed = _fence_lands_after_the_check(rig, r.session_id, method)
+    rep = rig.syncer.drain(0)
+    assert not armed["on"]
+    assert rep.exit_code == 4, rep.to_dict()
+    state, reason = why(rig, f"blob:{key}")
+    assert state == REFUSED and "retention" in reason, reason
+    assert not rig.server.blob._inner.exists(key)
+    assert rig.server.meta.try_get(Session, r.session_id) is None
+    assert rig.server.meta.find(Episode, session_id=r.session_id) == []
+    assert rig.server.blob.status()["used_bytes"] == sum(len(rig.server.blob.get(k)) for k in rig.server.blob.list())
+
+
+def test_a_fence_that_lands_while_a_record_is_written_is_never_reported_synced(tmp_path):
+    rig = Rig(tmp_path)
+    r = rig.run(episodes=1)
+    real = rig.server.meta.put_if_unmoved
+
+    def then_fence(rec, expect):
+        got = real(rec, expect)
+        if isinstance(rec, Session):
+            rig.server.meta.put(Event(workspace_id=WS, type="raw_session_deleting", session_id=rec.id))
+        return got
+
+    rig.server.meta.put_if_unmoved = then_fence
+    rep = rig.syncer.drain(0)
+    assert rep.exit_code == 4, rep.to_dict()
+    state, reason = why(rig, f"rec:session:{r.session_id}")
+    assert state == REFUSED and "fenced while this record was written" in reason, reason
+    for e in r.episodes:  # nothing of the session follows it
+        assert rig.server.meta.try_get(Episode, e.episode_id) is None

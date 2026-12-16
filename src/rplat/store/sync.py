@@ -18,9 +18,14 @@ Order and holds, so the server never shows what it cannot back:
 - A session goes only once each file it names (``raw_log_key``, ``recovered_log_key``) is on the server, and a
   session file whose bytes do not hash to the session's ``raw_sha256`` is refused, never sent. Any other record
   that names a file this station holds waits for that file too.
-- A record waits while a record it names was refused and the server does not hold it.
+- A session's own records (episodes, streams, policy calls, events naming it) wait until the session is on the
+  server, so a session that is never sent leaves nothing of itself there. Any other record waits while a record it
+  names was refused and the server does not hold it.
+- A file or record gone from the station waits (it goes if it is put back); nothing is refused for being missing.
 - A session the server's retention is deleting or has deleted (ADR 0015) is never sent back, nor its files or its
-  records: refused, by name.
+  records: refused, by name. The fence is asked before and after each write of the session's files and records; a
+  file uploaded as the fence landed is deleted again, and nothing written as it landed is ever marked synced
+  (retention's own recheck on the server removes what landed before the fence).
 
 Idempotent. Records keep their ids (ADR 0009). A write-once record is put: the server takes an equal one as a no-op
 and refuses a different one (kept on the station, by name). A mutable record goes by compare-and-set: inserted only
@@ -454,13 +459,19 @@ class Syncer:
                 return p.read_bytes()
         except FileNotFoundError:
             pass
-        raise _Refuse(f"file {key} is gone from this station")
+        # waits, not refused: a file put back (restored from a backup) goes with the next pass
+        raise _Wait(f"file {key} is gone from this station; it goes if it comes back")
 
     # ---- sending ----
     def _fenced(self, srv: Any, session_id: str, cache: dict[str, bool]) -> bool:
-        if session_id not in cache:
-            cache[session_id] = any(e.type in FENCE_EVENTS for e in srv.meta.find(Event, session_id=session_id))
-        return cache[session_id]
+        """Whether retention on the server fences ``session_id`` (ADR 0015). Only "fenced" is kept for the pass:
+        "not fenced" is asked again before and after every write, since a fence can commit at any time."""
+        if cache.get(session_id):
+            return True
+        fenced = any(e.type in FENCE_EVENTS for e in srv.meta.find(Event, session_id=session_id))
+        if fenced:
+            cache[session_id] = True
+        return fenced
 
     @staticmethod
     def _fence_message(session_id: str) -> str:
@@ -486,11 +497,18 @@ class Syncer:
                 return 0, digest  # already there (a replay): no write, no storage charge
             raise _Refuse(f"the server holds other bytes under {key}; not overwritten")
         srv.blob.put(key, data)  # behind the server's storage cap
-        # read back: a short write, or another writer under the same key between the check and here, is caught
-        # and the item is refused, never marked synced (the blob slot has no conditional put to close the window)
+        # read back: a short write, or a writer that lands under the same key after this upload, ends refused,
+        # never synced. A writer between the exists() above and this put is not caught: the blob slot has no
+        # conditional put. Keys name unique ids (station, snapshot, session, checkpoint), so another writer of the
+        # same key holds the same bytes, and one sync per station runs at a time (Outbox.lock).
         if sha256(srv.blob.get(key)) != digest:
             raise _Refuse(f"the server holds other bytes under {key} right after the upload (another writer, or a "
                           "short write); not marked synced")
+        if ses is not None and self._fenced(srv, ses.id, fences):
+            # retention fenced the session while this file went up. A fence committed after this check sees the
+            # file in retention's own recheck; one committed before it is seen here, and the upload is taken back.
+            srv.blob.delete(key)
+            raise _Refuse(self._fence_message(ses.id) + " (fenced during the upload; the upload was taken back)")
         return len(data), digest
 
     def _holds(self, srv: Any, rec: Record, state: dict[str, Row]) -> None:
@@ -509,17 +527,36 @@ class Syncer:
         for ref in refs_of(rec):
             kind = kind_of_id(ref)
             r = state.get(f"{REC}:{kind}:{ref}") if kind else None
-            if r is not None and r.state == REFUSED and srv.meta.try_get(_CLASSES[kind], ref) is None:
+            if kind == "session" and not isinstance(rec, Session) and (r is None or r.state != SYNCED):
+                # a session's own records (episodes, streams, calls, events) never reach the server before the
+                # session and its file do: a session that never gets there leaves nothing of itself behind
+                if srv.meta.try_get(Session, ref) is None:
+                    where = "not recorded on this station yet" if r is None else r.state + (f": {r.why}" if r.why
+                                                                                              else "")
+                    raise _Wait(f"names session {ref}, which is not on the server yet ({where})")
+            elif r is not None and r.state == REFUSED and srv.meta.try_get(_CLASSES[kind], ref) is None:
                 raise _Wait(f"names {kind} {ref}, which the server refused and does not hold ({r.why})")
 
     def _push_record(self, srv: Any, it: Item, state: dict[str, Row], fences: dict[str, bool]) -> str:
+        rec, digest = self._write_record(srv, it, state, fences)
+        sessions = {rec.id} if isinstance(rec, Session) else {r for r in refs_of(rec) if kind_of_id(r) == "session"}
+        for sid in sorted(sessions):
+            if self._fenced(srv, sid, fences):
+                # a fence that committed while this record went up: the server may hold it now, and retention's
+                # recheck there is what removes it. Never reported as synced.
+                raise _Refuse(self._fence_message(sid) + " (fenced while this record was written; retention's "
+                              "recheck on the server removes what landed)")
+        return digest
+
+    def _write_record(self, srv: Any, it: Item, state: dict[str, Row], fences: dict[str, bool]
+                      ) -> tuple[Record, str]:
         cls = _CLASSES.get(it.kind)
         if cls is None:
             raise _Refuse(f"unknown record kind {it.kind}")
         try:
             rec = self.station.meta.get(cls, it.ref)
         except KeyError:
-            raise _Refuse(f"{it.kind} {it.ref} is gone from this station's store") from None
+            raise _Wait(f"{it.kind} {it.ref} is gone from this station's store; it goes if it comes back") from None
         if (why := local_only(rec)) is not None:
             raise _Refuse(f"stays on the station: {why}")
         sessions = {rec.id} if isinstance(rec, Session) else {r for r in refs_of(rec) if kind_of_id(r) == "session"}
@@ -534,7 +571,7 @@ class Syncer:
                 meta.put(rec)  # an equal one is a no-op; a different one is refused by the store
             except ValueError as e:
                 raise _Refuse(f"the server refused it: {_err(e)}") from None
-            return digest
+            return rec, digest
         pushed = state[it.key].pushed
         try:
             cur, version = meta.get_versioned(cls, rec.id)
@@ -549,19 +586,19 @@ class Syncer:
                     meta.put_if_unmoved(rec, {(it.kind, rec.id): None})  # insert only if still absent
                 except StaleVersion:
                     if meta.try_get(cls, rec.id) == rec:
-                        return digest
+                        return rec, digest
                     raise _Refuse("it was written on the server while this station sent it; the server's copy is "
                                   "kept") from None
-                return digest
+                return rec, digest
             if cur == rec:
-                return digest  # already there (a replay)
+                return rec, digest  # already there (a replay)
             if pushed is not None and record_digest(cur) == pushed:
                 try:
                     meta.put_expecting(rec, version)  # only while the server holds what this station last sent
                 except StaleVersion:
                     raise _Refuse("it changed on the server while this station sent it; the server's copy is "
                                   "kept") from None
-                return digest
+                return rec, digest
         except ValueError as e:
             raise _Refuse(f"the server refused it: {_err(e)}") from None
         raise _Refuse("the server's copy differs from what this station last sent (changed on the server); not "
