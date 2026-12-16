@@ -16,10 +16,11 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from export_helpers import admin_grant
 from import_helpers import edit_info, edit_rows, rights_people, write_dataset
 from rplat.adapters.data_source.lerobot_import import ImportRefused, LeRobotImport
 from rplat.cli import build_app
-from rplat.data.index import LICENSE_CONFLICT, LICENSE_UNKNOWN, Index, claimed_rights
+from rplat.data.index import LICENSE_CONFLICT, LICENSE_UNKNOWN, Index, RightsRefused, claimed_rights
 from rplat.data.session import SessionReader, sha256_file
 from rplat.data.source_ingest import Target, index_and_gate_all, write_sessions
 from rplat.schema import new_id
@@ -305,8 +306,8 @@ def test_a_readme_listing_two_licences_is_a_conflict_and_never_exportable(tmp_pa
     index_and_gate_all(written, idx)
     (e,) = idx.episodes()
     assert e.rights.license is None and {LICENSE_UNKNOWN, LICENSE_CONFLICT} <= set(e.rights.restrictions)
-    with pytest.raises(ValueError, match="no clear licence"):
-        idx.add_label(e.id, "allowed_export", "lerobot")
+    with pytest.raises(RightsRefused, match="license_unknown"):
+        admin_grant(idx, e.id, "lerobot", tmp_path)
     (ev,) = [x for x in SessionReader(written[0].path).events() if x["type"] == "source_import"]
     assert ev["data"]["license_readme"] == ["mit", "cc-by-nc-nd-4.0"]  # every value is in raw
 
@@ -561,8 +562,8 @@ def test_a_station_capture_claim_with_an_unreadable_restriction_is_unknown(tmp_p
                                                      task="t", rights=claim)], target(raw), PROV, nominal_hz=HZ), idx)
     (row,) = idx.episodes()
     assert LICENSE_UNKNOWN in row.rights.restrictions
-    with pytest.raises(ValueError):
-        idx.add_label(row.id, "allowed_export", "lerobot")
+    with pytest.raises(RightsRefused, match="license_unknown"):
+        admin_grant(idx, row.id, "lerobot", tmp_path)
 
 
 def test_a_failure_after_the_switch_is_reported_as_committed_not_as_nothing(tmp_path, home, monkeypatch):

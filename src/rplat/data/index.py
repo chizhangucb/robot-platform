@@ -1068,11 +1068,24 @@ class Index:
         (``rplat.api.local_owner``); anything else is refused by name. A ``member_id`` naming a local owner is
         refused: only the system picks it (``rights_decider``). The raw file keeps what the import claimed,
         the index holds what was decided, who decided it and when (ADR 0016). The raw file is never touched.
+        ``allowed_export`` is an export grant, so it is ``decide_export``'s, with every check of it (R2, CHI-1122):
+        the decider picked and checked as for a licence (``meta`` the store, ``value`` a format of
+        ``rplat.data.export.FORMATS``), the export's own rights checks, its ``export_decided`` record. It never
+        writes a row of its own.
         ``committed_only`` refuses (``LabelRefused``) an episode that is not committed in a sealed, unfailed
         recording, checked under the same lock as the write."""
         if key not in (*SINGLE_LABELS, *MULTI_LABELS, *RIGHTS_LABELS):  # a withdrawal goes through decide_export
             raise ValueError(f"unknown label key {key!r}, expected one of "
                              f"{[*SINGLE_LABELS, *MULTI_LABELS, *RIGHTS_LABELS]}")
+        if key == "allowed_export":  # a grant: the checked path, never a row past it (R2, CHI-1122, CHI-1028)
+            with self._locked():
+                if committed_only:
+                    row = next((r for r in self.rows("episode") if r["episode_id"] == episode_id), None)
+                    if row is None:
+                        raise KeyError(f"no episode {episode_id} in the index")
+                    self._check_committed(row)
+                self.decide_export([episode_id], value, allow=True, member_id=member_id, meta=meta, time_ns=time_ns)
+            return
         if key == "license" and clean_license(value) is None:
             raise RightsRefused(f"{value!r} is not a clear licence: a rights decision names one (not 'other' or "
                                 "'unknown')")
@@ -1093,9 +1106,6 @@ class Index:
                 # the decision is recorded in the member store too, before the row: a reader trusts a licence row
                 # only with this record behind it (a row written past this check has none)
                 meta.put(license_decision_event(row["workspace_id"], episode_id, value, member_id, t))
-            if key == "allowed_export" and exports_blocked(_decided(Episode.model_validate_json(row["record_json"]),
-                                                                    snap["label"])):
-                raise ValueError(f"episode {episode_id} has no clear licence (rights unknown): no export is allowed")
             new = {"workspace_id": row["workspace_id"], "session_id": row["session_id"], "episode_id": episode_id,
                    "key": key, "value": value, "member_id": member_id, "time_ns": t}
             self._commit({"label": [*snap["label"], new]})
@@ -1179,7 +1189,11 @@ class Index:
                 ds = Datasets(meta=meta, index=self)
                 read = RightsRead(ds)  # one read of the stores for every episode of this grant (CHI-1008)
                 held = revision_copies(ds, read)  # a meta copy no revision holds (a capture's) no export reads
-                blocked = [why for i in ids if (why := export_problem(ds, i, fmt, held, read))]
+                # the export of a revision walks up from the episode it holds: from a derived copy (trim_idle, a
+                # split piece) to the captured one. So the grant checks every held copy derived from a granted
+                # episode too, up the same chain, not only the granted episode and its sources (CHI-1067)
+                below = {i: sorted(h for h in held if h != i and _root_or_none(read, h) == i) for i in ids}
+                blocked = [why for i in ids for e in (i, *below[i]) if (why := export_problem(ds, e, fmt, held, read))]
                 if blocked:
                     from rplat.data.rights import REVISE_FIX
 
@@ -1192,8 +1206,8 @@ class Index:
                 bad = [b for i in ids for b in recorded[i][1]]
                 if bad:
                     raise RightsRefused(f"export decision record {', '.join(bad)} in the meta store does not check "
-                                        "out: the export refuses its episode, so no grant would stand; nothing was "
-                                        "recorded")
+                                        "out: the export refuses its episode, so no grant would stand; "
+                                        f"{bad_record_fix(bad)}; nothing was recorded")
             # a withdrawal record counts even with no row: a grant must come after it to stand
             withdrawals = {i: [r for r in recorded[i][0] if r["key"] == EXPORT_WITHDRAWN] if allow else []
                            for i in ids}
@@ -1249,6 +1263,15 @@ class Index:
         self.add_label(episode_id, "outcome", outcome, member_id=member_id)
         if judge_id:
             self.add_label(episode_id, "judge_id", judge_id, member_id=member_id)
+
+
+def _root_or_none(read: Any, episode_id: str) -> str | None:
+    """The captured episode ``episode_id`` traces back to through ``read`` (``RightsRead.root_of``), or None when it
+    cannot be traced (the grant's own check of that copy names why)."""
+    try:
+        return read.root_of(episode_id)
+    except (KeyError, ValueError):
+        return None
 
 
 LICENSE_DECIDED = "license_decided"  # meta store event: a licence decision add_label checked (ADR 0016)
@@ -1317,17 +1340,32 @@ def recorded_export_decisions(meta: Any, episode_id: str) -> tuple[list[dict[str
     return sorted(good, key=lambda r: r["time_ns"]), sorted(bad)
 
 
-def export_withdrawal_problem(index: Any, meta: Any, episode_id: str, fmt: str) -> str | None:
+def bad_record_fix(bad: Sequence[str]) -> str:
+    """How to recover from export decision records that do not check out (CHI-1031). They refuse every format of
+    their episode (fail closed), and no rplat command removes a record: rplat never deletes what was decided, and a
+    record it cannot read may be a withdrawal. So a person with access to the store does, by its id."""
+    return (f"no rplat command removes a record: a person with access to the meta store restores it from a backup "
+            f"taken before the record was written, or deletes event {', '.join(bad)} from it by hand (kind event in its "
+            "records table), then decides again with rplat data allow-export (a grant, or --withdraw)")
+
+
+def export_withdrawal_problem(index: Any, meta: Any, episode_id: str, fmt: str, read: Any = None) -> str | None:
     """Why a withdrawal refuses exporting ``episode_id`` as ``fmt``, or None. Read from the index's label rows
     (with no ``index``, none) and from the meta store's ``export_decided`` records, which the export reads whatever
     index it was pointed at: per format the latest of every grant row and every withdrawal, row or record, wins,
-    and the same time reads as withdrawn. A record for the episode that does not check out refuses every format."""
-    rows = [r for r in index.rows("label") if r["episode_id"] == episode_id] if index is not None else []
+    and the same time reads as withdrawn. A record for the episode that does not check out refuses every format.
+    With ``read`` (the export's ``RightsRead``) the label rows are the ones it read, one read of the table for the
+    whole decision rather than one per episode of the chain (CHI-1031); its allow is checked against the index
+    generation it read (``rights.settled``). The meta store's records are read fresh each time."""
+    if read is not None:
+        rows = list(read.labels(episode_id))
+    else:
+        rows = [r for r in index.rows("label") if r["episode_id"] == episode_id] if index is not None else []
     rows.sort(key=lambda r: r["time_ns"])
     recs, bad = recorded_export_decisions(meta, episode_id)
     if bad:
         return (f"export decision record {', '.join(bad)} in the meta store does not check out (not one rplat data "
-                "allow-export wrote): which export decision stands is unclear")
+                f"allow-export wrote): which export decision stands is unclear; {bad_record_fix(bad)}")
     if fmt in _withdrawn_formats(rows):
         return f"its {fmt} export was withdrawn in the index (rplat data allow-export --withdraw)"
     gone = [r for r in recs if r["key"] == EXPORT_WITHDRAWN]

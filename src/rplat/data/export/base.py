@@ -147,23 +147,6 @@ class RetractionFailed(ExportRefused):
 # ---------------------------------------------------------------- the allowed-exports decision
 
 
-def _versions(ds: Datasets, episode_id: str) -> list[tuple[str, Episode]]:
-    """Every stored version of an episode as the stores hold it now, nothing cached: ``(store, record)`` from the
-    index (with its labels) and from the meta store."""
-    found: list[tuple[str, Episode]] = []
-    if ds.index is not None:
-        try:
-            found.append(("index", ds.index.episode(episode_id)))
-        except KeyError:
-            pass
-    got = ds.meta.try_get(Episode, episode_id)
-    if got is not None:
-        found.append(("meta", got))
-    if not found:
-        raise KeyError(f"no episode {episode_id} in the index or the meta store")
-    return found
-
-
 def _rights_of(e: Episode) -> dict[str, Any]:
     r = e.rights
     return {"license": r.license, "restrictions": sorted(r.restrictions), "allowed_exports": sorted(e.allowed_exports),
@@ -215,14 +198,14 @@ def _export_decision(ds: Datasets, episode_id: str, fmt: str, read: rights.Right
         seen.add(cur)
         # the captured episode is named by ``who`` already: say "its source" only for one in between
         where = "" if cur == episode_id or cur == root else f" (its source {cur})"
-        withdrawn = export_withdrawal_problem(ds.index, ds.meta, cur, fmt) if reason is None else None
+        withdrawn = export_withdrawal_problem(ds.index, ds.meta, cur, fmt, read) if reason is None else None
         if withdrawn:
             # read from the label rows and the meta store's records alone: a withdrawal holds when the index lost the
             # episode's own row, and whatever index the export was pointed at
             who = who or _who(ds, episode_id)
             reason = f"{who}{where}: {withdrawn}"
         try:
-            versions = _versions(ds, cur)
+            versions = read.versions(cur)  # this decision's one read of the index (CHI-1031)
         except KeyError as e:
             return {"episode_id": episode_id, "format": fmt, "allowed": False, "reason": reason or str(e.args[0]),
                     "chain": chain}

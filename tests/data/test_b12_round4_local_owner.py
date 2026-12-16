@@ -285,9 +285,12 @@ def test_captured_sim6_data_on_a_plain_local_home_exports_and_trains_with_mains_
     idx = Index(home / "index")
     eps = idx.episodes()
     assert eps and {e.workspace_id for e in eps} == {LOCAL}
-    for e in eps:  # main's two steps through the Python API, unchanged (red on 10969c2: member_id is required)
-        idx.add_label(e.id, "allowed_export", "lerobot")
+    for e in eps:  # main's two steps through the Python API (red on 10969c2: member_id is required). From R2 the grant
+        # is decide_export's and is checked: a grant before the licence is refused, as rplat data allow-export is
+        with pytest.raises(RightsRefused, match="license is None"):
+            idx.add_label(e.id, "allowed_export", "lerobot")
         idx.add_label(e.id, "license", "internal")
+        idx.add_label(e.id, "allowed_export", "lerobot")
     raw = [str(home / idx.session(s).raw_log_key) for s in sorted({e.session_id for e in eps})]
     recipe = {"name": "sim6", "task": eps[0].task_id, "sessions": raw,
               "steps": [{"step": "integrity"}, {"step": "trim_idle"}, {"step": "curate"}, {"step": "stats"}]}

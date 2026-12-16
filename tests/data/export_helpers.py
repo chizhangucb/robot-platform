@@ -30,6 +30,43 @@ def decide_license(index, meta, episode_id: str, license: str) -> None:
     index.add_label(episode_id, "license", license, member_id=admin_of(meta, ws), meta=meta)
 
 
+def grant_export(index, meta, episode_id: str, fmt: str) -> None:
+    """Allow ``fmt`` the way a person does: by an Admin of the episode's workspace, through every check of
+    ``Index.decide_export`` (the licence must be decided first)."""
+    ws = index.episode(episode_id).workspace_id
+    index.decide_export([episode_id], fmt, allow=True, member_id=admin_of(meta, ws), meta=meta)
+
+
+def admin_grant(index, episode_id: str, fmt: str, tmp_path, license: str | None = None):
+    """``add_label(..., "allowed_export", ...)`` by an Admin of the episode's workspace, in a member store of its own
+    under ``tmp_path`` (after deciding ``license`` there, when given): for an index that has no store, so that what
+    the grant is refused for, if anything, is the episode's rights and not who decides. Returns the store."""
+    from rplat.platform import Platform
+
+    meta = Platform.ephemeral(tmp_path / "admin-store").meta
+    ws = index.episode(episode_id).workspace_id
+    if license:
+        index.add_label(episode_id, "license", license, member_id=admin_of(meta, ws), meta=meta)
+    index.add_label(episode_id, "allowed_export", fmt, member_id=admin_of(meta, ws), meta=meta)
+    return meta
+
+
+def side_door_grant(index, episode_id: str, fmt: str, member_id: str | None = None,
+                    time_ns: int | None = None) -> None:
+    """An ``allowed_export`` row written straight into the index's label table, past every check: what main's
+    ``add_label`` wrote before R2 (no member, no role, no rights check), an older writer or a hand edit. A test of how
+    readers treat such a row uses this; nothing in rplat writes one now."""
+    import time
+
+    with index._locked():
+        snap = index.snapshot(("episode", "label"))
+        row = next(r for r in snap["episode"] if r["episode_id"] == episode_id)
+        index._commit({"label": [*snap["label"], {"workspace_id": row["workspace_id"], "session_id": row["session_id"],
+                                                   "episode_id": episode_id, "key": "allowed_export", "value": fmt,
+                                                   "member_id": member_id,
+                                                   "time_ns": time.time_ns() if time_ns is None else time_ns}]})
+
+
 def side_door_license(index, episode_id: str, value: str, member_id: str | None = None,
                       time_ns: int | None = None) -> None:
     """A ``license`` row written straight into the index's label table, past ``add_label`` and its checks: what an
@@ -45,12 +82,18 @@ def side_door_license(index, episode_id: str, value: str, member_id: str | None 
                                                    "time_ns": time.time_ns() if time_ns is None else time_ns}]})
 
 
-def allow(world: World, ids, formats=ALL, member: str | None = None, license: str | None = "internal") -> None:
+def allow(world: World, ids, formats=ALL, license: str | None = "internal") -> None:
+    """Decide ``license`` and grant ``formats`` for each episode as an Admin does. With no licence the grant is
+    refused by the checked path, so it is written past the checks (``side_door_grant``), as main's ``add_label``
+    did before R2: what such a row reads as is what the test is about."""
     for i in ids:
         if license:
             decide_license(world.index, world.platform.meta, i, license)
         for f in formats:
-            world.index.add_label(i, "allowed_export", f, member_id=member)
+            if license:
+                grant_export(world.index, world.platform.meta, i, f)
+            else:
+                side_door_grant(world.index, i, f)
     world.ds.refresh()
 
 
