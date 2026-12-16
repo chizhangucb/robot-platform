@@ -106,7 +106,8 @@ def runs(request):
     with FakeRemoteServer(policy, address="unix") as server:
         client = connect(server.url)
         assert client.has("predicted_futures") and client.has("history") and client.has("language")
-        client.horizon, client.dt = policy.horizon, policy.dt  # the rig's checkpoint reads them off the policy
+        assert client.horizon == policy.horizon  # the server states it (protocol 2)
+        client.dt = policy.dt  # the rig's checkpoint reads it off the policy
         yield client, policy
         client.close()
 

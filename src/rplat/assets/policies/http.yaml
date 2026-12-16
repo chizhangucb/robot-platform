@@ -1,5 +1,5 @@
 # Policy runtime: the station's policy runs behind a policy server and the station calls it over HTTP
-# (rplat-policy-http/1, rplat.adapters.policy.http). `rplat demo --policy http` reads this file.
+# (rplat-policy-http/2, rplat.adapters.policy.http). `rplat demo --policy http` reads this file.
 # serve: fake_remote starts the fake server on localhost with the station's own verified policy (sim and tests
 # only). For a real server give `url: http://host:port` instead.
 adapter: http

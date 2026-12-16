@@ -1,4 +1,4 @@
-"""A fake policy server: serves any ``Policy`` object over rplat-policy-http/1 (``http.py``), in this process.
+"""A fake policy server: serves any ``Policy`` object over rplat-policy-http/2 (``http.py``), in this process.
 
 It stands in for a real policy server (a GPU box) in tests and on simulated stations: the station's own verified
 policy behind a real socket, so the remote client, its checks and its timing run for real. Not an adapter (it
@@ -11,7 +11,8 @@ registers nothing); ``FAKE = True`` says what it is, and a station config that s
 One request at a time reaches the policy (a lock), as one control loop calls it. Faults for tests, each applying to
 the next infer only unless said otherwise: ``delay_s`` (every reply, until changed), ``fail_next`` (a status and body
 to answer instead), ``drop_next`` (close the connection without a reply). ``server_version`` and
-``artifact_sha256`` are what ``/v1/info`` reports.
+``artifact_sha256`` are what ``/v1/info`` reports; every infer reply states the identity of the policy that produced
+it (``served_identity`` of ``policy`` as it is at that moment, so a test that swaps ``policy`` swaps it too).
 """
 from __future__ import annotations
 
@@ -27,7 +28,7 @@ import time
 from http.server import BaseHTTPRequestHandler
 from typing import Any
 
-from rplat.adapters.policy.http import decode_input, info_for
+from rplat.adapters.policy.http import decode_request, encode_reply, info_for, served_identity
 
 SERVER_VERSION = "fake_remote/1"
 
@@ -100,14 +101,15 @@ class _Handler(BaseHTTPRequestHandler):
                 owner.fail_next = None
                 return self._send(status, body)
             try:
-                inp = decode_input(raw)
+                call_id, inp = decode_request(raw)
                 chunk = owner.policy.infer(inp)
             except ValueError as e:  # the policy refused the input, as it would in process
                 return self._error(422, f"{type(e).__name__}: {e}")
             except Exception as e:  # noqa: BLE001 - the client hears about any failure as a 500
                 return self._error(500, f"{type(e).__name__}: {e}")
             owner.calls += 1
-            body = chunk.model_dump_json().encode()
+            body = encode_reply(chunk, call_id=call_id,
+                                identity=served_identity(owner.policy, owner.artifact_sha256))
         self._send(200, body)
 
 
@@ -146,42 +148,65 @@ class FakeRemoteServer:
         self.resets = 0
         self._srv: socketserver.BaseServer | None = None
         self._thread: threading.Thread | None = None
+        self._gate = threading.Lock()  # the serve thread commits to serving, or close() stops it first: never both
+        self._serving = False
+        self._closing = False
         self._dir: str | None = None
         self.url = ""
 
     def start(self) -> "FakeRemoteServer":
+        """Listen and serve. Whatever fails or interrupts this (Ctrl-C included) closes what it opened first."""
         if self._srv is not None:
             return self
-        if self.address == "unix":
-            self._dir = tempfile.mkdtemp(prefix="rpl-")  # short: a unix socket path has a length limit
-            os.chmod(self._dir, 0o700)
-            path = os.path.join(self._dir, "policy.sock")
-            srv: socketserver.BaseServer = _Unix(path, _Handler)
-            self.url = f"unix://{path}"
-        else:
-            host, _, port = self.address.rpartition(":")
-            if host not in ("127.0.0.1", "localhost", "::1"):
-                raise ValueError(f"the fake policy server listens on this machine only, not {self.address!r}")
-            srv = _TCP((host, int(port)), _TCPHandler)
-            self.url = f"http://{host}:{srv.server_address[1]}"
-        srv.owner = self  # type: ignore[attr-defined]
-        self._srv = srv
-        self._thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05},
-                                        name="fake-policy-server", daemon=True)
-        self._thread.start()
+        try:
+            if self.address == "unix":
+                self._dir = tempfile.mkdtemp(prefix="rpl-")  # short: a unix socket path has a length limit
+                os.chmod(self._dir, 0o700)
+                path = os.path.join(self._dir, "policy.sock")
+                self._srv = _Unix(path, _Handler)
+                self.url = f"unix://{path}"
+            else:
+                host, _, port = self.address.rpartition(":")
+                if host not in ("127.0.0.1", "localhost", "::1"):
+                    raise ValueError(f"the fake policy server listens on this machine only, not {self.address!r}")
+                self._srv = _TCP((host, int(port)), _TCPHandler)
+                self.url = f"http://{host}:{self._srv.server_address[1]}"
+            self._srv.owner = self  # type: ignore[attr-defined]
+            self._serving = self._closing = False
+            self._thread = threading.Thread(target=self._serve, args=(self._srv,), name="fake-policy-server",
+                                            daemon=True)
+            self._thread.start()
+        except BaseException:
+            self.close()
+            raise
         return self
 
+    def _serve(self, srv: Any) -> None:
+        with self._gate:
+            if self._closing:  # closed before this thread ran: never serve
+                return
+            self._serving = True
+        srv.serve_forever(poll_interval=0.05)
+
     def close(self) -> None:
+        """Stop serving and remove the socket. Safe on a server that is half started or never started, and never
+        blocks on one: shutdown (which waits for the serve loop) runs only when the serve thread committed to it."""
+        with self._gate:
+            self._closing = True
+            serving = self._serving
         srv, self._srv = self._srv, None
-        if srv is not None:
-            srv.shutdown()
-            srv.server_close()
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-            self._thread = None
-        if self._dir is not None:
-            shutil.rmtree(self._dir, ignore_errors=True)
-            self._dir = None
+        thread, self._thread = self._thread, None
+        try:
+            if srv is not None:
+                if serving:
+                    srv.shutdown()
+                srv.server_close()
+            if thread is not None and thread.ident is not None:
+                thread.join(timeout=5)
+        finally:
+            if self._dir is not None:
+                shutil.rmtree(self._dir, ignore_errors=True)
+                self._dir = None
 
     @property
     def running(self) -> bool:

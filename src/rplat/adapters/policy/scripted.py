@@ -71,6 +71,11 @@ class ScriptedPolicy(Policy):
         if artifact_path is not None:
             raise ValueError("a scripted policy has no artifact: its waypoints are its configuration")
 
+    def identity_settings(self) -> dict:
+        """Everything that decides its chunks (it has no artifact file): what a policy server's identity hashes."""
+        return {"arm": self.arm, "joints": list(self.joints), "waypoints": [list(w) for w in self.waypoints],
+                "speed": self.speed, "tol": self.tol, "horizon": self.horizon, "dt": self.dt, "units": self.units}
+
     def reset(self) -> None:
         self._path, self._s, self._planned, self._t_ns = None, 0.0, (), 0
 

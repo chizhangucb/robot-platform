@@ -4,20 +4,40 @@ The model runs somewhere else (a GPU box, another process); the station sends ea
 ``ActionChunk`` back. Everything after that (the chunk executor, System 0, recording) is the same as for a policy in
 this process. A fake server that serves any ``Policy`` object lives in ``fake_remote.py``.
 
-Protocol ``rplat-policy-http/1`` (JSON bodies, HTTP/1.1 keep-alive, one connection per client):
+Protocol ``rplat-policy-http/2`` (JSON bodies, HTTP/1.1 keep-alive, one connection per client):
 
 - ``GET /v1/info``: ``{"protocol", "server_version", "adapter", "capabilities", "observation_spec", "action_spec",
-  "artifact_sha256"}``. Specs are the ``rplat.schema`` models as JSON; capabilities are the served policy's, from
-  ``chunks``, ``language``, ``history`` and ``predicted_futures``.
+  "horizon", "artifact_sha256", "identity"}``. Specs are the ``rplat.schema`` models as JSON; capabilities are the
+  served policy's, from ``chunks``, ``language``, ``history`` and ``predicted_futures``. ``identity`` (never null)
+  names what is served: ``artifact:<sha256 of the artifact bytes>``, or for a policy with no artifact file
+  ``settings:<sha256 of its adapter, capabilities, specs, horizon and own settings>`` (``served_identity``).
 - ``POST /v1/reset``: clears the served policy's state (every episode start and handback).
-- ``POST /v1/infer``: ``{"instruction", "time_ns", "observations": {key: {"dtype", "shape", "data": base64}}}`` ->
-  the ``ActionChunk`` as JSON (predicted frames base64). An input the policy refuses is ``422`` with
+- ``POST /v1/infer``: ``{"call_id", "instruction", "time_ns", "observations": {key: {"dtype", "shape", "data":
+  base64}}}`` -> ``{"call_id", "identity", "chunk"}``: the request's call id echoed, the identity of what produced
+  the chunk, and the ``ActionChunk`` as JSON (predicted frames base64). An input the policy refuses is ``422`` with
   ``{"error": ...}``; the client raises ``ValueError`` for it, as an in-process policy does.
 
+Version 2 (B01 review round 1) adds ``horizon`` and ``identity`` to info, ``call_id`` to the infer request, and the
+reply envelope; a version 1 server is refused by its protocol.
+
 Fail closed. ``load`` reads ``/v1/info`` and refuses a server that speaks another protocol, reports another server
-version or artifact than the one pinned, or serves capabilities other than the client's class states. A reply that
-is late (``timeout_s``), malformed, or a chunk whose names are not the action spec's raises ``RemotePolicyError``;
-nothing is guessed or retried into a different answer.
+version, artifact, identity or horizon than the one pinned, or serves capabilities other than the client's class
+states. A reply that is late (``timeout_s``), malformed, or a chunk whose names are not the action spec's raises
+``RemotePolicyError``; nothing is guessed or retried into a different answer.
+
+Bounded replies. Every reply is read under a byte budget fixed before the read: status line and headers
+``HEAD_LIMIT``, then a body limit per call (info ``INFO_LIMIT``, reset ``RESET_LIMIT``, any non-200 body
+``ERROR_LIMIT``, infer the expected chunk: ``reply_limit`` of the action spec's names and the stated horizon). A
+stated length over the limit is refused unread, a body without one is cut one byte past it (``ReplyTooLarge``); no
+byte past a budget is parsed. ``MAX_REPLY_BYTES`` caps the infer limit, so the largest reply a client parses holds
+the interpreter for well under a millisecond or two, never long enough to delay a stop.
+
+Every reply is the session's. The identity read at load (or pinned by the caller) is the only one accepted: an infer
+reply that echoes another call's id or states another identity raises ``WrongReply`` (a ``RemotePolicyError``, so
+the station holds as for any remote error). Every new connection (after a drop, a timeout, or a server's
+``Connection: close``) re-reads ``/v1/info`` and re-runs the load checks before its next call, inside the same
+``timeout_s``; info that differs from what was loaded refuses the call before it is sent. A server that closes the
+connection right after ``/v1/info`` is refused: that check could not cover the next call.
 
 Capabilities. ``Adapter.has`` reads the class, so one client class cannot honestly speak for every server: the
 registered ``http`` class states ``chunks`` and ``remote`` only, and refuses a server that serves more. ``connect``
@@ -28,8 +48,8 @@ the station records its futures like any other's.
 Running a station's policy remotely (``host``, B01). A station config's ``policy: {adapter: http, ...}`` puts the
 station's policy behind a server: ``url`` names a running server, or ``serve: fake_remote`` starts the fake server in
 this process with the station's own verified policy (sim and tests only, needs ``allow_fakes``). Either way the
-client must report the checkpoint's action spec, observation spec and artifact sha256, and its measured round trip
-must fit in half the control period (the same budget as ``rplat.improve.latency``), or the run is refused.
+client must report the checkpoint's action spec, observation spec, horizon, artifact sha256 and identity (the
+station's own verified policy's), and its measured round trip must fit in half the control period (the same budget as ``rplat.improve.latency``), or the run is refused.
 
 Transport: ``http://host:port`` (TCP) or ``unix:///absolute/path`` (HTTP over a unix socket; the test suite blocks
 TCP). Standard library only.
@@ -38,21 +58,25 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import functools
+import hashlib
 import http.client
 import json
 import math
+import re
+import secrets
 import socket
 import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import urlsplit
 
 from rplat.slots import Policy, PolicyInput, check_input, register
 
-PROTOCOL = "rplat-policy-http/1"
+PROTOCOL = "rplat-policy-http/2"
 #: capabilities a server may serve; ``remote`` is the client's own, ``save`` never crosses the wire
 SERVED_CAPABILITIES = frozenset({"chunks", "language", "history", "predicted_futures"})
 #: dtypes an observation may carry over the wire (anything else is refused, never cast)
@@ -63,6 +87,20 @@ PROBE_WARMUP = 20
 BUDGET_FRACTION = 0.5  # the round trip's p99 must fit in half the control period (as rplat.improve.latency)
 HOST_KEYS = frozenset({"url", "serve", "timeout_s", "server_version"})
 
+# Reply budgets, in bytes, fixed before each read (see "Bounded replies" in the module doc).
+HEAD_LIMIT = 16 * 1024  # status line and headers of any reply
+INFO_LIMIT = 64 * 1024  # GET /v1/info
+RESET_LIMIT = 1024  # POST /v1/reset: {"ok": true}
+ERROR_LIMIT = 4 * 1024  # the body of any reply that is not 200 (errors, a refused input)
+ENVELOPE_BYTES = 1024  # an infer reply around its numbers: call id, identity, keys, horizon, dt
+NUMBER_BYTES = 26  # one JSON number with its separator: "-1.2345678901234567e-308, "
+FUTURES_LIMIT = 64 * 1024  # predicted states and frames, only when the server serves predicted_futures
+CHUNK_FRAMING = 1024  # chunk size lines and trailers of a chunked body, on top of its limit
+MAX_REPLY_BYTES = 128 * 1024  # no infer limit is larger: a server whose chunks could not fit is refused at load
+MAX_CALL_ID = 64
+_SHA = re.compile(r"^[0-9a-f]{64}$")
+_IDENTITY = re.compile(r"^(artifact|settings):[0-9a-f]{64}$")
+
 
 class RemotePolicyError(RuntimeError):
     """The server could not be reached, was late, or replied with something that is not a valid answer."""
@@ -70,6 +108,15 @@ class RemotePolicyError(RuntimeError):
 
 class RemoteTimeout(RemotePolicyError, TimeoutError):
     """No complete reply within ``timeout_s``."""
+
+
+class ReplyTooLarge(RemotePolicyError):
+    """A reply (its head or its body) is larger than its budget: refused without reading or parsing the rest."""
+
+
+class WrongReply(RemotePolicyError):
+    """A reply that is not this call's answer from what the session loaded: another call's id, another identity,
+    or a reconnected server whose info differs."""
 
 
 class ServerRefused(ValueError):
@@ -107,16 +154,24 @@ def decode_array(d: Any, key: str) -> Any:
     return np.frombuffer(raw, dtype=dtype).reshape(shape)
 
 
-def encode_input(inp: PolicyInput) -> bytes:
-    body = {"instruction": inp.instruction, "time_ns": int(inp.time_ns),
+def _check_call_id(call_id: Any) -> str:
+    if not isinstance(call_id, str) or not 0 < len(call_id) <= MAX_CALL_ID:
+        raise ValueError(f"call_id must be text of 1 to {MAX_CALL_ID} characters, got {str(call_id)[:80]!r}")
+    return call_id
+
+
+def encode_input(inp: PolicyInput, call_id: str) -> bytes:
+    body = {"call_id": _check_call_id(call_id), "instruction": inp.instruction, "time_ns": int(inp.time_ns),
             "observations": {str(k): encode_array(v) for k, v in inp.observations.items()}}
     return json.dumps(body, separators=(",", ":")).encode()
 
 
-def decode_input(raw: bytes) -> PolicyInput:
+def decode_request(raw: bytes) -> tuple[str, PolicyInput]:
+    """A server's view of an infer request: ``(call_id, input)``. Anything malformed is a ``ValueError``."""
     d = json.loads(raw)
-    if not isinstance(d, dict) or set(d) != {"instruction", "time_ns", "observations"}:
-        raise ValueError("an infer request is {instruction, time_ns, observations}")
+    if not isinstance(d, dict) or set(d) != {"call_id", "instruction", "time_ns", "observations"}:
+        raise ValueError("an infer request is {call_id, instruction, time_ns, observations}")
+    call_id = _check_call_id(d["call_id"])
     if not isinstance(d["instruction"], str):
         raise ValueError("instruction must be text")
     t = d["time_ns"]
@@ -125,8 +180,14 @@ def decode_input(raw: bytes) -> PolicyInput:
     obs = d["observations"]
     if not isinstance(obs, dict):
         raise ValueError("observations must be a mapping of key -> array")
-    return PolicyInput(observations={k: decode_array(v, k) for k, v in obs.items()}, instruction=d["instruction"],
-                       time_ns=t)
+    return call_id, PolicyInput(observations={k: decode_array(v, k) for k, v in obs.items()},
+                                instruction=d["instruction"], time_ns=t)
+
+
+def encode_reply(chunk: Any, *, call_id: str, identity: str) -> bytes:
+    """An infer reply: the request's call id, the identity of what produced ``chunk``, and the chunk."""
+    return (b'{"call_id":' + json.dumps(_check_call_id(call_id)).encode() + b',"identity":'
+            + json.dumps(identity).encode() + b',"chunk":' + chunk.model_dump_json().encode() + b"}")
 
 
 def served_capabilities(policy: Any) -> list[str]:
@@ -134,18 +195,113 @@ def served_capabilities(policy: Any) -> list[str]:
     return sorted(frozenset(type(policy).CAPABILITIES) & SERVED_CAPABILITIES)
 
 
+def served_horizon(policy: Any) -> int:
+    """The rows per chunk a policy states (its ``horizon``). A policy that states none cannot be served."""
+    h = getattr(policy, "horizon", None)
+    if isinstance(h, bool) or not isinstance(h, int) or h < 1:
+        raise ValueError(f"a served policy states its horizon (rows per chunk) as a whole number >= 1, got {h!r}")
+    return h
+
+
+def served_identity(policy: Any, artifact_sha256: str | None) -> str:
+    """What a server serves, never ``None``: ``artifact:<sha256>`` of the artifact bytes it loaded, or for a policy
+    with no artifact file ``settings:<sha256>`` of its adapter, capabilities, specs, horizon and its own
+    ``identity_settings()`` (a scripted policy's waypoints, speed and tolerance), so two configurations that drive
+    the arm differently never share one."""
+    if artifact_sha256 is not None:
+        if not isinstance(artifact_sha256, str) or not _SHA.match(artifact_sha256):
+            raise ValueError(f"artifact_sha256 must be a 64 hex sha256, got {str(artifact_sha256)[:80]!r}")
+        return f"artifact:{artifact_sha256}"
+    own = getattr(policy, "identity_settings", None)
+    body = {"adapter": getattr(type(policy), "ADAPTER_NAME", "") or type(policy).__name__,
+            "capabilities": served_capabilities(policy),
+            "observation_spec": [p.model_dump(mode="json") for p in policy.observation_spec()],
+            "action_spec": policy.action_spec().model_dump(mode="json"), "horizon": served_horizon(policy),
+            "settings": own() if callable(own) else None}
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return f"settings:{hashlib.sha256(raw).hexdigest()}"
+
+
 def info_for(policy: Any, *, server_version: str, artifact_sha256: str | None) -> dict[str, Any]:
     return {"protocol": PROTOCOL, "server_version": server_version,
             "adapter": getattr(type(policy), "ADAPTER_NAME", "") or type(policy).__name__,
             "capabilities": served_capabilities(policy),
             "observation_spec": [p.model_dump(mode="json") for p in policy.observation_spec()],
-            "action_spec": policy.action_spec().model_dump(mode="json"), "artifact_sha256": artifact_sha256}
+            "action_spec": policy.action_spec().model_dump(mode="json"), "horizon": served_horizon(policy),
+            "artifact_sha256": artifact_sha256, "identity": served_identity(policy, artifact_sha256)}
+
+
+def reply_limit(names: Sequence[str], horizon: int, *, futures: bool) -> int:
+    """The byte limit of an infer reply: the envelope, the names, horizon x len(names) numbers, and the futures
+    allowance when the server serves predicted futures."""
+    return (ENVELOPE_BYTES + len(json.dumps(list(names))) + horizon * len(names) * NUMBER_BYTES
+            + (FUTURES_LIMIT if futures else 0))
 
 
 # ---------------------------------------------------------------- transport
 
 
+class _Overrun(Exception):
+    """Internal: a read went past its budget."""
+
+
+class _Budget:
+    """The response's reader, letting at most ``left`` more bytes through. A read is cut one byte past the budget,
+    and that byte raises: what lies beyond is never handed on, so never parsed."""
+
+    def __init__(self, raw: Any, left: int):
+        self._raw, self.left = raw, left
+
+    def allow(self, n: int) -> None:
+        self.left = n
+
+    def _cap(self, n: int | None) -> int:
+        return self.left + 1 if n is None or n < 0 else min(n, self.left + 1)
+
+    def _took(self, k: int) -> None:
+        self.left -= k
+        if self.left < 0:
+            raise _Overrun
+
+    def read(self, n: int | None = -1) -> bytes:
+        data = self._raw.read(self._cap(n))
+        self._took(len(data))
+        return data
+
+    def read1(self, n: int = -1) -> bytes:
+        data = self._raw.read1(self._cap(n))
+        self._took(len(data))
+        return data
+
+    def readline(self, limit: int = -1) -> bytes:
+        data = self._raw.readline(self._cap(limit))
+        self._took(len(data))
+        return data
+
+    def readinto(self, b: Any) -> int:
+        k = self._raw.readinto(memoryview(b)[:self._cap(len(b))])
+        self._took(k)
+        return k
+
+    def close(self) -> None:
+        self._raw.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
+
+
+class _BoundedResponse(http.client.HTTPResponse):
+    """A response whose status line and headers may take ``HEAD_LIMIT`` bytes; the body's budget is set once the
+    status is known (``_Wire._exchange``)."""
+
+    def __init__(self, sock: Any, *args: Any, **kwargs: Any):
+        super().__init__(sock, *args, **kwargs)
+        self.fp = _Budget(self.fp, HEAD_LIMIT)
+
+
 class _UnixConnection(http.client.HTTPConnection):
+    response_class = _BoundedResponse
+
     def __init__(self, path: str, timeout: float):
         super().__init__("localhost", timeout=timeout)
         self._path = path
@@ -162,6 +318,8 @@ class _UnixConnection(http.client.HTTPConnection):
 
 
 class _TCPConnection(http.client.HTTPConnection):
+    response_class = _BoundedResponse
+
     def connect(self) -> None:
         super().connect()
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # a request is never held for a delayed ack
@@ -183,13 +341,21 @@ def parse_url(url: Any) -> tuple[str, Any]:
     raise ValueError(f"url {url!r}: the scheme must be http or unix")
 
 
-class _Wire:
-    """One keep-alive connection, used by one request at a time. Any failure drops it; the next request reconnects."""
+#: ``check_info(status, body, closes)``: checks a /v1/info reply read on a new connection, raising to refuse it
+InfoCheck = Callable[[int, bytes, bool], None]
 
-    def __init__(self, url: str, timeout_s: float):
+
+class _Wire:
+    """One keep-alive connection, used by one request at a time. Any failure drops it; the next request reconnects,
+    and every connection's first request is ``GET /v1/info``, passed to ``check_info`` before anything else is sent
+    on it."""
+
+    def __init__(self, url: str, timeout_s: float, check_info: InfoCheck):
         self.kind, self.where = parse_url(url)
         self.timeout_s = timeout_s
+        self.check_info = check_info
         self._conn: http.client.HTTPConnection | None = None
+        self._checked = False  # the current connection's /v1/info was read and passed check_info
         self._lock = threading.Lock()
 
     def _connection(self) -> http.client.HTTPConnection:
@@ -205,55 +371,101 @@ class _Wire:
             self._drop()
 
     def _drop(self) -> None:
+        self._checked = False
         if self._conn is not None:
             with contextlib.suppress(Exception):
                 self._conn.close()
             self._conn = None
 
-    def request(self, method: str, path: str, body: bytes | None = None) -> tuple[int, bytes]:
-        """``(status, body)`` within ``timeout_s`` from the first byte sent to the last byte read. Each socket wait
-        has the timeout, and a watchdog shuts the socket at the deadline: a reply that trickles in, each byte within
-        the timeout, is still cut off at ``timeout_s`` (never waited out)."""
+    def check_now(self) -> None:
+        """Read ``/v1/info`` now (on the current connection, or a new one) and pass it to ``check_info``."""
         with self._lock:
             deadline = time.monotonic() + self.timeout_s
-            expired = threading.Event()
-            c = self._connection()
+            self._checked = False
+            self._ensure_checked(deadline)
 
-            def cut() -> None:
-                expired.set()
-                sock = getattr(c, "sock", None)
-                if sock is not None:
-                    with contextlib.suppress(OSError):
-                        sock.shutdown(socket.SHUT_RDWR)
-
-            watchdog = threading.Timer(self.timeout_s, cut)
-            watchdog.daemon = True
-            watchdog.start()
-            try:
-                c.request(method, path, body=body, headers={"Content-Type": "application/json"} if body else {})
-                r = c.getresponse()
-                data = r.read()
-                status = r.status
-            except (TimeoutError, socket.timeout) as e:
-                self._drop()
-                raise RemoteTimeout(f"policy server {self.kind}:{self.where}: no reply to {path} within "
-                                    f"{self.timeout_s:g} s") from e
-            except (OSError, http.client.HTTPException) as e:
-                self._drop()
-                if expired.is_set():
-                    raise RemoteTimeout(f"policy server {self.kind}:{self.where}: the reply to {path} did not "
-                                        f"finish within {self.timeout_s:g} s") from e
-                raise RemotePolicyError(f"policy server {self.kind}:{self.where}: {path} failed: "
-                                        f"{type(e).__name__}: {e}") from e
-            finally:
-                watchdog.cancel()
-            if expired.is_set() or time.monotonic() > deadline:  # the socket may be shut: never reuse it
-                self._drop()
-                raise RemoteTimeout(f"policy server {self.kind}:{self.where}: the reply to {path} took longer than "
-                                    f"{self.timeout_s:g} s")
-            if r.will_close:
-                self._drop()
+    def request(self, method: str, path: str, body: bytes | None = None, *, limit: int) -> tuple[int, bytes]:
+        """``(status, body)`` within ``timeout_s`` from the first byte sent to the last byte read, a new
+        connection's info check included. A 200 reply's body may be ``limit`` bytes, any other ``ERROR_LIMIT``."""
+        with self._lock:
+            deadline = time.monotonic() + self.timeout_s
+            self._ensure_checked(deadline)
+            status, data, _ = self._exchange(method, path, body, limit, deadline)
             return status, data
+
+    def _ensure_checked(self, deadline: float) -> None:
+        if self._checked:
+            return
+        status, data, closes = self._exchange("GET", "/v1/info", None, INFO_LIMIT, deadline)
+        try:
+            self.check_info(status, data, closes)
+        except BaseException:
+            self._drop()
+            raise
+        if closes or self._conn is None:  # check_info refuses this; never mark a connection that is gone
+            self._drop()
+            raise RemotePolicyError(f"policy server {self.kind}:{self.where}: it closed the connection after "
+                                    "/v1/info, so that check cannot cover the next call")
+        self._checked = True
+
+    def _exchange(self, method: str, path: str, body: bytes | None, limit: int,
+                  deadline: float) -> tuple[int, bytes, bool]:
+        """One request and its reply on the current connection, by ``deadline``. Each socket wait has the time left,
+        and a watchdog shuts the socket at the deadline: a reply that trickles in, each byte within the timeout, is
+        still cut off (never waited out). Every byte is read under its budget (``_BoundedResponse``)."""
+        left = deadline - time.monotonic()
+        where = f"policy server {self.kind}:{self.where}"
+        if left <= 0:
+            self._drop()
+            raise RemoteTimeout(f"{where}: no time left for {path} within {self.timeout_s:g} s")
+        expired = threading.Event()
+        c = self._connection()
+        c.timeout = left
+        if c.sock is not None:
+            c.sock.settimeout(left)
+
+        def cut() -> None:
+            expired.set()
+            sock = getattr(c, "sock", None)
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+
+        watchdog = threading.Timer(left, cut)
+        watchdog.daemon = True
+        watchdog.start()
+        bound, part = HEAD_LIMIT, "head"
+        try:
+            c.request(method, path, body=body, headers={"Content-Type": "application/json"} if body else {})
+            r = c.getresponse()
+            bound, part = (limit if r.status == 200 else ERROR_LIMIT), "body"
+            if r.length is not None and r.length > bound:
+                raise _Overrun
+            r.fp.allow(bound + (CHUNK_FRAMING if r.chunked else 0))
+            data = r.read()
+            if len(data) > bound:
+                raise _Overrun
+            status, closes = r.status, bool(r.will_close)
+        except _Overrun:
+            self._drop()
+            raise ReplyTooLarge(f"{where}: the reply to {path} is larger than its bound ({part} over {bound} bytes): "
+                                "refused unread") from None
+        except (TimeoutError, socket.timeout) as e:
+            self._drop()
+            raise RemoteTimeout(f"{where}: no reply to {path} within {self.timeout_s:g} s") from e
+        except (OSError, http.client.HTTPException) as e:
+            self._drop()
+            if expired.is_set():
+                raise RemoteTimeout(f"{where}: the reply to {path} did not finish within {self.timeout_s:g} s") from e
+            raise RemotePolicyError(f"{where}: {path} failed: {type(e).__name__}: {e}") from e
+        finally:
+            watchdog.cancel()
+        if expired.is_set() or time.monotonic() > deadline:  # the socket may be shut: never reuse it
+            self._drop()
+            raise RemoteTimeout(f"{where}: the reply to {path} took longer than {self.timeout_s:g} s")
+        if closes:
+            self._drop()
+        return status, data, closes
 
 
 def _json(status: int, data: bytes, what: str) -> Any:
@@ -263,32 +475,56 @@ def _json(status: int, data: bytes, what: str) -> Any:
         raise RemotePolicyError(f"{what}: the server replied {status} with a body that is not JSON") from e
 
 
+@functools.cache
+def _reply_model() -> type:
+    from pydantic import BaseModel, ConfigDict
+
+    from rplat.schema import ActionChunk
+
+    class InferReply(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        call_id: str
+        identity: str
+        chunk: ActionChunk
+
+    return InferReply
+
+
 # ---------------------------------------------------------------- the client
 
 
 @register("policy", "http")
 class HttpPolicy(Policy):
-    """A policy on a server that speaks rplat-policy-http/1 (a GPU box, another process). Needs the server."""
+    """A policy on a server that speaks rplat-policy-http/2 (a GPU box, another process). Needs the server."""
 
     CAPABILITIES = frozenset({"chunks", "remote"})
-    REQUIRES = ("service:a policy server speaking rplat-policy-http/1",)
+    REQUIRES = ("service:a policy server speaking rplat-policy-http/2",)
     BLOCKS = "running a station's policy on a policy server"
 
     def __init__(self, url: str = "", timeout_s: float = DEFAULT_TIMEOUT_S, server_version: str | None = None,
-                 artifact_sha256: str | None = None):
+                 artifact_sha256: str | None = None, identity: str | None = None, horizon: int | None = None):
         if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not (
                 math.isfinite(timeout_s) and timeout_s > 0):
             raise ValueError(f"timeout_s must be a finite number of seconds > 0, got {timeout_s!r}")
+        if identity is not None and not (isinstance(identity, str) and _IDENTITY.match(identity)):
+            raise ValueError(f"identity must be artifact:<sha256> or settings:<sha256>, got {identity!r}")
+        if horizon is not None and (isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1):
+            raise ValueError(f"horizon must be a whole number >= 1, got {horizon!r}")
         parse_url(url)
         self.url = url
         self.timeout_s = float(timeout_s)
         self.expect_version = server_version
         self.expect_artifact = artifact_sha256
-        self._wire = _Wire(url, self.timeout_s)
+        self.expect_identity = identity
+        self.expect_horizon = horizon
+        self._wire = _Wire(url, self.timeout_s, self._check_info)
         self._info: dict[str, Any] | None = None
         self._obs: tuple[Any, ...] = ()
         self._act: Any = None
         self._names: tuple[str, ...] = ()
+        self._limit = 0
+        self._nonce = secrets.token_hex(8)
+        self._seq = 0
         self.calls = 0
 
     # ------------------------------------------------------------ what the server says
@@ -308,6 +544,21 @@ class HttpPolicy(Policy):
         """The artifact the server reports it serves (``None`` for a policy with none, such as a scripted one)."""
         return None if self._info is None else self._info["artifact_sha256"]
 
+    @property
+    def identity(self) -> str:
+        """What the server serves (``served_identity``), as loaded: every reply must state exactly this."""
+        return self.info["identity"]
+
+    @property
+    def horizon(self) -> int:
+        return self.info["horizon"]
+
+    @property
+    def infer_reply_limit(self) -> int:
+        """The most bytes an infer reply may take (``reply_limit`` of the loaded spec and horizon)."""
+        self.info  # noqa: B018 - refuses before load
+        return self._limit
+
     def observation_spec(self):
         self.info  # noqa: B018 - refuses before load
         return self._obs
@@ -317,19 +568,19 @@ class HttpPolicy(Policy):
         return self._act
 
     def load(self, artifact_path: str | None) -> None:
-        """Read the server's info and check it (protocol, pinned version and artifact, capabilities, specs). The
-        weights live on the server: an artifact path here is refused."""
+        """Read the server's info and check it (protocol, pinned version, artifact, identity and horizon,
+        capabilities, specs). The weights live on the server: an artifact path here is refused."""
+        if artifact_path is not None:
+            raise ValueError("a remote policy's weights live on its server; load takes no artifact here")
+        self._wire.check_now()  # loaded once: a second load must find exactly what the first one did
+
+    def _info_problems(self, info: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+        """What is wrong with ``info`` against this client's pins, and the checked facts."""
         from pydantic import ValidationError
 
         from rplat.schema import ActionSpec, ObservationPart
 
-        if artifact_path is not None:
-            raise ValueError("a remote policy's weights live on its server; load takes no artifact here")
-        status, data = self._wire.request("GET", "/v1/info")
-        info = _json(status, data, "info")
-        if status != 200 or not isinstance(info, dict):
-            raise ServerRefused(f"policy server {self.url}: info replied {status}: {str(info)[:200]}")
-        problems = []
+        problems: list[str] = []
         if info.get("protocol") != PROTOCOL:
             problems.append(f"it speaks {info.get('protocol')!r}, this client {PROTOCOL!r}")
         version = info.get("server_version")
@@ -338,16 +589,30 @@ class HttpPolicy(Policy):
         elif self.expect_version is not None and version != self.expect_version:
             problems.append(f"it is version {version!r}, {self.expect_version!r} is pinned")
         sha = info.get("artifact_sha256")
-        if sha is not None and not (isinstance(sha, str) and len(sha) == 64):
-            problems.append(f"its artifact_sha256 {sha!r} is not a sha256")
+        if sha is not None and not (isinstance(sha, str) and _SHA.match(sha)):
+            problems.append(f"its artifact_sha256 {str(sha)[:80]!r} is not a sha256")
         elif self.expect_artifact is not None and sha != self.expect_artifact:
             problems.append(f"it serves artifact {str(sha)[:12]}, {self.expect_artifact[:12]} is pinned")
+        ident = info.get("identity")
+        if not (isinstance(ident, str) and _IDENTITY.match(ident)):
+            problems.append(f"its identity {str(ident)[:80]!r} is not artifact:<sha256> or settings:<sha256>")
+        elif (sha is None) != ident.startswith("settings:") or (sha is not None and ident != f"artifact:{sha}"):
+            problems.append(f"its identity {ident[:21]} does not match its artifact_sha256 {str(sha)[:12]}")
+        elif self.expect_identity is not None and ident != self.expect_identity:
+            problems.append(f"it serves identity {ident[:21]}, {self.expect_identity[:21]} is pinned")
         caps = info.get("capabilities")
         if not isinstance(caps, list) or not set(caps) <= SERVED_CAPABILITIES:
             problems.append(f"its capabilities {caps!r} are not a list from {sorted(SERVED_CAPABILITIES)}")
+            caps = []
         elif frozenset(caps) | {"remote"} != type(self).CAPABILITIES:
             problems.append(f"it serves capabilities {sorted(caps)}, this client states "
                             f"{sorted(type(self).CAPABILITIES - {'remote'})} (use http.connect, which reads them)")
+        horizon = info.get("horizon")
+        if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
+            problems.append(f"its horizon {horizon!r} is not a whole number >= 1")
+            horizon = None
+        elif self.expect_horizon is not None and horizon != self.expect_horizon:
+            problems.append(f"its horizon is {horizon}, {self.expect_horizon} is pinned")
         try:
             obs = tuple(ObservationPart.model_validate(p) for p in info.get("observation_spec") or ())
             act = ActionSpec.model_validate(info.get("action_spec"))
@@ -356,14 +621,48 @@ class HttpPolicy(Policy):
             obs, act = (), None
         if act is not None and not obs:
             problems.append("it states no observation spec")
+        limit = 0
+        if act is not None and horizon is not None:
+            limit = reply_limit(act.names, horizon, futures="predicted_futures" in caps)
+            if limit > MAX_REPLY_BYTES:
+                problems.append(f"its chunks ({horizon} rows of {len(act.names)}) need replies of {limit} bytes, over "
+                                f"the cap of {MAX_REPLY_BYTES}")
+        facts = {**info, "capabilities": sorted(caps), "horizon": horizon}
+        return problems, {"info": facts, "observation_spec": obs, "action_spec": act, "limit": limit}
+
+    def _check_info(self, status: int, data: bytes, closes: bool) -> None:
+        """``_Wire``'s check of every connection's /v1/info. At load it checks the pins and keeps the info; on every
+        later connection the info must also equal what was loaded, or no call is sent (``WrongReply``)."""
+        loaded = self._info is not None
+        refuse = WrongReply if loaded else ServerRefused
+        if closes:
+            raise refuse(f"policy server {self.url}: it closed the connection after /v1/info, so that check cannot "
+                         "cover the next call (protocol 2 needs keep-alive)")
+        info = _json(status, data, "info")
+        if status != 200 or not isinstance(info, dict):
+            raise refuse(f"policy server {self.url}: info replied {status}: {str(info)[:200]}")
+        problems, got = self._info_problems(info)
         if problems:
-            raise ServerRefused(f"policy server {self.url}: " + "; ".join(problems))
-        self._info = {**info, "capabilities": sorted(caps)}
-        self._obs, self._act, self._names = obs, act, tuple(act.names)
+            raise refuse(f"policy server {self.url}: " + "; ".join(problems))
+        if loaded:
+            was, now = self._info, got["info"]
+            changed = [k for k in ("identity", "server_version", "artifact_sha256", "capabilities", "horizon")
+                       if was[k] != now[k]]
+            if got["observation_spec"] != self._obs or got["action_spec"] != self._act:
+                changed.append("specs")
+            if changed:
+                raise WrongReply(f"policy server {self.url}: on a new connection it serves another policy "
+                                 f"({', '.join(changed)} differ; identity {str(now['identity'])[:21]}, the session "
+                                 f"loaded {str(was['identity'])[:21]}): no call sent")
+            return
+        self._info = got["info"]
+        self._obs, self._act, self._limit = got["observation_spec"], got["action_spec"], got["limit"]
+        self._names = tuple(self._act.names)
 
     def reset(self) -> None:
         """Done only when the server says so: 200 with ``{"ok": true}``. Anything else is an error, never a reset."""
-        status, data = self._wire.request("POST", "/v1/reset", b"{}")
+        self.info  # noqa: B018 - refuses before load
+        status, data = self._wire.request("POST", "/v1/reset", b"{}", limit=RESET_LIMIT)
         if status != 200:
             raise RemotePolicyError(f"policy server {self.url}: reset replied {status}: {data[:200]!r}")
         try:
@@ -374,26 +673,41 @@ class HttpPolicy(Policy):
             raise RemotePolicyError(f"policy server {self.url}: reset replied 200 without ok: true: {data[:200]!r}")
 
     def infer(self, inp: PolicyInput):
-        from pydantic import ValidationError
-
-        from rplat.schema import ActionChunk
-
         check_input(self.observation_spec(), inp)  # refused here, as in process, before anything is sent
-        status, data = self._wire.request("POST", "/v1/infer", encode_input(inp))
+        self._seq += 1
+        call_id = f"{self._nonce}-{self._seq}"
+        status, data = self._wire.request("POST", "/v1/infer", encode_input(inp, call_id), limit=self._limit)
         self.calls += 1
         if status == 422:
             body = _json(status, data, "infer")
             raise ValueError(f"policy server {self.url} refused the input: {body.get('error') if isinstance(body, dict) else body}")
         if status != 200:
             raise RemotePolicyError(f"policy server {self.url}: infer replied {status}: {data[:200]!r}")
+        return self.decode_infer_reply(data, call_id)
+
+    def decode_infer_reply(self, data: bytes, call_id: str):
+        """The chunk in an infer reply to ``call_id``, checked: this call's id, the loaded identity, the action
+        spec's names, the loaded horizon, finite values, no undeclared futures. ``data`` is already bounded."""
+        from pydantic import ValidationError
+
         try:
-            chunk = ActionChunk.model_validate_json(data)
+            reply = _reply_model().model_validate_json(data)
         except ValidationError as e:
             raise RemotePolicyError(f"policy server {self.url}: the reply is not an action chunk: "
                                     f"{' '.join(str(e).split())[:300]}") from None
+        if reply.call_id != call_id:
+            raise WrongReply(f"policy server {self.url}: the reply answers call {reply.call_id[:MAX_CALL_ID]!r}, not "
+                             f"this call {call_id!r}")
+        if reply.identity != self.identity:
+            raise WrongReply(f"policy server {self.url}: the reply comes from identity {reply.identity[:21]!r}, the "
+                             f"session loaded {self.identity[:21]!r}")
+        chunk = reply.chunk
         if tuple(chunk.names) != self._names:
             raise RemotePolicyError(f"policy server {self.url}: the chunk's columns {list(chunk.names)} are not the "
                                     f"action spec's {list(self._names)}")
+        if chunk.horizon != self.horizon:
+            raise RemotePolicyError(f"policy server {self.url}: the chunk has {chunk.horizon} rows, the server "
+                                    f"stated {self.horizon}")
         if not all(math.isfinite(x) for x in chunk.data):
             raise RemotePolicyError(f"policy server {self.url}: the chunk holds NaN or infinity")
         if not self.has("predicted_futures") and (chunk.predicted_states is not None or chunk.predicted_frames):
@@ -452,26 +766,37 @@ class HttpPolicy(Policy):
     def host(cls, policy: Any, *, checkpoint: Any, config: Mapping[str, Any], rate_hz: float,
              allow_fakes: bool) -> "Hosted":
         """Run ``policy`` (the station's verified policy for ``checkpoint``) behind a server and return the client the
-        station uses instead. Refused (``ServerRefused``) when the server does not serve this checkpoint or its
-        round trip does not fit in half the control period. Close the result when the run ends."""
+        station uses instead. The client is pinned to the checkpoint's artifact (or, with no artifact file, the
+        identity of the station's own policy) and horizon, so every reply must come from exactly that. Refused
+        (``ServerRefused``) when the server does not serve this checkpoint or its round trip does not fit in half the
+        control period. Whatever fails (Ctrl-C included) closes the client and any server started here. Close the
+        result when the run ends."""
         from rplat.adapters.policy.fake_remote import FakeRemoteServer
 
         cfg = cls.check_host_config(config)
-        server = None
-        if cfg.get("serve") == "fake_remote":
-            if allow_fakes is not True:
-                raise ServerRefused("serve: fake_remote starts a fake policy server (sim and tests only); set "
-                                    "allow_fakes to use it")
-            server = FakeRemoteServer(policy, artifact_sha256=getattr(policy, "artifact_sha256", None)).start()
-            url = server.url
-        else:
-            url = cfg["url"]
-        client = None
+        ex = checkpoint.execution
+        want_sha = ex.extra.get("artifact_sha256")
+        own_sha = getattr(policy, "artifact_sha256", None)
+        if own_sha != want_sha:
+            raise ServerRefused(f"the station's policy holds artifact {str(own_sha)[:12]}, checkpoint {checkpoint.id} "
+                                f"states {str(want_sha)[:12]}: nothing to serve")
+        identity = served_identity(policy, want_sha)
+        server = client = None
         try:
-            ex = checkpoint.execution
-            want_sha = ex.extra.get("artifact_sha256")
-            client = connect(url, timeout_s=cfg["timeout_s"], server_version=cfg.get("server_version"),
-                             artifact_sha256=want_sha)
+            if cfg.get("serve") == "fake_remote":
+                if allow_fakes is not True:
+                    raise ServerRefused("serve: fake_remote starts a fake policy server (sim and tests only); set "
+                                        "allow_fakes to use it")
+                server = FakeRemoteServer(policy, artifact_sha256=own_sha)
+                server.start()
+                url = server.url
+            else:
+                url = cfg["url"]
+            try:
+                client = connect(url, timeout_s=cfg["timeout_s"], server_version=cfg.get("server_version"),
+                                 artifact_sha256=want_sha, identity=identity, horizon=ex.horizon)
+            except ServerRefused as e:
+                raise ServerRefused(f"checkpoint {checkpoint.id} is not served: {e}") from None
             problems = []
             if want_sha is None and client.artifact_sha256 is not None:
                 problems.append(f"it serves artifact {client.artifact_sha256[:12]}, the checkpoint has none")
@@ -490,14 +815,17 @@ class HttpPolicy(Policy):
                                     f"{rate_hz:g} Hz)")
             client.reset()
         except BaseException:
-            if client is not None:
-                client.close()
-            if server is not None:
-                server.close()
+            try:
+                if client is not None:
+                    client.close()
+            finally:
+                if server is not None:
+                    server.close()
             raise
         return Hosted(client, server, {"adapter": "http", "url": url, "served_by": cfg.get("serve", "url"),
                                        "server_version": client.server_version,
-                                       "artifact_sha256": client.artifact_sha256, "timeout_s": cfg["timeout_s"],
+                                       "artifact_sha256": client.artifact_sha256, "identity": client.identity,
+                                       "timeout_s": cfg["timeout_s"],
                                        **{k: probe[k] for k in ("calls", "p50_ms", "p99_ms")}})
 
 
@@ -539,20 +867,30 @@ def client_class(capabilities: Sequence[str]) -> type:
 
 
 def connect(url: str, *, timeout_s: float = DEFAULT_TIMEOUT_S, server_version: str | None = None,
-            artifact_sha256: str | None = None) -> HttpPolicy:
+            artifact_sha256: str | None = None, identity: str | None = None, horizon: int | None = None) -> HttpPolicy:
     """A loaded client for the server at ``url`` whose class states the server's capabilities (see the module doc).
-    Every check of ``load`` runs; the server's capabilities are read once and must not change in between."""
-    probe = HttpPolicy(url, timeout_s=timeout_s)
+    Every check of ``load`` runs; the server's capabilities are read once and must not change in between. With no
+    ``identity`` pinned, the identity read at load is the one every later reply must state."""
+    seen: list[tuple[int, bytes]] = []
+
+    def peek(status: int, data: bytes, closes: bool) -> None:
+        if closes:
+            raise ServerRefused(f"policy server {url}: it closed the connection after /v1/info, so that check cannot "
+                                "cover the next call (protocol 2 needs keep-alive)")
+        seen.append((status, data))
+
+    wire = _Wire(url, timeout_s, peek)
     try:
-        status, data = probe._wire.request("GET", "/v1/info")
+        wire.check_now()
     finally:
-        probe.close()
+        wire.close()
+    status, data = seen[0]
     info = _json(status, data, "info")
     caps = info.get("capabilities") if isinstance(info, dict) else None
     if status != 200 or not isinstance(caps, list):
         raise ServerRefused(f"policy server {url}: info replied {status} without a capabilities list")
     client = client_class(caps)(url, timeout_s=timeout_s, server_version=server_version,
-                                artifact_sha256=artifact_sha256)
+                                artifact_sha256=artifact_sha256, identity=identity, horizon=horizon)
     try:
         client.load(None)
     except BaseException:

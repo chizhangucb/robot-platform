@@ -62,6 +62,7 @@ def test_the_specs_and_artifact_are_the_servers(served, client):
     policy = served.policy
     assert client.action_spec() == policy.action_spec() and client.observation_spec() == policy.observation_spec()
     assert client.artifact_sha256 is None and client.server_version == "fake_remote/1"
+    assert client.identity == http.served_identity(policy, None) and client.horizon == policy.horizon
 
 
 def test_reset_reaches_the_server_and_clears_its_state():
@@ -105,9 +106,29 @@ def test_a_dropped_connection_is_an_error_then_the_client_reconnects(served, cli
     assert client.infer(inp) is not None
 
 
+def _answer_as(served, monkeypatch, chunk_json: dict | None, raw: bytes | None = None):
+    """The next infer reply carries ``chunk_json`` in a well-formed envelope (this call's id, the loaded identity),
+    or is ``raw`` as is."""
+    from rplat.adapters.policy import fake_remote
+
+    real = fake_remote._Handler._send
+
+    def send(self, status, body):
+        if self.path == "/v1/infer" and status == 200:
+            if raw is not None:
+                body = raw
+            else:
+                env = json.loads(body)
+                body = json.dumps({**env, "chunk": chunk_json}).encode()
+            monkeypatch.setattr(fake_remote._Handler, "_send", real)
+        return real(self, status, body)
+
+    monkeypatch.setattr(fake_remote._Handler, "_send", send)
+
+
 @pytest.mark.parametrize("status,body,match", [
     (200, b"not json at all", "not an action chunk"),
-    (200, b'{"names": ["follower/shoulder_pan"], "horizon": 1, "dt": 0.1, "data": [0.0]}', "columns"),
+    (200, b'{"names": ["follower/shoulder_pan"], "horizon": 4, "dt": 0.1, "data": [0,0,0,0]}', "not an action chunk"),
     (500, b'{"error": "boom"}', "infer replied 500"),
     (503, b"", "infer replied 503"),
 ])
@@ -117,12 +138,29 @@ def test_a_reply_that_is_not_a_valid_chunk_is_refused(served, client, status, bo
         client.infer(zeros_for(client.observation_spec()))
 
 
-def test_a_chunk_with_nan_or_infinity_never_comes_through(served, client):
+@pytest.mark.parametrize("change,match", [
+    ({"names": ["follower/shoulder_pan"], "data": [0.0] * 4}, "columns"),
+    ({"horizon": 2}, "rows"),
+])
+def test_a_chunk_that_is_not_the_stated_shape_is_refused(served, client, monkeypatch, change, match):
+    inp = zeros_for(client.observation_spec())
+    good = json.loads(client.infer(inp).model_dump_json())
+    bad = {**good, **change}
+    if "horizon" in change:
+        w = len(good["names"])
+        bad["data"] = good["data"][:change["horizon"] * w]
+        bad["predicted_states"] = None
+    _answer_as(served, monkeypatch, bad)
+    with pytest.raises(RemotePolicyError, match=match):
+        client.infer(inp)
+
+
+def test_a_chunk_with_nan_or_infinity_never_comes_through(served, client, monkeypatch):
     inp = zeros_for(client.observation_spec())
     good = json.loads(client.infer(inp).model_dump_json())
     for bad in (None, "NaN", "Infinity", 1e400):
         body = dict(good, data=[bad] + good["data"][1:])
-        served.fail_next = (200, json.dumps(body).encode())
+        _answer_as(served, monkeypatch, body)
         with pytest.raises(RemotePolicyError):
             client.infer(inp)
 
@@ -144,14 +182,17 @@ def test_a_bad_input_is_refused_before_anything_is_sent(served, client):
 
 
 def test_the_server_refuses_a_malformed_request_itself(served):
-    c = HttpPolicy(served.url)
-    for body in (b"{}", b'{"instruction": "", "time_ns": 1, "observations": {"a": {"dtype": "object", "shape": [1], '
-                 b'"data": ""}}}', b'{"instruction": "", "time_ns": -1, "observations": {}}',
-                 b'{"instruction": "", "time_ns": 1, "observations": {"a": {"dtype": "float32", "shape": [2], '
-                 b'"data": "AAAA"}}}'):
-        status, data = c._wire.request("POST", "/v1/infer", body)
+    w = http._Wire(served.url, 1.0, lambda status, data, closes: None)
+    for body in (b"{}", b'{"call_id": "c", "instruction": "", "time_ns": 1, "observations": {"a": {"dtype": '
+                 b'"object", "shape": [1], "data": ""}}}', b'{"call_id": "c", "instruction": "", "time_ns": -1, '
+                 b'"observations": {}}', b'{"call_id": "c", "instruction": "", "time_ns": 1, "observations": {"a": '
+                 b'{"dtype": "float32", "shape": [2], "data": "AAAA"}}}',
+                 b'{"instruction": "", "time_ns": 1, "observations": {}}',  # no call id
+                 b'{"call_id": "", "instruction": "", "time_ns": 1, "observations": {}}',
+                 b'{"call_id": "' + b"c" * 65 + b'", "instruction": "", "time_ns": 1, "observations": {}}'):
+        status, data = w.request("POST", "/v1/infer", body, limit=http.ERROR_LIMIT)
         assert status == 422, data
-    c.close()
+    w.close()
 
 
 def test_futures_the_server_does_not_declare_are_refused():
@@ -177,15 +218,17 @@ def test_a_pinned_server_version_or_artifact_that_differs_is_refused(served):
     assert connect(served.url, server_version="fake_remote/1").server_version == "fake_remote/1"
 
 
-def test_another_protocol_is_refused(served, monkeypatch):
+@pytest.mark.parametrize("protocol", ["rplat-policy-http/1", "rplat-policy-http/3"])
+def test_another_protocol_is_refused(served, monkeypatch, protocol):
     real = http.info_for
     monkeypatch.setattr("rplat.adapters.policy.fake_remote.info_for",
-                        lambda *a, **k: {**real(*a, **k), "protocol": "rplat-policy-http/2"})
-    with pytest.raises(ServerRefused, match="rplat-policy-http/2"):
+                        lambda *a, **k: {**real(*a, **k), "protocol": protocol})
+    with pytest.raises(ServerRefused, match=protocol):
         connect(served.url)
 
 
 @pytest.mark.parametrize("change", [{"server_version": ""}, {"artifact_sha256": "short"},
+                                    {"artifact_sha256": "A" * 64},
                                     {"capabilities": ["chunks", "save"]}, {"action_spec": {"parts": []}},
                                     {"observation_spec": []}])
 def test_info_that_does_not_check_is_refused(served, monkeypatch, change):
@@ -243,14 +286,13 @@ def test_a_server_whose_policy_fails_to_reset_says_so():
 
 
 def test_a_request_with_a_bad_length_is_refused_by_the_server(served):
-    c = HttpPolicy(served.url)
-    conn = c._wire._connection()
+    conn = http._UnixConnection(served.url.removeprefix("unix://"), 1.0)
     conn.putrequest("POST", "/v1/infer")
     conn.putheader("Content-Length", "lots")
     conn.endheaders()
     r = conn.getresponse()
     assert r.status == 400 and b"Content-Length" in r.read()
-    c.close()
+    conn.close()
 
 
 # ---------------------------------------------------------------- a server that answers slowly, a little at a time
@@ -311,11 +353,12 @@ def test_a_reply_that_trickles_in_is_refused_by_its_timeout(short_dir, slow_head
     body = b'{"ok":true,"pad":"' + b"x" * 40 + b'"}'
     head = f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode()
     url, srv, stop = _slow_server(short_dir, head, body, gap_s=0.05, slow_head=slow_head)
-    c = HttpPolicy(url, timeout_s=0.3)
+    c = http._Wire(url, 0.3, lambda status, data, closes: None)
+    c._checked = True  # this server answers one request: go straight to it
     t0 = time.monotonic()
     try:
         with pytest.raises(RemoteTimeout):
-            c._wire.request("POST", "/v1/reset", b"{}")
+            c.request("POST", "/v1/reset", b"{}", limit=http.RESET_LIMIT)
         assert time.monotonic() - t0 < 0.6  # bounded by timeout_s, not by how long the server keeps trickling
     finally:
         stop.set()
