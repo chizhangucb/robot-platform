@@ -7,6 +7,7 @@ ledger included.
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 from typing import Any
 
@@ -196,3 +197,19 @@ def assert_same(station: Platform, server: Platform) -> None:
     for k, r in s_recs.items():
         assert v_recs[k] == r, k
     assert v_files == s_files
+
+
+def station_copies(rig, path, key):
+    """Every copy of a session's bytes on the station: its working file, and (since S3, CHI-980) the copy the run
+    put in the station's blob store under the same key."""
+    out = [Path(path)]
+    if rig.station.blob.exists(key):
+        out.append(Path(rig.station.blob.path(key)))
+    return out
+
+
+def lose_station_copies(rig, path, key):
+    """The station no longer holds the session's bytes anywhere."""
+    for p in station_copies(rig, path, key):
+        os.chmod(p, 0o644)
+        os.unlink(p)

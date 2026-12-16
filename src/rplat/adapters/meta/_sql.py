@@ -431,6 +431,35 @@ class SQLRecords:
             raise ValueError(f"{record.record_kind()} {record.id} is already stored, with other fields") from None
         return record
 
+    @contextlib.contextmanager
+    def hold_writes(self, timeout_s: float) -> Any:
+        """Hold every writer of the database off, from any process, and yield a function that lists every stored
+        row as ``(kind, id, body)``, read under the hold. SQLite: one ``BEGIN EXCLUSIVE`` transaction, taken within
+        ``timeout_s`` or ``WritesBusy`` (never a wait for ever); a write by anyone else waits until the block ends.
+        Nothing is written; the transaction is rolled back. Postgres: ``HoldUnsupported``."""
+        from sqlalchemy.exc import OperationalError
+
+        from rplat.store.integrity import HoldUnsupported, WritesBusy
+
+        if not self._sqlite:
+            raise HoldUnsupported(f"{self.engine.dialect.name} meta store: holding every writer off is not built "
+                                  "for it (other hosts write to it)")
+        with self.engine.connect() as c:
+            before = c.exec_driver_sql("PRAGMA busy_timeout").scalar()
+            c.exec_driver_sql(f"PRAGMA busy_timeout = {max(0, int(timeout_s * 1000))}")
+            try:
+                try:
+                    c.exec_driver_sql("BEGIN EXCLUSIVE")
+                except OperationalError as e:
+                    raise WritesBusy(f"the meta store's write lock was not free within {timeout_s:g} s "
+                                     f"({e.orig})") from None
+                try:
+                    yield lambda: iter(c.exec_driver_sql("SELECT kind, id, body FROM records").all())
+                finally:
+                    c.rollback()
+            finally:
+                c.exec_driver_sql(f"PRAGMA busy_timeout = {int(before)}")
+
     @whole
     def get(self, cls: type[Record], id: str) -> Record:
         with self.Session() as s:

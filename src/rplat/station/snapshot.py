@@ -291,3 +291,22 @@ def enroll(meta: Any, blob: Any, station: Station, found: tuple[Found, ...], sen
         s = live_snapshot(meta, blob, station, found, device, control_hz, cur.version + 1, bundle=bundle,
                           safety_profile=safety_profile)
     return Enrolled(save_snapshot(meta, station, s), replaced)
+
+
+def enroll_on_first_use(meta: Any, blob: Any, station: Station, wiring: Any, files: Any, device: Any,
+                        allow_fakes: bool, lock: Any) -> bool:
+    """Enrol a simulated station that has no snapshot yet, from its nominal wiring, as a run does on first use.
+    True only for the call that enrolled it. The check and the enrolment run under ``lock`` (the index lock,
+    ``Index.locked()``): of two first runs at once, one enrols and the other waits, then finds the snapshot and uses
+    it, so a station gets one version-1 snapshot and one run says it enrolled."""
+    from rplat.station.discovery import SimStation
+
+    if current_snapshot(meta, station) is not None:
+        return False
+    with lock:
+        if current_snapshot(meta, station) is not None:  # another run enrolled it while this one waited
+            return False
+        with SimStation(wiring.nominal(), allow_fakes) as live:
+            enroll(meta, blob, station, live.found(), live.sensors, files, device, wiring.control_hz,
+                   safety_profile=live.safety_profile())
+        return True
