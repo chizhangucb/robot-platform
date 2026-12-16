@@ -25,8 +25,13 @@ One read. Every file is read once into memory; the hash recorded and the bytes p
 that changes during the import cannot be hashed as one thing and imported as another. Symlinked files and folders
 are refused.
 
-Source. ``real`` or ``sim`` is never guessed from a name. It comes from the ``source`` field of ``meta/info.json``
-when the dataset states it, else from the caller (``source=``); with neither the import is refused.
+Source. ``real`` or ``sim`` is never guessed from a name. It comes from what the dataset states, else from the caller
+(``source=``); with neither the import is refused. Every marker the dataset carries is read, on a local and a hub
+import alike (``FETCHABLE`` brings them): ``meta/info.json`` ``source``, ``episode_source`` per episode in an rplat
+export's ``rplat_export.json``, and the ``episode_source`` and ``provenance`` columns of ``meta/episodes``. If any of
+them says generated (a provenance starting ``sim:twin:`` is the generator's), the import is refused: generated data
+is never imported as real or sim. Markers that disagree with each other or with the caller are refused too, and so
+is a marker file that cannot be read. Only a dataset with no marker left takes the caller's word.
 
 Units. The platform's joint unit is the radian and the integrity gate's motion tolerances are in radians. LeRobot
 does not say what its numbers are (SO-101 datasets use a -100..100 scale, others degrees or radians), so nothing is
@@ -60,8 +65,11 @@ DEFAULT_MAX_BYTES = 200_000_000  # 200 MB
 HUB = "https://huggingface.co"
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 REVISION_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
-#: the only files a fetch asks for: the card, the info, the task names and the frame tables
-FETCHABLE = re.compile(r"^(README\.md|meta/info\.json|meta/tasks\.(parquet|jsonl)|data/[A-Za-z0-9_.\-]+(/[A-Za-z0-9_.\-]+)*\.parquet)$")
+#: the only files a fetch asks for: the card, the info, the task names, the frame tables, and the files that say
+#: where each episode came from (an rplat export's manifest and the episodes tables), so a hub import reads every
+#: source marker a local one does
+FETCHABLE = re.compile(r"^(README\.md|meta/info\.json|meta/tasks\.(parquet|jsonl)|rplat_export\.json|"
+                       r"(data|meta/episodes)/[A-Za-z0-9_.\-]+(/[A-Za-z0-9_.\-]+)*\.parquet)$")
 
 
 class ImportRefused(ValueError):
@@ -285,15 +293,22 @@ def _read_once(root: Path, rel: str) -> bytes:
     return p.read_bytes()
 
 
-def _data_files(root: Path) -> tuple[list[Path], list[str]]:
-    """The ``data/**/*.parquet`` files, and every symlink (file or folder) found under ``data``."""
+#: where a v3 dataset keeps its episodes tables (an rplat export puts each episode's source and provenance there)
+EPISODES_DIR = "meta/episodes"
+
+
+def _tree_files(root: Path, sub: str) -> tuple[list[Path], list[str]]:
+    """The ``<sub>/**/*.parquet`` files, and every symlink (file or folder) found under ``sub``."""
     import os
 
     files: list[Path] = []
     links: list[str] = []
-    top = root / "data"
+    for part in PurePosixPath(sub).parents:  # a link on the way in (``meta``) is a link too
+        if str(part) != "." and (root / part).is_symlink():
+            return [], [str(part)]
+    top = root / sub
     if top.is_symlink():
-        return [], ["data"]
+        return [], [sub]
     if not top.is_dir():
         return [], []
     for here, dirs, names in os.walk(top, followlinks=False):
@@ -348,9 +363,10 @@ class LeRobotImport(DataSource):
         if missing:
             problems.append(f"missing features: {missing}")
         self.joints = self._joint_names(feats, joints, problems)
-        self.files, links = _data_files(self.root)
-        if links:
-            raise ImportRefused([f"{rel}: a symlink; a dataset of links is not imported" for rel in links])
+        self.files, links = _tree_files(self.root, "data")
+        self.episode_tables, ep_links = _tree_files(self.root, EPISODES_DIR)
+        if links or ep_links:
+            raise ImportRefused([f"{rel}: a symlink; a dataset of links is not imported" for rel in [*links, *ep_links]])
         if not self.files:
             problems.append("no data/**/*.parquet frame tables")
         self.source, self.source_basis = self._source(info, source, problems)
@@ -359,8 +375,8 @@ class LeRobotImport(DataSource):
             raise ImportRefused(problems)
         self.video_keys = sorted(k for k, v in feats.items() if isinstance(v, dict) and v.get("dtype") in
                                  ("video", "image"))
-        rel = [info_rel, *(str(p.relative_to(self.root)) for p in self.files)]
-        for extra in ("README.md", "meta/tasks.parquet", "meta/tasks.jsonl"):
+        rel = [info_rel, *(str(p.relative_to(self.root)) for p in [*self.files, *self.episode_tables])]
+        for extra in ("README.md", "meta/tasks.parquet", "meta/tasks.jsonl", EXPORT_MANIFEST):
             if (self.root / extra).is_file() or (self.root / extra).is_symlink():
                 rel.append(extra)
         sym: list[str] = []
@@ -414,60 +430,102 @@ class LeRobotImport(DataSource):
         self.license = clean_license(distinct[0]) if clear else None
 
     def _source(self, info: Mapping[str, Any], given: str | None, problems: list[str]) -> tuple[str, str]:
-        """real or sim, from what the dataset states or what the caller says. Never from a name. An rplat export
-        says where each episode came from (``info.json`` ``source``, and ``episode_source`` per episode in its
-        ``rplat_export.json``): one that is not the source asked for is refused, so generated episodes never come
-        back in as captured ones."""
-        stated = info.get("source")
-        if stated == "generated":
-            problems.append(f"info.json says source {stated!r}: expected 'real' or 'sim'. The dataset holds "
-                            "generated episodes (an rplat export), and generated data is never imported as real or sim")
+        """real or sim, from what the dataset states or what the caller says. Never from a name. Every source marker
+        the dataset carries is read (``_source_markers``): any that says generated refuses the import, so generated
+        episodes never come back in as captured ones; markers that disagree with each other, or with the source
+        asked for, refuse it too."""
+        markers = self._source_markers(info, problems)
+        generated = [where for _, where, value in markers if value == "generated"]
+        if generated:
+            problems.append(f"{'; '.join(generated)}: expected 'real' or 'sim'. The dataset holds generated episodes "
+                            "(an rplat export of twin data), and generated data is never imported as real or sim")
             return "real", "invalid"
-        if stated == "mixed":
-            problems.append(f"info.json says source {stated!r}: expected 'real' or 'sim'. The dataset mixes "
-                            "sources (an rplat export, whose rplat_export.json names each episode's), and one import "
-                            "states one source: export each source on its own")
+        if info.get("source") == "mixed":
+            problems.append("info.json says source 'mixed': expected 'real' or 'sim'. The dataset mixes sources (an "
+                            "rplat export, whose rplat_export.json names each episode's), and one import states one "
+                            "source: export each source on its own")
             return "real", "invalid"
-        if stated is not None and stated not in ("real", "sim"):
-            problems.append(f"info.json says source {stated!r}: expected 'real' or 'sim'")
+        odd = [where for _, where, value in markers if value not in ("real", "sim")]
+        if odd:
+            problems.append(f"source markers that are not 'real' or 'sim': {', '.join(odd)}")
             return "real", "invalid"
-        if stated is not None and given is not None and stated != given:
-            problems.append(f"info.json says source {stated!r} but source={given!r} was given")
-        exported = self._exported_sources(problems)
-        resolved = given if given is not None else stated
-        if resolved is not None and exported and exported != {resolved}:
-            problems.append(f"{EXPORT_MANIFEST} says its episodes are {', '.join(sorted(exported))}, not "
-                            f"{resolved!r}: an rplat export is imported only as the source it was exported as")
+        stated = sorted({value for _, _, value in markers})
+        if len(stated) > 1:
+            problems.append("the dataset's source markers disagree: " + "; ".join(where for _, where, _ in markers)
+                            + ". One import states one source, so a dataset that says two is refused")
+            return "real", "conflict"
+        if stated and given is not None and stated != [given]:
+            problems.append(f"{'; '.join(where for _, where, _ in markers)} but source={given!r} was given: a "
+                            "dataset is imported only as the source it states")
         if given is not None:
             return given, "stated by the importer"
-        if stated is not None:
-            return stated, "stated in meta/info.json"
+        if stated:
+            return stated[0], "stated in " + " and ".join(sorted({f for f, _, _ in markers}))
         problems.append("the dataset does not say whether it is real or sim, and a name is not evidence: "
                         "pass source='real' or 'sim' (--source)")
         return "real", "unknown"
 
-    def _exported_sources(self, problems: list[str]) -> set[str]:
-        """The ``episode_source`` of every episode an rplat export's manifest lists; empty when there is no
-        manifest. A manifest that cannot be read, or an episode with no source in it, is a problem, never skipped."""
+    def _source_markers(self, info: Mapping[str, Any], problems: list[str]) -> list[tuple[str, str, str]]:
+        """Every statement the dataset makes about where its episodes came from, as (file, what it says, value):
+        ``meta/info.json`` ``source``, each ``episode_source`` in ``rplat_export.json``, and the ``episode_source``
+        and ``provenance`` columns of every ``meta/episodes`` table (a provenance is a marker only when it is the
+        generator's, ``GENERATED_PROVENANCE``). A marker file that cannot be read, or an episode a marker column
+        or the manifest leaves without a source, is a problem, never skipped."""
+        from rplat.adapters.data_source.sim_generator import GENERATED_PROVENANCE
+
+        out: list[tuple[str, str, str]] = []
+
+        def add(where: str, column: str, values: Any) -> None:
+            for v in sorted({str(x) for x in values}):
+                out.append((where, f"{where} {column} says {v!r}", v))
+
+        stated = info.get("source")
+        if stated is not None:
+            if not isinstance(stated, str) or not stated.strip():
+                problems.append(f"meta/info.json source {stated!r} is not a source name")
+            else:
+                out.append(("meta/info.json", f"info.json says source {stated!r}", stated))
         p = self.root / EXPORT_MANIFEST
-        if not (p.exists() or p.is_symlink()):
-            return set()
-        try:
-            body = json.loads(_read_once(self.root, EXPORT_MANIFEST))
-            episodes = body["episodes"]
-            found = {e["episode_source"] for e in episodes}
-        except ImportRefused as e:
-            problems += e.reasons
-            return set()
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            problems.append(f"{EXPORT_MANIFEST} cannot be read for its episode sources ({type(e).__name__}): an "
-                            "rplat export is imported only as the source it was exported as")
-            return set()
-        bad = sorted(str(x) for x in found if not isinstance(x, str) or not x.strip())
-        if bad or not found:
-            problems.append(f"{EXPORT_MANIFEST} names no source for some of its episodes")
-            return set()
-        return found
+        if p.exists() or p.is_symlink():
+            try:
+                episodes = json.loads(self._blob(EXPORT_MANIFEST))["episodes"]
+                found = [e["episode_source"] for e in episodes]
+            except ImportRefused as e:
+                problems += e.reasons
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                problems.append(f"{EXPORT_MANIFEST} cannot be read for its episode sources ({type(e).__name__}): an "
+                                "rplat export is imported only as the source it was exported as")
+            else:
+                if not found or any(not isinstance(x, str) or not x.strip() for x in found):
+                    problems.append(f"{EXPORT_MANIFEST} names no source for some of its episodes")
+                else:
+                    add(EXPORT_MANIFEST, "episode_source", found)
+        for path in self.episode_tables:
+            rel = str(path.relative_to(self.root))
+            try:
+                import pyarrow as pa
+                import pyarrow.parquet as pq
+
+                table = pq.read_table(pa.BufferReader(self._blob(rel)))
+            except ImportRefused as e:
+                problems += e.reasons
+                continue
+            except Exception as e:  # noqa: BLE001 - a marker file that cannot be read is a refusal, whatever the library says
+                problems.append(f"{rel} cannot be read as parquet ({type(e).__name__}): the episodes table may say "
+                                "where its episodes came from")
+                continue
+            for column in ("episode_source", "provenance"):
+                if column not in table.column_names:
+                    continue
+                values = table[column].to_pylist()
+                if any(not isinstance(v, str) or not v.strip() for v in values):
+                    problems.append(f"{rel} column {column} names no {column.replace('_', ' ')} for some episodes")
+                    continue
+                if column == "episode_source":
+                    add(rel, "episode_source", values)
+                elif any(v.startswith(GENERATED_PROVENANCE) for v in values):
+                    out.append((rel, f"{rel} provenance says generated ({GENERATED_PROVENANCE}...)", "generated"))
+        return out
 
     def _units(self, info: Mapping[str, Any], feats: Mapping[str, Any], given: str | None,
                problems: list[str]) -> tuple[str, str]:

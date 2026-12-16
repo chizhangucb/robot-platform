@@ -12,7 +12,8 @@
 - ``check_revision`` is the gate before any training job (it reads flags and files fresh, every time): the digest
   holds, each raw file is the one the index hashed, a derived episode reads only inside its source's window, no
   episode is held out under any task of the workspace (the episode, its session, ancestors, descendants,
-  siblings), train and eval share no session or origin, no episode anywhere in its derivation chain is flagged
+  siblings), train and eval share no session or origin, no generated episode scores (in an eval split or a
+  held-out session: ``generated_scoring``), no episode anywhere in its derivation chain is flagged
   invalid, test only or forced handoff, every captured origin passes the A02 integrity gate (or an exception covers
   it), every episode is the revision's task and workspace, and every train source has a mix weight.
 - A refusal at the point of change (adding an episode, building a revision) is also written to the meta store as
@@ -434,6 +435,59 @@ def _unit(seed: int, key: str) -> float:
     return int(hashlib.sha256(f"{seed}:{key}".encode()).hexdigest()[:8], 16) / 2**32
 
 
+def _session_generated(ds: Datasets, session_id: str) -> str | None:
+    """Why raw session ``session_id`` is generated data, or None: an episode the index lists in it has source
+    ``generated``, or a ``twin_generate`` derivation made it. Either marker is enough."""
+    for e in ds.captured().values():
+        if e.session_id == session_id and e.source == "generated":
+            return f"session {session_id} holds generated episode {e.id}"
+    for d in ds.meta.find(Derivation, output_id=session_id):
+        if d.operation in SESSION_OPERATIONS:
+            return f"session {session_id} was made by {d.operation} (derivation {d.id})"
+    return None
+
+
+def generated_reason(ds: Datasets, episode_id: str, seen: dict[str, str | None] | None = None) -> str | None:
+    """Why ``episode_id`` is generated data (``rplat twin generate``), or None. Every marker counts: the source of
+    the episode or of any episode it was derived from, and its raw session (``_session_generated``). This is the one
+    test every path that assigns or audits a split role uses (``generated_scoring``, ``lock_held_out``, ``revise``
+    and the split step through it). ``seen`` caches the session answer across calls. A missing episode is a
+    KeyError."""
+    chain = chain_of(ds, episode_id)
+    for e in chain:
+        if e.source == "generated":
+            return f"episode {e.id} has source generated" + ("" if e.id == episode_id else f" (the source of {episode_id})")
+    sid = chain[-1].session_id
+    cache = seen if seen is not None else {}
+    if sid not in cache:
+        cache[sid] = _session_generated(ds, sid)
+    return cache[sid]
+
+
+def generated_scoring(ds: Datasets, rev: DatasetRevision, sessions: Mapping[str, str] | None = None) -> list[str]:
+    """Every episode of ``rev`` that is generated data and would score: in a split with role ``eval``, or in a
+    held-out session of the workspace. Generated data trains, never scores, so each one is a reason to refuse."""
+    scoring = set(rev.episodes_in("eval"))
+    try:
+        held = held_out_sessions(ds, rev.workspace_id)
+    except KeyError:
+        held = set()  # a held-out episode in no store is named by ``_held_out_leaks``
+    seen: dict[str, str | None] = {}
+    out = []
+    for eid in rev.episode_ids:
+        try:
+            sid = sessions[eid] if sessions and eid in sessions else ds.episode(eid).session_id
+            where = ("is in the eval split" if eid in scoring else
+                     f"is in held-out session {sid}" if sid in held else None)
+            why = generated_reason(ds, eid, seen) if where else None
+        except (KeyError, ValueError):
+            continue  # an episode that cannot be traced is named by the revision's own checks
+        if why:
+            out.append(f"episode {eid} {where}, but it is generated data ({why}): generated data trains, never "
+                       "scores")
+    return out
+
+
 def lock_held_out(ds: Datasets, *, workspace_id: str, task_id: str, member_id: str,
                   episode_ids: Iterable[str] = (), fraction: float = 0.0, seed: int = 0,
                   candidates: Iterable[str] = ()) -> HeldOutSet | None:
@@ -441,21 +495,22 @@ def lock_held_out(ds: Datasets, *, workspace_id: str, task_id: str, member_id: s
     captured episode of the sessions of the named ``episode_ids`` and of the ``candidates`` sessions a seeded hash
     puts under ``fraction``, plus every episode of the earlier sets of this task. With nothing new it returns the
     latest set unchanged, or None when nothing was ever locked. Generated data is never held out (it never
-    scores): a named generated episode is refused, and a session holding one is never drawn."""
+    scores, ``generated_reason``): a named generated episode is refused, and a session holding one is never
+    drawn."""
     if not 0.0 <= fraction <= 1.0:
         raise ValueError("fraction is between 0 and 1")
     prior = held_out_sets(ds, workspace_id, task_id)
     have = {ds.episode(e).session_id for h in prior for e in h.episode_ids} | held_out_sessions(ds, workspace_id)
-    generated = {e.session_id for e in ds.captured().values() if e.source == "generated"}
+    seen: dict[str, str | None] = {}
     new: set[str] = set()
     for e in episode_ids:
-        root = ds.episode(root_of(ds, e))
-        if root.source == "generated" or root.session_id in generated:
-            raise ValueError(f"episode {e} is generated data, which never scores: it is not held out")
-        new.add(root.session_id)
+        why = generated_reason(ds, e, seen)
+        if why:
+            raise ValueError(f"episode {e} is generated data, which never scores ({why}): it is not held out")
+        new.add(ds.episode(root_of(ds, e)).session_id)
     for e in candidates:
         sid = ds.episode(root_of(ds, e)).session_id
-        if sid not in have and sid not in generated and _unit(seed, sid) < fraction:
+        if sid not in have and _unit(seed, sid) < fraction and not generated_reason(ds, e, seen):
             new.add(sid)
     new -= have
     if not new:
@@ -520,6 +575,7 @@ def check_revision(ds: Datasets, rev: DatasetRevision, derivation: Derivation | 
         if sid in gone:
             reasons.append(f"episode {eid}: {_deleting_reason(sid)}")
     reasons.extend(_held_out_leaks(ds, rev, sessions))
+    reasons.extend(generated_scoring(ds, rev, sessions))
     reasons.extend(_separation(ds, rev, sessions))
     if rev.mix:
         for eid in train_episode_ids(rev):
@@ -739,8 +795,9 @@ def make_derivation(*, workspace_id: str, operation: str, params: Mapping[str, A
 def add_episodes(ds: Datasets, rev: DatasetRevision, episode_ids: Sequence[str], *, split: str = "train",
                  role: str = "train") -> DatasetRevision:
     """A new revision that is ``rev`` plus ``episode_ids``. Refused (and logged) when the result would train on a
-    held-out session, hold a flagged episode, mix tasks, fail the gate, or put an eval episode, a trim of one, or
-    anything from an eval session into train. A held-out episode may join an eval split: that is what it is for.
+    held-out session, hold a flagged episode, mix tasks, fail the gate, put a generated episode in an eval split
+    (``check_revision``: generated data never scores), or put an eval episode, a trim of one, or anything from an
+    eval session into train. A held-out episode may join an eval split: that is what it is for.
     An episode never moves between splits: a revision that already has it in another split refuses. Adding a split
     to a revision that had none first gives its episodes the ``train`` split they trained in implicitly, so the
     parent's training episodes still train. ``rev`` itself is never touched."""

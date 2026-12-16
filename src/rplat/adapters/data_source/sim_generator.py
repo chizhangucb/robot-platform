@@ -126,11 +126,15 @@ class Rolled:
     end: dict = field(default_factory=dict)
 
 
+#: how every generated episode's provenance starts (``provenance``): a stated marker that the episode was generated
+GENERATED_PROVENANCE = "sim:twin:"
+
+
 def provenance(twin_id: str, scene_digest: str, settings_digest: str) -> str:
     """The rights provenance of a generated episode: sim, the twin, the scene and the generator settings."""
     if not isinstance(twin_id, str) or not twin_id.strip():
         raise SimGenError(f"twin_id must be a non-blank id, got {twin_id!r}")
-    return f"sim:twin:{twin_id.strip()}:scene:{_digest(scene_digest, 'scene_digest')}:generator:{_digest(settings_digest, 'settings_digest')}"
+    return f"{GENERATED_PROVENANCE}{twin_id.strip()}:scene:{_digest(scene_digest, 'scene_digest')}:generator:{_digest(settings_digest, 'settings_digest')}"
 
 
 # Cameras and visual values do not move the arm or the ball. Every other scene value is written and read

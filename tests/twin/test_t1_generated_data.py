@@ -245,7 +245,7 @@ def test_an_exported_generated_set_is_never_imported_as_real(rig, tmp_path):  # 
     info = json.loads((out / "meta" / "info.json").read_text())
     del info["source"]
     (out / "meta" / "info.json").write_text(json.dumps(info))
-    with pytest.raises(ImportRefused, match="rplat_export.json says its episodes are generated, not 'real'"):
+    with pytest.raises(ImportRefused, match="rplat_export.json episode_source says 'generated'"):
         LeRobotImport(out, source="real", units="radians")
     (out / "rplat_export.json").write_text("{not json")
     with pytest.raises(ImportRefused, match="rplat_export.json cannot be read"):

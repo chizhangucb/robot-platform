@@ -37,6 +37,7 @@ from rplat.data.revision import (
     RevisionRefused,
     canonical,
     check_revision,
+    generated_reason,
     held_out_ids,
     held_out_sets,
     held_out_sessions,
@@ -50,7 +51,7 @@ from rplat.data.revision import (
 from rplat.schema import DatasetRevision, Episode, HeldOutSet, NormStats, Split, new_id
 
 #: parameters the runner supplies to steps; a recipe cannot set them
-INJECTED = frozenset({"sessions", "exceptions", "roots", "held_out", "held_sessions", "train"})
+INJECTED = frozenset({"sessions", "exceptions", "roots", "held_out", "held_sessions", "generated_sessions", "train"})
 RECIPE_KEYS = frozenset({"name", "task", "task_version", "sessions", "held_out", "steps"})
 
 
@@ -231,6 +232,8 @@ def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None
     held_sess = held_out_sessions(ds, ws)  # the whole session of a held-out episode is held out
 
     pool, held = [], []
+    seen_generated: dict[str, str | None] = {}
+    generated = {e.session_id for e in episodes if generated_reason(ds, e.id, seen_generated)}
     for e in episodes:
         bad = [f for f in REFUSED_FLAGS if f in e.validity_flags]
         why = ds.gate_problem(e)
@@ -240,12 +243,17 @@ def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None
             dropped[e.id] = f"failed the integrity gate: {why}"
         elif e.task_id is not None and e.task_id != recipe.task:
             dropped[e.id] = f"for task {e.task_id}, the recipe is for {recipe.task}"  # held out or not: never here
-        elif e.session_id in held_sess and e.source == "generated":
+        elif e.session_id in held_sess and e.session_id in generated:
             dropped[e.id] = "generated, in a held-out session: generated data never scores, and held out never trains"
         elif e.session_id in held_sess:
             held.append(e)  # scored only: goes to the eval split
         else:
             pool.append(e)
+    fraction = float(ho.get("fraction", 0.0)) if "id" not in ho else 0.0
+    if fraction > 0.0 and pool and not held and {e.session_id for e in pool} <= generated:
+        raise RevisionRefused([f"held_out fraction {fraction:g} was asked, but every session this recipe could hold "
+                               "out is generated data, which never scores: nothing would be held out, so the "
+                               "revision would have no held-out episode to score. Add captured sessions"])
     if not pool:
         raise RevisionRefused(["no episode left to build a revision from"
                                + ("; " + "; ".join(f"{k}: {v}" for k, v in list(dropped.items())[:3]) if dropped else "")])
@@ -291,6 +299,7 @@ def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None
         if step.name == "split":
             ctx["held_out"] = sorted(held_ids)
             ctx["held_sessions"] = sorted({e.session_id for e in held})  # this recipe's, which go to eval
+            ctx["generated_sessions"] = sorted(generated)  # ``generated_reason``: these train whole, never score
         out = impl.run(cur, {**step.params, **ctx})
         by_id = {e.id: e for e in cur}
         unknown = [k for k in out.kept if k not in by_id]
