@@ -56,6 +56,7 @@ def _accept(ctx, station, config, policy, suite, workspace, as_json) -> None:
     from rplat.eval.acceptance import AcceptanceRefused, ReportNotWritten, build_report, write_report
     from rplat.platform import Platform
     from rplat.schema import Event
+    from rplat.schema.ids import is_id
     from rplat.station.discovery import require_allowed
     from rplat.station.snapshot import LOCAL_WORKSPACE_ID
 
@@ -68,6 +69,8 @@ def _accept(ctx, station, config, policy, suite, workspace, as_json) -> None:
         problems = suite.problems()
         if problems:
             raise ValueError("the regression suite does not check: " + "; ".join(problems))
+        if workspace is not None and not is_id(workspace, "ws"):
+            raise ValueError(f"{workspace!r} is not a workspace id")
         cfg = Config.load(create_home=False)
         require_allowed("robot", wiring.robot, cfg.allow_fakes)
         platform = Platform(Config.load())
@@ -75,7 +78,7 @@ def _accept(ctx, station, config, policy, suite, workspace, as_json) -> None:
         typer.echo(f"refused: {e}", err=True)
         raise typer.Exit(2) from None
     say = (lambda m: None) if js else (lambda m: typer.echo(m, err=True))
-    ws = workspace or LOCAL_WORKSPACE_ID
+    ws = LOCAL_WORKSPACE_ID if workspace is None else workspace
     rep = None
     try:
         rep = build_report(platform, station=station, workspace_id=ws, wiring=wiring, suite=suite,
@@ -89,9 +92,13 @@ def _accept(ctx, station, config, policy, suite, workspace, as_json) -> None:
         typer.echo(str(e), err=True)
         raise typer.Exit(4) from None
     except KeyboardInterrupt as e:
-        rid = getattr(rep, "report_id", None) if rep is not None else None
+        rep = rep if rep is not None else getattr(e, "acceptance_report", None)
+        rid = rep.report_id if rep is not None else None
         if rid is not None and platform.meta.try_get(Event, rid) is not None:
             told = f"report {rid} is recorded as not written (no document)"
+        elif rep is not None and rep.regression_event_id is not None:
+            told = (f"no report was recorded; the regression suite's verdict is recorded as "
+                    f"{rep.regression_event_id}")
         else:
             told = "no report was recorded (trials the suite already ran stay recorded, with no verdict)"
         typer.echo(f"interrupted: {type(e).__name__}; {told}", err=True)

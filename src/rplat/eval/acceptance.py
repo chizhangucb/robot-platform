@@ -356,7 +356,23 @@ def build_report(platform: Any, *, station: str, workspace_id: str, wiring: Any,
                  progress: Any = None) -> AcceptanceReport:
     """Gather the report for ``station`` (a name): run the checks in order, running the regression suite on the
     station's default checkpoint. Not recorded: ``write_report`` records it. ``AcceptanceRefused`` before anything
-    runs when the suite does not check."""
+    runs when the workspace or the suite does not check. An interrupt carries the report gathered so far as its
+    ``acceptance_report`` attribute, so the caller can say what was recorded (the suite's verdict, say)."""
+    box: list[AcceptanceReport] = []
+    try:
+        return _gather(platform, box, station=station, workspace_id=workspace_id, wiring=wiring, suite=suite,
+                       allow_fakes=allow_fakes, progress=progress)
+    except BaseException as e:
+        if not isinstance(e, AcceptanceRefused):
+            try:
+                e.acceptance_report = box[0] if box else None  # type: ignore[attr-defined]
+            except AttributeError:  # an exception type that takes no attributes: nothing to carry
+                pass
+        raise
+
+
+def _gather(platform: Any, box: list, *, station: str, workspace_id: str, wiring: Any, suite: Any, allow_fakes: bool,
+            progress: Any) -> AcceptanceReport:
     from rplat.eval.regression import RegressionRefused, check_recorded, run_suite
     from rplat.improve.checkpoint import CheckpointRefused
     from rplat.improve.promote import PromotionRefused, history, reconcile, verify_for_station
@@ -364,12 +380,17 @@ def build_report(platform: Any, *, station: str, workspace_id: str, wiring: Any,
     from rplat.schema import Checkpoint, Comparison, DatasetRevision
     from rplat.station import snapshot as snap
 
+    from rplat.schema.ids import is_id
+
+    if not is_id(workspace_id, "ws"):
+        raise AcceptanceRefused(f"{workspace_id!r} is not a workspace id")
     say = progress or (lambda m: None)
     problems = suite.problems()
     if problems:
         raise AcceptanceRefused("the regression suite does not check: " + "; ".join(problems))
     meta = platform.meta
     rep = AcceptanceReport(station=station, workspace_id=workspace_id, created_at=_now())
+    box.append(rep)
     numbers: list[Any] = []
 
     def done(name: str, ok: bool, detail: str) -> bool:
@@ -479,54 +500,59 @@ def report_dir(home: str | Path, station_id: str) -> Path:
     return Path(home) / "reports" / "acceptance" / station_id
 
 
+PENDING = "not finished: the documents were being put in place when this was recorded"
+
+
 def write_report(platform: Any, rep: AcceptanceReport) -> AcceptanceReport:
-    """Record ``rep`` (an ``acceptance_report`` event), then put its document in place. A station that cannot be named
-    has no id to file under: refused (``AcceptanceRefused``), nothing recorded. ``ReportNotWritten`` when the event
-    landed but the files could not be renamed into place (the event then says ``written`` false)."""
+    """Record ``rep`` (an ``acceptance_report`` event) and put its documents in place, in three steps: the event is
+    stored saying ``written`` false (pending), both documents are written and renamed into place, then the event is
+    marked written. A failure or an interrupt between them takes the documents away and leaves the event saying not
+    written (a kill leaves the pending record), so ``read_report`` refuses it by name. A station that cannot be named
+    has no id to file under: refused (``AcceptanceRefused``), nothing recorded. ``ReportNotWritten`` for an
+    ``OSError`` on the way (disk full, no rights): the report then says not written, here and in the store."""
     from rplat.schema import Event, new_id
 
     if rep.station_id is None:
         raise AcceptanceRefused(f"no report: {'; '.join(rep.reasons) or 'the station is not known'}")
     rep.report_id = rep.report_id or new_id("ev")
     folder = report_dir(platform.home, rep.station_id)
-    folder.mkdir(parents=True, exist_ok=True)
     md, js = folder / f"{rep.report_id}.md", folder / f"{rep.report_id}.json"
     tmp = {md: folder / f".{md.name}.{os.getpid()}.tmp", js: folder / f".{js.name}.{os.getpid()}.tmp"}
+    rep.written = True  # what the documents say of themselves; the record says it only once they are in place
+    body_md = rep.render().encode("utf-8")
+    rep.files = {"md": {"path": str(md), "sha256": hashlib.sha256(body_md).hexdigest()}}
+    body_js = json.dumps({k: v for k, v in rep.to_dict().items() if k != "files"}, indent=2, sort_keys=True,
+                         allow_nan=False).encode("utf-8")
+    rep.files["json"] = {"path": str(js), "sha256": hashlib.sha256(body_js).hexdigest()}
+    data = {k: v for k, v in rep.to_dict().items() if k != "report_id"}
+    rep.written = False
+    platform.meta.put(Event(id=rep.report_id, workspace_id=rep.workspace_id, station_id=rep.station_id, type=EVENT,
+                            severity="warn", data={**data, "written": False, "write_error": PENDING}))
     try:
-        rep.written = True
-        body_md = rep.render().encode("utf-8")
-        rep.files = {"md": {"path": str(md), "sha256": hashlib.sha256(body_md).hexdigest()}}
-        body_js = json.dumps({k: v for k, v in rep.to_dict().items() if k != "files"}, indent=2, sort_keys=True,
-                             allow_nan=False).encode("utf-8")
-        rep.files["json"] = {"path": str(js), "sha256": hashlib.sha256(body_js).hexdigest()}
+        folder.mkdir(parents=True, exist_ok=True)
         for dst, body in ((md, body_md), (js, body_js)):
             with open(tmp[dst], "wb") as f:
                 f.write(body)
                 f.flush()
                 os.fsync(f.fileno())
-        data = {k: v for k, v in rep.to_dict().items() if k not in ("report_id",)}
-        ev = Event(id=rep.report_id, workspace_id=rep.workspace_id, station_id=rep.station_id, type=EVENT,
-                   severity="info" if rep.accepted else "warn", data=data)
-        platform.meta.put(ev)  # recorded first: the document is never visible before its record
-        try:
-            os.replace(tmp[js], js)
-            os.replace(tmp[md], md)
-        except BaseException as e:  # a failed rename or an interrupt: neither file stays, the record says so
-            for p in (md, js):
-                p.unlink(missing_ok=True)
-            rep.written = False
-            why = f"{type(e).__name__}: {' '.join(str(e).split())}".rstrip(": ")
-            try:
-                platform.meta.update(Event, ev.id, severity="warn",
-                                     data={**data, "written": False, "write_error": why})
-            except Exception:  # noqa: BLE001 (read_report still refuses: the files are gone)
-                pass
-            if isinstance(e, OSError):
-                raise ReportNotWritten(rep, why) from None
-            raise
-    finally:
-        for p in tmp.values():
+        os.replace(tmp[js], js)
+        os.replace(tmp[md], md)
+        platform.meta.update(Event, rep.report_id, severity="info" if rep.accepted else "warn",
+                             data={**data, "written": True})
+        rep.written = True
+    except BaseException as e:  # a failed write, rename or mark, or an interrupt: no document stays
+        for p in (md, js, *tmp.values()):
             p.unlink(missing_ok=True)
+        rep.written = False
+        why = f"{type(e).__name__}: {' '.join(str(e).split())}".rstrip(": ")
+        try:
+            platform.meta.update(Event, rep.report_id, severity="warn",
+                                 data={**data, "written": False, "write_error": why})
+        except BaseException:  # noqa: BLE001 (the pending record already says not written)
+            pass
+        if isinstance(e, OSError):
+            raise ReportNotWritten(rep, why) from None
+        raise
     return rep
 
 

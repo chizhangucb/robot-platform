@@ -208,18 +208,28 @@ def test_a_document_that_cannot_be_put_in_place_is_never_visible_and_is_recorded
         acc.read_report(p, rep.report_id)
 
 
-def test_the_command_says_when_the_document_was_not_written(home, monkeypatch):
-    real = os.replace
+@pytest.mark.parametrize("at", ["write", "rename"])
+def test_the_command_says_when_the_document_was_not_written(home, monkeypatch, at):
+    real_replace, real_open = os.replace, open
 
     def replace(a, b):
-        if "acceptance" in str(b):
+        if at == "rename" and "acceptance" in str(b):
             raise OSError(28, "No space left on device")
-        return real(a, b)
+        return real_replace(a, b)
+
+    def open_(f, *a, **k):
+        if at == "write" and "acceptance" in str(f):
+            raise OSError(28, "No space left on device")
+        return real_open(f, *a, **k)
 
     monkeypatch.setattr(acc.os, "replace", replace)
+    monkeypatch.setattr(acc, "open", open_, raising=False)
     r = cli("accept", "--station", "sim6", "--min-success", "0.01", "--cases", "1", "--episode-s", "6", home=home)
-    assert r.exit_code == 4 and "was not written" in r.output, r.output
+    assert r.exit_code == 4 and "was not written" in r.output and "No space left" in r.output, r.output
+    assert "Traceback" not in r.output
     assert [f for f in (home / "reports").rglob("*") if f.is_file()] == []
+    (ev,) = [e for e in Platform.ephemeral(home).meta.find(Event) if e.type == acc.EVENT]
+    assert ev.data["written"] is False and "No space left" in ev.data["write_error"]
 
 
 def test_an_interrupt_while_the_document_is_put_in_place_leaves_no_file(home, monkeypatch):
@@ -420,3 +430,92 @@ def test_an_interrupt_after_the_report_is_recorded_says_so(home, monkeypatch):
     ev = [e for e in Platform.ephemeral(home).meta.find(Event) if e.type == acc.EVENT]
     assert r.exit_code == 130 and len(ev) == 1 and ev[0].data["written"] is False
     assert f"{ev[0].id} is recorded as not written" in r.output and "no report was recorded" not in r.output, r.output
+
+
+# ---------------------------------------------------------------- found in review round 1 (each failed on 921177d)
+
+
+class _Killed(BaseException):
+    """Stands in for a kill: nothing after it is allowed to reach the store."""
+
+
+def _kill_after_the_event_is_stored(p, monkeypatch):
+    real_put = p.meta.put
+
+    def put(rec):
+        out = real_put(rec)
+        if isinstance(rec, Event) and rec.type == acc.EVENT:
+            monkeypatch.setattr(p.meta, "put", lambda *a, **k: pytest.fail("a write after the kill"))
+            monkeypatch.setattr(p.meta, "update", lambda *a, **k: pytest.fail("a write after the kill"))
+            raise _Killed
+        return out
+
+    monkeypatch.setattr(p.meta, "put", put)
+
+
+def test_a_kill_right_after_the_event_is_stored_leaves_it_saying_not_written(home, monkeypatch):
+    p, rep = _small(home)
+    _kill_after_the_event_is_stored(p, monkeypatch)
+    with pytest.raises(_Killed):
+        acc.write_report(p, rep)
+    ev = Platform.ephemeral(home).meta.get(Event, rep.report_id)
+    assert ev.data["written"] is False, ev.data
+    assert [f for f in (home / "reports").rglob("*") if f.is_file()] == []  # no document, no temp file
+    with pytest.raises(ValueError, match="was not written"):
+        acc.read_report(Platform.ephemeral(home), rep.report_id)
+
+
+def test_a_disk_full_store_after_a_failed_rename_still_says_not_written(home, monkeypatch):
+    p, rep = _small(home)
+
+    def full(*a, **k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(acc.os, "replace", full)
+    monkeypatch.setattr(p.meta, "update", full)
+    with pytest.raises(acc.ReportNotWritten) as e:
+        acc.write_report(p, rep)
+    assert e.value.report.written is False
+    assert Platform.ephemeral(home).meta.get(Event, rep.report_id).data["written"] is False
+    assert list(acc.report_dir(home, rep.station_id).iterdir()) == []
+
+
+def test_marking_written_that_fails_takes_the_documents_away(home, monkeypatch):
+    p, rep = _small(home)
+
+    def full(*a, **k):
+        raise OSError(28, "database or disk is full")
+
+    monkeypatch.setattr(p.meta, "update", full)
+    with pytest.raises(acc.ReportNotWritten, match="disk is full"):
+        acc.write_report(p, rep)
+    assert Platform.ephemeral(home).meta.get(Event, rep.report_id).data["written"] is False
+    assert list(acc.report_dir(home, rep.station_id).iterdir()) == []
+
+
+def test_a_written_report_reads_back_as_written(home):
+    p, rep = _small(home)
+    acc.write_report(p, rep)
+    ev, body = acc.read_report(Platform.ephemeral(home), rep.report_id)
+    assert ev.data["written"] is True and "write_error" not in ev.data and body.startswith(b"# Acceptance report")
+
+
+def test_an_interrupt_after_the_suite_verdict_is_recorded_says_the_verdict_is_recorded(home, monkeypatch):
+    def boom(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(acc, "trace", boom)
+    r = cli("accept", "--station", "sim6", "--min-success", "0.01", "--cases", "1", "--episode-s", "6", home=home)
+    (ev,) = [e for e in Platform.ephemeral(home).meta.find(Event) if e.type == "regression_suite"]
+    assert r.exit_code == 130 and f"the regression suite's verdict is recorded as {ev.id}" in r.output, r.output
+    assert "no verdict" not in r.output
+
+
+@pytest.mark.parametrize("ws", ["../../x", "ws_short", "sta_000000000000000a", ""])
+def test_a_workspace_that_is_not_a_workspace_id_is_refused(home, ws):
+    r = cli("accept", "--station", "sim6", "--min-success", "0.5", "--workspace", ws, home=home)
+    assert r.exit_code == 2 and "not a workspace id" in r.output and "Traceback" not in r.output, r.output
+    assert Platform.ephemeral(home).meta.find(TrialPlan) == []
+    with pytest.raises(acc.AcceptanceRefused, match="not a workspace id"):
+        acc.build_report(Platform.ephemeral(home), station="sim6", workspace_id=ws, wiring=None, suite=SUITE,
+                         allow_fakes=True)
