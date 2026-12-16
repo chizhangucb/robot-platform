@@ -237,15 +237,23 @@ def test_the_fresh_runner_retry_job_names_every_shard_and_ci_accepts_it_only_aft
     jobs = _workflow()["jobs"]
     retry = jobs["timing-retry"]
     assert retry["needs"] == ["test"] and retry["if"] == "${{ always() && needs.test.result == 'failure' }}"
+    attempts = retry["strategy"]["matrix"]["attempt"]
+    assert attempts == [1, 2] and retry["strategy"]["fail-fast"] is False
     shards = [e["shard"] for e in jobs["test"]["strategy"]["matrix"]["include"]]
     run = next(s["run"] for s in retry["steps"] if s.get("name", "").startswith("Rerun the failed timing tests"))
-    assert run.split() == ["uv", "run", "python", "tests/fresh_retry.py", "results", *shards]
-    gate = jobs["ci"]["steps"][0]["run"]
+    assert run.split() == ["uv", "run", "python", "tests/fresh_retry.py", "run", "results", *shards]
+    up = retry["steps"][-1]["with"]
+    assert up["name"] == "timing-retry-${{ matrix.attempt }}" and up["path"].splitlines()[0] == "verdict.json"
+    steps = jobs["ci"]["steps"]
+    gate = next(s["run"] for s in steps if s.get("name", "").startswith("Lint, every shard"))
     assert 'test "${{ needs.test.result }}" = success || {' in gate
-    assert ('test "${{ needs.test.result }}" = failure && test "${{ needs.timing-retry.result }}" = success; }'
-            in gate)
+    assert (f'test "${{{{ needs.test.result }}}}" = failure && python3 tests/fresh_retry.py judge results '
+            f'{len(attempts)}; }}' in gate)
+    # the verdicts are on disk before the gate reads them
+    names = [s.get("uses") or s.get("name") for s in steps]
+    assert names.index("actions/download-artifact@v4") < names.index(next(n for n in names if n.startswith("Lint")))
     # the retry's own report is not a shard: the count check reads junit-*/junit-*.xml only
-    assert not any(s.get("with", {}).get("name", "").startswith("junit-") for s in retry["steps"])
+    assert not up["name"].startswith("junit-")
 
 
 # ---- timing tests split by how long they take (CHI-1003) ----
@@ -258,6 +266,32 @@ def test_pack_is_a_partition_the_same_every_time():
     assert a == ci_shards.pack(list(reversed(ids)), 3, d) and set(a) == set(ids)
     assert all(1 <= k <= 3 for k in a.values())
     assert len({a[ids[0]], a[ids[1]], a[ids[2]]}) == 3  # the three longest never share a shard
+
+
+def test_pinned_tests_all_go_to_the_first_shard_and_the_rest_fill_around_them():
+    ids = [f"tests/x/test_m.py::test_{i}" for i in range(30)]
+    d = {i: 10.0 for i in ids}
+    pinned = set(ids[:4])
+    a = ci_shards.pack(ids, 3, d, pinned)
+    assert {a[i] for i in pinned} == {1}
+    load = [sum(d[i] for i in ids if a[i] == k) for k in (1, 2, 3)]
+    assert load == [100.0, 100.0, 100.0]
+    assert ci_shards.pack(ids, 3, d, pinned | {"tests/x/test_m.py::not_collected"}) == a
+
+
+def test_every_loop_and_stop_budget_test_lands_in_timing_1():
+    """One runner's class decides every budget test (CHI-1021): collected for real, with the real marks."""
+    mods = ["tests/station/test_agent_perf.py", "tests/rescue/test_takeover_perf.py", "tests/rescue/test_monitor_perf.py",
+            "tests/station/test_collect_perf.py", "tests/station/test_station_jitter_perf.py", "tests/store/test_quota.py"]
+    got = {}
+    for k in (1, 2, 3):
+        r = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "-m",
+                            "timing", "--shard", f"{k}/3", *mods], cwd=TESTS.parent, capture_output=True, text=True,
+                           timeout=300)
+        got[k] = [ln for ln in r.stdout.splitlines() if "::" in ln]
+    budget = [n for k in got for n in got[k] if "quota" not in n]
+    assert len(budget) == 6 and set(budget) <= set(got[1]), got
+    assert sum(len(v) for v in got.values()) == len(set().union(*map(set, got.values())))
 
 
 def test_the_split_of_the_real_durations_is_balanced():

@@ -10,7 +10,9 @@ runs alone, which costs a little time and never a flaky timing.
 Timing tests are split by test, not by module, and by how long each takes (CHI-1003): three tests take 230 to
 400 s each, so a module hash put two of them in one shard. ``timing_durations.json`` holds every timing test that
 took a second or more on CI; any other test counts ``DEFAULT_S``. The longest goes first, each into the shard with
-the least so far (ties to the lowest shard, then by node id), so every job computes the same split. Refresh the
+the least so far (ties to the lowest shard, then by node id), so every job computes the same split. The loop and
+stop budget tests (``perf_retry.MARKS``) all go in timing-1 first: a slow runner fails them, and one runner's class
+should decide them, not the slowest of three (CHI-1021). Refresh the
 file from a CI run's timing junit files with ``python tests/ci_shards.py durations junit-timing-*.xml``.
 """
 
@@ -23,6 +25,7 @@ import sys
 import zlib
 from pathlib import Path
 
+import perf_retry
 import pytest
 
 TESTS = Path(__file__).resolve().parent
@@ -82,11 +85,15 @@ def load_durations(path: Path = DURATIONS) -> dict[str, float]:
     return {k: float(v) for k, v in data.items()}
 
 
-def pack(nodeids: list[str], n: int, durations: dict[str, float]) -> dict[str, int]:
-    """1-based shard per node id: longest first, each into the shard with the least time so far."""
+def pack(nodeids: list[str], n: int, durations: dict[str, float], pinned: set[str] = frozenset()) -> dict[str, int]:
+    """1-based shard per node id: ``pinned`` all in shard 1, then the rest longest first, each into the shard with
+    the least time so far."""
     load = [0.0] * n
     out: dict[str, int] = {}
-    for nid in sorted(set(nodeids), key=lambda x: (-durations.get(x, DEFAULT_S), x)):
+    for nid in sorted(set(nodeids) & set(pinned)):
+        load[0] += durations.get(nid, DEFAULT_S)
+        out[nid] = 1
+    for nid in sorted(set(nodeids) - set(pinned), key=lambda x: (-durations.get(x, DEFAULT_S), x)):
         k = min(range(n), key=lambda i: (load[i], i))
         load[k] += durations.get(nid, DEFAULT_S)
         out[nid] = k + 1
@@ -117,7 +124,10 @@ def pytest_collection_modifyitems(config, items):
     if shard is None:
         return
     k, n = shard
-    packed = pack([i.nodeid for i in items if cache[Path(i.fspath)]], n, load_durations())
+    timing = [i for i in items if cache[Path(i.fspath)]]
+    # the loop and stop budget tests all in one shard: one runner's speed decides them, not the slowest of three
+    budget = {i.nodeid for i in timing if any(i.get_closest_marker(m) is not None for m in perf_retry.MARKS)}
+    packed = pack([i.nodeid for i in timing], n, load_durations(), budget)
     keep, drop = [], []
     for item in items:
         mine = packed[item.nodeid] if cache[Path(item.fspath)] else shard_of(Path(item.fspath), n)

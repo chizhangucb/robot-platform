@@ -14,11 +14,12 @@ permissions:
 #   Each first prints the runner's CPU and a calibration (tests/timing_calibration.py) that every loop lateness
 #   test reports against, and last the loop lateness lines it logged.
 # - rest-1, rest-2: everything else, split by module and run with pytest-xdist.
-# timing-retry runs only when a shard failed: on a fresh runner it reruns, once, the loop and stop budget tests a
-# timing shard failed (tests/fresh_retry.py says exactly what it may rescue; anything else stays failed).
+# timing-retry runs only when a shard failed: two attempts at once, each on a fresh runner, rerun once the loop and
+# stop budget tests a timing shard failed (tests/fresh_retry.py says exactly what it may rescue; anything else
+# stays failed).
 # `ci` is the one check to require: it fails unless lint passed, every shard passed (or failed only those tests
-# and the fresh-runner retry passed them), and the shards together ran exactly the tests that
-# `pytest --collect-only` finds.
+# and the retry rescued them: one attempt passed, none failed on a runner that did not calibrate slow), and the
+# shards together ran exactly the tests that `pytest --collect-only` finds.
 
 jobs:
   lint:
@@ -108,14 +109,19 @@ jobs:
             calibration-${{ matrix.shard }}.json
             perf-${{ matrix.shard }}.log
 
-  # A shard that failed only loop or stop budget tests gets them rerun once here, on another runner (CHI-1021): a
-  # slow runner fails the same way twice, so the in-process retry cannot tell a slow runner from a slow loop.
+  # A shard that failed only loop or stop budget tests gets them rerun once here, on other runners (CHI-1021): a
+  # slow runner fails the same way twice, so the in-process retry cannot tell a slow runner from a slow loop. Two
+  # attempts, because about half the runners are the slow class; `ci` judges them together.
   timing-retry:
-    name: timing retry (fresh runner)
+    name: timing retry (fresh runner ${{ matrix.attempt }})
     needs: [test]
     if: ${{ always() && needs.test.result == 'failure' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        attempt: [1, 2]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -134,15 +140,16 @@ jobs:
           echo "RPLAT_TIMING_CALIBRATION=$PWD/calibration-retry.json" >> "$GITHUB_ENV"
           echo "RPLAT_PERF_LOG=$PWD/perf-retry.log" >> "$GITHUB_ENV"
       - name: Rerun the failed timing tests once, on this runner
-        run: uv run python tests/fresh_retry.py results timing-1 timing-2 timing-3 rest-1 rest-2
+        run: uv run python tests/fresh_retry.py run results timing-1 timing-2 timing-3 rest-1 rest-2
       - name: Loop lateness against this runner's calibration
         if: ${{ !cancelled() }}
         run: cat perf-retry.log 2>/dev/null || echo "no loop lateness test ran here"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: timing-retry
+          name: timing-retry-${{ matrix.attempt }}
           path: |
+            verdict.json
             junit-fresh-retry.xml
             calibration-retry.json
             perf-retry.log
@@ -196,17 +203,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: results
       - name: Lint, every shard (or the fresh-runner retry of its timing failures) and the Postgres job passed
         run: |
           echo "lint=${{ needs.lint.result }} test=${{ needs.test.result }}" \
             "timing-retry=${{ needs.timing-retry.result }} postgres=${{ needs.postgres.result }}"
           test "${{ needs.lint.result }}" = success
           test "${{ needs.test.result }}" = success || {
-            test "${{ needs.test.result }}" = failure && test "${{ needs.timing-retry.result }}" = success; }
+            test "${{ needs.test.result }}" = failure && python3 tests/fresh_retry.py judge results 2; }
           test "${{ needs.postgres.result }}" = success
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          path: results
       - name: Shards ran every collected test
         run: python3 tests/rules/shard_count.py results 5

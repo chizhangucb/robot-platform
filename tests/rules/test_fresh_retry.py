@@ -121,53 +121,126 @@ def test_the_retry_passes_only_when_each_test_passed_once(tmp_path, counts, want
     assert got is None if want is None else want in got
 
 
-def test_the_rerun_is_once_marked_only_and_never_retried_again(tmp_path, monkeypatch, capsys):
-    r = results(tmp_path, **{"timing-2": (1, [case(AGENT, "failed")])})
-    (r / "junit-timing-2" / "calibration-timing-2.json").write_text(json.dumps(
-        {"cpu_model": "Slow CPU", "cpus": 2, "py_ms": 60.0, "tick_ms": {"p50": 19.0, "p90": 22.0}}))
-    seen = {}
+NORMAL_CAL = {"cpu_model": "AMD EPYC 9V45 96-Core Processor", "cpus": 2, "py_ms": 6.9, "tick_ms": {"p50": 10.0}}
+SLOW_CAL = {"cpu_model": "AMD EPYC 7763 64-Core Processor", "cpus": 2, "py_ms": 13.8, "tick_ms": {"p50": 19.5}}
 
+
+def _pytest_reports(failures):
     def fake_run(cmd, cwd, env):
-        seen.update(cmd=cmd, cwd=cwd, env=env)
         junit = Path(next(a for a in cmd if a.startswith("--junitxml=")).split("=", 1)[1])
-        junit.write_text('<testsuites><testsuite tests="1" failures="0" errors="0" skipped="0"/></testsuites>')
-        return subprocess.CompletedProcess(cmd, 0)
+        n = len([a for a in cmd if "::" in a])
+        junit.write_text(f'<testsuites><testsuite tests="{n}" failures="{failures}" errors="0" skipped="0"/>'
+                         "</testsuites>")
+        fake_run.seen = dict(cmd=cmd, cwd=cwd, env=env)
+        return subprocess.CompletedProcess(cmd, 1 if failures else 0)
 
-    monkeypatch.setattr(fr.subprocess, "run", fake_run)
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("RPLAT_TIMING_CALIBRATION", raising=False)
-    assert fr.main(["fresh_retry.py", str(r), *SHARDS]) == 0
-    cmd = seen["cmd"]
+    return fake_run
+
+
+def _here(tmp_path, monkeypatch, cal):
+    if cal is None:
+        monkeypatch.delenv("RPLAT_TIMING_CALIBRATION", raising=False)
+        return
+    c = tmp_path / "calibration-here.json"
+    c.write_text(json.dumps(cal))
+    monkeypatch.setenv("RPLAT_TIMING_CALIBRATION", str(c))
+
+
+def test_the_rerun_is_once_marked_only_and_never_retried_again(tmp_path, monkeypatch, capsys):
+    r = results(tmp_path / "r", **{"timing-2": (1, [case(AGENT, "failed")])})
+    (r / "junit-timing-2" / "calibration-timing-2.json").write_text(json.dumps(SLOW_CAL))
+    fake = _pytest_reports(0)
+    monkeypatch.setattr(fr.subprocess, "run", fake)
+    _here(tmp_path, monkeypatch, NORMAL_CAL)
+    verdict = tmp_path / "verdict.json"
+    assert fr.run(r, SHARDS, verdict) == 0
+    cmd = fake.seen["cmd"]
     assert cmd[1:3] == ["-m", "pytest"] and cmd[-1] == AGENT and cmd.count(AGENT) == 1
     assert perf_retry.FRESH_OPTION in cmd and fr.FRESH_OPTION == perf_retry.FRESH_OPTION
     assert cmd[cmd.index("-m", 3) + 1] == "timing"
-    assert seen["env"][perf_retry.CHILD_ENV] == "1" and fr.CHILD_ENV == perf_retry.CHILD_ENV  # no in-process retry
-    assert seen["cwd"] == str(ROOT)
+    assert fake.seen["env"][perf_retry.CHILD_ENV] == "1" and fr.CHILD_ENV == perf_retry.CHILD_ENV  # no in-process retry
+    assert fake.seen["cwd"] == str(ROOT)
     out = capsys.readouterr().out
-    assert "timing-2 failed 1 on runner slow: Slow CPU" in out and "this runner: no calibration" in out
-    assert "fresh-runner retry passed" in out
+    assert "timing-2 failed 1 on runner slow: AMD EPYC 7763" in out and "this runner: runner normal: AMD EPYC 9V45" in out
+    v = json.loads(verdict.read_text())
+    assert v["outcome"] == "passed" and v["runner_class"] == "normal" and v["tests"] == [AGENT]
 
 
-def test_a_rerun_that_fails_again_fails(tmp_path, monkeypatch, capsys):
-    r = results(tmp_path, **{"timing-2": (1, [case(AGENT, "failed")])})
+@pytest.mark.parametrize("cal,cls", [(SLOW_CAL, "slow"), (NORMAL_CAL, "normal"), (None, "unknown"),
+                                     ({"tick_ms": {"p50": "x"}}, "unknown")])
+def test_a_rerun_that_fails_again_fails_and_names_its_runner(tmp_path, monkeypatch, capsys, cal, cls):
+    r = results(tmp_path / "r", **{"timing-2": (1, [case(AGENT, "failed")])})
+    monkeypatch.setattr(fr.subprocess, "run", _pytest_reports(1))
+    _here(tmp_path, monkeypatch, cal)
+    verdict = tmp_path / "verdict.json"
+    assert fr.run(r, SHARDS, verdict) == 1
+    assert f"fresh-runner retry failed on a {cls} runner: pytest exit 1" in capsys.readouterr().err
+    v = json.loads(verdict.read_text())
+    assert v["outcome"] == "failed" and v["runner_class"] == cls
 
-    def fake_run(cmd, cwd, env):
-        junit = Path(next(a for a in cmd if a.startswith("--junitxml=")).split("=", 1)[1])
-        junit.write_text('<testsuites><testsuite tests="1" failures="1" errors="0" skipped="0"/></testsuites>')
-        return subprocess.CompletedProcess(cmd, 1)
 
-    monkeypatch.setattr(fr.subprocess, "run", fake_run)
-    monkeypatch.chdir(tmp_path)
-    assert fr.main(["fresh_retry.py", str(r), *SHARDS]) == 1
-    assert "fresh-runner retry failed: pytest exit 1" in capsys.readouterr().err
-
-
-def test_a_refusal_runs_nothing(tmp_path, monkeypatch, capsys):
-    r = results(tmp_path, **{"rest-2": (1, [case(AGENT, "failed")])})
+def test_a_refusal_runs_nothing_and_says_so(tmp_path, monkeypatch, capsys):
+    r = results(tmp_path / "r", **{"rest-2": (1, [case(AGENT, "failed")])})
     monkeypatch.setattr(fr.subprocess, "run", lambda *a, **k: pytest.fail("ran pytest after a refusal"))
-    assert fr.main(["fresh_retry.py", str(r), *SHARDS]) == 1
+    verdict = tmp_path / "verdict.json"
+    assert fr.run(r, SHARDS, verdict) == 1
     assert "fresh-runner retry refused: rest-2: only timing shards are retried" in capsys.readouterr().err
+    assert json.loads(verdict.read_text())["outcome"] == "refused"
 
 
-def test_usage(capsys):
-    assert fr.main(["fresh_retry.py"]) == 2
+# ---- judging the attempts together (the ci job) ----
+
+
+def attempts(root, *verdicts):
+    for i, v in enumerate(verdicts, 1):
+        d = root / f"timing-retry-{i}"
+        d.mkdir(parents=True)
+        if v is not None:
+            (d / "verdict.json").write_text(v if isinstance(v, str) else json.dumps(v))
+    return root
+
+
+def V(outcome, cls, why="p99 over"):
+    return {"outcome": outcome, "runner_class": cls, "runner": f"runner {cls}: CPU", "tests": [AGENT], "why": why}
+
+
+@pytest.mark.parametrize("verdicts,want", [
+    ((V("passed", "normal"), V("passed", "normal")), "ok: passed attempt 1 on runner normal: CPU; attempt 2"),
+    ((V("passed", "normal"), V("failed", "slow")), "failed on a slow runner, not counted: attempt 2"),
+    ((V("failed", "slow"), V("passed", "normal")), "ok: passed attempt 2"),
+    ((V("passed", "slow"), V("failed", "slow")), "ok: passed attempt 1 on runner slow"),
+])
+def test_rescued_when_one_attempt_passed_and_none_failed_on_a_runner_that_can_hold_the_budget(tmp_path, verdicts,
+                                                                                               want):
+    assert want in fr.judge(attempts(tmp_path, *verdicts), len(verdicts))
+
+
+@pytest.mark.parametrize("verdicts,n,match", [
+    ((V("passed", "normal"), V("failed", "normal")), 2, "attempt 2 failed on a normal runner"),
+    ((V("failed", "unknown"), V("passed", "normal")), 2, "attempt 1 failed on a unknown runner"),
+    ((V("failed", "slow"), V("failed", "slow")), 2, "every attempt landed on a slow runner"),
+    ((V("refused", "normal", "rest-1: only timing shards"), V("passed", "normal")), 2, "attempt 1 refused: rest-1"),
+    ((V("passed", "normal"), None), 2, "attempt 2 left no verdict"),
+    ((V("passed", "normal"),), 2, "attempt 2 left no verdict"),
+    ((V("passed", "normal"), "not json"), 2, "attempt 2 left no verdict"),
+    ((V("passed", "normal"), {"outcome": "passed"}), 2, "attempt 2 left no verdict"),
+    ((V("passed", "normal"), V("maybe", "normal")), 2, "unknown outcome 'maybe'"),
+    ((), 0, "at least one attempt"),
+])
+def test_not_rescued_otherwise(tmp_path, verdicts, n, match):
+    with pytest.raises(fr.RetryRefused, match=match):
+        fr.judge(attempts(tmp_path, *verdicts), n)
+
+
+def test_the_command_line(tmp_path, capsys):
+    r = attempts(tmp_path, V("passed", "normal"), V("failed", "slow"))
+    assert fr.main(["fresh_retry.py", "judge", str(r), "2"]) == 0
+    assert capsys.readouterr().out.startswith("ok: passed attempt 1")
+    assert fr.main(["fresh_retry.py", "judge", str(r), "3"]) == 1
+    assert "not rescued: attempt 3 left no verdict" in capsys.readouterr().err
+    for bad in (["fresh_retry.py"], ["fresh_retry.py", "judge", str(r)], ["fresh_retry.py", "judge", str(r), "two"],
+                ["fresh_retry.py", "run", str(r)], ["fresh_retry.py", str(r), "timing-1"]):
+        assert fr.main(bad) == 2
+    # judge runs on the ci job's bare python3: the standard library only
+    src = (ROOT / "tests" / "fresh_retry.py").read_text()
+    assert "import pytest" not in src and "import numpy" not in src

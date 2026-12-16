@@ -37,8 +37,11 @@ ENV = "RPLAT_TIMING_CALIBRATION"
 #: every loop lateness check appends its line here when set (CI prints the file at the end of each timing job)
 PERF_LOG_ENV = "RPLAT_PERF_LOG"
 PERIOD_MS = 20.0  # 50 Hz, the rate every loop lateness test runs at
-#: tick work at or over this leaves the loop less than half the 20 ms period for everything else it does in a tick
-SLOW_TICK_MS = 10.0
+#: tick work at or over this leaves the loop under a quarter of the 20 ms period for everything else in a tick. The
+#: hosted runners come in two classes 2x apart (CI run 49812676199, 2026-12-16): AMD EPYC 9V45 measures tick p50
+#: 10.0 ms and holds 50 Hz (lateness p99 0.2 ms); AMD EPYC 7763 measures 19.5 ms, nearly the whole period, and its
+#: loop runs a period late (p99 20.0 ms)
+SLOW_TICK_MS = 15.0
 #: the CI slack every loop lateness limit gets: shared runners are noisier than a bench machine. Not calibrated.
 CI_SLACK = 2.0
 

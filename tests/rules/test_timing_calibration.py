@@ -38,6 +38,8 @@ def runner(monkeypatch, tmp_path):
     (NORMAL, "normal"),
     (SLOW, "slow"),
     ({**NORMAL, "tick_ms": {"p50": tc.SLOW_TICK_MS}}, "slow"),
+    ({"cpu_model": "AMD EPYC 9V45 96-Core Processor", "tick_ms": {"p50": 9.984}}, "normal"),  # CI run 49812676199
+    ({"cpu_model": "AMD EPYC 7763 64-Core Processor", "tick_ms": {"p50": 19.504}}, "slow"),  # the same run
     ({}, "unknown"),
     ({"tick_ms": None}, "unknown"),
     ({"tick_ms": {"p50": "fast"}}, "unknown"),
