@@ -248,8 +248,10 @@ def _resolve_sources(ds: Datasets, sources: Sequence[str]) -> list[Episode]:
             ids.append(s)
     ds.refresh()
     seen = list(dict.fromkeys(ids))
-    counted = ds.captured()
-    return [counted[e.id] for sid in seen for e in sorted(ds.index.episodes(sid), key=lambda e: e.index)]
+    by_session: dict[str, list[Episode]] = {}
+    for e in ds.captured().values():  # one read of the index, the grants counted
+        by_session.setdefault(e.session_id, []).append(e)
+    return [e for sid in seen for e in sorted(by_session.get(sid, ()), key=lambda e: e.index)]
 
 
 def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None) -> Revised:

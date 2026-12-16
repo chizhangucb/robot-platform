@@ -1068,12 +1068,16 @@ def export_permissions(ds: Datasets, rev: DatasetRevision) -> list[dict[str, Any
     have = {(r["episode_id"], r["format"], r["action"], r["member_id"], r["time_ns"]) for r in rows}
     held = ds.captured()
     for eid in roots:
-        # the index read does not hold the episode: its copy outside the index allows on the latest record (CHI-1135)
-        loose = ("meta store only, allows nothing" if eid in held else
-                 "meta store only, the index read does not hold the episode: allows a copy listing the format while "
-                 "it is the latest decision")
         recs, bad = found[eid]
+        last = {}  # format -> its latest record, a withdrawal winning a tie (``copy_grant_problem``)
+        for r in sorted(recs, key=lambda r: (r["time_ns"], r["key"] == EXPORT_WITHDRAWN)):
+            last[r["value"]] = r
         for r in recs:
+            # the index read does not hold the episode: its copy outside the index allows on the latest record
+            loose = ("meta store only, allows nothing" if eid in held else
+                     "meta store only, the index read does not hold the episode: allows a copy listing the format, "
+                     "the latest decision" if last[r["value"]] is r else
+                     "meta store only, the index read does not hold the episode: outranked by a later record")
             action = "withdrawn" if r["key"] == EXPORT_WITHDRAWN else "allowed"
             if (eid, r["value"], action, r["member_id"], r["time_ns"]) in have:
                 continue

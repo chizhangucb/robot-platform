@@ -210,3 +210,40 @@ def test_audit_says_what_a_grant_record_allows_outside_the_index(home, tmp_path,
     empty.mkdir()
     code, out = run("data", "audit", rev.id, "--raw-dir", str(home), "--index", str(empty))
     assert "allows a copy listing the format" in out, out
+
+
+def test_a_grant_recorded_after_a_withdrawal_stands_outside_the_index(home, tmp_path):  # noqa: F811
+    """Grok self-check: grant, withdraw, grant again, revise. The copies list the format and the latest record is a
+    grant, but the withdrawal check folded in withdrawal records only, so with an empty index the old withdrawal
+    still won and deciding again never took (main: refused). Through the home's own index nothing changes."""
+    world, eid = _world(home)
+    for args in (("allow-export", eid, "lerobot"), ("allow-export", "--withdraw", eid, "lerobot"),
+                 ("allow-export", eid, "lerobot")):
+        assert run("data", *args)[0] == 0
+    world.ds.refresh()
+    rev = world.revise(TRIM).revision
+    assert "lerobot" in _derived(world, rev, eid).allowed_exports
+    code, out = _export(home, tmp_path, rev, "bare", index="empty")
+    assert code == 0, out
+    assert _export(home, tmp_path, rev, "real")[0] == 0
+    assert run("data", "allow-export", "--withdraw", eid, "lerobot")[0] == 0  # withdrawn last: refused again
+    code, out = _export(home, tmp_path, rev, "bare2", index="empty")
+    assert code == 1 and "withdrawn" in out and not (tmp_path / "bare2").exists(), out
+
+
+def test_audit_never_says_a_superseded_grant_allows_a_copy(home):  # noqa: F811
+    """Grok self-check: with the index read not holding the episode, a grant record a later withdrawal outranks is
+    listed as outranked, not as what allows the copy."""
+    from rplat.data.revision import Datasets, export_permissions
+
+    world, eid = _world(home)
+    rev = world.revise(TRIM).revision
+    assert run("data", "allow-export", eid, "lerobot")[0] == 0
+    assert run("data", "allow-export", "--withdraw", eid, "lerobot")[0] == 0
+    bare = Datasets(meta=world.platform.meta, blob=world.platform.blob, index=None, home=home)
+    rows = [(r["action"], r["recorded"]) for r in export_permissions(bare, rev)]
+    assert rows == [("allowed", "meta store only, the index read does not hold the episode: outranked by a later "
+                                "record"), ("withdrawn", "meta store only")], rows
+    assert run("data", "allow-export", eid, "lerobot")[0] == 0
+    rows = [r["recorded"] for r in export_permissions(bare, rev) if r["action"] == "allowed"]
+    assert rows[-1].endswith("allows a copy listing the format, the latest decision") and "outranked" in rows[0], rows

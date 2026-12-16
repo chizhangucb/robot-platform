@@ -1376,6 +1376,10 @@ def export_withdrawal_problem(index: Any, meta: Any, episode_id: str, fmt: str, 
     if fmt in _withdrawn_formats(rows):
         return f"its {fmt} export was withdrawn in the index (rplat data allow-export --withdraw)"
     gone = [r for r in recs if r["key"] == EXPORT_WITHDRAWN]
+    if not any(r["key"] in ("allowed_export", EXPORT_WITHDRAWN) for r in rows):
+        # no export row in the index read (it does not hold the episode, or no decision reached it): the records
+        # alone decide, so a grant recorded after a withdrawal stands, as ``copy_grant_problem`` reads (CHI-1135)
+        gone = recs
     if fmt in _withdrawn_formats(sorted([*rows, *gone], key=lambda r: r["time_ns"])):
         return (f"its {fmt} export was withdrawn, as the meta store records (rplat data allow-export --withdraw), "
                 "whatever the index read says")
