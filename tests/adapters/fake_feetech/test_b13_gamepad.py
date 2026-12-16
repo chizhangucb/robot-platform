@@ -210,9 +210,18 @@ def test_the_real_sdl_pad_that_stopped_reporting_counts_as_released(monkeypatch)
     assert r.engaged is False and r.values[0] <= 0.5 * 0.11
 
 
-def test_a_reading_before_a_take_begins_is_refused():
+def test_a_reading_before_a_take_begins_is_never_engaged_and_the_target_never_jumps():
     """Grok self-check: the target started at zeros, outside narrow limits, and the clamp jumped it to a limit."""
-    g = FakeGamepad(limits=NARROW)
+    c = Clock()
+    p = ScriptedPad(c)
+    g = FakeGamepad(p, clock_ns=c, speed=1.0, limits=NARROW)
     g.connect()
-    with pytest.raises(RuntimeError, match="begin a take"):
-        g.read()
+    p.buttons["rb"] = True
+    p.axes["left_x"] = 1.0
+    first = drive(c, g, n=10)
+    assert not first.engaged and all(lo <= v <= hi for v, (lo, hi) in zip(first.values, NARROW.values()))
+    assert drive(c, g, n=10).values == first.values  # 2 s of full stick and nothing moved
+    pose = [0.1, 0, 0, 0, 0, 0.1]
+    g.begin(pose)
+    r = g.read()
+    assert r.engaged and r.values == pytest.approx(pose)  # starts where the arm is, no jump

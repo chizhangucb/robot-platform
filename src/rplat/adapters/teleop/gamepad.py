@@ -94,7 +94,7 @@ class GamepadTeleop(Teleop):
         self._clock_ns = clock_ns or time.monotonic_ns
         self._stamp = Stamper(clock_ns)
         self.connected = False
-        self._target: list[float] | None = None  # set by ``begin``: a read before it is refused
+        self._target: list[float] | None = None  # set by ``begin``: until then no reading is engaged
         self._last = 0
         #: the backend stamps each state with when the pad reported it; else a state unchanged for ``max_age_s``
         #: counts as released (see the module doc)
@@ -142,8 +142,6 @@ class GamepadTeleop(Teleop):
     def read(self) -> TeleopReading:
         if not self.connected:
             raise RuntimeError("teleop device is not connected")
-        if self._target is None:
-            raise RuntimeError("begin a take at the arm's pose first: a reading starts where the arm is")
         t = self._stamp.now()
         dt = max(0.0, (t - self._last) / 1e9) if self._last else 0.0
         self._last = t
@@ -170,6 +168,9 @@ class GamepadTeleop(Teleop):
             if seen != self._seen:
                 self._seen, self._seen_ns = seen, now
             fresh = fresh and now - self._seen_ns <= max_age_ns
+        if self._target is None:  # no take begun: the target has no pose to start from, so it never moves
+            rest = tuple(min(max(0.0, lo), hi) for lo, hi in zip(self._lo, self._hi))
+            return TeleopReading(time_ns=t, values=rest, engaged=False)
         engaged = held and fresh
         if engaged:
             for i, sign, v in sticks:
