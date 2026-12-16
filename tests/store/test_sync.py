@@ -502,3 +502,28 @@ def test_a_fence_that_lands_while_a_record_is_written_is_never_reported_synced(t
     assert state == REFUSED and "fenced while this record was written" in reason, reason
     for e in r.episodes:  # nothing of the session follows it
         assert rig.server.meta.try_get(Episode, e.episode_id) is None
+
+
+# ---------------------------------------------------------------- J2 round 2: a replayed checkpoint artifact
+
+
+def test_a_checkpoint_artifact_already_on_the_server_gets_a_fresh_age_from_a_replay(tmp_path):
+    """J2 round 2: the server holds the same bytes under a checkpoint key as an old unreferenced file. The push that
+    finds them puts them again (under the artifact lock, with a fresh age, no new charge), so the checkpoint cleanup
+    keeps the file until the record that names it lands."""
+    from rplat.improve.checkpoint import collect_artifacts
+
+    rig = Rig(tmp_path)
+    data = b"a checkpoint artifact"
+    key = f"checkpoints/{WS}/{sha(data)}.bcmlp"
+    rig.station.blob.put(key, data)
+    rig.server.blob.put(key, data)
+    old = os.stat(rig.server.blob.path(key)).st_mtime - 30 * 24 * 3600
+    os.utime(rig.server.blob.path(key), (old, old))
+    used = rig.server.blob.status()["used_bytes"]
+    rep = rig.syncer.drain(0)
+    assert rep.exit_code == 0 and rig.outbox.get(SERVER, f"blob:{key}").state == SYNCED, rep.to_dict()
+    assert rig.server.blob.status()["used_bytes"] == used  # the same bytes again: no new charge
+    gc = collect_artifacts(rig.server, apply=True)
+    assert gc.refused is None, gc
+    assert key not in gc.deleted and rig.server.blob.get(key) == data, gc

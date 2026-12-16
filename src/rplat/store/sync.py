@@ -689,7 +689,12 @@ class Syncer:
         if srv.blob.exists(key):
             there = sha256(srv.blob.get(key))
             if there == digest:
-                return 0, digest, False  # already there (a replay): no write, no storage charge
+                if key.split("/", 1)[0].lower() == "checkpoints":
+                    # a checkpoint artifact already there may be an old unreferenced file the checkpoint cleanup is
+                    # about to delete: the same bytes go again, under the artifact lock the cleanup holds (the blob
+                    # put takes it) and with a fresh age, so the record that names it next finds it there
+                    srv.blob.put(key, data)
+                return 0, digest, False  # already there (a replay): no new bytes, no new storage charge
             if row.pushed != digest:
                 raise _Refuse(f"the server holds other bytes under {key}; not overwritten")
             # this station wrote exactly these bytes under this key before (``pushed``), and the server's copy has
