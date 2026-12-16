@@ -17,6 +17,21 @@ uv run rplat demo
 - It ends with the comparison report (rates, the difference with its interval) and the promoted checkpoint. Exit 0 only if the gain was confirmed and promoted.
 - Every number in the report names the record it was read from. Open where it came from with `RPLAT_HOME=<demo home> uv run rplat lineage <id>`.
 
+## See it in a browser: `rplat web`
+
+The web app on your own machine, over the demo's home. No account, no email, no setup.
+
+```
+uv run rplat demo --home ~/rplat-demo
+uv run rplat web --home ~/rplat-demo --allow-fakes
+```
+
+- Open `http://127.0.0.1:8765/web`, type any email, and paste the code `rplat web` prints in its terminal. Nothing is emailed.
+- Whoever runs the command owns the home. A first sign-in adds that email to the home's local workspace as Admin, Engineer and Operator of its simulated stations, and nowhere else.
+- `--allow-fakes` lets the Collect screen run `sim6` from this server. Leave it off to only look.
+- This machine only: it binds `127.0.0.1` (`--host ::1` also works; any other address is refused) and answers only requests to that address. `--port` changes the port. `--home` defaults to `$RPLAT_HOME`.
+- Sign-ins live in memory: stopping `rplat web` signs everyone out. `rplat serve` never offers this sign-in.
+
 ## One round on a station
 
 ```

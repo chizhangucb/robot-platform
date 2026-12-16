@@ -1,0 +1,672 @@
+"""``rplat web`` (CHI-1087): the web app on this machine over a demo home, signed in with a code printed in the
+terminal. Loopback only; the console login exists only inside ``rplat web``; a first sign-in makes the person an
+Admin, Engineer and Operator of the local workspace's simulated stations, and nothing anywhere else."""
+from __future__ import annotations
+
+import re
+import shutil
+
+import pytest
+from web_kit import HTML, WS
+
+PORT = 8765
+ORIGIN = f"http://127.0.0.1:{PORT}"
+POST = {**HTML, "origin": ORIGIN}
+CODE_LINE = re.compile(r"^sign-in code for (\S+): ([0-9A-Z]{5}-[0-9A-Z]{5}) ")
+
+
+class Local:
+    """A served home: the app ``rplat web`` builds, and the lines it printed."""
+
+    def __init__(self, app, lines, home):
+        self.app, self.lines, self.home = app, lines, home
+
+    @property
+    def plat(self):
+        return self.app.state.platform
+
+    @property
+    def login(self):
+        return self.app.state.login
+
+    def browser(self, peer: str = "127.0.0.1", base: str = ORIGIN):
+        from fastapi.testclient import TestClient
+
+        return TestClient(self.app, base_url=base, client=(peer, 50000))
+
+    def code_for(self, email: str) -> str:
+        found = [m.group(2) for m in map(CODE_LINE.match, self.lines) if m and m.group(1) == email]
+        assert found, self.lines
+        return found[-1]
+
+    def sign_in(self, c, email: str):
+        r = c.post("/web/login", data={"email": email}, headers=POST)
+        assert r.status_code == 200, r.text
+        ch = re.search(r'name="challenge" value="([^"]+)"', r.text).group(1)
+        r = c.post("/web/login/code", data={"challenge": ch, "code": self.code_for(email), "email": email},
+                   headers=POST, follow_redirects=False)
+        return r
+
+
+def serve(home, monkeypatch, tmp_path, **kw) -> Local:
+    from rplat.api.local_web import build_app
+
+    monkeypatch.setenv("RPLAT_HOME", str(home))
+    monkeypatch.delenv("RPLAT_ALLOW_FAKES", raising=False)
+    cwd = tmp_path / "cwd"
+    cwd.mkdir(exist_ok=True)
+    monkeypatch.chdir(cwd)  # no rplat.yaml
+    lines: list[str] = []
+    app = build_app(home, port=PORT, say=lines.append, **kw)
+    return Local(app, lines, home)
+
+
+@pytest.fixture
+def local(seeded_home, tmp_path, monkeypatch) -> Local:
+    home = tmp_path / "home"
+    shutil.copytree(seeded_home, home)
+    return serve(home, monkeypatch, tmp_path)
+
+
+def _person_roles(plat, email):
+    """workspace id -> (role names, {role: stations}) of the live members bound to ``console:<email>``."""
+    from rplat.schema import Member, Role
+
+    out: dict[str, tuple[set, dict]] = {}
+    for m in plat.meta.find(Member):
+        if m.login_subject != f"console:{email}":
+            continue
+        names, stations = out.setdefault(m.workspace_id, (set(), {}))
+        for r in plat.meta.find(Role):
+            if r.member_id == m.id:
+                names.add(r.name)
+                stations[r.name] = set(r.station_ids)
+    return out
+
+
+def _workspace(meta, name):
+    from rplat.schema import Workspace, new_id
+
+    wid = new_id("ws")
+    return meta.put(Workspace(id=wid, workspace_id=wid, name=name))
+
+
+# ---------------------------------------------------------------- the demo home, signed in with the printed code
+
+
+def test_after_rplat_demo_a_sign_in_with_the_printed_code_shows_the_demo_round(local):
+    from rplat.schema import Comparison, Round
+
+    c = local.browser()
+    assert c.get("/web", headers=HTML).status_code == 401  # signed out: the sign-in page
+    r = local.sign_in(c, "chi@example.com")
+    assert r.status_code == 303 and r.headers["location"] == "/web"
+    rnd = next(x for x in local.plat.meta.find(Round) if x.workspace_id == WS)
+    cmp_ = local.plat.meta.get(Comparison, rnd.comparison_id)
+    for path, needle in {"/web": WS, f"/web/workspaces/{WS}/rounds": rnd.id[:10],
+                         f"/web/workspaces/{WS}/rounds/{rnd.id}": cmp_.id,
+                         f"/web/workspaces/{WS}/comparisons/{cmp_.id}": cmp_.plan_id[:9],
+                         f"/web/workspaces/{WS}/lineage/{cmp_.id}": cmp_.candidate_id}.items():
+        page = c.get(path, headers=HTML)
+        assert page.status_code == 200 and needle in page.text, (path, page.text[:300])
+
+
+def test_the_code_prints_one_line_per_sign_in_and_is_never_on_the_page(local):
+    c = local.browser()
+    r = c.post("/web/login", data={"email": " Chi@Example.com "}, headers=POST)
+    assert r.status_code == 200
+    (line,) = local.lines
+    m = CODE_LINE.match(line)
+    assert m and m.group(1) == "chi@example.com"
+    assert m.group(2) not in r.text and m.group(2).replace("-", "") not in r.text
+    c.post("/web/login", data={"email": "other@example.com"}, headers=POST)
+    assert len(local.lines) == 2 and local.lines[1].startswith("sign-in code for other@example.com: ")
+
+
+def test_the_code_works_typed_lower_case_or_without_its_dash(local):
+    for i, shape in enumerate((str.lower, lambda s: s.replace("-", ""), lambda s: f"  {s} ")):
+        c, email = local.browser(), f"p{i}@example.com"
+        r = c.post("/web/login", data={"email": email}, headers=POST)
+        ch = re.search(r'name="challenge" value="([^"]+)"', r.text).group(1)
+        r = c.post("/web/login/code", data={"challenge": ch, "code": shape(local.code_for(email)), "email": email},
+                   headers=POST, follow_redirects=False)
+        assert r.status_code == 303, r.text
+
+
+# ---------------------------------------------------------------- who you are: the first sign-in's grant
+
+
+def test_a_first_sign_in_grants_admin_engineer_operator_on_the_sim_stations_in_the_local_workspace_only(local):
+    from rplat.api.local_web import simulated_stations
+    from rplat.schema import Member, Role
+
+    other = _workspace(local.plat.meta, "someone else's")
+    before_other = [r.id for r in local.plat.meta.find(Role) if r.workspace_id == other.id]
+    sims = simulated_stations(local.plat.meta)
+    assert len(sims) == 1
+    assert local.sign_in(local.browser(), "chi@example.com").status_code == 303
+    got = _person_roles(local.plat, "chi@example.com")
+    names, stations = got[WS]
+    assert names == {"admin", "engineer", "operator"}
+    assert stations == {"admin": set(sims), "engineer": set(), "operator": set(sims)}
+    # elsewhere: only the person's own empty workspace, made by every first sign-in (ADR 0004), and nothing else
+    assert set(got) - {WS} == {ws for ws in got if ws != WS and got[ws][0] == {"admin", "engineer"}}
+    assert len(got) == 2 and other.id not in got
+    assert [r.id for r in local.plat.meta.find(Role) if r.workspace_id == other.id] == before_other
+    # granted by the local owner, the workspace's Admin
+    owner = next(m for m in local.plat.meta.find(Member) if (m.login_subject or "").startswith("local:"))
+    me = next(m for m in local.plat.meta.find(Member)
+              if m.workspace_id == WS and m.login_subject == "console:chi@example.com")
+    assert {r.granted_by for r in local.plat.meta.find(Role) if r.member_id == me.id} == {owner.id}
+
+
+def test_the_owner_token_used_for_the_grant_is_gone_after_it(local, monkeypatch):
+    seen = []
+    real = local.app.state.access.add_member
+
+    def spy(token, *a, **kw):
+        seen.append(token)
+        return real(token, *a, **kw)
+
+    monkeypatch.setattr(local.app.state.access, "add_member", spy)
+    local.sign_in(local.browser(), "chi@example.com")
+    (tok,) = seen
+    from rplat.slots import AuthError
+
+    with pytest.raises(AuthError):
+        local.login.verify(tok)
+
+
+def test_a_later_sign_in_grants_nothing_again(local):
+    from rplat.schema import Event, Member
+
+    assert local.sign_in(local.browser(), "chi@example.com").status_code == 303
+    me = next(m for m in local.plat.meta.find(Member)
+              if m.workspace_id == WS and m.login_subject == "console:chi@example.com")
+    owner = next(m for m in local.plat.meta.find(Member) if (m.login_subject or "").startswith("local:"))
+    # an Admin takes the Operator stations away; signing in again does not give them back
+    with local.login.owner_token(owner.login_subject) as tok:
+        local.app.state.access.assign_stations(tok, WS, me.id, "operator", [])
+    added = len([e for e in local.plat.meta.find(Event, type="member_added") if e.workspace_id == WS])
+    assert local.sign_in(local.browser(), "chi@example.com").status_code == 303
+    assert _person_roles(local.plat, "chi@example.com")[WS][1]["operator"] == set()
+    assert len([e for e in local.plat.meta.find(Event, type="member_added") if e.workspace_id == WS]) == added
+
+
+def test_a_grant_that_fails_signs_nobody_in(local, monkeypatch):
+    issued = []
+    real_issue = local.login._issue
+
+    def issue(ident, *a, **kw):
+        s = real_issue(ident, *a, **kw)
+        issued.append(s.token)
+        return s
+
+    def boom(*a, **kw):
+        raise RuntimeError("store is down")
+
+    monkeypatch.setattr(local.login, "_issue", issue)
+    monkeypatch.setattr(local.app.state.access, "add_member", boom)
+    c = local.browser()
+    r = local.sign_in(c, "chi@example.com")
+    assert r.status_code == 401 and "set-cookie" not in r.headers and "store is down" in r.text
+    assert c.get("/web", headers=HTML).status_code == 401
+    from rplat.slots import AuthError
+
+    assert issued
+    for t in issued:  # the person's session and the owner's token: both revoked
+        with pytest.raises(AuthError):
+            local.login.verify(t)
+    assert WS not in _person_roles(local.plat, "chi@example.com")
+
+
+def test_simulated_stations_need_the_sim_name_a_snapshot_and_fake_arms(local, monkeypatch):
+    from rplat import slots
+    from rplat.api.local_web import simulated_stations
+    from rplat.schema import Station, StationSnapshot
+
+    real_adapters = slots.adapters
+
+    class RealArm:  # a registered robot adapter that does not state FAKE: it moves a real arm
+        pass
+
+    monkeypatch.setattr(slots, "adapters", lambda slot: {**real_adapters(slot),
+                                                         **({"real_arm": RealArm} if slot == "robot" else {})})
+    meta = local.plat.meta
+    (sim6,) = simulated_stations(meta)
+    snap = meta.get(StationSnapshot, meta.get(Station, sim6).current_snapshot_id)
+
+    def station(ws, name, devices):
+        s = meta.put(Station(workspace_id=ws, name=name))
+        if devices is not None:
+            sn = meta.put(StationSnapshot(workspace_id=ws, station_id=s.id, version=1, devices=devices))
+            meta.update(Station, s.id, current_snapshot_id=sn.id)
+        return s
+
+    station(WS, "bench-1", snap.devices)  # not a station the web collect runs
+    station(WS, "sim6", None)  # no snapshot: nothing says what it is
+    station(_workspace(meta, "other").id, "sim6", snap.devices)  # another workspace
+    station(WS, "sim6", tuple(d.model_copy(update={"adapter": "real_arm"}) if d.kind == "arm" else d
+                              for d in snap.devices))  # a real arm
+    station(WS, "sim6", tuple(d.model_copy(update={"adapter": "no_such_arm"}) if d.kind == "arm" else d
+                              for d in snap.devices))  # an arm no adapter says anything about
+    station(WS, "sim6", tuple(d for d in snap.devices if d.kind != "arm") or None)  # no arm at all
+    assert any(d.kind == "arm" for d in snap.devices)
+    assert simulated_stations(meta) == (sim6,)
+
+
+# ---------------------------------------------------------------- loopback only
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "[::1]", "localhost", "127.0.0.2"])
+def test_loopback_hosts_are_taken(host):
+    from rplat.api.local_web import check_host
+
+    assert check_host(host) in {"127.0.0.1", "::1", "127.0.0.2"}
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.20", "10.0.0.1", "example.com", "", " ", None,
+                                  "127.0.0.1.nip.io"])
+def test_a_non_loopback_host_is_refused_by_name(host):
+    from rplat.api.local_web import LocalWebRefused, check_host
+
+    with pytest.raises(LocalWebRefused, match="not a loopback address"):
+        check_host(host)
+
+
+def test_rplat_web_refuses_a_non_loopback_host_before_serving(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from rplat.cli import build_app
+
+    monkeypatch.setenv("RPLAT_HOME", str(tmp_path))
+    r = CliRunner().invoke(build_app(), ["web", "--host", "0.0.0.0", "--home", str(tmp_path)])
+    assert r.exit_code == 2 and "not a loopback address" in r.output and "0.0.0.0" in r.output
+
+
+@pytest.mark.parametrize("peer", ["192.168.1.20", "10.1.2.3", "testclient", "8.8.8.8"])
+def test_a_request_from_another_machine_is_refused_sign_in_included(local, peer):
+    c = local.browser(peer=peer)
+    for method, path, data in (("get", "/web/login", None), ("post", "/web/login", {"email": "x@example.com"}),
+                               ("get", "/health", None), ("get", "/web", None)):
+        r = getattr(c, method)(path, headers=POST, **({"data": data} if data else {}))
+        assert r.status_code == 403 and "not from this machine" in r.json()["detail"], (path, r.text)
+    assert local.lines == []  # no code was ever made for it
+
+
+@pytest.mark.parametrize("host", ["evil.example:8765", "127.0.0.1:9999", "127.0.0.1", "192.168.1.20:8765", ""])
+def test_a_request_naming_another_host_is_refused(local, host):
+    """A page on another site whose name points at 127.0.0.1 (DNS rebinding) sends its own name as Host."""
+    c = local.browser()
+    r = c.post("/web/login", data={"email": "x@example.com"}, headers={**HTML, "host": host, "origin": f"http://{host}"})
+    assert r.status_code == 403 and "Host" in r.json()["detail"]
+    assert local.lines == []
+
+
+def test_localhost_by_name_is_this_server_too(local):
+    c = local.browser(base=f"http://localhost:{PORT}")
+    r = c.post("/web/login", data={"email": "x@example.com"}, headers={**HTML, "origin": f"http://localhost:{PORT}"})
+    assert r.status_code == 200 and len(local.lines) == 1
+
+
+def test_a_websocket_from_another_machine_is_closed():
+    import asyncio
+
+    from rplat.api.local_web import LocalOnly
+
+    called, sent = [], []
+
+    async def app(scope, receive, send):
+        called.append(scope)
+
+    async def receive():
+        return {"type": "websocket.connect"}
+
+    async def send(msg):
+        sent.append(msg)
+
+    mw = LocalOnly(app, frozenset({f"127.0.0.1:{PORT}"}))
+    asyncio.run(mw({"type": "websocket", "client": ("10.0.0.5", 1), "headers": [(b"host", b"127.0.0.1:8765")]},
+                   receive, send))
+    assert not called and sent == [{"type": "websocket.close", "code": 4403, "reason": "rplat web: local only"}]
+    asyncio.run(mw({"type": "websocket", "client": ("127.0.0.1", 1), "headers": [(b"host", b"127.0.0.1:8765")]},
+                   receive, send))
+    assert len(called) == 1
+    asyncio.run(mw({"type": "websocket", "client": None, "headers": []}, receive, send))  # no peer: refused
+    assert len(called) == 1
+
+
+# ---------------------------------------------------------------- only inside rplat web
+
+
+def test_the_console_login_is_not_a_login_adapter_anyone_can_name(monkeypatch):
+    from rplat import slots
+    from rplat.adapters.login._console import ConsoleLogin
+    from rplat.api.app import build_login
+
+    slots.discover(refresh=True)
+    assert "console" not in slots.adapters("login")
+    assert ConsoleLogin not in slots.adapters("login").values()
+    for env in ({"RPLAT_LOGIN": "console"}, {"RPLAT_LOGIN": "console", "RPLAT_ALLOW_FAKE_LOGIN": "1"}):
+        with pytest.raises(RuntimeError, match="no adapter 'console'"):
+            build_login(env)
+
+
+def test_rplat_serve_cannot_turn_it_on(tmp_path, monkeypatch):
+    """``rplat serve`` builds ``create_app()``: its login comes from RPLAT_LOGIN only, which cannot name it."""
+    from fastapi.testclient import TestClient
+
+    from rplat.api import create_app
+    from rplat.platform import Platform
+
+    monkeypatch.setenv("RPLAT_LOGIN", "console")
+    with pytest.raises(RuntimeError, match="no adapter 'console'"):
+        create_app(Platform.ephemeral(tmp_path / "h"))
+    monkeypatch.delenv("RPLAT_LOGIN")
+    c = TestClient(create_app(Platform.ephemeral(tmp_path / "h")), base_url="http://testserver")
+    r = c.post("/web/login", data={"email": "x@example.com"}, headers={**HTML, "origin": "http://testserver"})
+    assert r.status_code == 503  # no login at all: no sign-in, and no code printed anywhere
+
+
+def test_rplat_yaml_cannot_name_a_login(tmp_path, monkeypatch):
+    from rplat.config import Config, ConfigError
+
+    (tmp_path / "rplat.yaml").write_text("login: {adapter: console}\n")
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ConfigError, match="unknown keys"):
+        Config.load(create_home=False)
+
+
+def test_rplat_web_uses_its_own_login_whatever_rplat_login_says(local, seeded_home, tmp_path, monkeypatch):
+    from rplat.adapters.login._console import ConsoleLogin
+
+    monkeypatch.setenv("RPLAT_LOGIN", "fake")
+    monkeypatch.setenv("RPLAT_ALLOW_FAKE_LOGIN", "1")
+    home = tmp_path / "h2"
+    shutil.copytree(seeded_home, home)
+    other = serve(home, monkeypatch, tmp_path)
+    assert type(other.login) is ConsoleLogin
+
+
+# ---------------------------------------------------------------- which homes it serves
+
+
+def test_a_home_that_does_not_exist_is_refused(tmp_path, monkeypatch):
+    from rplat.api.local_web import LocalWebRefused
+
+    with pytest.raises(LocalWebRefused, match="no home at"):
+        serve(tmp_path / "nope", monkeypatch, tmp_path)
+    assert not (tmp_path / "nope").exists()
+
+
+def test_a_home_that_syncs_or_another_config_home_is_refused(local, tmp_path, monkeypatch):
+    from rplat.api.local_web import LocalWebRefused, build_app
+
+    (tmp_path / "cwd" / "rplat.yaml").write_text("sync: {adapter: local}\n")
+    with pytest.raises(LocalWebRefused, match="not a plain local home"):
+        build_app(local.home, port=PORT, say=print)
+    (tmp_path / "cwd" / "rplat.yaml").write_text(f"home: {tmp_path / 'elsewhere'}\n")
+    with pytest.raises(LocalWebRefused, match="the config is for home"):
+        build_app(local.home, port=PORT, say=print)
+
+
+def test_a_bad_port_is_refused(local):
+    from rplat.api.local_web import LocalWebRefused, build_app
+
+    for port in (0, -1, 70000, True, "8765"):
+        with pytest.raises(LocalWebRefused, match="--port"):
+            build_app(local.home, port=port, say=print)
+
+
+def test_cli_and_server_agree_on_the_default_port():
+    from rplat.api.local_web import DEFAULT_PORT
+    from rplat.cli.web import DEFAULT_PORT as CLI_PORT
+
+    assert CLI_PORT == DEFAULT_PORT == 8765
+
+
+# ---------------------------------------------------------------- every A14 cookie and same-origin rule
+
+
+def test_the_session_cookie_is_httponly_same_site_and_not_secure_only_over_http(local):
+    r = local.sign_in(local.browser(), "chi@example.com")
+    cookie = r.headers["set-cookie"]
+    assert cookie.startswith("rplat_session=") and "HttpOnly" in cookie and "SameSite=lax" in cookie
+    assert "Secure" not in cookie  # plain http on loopback: a Secure cookie would never come back
+
+
+def test_sign_in_posted_from_another_site_is_refused_and_prints_no_code(local):
+    c = local.browser()
+    for headers in ({"origin": "https://evil.example"}, {}, {"sec-fetch-site": "cross-site"},
+                    {"origin": f"https://127.0.0.1:{PORT}"}, {"origin": f"http://localhost:{PORT}"}):
+        r = c.post("/web/login", data={"email": "x@example.com"}, headers={**HTML, **headers})
+        assert r.status_code == 403, headers
+    assert local.lines == []
+
+
+def test_the_cookie_does_not_count_on_a_post_from_another_site_nor_on_a_websocket(local):
+    from rplat.api.local_web import simulated_stations
+
+    c = local.browser()
+    assert local.sign_in(c, "chi@example.com").status_code == 303
+    (sid,) = simulated_stations(local.plat.meta)
+    r = c.post(f"/web/workspaces/{WS}/stations/{sid}/sessions", data={"episodes": "1"},
+               headers={**HTML, "origin": "https://evil.example"})
+    assert r.status_code == 401
+    from starlette.websockets import WebSocketDisconnect
+
+    with pytest.raises(WebSocketDisconnect) as e, c.websocket_connect(f"ws://127.0.0.1:{PORT}/web") as ws:
+        ws.receive_text()
+    assert e.value.code == 4401
+
+
+def test_a_code_takes_one_try_and_sign_out_revokes(local):
+    c = local.browser()
+    r = c.post("/web/login", data={"email": "chi@example.com"}, headers=POST)
+    ch = re.search(r'name="challenge" value="([^"]+)"', r.text).group(1)
+    code = local.code_for("chi@example.com")
+    bad = c.post("/web/login/code", data={"challenge": ch, "code": "ZZZZZ-ZZZZZ", "email": "chi@example.com"},
+                 headers=POST, follow_redirects=False)
+    assert bad.status_code == 401 and "set-cookie" not in bad.headers
+    again = c.post("/web/login/code", data={"challenge": ch, "code": code, "email": "chi@example.com"},
+                   headers=POST, follow_redirects=False)
+    assert again.status_code == 401  # the right code, but the challenge was used
+    assert local.sign_in(c, "chi@example.com").status_code == 303
+    token = c.cookies.get("rplat_session")
+    assert local.login.verify(token).subject == "console:chi@example.com"
+    r = c.post("/web/logout", headers=POST, follow_redirects=False)
+    assert r.status_code == 303
+    from rplat.slots import AuthError
+
+    with pytest.raises(AuthError):
+        local.login.verify(token)
+
+
+# ---------------------------------------------------------------- web collect
+
+
+def test_web_collect_runs_on_sim6_when_fakes_are_allowed_for_the_home(seeded_home, tmp_path, monkeypatch):
+    from rplat.api.local_web import simulated_stations
+    from rplat.schema import Session
+
+    home = tmp_path / "home"
+    shutil.copytree(seeded_home, home)
+    local = serve(home, monkeypatch, tmp_path, allow_fakes=True)
+    assert local.plat.config.allow_fakes
+    c = local.browser()
+    assert local.sign_in(c, "chi@example.com").status_code == 303
+    (sid,) = simulated_stations(local.plat.meta)
+    before = {s.id for s in local.plat.meta.find(Session)}
+    r = c.post(f"/web/workspaces/{WS}/stations/{sid}/sessions", data={"episodes": "1", "teleop": "sim_leader"},
+               headers=POST, follow_redirects=False)
+    assert r.status_code == 303, r.text
+    assert len({s.id for s in local.plat.meta.find(Session)} - before) == 1
+
+
+def test_fakes_stay_off_unless_asked(local):
+    assert local.plat.config.allow_fakes is False
+
+
+# ---------------------------------------------------------------- the console login itself
+
+
+class Clock:
+    def __init__(self, t=1_000_000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def _console(clock=None, lines=None):
+    from rplat.adapters.login._console import ConsoleLogin
+
+    lines = [] if lines is None else lines
+    return ConsoleLogin(say=lines.append, clock=clock or Clock()), lines
+
+
+def _code(lines):
+    return CODE_LINE.match(lines[-1]).group(2)
+
+
+@pytest.mark.parametrize("bad", ["", "garbage", "x" * 500, None, 7])
+def test_console_bad_tokens_are_refused(bad):
+    from rplat.slots import AuthError
+
+    login, _ = _console()
+    with pytest.raises(AuthError):
+        login.verify(bad)
+
+
+@pytest.mark.parametrize("email", ["", "nobody", "@example.com", "a@", "a@b@c", "a b@example.com",
+                                   "a@example.com\x1b[2J", "a\n@example.com", "é@example.com", "x" * 320 + "@e.com",
+                                   None, 5])
+def test_console_refuses_what_is_not_an_email_before_printing_anything(email):
+    login, lines = _console()
+    with pytest.raises(ValueError, match="not an email address"):
+        login.start_email_link(email)
+    assert lines == []
+
+
+def test_console_code_works_once_and_for_ten_minutes_only():
+    from rplat.adapters.login._console import CODE_S
+    from rplat.slots import AuthError
+
+    clock = Clock()
+    login, lines = _console(clock)
+    ch = login.start_email_link("a@example.com")
+    s = login.complete_email_link(ch, _code(lines))
+    ident = login.verify(s.token)
+    assert (ident.subject, ident.kind, ident.email) == ("console:a@example.com", "person", "a@example.com")
+    with pytest.raises(AuthError):
+        login.complete_email_link(ch, _code(lines))  # used
+    ch = login.start_email_link("a@example.com")
+    clock.t += CODE_S
+    with pytest.raises(AuthError, match="expired"):
+        login.complete_email_link(ch, _code(lines))
+
+
+def test_console_sessions_expire_and_revoke():
+    from rplat.adapters.login._console import SESSION_S
+    from rplat.slots import AuthError
+
+    clock = Clock()
+    login, lines = _console(clock)
+    s = login.complete_email_link(login.start_email_link("a@example.com"), _code(lines))
+    clock.t += SESSION_S
+    with pytest.raises(AuthError, match="expired"):
+        login.verify(s.token)
+    s = login.complete_email_link(login.start_email_link("a@example.com"), _code(lines))
+    login.revoke(s.token)
+    with pytest.raises(AuthError):
+        login.verify(s.token)
+
+
+def test_console_keeps_a_bounded_number_of_waiting_codes():
+    from rplat.adapters.login._console import MAX_PENDING
+    from rplat.slots import AuthError
+
+    login, lines = _console()
+    first = login.start_email_link("a@example.com")
+    first_code = _code(lines)
+    for i in range(MAX_PENDING):
+        login.start_email_link(f"p{i}@example.com")
+    assert len(login._challenges) == MAX_PENDING
+    with pytest.raises(AuthError):
+        login.complete_email_link(first, first_code)  # the oldest went
+
+
+def test_console_keeps_no_code_it_could_not_print():
+    from rplat.adapters.login._console import ConsoleLogin
+
+    def broken(line):
+        raise BrokenPipeError("terminal gone")
+
+    login = ConsoleLogin(say=broken)
+    with pytest.raises(BrokenPipeError):
+        login.start_email_link("a@example.com")
+    assert login._challenges == {}
+
+
+def test_console_owner_token_is_for_the_local_owner_only_and_gone_after_the_block():
+    from rplat.slots import AuthError
+
+    login, _ = _console()
+    for bad in ("console:a@example.com", "user:x", "local:", "", None):
+        with pytest.raises(ValueError):
+            with login.owner_token(bad):
+                pass
+    with pytest.raises(RuntimeError):
+        with login.owner_token("local:abc") as tok:
+            assert login.verify(tok).subject == "local:abc"
+            raise RuntimeError("boom")
+    with pytest.raises(AuthError):
+        login.verify(tok)
+
+
+def test_console_a_sign_in_hook_that_fails_or_is_interrupted_leaves_nobody_signed_in():
+    from rplat.slots import AuthError
+
+    login, lines = _console()
+    issued = []
+
+    def hook(session):
+        issued.append(session.token)
+        raise issued_error.pop()
+
+    issued_error = [KeyboardInterrupt(), RuntimeError("no")]
+    login.on_sign_in = hook
+    with pytest.raises(AuthError, match="nobody is signed in"):
+        login.complete_email_link(login.start_email_link("a@example.com"), _code(lines))
+    with pytest.raises(KeyboardInterrupt):
+        login.complete_email_link(login.start_email_link("a@example.com"), _code(lines))
+    assert len(issued) == 2 and login._tokens == {}
+
+
+def test_two_first_sign_ins_at_once_add_one_member(local, monkeypatch):
+    """The grant's check and add are one step: a second first sign-in waits for the first, then finds a member."""
+    import threading
+
+    from rplat.schema import Member
+
+    access = local.app.state.access
+    real_add = access.add_member
+    calls, second = [], {}
+
+    def add(*a, **kw):
+        calls.append(kw["email"])
+        if len(calls) == 1:  # the first is inside its add: start the second now, and see that it waits
+            t = threading.Thread(target=lambda: second.setdefault("r", local.sign_in(local.browser(), "chi@example.com")))
+            t.start()
+            t.join(1.0)
+            second["blocked"] = t.is_alive()
+            second["t"] = t
+        return real_add(*a, **kw)
+
+    monkeypatch.setattr(access, "add_member", add)
+    assert local.sign_in(local.browser(), "chi@example.com").status_code == 303
+    second["t"].join(30)
+    assert second["blocked"] and second["r"].status_code == 303
+    assert calls == ["chi@example.com"]
+    assert len([m for m in local.plat.meta.find(Member)
+                if m.workspace_id == WS and m.login_subject == "console:chi@example.com"]) == 1
