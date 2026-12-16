@@ -14,9 +14,12 @@ from rplat.station import snapshot as snap
 WS = snap.LOCAL_WORKSPACE_ID
 
 
+#: plain error text whatever the terminal: CI forces color, and rich would split option names with escape codes
+PLAIN = {"FORCE_COLOR": None, "NO_COLOR": "1", "COLUMNS": "200"}
+
+
 def cli(*args):
-    r = CliRunner().invoke(build_app(), list(args))
-    return r
+    return CliRunner().invoke(build_app(), list(args), env=PLAIN)
 
 
 def js(*args, code=0):
