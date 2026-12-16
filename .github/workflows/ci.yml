@@ -14,14 +14,38 @@ concurrency:
 permissions:
   contents: read
 
-# Lint runs once. Tests run as a matrix of shards (see tests/ci_shards.py):
-# - timing-1, timing-2: every test marked `timing` (tests/station plus any module that reads a clock for
-#   a figure), run serially, so no other test shares their runner's CPU.
-# - rest-1, rest-2: everything else, split by module and run with pytest-xdist.
-# `ci` is the one check to require: it fails unless lint and every shard passed and the shards together
-# ran exactly the tests that `pytest --collect-only` finds.
+# `changes` decides whether the timing shards run (tests/rules/timing_paths.py, CHI-1148). Lint runs once. Tests run
+# as shards (see tests/ci_shards.py):
+# - test-timing: timing-1, timing-2: every test marked `timing` (tests/station plus any module that reads a clock
+#   for a figure), run serially, so no other test shares their runner's CPU. They run on a push to main, on a PR
+#   with the `timing` label and on a PR that changes risky paths; otherwise the job is skipped.
+# - test: rest-1, rest-2: everything else, split by module and run with pytest-xdist. Always runs.
+# `ci` is the one check to require and it never skips: it fails unless `changes`, lint, rest and Postgres passed,
+# the timing shards passed when they were required (or were skipped when they were not), and the shards together
+# ran exactly the tests that `pytest --collect-only` finds (tests/rules/ci_gate.py, tests/rules/shard_count.py).
 
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      timing: ${{ steps.decide.outputs.timing }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # `git diff base...head` needs the merge base
+      - name: Do the timing shards run? (prints every path that says yes)
+        id: decide
+        # Event data goes in through env, never pasted into the script. A push (main) always runs timing.
+        env:
+          EVENT: ${{ github.event_name }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: >
+          python3 tests/rules/timing_paths.py --event "$EVENT" --labels-json "$LABELS" --base "$BASE" --head "$HEAD"
+
   lint:
     name: lint
     runs-on: ubuntu-latest
@@ -43,8 +67,10 @@ jobs:
           ${{ github.event.pull_request.base.sha }}
           ${{ github.event.pull_request.head.sha }}
       - name: Count every collected test
+        # `-m "not timing"` makes the last line "N/M tests collected": N without the timing tests (what the
+        # shards run when timing is skipped), M all of them (CHI-1148).
         if: ${{ !cancelled() }}
-        run: uv run pytest --collect-only -q | tail -n 1 | tee collected.txt
+        run: uv run pytest --collect-only -q -m "not timing" | tail -n 1 | tee collected.txt
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
@@ -53,6 +79,39 @@ jobs:
 
   test:
     name: test (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    # A wall-clock cap per shard, not a test limit.
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: rest-1
+            args: -m "not timing" --shard 1/2 -n auto
+            timeout: 25
+          - shard: rest-2
+            args: -m "not timing" --shard 2/2 -n auto
+            timeout: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version-file: .python-version
+      - run: uv sync --frozen
+      - run: uv run pytest ${{ matrix.args }} --junitxml=junit-${{ matrix.shard }}.xml
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          overwrite: true  # a rerun of failed jobs replaces the shard's results from the earlier attempt (CHI-1138)
+          name: junit-${{ matrix.shard }}
+          path: junit-${{ matrix.shard }}.xml
+
+  # The timing shards. Skipped (not failed) unless `changes` says timing=true; `ci` accepts the skip only then.
+  test-timing:
+    name: test (${{ matrix.shard }})
+    needs: changes
+    if: ${{ needs.changes.outputs.timing == 'true' }}
     runs-on: ubuntu-latest
     # A wall-clock cap per shard, not a test limit. timing-1 runs 16 to 22 min on its own (CHI-1093); rebalancing the
     # shards is a follow-up.
@@ -66,12 +125,6 @@ jobs:
             timeout: 35
           - shard: timing-2
             args: -m timing --shard 2/2
-            timeout: 25
-          - shard: rest-1
-            args: -m "not timing" --shard 1/2 -n auto
-            timeout: 25
-          - shard: rest-2
-            args: -m "not timing" --shard 2/2 -n auto
             timeout: 25
     steps:
       - uses: actions/checkout@v4
@@ -133,19 +186,32 @@ jobs:
   ci:
     name: ci
     if: ${{ always() }}
-    needs: [lint, test, postgres]
+    needs: [changes, lint, test, test-timing, postgres]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Lint, every shard and the Postgres job passed
-        run: |
-          echo "lint=${{ needs.lint.result }} test=${{ needs.test.result }} postgres=${{ needs.postgres.result }}"
-          test "${{ needs.lint.result }}" = success
-          test "${{ needs.test.result }}" = success
-          test "${{ needs.postgres.result }}" = success
       - uses: actions/checkout@v4
+      - name: Lint, rest, Postgres and (when required) timing passed
+        # Results go in through env. tests/rules/ci_gate.py fails on anything but the exact expected results, so a
+        # skipped, cancelled or failed job cannot turn this check green; the timing shards may be skipped only
+        # when `changes` said timing=false.
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          TIMING: ${{ needs.changes.outputs.timing }}
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+          TIMING_TEST: ${{ needs.test-timing.result }}
+          POSTGRES: ${{ needs.postgres.result }}
+        run: python3 tests/rules/ci_gate.py "$CHANGES" "$TIMING" "$LINT" "$TEST" "$TIMING_TEST" "$POSTGRES"
       - uses: actions/download-artifact@v4
         with:
           path: results
-      - name: Shards ran every collected test
-        run: python3 tests/rules/shard_count.py results 4
+      - name: Shards ran every collected test (all four, or the two rest shards when timing was skipped)
+        env:
+          TIMING: ${{ needs.changes.outputs.timing }}
+        run: |
+          if [ "$TIMING" = true ]; then
+            python3 tests/rules/shard_count.py results 4 timing
+          else
+            python3 tests/rules/shard_count.py results 2 no-timing
+          fi

@@ -168,23 +168,62 @@ def test_workflow_matrix_covers_every_shard_once():
     import yaml
     wf = yaml.safe_load((TESTS.parent / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
     jobs = wf["jobs"]
-    matrix = jobs["test"]["strategy"]["matrix"]["include"]
+    # the timing shards are their own job (CHI-1148), so `changes` can skip them; the rest shards always run
+    assert "if" not in jobs["test"] and jobs["test-timing"]["if"] == "${{ needs.changes.outputs.timing == 'true' }}"
     seen = []
-    for entry in matrix:
-        m = re.fullmatch(r'-m (timing|"not timing") --shard ([0-9]+)/([0-9]+)( -n auto)?', entry["args"])
-        assert m, entry
-        timing = m.group(1) == "timing"
-        assert timing == (m.group(4) is None), f"timing shards run serially, the rest with xdist: {entry}"
-        seen.append((timing, int(m.group(2)), int(m.group(3))))
+    for name, want_timing in (("test", False), ("test-timing", True)):
+        for entry in jobs[name]["strategy"]["matrix"]["include"]:
+            m = re.fullmatch(r'-m (timing|"not timing") --shard ([0-9]+)/([0-9]+)( -n auto)?', entry["args"])
+            assert m, entry
+            timing = m.group(1) == "timing"
+            assert timing == want_timing, f"{name} runs only {'timing' if want_timing else 'rest'} shards: {entry}"
+            assert timing == (m.group(4) is None), f"timing shards run serially, the rest with xdist: {entry}"
+            seen.append((timing, int(m.group(2)), int(m.group(3))))
     for timing in (True, False):
         ns = {n for t, _, n in seen if t == timing}
         assert len(ns) == 1, f"one shard count per group, got {ns}"
         n = ns.pop()
         assert sorted(k for t, k, _ in seen if t == timing) == list(range(1, n + 1))
-    count_step = jobs["ci"]["steps"][-1]["run"]
-    assert count_step == f"python3 tests/rules/shard_count.py results {len(matrix)}"
+    # the count check expects 4 shards with timing and 2 without, matching the matrices
+    steps = jobs["ci"]["steps"]
+    count_step = steps[-1]["run"]
+    n_rest = len(jobs["test"]["strategy"]["matrix"]["include"])
+    n_timing = len(jobs["test-timing"]["strategy"]["matrix"]["include"])
+    assert f"python3 tests/rules/shard_count.py results {n_rest + n_timing} timing" in count_step
+    assert f"python3 tests/rules/shard_count.py results {n_rest} no-timing" in count_step
     assert jobs["ci"]["name"] == "ci" and set(jobs["ci"]["needs"]) == set(jobs) - {"ci"}
-    assert all(j["timeout-minutes"] == 25 for name, j in jobs.items() if name != "test")
-    # the test job's cap comes per shard: 25 min, except timing-1 at 35 (it runs 16 to 22 min alone, CHI-1093)
-    assert jobs["test"]["timeout-minutes"] == "${{ matrix.timeout }}"
-    assert {e["shard"]: e["timeout"] for e in matrix} == {"timing-1": 35, "timing-2": 25, "rest-1": 25, "rest-2": 25}
+    assert all(j["timeout-minutes"] == 25 for name, j in jobs.items() if name not in ("test", "test-timing"))
+    # each shard's cap comes from its matrix entry: 25 min, except timing-1 at 35 (it runs 16 to 22 min alone, CHI-1093)
+    assert jobs["test"]["timeout-minutes"] == jobs["test-timing"]["timeout-minutes"] == "${{ matrix.timeout }}"
+    entries = jobs["test"]["strategy"]["matrix"]["include"] + jobs["test-timing"]["strategy"]["matrix"]["include"]
+    assert {e["shard"]: e["timeout"] for e in entries} == {"timing-1": 35, "timing-2": 25, "rest-1": 25, "rest-2": 25}
+
+
+def test_ci_is_never_skippable_and_gates_on_the_script():
+    """`ci` is the required check: GitHub counts a skipped required check as passing, so it runs always, and the one
+    step that judges the other jobs is the tested script, fed every result through env."""
+    import yaml
+    jobs = yaml.safe_load((TESTS.parent / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]
+    ci = jobs["ci"]
+    assert ci["if"] == "${{ always() }}"
+    gate = next(s for s in ci["steps"] if "ci_gate.py" in s.get("run", ""))
+    assert gate["run"] == 'python3 tests/rules/ci_gate.py "$CHANGES" "$TIMING" "$LINT" "$TEST" "$TIMING_TEST" "$POSTGRES"'
+    assert gate["env"] == {
+        "CHANGES": "${{ needs.changes.result }}",
+        "TIMING": "${{ needs.changes.outputs.timing }}",
+        "LINT": "${{ needs.lint.result }}",
+        "TEST": "${{ needs.test.result }}",
+        "TIMING_TEST": "${{ needs.test-timing.result }}",
+        "POSTGRES": "${{ needs.postgres.result }}",
+    }
+    assert "continue-on-error" not in str(ci)
+    # the gate runs before the count check, so a failed job stops it first
+    runs = [s.get("run", "") for s in ci["steps"]]
+    assert next(i for i, r in enumerate(runs) if "ci_gate.py" in r) < next(i for i, r in enumerate(runs) if "shard_count.py" in r)
+
+
+def test_collect_step_counts_both_with_and_without_timing():
+    import yaml
+    jobs = yaml.safe_load((TESTS.parent / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]
+    step = next(s for s in jobs["lint"]["steps"] if s.get("name") == "Count every collected test")
+    assert 'pytest --collect-only -q -m "not timing"' in step["run"]

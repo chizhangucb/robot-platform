@@ -15,10 +15,9 @@ import zlib
 from pathlib import Path
 
 import pytest
+from timing_modules import TIMING_DIRS, TIMING_WORDS, is_timing  # noqa: F401  (the rule lives there, CHI-1148)
 
 TESTS = Path(__file__).resolve().parent
-TIMING_DIRS = ("station",)
-TIMING_WORDS = re.compile(r"perf|jitter|latency|p9[59]|monotonic|sleep\(")
 
 
 def _rel(path: Path) -> Path:
@@ -31,10 +30,8 @@ def _rel(path: Path) -> Path:
 def is_timing_module(path: Path) -> bool:
     rel = _rel(path)
     if rel.parts and rel.parts[0] in TIMING_DIRS:
-        return True
-    if TIMING_WORDS.search(rel.name):
-        return True
-    return bool(TIMING_WORDS.search(path.read_text(encoding="utf-8")))
+        return True  # no need to read the file
+    return is_timing(rel, path.read_text(encoding="utf-8"))
 
 
 def parse_shard(value: str) -> tuple[int, int]:
