@@ -2145,7 +2145,12 @@ def close_attempt(platform: Any, *, workspace_id: str, run_id: str, attempt: int
 
         approver = _Said()
     if (ended is None and (entry is not None or est is not None)) or (est is not None and not settled):
-        charged = _provider_clear(platform, h, entry, run_id, n, adapter, settings)  # a job may have started
+        charged, sure = _provider_clear(platform, h, entry, run_id, n, adapter, settings)  # a job may have started
+        if not sure and est is not None and not settled and amt < est.entry.amount:
+            note = (f"the adapter cannot name job {(entry or {}).get('job_id')} and the provider's list shows none of "
+                    "its resources stopped with a known charge (the list may lag), so a close records at least its "
+                    f"estimate: {est.entry.amount}, not the {amt} given")
+            amt = est.entry.amount
         told = ended if ended is not None and not ended.get("closed_by") else \
             next((e for e in j.of("outcome") if e.get("attempt") == n), None)
         try:  # what its runner was told, as a sweep counts it: the larger figure, whole cents up
@@ -2221,11 +2226,13 @@ def close_attempt(platform: Any, *, workspace_id: str, run_id: str, attempt: int
 
 
 def _provider_clear(platform: Any, h: Mapping[str, Any], entry: Mapping[str, Any] | None, run_id: str, n: int,
-                    adapter: Any, settings: str | Path | None) -> Decimal:
+                    adapter: Any, settings: str | Path | None) -> tuple[Decimal, bool]:
     """Refuse a close while the provider's list cannot be read, or shows billing either this attempt's job or, when
     the attempt names no job (its submit's outcome is unknown, or its runner died before naming it), anything no
     attempt of any run names: that may be this attempt's machine. Returns what the provider says this attempt's job
-    charged (whole cents up; 0 when it names no job or lists nothing it can price)."""
+    charged (whole cents up; 0 when it names no job or lists nothing it can price), and whether that is the word on
+    it: False when the adapter cannot name the job and the list does not show its resources stopped with a known
+    charge (a lagging list shows nothing for a job that still bills)."""
     target = str(h.get("target") or "")
     if adapter is None:
         try:
@@ -2257,8 +2264,8 @@ def _provider_clear(platform: Any, h: Mapping[str, Any], entry: Mapping[str, Any
                                        "leftover, or at the provider)")
         try:  # a job the list does not show may still run: the adapter must say it is over, if it can name it
             st = adapter.status(job_id)
-        except KeyError:  # an adapter opened here cannot name a job another process started: the list is the word
-            st = None
+        except KeyError:  # an adapter opened here cannot name a job another process started: only a list that shows
+            st = None  # its resources stopped and priced says it is over
         except Exception as e:  # noqa: BLE001
             raise JobsRefused("close", f"attempt {n} of run {run_id}: the status of its job {job_id} cannot be read "
                                        f"({type(e).__name__}: {e}), so whether it still runs cannot be told") from None
@@ -2266,14 +2273,16 @@ def _provider_clear(platform: Any, h: Mapping[str, Any], entry: Mapping[str, Any
             raise JobsRefused("close", f"attempt {n} of run {run_id}: the adapter says its job {job_id} is "
                                        f"{st.state!r}; stop it first (rplat jobs sweep --terminate, or at the "
                                        "provider)")
-        return cents_up(sum(float(r.cost_usd) for r in resources if r.job_id == job_id and r.cost_known))
+        its = [r for r in resources if r.job_id == job_id]
+        sure = st is not None or (bool(its) and all(r.cost_known for r in its))
+        return cents_up(sum(float(r.cost_usd) for r in its if r.cost_known)), sure
     named = _attempts_by_job(platform.meta)
     stray = [r.id for r in resources if r.billing and not (r.job_id and r.job_id in named)]
     if stray:
         raise JobsRefused("close", f"attempt {n} of run {run_id} names no job, and target {target} lists {stray} "
                                    "billing that no attempt names: one may be this attempt's machine; stop them first "
                                    "(rplat jobs sweep --terminate)")
-    return Decimal("0.00")
+    return Decimal("0.00"), True
 
 
 def _numbers(j: Journal) -> set[int]:

@@ -816,3 +816,30 @@ def test_a_close_with_a_fresh_adapter_falls_back_to_the_providers_list_for_a_job
             fc.cancel(jid)
         for x in fc.resources():
             fc.terminate(x.id)
+
+
+# ---------------------------------------------------------------- PR 112 round 3 (live lane)
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_a_close_through_an_adapter_that_cannot_name_the_job_frees_money_only_on_a_list_that_prices_it(tmp_path,
+                                                                                                       listed):
+    """Round 3 blocker: with status raising KeyError the list alone decided, and a lagging list that showed nothing
+    for a job still billing let a close at 0.00 free the estimate (spent 5.48 of 5.00). Now only a list showing the
+    job's resources stopped with a known charge lets it go below the estimate; showing nothing, it records the
+    estimate."""
+    p, fc = home(tmp_path), cloud(tmp_path)
+    jid = fc.submit(JobSpec(name="other", command=("true",), max_cost_usd=1.0, max_seconds=60))
+    try:
+        fc.wait(jid)
+        rid = "job_00000000000000f1"
+        _orphan_claim(p, rid, attempt_entry=True, job_id=jid, runner=dead_runner())
+        fresh = FakeCloud(root=fc.root if listed else tmp_path / "lagging", usd_per_hour=36.0)  # as the CLI opens it
+        done = jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="0.00", reason="host died",
+                                  member_id=MEM, approver=_alice(p), adapter=fresh, policy=policy())
+        charge = jobs.cents_up(sum(x.cost_usd for x in fc.resources()))
+        assert done.amount == (str(charge) if listed else "1.00"), done
+        assert ("at least its estimate" in done.note) == (not listed)
+    finally:
+        for x in fc.resources():
+            fc.terminate(x.id)
