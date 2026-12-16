@@ -19,14 +19,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sim"))
 from sim6_loop import ARM, STEPS_PER_CALL, make_station  # noqa: E402
 
 TICKS, HOLD, GAP, HZ, CAM_HZ = 500, 100, 75, 50.0, 25.0  # 10 s of motion, 2 s hold, 1.5 s between episodes
-# The pure numpy renderer: CI has no GL context. Its wrist view stays identical for seconds while the arm moves (it
-# draws nothing the wrist sees changing), which is the stand-in's limit and not a fault, so only the two fixed
-# cameras are recorded. The reviewer's MuJoCo recording with all three cameras passes the gate.
-CAMS = ("overhead", "front")
+# The pure numpy renderer: CI has no GL context. All three cameras, the wrist one included: its surfaces carry a
+# world-fixed texture, so a wrist camera moving over one surface filling its view still changes its picture (CHI-984).
+CAMS = ("overhead", "front", "wrist")
 RENDERER = "flat"
 
 
-def record(path: Path, episodes: int = 2, *, freeze_front_after: int | None = None) -> Path:
+def record(path: Path, episodes: int = 2, *, freeze: str | None = None, freeze_after: int | None = None) -> Path:
     reset_stations()
     clock, robot, s0, policy = make_station()
     draw = slots.create("renderer", RENDERER)
@@ -37,7 +36,7 @@ def record(path: Path, episodes: int = 2, *, freeze_front_after: int | None = No
     for c in CAMS:
         w.add_camera(f"cam_{c}", CAM_HZ)
     next_cam = clock()
-    step, last, n_front, frozen = 0, None, 0, None
+    step, last, n_frozen, frozen = 0, None, 0, None
 
     def jpeg(img):
         b = io.BytesIO()
@@ -45,16 +44,16 @@ def record(path: Path, episodes: int = 2, *, freeze_front_after: int | None = No
         return b.getvalue()
 
     def sense():
-        nonlocal next_cam, n_front, frozen
+        nonlocal next_cam, n_frozen, frozen
         t = clock()
         w.joint_states(ARM, t, list(map(float, robot.observe().joints)))
         if t >= next_cam:
             next_cam += int(1e9 / CAM_HZ)
             for c in CAMS:
                 data = jpeg(draw.render(robot, c, 64, 48))
-                if c == "front" and freeze_front_after is not None:
-                    n_front += 1
-                    if n_front > freeze_front_after:  # the driver hangs and keeps handing over its last frame
+                if c == freeze and freeze_after is not None:
+                    n_frozen += 1
+                    if n_frozen > freeze_after:  # the driver hangs and keeps handing over its last frame
                         frozen = frozen or data
                         data = frozen
                 w.image(f"cam_{c}", t, data)
@@ -118,8 +117,15 @@ def test_a_correct_sim6_session_with_holds_and_gaps_passes(session):
     assert r.passed and r.clean, r.render()
 
 
-def test_a_camera_frozen_while_the_arm_moves_still_fails(tmp_path):
-    path = record(tmp_path / "frozen.mcap", episodes=1, freeze_front_after=60)  # from 2.4 s into the motion
+def test_the_wrist_camera_is_in_the_gated_recording(session):
+    topics = {s.topic for s in SessionReader(session).streams()}
+    assert "/camera/cam_wrist/image/compressed" in topics
+    assert longest_repeat(session, "/camera/cam_wrist/image/compressed") >= 10  # it holds still in the holds too
+
+
+@pytest.mark.parametrize("cam", ["front", "wrist"])
+def test_a_camera_frozen_while_the_arm_moves_still_fails(tmp_path, cam):
+    path = record(tmp_path / "frozen.mcap", episodes=1, freeze=cam, freeze_after=60)  # from 2.4 s into the motion
     r = gate_session(path)
     assert [c.name for c in r.failed] == ["repeated_frames"], r.render()
-    assert {f.stream for f in r.failed[0].findings} == {"/camera/cam_front/image/compressed"}
+    assert {f.stream for f in r.failed[0].findings} == {f"/camera/cam_{cam}/image/compressed"}

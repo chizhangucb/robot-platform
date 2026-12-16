@@ -142,8 +142,9 @@ def test_teleop_rows_are_tagged_human_and_the_episode_has_no_checkpoint(tmp_path
 
 
 def test_teleop_commands_go_through_system0_only(tmp_path):
-    """A fast device inside the read bound is followed only as fast as System 0 lets the arm move."""
-    r = teleop_rig(tmp_path, SimLeader(waypoints=[(1.0, 0.5, 1.0, 0.5, 0.5, 0.5)], speed=4.0, tremor=0.0),
+    """A fast device inside the read bound (2.8 rad/s, under sim6's 3 rad/s: S2 refuses faster) is followed only as
+    fast as System 0 lets the arm move."""
+    r = teleop_rig(tmp_path, SimLeader(waypoints=[(1.0, 0.5, 1.0, 0.5, 0.5, 0.5)], speed=2.8, tremor=0.0),
                    episode_s=1.0)
     res = r.loop.run_episode(ic())
     r.loop.close()

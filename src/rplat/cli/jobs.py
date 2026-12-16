@@ -5,12 +5,13 @@
   rplat jobs resume job_... --member mem_...                      # a failed run, from its mirror
   rplat jobs list                                                 # state, cost so far, anything still running
   rplat jobs sweep [--on gpu] [--terminate]                       # leftovers: alert, and stop them
+  rplat jobs close job_... --attempt 2 --amount 0.40 --reason "..." --member mem_...   # what nothing else ends
 
 Every attempt goes through the cost ledger (``rplat ledger``): its maximum is admitted against the cap before it
 starts, and its actual is recorded once the provider says it stopped. Exit codes: 0 done, 1 failed (or something
-still bills, or a provider could not be checked, or a teardown could not be confirmed, or checkpoints were lost:
-not all mirrored before the machine was stopped at its cap), 2 refused before anything started, 3 waiting for a
-person's yes.
+still bills, or a provider could not be checked, or a teardown could not be confirmed, or a charge cannot be told,
+or a sweep found a problem it could not settle, or checkpoints were lost: not all mirrored before the machine was
+stopped at its cap), 2 refused before anything started, 3 waiting for a person's yes.
 """
 from __future__ import annotations
 
@@ -65,8 +66,23 @@ def _load() -> str:
         return "load average unknown"
 
 
+def _flags(r: Any) -> list[str]:
+    """What still needs a person after a run, whatever its state says."""
+    out = []
+    if any(a.leftovers for a in r.attempts):
+        out.append("LEFTOVER STILL BILLING")
+    if any(a.teardown_unconfirmed for a in r.attempts):
+        out.append("TEARDOWN UNCONFIRMED")
+    if any(a.cost_unknown for a in r.attempts):
+        out.append("COST UNKNOWN")
+    if any(a.unmirrored for a in r.attempts):
+        out.append("CHECKPOINTS LOST")
+    return out
+
+
 def _run_text(r: Any) -> str:
-    lines = [f"{r.state}: run {r.run_id}  ({r.reason})"]
+    flags = _flags(r)
+    lines = [f"{r.state}{' BUT ' + ', '.join(flags) if flags else ''}: run {r.run_id}  ({r.reason})"]
     for a in r.attempts:
         lines.append(f"  attempt {a.number} {a.state}{' (dropped)' if a.dropped else ''}  job {a.job_id}  "
                      f"cost {a.cost_usd:.6f} USD  estimate {a.estimate_id}  actual {a.actual_id}"
@@ -74,6 +90,8 @@ def _run_text(r: Any) -> str:
                      + (f"  LEFTOVER still billing: {a.leftovers}" if a.leftovers else "")
                      + (f"  TEARDOWN UNCONFIRMED: {a.teardown_unconfirmed}; estimate outstanding, alert raised"
                         if a.teardown_unconfirmed else "")
+                     + (f"  COST UNKNOWN: {a.cost_unknown}; settle it with rplat jobs close {r.run_id} --attempt "
+                        f"{a.number}" if a.cost_unknown else "")
                      + (f"  CHECKPOINTS LOST: {a.lost if a.lost is not None else 'which ones cannot be told'} "
                         f"({a.unmirrored}); machine stopped, alert raised" if a.unmirrored else ""))
         if a.detail:
@@ -92,8 +110,7 @@ def _finish(ctx: typer.Context, as_json: bool, res: Any) -> None:
     emit(res.to_dict() | {"load": _load()}, wants_json(ctx, as_json), _run_text(res))
     if res.state == "waiting_approval":
         raise typer.Exit(3)
-    if res.state != "succeeded" or any(a.leftovers or a.teardown_unconfirmed or a.unmirrored
-                                       for a in res.attempts):
+    if res.state != "succeeded" or _flags(res):
         raise typer.Exit(1)
 
 
@@ -242,7 +259,8 @@ def register(app: typer.Typer) -> None:
     def list_cmd(ctx: typer.Context, workspace: str = WorkspaceOption, compute_settings: Path = ComputeOption,
                  as_json: bool = JsonOption) -> None:
         """Every run: state, attempts and cost so far; then anything still running or billing, from each provider's
-        own list. Exit 1 if a leftover still bills or a target could not be checked."""
+        own list. Exit 1 if a leftover still bills, a target could not be checked, or a sweep found a problem (a
+        charge that cannot be told, an attempt it cannot end): each needs a person."""
         from rplat.improve.jobs import leftover_alerts, list_runs
 
         p = _platform()
@@ -259,8 +277,10 @@ def register(app: typer.Typer) -> None:
             for a in r["attempts"]:
                 lines.append(f"    attempt {a['attempt']} {a['state']}{' (dropped)' if a['dropped'] else ''}  "
                              f"job {a['job_id']}  " + (f"actual {a['actual']}" if a["actual"] is not None else
-                                                      f"estimate {a['estimate']} (no actual yet)")
+                                                      (f"estimate {a['estimate']} (no actual yet)"
+                                                       if a["estimate"] is not None else "no estimate"))
                              + ("  LEFTOVER" if a["leftover"] else "")
+                             + (f"  closed by hand by {a['closed_by']}" if a.get("closed_by") else "")
                              + (f"  CHECKPOINTS LOST: {a['lost'] if a['lost'] is not None else 'which cannot be told'}"
                                 if a["unmirrored"] else ""))
             for prob in r["problems"]:
@@ -284,12 +304,15 @@ def register(app: typer.Typer) -> None:
             for prob in rep.problems:
                 lines.append(f"  {rep.target}: cannot check: {prob}")
         unchecked = [rep.target for rep in reps if rep.unchecked]
+        problems = any(rep.problems for rep in reps)
         if unchecked:
             lines.append(f"  unknown: {', '.join(unchecked)} could not be checked")
+        elif problems:
+            lines.append("  not settled: the problems above need a person (rplat jobs close)")
         elif not any_running:
             lines.append("  nothing")
         emit(data, wants_json(ctx, as_json), "\n".join(lines))
-        if unchecked or any(rep.billing_leftovers for rep in reps):
+        if unchecked or problems or any(rep.billing_leftovers for rep in reps):
             raise typer.Exit(1)
 
     @grp.command("sweep")
@@ -298,8 +321,8 @@ def register(app: typer.Typer) -> None:
                   workspace: str = WorkspaceOption, compute_settings: Path = ComputeOption,
                   teardown_s: float = TeardownOption, as_json: bool = JsonOption) -> None:
         """Find resources that bill with no running job (an alert each); with --terminate, stop them and record
-        their actuals once the provider says they stopped. Exit 1 if anything still bills or a target could not be
-        checked."""
+        their actuals once the provider says they stopped. Exit 1 if anything still bills, a target could not be
+        checked, or a problem was found that the sweep could not settle."""
         p = _platform()
         reps = _sweep_all(p, _ws(workspace), on, terminate, compute_settings, teardown_s)
         lines = []
@@ -313,7 +336,39 @@ def register(app: typer.Typer) -> None:
             lines += [f"  problem: {x}" for x in rep.problems]
         emit([r.to_dict() for r in reps], wants_json(ctx, as_json), "\n".join(lines) or "no targets")
         still = _sweep_all(p, _ws(workspace), on, False, compute_settings) if terminate else reps
-        if any(r.billing_leftovers or r.unchecked for r in still):
+        if any(r.billing_leftovers or r.unchecked or r.problems for r in still) or any(r.problems for r in reps):
             raise typer.Exit(1)
+
+    @grp.command("close")
+    def close_cmd(ctx: typer.Context, run: str = typer.Argument(..., help="Run id (job_...)."),
+                  attempt: int = typer.Option(..., "--attempt", help="The attempt to close."),
+                  amount: str = typer.Option(..., "--amount", help="What it cost, as plain money (\"0.40\"), in "
+                                             "the ledger's currency. Anything but its estimate needs a person "
+                                             "signed in."),
+                  reason: str = typer.Option(..., "--reason", help="Why it is closed by hand (recorded)."),
+                  member: str = typer.Option(..., "--member", help="Member id of who closes it."),
+                  workspace: str = WorkspaceOption, settings: Path = SpendOption,
+                  compute_settings: Path = ComputeOption, as_json: bool = JsonOption) -> None:
+        """Close by hand an attempt nothing else ends (a submit whose outcome is unknown, a runner that died before
+        naming its job or ran on another host, a charge the provider cannot tell): settle its estimate at AMOUNT,
+        end it, and end the run once every attempt is settled. Refused while it may still run or bill."""
+        from rplat.cli.improve import spend_approver
+        from rplat.improve.jobs import JobsRefused, close_attempt
+        from rplat.improve.ledger import ApprovalRefused, SpendPolicy
+
+        p = _platform()
+        try:
+            res = close_attempt(p, workspace_id=_ws(workspace), run_id=run, attempt=attempt, amount=amount,
+                                reason=reason, member_id=member, approver=spend_approver(p),
+                                settings=compute_settings, policy=SpendPolicy.load(p.home, settings))
+        except (JobsRefused, ApprovalRefused) as e:
+            _refuse(str(e))
+        d = res.to_dict()
+        emit(d, wants_json(ctx, as_json), "\n".join([
+            f"closed: run {run} attempt {attempt}"
+            + (f"  actual {res.amount} ({res.actual_id})" if res.actual_id else "  (no estimate to settle)"),
+            "  attempt end written" if res.attempt_end else "  attempt already had its end",
+            f"  run ended {res.run_end['state']}" if res.run_end else "  run not ended (other attempts open, or it "
+            "already has an end)"] + ([f"  note: {res.note}"] if res.note else [])))
 
     app.add_typer(grp, name="jobs")

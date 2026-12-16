@@ -2,10 +2,72 @@
 from __future__ import annotations
 
 import math
+import numbers
 from collections.abc import Callable, Sequence
+from typing import Any
+
+import yaml
 
 from rplat.adapters.teleop._path import JOINTS, Stamper, Trajectory
 from rplat.slots import Teleop, TeleopReading, register
+
+#: The keys of a leader path file (``read_path``), every one required.
+PATH_KEYS = ("units", "joints", "speed", "waypoints")
+
+
+def _real(x: object) -> bool:
+    """A finite real number: an int or float (numpy's too), never a bool or a string, never NaN or infinite, never
+    an int too large to be a float."""
+    if not isinstance(x, numbers.Real) or isinstance(x, bool) or type(x).__name__ == "bool_":
+        return False
+    try:
+        return math.isfinite(float(x))
+    except (OverflowError, ValueError, TypeError):
+        return False
+
+
+def read_path(text: str) -> dict[str, Any]:
+    """A leader path file (YAML or JSON) read into ``SimLeader`` arguments: ``waypoints``, ``speed`` and ``joints``.
+    The file states all of them and its units, nothing else::
+
+        units: rad              # the only unit taken; never assumed
+        joints: [shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper]
+        speed: 0.8              # rad/s along the path, max-norm, > 0
+        waypoints:              # one or more poses, one value per joint, in ``joints`` order
+          - [-0.58, 0.56, 0.76, 1.58, 0.0, 0.0]
+
+    The joints are matched to the arm's by name when the device is used, so a path for another arm is refused then.
+    Anything missing, unknown, blank or not a finite number is a ``ValueError`` that names it."""
+    from rplat import yamlfile
+
+    try:
+        d = yamlfile.load(text)
+    except yaml.YAMLError as e:
+        raise ValueError(f"not YAML: {' '.join(str(e).split())}") from None
+    if not isinstance(d, dict):
+        raise ValueError(f"must be a mapping with {list(PATH_KEYS)}, got {type(d).__name__}")
+    keys = {str(k) for k in d}
+    if keys - set(PATH_KEYS):
+        raise ValueError(f"unknown keys {sorted(keys - set(PATH_KEYS))}; known: {list(PATH_KEYS)}")
+    if set(PATH_KEYS) - keys:
+        raise ValueError(f"missing {sorted(set(PATH_KEYS) - keys)}: a leader path states every one of "
+                         f"{list(PATH_KEYS)}")
+    if d["units"] != "rad":
+        raise ValueError(f"units must be 'rad', got {d['units']!r}")
+    joints = d["joints"]
+    if not (isinstance(joints, list) and joints and all(isinstance(j, str) and j.strip() for j in joints)
+            and len(set(joints)) == len(joints)):
+        raise ValueError(f"joints must be a list naming each joint once, got {joints!r}")
+    if not _real(d["speed"]) or d["speed"] <= 0:
+        raise ValueError(f"speed must be a finite number > 0 (rad/s), got {d['speed']!r}")
+    wps = d["waypoints"]
+    if not (isinstance(wps, list) and wps):
+        raise ValueError(f"waypoints must be a list of one or more poses, got {wps!r}")
+    for i, w in enumerate(wps):
+        if not (isinstance(w, list) and len(w) == len(joints) and all(_real(x) for x in w)):
+            raise ValueError(f"waypoint {i} must be {len(joints)} finite numbers (rad), one per joint, got {w!r}")
+    return {"waypoints": tuple(tuple(float(x) for x in w) for w in wps), "speed": float(d["speed"]),
+            "joints": tuple(joints)}
 
 
 @register("teleop", "sim_leader")
@@ -25,16 +87,21 @@ class SimLeader(Teleop):
     def __init__(self, arm: str = "follower", waypoints: Sequence[Sequence[float]] = (), speed: float = 0.8,
                  tremor: float = 0.002, seed: int = 0, clock_ns: Callable[[], int] | None = None,
                  joints: Sequence[str] = JOINTS):
-        if not (isinstance(tremor, (int, float)) and math.isfinite(tremor) and tremor >= 0):
+        if not (_real(tremor) and tremor >= 0):
             raise ValueError(f"tremor must be finite and >= 0, got {tremor!r}")
+        if not (_real(speed) and speed > 0):
+            raise ValueError(f"speed must be finite and > 0, got {speed!r}")
         self.joints = tuple(str(j) for j in joints)
-        if not self.joints or len(set(self.joints)) != len(self.joints):
+        if not self.joints or len(set(self.joints)) != len(self.joints) or not all(self.joints):
             raise ValueError(f"joints must name each joint once, got {list(joints)!r}")
         self.arm = arm
-        self.waypoints = tuple(tuple(float(x) for x in w) for w in waypoints)
-        if any(len(w) != len(self.joints) for w in self.waypoints):
+        wps = [tuple(w) for w in waypoints]
+        if any(len(w) != len(self.joints) for w in wps):
             raise ValueError(f"every waypoint needs one value per joint {list(self.joints)}")
-        self.speed = speed
+        if not all(_real(x) for w in wps for x in w):
+            raise ValueError("every waypoint value must be a finite number (rad); a bool or a string is not")
+        self.waypoints = tuple(tuple(float(x) for x in w) for w in wps)
+        self.speed = float(speed)
         self.tremor = float(tremor)
         self.seed = seed
         self.connected = False

@@ -48,6 +48,19 @@ def rig(tmp_path):
     return make_rig(tmp_path)
 
 
+def grant(rig, episode_id: str, fmt: str) -> None:
+    """Allow ``fmt`` for ``episode_id`` as an Admin of the rig's workspace does: through ``Index.decide_export``
+    and every check of it (R2: ``add_label(..., "allowed_export", ...)`` is that call)."""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "data"))
+    from export_helpers import admin_of
+
+    rig.ds.index.add_label(episode_id, "allowed_export", fmt, member_id=admin_of(rig.platform.meta, rig.ws),
+                           meta=rig.platform.meta)
+
+
 def make_rig(tmp_path):
     """The B10 rig: a sim6 station, an L3 twin, and a revision of two real demos. A plain function, so a child
     process can build one too."""
@@ -173,7 +186,7 @@ def test_generated_episodes_ingest_and_keep_their_source(rig):
 def test_source_survives_revise_split_and_export(rig, tmp_path):
     done = _gen(rig, count=2)
     for eid in done.episode_ids:
-        rig.ds.index.add_label(eid, "allowed_export", "rlds")
+        grant(rig, eid, "rlds")
     rig.ds.refresh()
     revised = revise(rig.ds, RevisionRecipe.from_dict({
         "name": "derived", "task": rig.task, "sessions": [done.session_id],
@@ -209,7 +222,7 @@ def test_a_seeded_failure_reproduces(rig):
     from rplat.twin.reproduce import actions_of
     recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
     result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
-                       times_ns=recorded.times_ns, station_id=rig.station.id)
+                       times_ns=recorded.times_ns, station_id=rig.station.id, states=recorded.states)
     assert result.reproduced is True
     assert result.replay_succeeded is False
     assert result.seed == FAIL_SEED
@@ -229,7 +242,7 @@ def test_a_success_labeled_as_failure_does_not_count(rig):
     from rplat.twin.reproduce import actions_of
     recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
     result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
-                       times_ns=recorded.times_ns, station_id=rig.station.id)
+                       times_ns=recorded.times_ns, station_id=rig.station.id, states=recorded.states)
     assert result.reproduced is False
     assert "succeeded" in result.reason
 
@@ -246,7 +259,7 @@ def test_unknown_outcome_and_blank_condition_are_refused(rig):
     recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
     with pytest.raises(ReproduceRefused, match="outcome is 'unknown'"):
         reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
-                  times_ns=recorded.times_ns, station_id=rig.station.id)
+                  times_ns=recorded.times_ns, station_id=rig.station.id, states=recorded.states)
 
 
 def test_a_provenance_that_does_not_name_the_twin_is_refused():
@@ -363,7 +376,7 @@ def test_replay_uses_the_recorded_rate(rig):
     recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
     assert recorded.hz == pytest.approx(25.0)
     result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
-                       times_ns=recorded.times_ns, station_id=rig.station.id)
+                       times_ns=recorded.times_ns, station_id=rig.station.id, states=recorded.states)
     assert result.reproduced is True
     assert result.replay_succeeded is False
 
