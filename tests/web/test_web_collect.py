@@ -216,3 +216,42 @@ def test_the_outlined_cells_are_where_the_next_collection_puts_the_ball(fresh_si
     placed = [grid.cell(*e.initial_condition.objects["ball"][:2]) for e in sorted(new, key=lambda e: e.index)]
     assert placed == [tuple(x) for x in view["coverage"]["next"]]
     assert set(placed) == set(outlined)
+
+
+def test_a_relative_home_still_means_the_servers_home_in_the_command(seeded_home, tmp_path, monkeypatch):
+    """Found live: a server started on a relative home (``.tmp/live-home``) ran the command in its private cwd,
+    where the same relative path is another place. Paths reach the command absolute, as the server reads them."""
+    import shutil
+    from pathlib import Path
+
+    from rplat.api.routes import sessions
+    from web_kit import build_site
+
+    shutil.copytree(seeded_home, tmp_path / "home")
+    monkeypatch.chdir(tmp_path)
+    s = build_site(Path("home"), allow_fakes=True)
+    monkeypatch.setattr(sessions, "collect_command", lambda **kw: [
+        sys.executable, "-c", "import sys; from rplat.config import Config; c = Config.load(create_home=False); "
+        "print(f'home={c.home} absolute={c.home.is_absolute()}', file=sys.stderr); sys.exit(1)"])
+    r = s.client("eng").post(f"/workspaces/{WS}/stations/{s.station_id}/sessions", json={"episodes": 1},
+                             headers={"origin": ORIGIN})
+    assert r.status_code == 409
+    said = r.json()["detail"].split("home=", 1)[1]
+    assert said.endswith(" absolute=True"), said
+    assert Path(said.removesuffix(" absolute=True")).resolve() == (tmp_path / "home").resolve()
+
+
+def test_relative_slot_paths_reach_the_command_absolute():
+    from pathlib import Path
+
+    import yaml
+
+    from rplat.api.routes import sessions
+    from rplat.config import Config, SlotChoice
+
+    cfg = Config(home=Path("rel-home"), meta=SlotChoice("sqlite", {"path": "db/meta.db"}),
+                 blob=SlotChoice("local", {"root": "/abs/blobs"}), allow_fakes=False)
+    d = yaml.safe_load(sessions.child_config(cfg))
+    assert Path(d["home"]).is_absolute() and d["home"].endswith("rel-home")
+    assert Path(d["meta"]["config"]["path"]).is_absolute() and d["meta"]["config"]["path"].endswith("db/meta.db")
+    assert d["blob"]["config"]["root"] == "/abs/blobs" and d["allow_fakes"] is False

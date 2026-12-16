@@ -24,6 +24,7 @@ MAX_EPISODES = 20  # one request collects at most this many (about 2 s each in s
 TELEOPS = ("sim_leader", "scripted_expert")  # hands-free teleop devices; a keyboard needs a terminal
 SIM_STATIONS = ("sim6",)  # the simulated stations this server can run (``rplat collect --station``)
 COLLECT_TIMEOUT_S = 30.0 + 15.0 * MAX_EPISODES  # sim time: about 2 s an episode on this Mac, plus start up
+PATH_KEYS = frozenset({"path", "root"})  # slot config keys that name a file or folder (``Config.resolve``)
 DEFAULT_EPISODES = 5  # what the form sends unless changed, and how many next cells the map outlines
 STOP_GRACE_S = 30.0  # after a Ctrl-C, how long the command has to seal its session before it is killed
 _RUNNING = threading.Lock()
@@ -133,15 +134,22 @@ def collect_command(*, station: str, teleop: str, episodes: int, workspace_id: s
 
 def child_config(config: Any) -> str:
     """The server's own settings as an ``rplat.yaml``: ``rplat collect`` reads one from its cwd, which must not
-    move it to another home or allow fakes the server refuses, so its cwd holds this one."""
+    move it to another home or allow fakes the server refuses, so its cwd holds this one. Paths go absolute
+    (the home, and a slot's ``path`` or ``root``): the command runs in another cwd."""
+    import os
+
     import yaml
 
     from rplat.config import CHOOSABLE
 
-    def slot(c: Any) -> Any:
-        return None if c is None else {"adapter": c.adapter, "config": dict(c.config)}
+    def absolute(v: Any) -> Any:  # read from the server's cwd, as the server read it, not the command's
+        return os.path.abspath(os.path.expanduser(v)) if isinstance(v, str) and v else v
 
-    d: dict[str, Any] = {"home": str(config.home), "allow_fakes": bool(config.allow_fakes),
+    def slot(c: Any) -> Any:
+        return None if c is None else {"adapter": c.adapter, "config": {
+            k: absolute(v) if k in PATH_KEYS else v for k, v in c.config.items()}}
+
+    d: dict[str, Any] = {"home": absolute(str(config.home)), "allow_fakes": bool(config.allow_fakes),
                          "quota": {"warn_fraction": config.warn_fraction}, "sync": slot(config.sync)}
     if config.cap_bytes is not None:
         d["quota"]["cap_bytes"] = config.cap_bytes
