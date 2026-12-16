@@ -384,7 +384,7 @@ def test_the_station_own_store_is_never_a_sync_target(tmp_path):
 
 def test_another_writer_between_the_check_and_the_upload_is_caught(tmp_path):
     rig = Rig(tmp_path)
-    task_blob = "shared/notes.bin"
+    task_blob = f"artifacts/{sha(b'station bytes')}.bin"  # named for its content: a key that goes
     rig.station.blob.put(task_blob, b"station bytes")
     real = rig.server.blob._inner.put
 
@@ -402,11 +402,12 @@ def test_another_writer_between_the_check_and_the_upload_is_caught(tmp_path):
 
 def test_a_key_the_server_holds_with_other_bytes_is_never_overwritten(tmp_path):
     rig = Rig(tmp_path)
-    rig.station.blob.put("shared/notes.bin", b"station bytes")
-    rig.server.blob.put("shared/notes.bin", b"server bytes")
+    key = f"artifacts/{sha(b'station bytes')}.bin"
+    rig.station.blob.put(key, b"station bytes")
+    rig.server.blob.put(key, b"server bytes")
     assert rig.syncer.drain(0).exit_code == 4
-    assert rig.server.blob.get("shared/notes.bin") == b"server bytes"
-    assert why(rig, "blob:shared/notes.bin")[0] == REFUSED
+    assert rig.server.blob.get(key) == b"server bytes"
+    assert why(rig, f"blob:{key}")[0] == REFUSED
 
 
 # ---------------------------------------------------------------- self-check findings (Grok pass)

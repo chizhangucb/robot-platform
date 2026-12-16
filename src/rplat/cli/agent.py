@@ -253,7 +253,7 @@ def register(app: typer.Typer) -> None:
                 raise typer.Exit(3) from None
         text = [f"verify {spec.label}: {v['ok']['records']} records and {v['ok']['files']} files the same on the "
                 f"server; {len(v['differs'])} differ; {len(v['missing'])} not synced"]
-        text += [f"  differs {d['item']}: server {d['server_sha256']} station {d['station_sha256']}"
+        text += [f"  differs {d['item']}: {d['why']} (server {d['server_sha256']}, station {d['station_sha256']})"
                  for d in v["differs"]]
         text += [f"  not synced {m['item']} ({m['state']}): {m['why']}" for m in v["missing"][:20]]
         emit(v, wants_json(ctx, as_json), "\n".join(text))

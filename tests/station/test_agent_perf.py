@@ -2,6 +2,7 @@
 sends a 60 MB backlog to a server (half of it arriving between the episodes); every tick's lateness is recomputed
 from the recorded control steps, and p99 must stay under the same 5 ms the loop alone is held to. The sync
 throughput is printed."""
+import hashlib
 import os
 
 import pytest
@@ -34,8 +35,10 @@ def _run(platform, on_episode=None):
 
 
 def _backlog(station, tag):
-    for i in range(BACKLOG_FILES // 2):
-        station.blob.put(f"backlog/{tag}{i:03d}.bin", os.urandom(FILE_BYTES))
+    for _ in range(BACKLOG_FILES // 2):
+        data = os.urandom(FILE_BYTES)
+        # named for its content, as checkpoint artifacts are: a key the sync sends (``key_problem``)
+        station.blob.put(f"backlog/{tag}/{hashlib.sha256(data).hexdigest()}.bin", data)
 
 
 def test_the_sync_worker_adds_no_loop_lateness(tmp_path, monkeypatch):

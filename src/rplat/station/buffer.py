@@ -218,6 +218,14 @@ class Outbox:
                       "WHERE server = ? AND item = ?", (why, int(attempted), server, item.key))
 
     @whole
+    def requeue(self, server: str, item: Item, why: str) -> None:
+        """A synced item the server no longer holds: pending again, with why. A record's ``pushed`` is cleared, so
+        it is put back as new (meta stores have no delete: a record gone from the server was lost there)."""
+        with self._tx() as c:
+            c.execute("UPDATE items SET state = 'pending', why = ?, pushed = CASE WHEN kind = 'blob' THEN pushed "
+                      "ELSE NULL END WHERE server = ? AND item = ? AND state = 'synced'", (why, server, item.key))
+
+    @whole
     def retry_refused(self, server: str) -> int:
         with self._tx() as c:
             return c.execute("UPDATE items SET state = 'pending', why = NULL WHERE server = ? AND state = 'refused'",

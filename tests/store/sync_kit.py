@@ -20,7 +20,7 @@ from rplat.station.buffer import Outbox, outbox_path
 from rplat.station.discovery import SimWiring
 from rplat.station.loop import run_sim_session
 from rplat.store.quota import SYSTEM_WORKSPACE_ID
-from rplat.store.sync import Syncer, local_only, session_keys
+from rplat.store.sync import Syncer, key_problem, local_only, session_keys
 
 SERVER = "srv_test"
 
@@ -164,17 +164,22 @@ def sha(b: bytes) -> str:
 
 def station_view(station: Platform) -> tuple[dict[str, Any], dict[str, str]]:
     """What the station sends: its records by (kind, id) and its files by key -> sha256."""
-    recs, files = {}, {}
+    recs, files, owner, stations = {}, {}, {}, set()
     for cls in ALL_RECORDS:
         for r in station.meta.find(cls):
             if local_only(r) is None:
                 recs[(r.record_kind(), r.id)] = r
                 if r.record_kind() == "session":
                     for k in session_keys(r):
-                        files[k] = sha((Path(station.home) / k).read_bytes())
+                        owner[k] = r
+                        if not station.blob.exists(k):
+                            files[k] = sha((Path(station.home) / k).read_bytes())
+                elif r.record_kind() == "station":
+                    stations.add(r.id)
     for k in station.blob.list():
         files[k] = sha(station.blob.get(k))
-    return recs, files
+    # a key another station could hold stays on the station (``key_problem``)
+    return recs, {k: d for k, d in files.items() if key_problem(k, d, owner, stations) is None}
 
 
 def server_view(server: Platform) -> tuple[dict[str, Any], dict[str, str]]:
