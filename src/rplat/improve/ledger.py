@@ -34,6 +34,12 @@ Data shape:
   racing the job that uses the request is refused, never recorded. With no login configured, or
   no one signed in, approval is refused by name (``no_signed_in_member``); a local owner for a plain home is the
   ``Approver`` seam (B12).
+- **Settled by hand** (``Ledger.settle``, ``rplat ledger settle``): an estimate nothing else will settle (its job was
+  killed before it recorded its actual, or its cost cannot be told) gets its actual from a person, with a reason,
+  named in the note (``"settled": {"by", "asked_by", "reason", "estimate"}``). At or above the estimate it frees
+  nothing, so any member may; below it frees money, so it takes a person signed in with ``train:run``, as a yes
+  does. An estimate a compute job admitted names its run and attempt in its note (``{"seq", "run_id",
+  "attempt"}``) and is settled through ``rplat jobs close``, which checks the run first.
 """
 from __future__ import annotations
 
@@ -271,6 +277,11 @@ class Approver(Protocol):
 
     def approval(self, meta: Any, request: Any) -> Any: ...
 
+    def person(self, meta: Any, workspace_id: str) -> dict[str, Any]:
+        """The person saying yes now (member id, login subject, roles), or ``ApprovalRefused``: a hand settlement
+        below an estimate (``Ledger.settle``) needs one."""
+        ...
+
 
 class NoSignedInMember:
     """A plain local home with no login, or nobody signed in: nobody can say yes, so approval is refused by name.
@@ -284,6 +295,11 @@ class NoSignedInMember:
                               "signed in (rplat login). B12's local owner decides rights, and is not a spend approver here yet")
 
 
+    def person(self, meta: Any, workspace_id: str) -> dict[str, Any]:
+        raise ApprovalRefused("no_signed_in_member", f"{self.why}: settling an estimate below what it admitted "
+                              "needs a person signed in (rplat login)")
+
+
 class SignedInApprover:
     """A yes from the person behind ``token``: authorized through A13's ``Access`` with ``train:run`` in the
     request's workspace, read fresh past every cache. An agent key is refused whatever its roles."""
@@ -291,13 +307,14 @@ class SignedInApprover:
     def __init__(self, access: Any, token: str | None):
         self.access, self.token = access, token
 
-    def approval(self, meta: Any, request: Any) -> Any:
+    def person(self, meta: Any, workspace_id: str) -> dict[str, Any]:
+        """The person behind ``token``, read fresh, holding ``train:run`` in ``workspace_id``: their member id,
+        login subject and roles. Refused (``ApprovalRefused``) for an agent key, no sign-in, no membership or role."""
         from rplat.api.auth import Forbidden, NotFound
-        from rplat.schema import Event
         from rplat.slots.base import AuthError, LoginUnavailable
 
         if self.access is None:
-            return NoSignedInMember().approval(meta, request)
+            raise ApprovalRefused("no_signed_in_member", "no login is configured and nobody is signed in")
         if not isinstance(self.token, str) or not self.token.strip():
             raise ApprovalRefused("not_signed_in", "nobody is signed in: run rplat login")
         try:
@@ -309,9 +326,9 @@ class SignedInApprover:
         if ident.kind != "person":
             raise ApprovalRefused("agent_cannot_approve", "an agent key never approves spend: a person says yes")
         try:
-            p = self.access.authorize(self.token, request.workspace_id, APPROVE_PERMISSION, fresh=True)
+            p = self.access.authorize(self.token, workspace_id, APPROVE_PERMISSION, fresh=True)
         except NotFound:
-            raise ApprovalRefused("not_a_member", f"not a member of workspace {request.workspace_id}") from None
+            raise ApprovalRefused("not_a_member", f"not a member of workspace {workspace_id}") from None
         except Forbidden as e:
             raise ApprovalRefused("missing_role", f"{APPROVE_PERMISSION} is needed to approve spend: {e}") from None
         except AuthError as e:
@@ -320,10 +337,17 @@ class SignedInApprover:
             raise ApprovalRefused("login_unavailable", f"the login service cannot be asked now: {e}") from None
         if p.kind != "person":
             raise ApprovalRefused("agent_cannot_approve", "an agent key never approves spend: a person says yes")
+        return {"member_id": p.member_id, "subject": p.subject, "roles": list(p.roles)}
+
+    def approval(self, meta: Any, request: Any) -> Any:
+        from rplat.schema import Event
+
+        if self.access is None:
+            return NoSignedInMember().approval(meta, request)
+        who = self.person(meta, request.workspace_id)
         d = request.data
         return Event(workspace_id=request.workspace_id, type=APPROVAL_EVENT, data={
-            "request_id": request.id, "amount": d["amount"], "currency": d["currency"], "member_id": p.member_id,
-            "subject": p.subject, "roles": list(p.roles)})
+            "request_id": request.id, "amount": d["amount"], "currency": d["currency"], **who})
 
 
 def approver_for(access: Any, token: str | None) -> Any:
@@ -465,6 +489,11 @@ class Row:
     against: str | None = None  # an actual: the estimate it is recorded against
     request_id: str | None = None
     approval_id: str | None = None
+    #: An estimate admitted for a compute job's attempt (``rplat.improve.jobs``): the run and attempt it is for.
+    run_id: str | None = None
+    attempt: int | None = None
+    #: An actual settled by hand (``Ledger.settle``): who settled it and why.
+    settled: dict[str, Any] | None = None
 
 
 @dataclass
@@ -511,7 +540,7 @@ class Ledger:
     def state(self) -> LedgerState:
         """Every row, checked: contiguous, never changed, every note parsed, one currency, each actual against an
         estimate of this ledger with at most one actual each. Any problem raises ``SpendRefused``."""
-        from rplat.schema import CostEntry
+        from rplat.schema import CostEntry, is_id
 
         if bad := self._store_problems():
             raise SpendRefused(bad)
@@ -541,7 +570,16 @@ class Ledger:
             against = note.get("against") if entry.kind == "actual" else None
             if entry.kind == "actual" and not isinstance(against, str):
                 problems.append(f"ledger row {seq} is an actual that names no estimate")
-            rows.append(Row(seq, entry, against, note.get("request_id"), note.get("approval_id")))
+            run_id, attempt = note.get("run_id"), note.get("attempt")
+            if ("run_id" in note or "attempt" in note) and not (
+                    entry.kind == "estimate" and is_id(run_id, "job") and isinstance(attempt, int)
+                    and not isinstance(attempt, bool) and attempt >= 1):
+                problems.append(f"ledger row {seq} names a run and attempt it cannot be for ({run_id!r}, {attempt!r})")
+            settled = note.get("settled")
+            if settled is not None and not (entry.kind == "actual" and isinstance(settled, dict)):
+                problems.append(f"ledger row {seq}: its hand settlement does not read")
+            rows.append(Row(seq, entry, against, note.get("request_id"), note.get("approval_id"), run_id, attempt,
+                            settled))
             seq += 1
         versions[(CostEntry.record_kind(), row_id(self.workspace_id, seq))] = None  # the free slot
         stray = sorted(set(found) - {r.entry.id for r in rows})
@@ -582,16 +620,24 @@ class Ledger:
                 continue
         raise SpendRefused(f"the ledger moved on every one of {_TRIES} tries: nothing was recorded")
 
-    def admit(self, estimate: Estimate, *, requested_by: str, request: Any = None, approval: Any = None) -> Any:
+    def admit(self, estimate: Estimate, *, requested_by: str, request: Any = None, approval: Any = None,
+              run: tuple[str, int] | None = None) -> Any:
         """Record the job's estimate: its start in the ledger. Refused (``SpendRefused``) when the estimate is in
         another currency, the settings have a problem for a paid job, it would pass the cap, or it is above the
         ask threshold without a usable approval of ``request``. The cap and threshold are checked in the same
-        step that writes the row."""
-        from rplat.schema import CostEntry
+        step that writes the row. ``run`` (a compute run id and attempt number) is written into the row's note, in
+        the same step, so the attempt's estimate is found even if its runner dies before it journals the attempt."""
+        from rplat.schema import CostEntry, is_id
+
+        if run is not None and not (isinstance(run, tuple) and len(run) == 2 and is_id(run[0], "job")
+                                    and isinstance(run[1], int) and not isinstance(run[1], bool) and run[1] >= 1):
+            raise SpendRefused(f"run {run!r} is not a run id and attempt number")
 
         def make(st: LedgerState, seq: int, pins: dict) -> Any:
             problems = self._fit_problems(st, estimate)
             note: dict[str, Any] = {"seq": seq}
+            if run is not None:
+                note.update(run_id=run[0], attempt=run[1])
             if estimate.paid:
                 if not problems and estimate.amount > self.policy.ask_above:
                     problems += self._yes_problems(st, estimate, request, approval, pins)
@@ -662,6 +708,58 @@ class Ledger:
 
         return self._append(make)
 
+    def settle(self, estimate_id: str, amount: Any, *, reason: str, member_id: str, approver: Any = None,
+               run: tuple[str, int] | None = None) -> Any:
+        """Close a stranded estimate by hand: record its actual at ``amount``, named in the ledger as settled by
+        ``member_id`` for ``reason``. For an estimate nothing else will ever settle (its job was killed before it
+        recorded its actual, or its cost cannot be told). Refused (``SpendRefused``) for no such estimate, one with
+        its actual already, a blank reason, a malformed member, and an estimate admitted for a compute run's attempt
+        unless ``run`` names that attempt (``rplat jobs close`` checks the run first).
+
+        At or above the estimate frees nothing under the cap, so any member may settle. Below it frees money, so it
+        takes the same yes as spend above the threshold: ``approver.person`` (a person signed in, holding
+        ``train:run`` in the workspace, read fresh; ``ApprovalRefused`` otherwise), who is then the one recorded."""
+        from rplat.schema import CostEntry, is_id
+
+        amt = money(amount, "settled amount")
+        if not isinstance(reason, str) or not reason.strip():
+            raise SpendRefused("a hand settlement needs a reason")
+        if not is_id(member_id, "mem"):
+            raise SpendRefused(f"member {member_id!r} is not a member id (mem_...)")
+        reason = " ".join(reason.split())[:400]
+
+        def find(st: LedgerState) -> Row:
+            est = next((r for r in st.rows if r.entry.id == estimate_id), None)
+            if est is None or est.entry.kind != "estimate":
+                raise SpendRefused(f"no estimate {estimate_id} in this ledger")
+            if (act := st.actual_of(estimate_id)) is not None:
+                raise SpendRefused(f"estimate {estimate_id} already has its actual (row {act.seq}, {act.entry.id})")
+            if est.run_id is not None and run != (est.run_id, est.attempt):
+                raise SpendRefused(f"estimate {estimate_id} is attempt {est.attempt} of run {est.run_id}: close it with "
+                                   f"rplat jobs close {est.run_id} --attempt {est.attempt}, which checks the run first")
+            return est
+
+        est = find(self.state())
+        who: dict[str, Any] | None = None
+        if amt < est.entry.amount:
+            if approver is None:
+                raise SpendRefused(f"settling {estimate_id} at {_s(amt)}, below its estimate {_s(est.entry.amount)}, "
+                                   "frees money under the cap: it needs a person signed in (rplat login)")
+            who = approver.person(self.meta, self.workspace_id)
+
+        def make(st: LedgerState, seq: int, pins: dict) -> Any:
+            e = find(st)
+            by = who["member_id"] if who else member_id
+            d = {"seq": seq, "against": estimate_id, "why": f"settled by hand: {reason}",
+                 "settled": {"by": by, "asked_by": member_id, "reason": reason, "estimate": _s(e.entry.amount),
+                             **({"subject": who["subject"]} if who else {})}}
+            return CostEntry(id=row_id(self.workspace_id, seq), workspace_id=self.workspace_id, kind="actual",
+                             amount=amt, currency=e.entry.currency, provider=e.entry.provider,
+                             resource=e.entry.resource, basis=f"settled by hand against {estimate_id}",
+                             training_job_id=e.entry.training_job_id, recorded_by=by, note=_note(d))
+
+        return self._append(make)
+
     def summary(self) -> dict[str, Any]:
         """Spend against the cap, for ``rplat ledger``. A ledger that does not check out says why instead."""
         pol = self.policy.to_dict()
@@ -678,5 +776,6 @@ class Ledger:
                           "currency": r.entry.currency, "provider": r.entry.provider, "resource": r.entry.resource,
                           "basis": r.entry.basis, "against": r.against, "training_job_id": r.entry.training_job_id,
                           "request_id": r.request_id, "approval_id": r.approval_id,
+                          "run_id": r.run_id, "attempt": r.attempt, "settled": r.settled,
                           "recorded_by": r.entry.recorded_by,
                           "at": r.entry.created_at.isoformat()} for r in st.rows]}

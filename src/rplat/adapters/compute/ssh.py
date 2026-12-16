@@ -1,10 +1,12 @@
 """ssh: jobs on an on-prem box reached over ssh. Free to run (the box is ours), tracked like any other job.
 
 Each job gets a directory on the box, ``<base>/<job id>/``, holding ``checkpoints/`` (``CHECKPOINT_ENV``), ``log``,
-``env.json`` (mode 600), ``sup.pid``, ``child.pid`` and, once it is over, ``exit.json``. A small supervisor
-(``SUPERVISOR``, ``python3`` on the box) runs the command in its own session with the job's time cap, stops the
-command's whole process group on a cancel (a ``cancel`` file) or at the cap (SIGTERM, ``GRACE_S``, SIGKILL), and
-writes ``exit.json`` once, atomically, after the group is gone.
+``env.json`` (mode 600), ``sup.pid``, ``child.pid``, ``cmd_exit.json`` once the command exits and, once it is over,
+``exit.json``. A small supervisor (``SUPERVISOR``, ``python3`` on the box) runs the command in its own session with
+the job's time cap, stops the command's whole process group on a cancel (a ``cancel`` file) or at the cap (SIGTERM,
+``GRACE_S``, SIGKILL), and writes ``exit.json`` once, atomically, after the group is gone. The command runs under a
+small wrapper (``WRAPPER``, the group's leader) that waits for it and writes its exit status to ``cmd_exit.json``,
+so a command that finishes after its supervisor was killed is read as finished, not lost.
 
 There is no moment where anything of the job runs and nothing on the box names it, and no clock decides it:
 
@@ -26,9 +28,11 @@ and ``status`` tells. A job whose directory never appeared is settled by a marke
 launch directory itself (``mkdir`` is atomic), so a launch still on its way fails instead of starting, and the job
 is failed as never started.
 
-- ``status`` reads ``exit.json``. With no ``exit.json`` and nothing of the job running (the box rebooted, someone
-  killed the supervisor and the command is gone too), the job is failed and ``dropped``: the box lost it, the
-  command did not fail. A command still running or starting without its supervisor is running, never dropped.
+- ``status`` reads ``exit.json``. With no ``exit.json`` and nothing of the job running, a ``cmd_exit.json`` (and no
+  ``cancel``) means the command finished on its own after its supervisor was killed: its exit status stands, and it
+  is not dropped (a resume would run it again). With neither (the box rebooted, someone killed the supervisor and
+  the command too), the job is failed and ``dropped``: the box lost it, the command did not fail. A command still
+  running or starting without its supervisor is running, never dropped.
 - ``resources`` lists every job directory on the box whose supervisor or command still runs (cost 0: the box is
   not rented).
 - Files move with ``tar`` over the same ssh connection; pulled archives are unpacked with the ``data`` filter, so no
@@ -62,6 +66,38 @@ DEFAULT_BASE = "$HOME/.rplat-jobs"
 _HOST = re.compile(r"^[A-Za-z0-9_.@:\[\]-]+$")
 _JOB_ID = re.compile(r"^ssh-[0-9a-f]{12}$")
 Runner = Callable[[str, bytes], "tuple[int, bytes, bytes]"]
+
+#: Runs on the box as the command's process: ``python3 wrap.py <job dir> -- <command...>``. It runs the command in
+#: its own process group (the one ``child.pid`` names), waits for it, writes ``cmd_exit.json`` (``{"rc"}``, the
+#: command's status as ``Popen`` gives it) and exits the same way. SIGTERM, SIGHUP and SIGINT reach the command
+#: through the group; the wrapper only waits on, so the status is the command's own.
+WRAPPER = r"""
+import json, os, signal, subprocess, sys
+d, cmd = sys.argv[1], sys.argv[3:]
+for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    signal.signal(s, lambda n, f: None)
+def record(rc):
+    tmp = os.path.join(d, ".cmd_exit.json")
+    with open(tmp, "w") as f:
+        json.dump({"rc": rc}, f)
+    os.replace(tmp, os.path.join(d, "cmd_exit.json"))
+try:
+    p = subprocess.Popen(cmd)
+except (OSError, subprocess.SubprocessError) as e:  # never started: a failed command, not a lost one
+    sys.stdout.write("cannot start the command: %s\n" % e)
+    sys.stdout.flush()
+    record(127)
+    sys.exit(127)
+rc = p.wait()
+record(rc)
+if rc < 0:
+    try:
+        signal.signal(-rc, signal.SIG_DFL)
+    except (OSError, ValueError):
+        pass
+    os.kill(os.getpid(), -rc)
+sys.exit(rc)
+"""
 
 #: Runs on the box: ``python3 -c SUPERVISOR <job dir> <max seconds> -- <command...>``. Detached by the launcher.
 SUPERVISOR = r"""
@@ -97,8 +133,8 @@ def finish(rc, why):
     os.replace(tmp, os.path.join(d, "exit.json"))
 try:
     with open(os.path.join(d, "log"), "ab") as out:
-        child = subprocess.Popen(cmd, cwd=d, env=env, stdout=out, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL, preexec_fn=named)
+        child = subprocess.Popen([sys.executable, os.path.join(d, "wrap.py"), d, "--"] + cmd, cwd=d, env=env,
+                                 stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, preexec_fn=named)
 except (OSError, subprocess.SubprocessError) as e:  # never started: a failed command, not a lost one
     with open(os.path.join(d, "log"), "ab") as out:
         out.write(("cannot start the command: %s\n" % e).encode())
@@ -260,6 +296,7 @@ class SSHCompute(Compute):
                 tar.addfile(info, io.BytesIO(data))
             add("env.json", json.dumps(dict(job.env)).encode())
             add("sup.py", SUPERVISOR.encode())
+            add("wrap.py", WRAPPER.encode())
             if resume_from is not None:
                 for name in checkpoint_names(Path(resume_from)):
                     add(f"checkpoints/{name}", (Path(resume_from) / name).read_bytes())
@@ -312,8 +349,17 @@ class SSHCompute(Compute):
                  "  fi\nfi\n")
         out = self._call(f"{never}cd {d}\n{_ALIVE}if [ -f exit.json ]; then echo EXIT; cat exit.json; "
                          "elif [ $alive = 1 ]; then echo RUNNING; elif [ $alive = 2 ]; then echo ORPHAN; "
+                         "elif [ -f cmd_exit.json ] && [ ! -f cancel ]; then echo CMDEXIT; cat cmd_exit.json; "
                          "else echo GONE; fi\n", what="status").decode(errors="replace")
         head, _, rest = out.partition("\n")
+        if head == "CMDEXIT":  # the supervisor was killed, and the command then finished on its own
+            try:
+                d = json.loads(rest)
+                if not isinstance(d.get("rc"), int) or isinstance(d.get("rc"), bool):
+                    raise ValueError("unexpected fields")
+            except (ValueError, AttributeError) as e:
+                return {"state": "failed", "detail": f"cmd_exit.json does not read ({e})", "dropped": False}
+            head, rest = "EXIT", json.dumps({"rc": d["rc"], "why": "exited"})
         if head == "EXIT":
             try:
                 d = json.loads(rest)

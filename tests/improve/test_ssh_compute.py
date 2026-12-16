@@ -104,17 +104,48 @@ def test_a_supervisor_that_ends_between_two_checks_is_not_called_lost(tmp_path):
     assert st.state == "failed" and st.detail == "exit status 1" and not late.dropped(jid)
 
 
+def _started(d: Path) -> tuple[int, int]:
+    """(the supervisor's pid, the command's process group) once both are named."""
+    end = time.monotonic() + 20
+    while not (d / "child.pid").exists() and time.monotonic() < end:
+        time.sleep(0.01)
+    return int((d / "sup.pid").read_text()), int((d / "child.pid").read_text())
+
+
 def test_a_box_that_lost_the_job_says_dropped(tmp_path):
     c = box(tmp_path)
     jid = c.submit(job(["sleep", "3"]))
-    d = tmp_path / "box" / jid
-    pid = int((d / "sup.pid").read_text())
-    os.kill(pid, signal.SIGKILL)  # the supervisor dies without writing exit.json: a reboot, a kill
+    sup, group = _started(tmp_path / "box" / jid)
+    os.kill(sup, signal.SIGKILL)  # the box lost the job (a reboot): the supervisor and the command die, no exit.json
+    os.killpg(group, signal.SIGKILL)
     end = time.monotonic() + 10
     while c.status(jid).state == "running" and time.monotonic() < end:
         time.sleep(0.05)
     st = c.status(jid)
     assert st.state == "failed" and c.dropped(jid) and st.detail.startswith("dropped")
+
+
+@pytest.mark.parametrize("rc", [0, 3])
+def test_a_command_that_finishes_after_its_supervisor_was_killed_is_not_dropped(tmp_path, rc):
+    """CHI-1026: a supervisor killed while its command ran, the command then finishing on its own, read as dropped,
+    so the job was run again from the mirror. The command's own exit status stands."""
+    c = box(tmp_path)
+    d = tmp_path / "box"
+    jid = c.submit(job(["sh", "-c", f"while [ ! -f ../go ]; do sleep 0.05; done; exit {rc}"]))
+    sup, group = _started(d / jid)
+    try:
+        os.kill(sup, signal.SIGKILL)
+        assert c.status(jid).state == "running"  # the command runs on without its supervisor
+        (d / "go").write_text("")
+        st = c.wait(jid, timeout=20)
+        assert not c.dropped(jid) and not (d / jid / "exit.json").exists()
+        assert (st.state, st.detail) == (("succeeded", "exit status 0") if rc == 0 else ("failed", "exit status 3"))
+        assert [(r.id, r.state) for r in c.resources()] == [(jid, "stopped")]
+    finally:
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def test_an_unknown_answer_keeps_the_job_tracked(tmp_path):
