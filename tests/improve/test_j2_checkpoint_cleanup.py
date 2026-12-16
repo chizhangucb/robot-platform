@@ -589,3 +589,60 @@ def test_a_sweep_that_fails_after_the_deletes_says_so_and_never_says_refused(tra
     rep = collect_artifacts(p, apply=True)
     assert rep.refused is None and rep.deleted == [orphan] and not p.blob.exists(orphan)
     assert rep.failed == {"partial-write files": "OSError: the blob directory cannot be walked"}
+
+
+# ---------------------------------------------------------------- round 2: a put never lands between look and delete
+
+PUTTER = textwrap.dedent("""
+    import sys
+    from pathlib import Path
+    from rplat.adapters.blob.local import LocalBlobStore
+    root, key, ready = sys.argv[1:4]
+    store = LocalBlobStore(root)
+    Path(ready).write_text("ready")
+    store.put(key, b"orphan artifact bytes")
+""")
+
+
+@pytest.mark.parametrize("spelling", ["same", "upper_top"])
+def test_a_put_of_an_artifact_never_lands_between_the_cleanups_look_and_its_delete(trained, tmp_path, monkeypatch,
+                                                                                   spelling):
+    """Round 2 (Codex): another process (a sync push or pull) rewrites an old unreferenced artifact while the cleanup
+    runs. Its put lands before the cleanup looks (a fresh file, kept by age) or after its last delete, never between
+    the two: the bytes are there afterwards, so a record it commits next names a file that exists."""
+    p = trained.platform
+    orphan = _orphan(p)
+    path = Path(p.blob.path(orphan))
+    root = path.parents[len(Path(orphan).parts) - 1]
+    put_key = orphan if spelling == "same" else "CHECKPOINTS" + orphan[len("checkpoints"):]
+    if spelling != "same" and not (root / "CHECKPOINTS").is_dir():
+        pytest.skip("a case-sensitive disk: another spelling is another directory")
+    ready = tmp_path / "ready"
+    real_delete = LocalBlobStore.delete
+    seen: dict = {}
+
+    def delete(store, key):
+        if key == orphan and "putter" not in seen:  # after the cleanup's look, before its delete
+            seen["putter"] = subprocess.Popen([sys.executable, "-c", PUTTER, str(root), put_key, str(ready)])
+            end = time.time() + 60
+            while not ready.exists() and time.time() < end and seen["putter"].poll() is None:
+                _pause()
+            try:
+                seen["putter"].wait(3)  # an unheld put lands well within this
+            except subprocess.TimeoutExpired:
+                pass
+        real_delete(store, key)
+
+    monkeypatch.setattr(LocalBlobStore, "delete", delete)
+    rep = collect_artifacts(p, apply=True)
+    assert seen["putter"].wait(60) == 0
+    assert rep.refused is None and rep.deleted == [orphan]
+    assert path.read_bytes() == b"orphan artifact bytes", "the put landed between the cleanup's look and its delete"
+
+
+def test_a_put_under_the_artifact_lock_on_the_same_thread_does_not_wait_on_itself(tmp_path):
+    """Training holds the artifact lock and puts the artifact on the same thread: the put does not deadlock."""
+    store = LocalBlobStore(str(tmp_path))
+    with local_blob.artifact_lock(tmp_path / "checkpoints", timeout_s=1):
+        store.put("checkpoints/ws/a.bin", b"x")
+    assert store.get("checkpoints/ws/a.bin") == b"x"

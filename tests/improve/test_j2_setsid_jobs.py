@@ -319,3 +319,82 @@ def test_a_job_signalled_without_its_process_list_never_ends_as_stopped(compute,
     st = compute.cancel(jid)
     assert st.state == "failed", st
     assert "could not be read when it was signalled (cannot list its processes (OSError: ps: not found))" in st.detail
+
+
+# ---------------------------------------------------------------- round 2: a gone group's id is never used again
+
+
+def _group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def test_a_gone_group_is_never_signalled_or_listed_by_its_id_again(compute, tmp_path, escaped, monkeypatch):
+    """Round 2 (Codex): a process of the job outside its group outlives SIGKILL (here its kill is suppressed, as for
+    EPERM), so the job keeps retrying after its group is gone. That group's id can be an unrelated group's by then:
+    it is never signalled again, and the outside list is no longer seeded from it."""
+    monkeypatch.setattr(local, "GRACE_S", 0.3)
+    monkeypatch.setattr(local, "KILL_WAIT_S", 0.5)
+    marker = tmp_path / "escaped.pid"
+    jid = compute.submit(spec(f"""
+        import subprocess, sys, time
+        subprocess.Popen([sys.executable, "-c", {ESCAPE!r}, {str(marker)!r}])
+        time.sleep(120)
+    """))
+    pid = _pid_from(marker, escaped)
+    pgid = compute._jobs[jid].proc.pid
+    real_kill, real_group, real_list = local._kill, local._signal_group, local._outside_group
+    stale: list = []
+
+    def group(pg, sig):
+        if not _group_exists(pg):
+            stale.append(("signalled", pg, sig))
+        real_group(pg, sig)
+
+    def listing(token, pg):
+        if pg is not None and not _group_exists(pg):
+            stale.append(("listed by", pg))
+        return real_list(token, pg)
+
+    monkeypatch.setattr(local, "_kill", lambda p, sig: None if p == pid else real_kill(p, sig))
+    monkeypatch.setattr(local, "_signal_group", group)
+    monkeypatch.setattr(local, "_outside_group", listing)
+    st = compute.cancel(jid)
+    end = time.monotonic() + 3.0  # a few retries after the group is gone
+    while time.monotonic() < end and _group_exists(pgid):
+        time.sleep(0.05)
+    time.sleep(2.5)
+    assert _alive(pid) and not _group_exists(pgid), st
+    assert stale == [], f"the gone group {pgid} was used again: {stale[:3]}"
+    monkeypatch.setattr(local, "_kill", real_kill)
+    st = compute.wait(jid, timeout=30)
+    assert st.state == "cancelled" and not _alive(pid), st
+
+
+def test_a_listed_pid_that_is_another_process_by_its_signal_is_left_alone(compute, tmp_path, escaped, monkeypatch):
+    """Round 2: each outside pid is checked to be the same process (its start time) right before its signal. One
+    that ended after the list was read, its pid now another process's, is never signalled."""
+    import subprocess
+
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    escaped.append(other.pid)
+    jid = compute.submit(spec("import time; time.sleep(120)"))
+    calls = {"n": 0}
+
+    def listing(token, pg):  # the first read lists a job process whose pid is ``other``'s by the time of its signal
+        calls["n"] += 1
+        return {other.pid: b"Thu Jan  1 00:00:00 1970"} if calls["n"] == 1 else {}
+
+    monkeypatch.setattr(local, "_outside_group", listing)
+    st = compute.cancel(jid)
+    try:
+        assert st.state == "cancelled", st
+        assert other.poll() is None, "an unrelated process with a listed pid was signalled"
+    finally:
+        other.kill()
+        other.wait()

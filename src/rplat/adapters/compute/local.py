@@ -18,8 +18,10 @@ are its group, every process that carries its token, and every descendant of eit
   ``running`` and its status names why.
 - The list is read before the group is signalled (a process that left the group is found as a descendant only
   while its parent lives), and every process found is remembered by pid and start time: one that ignores SIGTERM
-  and loses its parent still gets SIGKILL, and a pid reused by another process is never counted or signalled. The
-  final status names what was stopped: the group, and each process seen outside it.
+  and loses its parent still gets SIGKILL, and a pid reused by another process is never counted or signalled (each
+  is checked right before its signal). Once the group is seen gone its id is never signalled or listed by again (it
+  may be another group's by then). The final status names what was stopped: the group, and each process seen
+  outside it.
 
 Limit: a process that leaves the job's group, outlives the job process that started it before any list was read,
 and does not carry the job's token is not followed. That is one that cleared or replaced its environment, or, on macOS, a system binary
@@ -54,12 +56,13 @@ _LIVE: "weakref.WeakSet[LocalCompute]" = weakref.WeakSet()
 TOKEN_ENV = "RPLAT_JOB_TOKEN"
 
 
-def _outside_group(token: str, pgid: int) -> dict[int, bytes]:
+def _outside_group(token: str, pgid: int | None) -> dict[int, bytes]:
     """The job's live processes outside its process group ``pgid``, each with its start time (so a later check can
     tell the same process from a new one given its pid): every process whose environment carries the job's token
     (``RPLAT_JOB_TOKEN=<token>``, which ``setsid`` and double forks keep), and every descendant of a group member or
     of such a process, that is not in the group. Zombies and the calling process are left out. A descendant is found
-    only while its parent lives: read this before the group is signalled.
+    only while its parent lives: read this before the group is signalled. ``pgid`` None (the group is gone, and its
+    id may be another group's now): only the token's processes and their descendants.
 
     Reads ``/proc`` on Linux and ``ps -E`` elsewhere. Raises (``OSError``, ``subprocess.SubprocessError``,
     ``ValueError``) when the process list cannot be read: the caller must never take that as "none". Self-contained
@@ -220,6 +223,7 @@ class _Job:
     token: str  # carried by every process of the job (``TOKEN_ENV``)
     seen: dict[int, bytes] = field(default_factory=dict)  # every process of the job seen outside its group -> start
     blind: str | None = None  # why the process list could not be read when the job was signalled, if it could not
+    group_gone: bool = False  # its group was seen gone: its id is never signalled or listed by again (reuse)
     state: str = "running"
     detail: str = ""
     returncode: int | None = None
@@ -245,6 +249,14 @@ def _group_gone(proc: subprocess.Popen) -> bool:
     return False
 
 
+def _group_alive(j: "_Job") -> bool:
+    """Whether the job's group may still be signalled by its id: False for good once it is seen gone, since the id
+    can then name an unrelated group."""
+    if not j.group_gone and _group_gone(j.proc):
+        j.group_gone = True
+    return not j.group_gone
+
+
 def _outside(j: "_Job", tries: int = 3) -> tuple[set[int], str | None]:
     """(the job's processes outside its group, why that list is unknown or None). Unknown is never "none". A read
     that fails is tried again (``tries`` in all) before it counts as unknown. Every process found is remembered
@@ -252,7 +264,7 @@ def _outside(j: "_Job", tries: int = 3) -> tuple[set[int], str | None]:
     group and the process that started it is gone, so it is nobody's descendant now)."""
     for i in range(tries):
         try:
-            found = _outside_group(j.token, j.proc.pid)
+            found = _outside_group(j.token, j.proc.pid if _group_alive(j) else None)
             j.seen.update(found)
             return set(found) | _still_running(j.seen), None
         except Exception as e:  # noqa: BLE001
@@ -277,14 +289,23 @@ def _job_gone(j: "_Job") -> bool:
 
 
 def _signal_job(j: "_Job", sig: int) -> None:
-    """``sig`` to the job's group and to every process of the job outside it. The outside list is read first: once
-    the group's processes end, a process that left the group is no longer their descendant and would not be found."""
+    """``sig`` to the job's group while it exists, and to every process of the job outside it. The outside list is
+    read first: once the group's processes end, a process that left the group is no longer their descendant and
+    would not be found. Once the group is gone its id is never signalled again, and each outside pid is checked to
+    be the same process (its start time) right before its signal: a pid or group id reused by another process is
+    left alone."""
     outside, why = _outside(j)
     if why is not None and j.blind is None:
         j.blind = why  # signalled without the list: a process that left the group may be missed, and the end says so
-    _signal_group(j.proc.pid, sig)
-    for pid in outside:
-        _kill(pid, sig)
+    if _group_alive(j):
+        _signal_group(j.proc.pid, sig)
+    for pid in sorted(outside):
+        try:
+            same = pid in _still_running({pid: j.seen[pid]})
+        except Exception:  # noqa: BLE001  (cannot tell: not signalled; the retry reads the list again)
+            same = False
+        if same:
+            _kill(pid, sig)
 
 
 def _wait_gone(j: "_Job", seconds: float) -> bool:

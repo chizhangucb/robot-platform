@@ -553,34 +553,19 @@ def _commit_artifact(blob: Any, key: str, data: bytes, sha: str) -> None:
 def artifact_lock(blob: Any, timeout_s: float | None = None) -> Iterator[bool]:
     """The artifact lock: an exclusive ``flock`` on the blob store's ``checkpoints`` directory, so every process on
     this host that uses the same blob directory (any home) takes the same lock. Training holds it from the artifact's
-    commit to its record; ``collect_artifacts`` holds it from its first list to its last delete. Yields True once
-    held. With ``timeout_s``, ``TimeoutError`` if it is not free within that long (the cleanup never waits for
-    ever; training waits, the cleanup is short). A blob store with no local path has no directory to lock: yields
-    False (training goes on; the cleanup refuses to run on such a store)."""
-    import fcntl
+    commit to its record; ``collect_artifacts`` holds it from its first list to its last delete; every blob put under
+    ``checkpoints/`` holds it for the write (``rplat.adapters.blob.local``), so a sync push or pull never lands
+    between the cleanup's look and its delete. Yields True once held. With ``timeout_s``, ``TimeoutError`` if it is
+    not free within that long (the cleanup never waits for ever; training waits, the cleanup is short). A blob store
+    with no local path has no directory to lock: yields False (training goes on; the cleanup refuses to run on such a
+    store)."""
+    from rplat.adapters.blob.local import artifact_lock as dir_lock
 
     if not blob.has("local_path"):
         yield False
         return
-    d = Path(blob.path(ARTIFACT_PREFIX))
-    d.mkdir(parents=True, exist_ok=True)
-    fd = os.open(d, os.O_RDONLY)
-    try:
-        if timeout_s is None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        else:
-            end = time.monotonic() + timeout_s
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= end:
-                        raise TimeoutError(f"held by another process for more than {timeout_s:g} s") from None
-                    time.sleep(0.02)
+    with dir_lock(blob.path(ARTIFACT_PREFIX), timeout_s):
         yield True
-    finally:
-        os.close(fd)  # closing the descriptor drops the lock
 
 
 def _record_checkpoint(ds: Any, ck: Any, exported: ExportedView, cid: str, job_id: str, *, blob: Any = None,
