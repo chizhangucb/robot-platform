@@ -5,6 +5,7 @@ import os
 
 import numpy as np
 import pytest
+from timing_calibration import check_lateness  # tests/ is on sys.path
 
 from rplat.adapters.robot.sim6 import SCRIPTED_WAYPOINTS
 from rplat.data.session import SessionReader, control_topic
@@ -18,7 +19,6 @@ pytestmark = pytest.mark.loop_perf  # on CI a failure runs once more in a fresh 
 
 
 def test_takeover_ticks_stay_inside_the_loop_budget(tmp_path):
-    slack = 2.0 if os.environ.get("CI") else 1.0  # shared CI runners are noisier than a bench machine
     r = run_takeover_session(Platform.ephemeral(tmp_path / "home"), SimWiring(control_hz=50.0),
                              workspace_id=snap.LOCAL_WORKSPACE_ID, operator=ScriptedOperator(1.0, 1.0),
                              settings=TakeoverSettings(leader_drive=True),
@@ -45,4 +45,5 @@ def test_takeover_ticks_stay_inside_the_loop_budget(tmp_path):
     print("transitions (to, step):", [(to, round((t - seg["t0_ns"]) / seg["period_ns"]) + seg["first_step"])
                                       for to, t in moves])
     assert len(late["takeover"]) > 100
-    assert p99["all"] < LIMIT_MS * slack and p99["takeover"] < LIMIT_MS * slack, p99
+    check_lateness("takeover, all ticks", p99["all"], LIMIT_MS, p99)
+    check_lateness("takeover, takeover ticks", p99["takeover"], LIMIT_MS, p99)
