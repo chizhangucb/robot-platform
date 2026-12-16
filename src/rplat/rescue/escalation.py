@@ -147,6 +147,7 @@ NOT_MID_EPISODE = "an episode in progress is not retried: the control loop has n
 NO_SKILLS = "no skills adapter on this station"
 NO_PLANNER = "no planner on this station (planner none)"
 NO_LINE = "no line I/O on this station"
+ENDED = "ended"  # the state a console run reports once its session is over
 
 
 def sim_availability(*, in_episode: bool) -> dict[str, bool | str]:
@@ -222,44 +223,87 @@ class ScriptedRescuer:
                 raise ValueError(f"{what} must be a finite number >= 0, got {v!r}")
 
 
+@dataclass(frozen=True)
+class ConsoleRescuer:
+    """A person at the rescue console (the web console, or anyone through its API): whoever claims the station's
+    request in the queue. From the console they ask for the arm and to hand it back (``RescueQueue.ask``). The station
+    reads its queue row every ``poll_s`` (wall time) while it has a request open: it takes the arm over through the
+    takeover machine when the claimant asks, and hands back when they ask, give the claim back or the request closes.
+    Resolving the request, with their label, is theirs: the station never resolves it for them. Real time only: in sim
+    time an episode runs faster than anyone can answer."""
+
+    poll_s: float = 0.1
+
+    def __post_init__(self) -> None:
+        v = self.poll_s
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not (math.isfinite(v) and 0 < v <= 1.0):
+            raise ValueError(f"poll_s must be a number in (0, 1] seconds, got {v!r}")
+
+
 class _RescueOperator:
     """The takeover machine's operator (polled on the control loop's thread, every tick): it never asks for the arm
-    on its own; the desk tells it a person is on the way (``coming``), it says when they arrive (``arrived`` to the
-    desk, which claims in the queue off this thread), takes the arm once the claim holds (``claimed``), hands back
-    after ``correct_s`` and tells the desk once the policy drives again (``back``)."""
+    on its own. With the sim person the desk tells it a person is on the way (``coming``), it says when they arrive
+    (``arrived`` to the desk, which claims in the queue off this thread), takes the arm once the claim holds
+    (``claimed``), hands back after ``correct_s`` and tells the desk once the policy drives again (``back``). With a
+    person at the console the desk passes on their asks (``claimed``, ``give_back``) and this operator reports every
+    state the takeover machine is in to the desk (``state``), for the console to show."""
 
-    def __init__(self, rescuer: ScriptedRescuer | None, desk: "_Desk"):
+    def __init__(self, rescuer: ScriptedRescuer | ConsoleRescuer | None, desk: "_Desk"):
         self.rescuer, self.desk = rescuer, desk
+        self.scripted = isinstance(rescuer, ScriptedRescuer)
+        self.reports = isinstance(rescuer, ConsoleRescuer)
         self._lock = threading.Lock()
         self._coming: Any = None  # the request a person walks to
         self._claimed: Any = None  # the request whose claim holds: take the arm on the next autonomous tick
         self._walk_from: float | None = None
         self._taken: Any = None  # the request whose takeover is on
         self._handed_back = False
+        self._give_back = False  # the console asked for the arm back (or the claim ended): hand back on the next tick
+        self._last_state: str | None = None
 
     def coming(self, entry: Any) -> None:
         with self._lock:
             self._coming, self._walk_from = entry, None
 
     def claimed(self, entry: Any) -> None:
+        """Take the arm for ``entry`` on the next autonomous tick. A take already on (and not handed back) stays as it
+        is: asking twice takes once."""
         with self._lock:
+            if self._taken is not None and not self._handed_back:
+                return
             self._claimed = entry
+
+    def give_back(self) -> None:
+        """No take for now: a take not yet started is dropped, a take on is handed back on the next tick."""
+        with self._lock:
+            self._claimed = None
+            if self._taken is not None:
+                self._give_back = True
 
     def reset(self) -> None:
         """A new episode: a person still walking keeps walking (the station waits in the queue); a take on or a
         claim not yet acted on ends with the episode it was for (the runner gives the claim back)."""
         with self._lock:
             self._claimed, self._taken, self._handed_back, self._walk_from = None, None, False, None
+            self._give_back, self._last_state = False, None
 
     def poll(self, state: str, episode_s: float, in_state_s: float) -> str | None:
         from rplat.rescue.takeover import AUTONOMOUS, CORRECTING
 
         self.desk.pump()  # inline (sim time): the desk's work happens here, before this tick's row
         with self._lock:
+            if self.reports and state != self._last_state:
+                self._last_state = state
+                self.desk.post("state", state)
             if self._taken is not None:
-                if state == CORRECTING and not self._handed_back and in_state_s >= self.rescuer.correct_s:
+                if not self._handed_back and state != AUTONOMOUS and (
+                        self._give_back or (self.scripted and state == CORRECTING
+                                            and in_state_s >= self.rescuer.correct_s)):
                     self._handed_back = True
                     return "handback"
+                if state == AUTONOMOUS and not self._handed_back and self._give_back:
+                    self._taken, self._give_back = None, False  # given back before the machine ever left autonomous
+                    return None
                 if state == AUTONOMOUS and self._handed_back:
                     done, self._taken, self._handed_back = self._taken, None, False
                     self.desk.post("back", done)
@@ -270,7 +314,7 @@ class _RescueOperator:
             if self._coming is not None:
                 if self._walk_from is None:
                     self._walk_from = episode_s
-                if self.rescuer is not None and episode_s - self._walk_from >= self.rescuer.claim_after_s:
+                if self.scripted and episode_s - self._walk_from >= self.rescuer.claim_after_s:
                     arrived, self._coming = self._coming, None
                     self.desk.post("arrived", arrived)
             return None
@@ -279,13 +323,28 @@ class _RescueOperator:
 class _Desk:
     """Off the control loop's thread: takes alerts and the person's comings and goings, climbs the ladder, writes the
     queue and records each step in the session file. Whatever fails here while a person is needed holds System 0
-    (a safe stop a person clears): an alert never goes unanswered."""
+    (a safe stop a person clears): an alert never goes unanswered.
+
+    With a person at the console (``ConsoleRescuer``) it also reads the station's queue row every ``poll_s`` while a
+    request is open (``poll``): a claim, the claimant's asks for the arm and to hand it back, a claim given back, the
+    request closed. Each is recorded in the session file and passed to the operator. It writes the takeover's state
+    to the row (``report``) whenever it changes; a report that cannot be written is named, never held for: the arm
+    follows the asks, not the report."""
 
     def __init__(self, *, queue: Any, ladder: Ladder, station_id: str, station: str, session_id: str,
-                 rescuer: ScriptedRescuer | None, hold: Callable[[str], None], inline: bool = False):
+                 rescuer: ScriptedRescuer | ConsoleRescuer | None, hold: Callable[[str], None], inline: bool = False):
         self.queue, self.ladder = queue, ladder
         self.station_id, self.station, self.session_id = station_id, station, session_id
         self.rescuer, self.hold = rescuer, hold
+        self.console = isinstance(rescuer, ConsoleRescuer)
+        if self.console and inline:
+            raise ValueError("a person at the console acts in real time: the desk needs a thread of its own")
+        self._seq = 0  # the last ask this desk acted on (asks are numbered on the row and only grow)
+        self._claimant: tuple[str, Any] | None = None  # (who, since) of the claim on the open request, as last read
+        self._state = "starting"  # the takeover machine's state, as the operator last said
+        self._next_poll = 0.0
+        self._poll_broken = False
+        self.handed_back: set[str] = set()  # requests whose person handed the arm back (their label is left)
         #: inline (sim time): what is posted is handled when the loop's thread calls ``pump`` (the takeover's
         #: operator poll, before the tick's row), so a run in sim time is the same every time; the store's I/O costs
         #: no sim time. Otherwise a thread of its own handles it, so the store's I/O never delays a tick.
@@ -339,6 +398,8 @@ class _Desk:
             if self.inline:
                 self.pump()
             elif self._thread.is_alive():
+                if self.console:
+                    self._inbox.put(("state", ENDED))  # the console sees the run is over, not a stale state
                 self._inbox.put(("stop", None))
                 self._thread.join(timeout_s)
                 ok = not self._thread.is_alive()
@@ -358,16 +419,33 @@ class _Desk:
                 self.problems.append(f"{type_} could not be recorded in the session file")
 
     def _run(self) -> None:
+        import time
+
         while True:
-            kind, item = self._inbox.get()
+            try:
+                if self.console:
+                    kind, item = self._inbox.get(timeout=max(0.0, self._next_poll - time.monotonic()))
+                else:
+                    kind, item = self._inbox.get()
+            except _queue.Empty:
+                self._handle("poll", None)
+                continue
             if kind == "stop":
                 return
             if kind == "sync":
                 item.set()
                 continue
             self._handle(kind, item)
+            if self.console and time.monotonic() >= self._next_poll:  # a busy inbox never starves the poll
+                self._handle("poll", None)
 
     def _handle(self, kind: str, item: Any) -> None:
+        if kind == "state":
+            try:
+                self._report(item)
+            except Exception as e:  # noqa: BLE001 (named; the arm follows the asks, so nothing is held for it)
+                self.problems.append(f"rescue desk: reporting {item} to the console failed: {type(e).__name__}: {e}")
+            return
         try:
             if kind == "alert":
                 self._alert(item)
@@ -375,9 +453,13 @@ class _Desk:
                 self._arrived(item)
             elif kind == "back":
                 self._back(item)
+            elif kind == "poll":
+                self.poll()
         except Exception as e:  # noqa: BLE001 (named, and the station held: a person must look)
             why = f"rescue desk: {kind} failed: {type(e).__name__}: {e}"
             self.problems.append(why)
+            if kind == "poll":  # held, and no more reads: the console can no longer reach this station
+                self._poll_broken = True
             try:
                 self.hold(why)
             except Exception as h:  # noqa: BLE001
@@ -415,9 +497,74 @@ class _Desk:
                                      "new": made}, episode_id)
         if mid_episode and step.rung == "safe_stop":
             self.hold(f"safe stop: {step.cause}")
-        elif mid_episode and step.rung == "operator_rescue" and self.operator is not None and self.rescuer is not None:
+        elif mid_episode and step.rung == "operator_rescue" and self.operator is not None and \
+                isinstance(self.rescuer, ScriptedRescuer):
             self.operator.coming(entry)
+        if self.console:
+            if not made:  # a request opened before this run: asks made before now were for an earlier run
+                self._seq = max([self._seq, *(a["seq"] for a in self.queue.look(self.station_id).asks)])
+            self._handle("state", None)
         return entry
+
+    def poll(self) -> None:
+        """A person at the console: read the station's queue row once and act on what changed since the last read.
+        A request closed or replaced, or a claim given back or moved to another person, gives the arm back; an ask
+        by the claimant under the claim that holds now is passed on, in order, each once."""
+        import time
+
+        from rplat.rescue.queue import CLAIMED
+
+        self._next_poll = time.monotonic() + self.rescuer.poll_s
+        mine = self.open
+        if mine is None or self._poll_broken:
+            return
+        look = self.queue.look(self.station_id)
+        cur = look.open
+        if cur is None or cur.request_id != mine.request_id:
+            self.operator.give_back()
+            closed = next((h for h in look.history if h.get("request_id") == mine.request_id), None)
+            if closed is not None:
+                self.ladder.reset(self.station_id, f"rescue {mine.request_id} resolved by {closed.get('resolved_by')}")
+                self._note("rescue_resolved", {"request_id": mine.request_id, "by": closed.get("resolved_by"),
+                                               "how": closed.get("how")}, mine.episode_id)
+            else:
+                self._note("rescue_request_gone", {"request_id": mine.request_id,
+                                                   "open_now": cur.request_id if cur is not None else None},
+                           mine.episode_id)
+            self._claimant, self.open = None, cur
+            self._handle("state", None)
+            return
+        self.open = cur
+        claim = (cur.claimed_by, cur.claimed_ns) if cur.state == CLAIMED else None
+        if claim != self._claimant:
+            if self._claimant is not None:
+                self.operator.give_back()
+                self._note("rescue_released", {"request_id": cur.request_id, "by": self._claimant[0],
+                                               "claimed_now_by": cur.claimed_by}, cur.episode_id)
+            if claim is not None:
+                self._note("rescue_claimed", {"request_id": cur.request_id, "by": cur.claimed_by}, cur.episode_id)
+            self._claimant = claim
+            self._handle("state", None)
+        for a in look.asks:
+            if a["seq"] <= self._seq:
+                continue
+            self._seq = a["seq"]
+            if a["what"] == "takeover":
+                self.operator.claimed(cur)
+            else:
+                self.operator.give_back()
+            self._note(f"rescue_{a['what']}_asked", {"request_id": cur.request_id, "by": a["by"], "seq": a["seq"]},
+                       cur.episode_id)
+
+    def _report(self, state: str | None) -> None:
+        """Write where this station stands to its queue row: the takeover's state (``state``, or the last one the
+        operator said), this run's session and the request it serves."""
+        if state is not None:
+            self._state = state
+        o = self.open
+        self.queue.report(self.station_id, {"state": self._state, "session_id": self.session_id, "console": True,
+                                            "request_id": o.request_id if o is not None else None,
+                                            "claimed_by": self._claimant[0] if self._claimant else None})
 
     def _arrived(self, entry: Any) -> None:
         from rplat.rescue.queue import QueueRefused
@@ -450,6 +597,11 @@ class _Desk:
 
         if entry.episode_id:
             self.rescued.add(entry.episode_id)
+        if self.console:  # the person resolves it, with their label, from the console: the station never does
+            self.handed_back.add(entry.request_id)
+            self._note("rescue_handed_back", {"request_id": entry.request_id, "by": entry.claimed_by},
+                       entry.episode_id)
+            return
         try:
             done = self.queue.resolve(self.station_id, self.rescuer.name, "took the arm over and handed it back",
                                       request_id=entry.request_id)
@@ -628,7 +780,7 @@ def _label_session(idx: Any, path: Any, session_id: str, task_key: str, judge: A
 
 
 def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: Any, ladder: Ladder,
-                       rescuer: ScriptedRescuer | None, settings: Any, stuck_after_s: float | None = None,
+                       rescuer: ScriptedRescuer | ConsoleRescuer | None, settings: Any, stuck_after_s: float | None = None,
                        monitors: Callable[[Any], Sequence[Any]] | None = None, episodes: int = 1, seed: int = 0,
                        episode_s: float = 12.0, steps_per_call: int = 5, leader_waypoints: Sequence[Sequence[float]] = (),
                        leader_speed: float = 0.8, sim_time: bool = False, threaded: bool = True,
@@ -644,7 +796,11 @@ def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: 
     The file is sealed and indexed, then every episode it holds is labelled in the index, however it ended (a stop
     latch, a fault, a takeover timeout, Ctrl-C), from what the file records (``_label_session``), and the handover is
     read back from the file (``handover_report``). A request still open at the end stays in the queue: claimed by the sim person
-    but not resolved, it is given back (``release``) so a real person sees it waiting."""
+    but not resolved, it is given back (``release``) so a real person sees it waiting.
+
+    ``rescuer`` a ``ConsoleRescuer``: no sim person; a person at the rescue console claims the request and asks for the
+    arm and to hand it back (``_Desk.poll``). Their claim is theirs to resolve or give back: the run never does. A
+    request they handed back but have not resolved yet does not stop the next episode (only their label is left)."""
     from rplat import slots
     from rplat.data.index import Index
     from rplat.data.session import SessionMeta, SessionWriter
@@ -690,8 +846,11 @@ def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: 
         raise ValueError("settings must be a TakeoverSettings")
     if not isinstance(ladder, Ladder):
         raise ValueError("ladder must be a Ladder")
-    if rescuer is not None and not isinstance(rescuer, ScriptedRescuer):
-        raise ValueError("rescuer must be a ScriptedRescuer or None (nobody comes: the station waits in the queue)")
+    if rescuer is not None and not isinstance(rescuer, (ScriptedRescuer, ConsoleRescuer)):
+        raise ValueError("rescuer must be a ScriptedRescuer, a ConsoleRescuer or None (nobody comes: the station waits "
+                         "in the queue)")
+    if isinstance(rescuer, ConsoleRescuer) and (sim_time or not threaded):
+        raise ValueError("a person at the console acts in real time: run it without sim time, threaded")
     if getattr(queue, "workspace_id", None) != workspace_id:
         raise ValueError(f"the queue is for workspace {getattr(queue, 'workspace_id', None)!r}, the run for "
                          f"{workspace_id!r}")
@@ -803,8 +962,10 @@ def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: 
                                                                              "in_tray": in_tray, "alerts": mine})
                 res.labels.append(lab.to_dict())  # for the climb now; the labels written come from the file, at the end
                 if desk.still_open():
-                    out.stopped = f"station waits for a person: {desk.open.rung}: {desk.open.cause}"
-                    break
+                    o = desk.open  # read once: the desk's thread may move it on meanwhile
+                    if o is not None and not (desk.console and o.request_id in desk.handed_back):
+                        out.stopped = f"station waits for a person: {o.rung}: {o.cause}"
+                        break
                 if lab.outcome == "success":
                     ladder.reset(station.id, f"episode {ep.episode_id} succeeded")
                     continue

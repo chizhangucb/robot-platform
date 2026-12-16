@@ -1,0 +1,23 @@
+{% import "rescue/_m.html" as rm with context %}
+{% set e = c.request %}
+<div class="rs-card {{ 'yours' if c.yours else (e.state if e else '') }}">
+  <div class="rs-top">
+    <a class="rs-name" href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ c.station_id }}/rescue">{{ c.station }}</a>
+    {% if e %}<span class="pill {{ 'bad' if e.state == 'waiting' else 'warn' }}">{{ e.rung | replace("_", " ") }}</span>
+    {% else %}<span class="pill good">no request</span>{% endif %}
+  </div>
+  {{ rm.state(c) }}
+  {% if e %}
+  <div class="rs-why">{{ e.cause }}</div>
+  <div class="rs-meta">
+    <span>{{ e.monitor }}</span>
+    <span>asked {{ e.requested_ns | clock }}</span>
+    {% if e.state == "claimed" %}<span>{% if c.yours %}claimed by you{% else %}claimed by <span class="mono">{{ e.claimed_by | short }}</span>{% endif %} at {{ e.claimed_ns | clock }}</span>{% else %}<span>waiting for a person</span>{% endif %}
+    <span class="mono" title="{{ e.request_id }}">{{ e.request_id | short }}</span>
+  </div>
+  {% if c.why_not %}<div class="rs-meta" style="color:var(--warn)">{{ c.why_not }}</div>{% endif %}
+  {% endif %}
+  {% if c.report %}<div class="rs-meta">run report {{ c.report.ns | clock }}{% if c.report.session_id %}, session <span class="mono">{{ c.report.session_id | short }}</span>{% endif %}</div>{% endif %}
+  {{ rm.actions(c) }}
+  {% if c.yours %}<div class="rs-acts"><a class="rs-btn quiet" href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ c.station_id }}/rescue">Label and resolve</a></div>{% endif %}
+</div>

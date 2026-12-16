@@ -4,6 +4,7 @@
   rplat rescue queue --all                # also the claimed ones and the last closed requests
   rplat rescue resolve sim6-b --by pat --how "cleared the jam"   # [--request ev_...] that request only
   rplat rescue run --name sim6-b --stuck-after 2   # a sim station with its monitors on, a stuck arm seeded
+  rplat rescue run --name sim6-b --stuck-after 2 --console --episode-s 120   # a person rescues it from the console
 
 Exit codes: 0 done, 1 the run stopped early or a request was refused, 2 bad input.
 """
@@ -121,6 +122,9 @@ def register(app: typer.Typer) -> None:
                                               help="Seconds the sim person takes to come and claim the station."),
             correct_s: float = typer.Option(1.0, "--correct-s", min=0.0, help="Seconds the sim person corrects."),
             nobody: bool = typer.Option(False, "--nobody", help="No sim person: a station that asks waits."),
+            console: bool = typer.Option(False, "--console", help="No sim person: a person at the rescue console "
+                                         "(web or API) claims the station, takes the arm over and hands it back. "
+                                         "Real time only."),
             sim_time: bool = typer.Option(False, "--sim-time", help="Run in sim time (as fast as it computes)."),
             seed: int = typer.Option(0, "--seed", help="Initial condition seed of the first episode; +1 each."),
             workspace: str = typer.Option(None, "--workspace", help="Workspace id (default: the local one)."),
@@ -130,7 +134,13 @@ def register(app: typer.Typer) -> None:
         from rplat.adapters.robot.sim6 import SCRIPTED_WAYPOINTS
         from rplat.config import Config, ConfigError
         from rplat.platform import Platform
-        from rplat.rescue.escalation import Ladder, ScriptedRescuer, run_rescue_session, sim_availability
+        from rplat.rescue.escalation import (
+            ConsoleRescuer,
+            Ladder,
+            ScriptedRescuer,
+            run_rescue_session,
+            sim_availability,
+        )
         from rplat.rescue.queue import RescueQueue
         from rplat.rescue.takeover import TakeoverSettings
         from rplat.station.discovery import load_wiring, require_allowed
@@ -138,6 +148,9 @@ def register(app: typer.Typer) -> None:
         from rplat.station.loop import SessionInterrupted, StationBlocked
         from rplat.station.snapshot import LOCAL_WORKSPACE_ID
 
+        if console and (nobody or sim_time):
+            typer.echo("--console is a person acting in real time: not with --nobody or --sim-time", err=True)
+            raise typer.Exit(2)
         try:
             cfg = Config.load(create_home=False)
             require_allowed("robot", "sim6", cfg.allow_fakes)
@@ -152,7 +165,8 @@ def register(app: typer.Typer) -> None:
             r = run_rescue_session(
                 platform, wiring, workspace_id=ws, queue=RescueQueue(platform.meta, ws),
                 ladder=Ladder(sim_availability(in_episode=False)),
-                rescuer=None if nobody else ScriptedRescuer(claim_after_s=claim_after, correct_s=correct_s),
+                rescuer=ConsoleRescuer() if console else None if nobody else ScriptedRescuer(
+                    claim_after_s=claim_after, correct_s=correct_s),
                 settings=TakeoverSettings(leader_drive=True), stuck_after_s=stuck_after, episodes=episodes,
                 seed=seed, episode_s=episode_s, leader_waypoints=[(*SCRIPTED_WAYPOINTS[0][:5], 0.02)],
                 sim_time=sim_time, threaded=not sim_time, allow_fakes=cfg.allow_fakes)
