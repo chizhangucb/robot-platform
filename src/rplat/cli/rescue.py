@@ -50,7 +50,7 @@ def _queue_text(rows: list[dict], closed: list[dict] | None) -> str:
         for i, r in enumerate(rows, 1):
             who = f"  claimed by {r['claimed_by']}" if r["state"] == "claimed" else ""
             lines.append(f"  {i}. {r['station']} ({r['station_id']})  {r['rung']}  waiting {r['waited_s']:.1f} s"
-                         f"{who}\n     {r['monitor']}: {r['cause']}")
+                         f"{who}\n     {r['cause']}")
     if closed is not None:
         lines.append(f"last {len(closed)} closed")
         for h in closed:
