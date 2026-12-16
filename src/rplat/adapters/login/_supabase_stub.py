@@ -6,6 +6,10 @@ shapes follow Supabase Auth (GoTrue) and PostgREST as documented. Links are what
 ``email_confirmed_at`` is empty until a code or link from a mail is verified. Endpoints: ``/auth/v1/otp``, ``/verify``, ``/user``, ``/logout``, ``/admin/generate_link``,
 ``/admin/users/<id>`` and ``/rest/v1/rplat_agent_keys`` with ``eq.`` filters. Row level security is on for the
 keys table with no policy, so only the service role key reads or writes it. ``down = True`` answers 503.
+``GET /auth/v1/verify`` is the link clicked in a browser: it signs the person in and redirects to ``redirect_to`` with
+the session in the fragment (``#access_token=...&type=magiclink``), or ``#error=...&error_description=...``.
+``mail_limit`` is the free plan's cap on sign-in mails (2 an hour there): past it ``/otp`` answers 429
+``over_email_send_rate_limit`` and sends nothing.
 Private module: the registry does not scan it, and nothing outside tests uses it.
 """
 from __future__ import annotations
@@ -17,6 +21,7 @@ import secrets
 import time
 import uuid
 from typing import Any
+from urllib.parse import urlencode
 
 KEYS_TABLE = "rplat_agent_keys"
 
@@ -37,6 +42,7 @@ class SupabaseStub:
         self.sessions: dict[str, str] = {}  # access token -> user id
         self.keys: dict[str, dict] = {}  # key id -> row
         self.mails_sent = 0
+        self.mail_limit: int | None = None  # None: no cap
         self.down = False
         self.calls: list[tuple[str, str]] = []
 
@@ -63,6 +69,13 @@ class SupabaseStub:
         token_hash = hashlib.sha256(f"{email}{code}".encode()).hexdigest()
         self.codes[email] = (code, token_hash)
         return code, token_hash
+
+    def click(self, link: str) -> str:
+        """Open a mailed link as a browser would: the address Supabase redirects to (fragment included)."""
+        import httpx
+
+        r = self.handle(httpx.Request("GET", link))
+        return r.headers["location"]
 
     @staticmethod
     def action_link(token_hash: str) -> str:
@@ -94,6 +107,22 @@ class SupabaseStub:
         self.calls.append((method, path))
         if self.down:
             return httpx.Response(503, text="upstream unavailable")
+        if path == "/auth/v1/verify" and method == "GET":  # the link clicked in a browser: no apikey
+            q = request.url.params
+            back = q.get("redirect_to") or "http://localhost"
+            found = [e for e, (_, h) in self.codes.items() if h == q.get("token")]
+            if not found:
+                return httpx.Response(303, headers={"location": back + "#error=access_denied&error_code=otp_expired"
+                                                    "&error_description=Email+link+is+invalid+or+has+expired"})
+            del self.codes[found[0]]
+            user = self._user_by_email(found[0], False)
+            user["email_confirmed_at"] = user["email_confirmed_at"] or "2026-12-14T00:00:00Z"
+            sess = self._session(user)
+            frag = urlencode({"access_token": sess["access_token"], "expires_at": sess["expires_at"],
+                              "expires_in": sess["expires_in"], "refresh_token": sess["refresh_token"],
+                              "token_type": "bearer", "type": q.get("type") or "magiclink"})
+            return httpx.Response(303, headers={"location": f"{back}#{frag}"})
+
         apikey = request.headers.get("apikey")
         if apikey not in (self.anon_key, self.service_key):
             return httpx.Response(401, json={"message": "Invalid API key"})
@@ -104,6 +133,8 @@ class SupabaseStub:
             email = str(body.get("email", "")).lower()
             if "@" not in email:
                 return self._err(httpx, 400, "validation_failed", "Unable to validate email address")
+            if self.mail_limit is not None and self.mails_sent >= self.mail_limit:
+                return self._err(httpx, 429, "over_email_send_rate_limit", "email rate limit exceeded")
             if self._user_by_email(email, bool(body.get("create_user"))) is None:
                 return self._err(httpx, 422, "otp_disabled", "Signups not allowed for otp")
             code, token_hash = self._new_code(email)

@@ -20,6 +20,7 @@ import pkgutil
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, WebSocketException
+from fastapi.exceptions import RequestValidationError
 from starlette.requests import HTTPConnection
 from fastapi.responses import JSONResponse
 
@@ -153,4 +154,17 @@ def create_app(platform: Any | None = None, login: Any | None = None) -> FastAPI
         if not is_public:
             check_routes(router.routes)
         app.include_router(router, dependencies=[] if is_public else [Depends(require_login)])
+    app.add_exception_handler(RequestValidationError, _validation_failed)
     return app
+
+
+async def _validation_failed(request: Any, exc: Any) -> Any:
+    """A request that fails validation. On a sign-in form (a token, a code): the plain sign-in page, never FastAPI's
+    422 that echoes the input back. Anywhere else: FastAPI's own answer."""
+    from fastapi.exception_handlers import request_validation_exception_handler
+
+    from rplat.api.routes import web_login
+
+    if request.url.path in web_login.FORMS:
+        return web_login.malformed(request)
+    return await request_validation_exception_handler(request, exc)

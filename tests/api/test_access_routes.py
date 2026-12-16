@@ -48,8 +48,9 @@ def _h(token):
 
 
 #: every route that needs no login: health, and the web app's sign-in pages (A14). Pinned: a new public route is
-#: a decision, so it fails here until it is added on purpose.
-PUBLIC = {"/health", "/web/login", "/web/login/code", "/web/logout", "/web/app.css"}
+#: a decision, so it fails here until it is added on purpose. ``/web/login/link`` (CHI-1088): the mailed link,
+#: clicked, posts the access token from the fragment; it is checked with the login service like any bearer token.
+PUBLIC = {"/health", "/web/login", "/web/login/code", "/web/login/link", "/web/logout", "/web/app.css"}
 
 
 def test_the_public_routes_are_exactly_these(app):

@@ -73,6 +73,13 @@ def fail(msg: str) -> None:
     raise typer.Exit(1)
 
 
+def unavailable(e: Exception) -> str:
+    """One line for a login service that cannot be asked (``LoginUnavailable``): the mail limit, or down."""
+    if getattr(e, "rate_limited", False):
+        return f"the sign-in email limit is reached, try again later ({e})"
+    return f"sign-in is unavailable right now, try again in a few minutes ({e})"
+
+
 def describe_me(me: dict[str, Any]) -> str:
     lines = [f"signed in as {me['email'] or me['subject']} ({me['kind']})"]
     for w in me["workspaces"]:
@@ -90,7 +97,7 @@ def register(app: typer.Typer) -> None:
                   as_json: bool = JsonOption) -> None:
         """Sign in with a link sent to your email. A first sign-in makes your own empty workspace."""
         from rplat.api.auth import Access
-        from rplat.slots import AuthError
+        from rplat.slots import AuthError, LoginUnavailable
 
         try:
             login = _login()
@@ -103,12 +110,16 @@ def register(app: typer.Typer) -> None:
             challenge = login.start_email_link(email)
         except (ValueError, AuthError) as e:
             fail(str(e))
+        except LoginUnavailable as e:
+            fail(unavailable(e))
         code = typer.prompt("Code or link from the email", err=True)
         try:
             session = login.complete_email_link(challenge, code)
+            me = Access(_platform().meta, login).me(session.token)
         except AuthError as e:
             fail(str(e))
-        me = Access(_platform().meta, login).me(session.token)
+        except LoginUnavailable as e:
+            fail(unavailable(e))
         path = _save({"token": session.token, "subject": session.identity.subject,
                       "expires_at_ns": session.expires_at_ns, "login": login.ADAPTER_NAME})
         emit({**me, "token_file": str(path)}, wants_json(ctx, as_json), describe_me(me))

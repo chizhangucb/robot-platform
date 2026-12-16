@@ -83,7 +83,7 @@ class ApprovalNeeded(SpendRefused):
 
 class ApprovalRefused(PermissionError):
     """An approval that was not given. ``code`` names why: ``no_signed_in_member``, ``not_signed_in``,
-    ``agent_cannot_approve``, ``missing_role``, ``not_a_member``, ``no_such_request``, ``request_used`` (a job
+    ``login_unavailable`` (the login service cannot be asked now), ``agent_cannot_approve``, ``missing_role``, ``not_a_member``, ``no_such_request``, ``request_used`` (a job
     already used the request), ``ledger_unreadable`` (the ledger does not check out, so whether it was used is
     unknown), ``ledger_busy`` (the ledger moved on every try, so the yes was not written)."""
 
@@ -294,7 +294,7 @@ class SignedInApprover:
     def approval(self, meta: Any, request: Any) -> Any:
         from rplat.api.auth import Forbidden, NotFound
         from rplat.schema import Event
-        from rplat.slots.base import AuthError
+        from rplat.slots.base import AuthError, LoginUnavailable
 
         if self.access is None:
             return NoSignedInMember().approval(meta, request)
@@ -304,6 +304,8 @@ class SignedInApprover:
             ident = self.access.identify(self.token, fresh=True)
         except AuthError as e:
             raise ApprovalRefused("not_signed_in", f"the login was refused: {e}") from None
+        except LoginUnavailable as e:
+            raise ApprovalRefused("login_unavailable", f"the login service cannot be asked now: {e}") from None
         if ident.kind != "person":
             raise ApprovalRefused("agent_cannot_approve", "an agent key never approves spend: a person says yes")
         try:
@@ -314,6 +316,8 @@ class SignedInApprover:
             raise ApprovalRefused("missing_role", f"{APPROVE_PERMISSION} is needed to approve spend: {e}") from None
         except AuthError as e:
             raise ApprovalRefused("not_signed_in", f"the login was refused: {e}") from None
+        except LoginUnavailable as e:
+            raise ApprovalRefused("login_unavailable", f"the login service cannot be asked now: {e}") from None
         if p.kind != "person":
             raise ApprovalRefused("agent_cannot_approve", "an agent key never approves spend: a person says yes")
         d = request.data
