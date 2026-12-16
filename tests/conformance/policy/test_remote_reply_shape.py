@@ -139,6 +139,30 @@ def test_a_value_that_is_not_a_json_number_is_refused(at_cap, value):
         at_cap.decode_infer_reply(reply(at_cap, data=[0] * (n - 1) + [value]), "x")
 
 
+@pytest.mark.parametrize("dt", [True, "0.02", None, [0.02]])
+def test_a_dt_that_is_not_a_json_number_is_refused(at_cap, dt):
+    """Round 1 (Grok): the schema read ``true`` as 1.0 and ``"0.02"`` as 0.02 for the chunk's dt."""
+    with pytest.raises(RemotePolicyError, match="dt"):
+        at_cap.decode_infer_reply(reply(at_cap, dt=dt), "x")
+
+
+@pytest.mark.parametrize("dt", [True, "0.02"])
+def test_a_predicted_states_dt_that_is_not_a_json_number_is_refused(dt):
+    with FakeRemoteServer(slots.create("policy", "fake_futures"), address="unix") as server:
+        c = connect(server.url)
+        try:
+            good = json.loads(c.infer(zeros_for(c.observation_spec())).model_dump_json())
+            assert good["predicted_states"] is not None
+            ok = json.dumps({"call_id": "x", "identity": c.identity, "chunk": good}).encode()
+            assert c.decode_infer_reply(ok, "x").predicted_states is not None
+            good["predicted_states"]["dt"] = dt
+            body = json.dumps({"call_id": "x", "identity": c.identity, "chunk": good}).encode()
+            with pytest.raises(RemotePolicyError, match="predicted states' dt"):
+                c.decode_infer_reply(body, "x")
+        finally:
+            c.close()
+
+
 @pytest.mark.parametrize("as_sent", [float, str, lambda h: [h]])
 def test_a_horizon_that_is_not_a_whole_number_is_refused(at_cap, as_sent):
     """The schema read ``832.0`` and ``"832"`` as 832."""

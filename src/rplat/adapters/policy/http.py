@@ -841,6 +841,8 @@ class HttpPolicy(Policy):
         if type(horizon) is not int or horizon != self.horizon:
             raise RemotePolicyError(f"{where}: the chunk's rows ({_shape(horizon)}) are not the {self.horizon} the "
                                     "server stated")
+        if type(body["dt"]) not in _NUMBER:  # the schema would read true as 1.0 and "0.02" as 0.02
+            raise RemotePolicyError(f"{where}: the chunk's dt ({_shape(body['dt'])}) is not a number")
         _check_numbers(body["data"], self.horizon * len(self._names), f"{where}: the chunk")
         if states is not None:
             if not isinstance(states, dict) or states.keys() != _ROWS_KEYS:
@@ -852,6 +854,8 @@ class HttpPolicy(Policy):
             if type(s_horizon) is not int or s_horizon < 1:
                 raise RemotePolicyError(f"{bad}: its predicted states' horizon ({_shape(s_horizon)}) is not a "
                                         "whole number >= 1")
+            if type(states["dt"]) not in _NUMBER:
+                raise RemotePolicyError(f"{where}: the predicted states' dt ({_shape(states['dt'])}) is not a number")
             _check_numbers(states["data"], s_horizon * len(s_names), f"{where}: the predicted states")
         if frames is not None:
             if not isinstance(frames, list):
