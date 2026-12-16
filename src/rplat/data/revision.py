@@ -703,7 +703,7 @@ def use_problem(ds: Datasets, rev: DatasetRevision, episode_id: str) -> str | No
         return f"episode {episode_id}: {_deleting_reason(sid)}"
     why = licence_problem(ds, episode_id, read)  # training is a use, like export (ADR 0016): the same check
     if why:
-        return f"{why}: no training or export until a workspace admin decides the licence (rplat data license)"
+        return licence_refusal(why)
     held = {e for h in held_out_sets(ds, rev.workspace_id) for e in h.episode_ids}
     if not held:
         return None
@@ -722,6 +722,16 @@ def use_problem(ds: Datasets, rev: DatasetRevision, episode_id: str) -> str | No
     return None
 
 
+def licence_refusal(why: str) -> str:
+    """A use refused for its licence: ``why`` and what to do. A refusal that already names ``rplat data revise`` (a
+    revision's copy written before a recorded decision, CHI-1011) is not told to decide again: the decision stands."""
+    from rplat.data.rights import REVISE_FIX
+
+    if REVISE_FIX in why:
+        return f"{why}: no training or export from this copy until then"
+    return f"{why}: no training or export until a workspace admin decides the licence (rplat data license)"
+
+
 def training_licence_problems(ds: Datasets, rev: DatasetRevision) -> list[str]:
     """Every train episode of ``rev`` whose licence is not decided (ADR 0016), each named. Building a revision is
     not refused for it (the decision may come later, and every read checks again); using it to train is. One read
@@ -733,7 +743,7 @@ def training_licence_problems(ds: Datasets, rev: DatasetRevision) -> list[str]:
     for eid in train_episode_ids(rev):
         why = licence_problem(ds, eid, read)
         if why:
-            out.append(f"{why}: no training or export until a workspace admin decides the licence (rplat data license)")
+            out.append(licence_refusal(why))
     return out
 
 

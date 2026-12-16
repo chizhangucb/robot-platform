@@ -8,7 +8,8 @@ else. It uses A13's own records (``Workspace``, ``Member``, ``Role``); there is 
 - **Who.** The member id is ``derived_id("mem", "local", <home id>)``. The home id is random, minted once and kept in
   the meta store (a ``local_home`` event at a fixed id), so it is stable across runs and index rebuilds and holds no
   user name, path or address. The member's login subject is ``local:<home id>``, which no login service issues.
-- **When.** Judged against the home that holds the data (the parent of the episode's index), never the process's
+- **When.** Judged against the home that holds the data (the real parent of the episode's index, links followed:
+  an index that links to another home's is refused, CHI-1009), never the process's
   ``RPLAT_HOME`` or cwd alone: only for an episode in ``ws_000000000000000a``, only through that home's own index and
   its own sqlite meta store, with no sync and a config that describes that home, and only with no login state of any
   kind (``login_state``: ``RPLAT_TOKEN`` set at all, or a ``login.json`` in any form). Signed in, the signed-in
@@ -20,6 +21,7 @@ else. It uses A13's own records (``Workspace``, ``Member``, ``Role``); there is 
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import secrets
@@ -50,9 +52,13 @@ def local_owner_id(home_id: str) -> str:
     return derived_id("mem", "local", home_id)
 
 
-def is_local_owner(member: Any) -> bool:
-    subject = getattr(member, "login_subject", None)
+def is_local_subject(subject: Any) -> bool:
+    """Whether ``subject`` is a local owner's login subject (``local:<home id>``, which no login service issues)."""
     return isinstance(subject, str) and subject.startswith(LOCAL_SUBJECT_PREFIX)
+
+
+def is_local_owner(member: Any) -> bool:
+    return is_local_subject(getattr(member, "login_subject", None))
 
 
 LOGIN_FILE = "login.json"  # rplat.cli.login.TOKEN_FILE
@@ -80,8 +86,12 @@ def login_state(home: Path, env: Mapping[str, str] | None = None) -> str | None:
     if stat.S_ISLNK(st.st_mode):
         try:
             os.stat(p)
-        except OSError:
+        except FileNotFoundError:
             return f"{LOGIN_FILE}, a dangling symlink"
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                return f"{LOGIN_FILE}, a symlink loop"
+            return f"{LOGIN_FILE}, a symlink that cannot be followed ({type(e).__name__})"
         return f"{LOGIN_FILE}, a symlink"
     if not stat.S_ISREG(st.st_mode):
         return f"{LOGIN_FILE}, not a regular file"
@@ -101,6 +111,29 @@ def login_state(home: Path, env: Mapping[str, str] | None = None) -> str | None:
     return LOGIN_FILE
 
 
+def home_problem(home: Path, index_root: Path | None = None) -> str | None:
+    """Why this process cannot use ``home`` as it is, named, or None: the home folder, its index folder (or
+    ``index_root``) and its ``meta.db``, each where it exists, must be readable and writable. Checked before the
+    stores are opened, so an unreadable home is refused by name, not met as a sqlite or OS traceback (CHI-1011).
+    The stores still fail closed on their own if this changes after the check."""
+    home = Path(home)
+    rwx = os.R_OK | os.W_OK | os.X_OK
+    for p, mode, what, kind in ((home, rwx, "folder", stat.S_ISDIR),
+                                (Path(index_root) if index_root else home / "index", rwx, "index", stat.S_ISDIR),
+                                (home / "meta.db", os.R_OK | os.W_OK, "meta store", stat.S_ISREG)):
+        try:
+            st = os.stat(p)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            return f"its {what} {p} cannot be checked ({type(e).__name__}: {e.strerror or e})"
+        if not kind(st.st_mode):  # a meta.db that is a folder, an index that is a file: not a store (CHI-1011)
+            return f"its {what} {p} is not a {'folder' if kind is stat.S_ISDIR else 'file'}"
+        if not os.access(p, mode):
+            return f"its {what} {p} cannot be read and written by this user"
+    return None
+
+
 def plain_local_home(index_root: Path, meta: Any) -> tuple[Path, Any]:
     """``(home, meta store)`` of the home that holds the data, when it is a plain local home: ``index_root`` is
     ``<home>/index``, the config (the only source of sync and store settings) describes that same home, has no sync
@@ -112,7 +145,18 @@ def plain_local_home(index_root: Path, meta: Any) -> tuple[Path, Any]:
     if index_root.name != "index":
         raise LocalOwnerRefused(f"index {index_root} is not a home's index (<home>/index): the local owner covers only "
                                 "a plain local home's own index")
-    home = index_root.parent  # the home that holds the data
+    try:  # the real path, links followed: an alias of another home's index is that home's data (CHI-1009)
+        real, named_home = index_root.resolve(strict=True), index_root.parent.resolve(strict=True)
+    except (OSError, RuntimeError) as e:
+        raise LocalOwnerRefused(f"index {index_root} cannot be resolved to a real path ({type(e).__name__}): the local "
+                                "owner is judged by the home that really holds the data") from None
+    if real.name != "index" or real.parent != named_home:
+        raise LocalOwnerRefused(f"index {index_root} is a link to {real}, not the index of the home it sits in "
+                                f"({named_home}): the local owner covers only a plain local home's own index")
+    home = real.parent  # the home that holds the data
+    why = home_problem(home, real)
+    if why:
+        raise LocalOwnerRefused(f"home {home} cannot be used: {why}")
     try:
         cfg = Config.load(create_home=False)
     except ConfigError as e:
@@ -129,6 +173,18 @@ def plain_local_home(index_root: Path, meta: Any) -> tuple[Path, Any]:
     want_db = Path(cfg.resolve(cfg.meta, "meta").config.get("path", "")).expanduser()
     if want_db.resolve() != (home / "meta.db").resolve():
         raise LocalOwnerRefused(f"meta store {want_db} is not the home's own {home / 'meta.db'}")
+    if (home / "meta.db").resolve().parent != home:  # a link to another home's store is that home's (CHI-1009)
+        raise LocalOwnerRefused(f"meta store {home / 'meta.db'} is a link to {(home / 'meta.db').resolve()}, outside "
+                                f"the home {home}: the local owner covers only a plain local home's own store")
+    try:  # a hard link is the other home's store under this home's name: the same file, so the same refusal
+        links = os.stat(home / "meta.db").st_nlink
+    except FileNotFoundError:
+        links = 1
+    except OSError as e:
+        raise LocalOwnerRefused(f"meta store {home / 'meta.db'} cannot be checked ({type(e).__name__})") from None
+    if links != 1:
+        raise LocalOwnerRefused(f"meta store {home / 'meta.db'} has {links} hard links: it may be another home's store, "
+                                "and the local owner covers only a plain local home's own store")
     if meta is None:
         from rplat.platform import Platform
 
@@ -192,8 +248,13 @@ def current_decider(index_root: Path, workspace_id: str, meta: Any) -> tuple[str
     if workspace_id != LOCAL_WORKSPACE_ID:
         raise LocalOwnerRefused(f"workspace {workspace_id} is not the plain local workspace {LOCAL_WORKSPACE_ID}: the "
                                 "local owner decides nothing there; name the deciding member")
-    _, meta = local_owner_home(index_root, meta)
-    return ensure_local_owner(meta), meta
+    home, meta = local_owner_home(index_root, meta)
+    mem_id = ensure_local_owner(meta)
+    how = login_state(home)  # again, after the store writes: a sign-in that landed meanwhile is not signed out
+    if how:
+        raise LocalOwnerRefused(f"login state at {home} changed while the local owner was being checked ({how}): "
+                                "nothing was decided; run the command again")
+    return mem_id, meta
 
 
 UPGRADE_EVENT = "local_licence_upgrade"  # meta event: the one upgrade of licence rows older writers left
@@ -251,14 +312,26 @@ def _put_same(meta: Any, record: Any) -> None:
 
 def _plan(snap: Mapping[str, Any], meta: Any) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """``(covered, skipped)``: the licence rows the upgrade covers, and how many it leaves by reason. Only data
-    captured here (``provenance`` ``station_capture``) in ``ws_000000000000000a``, with its own rights unmarked and a
-    clear licence named, is covered; an imported, derived or any other episode never is."""
-    from rplat.data.index import LICENSE_CONFLICT, LICENSE_UNKNOWN, clean_license, license_row_recorded
+    captured here in ``ws_000000000000000a``, with its own rights unmarked and a clear licence named, is covered; an
+    imported, derived or any other episode never is. Captured here is read from the raw record, never from a claim:
+    the episode's session has no ``source_import`` event (every import and every rollout or watch copy has one,
+    whatever provenance it names), the episode derives from nothing, and its provenance is ``station_capture``
+    (CHI-1011)."""
+    from rplat.data.index import IMPORT_EVENT, LICENSE_CONFLICT, LICENSE_UNKNOWN, clean_license, license_row_recorded
     from rplat.data.rights import has_restriction
     from rplat.schema import Episode, Rights
 
     capture = Rights().provenance  # "station_capture": the default for data captured here
     base = {r["episode_id"]: Episode.model_validate_json(r["record_json"]) for r in snap["episode"]}
+    imported: set[Any] = set()  # the session of every source_import event, by its column and by its own record
+    for r in snap["event"]:
+        try:
+            rec = json.loads(r["record_json"] or "{}")
+        except (TypeError, ValueError):
+            rec = {}
+        if r["type"] == IMPORT_EVENT or (isinstance(rec, dict) and rec.get("type") == IMPORT_EVENT):
+            imported |= {r["session_id"], rec.get("session_id") if isinstance(rec, dict) else None}
+    unattributed = None in imported  # an import event naming no session: no session can be called captured here
     covered: list[dict[str, Any]] = []
     skipped = dict.fromkeys(SKIP_REASONS, 0)
     for row in snap["label"]:
@@ -268,7 +341,8 @@ def _plan(snap: Mapping[str, Any], meta: Any) -> tuple[list[dict[str, Any]], dic
         why = ("no_episode" if ep is None
                else "other_workspace" if LOCAL_WORKSPACE_ID not in {row["workspace_id"], ep.workspace_id}
                or row["workspace_id"] != ep.workspace_id
-               else "not_captured" if ep.rights.provenance != capture
+               else "not_captured" if unattributed or ep.session_id in imported or ep.derived_from is not None
+               or ep.rights.provenance != capture
                else "marked" if has_restriction(ep, LICENSE_UNKNOWN) or has_restriction(ep, LICENSE_CONFLICT)
                else "unclear" if clean_license(row["value"]) is None
                else None)
@@ -283,7 +357,7 @@ def _plan(snap: Mapping[str, Any], meta: Any) -> tuple[list[dict[str, Any]], dic
 def upgrade_older_licence_rows(index: Any, meta: Any = None) -> str | None:
     """Once per plain local home: the ``license`` rows an older writer (before ADR 0016's decision records) left on
     data captured here in ``ws_000000000000000a`` count as decided by the local owner, the only person there. Each
-    such row that names a clear licence, on a captured episode (``provenance`` ``station_capture``) whose own rights
+    such row that names a clear licence, on a captured episode (no ``source_import`` event, ``_plan``) whose own rights
     carry neither ``license_unknown`` nor ``license_conflict``, gets its ``license_decided`` record as the local owner
     and names the local owner as its member. Imported, derived or any other data, rows in any other workspace, rows
     already recorded and unclear values are left as they are, counted by reason.
@@ -309,16 +383,18 @@ def upgrade_older_licence_rows(index: Any, meta: Any = None) -> str | None:
         return None
     with index._locked():
         try:  # checked again under the lock: login state that appeared since stops it
-            _, meta = local_owner_home(index.root, meta)
+            home, meta = local_owner_home(index.root, meta)
         except LocalOwnerRefused:
             return None
         if meta.try_get(Event, upgrade_event_id()) is not None:
             return None
-        snap = index.snapshot(("episode", "label"))
+        snap = index.snapshot(("episode", "label", "event"))
         plan = meta.try_get(Event, upgrade_plan_id())
         if plan is None:
             covered, skipped = _plan(snap, meta)
             owner = ensure_local_owner(meta) if covered else None
+            if login_state(home):  # a sign-in that landed during those writes: no plan, nothing decided
+                return None
             _put_same(meta, Event(id=upgrade_plan_id(), workspace_id=LOCAL_WORKSPACE_ID, type=UPGRADE_PLAN_EVENT,
                                   data={"member_id": owner, "covered": covered, "skipped": skipped}))
             plan = meta.get(Event, upgrade_plan_id())

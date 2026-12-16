@@ -55,6 +55,9 @@ from rplat.slots.base import AuthError
 
 OPERATOR, ENGINEER, ADMIN = "operator", "engineer", "admin"
 SELF = "self"  # signed in, no workspace needed (``/me``)
+#: deciding an episode's licence, and which exports it allows (ADR 0012, ADR 0016). A person's only: an agent member
+#: is refused whatever its roles (``rplat.data.index.check_rights_decider``).
+RIGHTS_DECIDE = "rights:decide"
 
 #: what each role may do. A member holds the union of its roles' sets (ADR 0012).
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
@@ -62,14 +65,15 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     ENGINEER: frozenset({"workspace:read", "station:read", "data:read", "member:read", "train:run", "compare:run",
                          "sim:run"}),
     ADMIN: frozenset({"workspace:read", "station:read", "member:read", "member:write", "station:assign",
-                      "agent:write", "session:start"}),
+                      "agent:write", "session:start", RIGHTS_DECIDE}),
 }
 PERMISSIONS: frozenset[str] = frozenset().union(*ROLE_PERMISSIONS.values())
 #: changing who may do what. Never an agent's, whatever its roles.
 ACCESS_WRITES = frozenset({"member:write", "station:assign", "agent:write"})
-#: checked fresh and settled on every call, never from a cache: what can move an arm (a start) or change who may do
-#: what (members, roles, stations, agent keys). ``authorize`` enforces it, so no route or caller can opt out.
-ALWAYS_FRESH = ACCESS_WRITES | {"session:start"}
+#: checked fresh and settled on every call, never from a cache: what can move an arm (a start), change who may do
+#: what (members, roles, stations, agent keys) or decide a workspace's rights. ``authorize`` enforces it, so no route
+#: or caller can opt out.
+ALWAYS_FRESH = ACCESS_WRITES | {"session:start", RIGHTS_DECIDE}
 #: the most a cached answer may lag a change made in another process (ADR 0012, "Cache staleness")
 MAX_CACHE_S = 30.0
 STATION_ROLES = frozenset({OPERATOR, ADMIN})  # roles whose station_ids mean "may start sessions there"
@@ -87,8 +91,17 @@ class NotFound(KeyError):
         return str(self.args[0]) if self.args else "not found"
 
 
+class WorkspaceNotFound(NotFound):
+    """``Access.member_access``: the workspace has no record, so nobody is a member there."""
+
+
 class Forbidden(PermissionError):
     """A member whose roles do not allow this. Not an ``AuthError``: the login itself was fine."""
+
+
+def roles_with(permission: str) -> list[str]:
+    """The roles that grant ``permission``, sorted (``ROLE_PERMISSIONS`` read now)."""
+    return sorted(r for r, ps in ROLE_PERMISSIONS.items() if permission in ps)
 
 
 @dataclass(frozen=True)
@@ -145,6 +158,27 @@ def _once(values: Any) -> Any:
 
 def _live(m: Any) -> bool:
     return m.login_subject is not None
+
+
+def _grants(subject: str, kind: str, workspace_id: str, member_id: str, roles: Iterable[Any],
+            ids: tuple[str, ...]) -> Principal:
+    """The ``Principal`` that ``roles`` (``Role`` records) give: the union of their permissions, less
+    ``ACCESS_WRITES`` for anything but a person. The one place permissions are worked out from roles."""
+    roles = tuple(roles)
+    names = tuple(sorted({r.name for r in roles}))
+    perms = frozenset().union(*(ROLE_PERMISSIONS[n] for n in names))
+    if kind != "person":
+        perms -= ACCESS_WRITES  # whatever roles a record says, an agent never changes access
+    starts = frozenset(s for r in roles if r.name in STATION_ROLES for s in r.station_ids)
+    return Principal(subject=subject, kind=kind, workspace_id=workspace_id, member_id=member_id, roles=names,
+                     permissions=perms, start_stations=starts, member_ids=ids)
+
+
+def _require(p: Principal, permission: str) -> None:
+    if not p.can(permission):
+        if p.kind != "person" and permission in ACCESS_WRITES:
+            raise Forbidden("an agent cannot change members, roles, stations or keys (ADR 0012)")
+        raise Forbidden(f"{permission} needs one of the roles {roles_with(permission)}")
 
 
 class Access:
@@ -334,13 +368,7 @@ class Access:
         if got is None:
             raise NotFound(f"workspace {workspace_id} not found")
         member, ids, roles, _ = got
-        names = tuple(sorted({r.name for r in roles}))
-        perms = frozenset().union(*(ROLE_PERMISSIONS[n] for n in names))
-        if ident.kind != "person":
-            perms -= ACCESS_WRITES  # whatever roles a record says, an agent never changes access
-        starts = frozenset(s for r in roles if r.name in STATION_ROLES for s in r.station_ids)
-        return Principal(subject=ident.subject, kind=ident.kind, workspace_id=workspace_id, member_id=member.id,
-                         roles=names, permissions=perms, start_stations=starts, member_ids=ids)
+        return _grants(ident.subject, ident.kind, workspace_id, member.id, roles, ids)
 
     def authorize(self, token: str, workspace_id: str, permission: str, *, fresh: bool = False) -> Principal:
         """The caller's ``Principal`` in ``workspace_id`` if it holds ``permission``. ``AuthError`` for a bad login,
@@ -350,11 +378,47 @@ class Access:
             raise ValueError(f"unknown permission {permission!r}")
         fresh = fresh or permission in ALWAYS_FRESH
         p = self._principal(self.identify(token, fresh=fresh), workspace_id, fresh)
-        if not p.can(permission):
-            if p.kind != "person" and permission in ACCESS_WRITES:
-                raise Forbidden("an agent cannot change members, roles, stations or keys (ADR 0012)")
-            raise Forbidden(f"{permission} needs one of the roles "
-                            f"{sorted(r for r, ps in ROLE_PERMISSIONS.items() if permission in ps)}")
+        _require(p, permission)
+        return p
+
+    # ---- what a named member may do (not the caller) ----
+
+    def member_access(self, workspace_id: str, member_id: str) -> Principal:
+        """What member ``member_id`` may do in ``workspace_id``: the ``Principal`` a login of that member gets from
+        ``authorize``, with ``member_id`` as named. The roles are its whole person's (``_person``), and an agent never
+        holds ``ACCESS_WRITES``. Read past every cache, at one settled version of the workspace's membership.
+
+        For a check that records who acted when that member is not the caller holding a token here (a licence
+        decision names its member); a caller's own request uses ``authorize``. ``WorkspaceNotFound`` when the
+        workspace has no record, ``NotFound`` when ``member_id`` is not a live member of it (unknown, removed, blank,
+        another workspace's)."""
+        from rplat.store.scope import scoped
+
+        try:
+            store = scoped(self.meta, workspace_id)
+        except ValueError:  # not a workspace id at all
+            raise WorkspaceNotFound(f"workspace {workspace_id!r} not found") from None
+
+        def read() -> tuple[Any, list[Any], list[Any]]:
+            m = self._member(store, member_id)  # NotFound when missing, removed or not a string
+            same = self._person_of(store, m)
+            return m, same, self._roles_of_all(store, same)
+
+        try:
+            m, same, roles = self._settled_read(workspace_id, read)
+        except NotFound:
+            raise
+        except KeyError:  # the log has no workspace record to read a version of
+            raise WorkspaceNotFound(f"workspace {workspace_id} not found") from None
+        return _grants(m.login_subject, m.kind, workspace_id, m.id, roles, tuple(x.id for x in same))
+
+    def check_member(self, workspace_id: str, member_id: str, permission: str) -> Principal:
+        """``member_access`` if that member holds ``permission``, else ``Forbidden`` with the words ``authorize``
+        uses. ``ValueError`` for an unknown permission."""
+        if permission not in PERMISSIONS:
+            raise ValueError(f"unknown permission {permission!r}")
+        p = self.member_access(workspace_id, member_id)
+        _require(p, permission)
         return p
 
     def me(self, token: str) -> dict[str, Any]:

@@ -179,7 +179,7 @@ def warm(meta, login, now):
 
 def test_always_fresh_permissions_never_use_the_cache(warm):
     reader, carol, ws, _, _ = warm
-    assert ALWAYS_FRESH == ACCESS_WRITES | {"session:start"}
+    assert ALWAYS_FRESH == ACCESS_WRITES | {"session:start", "rights:decide"}  # rights:decide: R3, ADR 0012
     for permission in sorted(ALWAYS_FRESH):
         with pytest.raises(NotFound):
             reader.authorize(carol, ws, permission)  # no fresh flag: the permission makes it fresh

@@ -74,6 +74,9 @@ _ALL_TABLES = (*TABLES, LABEL_DROPPED)
 #: format the latest of ``allowed_export`` and this wins; at the same time the withdrawal wins (CHI-1017).
 EXPORT_WITHDRAWN = "allowed_export_withdrawn"
 MANIFEST = "manifest.json"  # names the file of each table in the current generation
+#: the manifest's ``format``. A manifest naming any other is refused by name, never read (CHI-993): a build that
+#: cannot read an index must say so, as builds before generations could not (ADR 0016, "The index format is one-way").
+MANIFEST_FORMAT = 1
 _TABLE_FILE = re.compile(r"^(session|episode|stream|event|label|label_dropped)(-[0-9a-f]+)?\.parquet$")
 _READ_TRIES = 50  # a read that keeps meeting a switch starts again, this many times at most
 RIGHTS_LABELS = ("license",)  # a person's decision about the licence (ADR 0016): the latest wins, a member is required
@@ -480,6 +483,11 @@ class Index:
             return {t: f"{t}.parquet" for t in _ALL_TABLES if (self.root / f"{t}.parquet").exists()}
         except (OSError, ValueError) as e:
             raise IndexCorrupt(f"{self.root / MANIFEST} cannot be read ({type(e).__name__})") from None
+        fmt = doc.get("format") if isinstance(doc, dict) else None
+        if type(fmt) is not int or fmt != MANIFEST_FORMAT:
+            raise IndexCorrupt(f"{self.root / MANIFEST} is index format {fmt!r}, and this build reads only format "
+                               f"{MANIFEST_FORMAT}: an index written by another build is never read as empty or "
+                               "partial; use the build that wrote it, or restore a backup (ADR 0016, CHI-993)")
         tables = doc.get("tables") if isinstance(doc, dict) else None
         if not (isinstance(tables, dict) and set(tables) <= set(_ALL_TABLES)
                 and all(isinstance(v, str) and _TABLE_FILE.match(v) for v in tables.values())):
@@ -602,7 +610,7 @@ class Index:
             man[table] = name
         tmp = self.root / f"{MANIFEST}.tmp"
         with open(tmp, "wb") as f:
-            f.write(json.dumps({"format": 1, "generation": gen, "tables": man, "born_ns": born},
+            f.write(json.dumps({"format": MANIFEST_FORMAT, "generation": gen, "tables": man, "born_ns": born},
                                sort_keys=True).encode())
             f.flush()
             os.fsync(f.fileno())
@@ -1054,7 +1062,7 @@ class Index:
         """Record a decision about an episode. Keys: outcome, failure_label, judge_id (the latest wins) and
         label, validity_flag, allowed_export (each adds). ``license`` is a person's decision about the rights of an
         episode with no clear licence: the latest one wins and clears ``license_unknown``. It needs ``member_id``, a
-        live person member of the episode's workspace holding a role in ``RIGHTS_ROLES``, checked in ``meta`` (the
+        live person member of the episode's workspace whose roles grant ``rights:decide``, checked in ``meta`` (the
         workspace member and role store, A13). With no ``member_id`` the system picks the decider: the local owner
         of a plain local home, for an episode in its local workspace only, with no login state at all
         (``rplat.api.local_owner``); anything else is refused by name. A ``member_id`` naming a local owner is
@@ -1124,7 +1132,7 @@ class Index:
         ``episode_ids`` and every episode of ``session_ids``, all or nothing, and return ``(deciding member id,
         episode ids decided)``. Sessions are expanded under the index writer lock, with every other check, so an
         episode that joins a session meanwhile is never left out. The decider is picked and checked as for a
-        licence (``rights_decider``, ADR 0016): a named member must be a live person Admin of each episode's
+        licence (``rights_decider``, ADR 0016): a named member must be a live person holding ``rights:decide`` in each episode's
         workspace; with none named the system picks the local owner of a plain local home, in its local workspace
         only. A grant is refused when the export would refuse the episode's rights: the export's own checks on the
         same copies, ``rplat.data.rights.export_problem`` (every copy of the episode and of each source an export reads:
@@ -1173,8 +1181,10 @@ class Index:
                 held = revision_copies(ds, read)  # a meta copy no revision holds (a capture's) no export reads
                 blocked = [why for i in ids if (why := export_problem(ds, i, fmt, held, read))]
                 if blocked:
-                    how = ("; a workspace admin decides a licence with rplat data license"
-                           if any("licen" in why for why in blocked) else "")
+                    from rplat.data.rights import REVISE_FIX
+
+                    how = ("; a workspace admin decides a licence with rplat data license"  # not after a revise fix
+                           if any("licen" in why and REVISE_FIX not in why for why in blocked) else "")
                     raise RightsRefused(f"no {fmt} export can be allowed: " + "; ".join(blocked)
                                         + f"{how}; nothing was recorded")
             recorded = {i: recorded_export_decisions(meta, i) for i in ids}
@@ -1331,9 +1341,13 @@ class RightsRefused(ValueError):
     """A licence decision that cannot be recorded: not a clear licence, or not made by a member who may decide."""
 
 
-#: the roles whose holder may decide what an episode's licence is (ADR 0016). A rights decision is a call about the
-#: workspace's legal position, so it sits with the role that governs the workspace (ADR 0012), not with data work.
-RIGHTS_ROLES = frozenset({"admin"})
+def rights_roles() -> list[str]:
+    """The roles whose holder may decide what an episode's licence is: those granting ``RIGHTS_DECIDE`` in
+    ``ROLE_PERMISSIONS`` (ADR 0012, ADR 0016), read now. Admin by default: a rights decision is a call about the
+    workspace's legal position, so it sits with the role that governs the workspace, not with data work."""
+    from rplat.api.auth import RIGHTS_DECIDE, roles_with
+
+    return roles_with(RIGHTS_DECIDE)
 
 
 def rights_decider(index_root: Path, workspace_id: str, member_id: str | None, meta: Any) -> tuple[str, Any]:
@@ -1341,8 +1355,8 @@ def rights_decider(index_root: Path, workspace_id: str, member_id: str | None, m
     The system decides who is deciding, the caller never does:
 
     - ``member_id`` None: the system picks the local owner, when every condition holds for the home that holds the
-      data (``rplat.api.local_owner.current_decider``), and checks it holds the Admin role there;
-    - a named member: a live person member holding a role in ``RIGHTS_ROLES`` (``check_rights_decider``), and never
+      data (``rplat.api.local_owner.current_decider``), and checks it holds ``rights:decide`` there (its Admin role);
+    - a named member: a live person member whose roles grant ``rights:decide`` (``check_rights_decider``), and never
       a local owner;
     - a blank or non-string ``member_id``: refused, never read as None.
 
@@ -1357,7 +1371,7 @@ def rights_decider(index_root: Path, workspace_id: str, member_id: str | None, m
         member, roles = _rights_member(meta, workspace_id, member_id)
         if not _is_local_owner(member):  # pragma: no cover - current_decider returns the local owner only
             raise RightsRefused(f"member {member_id} picked as the local owner is not one: nothing was recorded")
-        _needs_rights_role(member_id, roles)
+        _needs_rights_role(member, roles)
         return member_id, meta
     if not isinstance(member_id, str) or not member_id.strip():
         raise RightsRefused(f"member id {member_id!r} is blank: name a member, or none for the local owner of a plain "
@@ -1368,53 +1382,52 @@ def rights_decider(index_root: Path, workspace_id: str, member_id: str | None, m
 
 def check_rights_decider(meta: Any, workspace_id: str, member_id: str | None) -> None:
     """Refuse (``RightsRefused``) unless ``member_id``, named by a caller, is a live person member of ``workspace_id``
-    whose person holds a role in ``RIGHTS_ROLES``, read through A13's member and role store at one settled version of
-    the workspace's membership. No store, no such workspace, an unknown, removed or agent member, too little role, or
+    whose person's roles grant ``rights:decide`` (``ROLE_PERMISSIONS``), read through A13's public member check
+    (``Access.member_access``) at one settled version of the workspace's membership. No store, no such workspace, an
+    unknown, removed or agent member, a member without the permission, or
     a local owner (only the system picks it, ``rights_decider``): refused."""
     member, roles = _rights_member(meta, workspace_id, member_id)
     if _is_local_owner(member):
         raise RightsRefused(f"member {member_id} is the local owner: the system chooses the local owner (a plain local "
                             "home, its local workspace, nobody signed in), a caller never names it; name no member")
-    _needs_rights_role(member_id, roles)
+    _needs_rights_role(member, roles)
 
 
 def _rights_member(meta: Any, workspace_id: str, member_id: str | None) -> tuple[Any, set[str]]:
-    """``(member, role names)`` of a live person member of ``workspace_id``, read at one settled version of the
-    workspace's membership, or ``RightsRefused``."""
+    """``(principal, role names)`` of a live person member of ``workspace_id``, read through A13's public member
+    check (``Access.member_access``: past every cache, at one settled version of the workspace's membership), or
+    ``RightsRefused``."""
     if meta is None:
         raise RightsRefused(f"no workspace member store to check {member_id!r} against: a rights decision needs one")
-    from rplat.api.auth import Access, NotFound
-    from rplat.store.scope import scoped
-
-    access = Access(meta, None, cache_s=0)
-    store = scoped(meta, workspace_id)
-
-    def read() -> tuple[Any, set[str]]:
-        m = access._member(store, member_id)  # NotFound when missing or removed
-        return m, {r.name for r in access._roles_of_all(store, access._person_of(store, m))}
+    from rplat.api.auth import Access, NotFound, WorkspaceNotFound
 
     try:
-        member, roles = access._settled_read(workspace_id, read)
-    except NotFound:
-        raise RightsRefused(f"member {member_id!r} is not a member of workspace {workspace_id}") from None
-    except KeyError:
+        p = Access(meta, None, cache_s=0).member_access(workspace_id, member_id)
+    except WorkspaceNotFound:
         raise RightsRefused(f"workspace {workspace_id} has no member store record: nobody there can decide rights") \
             from None
-    if member.kind != "person":
+    except NotFound:
+        raise RightsRefused(f"member {member_id!r} is not a member of workspace {workspace_id}") from None
+    if p.kind != "person":
         raise RightsRefused(f"member {member_id} is an agent: a person decides rights")
-    return member, roles
+    return p, set(p.roles)
 
 
-def _needs_rights_role(member_id: str, roles: set[str]) -> None:
-    if not roles & RIGHTS_ROLES:
-        raise RightsRefused(f"member {member_id} holds {sorted(roles) or 'no role'}; deciding rights needs "
-                            f"{' or '.join(sorted(RIGHTS_ROLES))}")
+def _needs_rights_role(member: Any, roles: set[str]) -> None:
+    """Refuse unless ``member`` (a ``Principal``) holds ``RIGHTS_DECIDE`` through its roles."""
+    from rplat.api.auth import RIGHTS_DECIDE
+
+    if not member.can(RIGHTS_DECIDE):
+        raise RightsRefused(f"member {member.member_id} holds {sorted(roles) or 'no role'}; deciding rights needs "
+                            f"{' or '.join(rights_roles()) or 'a role that no role table grants'} (the "
+                            f"{RIGHTS_DECIDE} permission)")
 
 
 def _is_local_owner(member: Any) -> bool:
-    from rplat.api.local_owner import is_local_owner
+    """Whether ``member`` (a ``Principal``) is a local owner, by its login subject."""
+    from rplat.api.local_owner import is_local_subject
 
-    return is_local_owner(member)
+    return is_local_subject(member.subject)
 
 
 def _invalid_row(e: Episode) -> dict[str, Any]:
