@@ -418,3 +418,134 @@ def test_the_fake_server_runs_from_the_command_line():
             os.killpg(proc.pid, signal.SIGKILL)  # its own session: only what this test started
             proc.wait()
         shutil.rmtree(os.path.dirname(addr[len("unix://"):]))
+
+
+# ---------------------------------------------------------------- self-check findings (Grok pass), each a test
+
+
+def test_a_dangling_symlink_at_the_socket_path_is_refused_not_followed():
+    import os
+    import shutil
+    import tempfile
+
+    d = tempfile.mkdtemp(prefix="rpi-")
+    try:
+        target = os.path.join(d, "elsewhere.sock")
+        os.symlink(target, os.path.join(d, "isaac.sock"))
+        with pytest.raises(ValueError, match="already exists"):
+            IsaacServer(MujocoCellBackend(), f"unix://{d}/isaac.sock").start()
+        assert not os.path.exists(target)
+    finally:
+        shutil.rmtree(d)
+
+
+def test_the_socket_is_owner_only():
+    import os
+    import stat
+
+    with fake_server() as srv:
+        mode = stat.S_IMODE(os.stat(srv.address[len("unix://"):]).st_mode)
+    assert mode == 0o600, oct(mode)
+
+
+def test_a_step_past_a_limit_is_refused_and_one_within_the_tolerance_is_clipped(served):
+    st = Station(served.address)
+    st.hello()
+    st.reset()
+    a = served.backend.arm
+    r = st.ask("step", target=[11.9, *HOME[1:]], tick=1)
+    assert r["ok"] is False and "target shoulder_pan = 11.9 is outside its limits" in r["error"]
+    assert served.backend.steps == 0
+    edge = float(a._hi[0]) + 5e-7
+    assert st.ask("step", target=[edge, *HOME[1:]], tick=1)["ok"]
+    assert a.data.ctrl[0] == a._hi[0]
+
+
+def test_a_backend_whose_limits_skip_joints_is_refused_at_hello(monkeypatch):
+    real_build = MujocoCellBackend.build
+    monkeypatch.setattr(MujocoCellBackend, "build", lambda self, h: {**real_build(self, h), "lo": [-1.0], "hi": [1.0]})
+    with fake_server() as srv:
+        st = Station(srv.address)
+        r = st.hello()
+        assert r["ok"] is False and "facts.lo" in r["error"]
+        assert "say hello first" in st.reset(arm=[0.0, 50.0, 50.0, 50.0, 50.0, 50.0])["error"]
+        assert srv.backend.steps == 0
+
+
+def test_a_step_that_raises_part_way_is_never_run_again(served, monkeypatch):
+    st = Station(served.address)
+    st.hello()
+    st.reset()
+    real = served.backend.step
+
+    def moves_then_fails(target):
+        real(target)
+        raise RuntimeError("integrator blew up after the step")
+
+    monkeypatch.setattr(served.backend, "step", moves_then_fails)
+    r1 = st.ask("step", target=[0.3, *HOME[1:]], tick=1)
+    assert r1["ok"] is False and "integrator blew up" in r1["error"]
+    r2 = st.ask("step", target=[0.3, *HOME[1:]], tick=1)
+    assert r2["ok"] is False and "the cell is unknown: say hello to rebuild it" in r2["error"]
+    assert "unknown" in st.reset()["error"]
+    assert served.backend.steps == 1
+    monkeypatch.undo()
+    assert st.hello()["ok"] and st.reset()["ok"] and st.ask("step", target=list(HOME), tick=1)["ok"]
+
+
+def test_close_waits_for_the_step_in_flight(monkeypatch):
+    entered, release, order = threading.Event(), threading.Event(), []
+
+    class Slow(MujocoCellBackend):
+        def step(self, target):
+            entered.set()
+            release.wait(5)
+            super().step(target)
+            order.append("step done")
+
+        def close(self):
+            order.append("closed")
+
+    srv = IsaacServer(Slow(), private_socket(), log=lambda _: None).start()
+    st = Station(srv.address)
+    st.hello()
+    st.reset()
+    wire.send_frame(st.sock, {"wire": 1, "seq": 99, "op": "step", "target": list(HOME), "tick": 1})
+    assert entered.wait(5)
+    closer = threading.Thread(target=srv.close)
+    closer.start()
+    closer.join(0.3)
+    assert closer.is_alive() and order == []  # still waiting on the step
+    release.set()
+    closer.join(5)
+    assert order == ["step done", "closed"]
+
+
+@pytest.mark.parametrize("smi,visible,why", [
+    ("NVIDIA A100-SXM4-80GB, 81920\nNVIDIA L40S, 46068", None, "A100-SXM4-80GB 81920 MiB (no RT cores"),
+    ("NVIDIA A100-SXM4-80GB, 81920\nNVIDIA L40S, 46068", "1", ""),
+    ("NVIDIA L40S, 46068\nNVIDIA A100-SXM4-80GB, 81920", "1,0", "A100"),
+    ("NVIDIA L40S, 46068", "GPU-5d2c", "name GPUs by nvidia-smi index"),
+    ("NVIDIA L40S, 46068", "3", "names GPU 3, nvidia-smi lists 1"),
+    ("NVIDIA L40S, 46068", "", "")])
+def test_the_gpu_checked_is_the_gpu_cuda_0_will_be(smi, visible, why):
+    got = real.requirement_problems(gpus=smi, has_isaaclab=True, visible=visible, has=lambda pkg: True)
+    assert (why in " ".join(got)) and (bool(got) == bool(why)), got
+
+
+def test_the_real_server_needs_what_its_scene_digest_is_computed_from():
+    got = real.requirement_problems(gpus="NVIDIA L40S, 46068", has_isaaclab=True, visible=None,
+                                    has=lambda pkg: pkg != "pydantic")
+    assert got == ["missing package pydantic in Isaac Lab's Python (./isaaclab.sh -p -m pip install pydantic): the "
+                   "server computes the scene digest it reports"]
+
+
+def test_the_real_backend_computes_the_scene_digest_it_reports():
+    """The real backend reports the digest of the scene it builds, computed on its machine, and refuses a hello
+    asking for another (it never echoes the station's word back)."""
+    import inspect
+
+    assert real.scene_digest() == _scene_digest(SHA)
+    src = inspect.getsource(real.IsaacLabBackend.build)
+    assert '"scene_digest": digest' in src and 'digest != hello["scene_digest"]' in src
+    assert 'hello["scene_digest"], "joints"' not in src

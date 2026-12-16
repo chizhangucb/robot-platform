@@ -20,6 +20,9 @@ def main(argv: list[str] | None = None) -> int:
         from rplat.adapters.simulator.fake_isaac import main as fake_main
 
         return fake_main(argv[1:])
+    import os
+
+    os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"  # cuda:0 is then nvidia-smi's GPU, the one checked
     from rplat.adapters.simulator.isaac_server.isaac_lab_backend import IsaacLabBackend, requirement_problems
     from rplat.adapters.simulator.isaac_server.server import IsaacServer
 

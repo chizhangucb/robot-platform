@@ -74,23 +74,66 @@ def read_gpus() -> str | None:
     return out.stdout
 
 
-def requirement_problems(gpus: str | None = ..., has_isaaclab: bool | None = None) -> list[str]:  # type: ignore[assignment]
-    """Every unmet requirement of the real backend, by name. Empty when it can start."""
-    import importlib.util
+def device_gpu(nvidia_smi_csv: str | None, visible: str | None) -> tuple[str | None, str]:
+    """The GPU Isaac Lab will run on (``cuda:0``) as its nvidia-smi line, and why it cannot be told ("" when it can).
 
-    out = []
-    why = gpu_problem(read_gpus() if gpus is ... else gpus)
-    if why:
-        out.append(why)
-    if has_isaaclab is None:
+    With ``CUDA_DEVICE_ORDER=PCI_BUS_ID`` (the server sets it before CUDA starts) ``cuda:0`` is nvidia-smi's first
+    line, or the line ``CUDA_VISIBLE_DEVICES`` names first. Any other form of that variable (UUIDs, MIG names) is
+    refused: the GPU used must be the GPU checked, never another one on the same box."""
+    if nvidia_smi_csv is None:
+        return None, ""
+    lines = [ln.strip() for ln in nvidia_smi_csv.splitlines() if ln.strip()]
+    i = 0
+    if visible is not None and visible.strip() != "":
+        first = visible.split(",")[0].strip()
+        if not first.isdigit():
+            return None, (f"CUDA_VISIBLE_DEVICES={visible!r}: name GPUs by nvidia-smi index, so the GPU checked is "
+                          "the GPU used")
+        i = int(first)
+    if i >= len(lines):
+        return None, f"CUDA_VISIBLE_DEVICES names GPU {i}, nvidia-smi lists {len(lines)}"
+    return lines[i], ""
+
+
+def requirement_problems(gpus: str | None = ..., has_isaaclab: bool | None = None,  # type: ignore[assignment]
+                         visible: str | None = ..., has: Any = None) -> list[str]:  # type: ignore[assignment]
+    """Every unmet requirement of the real backend, by name. Empty when it can start. The GPU checked is the one
+    ``cuda:0`` will be (``device_gpu``), not any GPU on the box."""
+    import importlib.util
+    import os
+
+    def present(pkg: str) -> bool:
         try:
-            has_isaaclab = importlib.util.find_spec("isaaclab") is not None
+            return importlib.util.find_spec(pkg) is not None
         except (ImportError, ValueError):
-            has_isaaclab = False
+            return False
+
+    has = has or present
+    csv = read_gpus() if gpus is ... else gpus
+    line, why = device_gpu(csv, os.environ.get("CUDA_VISIBLE_DEVICES") if visible is ... else visible)
+    out = [why] if why else []
+    if not why:
+        why = gpu_problem(None if csv is None else line)
+        if why:
+            out.append(why)
+    if has_isaaclab is None:
+        has_isaaclab = has("isaaclab")
     if not has_isaaclab:
         out.append("missing package isaaclab (run the server with Isaac Lab's Python: ./isaaclab.sh -p -m "
                    "rplat.adapters.simulator.isaac_server)")
+    for pkg, pip in (("yaml", "pyyaml"), ("pydantic", "pydantic")):  # the twin scene the cell's digest comes from
+        if not has(pkg):
+            out.append(f"missing package {pip} in Isaac Lab's Python (./isaaclab.sh -p -m pip install {pip}): the "
+                       "server computes the scene digest it reports")
     return out
+
+
+def scene_digest() -> str:
+    """The digest of the twin scene the pinned sim6 cell is (``rplat.twin.scene.scene_from_sim6``), computed on
+    this machine from its own rplat."""
+    from rplat.twin.scene import scene_from_sim6
+
+    return scene_from_sim6().digest()
 
 
 class IsaacLabBackend(Backend):
@@ -112,6 +155,7 @@ class IsaacLabBackend(Backend):
 
     def build(self, hello: dict[str, Any]) -> dict[str, Any]:
         import hashlib
+        import os
         import tempfile
 
         import isaaclab.sim as sim_utils
@@ -130,6 +174,10 @@ class IsaacLabBackend(Backend):
         if have != want["sha256"]:
             raise ValueError(f"{ASSET} here is {have[:12]}, the station's is {want['sha256'][:12]}: same rplat "
                              "version on both ends")
+        digest = scene_digest()  # what this server builds from, computed here: never the station's word echoed
+        if digest != hello["scene_digest"]:
+            raise ValueError(f"this server builds the pinned sim6 scene {digest[:12]}, the station asked for "
+                             f"{hello['scene_digest'][:12]}")
         if self._sim is not None:
             self._sim.clear_instance()
         hz = float(hello["control_hz"])
@@ -149,9 +197,9 @@ class IsaacLabBackend(Backend):
         self._tray = None  # set by the first reset
         self._torch = torch
         self._held, self._fault, self._settled = None, None, 0.0
-        gpu = (read_gpus() or "").splitlines()
-        return {"engine_version": _version(), "gpu": gpu[0].strip() if gpu else "",
-                "asset_sha256": have, "scene_digest": hello["scene_digest"], "joints": list(hello["joints"]),
+        gpu, _ = device_gpu(read_gpus(), os.environ.get("CUDA_VISIBLE_DEVICES"))
+        return {"engine_version": _version(), "gpu": gpu or "", "asset_sha256": have,
+                "scene_digest": digest, "joints": list(hello["joints"]),
                 "lo": [limits[i][0] for i in self._jid], "hi": [limits[i][1] for i in self._jid]}
 
     def reset(self, arm: list[float], ball: list[float], tray: list[float]) -> None:

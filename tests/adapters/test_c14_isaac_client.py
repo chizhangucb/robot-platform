@@ -122,7 +122,7 @@ def test_hello_facts_that_break_the_wire_are_refused(monkeypatch):
     real = fake_isaac.MujocoCellBackend.build
     monkeypatch.setattr(fake_isaac.MujocoCellBackend, "build", lambda self, h: {**real(self, h), "gpu": None})
     with fake_server() as srv:
-        with pytest.raises(IsaacServerError, match="hello facts break the wire"):
+        with pytest.raises(IsaacServerError, match="facts.gpu must be a string"):  # the server refuses its own backend
             IsaacCellArm(server=srv.address)
 
 

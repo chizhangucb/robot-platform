@@ -55,6 +55,9 @@ class Backend:
 
 #: seconds a new station waits for the one before it to be seen gone, before it is refused as busy
 BUSY_WAIT_S = 2.0
+#: radians: a target or reset pose this far past a joint limit is refused; within it, clipped to the limit (the
+#: station's limits match the server's to this tolerance, checked at hello)
+LIMIT_TOL = 1e-6
 
 
 class IsaacServer:
@@ -73,6 +76,8 @@ class IsaacServer:
         self._listener: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stopping = threading.Event()
+        self._phys = threading.Lock()  # every backend call: close never tears the engine down under a step
+        self.failed: str | None = None  # a backend call raised part way: the cell is unknown until the next hello
         self.tick = 0
         self.held: str | None = None
         self.built = False
@@ -82,14 +87,22 @@ class IsaacServer:
 
     def start(self) -> "IsaacServer":
         if self.kind == "unix":
-            if os.path.exists(self.where):
+            if os.path.lexists(self.where):  # a dangling symlink too: bind would follow it somewhere else
                 raise ValueError(f"{self.where} already exists: another server, or a stale socket to remove first")
             ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         else:
             ls = socket.socket(socket.AF_INET6 if ":" in self.where[0] else socket.AF_INET, socket.SOCK_STREAM)
             ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            ls.bind(self.where)
+            if self.kind == "unix":
+                old = os.umask(0o177)  # the socket is born owner-only: no moment where another user can connect
+                try:
+                    ls.bind(self.where)
+                finally:
+                    os.umask(old)
+                os.chmod(self.where, 0o600)
+            else:
+                ls.bind(self.where)
             ls.listen(4)
         except OSError:
             ls.close()
@@ -117,7 +130,8 @@ class IsaacServer:
                 os.unlink(self.where)
             except FileNotFoundError:
                 pass
-        self.backend.close()
+        with self._phys:  # after any step in flight
+            self.backend.close()
 
     def __enter__(self) -> "IsaacServer":
         return self.start()
@@ -213,12 +227,14 @@ class IsaacServer:
         if self.built and self.held is None:
             self.held = why
             try:
-                self.backend.hold(why)
+                with self._phys:
+                    self.backend.hold(why)
             finally:
                 self._event("held", reason=why, tick=self.tick)
 
     def state(self) -> dict[str, Any]:
-        s = self.backend.state()
+        with self._phys:
+            s = self.backend.state()
         return {"tick": self.tick, "held": self.held, **{k: s[k] for k in wire.STATE_KEYS if k in s}}
 
     def _handle(self, req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -242,27 +258,28 @@ class IsaacServer:
                 return {**base, "ok": True, "state": self.state()}, False
             if self.held is not None:
                 raise ValueError(f"the arm is held ({self.held}); say hello to start again")
+            if self.failed is not None:
+                raise ValueError(f"the {self.backend.ENGINE} backend failed part way ({self.failed}); the cell is "
+                                 "unknown: say hello to rebuild it")
             dof = len(self._joints)
             if op == "reset":
                 _only(req, ("arm", "ball", "tray"))
-                arm = wire.numbers(req.get("arm"), dof, "arm")
-                for name, q, lo, hi in zip(self._joints, arm, self._lo, self._hi):
-                    if not lo <= q <= hi:
-                        raise ValueError(f"arm {name} = {q} is outside its limits [{lo}, {hi}]")
-                self.backend.reset(arm, wire.numbers(req.get("ball"), 7, "ball"), wire.numbers(req.get("tray"), 3, "tray"))
+                arm = self._within("arm", wire.numbers(req.get("arm"), dof, "arm"))
+                ball, tray = wire.numbers(req.get("ball"), 7, "ball"), wire.numbers(req.get("tray"), 3, "tray")
+                self._run("reset", lambda: self.backend.reset(arm, ball, tray))
                 self.tick = 0
                 return {**base, "ok": True, "state": self.state()}, False
             # step
             _only(req, ("target", "tick"))
-            target = wire.numbers(req.get("target"), dof, "target")
+            target = self._within("target", wire.numbers(req.get("target"), dof, "target"))
             tick = wire.whole(req.get("tick"), "tick")
             if tick != self.tick + 1:
                 raise ValueError(f"step for tick {tick}, but the next tick is {self.tick + 1}: a lost or repeated "
                                  "step would shift sim time")
-            fault = self.backend.state().get("fault")
+            fault = self.state().get("fault")
             if fault:
                 raise ValueError(f"the physics faulted ({fault}); reset the scene first")
-            self.backend.step(target)
+            self._run(f"step for tick {tick}", lambda: self.backend.step(target))
             self.tick = tick
             return {**base, "ok": True, "state": self.state()}, False
         except (ValueError, wire.WireError, KeyError) as e:
@@ -289,16 +306,43 @@ class IsaacServer:
             raise ValueError("role must be a non-empty string")
         self.built = False
         self.held = None
+        self.failed = None
         self.tick = 0
-        facts = self.backend.build({"control_hz": hz, "joints": list(joints), "asset": dict(asset),
-                                    "scene_digest": req["scene_digest"], "role": role})
-        facts = {**facts, "engine": self.backend.ENGINE, "control_hz": hz}
-        if facts.get("joints") != list(joints):
-            raise ValueError(f"the cell's joints {facts.get('joints')} are not the station's {list(joints)}")
+        with self._phys:
+            facts = self.backend.build({"control_hz": hz, "joints": list(joints), "asset": dict(asset),
+                                        "scene_digest": req["scene_digest"], "role": role})
+        facts = wire.check_facts({**facts, "engine": self.backend.ENGINE, "control_hz": hz})  # every joint's limits
+        if facts["joints"] != list(joints):
+            raise ValueError(f"the cell's joints {facts['joints']} are not the station's {list(joints)}")
+        bad = [j for j, lo, hi in zip(joints, facts["lo"], facts["hi"]) if not lo <= hi]
+        if bad:
+            raise ValueError(f"the cell's limits are inverted for {bad}")
         self._joints, self._lo, self._hi = list(joints), list(facts["lo"]), list(facts["hi"])
         self.built = True
         self._event("built", engine=facts["engine"], engine_version=facts.get("engine_version"), gpu=facts.get("gpu"))
         return {"facts": facts}  # the station resets the scene next: that reset is the cell's first state
+
+
+    def _within(self, what: str, q: list[float]) -> list[float]:
+        """``q`` inside the cell's joint limits: refused past ``LIMIT_TOL``, clipped within it. A peer that skips the
+        station's own clip never drives a joint past its limit."""
+        out = []
+        for name, x, lo, hi in zip(self._joints, q, self._lo, self._hi):
+            if not lo - LIMIT_TOL <= x <= hi + LIMIT_TOL:
+                raise ValueError(f"{what} {name} = {x} is outside its limits [{lo}, {hi}]")
+            out.append(min(max(x, lo), hi))
+        return out
+
+    def _run(self, what: str, call: Callable[[], None]) -> None:
+        """A backend call that changes the cell. One that raises may have changed it part way, so the cell is marked
+        unknown (``failed``): no step or reset runs again until a hello rebuilds it."""
+        with self._phys:
+            try:
+                call()
+            except Exception as e:
+                self.failed = f"{what}: {type(e).__name__}: {e}"
+                self._event("failed", reason=self.failed, tick=self.tick)
+                raise
 
 
 def _only(req: dict[str, Any], keys: tuple[str, ...]) -> None:
