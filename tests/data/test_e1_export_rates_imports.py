@@ -1048,3 +1048,20 @@ def test_rule_3_a_dataset_with_no_rplat_timing_data_is_plain_as_before(tmp_path,
     for k, ep in enumerate(eps):
         ts = np.array([x for x, e in zip(t["timestamp"], t["episode_index"]) if e == k], np.float64)
         np.testing.assert_array_equal([f.time_ns for f in ep.frames], np.rint((ts - ts[0]) * 1e9).astype(np.int64))
+
+
+def test_the_importer_decodes_parquet_without_arrow_threads():
+    """Round 2 (coordinator follow-up on probe runs that never ended): with Arrow's thread pool, `rplat import
+    lerobot` refused in the constructor hung for ever at exit in 10 of 40 runs on 50c464c (sampled:
+    ``Py_Exit`` -> ``arrow::internal::ThreadPool::Shutdown``, the refusal already printed), 0 of 40 on a8f5f9f and
+    main 400b1db, whose refusals come later. Every parquet read of the importer runs on the calling thread."""
+    import ast
+    import inspect
+
+    import rplat.adapters.data_source.lerobot_import as mod
+
+    assert mod.THREADS is False
+    calls = [n for n in ast.walk(ast.parse(inspect.getsource(mod))) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Attribute) and n.func.attr in ("read_table", "ParquetDataset", "iter_batches")]
+    assert calls and all(any(k.arg == "use_threads" and isinstance(k.value, ast.Name) and k.value.id == "THREADS"
+                             for k in c.keywords) for c in calls)

@@ -138,6 +138,10 @@ EXPORT_MANIFEST = "rplat_export.json"
 FRAMES_SIDE_TABLE = "meta/rplat_frames.parquet"
 #: the frame table column a GR00T export keeps each frame's real capture time in
 CAPTURE_COLUMN = "capture_time_ns"
+#: parquet is decoded on the calling thread. With Arrow's thread pool, a process that exits soon after a read (an
+#: import refused in the constructor) can hang for ever in the pool's shutdown at exit (``ThreadPool::Shutdown`` under
+#: ``Py_Exit``, pyarrow 26; 10 of 40 refused CLI imports on the E1 round 2 head before this)
+THREADS = False
 #: said after every refusal of rplat timing data that cannot be verified (round 2, coordinator decision)
 UNVERIFIED = ("rplat timing data is used only when it is verified against the export it came from, and is never "
               "dropped for the plain timestamp")
@@ -582,7 +586,7 @@ class LeRobotImport(DataSource):
                 import pyarrow as pa
                 import pyarrow.parquet as pq
 
-                table = pq.read_table(pa.BufferReader(self._blob(rel)))
+                table = pq.read_table(pa.BufferReader(self._blob(rel)), use_threads=THREADS)
             except Exception:  # noqa: BLE001 - unreadable: _source_markers refuses it
                 continue
             if "recorded_hz" in table.column_names:
@@ -748,7 +752,7 @@ class LeRobotImport(DataSource):
         for path in self.episode_tables:
             rel = str(path.relative_to(self.root))
             with contextlib.suppress(Exception):  # unreadable: _source_markers refuses it
-                t = pq.read_table(pa.BufferReader(self._blob(rel)))
+                t = pq.read_table(pa.BufferReader(self._blob(rel)), use_threads=THREADS)
                 if "rplat_episode_id" in t.column_names and "episode_index" in t.column_names:
                     tables[rel] = list(zip(t["episode_index"].to_pylist(), t["rplat_episode_id"].to_pylist()))
         if tables:  # one episodes table may hold some episodes and the next the rest
@@ -865,7 +869,7 @@ class LeRobotImport(DataSource):
                 import pyarrow as pa
                 import pyarrow.parquet as pq
 
-                table = pq.read_table(pa.BufferReader(self._blob(rel)))
+                table = pq.read_table(pa.BufferReader(self._blob(rel)), use_threads=THREADS)
             except ImportRefused as e:
                 problems += e.reasons
                 continue
@@ -949,7 +953,7 @@ class LeRobotImport(DataSource):
                 import pyarrow as pa
                 import pyarrow.parquet as pq
 
-                for row in pq.read_table(pa.BufferReader(self._blobs["meta/tasks.parquet"])).to_pylist():
+                for row in pq.read_table(pa.BufferReader(self._blobs["meta/tasks.parquet"]), use_threads=THREADS).to_pylist():
                     text = row.get("task") or row.get("__index_level_0__")
                     if isinstance(text, str) and isinstance(row.get("task_index"), int):
                         out[row["task_index"]] = text
@@ -978,7 +982,7 @@ class LeRobotImport(DataSource):
         assert self._export is not None  # the side table is read only once verified
         ints, strs = ("episode_index", "frame_index", "time_ns", "segment"), ("episode_id", "arm")
         try:
-            t = pq.read_table(pa.BufferReader(self._blobs[FRAMES_SIDE_TABLE]), columns=[*ints, *strs])
+            t = pq.read_table(pa.BufferReader(self._blobs[FRAMES_SIDE_TABLE]), columns=[*ints, *strs], use_threads=THREADS)
         except Exception as e:  # noqa: BLE001 - a broken file is a refusal, whatever the library says
             problems.append(f"{FRAMES_SIDE_TABLE} cannot be read for its capture times, episodes and arms "
                             f"({type(e).__name__}): {UNVERIFIED}")
@@ -1076,7 +1080,7 @@ class LeRobotImport(DataSource):
         for path in self.files:
             rel = str(path.relative_to(self.root))
             try:
-                table = pq.read_table(pa.BufferReader(self._blobs[rel]))
+                table = pq.read_table(pa.BufferReader(self._blobs[rel]), use_threads=THREADS)
             except Exception as e:  # noqa: BLE001 - a broken file is a refusal, whatever the library says
                 file_problems.append(f"{rel}: cannot be read as parquet ({type(e).__name__})")
                 continue
