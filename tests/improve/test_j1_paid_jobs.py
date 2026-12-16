@@ -493,7 +493,7 @@ def test_a_close_below_the_estimate_asks_its_person_before_it_reads_the_provider
         jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="0.00", reason="nothing listed",
                            member_id=MEM, approver=yes, adapter=listed, policy=policy())
     assert _outstanding(p) == Decimal("2.00")
-    listed.rs.clear()
+    listed.rs[:] = [_priced("fc-settled", 0.0)]  # stopped, priced: only that lets a close go below the estimate
     with pytest.raises(jobs.JobsRefused, match="settling off the estimate"):  # no signed-in person here
         jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="0.00", reason="nothing listed",
                            member_id=MEM, approver=yes, adapter=listed, policy=policy())
@@ -603,7 +603,8 @@ def test_a_close_records_at_least_what_the_provider_says_the_job_charged(tmp_pat
                               amount=given)
     s = Ledger(p.meta, WS, policy()).summary()
     assert done.amount == total and s["actuals"] == total and s["outstanding"] == "0.00", (done, s)
-    assert ("difference" in done.note) == (Decimal(total) > Decimal(given))
+    assert ("more than the" in done.note) == (Decimal(total) > Decimal(given))
+    assert [r["amount"] for r in s["rows"] if r["kind"] == "actual"] == [total], "one write, never a low one first"
     assert jobs.list_runs(p, WS)[0]["spent"] == total
 
 
@@ -843,3 +844,43 @@ def test_a_close_through_an_adapter_that_cannot_name_the_job_frees_money_only_on
     finally:
         for x in fc.resources():
             fc.terminate(x.id)
+
+
+def test_a_close_below_the_charge_writes_the_charge_once_so_no_estimate_slips_in_between(tmp_path, monkeypatch):
+    """Grok round 3, 1: the close wrote the low actual, then a shortfall row. Between the two the ledger showed only
+    the low figure, so another estimate was admitted and the shortfall then took the workspace past its cap."""
+    p, rid = home(tmp_path), "job_00000000000000f2"
+    _orphan_claim(p, rid, attempt_entry=True, runner=dead_runner())
+    admitted = []
+
+    def then_fill_the_cap(real):
+        def wrapped(self, *a, **k):
+            row = real(self, *a, **k)
+            free = Decimal("5.00") - Ledger(p.meta, WS, policy()).state().committed
+            if not admitted and free > 0:  # another run admits all the cap the ledger now shows free
+                admitted.append(Ledger(p.meta, WS, policy()).admit(_estimate(str(free)), requested_by=MEM))
+            return row
+        return wrapped
+
+    monkeypatch.setattr(Ledger, "settle", then_fill_the_cap(Ledger.settle))
+    monkeypatch.setattr(Ledger, "record_actual", then_fill_the_cap(Ledger.record_actual))
+    jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="0.05", reason="from the bill",
+                       member_id=MEM, approver=_alice(p), adapter=_Listed([_priced("fc-settled", 0.09)]),
+                       policy=policy())
+    monkeypatch.undo()
+    s = Ledger(p.meta, WS, policy()).summary()
+    assert s["actuals"] == "0.09" and Decimal(s["committed"]) <= Decimal("5.00"), s
+
+
+@pytest.mark.parametrize("cost_known", [False, True])
+def test_a_close_below_the_estimate_needs_the_provider_to_have_priced_the_stopped_job(tmp_path, cost_known):
+    """Grok round 3, 2: a stopped resource the provider had not priced yet counted 0, so a named job with its runner
+    gone closed at 0.00 and freed its estimate before the charge was known."""
+    from dataclasses import replace
+
+    p, rid = home(tmp_path), "job_00000000000000f3"
+    _orphan_claim(p, rid, attempt_entry=True, runner=dead_runner())
+    stopped = replace(_priced("fc-settled", 0.09 if cost_known else 0.0), cost_known=cost_known)
+    done = jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="0.00", reason="from the bill",
+                              member_id=MEM, approver=_alice(p), adapter=_Listed([stopped]), policy=policy())
+    assert done.amount == ("0.09" if cost_known else "1.00"), done

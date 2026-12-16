@@ -2147,8 +2147,8 @@ def close_attempt(platform: Any, *, workspace_id: str, run_id: str, attempt: int
     if (ended is None and (entry is not None or est is not None)) or (est is not None and not settled):
         charged, sure = _provider_clear(platform, h, entry, run_id, n, adapter, settings)  # a job may have started
         if not sure and est is not None and not settled and amt < est.entry.amount:
-            note = (f"the adapter cannot name job {(entry or {}).get('job_id')} and the provider's list shows none of "
-                    "its resources stopped with a known charge (the list may lag), so a close records at least its "
+            note = (f"the provider's list does not show the resources of job {(entry or {}).get('job_id')} stopped "
+                    "with a known charge (it may lag, or not have priced them yet), so a close records at least its "
                     f"estimate: {est.entry.amount}, not the {amt} given")
             amt = est.entry.amount
         told = ended if ended is not None and not ended.get("closed_by") else \
@@ -2163,11 +2163,20 @@ def close_attempt(platform: Any, *, workspace_id: str, run_id: str, attempt: int
     seen, mine = len(j.entries), set()  # the journal as read, and what this close writes to it
     if est is not None:
         found = st.actual_of(est.entry.id)
-        if found is None:
+        if found is None:  # one write, at the charge if that is more: the estimate never holds less in between
             try:
-                row = ledger.settle(est.entry.id, amt, reason=f"run {run_id} attempt {n} closed: {reason}",
-                                    member_id=member_id, approver=approver, run=(run_id, n) if est.run_id else None)
+                if charged > max(amt, est.entry.amount):  # the provider's figure, a fact: recorded as a sweep would
+                    row = ledger.record_actual(est.entry.id, charged, recorded_by=member_id, training_job_id=run_id,
+                                               note=f"run {run_id} attempt {n} closed: {reason}; the provider says "
+                                                    f"its job {(entry or {}).get('job_id')} charged {charged}"[:400])
+                else:
+                    row = ledger.settle(est.entry.id, max(amt, charged),
+                                        reason=f"run {run_id} attempt {n} closed: {reason}", member_id=member_id,
+                                        approver=approver, run=(run_id, n) if est.run_id else None)
                 wrote = True
+                if row.amount > amt:
+                    note = "; ".join(x for x in (note, f"the provider says its job charged {charged}, more than the "
+                                                       f"{amt} given: {row.amount} is recorded") if x)
             except SpendRefused as e:
                 again = ledger.state().actual_of(est.entry.id)  # recorded meanwhile (a sweep, the runner): theirs
                 if again is None:
@@ -2187,7 +2196,7 @@ def close_attempt(platform: Any, *, workspace_id: str, run_id: str, attempt: int
                                                    f"too ({short.id})") if x)
         total = ledger.state().charged(est.entry.id)
         actual_id, amount_s = row.id, str(total)
-        if not wrote and row.amount != amt:
+        if not wrote and row.amount != amt:  # (and any charge above it is a shortfall row, above)
             note = "; ".join(x for x in (note, f"estimate {est.entry.id} was already settled at {row.amount} ({row.id}, "
                                                 f"by {row.recorded_by}); the amount {amt} given is not used") if x)
 
@@ -2231,8 +2240,8 @@ def _provider_clear(platform: Any, h: Mapping[str, Any], entry: Mapping[str, Any
     the attempt names no job (its submit's outcome is unknown, or its runner died before naming it), anything no
     attempt of any run names: that may be this attempt's machine. Returns what the provider says this attempt's job
     charged (whole cents up; 0 when it names no job or lists nothing it can price), and whether that is the word on
-    it: False when the adapter cannot name the job and the list does not show its resources stopped with a known
-    charge (a lagging list shows nothing for a job that still bills)."""
+    it: False when the list does not show the job's resources stopped with a known charge (a lagging list shows
+    nothing for a job that still bills; an unpriced one counts nothing yet)."""
     target = str(h.get("target") or "")
     if adapter is None:
         try:
@@ -2274,7 +2283,7 @@ def _provider_clear(platform: Any, h: Mapping[str, Any], entry: Mapping[str, Any
                                        f"{st.state!r}; stop it first (rplat jobs sweep --terminate, or at the "
                                        "provider)")
         its = [r for r in resources if r.job_id == job_id]
-        sure = st is not None or (bool(its) and all(r.cost_known for r in its))
+        sure = bool(its) and all(r.cost_known for r in its)  # else it may lag, or not have priced it yet
         return cents_up(sum(float(r.cost_usd) for r in its if r.cost_known)), sure
     named = _attempts_by_job(platform.meta)
     stray = [r.id for r in resources if r.billing and not (r.job_id and r.job_id in named)]
