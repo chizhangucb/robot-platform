@@ -110,14 +110,16 @@ class LabelWriteError(RuntimeError):
         self.written = written
 
 
-def record_label(index: Any, label: FailureLabel, *, rescued: bool = False) -> list[str]:
+def record_label(index: Any, label: FailureLabel, *, rescued: bool = False, review: bool = False) -> list[str]:
     """Write the label to the index for a committed episode (``label_committed``): ``validity_flag=needs_review``
-    first when a person must review it (so a write that fails later never leaves it unflagged), ``failure_label`` on
-    a failure or an unknown, a ``label`` per monitor that fired (``alert:<monitor>``) and ``rescued`` when a person
-    took over in it. Returns what was written; a failed write raises ``LabelWriteError`` naming what landed."""
+    first when a person must review it (the judges cannot tell, or ``review``: the episode's outcome is unknown, as
+    for one a stop, a fault or Ctrl-C ended), so a write that fails later never leaves it unflagged,
+    ``failure_label`` on a failure or an unknown, a ``label`` per monitor that fired (``alert:<monitor>``) and
+    ``rescued`` when a person took over in it. Returns what was written; a failed write raises ``LabelWriteError``
+    naming what landed."""
     ep = label.episode_id
     rows: list[tuple[str, str]] = []
-    if label.tag == "needs_review":
+    if label.tag == "needs_review" or review:
         rows.append(("validity_flag", "needs_review"))
     if label.tag is not None:
         rows.append(("failure_label", label.tag))

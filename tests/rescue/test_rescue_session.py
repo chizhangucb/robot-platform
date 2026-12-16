@@ -128,3 +128,106 @@ def test_with_nobody_coming_the_station_waits_and_the_cli_lists_it(tmp_path, mon
     assert "no station is waiting" in cli.invoke(build_app(), ["rescue", "queue"]).output
     hist = json.loads(cli.invoke(build_app(), ["--json", "rescue", "queue", "--all"]).output)["closed"]
     assert hist[0]["resolved_by"] == "pat"
+
+
+# ---------------------------------------------------------------- round 1: every episode is labelled, however it ended
+
+
+def mid_correcting(monkeypatch, act):
+    """Run ``act(operator)`` once, on the loop's thread, 0.3 s into the sim person's correction."""
+    from rplat.rescue import escalation as esc
+
+    real, fired = esc._RescueOperator.poll, []
+
+    def poll(self, state, episode_s, in_state_s):
+        out = real(self, state, episode_s, in_state_s)
+        if state == "correcting" and in_state_s > 0.3 and not fired:
+            fired.append(True)
+            act(self)
+        return out
+
+    monkeypatch.setattr(esc._RescueOperator, "poll", poll)
+    return fired
+
+
+def stored(home, session_id):
+    return {e.id: e for e in Index(home / "index").episodes(session_id)}
+
+
+def ctrl_c(_):
+    raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize("how, tag", [("stop", "stopped"), ("ctrl_c", "aborted")])
+def test_an_episode_a_stop_or_ctrl_c_ended_mid_rescue_still_gets_every_label(tmp_path, monkeypatch, how, tag):
+    from rplat.station.loop import SessionInterrupted
+
+    home = tmp_path / "home"
+    p = Platform.ephemeral(home)
+    q = RescueQueue(p.meta, WS)
+    fired = mid_correcting(monkeypatch, ctrl_c if how == "ctrl_c" else
+                           lambda op: op.desk.hold("a person pressed stop mid-rescue"))
+    if how == "ctrl_c":
+        with pytest.raises(SessionInterrupted) as e:
+            run(p, q, Ladder(sim_availability(in_episode=False)), "sim6-k", stuck=2.0)
+        out = e.value.result
+    else:
+        out = run(p, q, Ladder(sim_availability(in_episode=False)), "sim6-k", stuck=2.0).session
+        assert out.stopped.startswith("Stopped"), out.stopped
+    reset_stations()
+    assert fired and out.file_state == FILE_INDEXED and out.episodes == []  # run_episode never returned
+    (ep,) = stored(home, out.session_id).values()
+    assert ep.failure_label == tag and ep.outcome == "unknown"
+    assert {"alert:stuck", "rescued"} <= set(ep.labels), ep.labels
+    assert "needs_review" in ep.validity_flags, ep.validity_flags
+    # the sim person's claim is given back by its own id: a real person sees the station waiting
+    assert [(e.station, e.state) for e in q.open()] == [("sim6-k", "waiting")]
+
+
+def test_a_console_close_mid_takeover_is_no_failure_and_the_rescue_is_still_recorded(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    p = Platform.ephemeral(home)
+    q, console = RescueQueue(p.meta, WS), RescueQueue(p.meta, WS)
+
+    def close(op):  # the claimant's own name, at a console, closes the request the takeover is for
+        cur = console.current(op.desk.station_id)
+        console.resolve(op.desk.station_id, "sim-person", "cleared it at the console", request_id=cur.request_id)
+
+    mid_correcting(monkeypatch, close)
+    r = run(p, q, Ladder(sim_availability(in_episode=False)), "sim6-c2", stuck=2.0)
+    reset_stations()
+    assert r.session.stopped is None and r.problems == [], (r.session.stopped, r.problems)
+    assert [e["type"] for e in r.desk][-1] == "rescue_resolve_skipped"
+    (ep,) = r.session.episodes
+    assert r.rescued == [ep.episode_id] and "rescued" in stored(home, r.session.session_id)[ep.episode_id].labels
+    assert q.open() == [] and [h["how"] for h in q.history()] == ["cleared it at the console"]
+
+
+def test_a_second_ctrl_c_while_labelling_lands_after_that_episode_s_writes_and_ends_the_run(tmp_path, monkeypatch):
+    import os
+    import signal
+
+    from rplat.station.loop import SessionInterrupted
+
+    home = tmp_path / "home"
+    p = Platform.ephemeral(home)
+    real, calls = Index.add_label, []
+
+    def add_label(self, episode_id, key, value, **kw):
+        if not calls:
+            os.kill(os.getpid(), signal.SIGINT)  # held: it waits for this episode's writes
+        calls.append((episode_id, key, value))
+        return real(self, episode_id, key, value, **kw)
+
+    monkeypatch.setattr(Index, "add_label", add_label)
+    with pytest.raises(SessionInterrupted) as e:
+        run(p, RescueQueue(p.meta, WS), Ladder(sim_availability(in_episode=False)), "sim6-l", episodes=2,
+            episode_s=3.0)
+    monkeypatch.setattr(Index, "add_label", real)
+    reset_stations()
+    out = e.value.result
+    assert len(out.episodes) == 2 and out.file_state == FILE_INDEXED
+    first, second = (stored(home, out.session_id)[ep.episode_id] for ep in out.episodes)
+    assert [c[0] for c in calls] == [first.id] * len(calls) and calls  # the second episode was never started on
+    assert first.outcome == out.episodes[0].outcome != "unknown"  # the first one's writes all landed
+    assert second.outcome == "unknown" and second.failure_label is None

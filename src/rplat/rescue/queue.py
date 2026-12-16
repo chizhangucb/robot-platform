@@ -10,6 +10,11 @@ other is told who has it. A meta store without compare-and-set is refused: nothi
 States of a request: ``waiting`` (a person is needed) -> ``claimed`` (a person has it) -> resolved (closed, kept in
 the row's history). A claim given back (``release``) waits again.
 
+Every change to a request names it. ``claim``, ``release`` and ``resolve`` take the ``request_id`` the caller read
+(``current``, ``open``, or the entry ``request`` returned) and act only while the station's row still holds that
+request in the state they expect. A compare-and-set that lost reads the row again and stops, by name, when the
+request it was for is gone or another one took its place: it never acts on whatever the station has open by then.
+
 Order. Waiting stations are listed most urgent first: the higher rung first (``line_stop``, then
 ``operator_rescue``, then ``safe_stop``), then the longest waiting, then the station id, so the order never depends
 on how the store happens to return rows.
@@ -150,19 +155,50 @@ class RescueQueue:
             raise
         return True
 
-    def _change(self, station_id: str, fn: Any) -> Any:
-        """Read, apply ``fn(open request or None, row data) -> (new data, result)``, write if unmoved; again if moved."""
+    def _change(self, station_id: str, fn: Any, request_id: str | None = None) -> Any:
+        """Read, apply ``fn(open request or None, row data) -> (new data, result)``, write if unmoved; again if moved.
+        With ``request_id`` every read (the first and each retry) must still find that request open, or the change
+        is refused by name before ``fn`` sees anything else."""
         station_id = _text(station_id, "station_id")
         for _ in range(_TRIES):
             rec, version = self._read(station_id)
             data = dict(rec.data) if rec is not None else {"open": None, "history": []}
             cur = _entry(data["open"], station_id) if data.get("open") is not None else None
+            if request_id is not None:
+                self._same(station_id, request_id, cur, data)
             new, result = fn(cur, data)
             if new is None:
                 return result
             if self._write(station_id, rec, version, new):
                 return result
         raise QueueRefused(f"station {station_id}: the queue row kept changing under {_TRIES} tries")
+
+    @staticmethod
+    def _same(station_id: str, request_id: str, cur: Entry | None, data: Mapping[str, Any]) -> None:
+        """The row still holds ``request_id`` open, or a refusal that says what happened to it."""
+        if cur is not None and cur.request_id == request_id:
+            return
+        closed = next((h for h in (data.get("history") or ()) if isinstance(h, Mapping)
+                       and h.get("request_id") == request_id), None)
+        was = (f"request {request_id} of station {station_id} is closed (resolved by {closed.get('resolved_by')})"
+               if closed is not None else f"request {request_id} is not open at station {station_id}")
+        now = f"; its open request is now {cur.request_id} ({cur.state})" if cur is not None else ""
+        raise QueueRefused(was + now)
+
+    def current(self, station_id: str) -> Entry | None:
+        """The station's open request as stored now (one read), or None. A caller that wants to change it passes its
+        ``request_id`` to the change, which refuses if it is no longer the one open."""
+        rec, _ = self._read(_text(station_id, "station_id"))
+        d = rec.data.get("open") if rec is not None else None
+        return _entry(d, station_id) if d is not None else None
+
+    def closed(self, station_id: str, request_id: str) -> dict[str, Any] | None:
+        """The closed request ``request_id`` from the station's row history, or None when the row does not hold it."""
+        rec, _ = self._read(_text(station_id, "station_id"))
+        for h in (rec.data.get("history") or ()) if rec is not None else ():
+            if isinstance(h, Mapping) and h.get("request_id") == request_id:
+                return dict(h)
+        return None
 
     # ------------------------------------------------------------ changes
 
@@ -192,9 +228,10 @@ class RescueQueue:
 
         return self._change(station_id, fn)
 
-    def claim(self, station_id: str, by: str) -> Entry:
-        """A person takes the station's request. Refused when nothing waits there or someone else has it."""
-        by = _text(by, "by")
+    def claim(self, station_id: str, by: str, *, request_id: str) -> Entry:
+        """A person takes request ``request_id`` of the station. Refused when it is not the one open there (closed,
+        or another took its place) or someone else has it."""
+        by, request_id = _text(by, "by"), _text(request_id, "request_id")
         now = self._clock()
 
         def fn(cur: Entry | None, data: dict[str, Any]):
@@ -207,11 +244,12 @@ class RescueQueue:
             got = Entry(**{**cur.to_dict(), "state": CLAIMED, "claimed_by": by, "claimed_ns": now})
             return {**data, "open": got.to_dict()}, got
 
-        return self._change(station_id, fn)
+        return self._change(station_id, fn, request_id)
 
-    def release(self, station_id: str, by: str, why: str) -> Entry:
-        """Give a claim back: the station waits again, keeping its place (its first request time)."""
-        by, why = _text(by, "by"), _text(why, "why")
+    def release(self, station_id: str, by: str, why: str, *, request_id: str) -> Entry:
+        """Give the claim on request ``request_id`` back: the station waits again, keeping its place (its first
+        request time)."""
+        by, why, request_id = _text(by, "by"), _text(why, "why"), _text(request_id, "request_id")
 
         def fn(cur: Entry | None, data: dict[str, Any]):
             if cur is None or cur.state != CLAIMED or cur.claimed_by != by:
@@ -220,12 +258,13 @@ class RescueQueue:
                             "cause": f"{cur.cause} (released by {by}: {why})"})
             return {**data, "open": back.to_dict()}, back
 
-        return self._change(station_id, fn)
+        return self._change(station_id, fn, request_id)
 
-    def resolve(self, station_id: str, by: str, how: str, *, claim: bool = False) -> dict[str, Any]:
-        """Close the station's request: only the person who claimed it, or with ``claim`` a request nobody has
-        claimed yet (claimed and closed in one write). Returns the closed request as recorded."""
-        by, how = _text(by, "by"), _text(how, "how")
+    def resolve(self, station_id: str, by: str, how: str, *, request_id: str, claim: bool = False) -> dict[str, Any]:
+        """Close request ``request_id`` of the station: only the person who claimed it, or with ``claim`` a request
+        nobody has claimed yet (claimed and closed in one write). Refused when it is not the one open there. Returns
+        the closed request as recorded."""
+        by, how, request_id = _text(by, "by"), _text(how, "how"), _text(request_id, "request_id")
         now = self._clock()
 
         def fn(cur: Entry | None, data: dict[str, Any]):
@@ -240,7 +279,7 @@ class RescueQueue:
             hist = [*list(data.get("history") or []), done][-HISTORY:]
             return {**data, "open": None, "history": hist}, done
 
-        return self._change(station_id, fn)
+        return self._change(station_id, fn, request_id)
 
     # ------------------------------------------------------------ reading
 

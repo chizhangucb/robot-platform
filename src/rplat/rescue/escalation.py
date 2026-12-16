@@ -419,8 +419,8 @@ class _Desk:
     def _arrived(self, entry: Any) -> None:
         from rplat.rescue.queue import QueueRefused
 
-        try:
-            got = self.queue.claim(self.station_id, self.rescuer.name)
+        try:  # the request the person walked to, and only that one: closed or replaced meanwhile, the claim is refused
+            got = self.queue.claim(self.station_id, self.rescuer.name, request_id=entry.request_id)
         except QueueRefused as e:
             self._note("rescue_claim_refused", {"request_id": entry.request_id, "by": self.rescuer.name,
                                                 "why": str(e)}, entry.episode_id)
@@ -430,12 +430,38 @@ class _Desk:
         if self.operator is not None:
             self.operator.claimed(got)
 
+    def _forget(self, request_id: str) -> None:
+        """This desk no longer holds ``request_id``: its claim and its view of the open request, if they are that one
+        (a newer request this desk saw is kept)."""
+        if self.claimed is not None and self.claimed.request_id == request_id:
+            self.claimed = None
+        if self.open is not None and self.open.request_id == request_id:
+            self.open = None
+
     def _back(self, entry: Any) -> None:
-        done = self.queue.resolve(self.station_id, self.rescuer.name, "took the arm over and handed it back")
-        self.claimed, self.open = None, None
-        self.ladder.reset(self.station_id, f"rescue {done['request_id']} resolved by {done['resolved_by']}")
+        """The person handed back the takeover they took for request ``entry``: that request is resolved, never
+        another one the station has open by now. The rescue happened whatever the queue says, so it is recorded
+        first. A request someone else closed meanwhile is left closed (said in the session file, nothing held); any
+        other refusal (it waits again, or another person has it) raises, and the desk holds System 0."""
+        from rplat.rescue.queue import QueueRefused
+
         if entry.episode_id:
             self.rescued.add(entry.episode_id)
+        try:
+            done = self.queue.resolve(self.station_id, self.rescuer.name, "took the arm over and handed it back",
+                                      request_id=entry.request_id)
+        except QueueRefused as e:
+            closed = self.queue.closed(self.station_id, entry.request_id)
+            if closed is None:
+                raise
+            self._forget(entry.request_id)
+            self.ladder.reset(self.station_id, f"rescue {entry.request_id} resolved by {closed.get('resolved_by')}")
+            self._note("rescue_resolve_skipped", {"request_id": entry.request_id, "by": self.rescuer.name,
+                                                  "resolved_by": closed.get("resolved_by"), "why": str(e)},
+                       entry.episode_id)
+            return
+        self._forget(entry.request_id)
+        self.ladder.reset(self.station_id, f"rescue {done['request_id']} resolved by {done['resolved_by']}")
         self._note("rescue_resolved", {"request_id": done["request_id"], "by": done["resolved_by"],
                                        "how": done["how"]}, entry.episode_id)
 
@@ -474,6 +500,85 @@ def _costs(ns: Sequence[int]) -> dict[str, float]:
             "p99": round(float(np.percentile(a, 99)), 2), "max": round(float(a.max()), 2)}
 
 
+def _file_facts(path: Any, rows: Sequence[Any]) -> dict[str, dict[str, Any]]:
+    """Per episode of the indexed session, from the sealed file: the monitors whose alert it records for the
+    episode, and whether a person took the arm over in it (a takeover reached ``correcting`` inside its span)."""
+    from rplat.data.session import SessionReader
+    from rplat.rescue.takeover import CORRECTING
+
+    out: dict[str, dict[str, Any]] = {r.id: {"alerts": set(), "rescued": False} for r in rows}
+    spans = {r.id: (r.start_time_ns, r.end_time_ns) for r in rows}
+    for e in SessionReader(path).events():
+        d = e["data"] if isinstance(e["data"], Mapping) else {}
+        if e["type"] == "monitor_alert" and e["episode_id"] in out and isinstance(d.get("monitor"), str):
+            out[e["episode_id"]]["alerts"].add(d["monitor"])
+        elif e["type"] == "takeover_transition" and d.get("to") == CORRECTING:
+            for ep, (lo, hi) in spans.items():
+                if lo is not None and lo <= e["log_time_ns"] and (hi is None or e["log_time_ns"] <= hi):
+                    out[ep]["rescued"] = True
+    return out
+
+
+def _label_session(idx: Any, path: Any, session_id: str, task_key: str, judge: Any, res: RescueResult, *,
+                   returned: Mapping[str, Any], alerts: Sequence[Any], rescued: set[str]) -> BaseException | None:
+    """Label every episode the index holds for ``session_id`` (what the sealed file records), however it ended.
+    Facts: its end reason as the file records it, the success signal when ``run_episode`` returned it (else
+    unknown), the monitors that fired in it (the file's ``monitor_alert`` events and the tap's own) and whether a
+    person took the arm over in it (the file, and the desk). An episode whose outcome stays unknown is flagged
+    ``needs_review``, and one whose label write fails gets that flag on its own.
+
+    Each episode's outcome and labels land whole: the index lock is taken first (a Ctrl-C while another writer has
+    it still ends the run), then the writes run in ``stop_signals.held``, so a Ctrl-C meanwhile waits for them and
+    is raised after. That interrupt ends the labelling: it is returned (the rest are named unlabelled), never
+    raised, so the caller ends the run the one way it ends an interrupt."""
+    from rplat import stop_signals
+    from rplat.rescue.failure import record_label
+
+    rows = idx.episodes(session_id)
+    try:
+        facts = _file_facts(path, rows)
+    except Exception as e:  # noqa: BLE001 (named; the labels still go on what this run saw itself)
+        res.problems.append(f"reading the session file for labels failed: {type(e).__name__}: {e}")
+        facts = {r.id: {"alerts": set(), "rescued": False} for r in rows}
+    labels: list[dict[str, Any]] = []
+    for n, row in enumerate(rows):
+        ep_id = row.id
+        r = returned.get(ep_id)
+        outcome = r.outcome if r is not None and r.outcome in ("success", "failure") else None
+        fired = sorted(facts[ep_id]["alerts"] | {a.monitor for a in alerts if a.episode_id == ep_id})
+        lab = judge.label(ep_id, task_key, {"end_reason": row.end_reason,
+                                            "in_tray": None if outcome is None else outcome == "success",
+                                            "alerts": fired})
+        labels.append(lab.to_dict())
+        took = facts[ep_id]["rescued"] or ep_id in rescued
+        if took:
+            rescued.add(ep_id)
+        try:
+            with idx.locked(), stop_signals.held():
+                res.written[ep_id] = []
+                if outcome is not None:
+                    idx.set_outcome(ep_id, outcome)
+                    res.written[ep_id].append(f"outcome={outcome}")
+                res.written[ep_id] += record_label(idx, lab, rescued=took, review=outcome is None)
+        except Exception as e:  # noqa: BLE001 (named; flagged for review on its own; the others still go on)
+            res.written[ep_id] = res.written.get(ep_id, []) + list(getattr(e, "written", []))
+            res.problems.append(f"labelling {ep_id} failed: {type(e).__name__}: {e}")
+            if "validity_flag=needs_review" not in res.written[ep_id]:
+                try:
+                    idx.label_committed(ep_id, "validity_flag", "needs_review")
+                    res.written[ep_id].append("validity_flag=needs_review")
+                except Exception as e2:  # noqa: BLE001
+                    res.problems.append(f"flagging {ep_id} for review failed too: {type(e2).__name__}: {e2}")
+        except BaseException as e:  # a Ctrl-C held to the end of this episode's writes: stop here, named
+            left = [x.id for x in rows[n:] if x.id not in res.written]  # this one too if it came before its writes
+            if left:
+                res.problems.append(f"interrupted while labelling: episodes {left} are not labelled")
+            res.labels, res.rescued = labels, sorted(rescued)
+            return e
+    res.labels, res.rescued = labels, sorted(rescued)
+    return None
+
+
 def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: Any, ladder: Ladder,
                        rescuer: ScriptedRescuer | None, settings: Any, stuck_after_s: float | None = None,
                        monitors: Callable[[Any], Sequence[Any]] | None = None, episodes: int = 1, seed: int = 0,
@@ -488,13 +593,14 @@ def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: 
     station waiting. ``stuck_after_s`` seeds a stuck arm (``StuckSeed``). ``monitors(robot)`` builds the monitors
     (default ``default_monitors`` with the robot's own success signal as ``done``).
 
-    The file is sealed and indexed, the failure labels are written to the index, and the handover is read back from
-    the file (``handover_report``). A request still open at the end stays in the queue: claimed by the sim person
+    The file is sealed and indexed, then every episode it holds is labelled in the index, however it ended (a stop
+    latch, a fault, a takeover timeout, Ctrl-C), from what the file records (``_label_session``), and the handover is
+    read back from the file (``handover_report``). A request still open at the end stays in the queue: claimed by the sim person
     but not resolved, it is given back (``release``) so a real person sees it waiting."""
     from rplat import slots
     from rplat.data.index import Index
     from rplat.data.session import SessionMeta, SessionWriter
-    from rplat.rescue.failure import FailureJudge, record_label
+    from rplat.rescue.failure import FailureJudge
     from rplat.rescue.monitors import MonitorTap, default_monitors
     from rplat.rescue.takeover import Takeover, TakeoverLoop, TakeoverSettings, handover_report
     from rplat.safety import SafetyError, System0
@@ -620,7 +726,6 @@ def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: 
         raise
     res = RescueResult(out, station=wiring.station)
     judge = FailureJudge()
-    labels: list[Any] = []
     interrupt: BaseException | None = None
 
     def record(type_: str, data: dict[str, Any], episode_id: str | None) -> bool:
@@ -645,8 +750,7 @@ def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: 
             in_tray = {"success": True, "failure": False}.get(ep.outcome)
             lab = judge.label(ep.episode_id or "ep_unknown", task.key, {"end_reason": ep.end_reason,
                                                                          "in_tray": in_tray, "alerts": mine})
-            labels.append(lab)
-            res.labels.append(lab.to_dict())
+            res.labels.append(lab.to_dict())  # for the climb now; the labels written come from the file, at the end
             if desk.still_open():
                 out.stopped = f"station waits for a person: {desk.open.rung}: {desk.open.cause}"
                 break
@@ -684,7 +788,7 @@ def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: 
     res.alerts = [a.to_dict() for a in tap.alerts]
     res.steps = desk.steps + res.steps
     res.desk = list(desk.events)
-    res.rescued = sorted(desk.rescued)
+    res.rescued = sorted(desk.rescued)  # with the takeovers the file holds, once it is labelled (below)
     res.monitor_us = _costs(list(tap.costs_ns))
     if isinstance(policy, StuckSeed):
         res.seed = {"fault": "stuck", "after_s": float(stuck_after_s), "stuck_at_ns": policy.stuck_at_ns}
@@ -693,29 +797,32 @@ def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: 
         res.problems.append(f"{len(tap.alerts)} alerts raised, {desk.handled} reached the rescue desk")
     try:
         if desk.claimed is not None:  # the sim person had it and did not finish: a real person must see it waiting
-            queue.release(station.id, rescuer.name, "the sim person's session ended before the rescue finished")
+            queue.release(station.id, rescuer.name, "the sim person's session ended before the rescue finished",
+                          request_id=desk.claimed.request_id)
+    except Exception as e:  # noqa: BLE001 (named in the result; the session is still indexed below)
+        res.problems.append(f"giving back the claim on {desk.claimed.request_id} failed: {type(e).__name__}: {e}")
+    try:
         open_now = [e for e in queue.open() if e.station_id == station.id]
         res.waiting = open_now[0].to_dict() if open_now else None
     except Exception as e:  # noqa: BLE001 (named in the result; the session is still indexed below)
         res.problems.append(f"reading the queue at the end failed: {type(e).__name__}: {e}")
     try:
-        if ended.indexable:
+        if not ended.indexable:
+            res.problems.append(f"no episode of this session is labelled: the session file is {out.file_state}")
+        else:
             idx = Index(platform.home / "index")
             index_session(platform, path)
             out.file_state = FILE_INDEXED
-            for ep in out.episodes:
-                if ep.episode_id and ep.outcome != "unknown":
-                    idx.set_outcome(ep.episode_id, ep.outcome)
-            for lab in labels:
-                if lab.episode_id in {ep.episode_id for ep in out.episodes}:
-                    try:
-                        res.written[lab.episode_id] = record_label(idx, lab,
-                                                                   rescued=lab.episode_id in desk.rescued)
-                    except Exception as e:  # noqa: BLE001 (named; the other episodes are still labelled)
-                        res.written[lab.episode_id] = list(getattr(e, "written", []))
-                        res.problems.append(f"labelling {lab.episode_id} failed: {type(e).__name__}: {e}")
-            out.jitter = jitter(path)
-            res.report = handover_report(path, limits.max_step)
+            # every episode the file holds, however it ended (a stop, a timeout, Ctrl-C): never only those
+            # run_episode returned
+            stop = _label_session(idx, path, session_id, task.key, judge, res,
+                                  returned={ep.episode_id: ep for ep in out.episodes if ep.episode_id},
+                                  alerts=list(tap.alerts), rescued=set(desk.rescued))
+            if stop is not None:  # a further Ctrl-C while labelling: the run ends now, the rest unlabelled
+                interrupt = interrupt or stop
+            else:
+                out.jitter = jitter(path)
+                res.report = handover_report(path, limits.max_step)
     except BaseException as e:
         if isinstance(e, Exception) and interrupt is None:
             raise

@@ -138,8 +138,7 @@ def test_a_request_closed_elsewhere_lets_the_next_alert_ask_again():
     d.post("alert", stuck_alert())  # still waiting: one request
     d.pump()
     assert len([e for e in d.events if e["type"] == "rescue_queued"]) == 1
-    q.claim(STA, "pat")
-    q.resolve(STA, "pat", "fixed it at the console")
+    q.resolve(STA, "pat", "fixed it at the console", request_id=d.open.request_id, claim=True)
     d.post("alert", stuck_alert())  # closed by a person elsewhere: a new alert asks again
     d.pump()
     assert len([e for e in d.events if e["type"] == "rescue_queued"]) == 2 and len(q.waiting()) == 1
@@ -152,3 +151,66 @@ def test_a_warning_is_recorded_and_climbs_nothing():
     d.post("alert", Alert("drift", "warn", 1, "tracks worse"))
     d.pump()
     assert [e["type"] for e in d.events] == ["monitor_alert"] and d.steps == [] and d.ladder.level(STA) == 0
+
+
+# ---------------------------------------------------------------- round 1: a handback resolves only its own request
+
+
+def two_requests():
+    """Request A (episode 1) claimed by the sim person and taken over; a console closes A as the same person, a new
+    failure opens B (episode 2) and that person claims B too."""
+    from rplat import slots
+    from rplat.rescue.queue import RescueQueue
+
+    q = RescueQueue(slots.create("meta", "fake"), "ws_000000000000000a")
+
+    def ask(ep):
+        return q.request(STA, station="a", rung="operator_rescue", cause=ep, monitor="stuck", episode_id=ep)[0]
+
+    old = ask("ep_0000000000000001")
+    old = q.claim(STA, "sim-person", request_id=old.request_id)
+    return q, old, ask
+
+
+def test_a_late_handback_resolves_only_its_own_request_and_still_records_the_rescue():
+    q, old, ask = two_requests()
+    holds = []
+    d = desk_with(q, holds)
+    d.open = d.claimed = old
+    q.resolve(STA, "sim-person", "console cleared the first fault", request_id=old.request_id)
+    new = ask("ep_0000000000000002")
+    q.claim(STA, "sim-person", request_id=new.request_id)
+    d.post("back", old)  # the first takeover's handback arrives late
+    d.pump()
+    assert [(e.request_id, e.state, e.claimed_by) for e in q.open()] == [(new.request_id, "claimed", "sim-person")]
+    assert [h["how"] for h in q.history()] == ["console cleared the first fault"]  # no second close, no rescue of B
+    assert d.rescued == {"ep_0000000000000001"}  # the takeover happened, in the episode it was taken for
+    skip = d.events[-1]
+    assert skip["type"] == "rescue_resolve_skipped" and skip["request_id"] == old.request_id
+    assert skip["resolved_by"] == "sim-person" and holds == [] and d.problems == []
+    assert d.claimed is None and d.open is None
+
+
+def test_a_handback_whose_request_waits_again_holds_the_station():
+    q, old, _ = two_requests()
+    holds = []
+    d = desk_with(q, holds)
+    d.open = d.claimed = old
+    q.release(STA, "sim-person", "a person elsewhere gave it back", request_id=old.request_id)
+    d.post("back", old)
+    d.pump()
+    assert len(holds) == 1 and "not claimed" in holds[0]  # the queue and the desk disagree: a person must look
+    assert [(e.request_id, e.state) for e in q.open()] == [(old.request_id, "waiting")]
+    assert d.rescued == {"ep_0000000000000001"}
+
+
+def test_a_person_who_arrives_claims_only_the_request_they_walked_to():
+    q, old, ask = two_requests()
+    q.resolve(STA, "sim-person", "console cleared it", request_id=old.request_id)
+    new = ask("ep_0000000000000002")
+    d = desk_with(q, [])
+    d.post("arrived", old)
+    d.pump()
+    assert [(e.request_id, e.state) for e in q.open()] == [(new.request_id, "waiting")]
+    (ev,) = d.events
+    assert ev["type"] == "rescue_claim_refused" and ev["request_id"] == old.request_id and d.claimed is None

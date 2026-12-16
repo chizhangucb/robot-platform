@@ -31,11 +31,12 @@ def test_queue_order_across_five_stations(meta):
     q = RescueQueue(meta, WS, clock_ns=clock())
     asks = [(STATIONS[0], "safe_stop"), (STATIONS[1], "operator_rescue"), (STATIONS[2], "safe_stop"),
             (STATIONS[3], "line_stop"), (STATIONS[4], "operator_rescue")]
+    ids = {}
     for sid, rung in asks:  # each one second after the one before
-        q.request(sid, station=sid[-2:], rung=rung, cause="stuck", monitor="stuck")
+        ids[sid] = q.request(sid, station=sid[-2:], rung=rung, cause="stuck", monitor="stuck")[0].request_id
     want = [STATIONS[3], STATIONS[1], STATIONS[4], STATIONS[0], STATIONS[2]]  # rung first, then longest wait
     assert [e.station_id for e in q.waiting()] == want
-    q.claim(STATIONS[1], "pat")
+    q.claim(STATIONS[1], "pat", request_id=ids[STATIONS[1]])
     assert [e.station_id for e in q.waiting()] == [s for s in want if s != STATIONS[1]]
     assert [e.station_id for e in q.open()] == want  # claimed ones stay listed, in place
 
@@ -61,27 +62,29 @@ def test_one_request_per_station_a_higher_rung_raises_it_and_keeps_its_place(met
 
 def test_claim_resolve_release_and_who_may_do_what(meta):
     q = RescueQueue(meta, WS, clock_ns=clock())
-    with pytest.raises(QueueRefused, match="not waiting"):
-        q.claim(STATIONS[0], "pat")
-    q.request(STATIONS[0], station="a", rung="operator_rescue", cause="stuck", monitor="stuck")
+    with pytest.raises(QueueRefused, match="is not open at station"):
+        q.claim(STATIONS[0], "pat", request_id="ev_0000000000000001")
+    rid = q.request(STATIONS[0], station="a", rung="operator_rescue", cause="stuck", monitor="stuck")[0].request_id
+    assert q.current(STATIONS[0]).request_id == rid and q.current(STATIONS[1]) is None
     with pytest.raises(QueueRefused, match="claim it before"):
-        q.resolve(STATIONS[0], "pat", "done")
-    q.claim(STATIONS[0], "pat")
-    assert q.claim(STATIONS[0], "pat").claimed_by == "pat"  # asking again is no change
+        q.resolve(STATIONS[0], "pat", "done", request_id=rid)
+    q.claim(STATIONS[0], "pat", request_id=rid)
+    assert q.claim(STATIONS[0], "pat", request_id=rid).claimed_by == "pat"  # asking again is no change
     with pytest.raises(QueueRefused, match="already claimed by pat"):
-        q.claim(STATIONS[0], "sam")
+        q.claim(STATIONS[0], "sam", request_id=rid)
     with pytest.raises(QueueRefused, match="claimed by pat"):
-        q.resolve(STATIONS[0], "sam", "done")
+        q.resolve(STATIONS[0], "sam", "done", request_id=rid)
     with pytest.raises(QueueRefused):
-        q.release(STATIONS[0], "sam", "not mine")
-    back = q.release(STATIONS[0], "pat", "called away")
+        q.release(STATIONS[0], "sam", "not mine", request_id=rid)
+    back = q.release(STATIONS[0], "pat", "called away", request_id=rid)
     assert back.state == "waiting" and "called away" in back.cause
-    q.claim(STATIONS[0], "sam")
-    done = q.resolve(STATIONS[0], "sam", "cleared the jam")
+    q.claim(STATIONS[0], "sam", request_id=rid)
+    done = q.resolve(STATIONS[0], "sam", "cleared the jam", request_id=rid)
     assert done["resolved_by"] == "sam" and done["how"] == "cleared the jam"
-    assert q.open() == [] and q.history()[0]["request_id"] == done["request_id"]
-    with pytest.raises(QueueRefused, match="no open request"):
-        q.resolve(STATIONS[0], "sam", "again")
+    assert q.open() == [] and q.history()[0]["request_id"] == done["request_id"] == rid
+    assert q.closed(STATIONS[0], rid)["resolved_by"] == "sam"
+    with pytest.raises(QueueRefused, match=f"request {rid} of station {STATIONS[0]} is closed"):
+        q.resolve(STATIONS[0], "sam", "again", request_id=rid)
 
 
 @pytest.mark.parametrize("bad", [{"rung": "retry"}, {"cause": " "}, {"station": ""}, {"monitor": None}])
@@ -127,18 +130,19 @@ def test_two_monitors_asking_at_once_leave_one_request(meta):
 
 def test_two_people_claiming_at_once_leave_one_claimant(meta):
     q1, q2 = RescueQueue(meta, WS, clock_ns=clock()), RescueQueue(meta, WS, clock_ns=clock())
-    q1.request(STATIONS[0], station="a", rung="operator_rescue", cause="stuck", monitor="stuck")
+    rid = q1.request(STATIONS[0], station="a", rung="operator_rescue", cause="stuck", monitor="stuck")[0].request_id
     with pytest.raises(QueueRefused, match="already claimed by sam"):
-        interleave(q1, lambda: q2.claim(STATIONS[0], "sam"), lambda: q1.claim(STATIONS[0], "pat"))
+        interleave(q1, lambda: q2.claim(STATIONS[0], "sam", request_id=rid),
+                   lambda: q1.claim(STATIONS[0], "pat", request_id=rid))
     assert q1.open()[0].claimed_by == "sam"
 
 
 def test_a_resolve_racing_a_new_request_loses_neither(meta):
     q1, q2 = RescueQueue(meta, WS, clock_ns=clock()), RescueQueue(meta, WS, clock_ns=clock())
-    q1.request(STATIONS[0], station="a", rung="safe_stop", cause="stuck", monitor="stuck")
-    q1.claim(STATIONS[0], "pat")
+    rid = q1.request(STATIONS[0], station="a", rung="safe_stop", cause="stuck", monitor="stuck")[0].request_id
+    q1.claim(STATIONS[0], "pat", request_id=rid)
     interleave(q1, lambda: q2.request(STATIONS[0], station="a", rung="line_stop", cause="worse", monitor="failing"),
-               lambda: q1.resolve(STATIONS[0], "pat", "done"))
+               lambda: q1.resolve(STATIONS[0], "pat", "done", request_id=rid))
     # the raise landed first, then the resolve closed that same request: nothing is left half done
     assert q1.open() == [] and q1.history()[0]["rung"] == "line_stop"
 
@@ -146,11 +150,11 @@ def test_a_resolve_racing_a_new_request_loses_neither(meta):
 def test_the_queue_works_across_store_instances(tmp_path):
     meta = Platform.ephemeral(tmp_path / "home").meta
     q1, q2 = RescueQueue(meta, WS), RescueQueue(meta.reopen(), WS)
-    q1.request(STATIONS[0], station="a", rung="operator_rescue", cause="stuck", monitor="stuck")
+    rid = q1.request(STATIONS[0], station="a", rung="operator_rescue", cause="stuck", monitor="stuck")[0].request_id
     assert [e.station_id for e in q2.waiting()] == [STATIONS[0]]
-    q2.claim(STATIONS[0], "pat")
+    q2.claim(STATIONS[0], "pat", request_id=rid)
     with pytest.raises(QueueRefused, match="already claimed"):
-        q1.claim(STATIONS[0], "sam")
+        q1.claim(STATIONS[0], "sam", request_id=rid)
 
 
 def test_a_store_without_compare_and_set_is_refused():
@@ -183,7 +187,7 @@ def test_an_unreadable_open_request_is_refused_on_every_change(meta, bad):
         assert q.request(STATIONS[0], station="a", rung="safe_stop", cause="c", monitor="stuck")[1]
         return
     for change in (lambda: q.request(STATIONS[0], station="a", rung="safe_stop", cause="c", monitor="stuck"),
-                   lambda: q.claim(STATIONS[0], "pat"), lambda: q.waiting()):
+                   lambda: q.claim(STATIONS[0], "pat", request_id="ev_0000000000000001"), lambda: q.waiting()):
         with pytest.raises(QueueRefused, match="unreadable"):
             change()
 
@@ -205,16 +209,16 @@ def test_a_claim_by_no_readable_person_is_refused_not_listed(meta, claimed_by):
 
 def test_resolve_with_claim_closes_a_waiting_request_in_one_write(meta):
     q = RescueQueue(meta, WS, clock_ns=clock())
-    q.request(STATIONS[0], station="a", rung="operator_rescue", cause="stuck", monitor="stuck")
+    rid = q.request(STATIONS[0], station="a", rung="operator_rescue", cause="stuck", monitor="stuck")[0].request_id
     writes = []
     real = q._write
     q._write = lambda *a, **kw: (writes.append(1), real(*a, **kw))[1]
-    done = q.resolve(STATIONS[0], "pat", "freed it", claim=True)
+    done = q.resolve(STATIONS[0], "pat", "freed it", request_id=rid, claim=True)
     assert len(writes) == 1 and done["resolved_by"] == "pat" and q.open() == []
-    q.request(STATIONS[1], station="b", rung="operator_rescue", cause="stuck", monitor="stuck")
-    q.claim(STATIONS[1], "sam")
+    rid = q.request(STATIONS[1], station="b", rung="operator_rescue", cause="stuck", monitor="stuck")[0].request_id
+    q.claim(STATIONS[1], "sam", request_id=rid)
     with pytest.raises(QueueRefused, match="claimed by sam"):
-        q.resolve(STATIONS[1], "pat", "freed it", claim=True)  # someone else's claim still needs them
+        q.resolve(STATIONS[1], "pat", "freed it", request_id=rid, claim=True)  # someone else's claim needs them
 
 
 def test_the_cli_resolve_that_fails_leaves_the_station_waiting(tmp_path, monkeypatch):
@@ -241,3 +245,86 @@ def test_the_cli_resolve_that_fails_leaves_the_station_waiting(tmp_path, monkeyp
     monkeypatch.setattr(RescueQueue, "_write", real)
     assert out.exit_code == 1 and calls == [None]  # one write, and it failed: nothing half done
     assert [(e.station_id, e.state) for e in q.waiting()] == [(STATIONS[0], "waiting")]
+
+
+# ---------------------------------------------------------------- round 1: a change acts only on the request it names
+
+
+def close_then_ask_again(q, by="pat"):
+    """Another writer closes the station's open request and a new failure opens the next one, all between this
+    writer's read and its write (``interleave``). Returns the new request."""
+    got = []
+
+    def other():
+        cur = q.current(STATIONS[0])
+        if cur.state == "waiting":
+            q.claim(STATIONS[0], by, request_id=cur.request_id)
+        q.resolve(STATIONS[0], by, "freed the first jam", request_id=cur.request_id)
+        got.append(q.request(STATIONS[0], station="a", rung="operator_rescue", cause="second jam",
+                             monitor="stuck")[0])
+
+    return got, other
+
+
+def test_a_resolve_acts_only_on_the_request_it_started_on(meta):
+    # two resolves race on request A: one closes it, a new failure opens B, the other's retry must not close B
+    q1, q2 = RescueQueue(meta, WS, clock_ns=clock()), RescueQueue(meta, WS, clock_ns=clock())
+    a = q1.request(STATIONS[0], station="a", rung="operator_rescue", cause="first jam", monitor="stuck")[0]
+    got, other = close_then_ask_again(q2)
+    with pytest.raises(QueueRefused, match=f"request {a.request_id} of station {STATIONS[0]} is closed "
+                                           r"\(resolved by pat\); its open request is now"):
+        interleave(q1, other, lambda: q1.resolve(STATIONS[0], "pat", "freed the first jam",
+                                                 request_id=a.request_id, claim=True))
+    (b,) = got
+    assert [(e.request_id, e.state, e.cause) for e in q1.open()] == [(b.request_id, "waiting", "second jam")]
+    assert [h["request_id"] for h in q1.history()] == [a.request_id]  # A closed once, B untouched
+
+
+def test_a_claim_acts_only_on_the_request_it_started_on(meta):
+    q1, q2 = RescueQueue(meta, WS, clock_ns=clock()), RescueQueue(meta, WS, clock_ns=clock())
+    a = q1.request(STATIONS[0], station="a", rung="operator_rescue", cause="first jam", monitor="stuck")[0]
+    got, other = close_then_ask_again(q2, by="sam")
+    with pytest.raises(QueueRefused, match=f"request {a.request_id} .* is closed"):
+        interleave(q1, other, lambda: q1.claim(STATIONS[0], "pat", request_id=a.request_id))
+    assert [(e.request_id, e.state) for e in q1.open()] == [(got[0].request_id, "waiting")]
+
+
+def test_a_release_acts_only_on_the_request_it_started_on(meta):
+    # pat holds A; elsewhere pat (the same name) closes A and claims the next request B; the late release of A
+    # must not put B back to waiting
+    q1, q2 = RescueQueue(meta, WS, clock_ns=clock()), RescueQueue(meta, WS, clock_ns=clock())
+    a = q1.request(STATIONS[0], station="a", rung="operator_rescue", cause="first jam", monitor="stuck")[0]
+    q1.claim(STATIONS[0], "pat", request_id=a.request_id)
+    got, other = close_then_ask_again(q2)
+
+    def and_claim():
+        other()
+        q2.claim(STATIONS[0], "pat", request_id=got[0].request_id)
+
+    with pytest.raises(QueueRefused, match=f"request {a.request_id} .* is closed"):
+        interleave(q1, and_claim, lambda: q1.release(STATIONS[0], "pat", "called away", request_id=a.request_id))
+    assert [(e.request_id, e.state, e.claimed_by) for e in q1.open()] == [(got[0].request_id, "claimed", "pat")]
+
+
+def test_the_cli_resolve_closes_only_the_request_it_names(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from rplat.cli import build_app
+    from rplat.station import snapshot as snap
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("RPLAT_HOME", str(home))
+    q = RescueQueue(Platform.ephemeral(home).meta, snap.LOCAL_WORKSPACE_ID)
+    a = q.request(STATIONS[0], station="a", rung="operator_rescue", cause="first", monitor="stuck")[0]
+    q.resolve(STATIONS[0], "sam", "freed it", request_id=a.request_id, claim=True)
+    b = q.request(STATIONS[0], station="a", rung="operator_rescue", cause="second", monitor="stuck")[0]
+    cli = CliRunner()
+    out = cli.invoke(build_app(), ["rescue", "resolve", STATIONS[0], "--by", "pat", "--how", "x",
+                                   "--request", a.request_id])
+    assert out.exit_code == 1 and f"request {a.request_id}" in out.output and "is closed" in out.output, out.output
+    assert [e.request_id for e in q.waiting()] == [b.request_id]
+    out = cli.invoke(build_app(), ["rescue", "resolve", STATIONS[0], "--by", "pat", "--how", "x"])  # the open one
+    assert out.exit_code == 0, out.output
+    assert q.open() == [] and q.history()[0]["request_id"] == b.request_id
+    out = cli.invoke(build_app(), ["rescue", "resolve", STATIONS[0], "--by", "pat", "--how", "x"])
+    assert out.exit_code == 1 and "has no open request" in out.output

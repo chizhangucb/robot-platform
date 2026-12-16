@@ -2,7 +2,7 @@
 
   rplat rescue queue                      # stations waiting for a person, most urgent first
   rplat rescue queue --all                # also the claimed ones and the last closed requests
-  rplat rescue resolve sim6-b --by pat --how "cleared the jam"
+  rplat rescue resolve sim6-b --by pat --how "cleared the jam"   # [--request ev_...] that request only
   rplat rescue run --name sim6-b --stuck-after 2   # a sim station with its monitors on, a stuck arm seeded
 
 Exit codes: 0 done, 1 the run stopped early or a request was refused, 2 bad input.
@@ -86,15 +86,23 @@ def register(app: typer.Typer) -> None:
     def resolve(ctx: typer.Context, station: str = typer.Argument(..., help="Station id (sta_...) or name."),
                 by: str = typer.Option(..., "--by", help="Who resolved it (a member id or name)."),
                 how: str = typer.Option(..., "--how", help="What was done, in plain words."),
+                request: str = typer.Option(None, "--request", help="The request id (ev_...) to close, as `rplat "
+                                            "rescue queue --json` lists it (default: the one open now)."),
                 workspace: str = typer.Option(None, "--workspace", help="Workspace id (default: the local one)."),
                 as_json: bool = JsonOption) -> None:
-        """Close a station's request: claim it (if nobody else has) and resolve it."""
+        """Close a station's request: claim it (if nobody else has) and resolve it. Only that request: if it was
+        closed or another took its place meanwhile, nothing is changed and the command says so."""
         from rplat.rescue.queue import QueueRefused
 
         platform, q = _queue(workspace)
         sid = _station_id(platform, q.workspace_id, station)
         try:
-            done = q.resolve(sid, by, how, claim=True)  # one write: a failure leaves it waiting
+            if request is None:  # read once, here: the write below acts on this request only
+                cur = q.current(sid)
+                if cur is None:
+                    raise QueueRefused(f"station {sid} has no open request")
+                request = cur.request_id
+            done = q.resolve(sid, by, how, request_id=request, claim=True)  # one write: a failure leaves it waiting
         except (QueueRefused, ValueError) as e:
             typer.echo(str(e), err=True)
             raise typer.Exit(1) from None
