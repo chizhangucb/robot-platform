@@ -181,3 +181,32 @@ def test_the_rule_reads_only_copies_outside_the_index(home):  # noqa: F811
     world.ds.refresh()
     rev = world.revise(TRIM).revision
     assert export_decision(world.ds, rev.episode_ids[0], "lerobot")["allowed"]
+
+
+def test_audit_says_what_a_grant_record_allows_outside_the_index(home, tmp_path, monkeypatch):  # noqa: F811
+    """A grant record with no index row allows nothing through the home's own index, but for an index read that does
+    not hold the episode it is what lets a copy listing the format export: the audit says which (main: "allows
+    nothing" for both)."""
+    from rplat.data.index import Index
+    from rplat.data.revision import Datasets, export_permissions
+
+    world, eid = _world(home)
+    rev = world.revise(TRIM).revision
+
+    def killed(self, *a, **k):
+        raise KeyboardInterrupt
+
+    real = Index._commit
+    monkeypatch.setattr(Index, "_commit", killed)
+    with pytest.raises(KeyboardInterrupt):
+        world.index.decide_export([eid], "lerobot", allow=True)
+    monkeypatch.setattr(Index, "_commit", real)
+    world.ds.refresh()
+    assert [r["recorded"] for r in export_permissions(world.ds, rev)] == ["meta store only, allows nothing"]
+    bare = Datasets(meta=world.platform.meta, blob=world.platform.blob, index=None, home=home)
+    (row,) = export_permissions(bare, rev)
+    assert "the index read does not hold the episode: allows a copy listing the format" in row["recorded"], row
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    code, out = run("data", "audit", rev.id, "--raw-dir", str(home), "--index", str(empty))
+    assert "allows a copy listing the format" in out, out
