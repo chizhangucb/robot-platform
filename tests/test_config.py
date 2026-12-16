@@ -25,7 +25,7 @@ def test_defaults_build_a_local_platform(tmp_path):
 def test_an_unknown_adapter_name_is_refused_for_every_slot(tmp_path, slot):
     cfg = Config(home=tmp_path)
     setattr(cfg, slot, SlotChoice("does_not_exist"))
-    with pytest.raises(ConfigError, match=f"{slot}: no adapter 'does_not_exist'"):
+    with pytest.raises(ConfigError, match=f"{slot}: no adapter by the configured name"):
         Platform(cfg)
     assert slot in cfg.problems()
 
@@ -100,7 +100,7 @@ def test_doctor_shows_the_configured_adapter_and_refused_choices(tmp_path, monke
     assert rows["meta"]["configured"] == "sqlite" and rows["blob"]["configured"] == "local"
     assert rows["metrics"]["configured"] == "fake" and rows["robot"]["configured"] is None
     refused = {m["name"]: m["reason"] for m in report["missing"] if m["kind"] == "config"}
-    assert "is a fake" in refused["config:metrics"] and "no adapter 'nope'" in refused["config:planner"]
+    assert "is a fake" in refused["config:metrics"] and "no adapter by the configured name" in refused["config:planner"]
     assert "sqlite (configured)" in _render(report)
     assert not (tmp_path / "h").exists()  # doctor looks, it does not create
 
@@ -146,7 +146,7 @@ def test_sync_must_name_a_real_blob_or_meta_adapter(tmp_path):
     from rplat.cli.doctor import build_report
 
     (tmp_path / "rplat.yaml").write_text(f"home: {tmp_path / 'h'}\nsync: {{adapter: no_such_adapter}}\n")
-    assert "no blob or meta adapter 'no_such_adapter'" in Config.load(create_home=False).problems()["sync"]
+    assert "no blob or meta adapter by the configured name" in Config.load(create_home=False).problems()["sync"]
     with pytest.raises(ConfigError, match="sync: no blob or meta adapter"):
         Platform()
     assert "config:sync" in {m["name"] for m in build_report(extras=[])["missing"]}

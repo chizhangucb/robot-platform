@@ -76,10 +76,13 @@ def main() -> None:
 
     import yaml
 
+    from rplat import yamlfile
     from rplat.config import ConfigError
 
     try:
         build_app()()
     except (ConfigError, yaml.YAMLError) as e:
-        typer.echo(" ".join(str(e).split()), err=True)
+        # PyYAML's own message quotes the source text; rplat's loader never raises it, but a stray one is said plain
+        msg = f"not valid YAML: {yamlfile.plain_error(e, 0)}" if isinstance(e, yaml.MarkedYAMLError) else str(e)
+        typer.echo(" ".join(msg.split()), err=True)
         sys.exit(2)

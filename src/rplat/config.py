@@ -30,15 +30,33 @@ class ConfigError(ValueError):
 
 def _cap(v: Any, what: str) -> int:
     if isinstance(v, bool) or not isinstance(v, int) or not 0 < v <= 2**63 - 1:
-        raise ConfigError(f"{what} must be a whole number of bytes from 1 to {2**63 - 1}, got {v!r}")
+        got = "a decimal number" if isinstance(v, float) else _kind(v)
+        raise ConfigError(f"{what} must be a whole number of bytes from 1 to {2**63 - 1}, got {got}")
     return v
 
 
-def _shown(v: Any) -> str:
-    """A value as the file wrote it: mapping keys named as YAML reads them (``true``, ``null``)."""
-    if isinstance(v, dict):
-        return "{" + ", ".join(f"{yamlfile.key_text(k)}: {_shown(x)}" for k, x in v.items()) + "}"
-    return repr(v)
+def _kind(v: Any) -> str:
+    """What a refused value is, never the value itself: a settings file can hold a secret (a password under a
+    slot's config), and a refusal line must not echo it. ``a str``, ``a number out of range``, ``a mapping``."""
+    if isinstance(v, bool):
+        return "true or false"
+    if v is None:
+        return "null"
+    if isinstance(v, (int, float)):
+        return "a number out of range"
+    return {dict: "a mapping", list: "a list", str: "a string"}.get(type(v), f"a {type(v).__name__}")
+
+
+def _slot_problem(v: Any) -> str:
+    """Why a slot entry is not ``{adapter: <name>, config: {...}}``, by key name and kind only."""
+    if not isinstance(v, dict):
+        return f"got {_kind(v)}"
+    extra = {yamlfile.key_text(k) for k in v} - {"adapter", "config"}
+    if extra:
+        return f"unknown keys {sorted(extra)}"
+    if not isinstance(v.get("adapter"), str):
+        return "adapter is missing" if "adapter" not in v else f"adapter is {_kind(v['adapter'])}, not a name"
+    return f"config is {_kind(v['config'])}, not a mapping"
 
 
 @dataclass
@@ -90,7 +108,7 @@ class Config:
             return None
         found = slots.adapters(slot)
         if choice.adapter not in found:
-            raise ConfigError(f"{slot}: no adapter {choice.adapter!r}; known: {sorted(found)}")
+            raise ConfigError(f"{slot}: no adapter by the configured name; known: {sorted(found)}")
         cls = found[choice.adapter]
         if is_fake(cls) and not self.allow_fakes:
             raise ConfigError(f"{slot}: {choice.adapter!r} is a fake (tests only); set allow_fakes to use it")
@@ -105,7 +123,7 @@ class Config:
             return None
         found = {**slots.adapters("blob"), **slots.adapters("meta")}
         if self.sync.adapter not in found:
-            raise ConfigError(f"sync: no blob or meta adapter {self.sync.adapter!r}; known: {sorted(found)}")
+            raise ConfigError(f"sync: no blob or meta adapter by the configured name; known: {sorted(found)}")
         cls = found[self.sync.adapter]
         if is_fake(cls) and not self.allow_fakes:
             raise ConfigError(f"sync: {self.sync.adapter!r} is a fake (tests only); set allow_fakes to use it")
@@ -131,10 +149,13 @@ class Config:
     def load(cls, path: str | Path | None = None, create_home: bool = True) -> "Config":
         c = cls()
         p = Path(path) if path else Path("rplat.yaml")
+        home_from: Path | None = None
         try:
             text = p.read_text(encoding="utf-8") if p.exists() else None
         except (OSError, UnicodeError) as e:
-            raise ConfigError(f"{p}: cannot read it as UTF-8 text: {type(e).__name__}: {e}") from None
+            why = (f"not UTF-8 at byte {e.start}" if isinstance(e, UnicodeDecodeError)
+                   else e.strerror or type(e).__name__ if isinstance(e, OSError) else type(e).__name__)
+            raise ConfigError(f"{p}: cannot read it as UTF-8 text: {why}") from None
         if text is not None:
             try:
                 d = yamlfile.load(text)
@@ -148,25 +169,28 @@ class Config:
                 raise ConfigError(f"{p}: unknown keys {sorted(unknown)}; known: {sorted(YAML_KEYS)}")
             if "home" in d:
                 if not isinstance(d["home"], str) or not d["home"]:
-                    raise ConfigError(f"{p}: home must be a path, got {d['home']!r}")
+                    raise ConfigError(f"{p}: home must be a path, got {_kind(d['home'])}")
                 try:
                     c.home = Path(d["home"]).expanduser()
-                except RuntimeError as e:  # ~user with no such user
-                    raise ConfigError(f"{p}: home {d['home']!r} cannot be expanded: {e}") from None
+                    home_from = p
+                except RuntimeError:  # ~user with no such user
+                    raise ConfigError(f"{p}: home cannot be expanded: no such user") from None
             if "allow_fakes" in d:
                 if not isinstance(d["allow_fakes"], bool):
-                    raise ConfigError(f"{p}: allow_fakes must be true or false, got {d['allow_fakes']!r}")
+                    raise ConfigError(f"{p}: allow_fakes must be true or false, got {_kind(d['allow_fakes'])}")
                 c.allow_fakes = d["allow_fakes"]
             if "quota" in d:
                 q = d["quota"]
-                if not isinstance(q, dict) or {yamlfile.key_text(k) for k in q} - QUOTA_KEYS:
-                    raise ConfigError(f"{p}: quota must be a mapping with keys {sorted(QUOTA_KEYS)}, got {_shown(q)}")
+                if not isinstance(q, dict):
+                    raise ConfigError(f"{p}: quota must be a mapping with keys {sorted(QUOTA_KEYS)}, got {_kind(q)}")
+                if extra := {yamlfile.key_text(k) for k in q} - QUOTA_KEYS:
+                    raise ConfigError(f"{p}: quota has unknown keys {sorted(extra)}; known: {sorted(QUOTA_KEYS)}")
                 if "cap_bytes" in q:
                     c.cap_bytes = _cap(q["cap_bytes"], f"{p}: quota.cap_bytes")
                 if "warn_fraction" in q:
                     wf = q["warn_fraction"]
                     if isinstance(wf, bool) or not isinstance(wf, (int, float)) or not 0 < wf <= 1:
-                        raise ConfigError(f"{p}: quota.warn_fraction must be a number in (0, 1], got {wf!r}")
+                        raise ConfigError(f"{p}: quota.warn_fraction must be a number in (0, 1], got {_kind(wf)}")
                     c.warn_fraction = float(wf)
             for slot in (*CHOOSABLE, "sync"):
                 if slot in d:
@@ -175,7 +199,7 @@ class Config:
                     if v is not None and not (isinstance(v, dict) and isinstance(v.get("adapter"), str)
                                               and set(v) <= {"adapter", "config"}
                                               and (v.get("config") is None or isinstance(v["config"], dict))):
-                        raise ConfigError(f"{p}: {slot} must be {{adapter: <name>, config: {{...}}}}, got {_shown(v)}")
+                        raise ConfigError(f"{p}: {slot} must be {{adapter: <name>, config: {{...}}}}: {_slot_problem(v)}")
                     cfg = v.get("config") if v is not None else None
                     setattr(c, slot, None if v is None else SlotChoice(v["adapter"], {} if cfg is None else cfg))
         if os.environ.get("RPLAT_QUOTA_BYTES"):
@@ -193,5 +217,7 @@ class Config:
             try:
                 c.home.mkdir(parents=True, exist_ok=True)
             except OSError as e:
-                raise ConfigError(f"home {c.home}: cannot create it: {e}") from None
+                # a home set in the file is a value from the file: name the file, not the path
+                where = f"{home_from}: home" if home_from else f"home {c.home}"
+                raise ConfigError(f"{where}: cannot create it: {e.strerror or type(e).__name__}") from None
         return c

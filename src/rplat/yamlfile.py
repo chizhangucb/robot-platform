@@ -28,6 +28,23 @@ class DuplicateKey(yaml.YAMLError):
                          "replace the earlier, so neither is used; keep one")
 
 
+class NotYaml(yaml.YAMLError):
+    """Text that is not valid YAML, said without quoting the text: what is wrong and where (line, column), never a
+    source excerpt or a value from the file, so a secret in a broken settings file is not echoed into a message."""
+
+
+def _where(mark: yaml.Mark | None, line_offset: int) -> str:
+    return "" if mark is None else f" at line {mark.line + 1 + line_offset}, column {mark.column + 1}"
+
+
+def plain_error(e: yaml.MarkedYAMLError, line_offset: int) -> str:
+    """PyYAML's message without its source snippets: ``while parsing a flow sequence at line 1, column 7: expected
+    ',' or ']', but got '<stream end>' at line 2, column 1``."""
+    parts = [f"{text}{_where(mark, line_offset)}" for text, mark in ((e.context, e.context_mark),
+                                                                       (e.problem, e.problem_mark)) if text]
+    return ": ".join(parts) or f"{type(e).__name__}{_where(e.problem_mark, line_offset)}"
+
+
 def key_text(key: Any) -> str:
     """A key as the file wrote it: ``true`` and ``null``, not Python's ``True`` and ``None``."""
     if isinstance(key, str):
@@ -86,7 +103,8 @@ def _check(loader: yaml.SafeLoader, node: yaml.Node, path: tuple[str, ...], line
 def load(text: str, *, line_offset: int = 0) -> Any:
     """``text`` read as ``yaml.safe_load`` reads it, refusing a key stated twice in one mapping (``DuplicateKey``,
     a ``yaml.YAMLError``). ``line_offset`` is added to reported lines when ``text`` starts part way into a file.
-    The caller names the file in its own message."""
+    The caller names the file in its own message. Any other refusal is a ``NotYaml`` (also a ``yaml.YAMLError``)
+    whose message names the problem, line and column but never quotes the text."""
     loader = yaml.SafeLoader(text)
     try:
         node = loader.get_single_node()
@@ -94,5 +112,11 @@ def load(text: str, *, line_offset: int = 0) -> Any:
             return None
         _check(loader, node, (), line_offset, set())
         return loader.construct_document(node)
+    except yaml.MarkedYAMLError as e:
+        raise NotYaml(plain_error(e, line_offset)) from None
+    except (ValueError, KeyError, AttributeError, OverflowError) as e:
+        # a tagged scalar PyYAML's own constructor fails on (``!!int x``, ``!!bool x``, ``!!timestamp x``): its
+        # message quotes the value, so only the kind of failure is said
+        raise NotYaml(f"a tagged value cannot be built as its tag says ({type(e).__name__})") from None
     finally:
         loader.dispose()

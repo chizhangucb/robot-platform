@@ -73,4 +73,60 @@ def test_revise_path_not_dropped_when_it_is_a_substring_of_the_message(tmp_path)
 
 def test_bad_quota_names_keys_as_yaml(monkeypatch, tmp_path, capsys):
     code, out = _run(monkeypatch, tmp_path, capsys, "quota: {on: 1}\n", "ledger")
-    assert code == 2 and "True" not in out.err and "true: 1" in out.err
+    assert code == 2 and "True" not in out.err and "unknown keys ['true']" in out.err
+
+
+# ---- round 1: a refusal names the file, the key and what is wrong, never a value from the file (Codex N1)
+
+S = "REVIEW_SECRET_SENTINEL"
+
+
+@pytest.mark.parametrize("text", [
+    f"meta: {{config: {{password: {S}}}}}\n",  # nested secret under a slot with no adapter
+    f"meta: {{adapter: sqlite, config: [{S}]}}\n",  # slot config as a list
+    f"meta: [{S}]\n",  # list item
+    f"meta: [{S}\n",  # YAML syntax error inside a value
+    f"meta: {{adapter: sqlite, config: {{password: {S}}}}}\nmeta: {{adapter: sqlite}}\n",  # duplicate key
+    f"bogus: {S}\n",  # unknown key
+    f"quota: {{cap_bytes: 1, bogus: {S}}}\n",  # unknown key under quota
+    f"quota: {S}\n", f"quota: {{cap_bytes: {S}}}\n", f"quota: {{warn_fraction: {S}}}\n",
+    f"home: [{S}]\n", f"allow_fakes: {S}\n", f"meta: {{adapter: [{S}]}}\n",
+    f"home: !!int {S}\n", f"home: !!bool {S}\n", f"home: !!timestamp {S}\n",  # a tag PyYAML cannot build
+    f"home: \"{S}\\q\"\n",  # bad escape in a quoted value
+    f"allow_fakes: {S}\nhome: *nope\n",  # undefined alias (an alias name is a name, like a key) after a value
+])
+def test_a_refusal_never_echoes_a_value_from_the_settings_file(monkeypatch, tmp_path, capsys, text):
+    code, out = _run(monkeypatch, tmp_path, capsys, text, "ledger")
+    assert code == 2 and "Traceback" not in out.err
+    assert "rplat.yaml" in out.err and len(out.err.strip().splitlines()) == 1
+    assert S not in out.err and S not in out.out, out.err
+
+
+def test_an_unregistered_adapter_name_is_not_echoed(monkeypatch, tmp_path, capsys):
+    code, out = _run(monkeypatch, tmp_path, capsys, f"meta: {{adapter: {S}}}\n", "ledger")
+    assert code == 2 and "meta: no adapter by the configured name" in out.err and S not in out.err + out.out
+
+
+def test_a_yaml_syntax_error_names_line_and_column_not_the_text(monkeypatch, tmp_path, capsys):
+    code, out = _run(monkeypatch, tmp_path, capsys, f"meta: [{S}\n", "ledger")
+    assert code == 2 and "line 1, column 7" in out.err and "<unicode string>" not in out.err and "^" not in out.err
+
+
+def test_a_home_from_the_file_that_cannot_be_created_names_the_file_not_the_path(monkeypatch, tmp_path, capsys):
+    (tmp_path / "f").write_text("")
+    code, out = _run(monkeypatch, tmp_path, capsys, f"home: {tmp_path}/f/{S}\n", "ledger")
+    assert code == 2 and "rplat.yaml: home: cannot create it" in out.err and S not in out.err
+
+
+def test_a_revision_recipe_refusal_never_echoes_a_value(tmp_path):
+    from typer.testing import CliRunner
+    from rplat.cli import build_app
+    f = tmp_path / "r.yaml"
+    for text in (f"name: n\ntask: t\nsessions: [a]\nsteps: [{{step: {S}, params: {{sessions: 1}}}}]\n",
+                 f"name: [{S}\n", f"name: !!int {S}\n"):
+        f.write_text(text)
+        r = CliRunner().invoke(build_app(), ["data", "revise", "--recipe", str(f)])
+        assert r.exit_code == 2 and S not in r.output, r.output
+    f.write_bytes(b"name: \xff" + S.encode())
+    r = CliRunner().invoke(build_app(), ["data", "revise", "--recipe", str(f)])
+    assert r.exit_code == 2 and S not in r.output and "not UTF-8 at byte 6" in r.output, r.output

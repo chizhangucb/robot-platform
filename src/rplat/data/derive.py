@@ -110,7 +110,7 @@ class RevisionRecipe:
             params = dict(s.get("params") or {})
             bad = sorted(set(params) & INJECTED)
             if bad:
-                raise ValueError(f"steps[{i}] ({s['step']}) sets {bad}, which the runner supplies")
+                raise ValueError(f"steps[{i}] sets {bad}, which the runner supplies")
             steps.append(RecipeStep(str(s["step"]), params))
         if sum(s.name == "stats" for s in steps) > 1:
             raise ValueError("a recipe has at most one stats step")
@@ -123,8 +123,10 @@ class RevisionRecipe:
         try:
             d = yamlfile.load(Path(path).read_text(encoding="utf-8"))
         except (OSError, UnicodeError, yaml.YAMLError) as e:
-            raise ValueError(f"{path}: cannot read the revision recipe: "
-                             f"{' '.join((e.strerror or str(e) if isinstance(e, OSError) else str(e)).split())}") from None
+            # never str() of a decode error: it quotes a byte of the file; a YAML error names no value (yamlfile)
+            why = (f"not UTF-8 at byte {e.start}" if isinstance(e, UnicodeDecodeError)
+                   else e.strerror or type(e).__name__ if isinstance(e, OSError) else str(e))
+            raise ValueError(f"{path}: cannot read the revision recipe: {' '.join(why.split())}") from None
         try:
             return cls.from_dict(d)
         except ValueError as e:
