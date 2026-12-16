@@ -68,7 +68,10 @@ jobs:
           enable-cache: true
           python-version-file: .python-version
       - run: uv sync --frozen
-      - run: uv run pytest ${{ matrix.args }} --junitxml=junit-${{ matrix.shard }}.xml
+      - run: PYTHONPATH=ci_probe RPLAT_PROBE_DIR=probe uv run pytest -p plugin ${{ matrix.args }} --junitxml=junit-${{ matrix.shard }}.xml
+      - name: CHI-1093 probe report
+        if: ${{ !cancelled() }}
+        run: cat probe/report.jsonl 2>/dev/null || echo "no loop perf test in this shard"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
@@ -93,3 +96,31 @@ jobs:
           path: results
       - name: Shards ran every collected test
         run: python3 tests/rules/shard_count.py results 4
+
+  # CHI-1093 probe (temporary): the loop perf tests, each module alone in a fresh process, five times over.
+  probe-fresh:
+    name: probe-fresh (${{ matrix.rep }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version-file: .python-version
+      - run: uv sync --frozen
+      - run: nproc; grep -m1 "model name" /proc/cpuinfo; cat /proc/loadavg
+      - name: Loop perf tests, fresh process each
+        run: |
+          for i in 1 2 3 4 5; do
+            for m in tests/station/test_station_jitter_perf.py tests/rescue/test_takeover_perf.py tests/station/test_collect_perf.py; do
+              PYTHONPATH=ci_probe RPLAT_PROBE_DIR=probe uv run pytest -p plugin -q "$m" | tail -n 3 || true
+            done
+          done
+      - name: CHI-1093 probe report
+        if: ${{ !cancelled() }}
+        run: cat probe/report.jsonl
