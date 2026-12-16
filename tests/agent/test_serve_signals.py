@@ -197,3 +197,16 @@ def test_a_call_with_args_that_are_not_an_object_is_logged_over_stdio(env, key):
     starts, ends = _events(env, "agent_call"), _events(env, "agent_call_end")
     assert [s["tool"] for s in starts] == ["run_task_v1"] and [e["outcome"] for e in ends] == ["refused"]
     assert "object" in ends[0]["reason"]
+
+
+def test_serve_takes_json_and_says_its_status_as_json_on_stderr(env, key):
+    """``--json``: the serving and stopped lines are JSON on stderr; stdout stays the protocol (nothing else on it)."""
+    p = _serve({**env, "RPLAT_AGENT_KEY": key}, "stdio", "--json")
+    _send(p, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}})
+    assert json.loads(p.stdout.readline())["id"] == 1
+    assert _stop(p, "SIGTERM", wait_s=10) == 143
+    assert p.stdout.read() == b""
+    lines = [json.loads(line) for line in p.stderr.read().decode().splitlines() if line.startswith("{")]
+    assert lines[0]["serving"] == "sim6" and lines[0]["transport"] == "stdio" and lines[0]["where"] == "stdio"
+    assert lines[-1] == {"stopped": "SIGTERM", "exit": 143}

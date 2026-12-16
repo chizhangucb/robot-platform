@@ -73,7 +73,7 @@ def _planner_choice(cfg, planner: str | None, planner_config: str | None) -> tup
 
 
 def _serve(station: str, planner: str | None, planner_config: str | None, transport: str, host: str, port: int,
-           config: Path | None, workspace: str | None, episode_s: float) -> int | None:
+           config: Path | None, workspace: str | None, episode_s: float, as_json: bool = False) -> int | None:
     """Set the cell up and serve it until the input ends or a stop signal comes. Returns the signal's number, or
     None when the server ended by itself (stdin closed)."""
     import anyio
@@ -102,8 +102,10 @@ def _serve(station: str, planner: str | None, planner_config: str | None, transp
     core.closing = lambda: stop.signum is not None or stop_signals.stopped()
     platform.event("agent_serve_started", workspace_id=ws, station_id=cell.station_id, transport=transport,
                    where=where, planner_config_id=cell.planner_record.id, tool_server_version=TOOL_SERVER_VERSION)
-    # stdout is the protocol on stdio: everything for people goes to stderr
-    typer.echo(f"serving cell {station} ({name} planner, {cell.planner_record.id}) on {where}", err=True)
+    # stdout is the protocol on stdio: everything for people (or, with --json, for scripts) goes to stderr
+    _say(as_json, {"serving": station, "planner": name, "planner_config_id": cell.planner_record.id,
+                   "transport": transport, "where": where},
+         f"serving cell {station} ({name} planner, {cell.planner_record.id}) on {where}")
     ended: BaseException | None = None
     try:
         # the stop handler in place on the main thread for the whole serve (runs off it can arm), with the stop
@@ -123,6 +125,11 @@ def _serve(station: str, planner: str | None, planner_config: str | None, transp
     return stop.signum
 
 
+def _say(as_json: bool, data: dict, text: str) -> None:
+    """One status line on stderr (stdout is the protocol on stdio): JSON with --json, else the text."""
+    typer.echo(json.dumps(data, sort_keys=True) if as_json else text, err=True)
+
+
 def register(app: typer.Typer) -> None:
     grp = _group(app)
     keys = typer.Typer(help="The cell's agent keys: issue, list, revoke.", no_args_is_help=True)
@@ -140,12 +147,15 @@ def register(app: typer.Typer) -> None:
               config: Path = typer.Option(None, "--config", "-c", help="Station config (YAML)."),
               workspace: str = typer.Option(None, "--workspace", help="Workspace id (default: the local one)."),
               episode_s: float = typer.Option(20.0, "--episode-s", min=0.1, help="Seconds of control per run."),
+              as_json: bool = JsonOption,
               ) -> None:
         """Serve STATION's tools to agents over MCP: stdio (the key from RPLAT_AGENT_KEY) or HTTP (a bearer key
         on each request). Every call is logged; R2 runs only on a simulated station. Ctrl-C, SIGTERM or SIGHUP
-        latch a run at once, answer it (sealed with its episode end), then stop the server: exit 128 + the signal."""
+        latch a run at once, answer it (sealed with its episode end), then stop the server: exit 128 + the signal.
+        With --json the status lines (serving, stopped) are JSON, on stderr like the text ones."""
         from rplat import stop_signals
 
+        as_json = wants_json(ctx, as_json)
         if transport not in TRANSPORTS:
             raise typer.BadParameter(f"transport is {' or '.join(TRANSPORTS)}", param_hint="--transport")
         try:
@@ -160,12 +170,15 @@ def register(app: typer.Typer) -> None:
         with stop_signals.as_interrupt():
             try:
                 stopped_by = _serve(station, planner, planner_config, transport, host, port, config, workspace,
-                                    episode_s)
+                                    episode_s, as_json)
             except KeyboardInterrupt as e:
-                typer.echo(f"interrupted ({type(e).__name__}): the server stopped", err=True)
-                raise typer.Exit(stop_signals.exit_code(e)) from None
+                code = stop_signals.exit_code(e)
+                _say(as_json, {"stopped": type(e).__name__, "exit": code},
+                     f"interrupted ({type(e).__name__}): the server stopped")
+                raise typer.Exit(code) from None
         if stopped_by is not None:
-            typer.echo(f"stopped by {signal.Signals(stopped_by).name}", err=True)
+            sig = signal.Signals(stopped_by).name
+            _say(as_json, {"stopped": sig, "exit": 128 + stopped_by}, f"stopped by {sig}")
             raise typer.Exit(128 + stopped_by)
 
     @keys.command("add")
