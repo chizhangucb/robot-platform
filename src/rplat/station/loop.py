@@ -422,7 +422,8 @@ class ControlLoop:
                  record_checkpoint: bool = True,
                  placement: Callable[[], Mapping[str, Any]] | None = None,
                  tick_guard: Callable[[int], None] | None = None,
-                 judge: Callable[[], tuple[bool, Mapping[str, Any]]] | None = None):
+                 judge: Callable[[], tuple[bool, Mapping[str, Any]]] | None = None,
+                 on_armed: Callable[[], None] | None = None, on_finished: Callable[[], None] | None = None):
         if control_source not in ("policy", "human"):
             raise ValueError(f"control_source is policy or human, got {control_source!r}")
         #: who the episode's rows come from: ``human`` when the "policy" is a teleop driver (``rplat.station.collect``)
@@ -440,6 +441,11 @@ class ControlLoop:
         #: recorded as ``outcome_evidence`` in the ``episode_end`` event, so the label can be checked from the file.
         #: None keeps A06's way (``robot.task_success()`` after the end, nothing more recorded)
         self._judge = judge
+        #: called once System 0 has armed for an episode, before the scene reset, and right after the last policy tick
+        #: of an episode that ran to its end, still armed: a station on a line clears and raises its done output there
+        #: (``rplat.fleet.line``), since System 0 writes line outputs only while armed. Whatever they raise ends the
+        #: episode held, as any other failure
+        self._on_armed, self._on_finished = on_armed, on_finished
         self.robot, self.s0, self.policy = robot, system0, policy
         self.w = _GuardedWriter(writer, lambda: self._now())
         self.settings, self.clock, self.sensors = settings, clock, sensors
@@ -815,6 +821,8 @@ class ControlLoop:
                 # armed with no handler in place (the main thread's scope ended after the check above): held below,
                 # before the first write. Armed under one, that scope's end latches it (``stop_signals``)
                 raise NoStopPath("episode off the main thread: System 0 armed with no stop handler in place")
+            if self._on_armed is not None:
+                self._on_armed()
             recorded_ic = self._ic(initial_condition)
             if initial_condition is not None and self.robot.has("reset_scene"):
                 with stop_signals.held():  # the reset and its record as one
@@ -912,6 +920,8 @@ class ControlLoop:
                 late = clock.mono_ns() - (t0 + k * period)
                 if late >= period:
                     k += late // period  # skip the ticks already missed; the step index skips with them
+            if self._on_finished is not None:
+                self._on_finished()  # still armed: the last tick went out, nothing more is sent this episode
             result.end_reason = "finished"
         except StartPoseBlocked:
             raise  # not a fault: motion stops normally, the latch stays clear
@@ -1421,7 +1431,7 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
                     horizon: int | None = None, auto_home: bool = True, sim_time: bool = False, threaded: bool = True,
                     sim_latency_s: float | Callable[[int], float] = 0.0, allow_fakes: bool = False,
                     on_episode: Callable[[EpisodeResult], None] | None = None,
-                    checkpoint_id: str | None = None) -> SessionResult:
+                    checkpoint_id: str | None = None, line_cycle: Any = None) -> SessionResult:
     """Check the station, then run ``episodes`` episodes of a policy on a simulated station into one session file,
     index it and store its records. A station never enrolled is enrolled first (nominal wiring), which only a
     simulated station allows.
@@ -1434,7 +1444,12 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
     ``steps_per_call`` or ``horizon`` given that differs is refused, never overridden. ``policy_name``, if given
     with a checkpoint, must be its adapter. The result names the checkpoint, ``selected_by`` ("explicit" or
     "promotion") and the promotion row, and a ``policy_selected`` event records the same before anything moves.
-    The scripted baseline runs 5 steps per call of 10-row chunks unless told otherwise."""
+    The scripted baseline runs 5 steps per call of 10-row chunks unless told otherwise.
+
+    ``line_cycle`` (C03, ``rplat.fleet.line.LineCycle``): a station that waits for the line. Its ``line`` is given to
+    System 0 (the only writer of line outputs); ``bind(s0, task_id)`` runs once System 0 and the task are known;
+    ``wait(index)`` runs before each episode and returns False to end the session there (no cycle start, a blocked
+    changeover); ``armed()`` and ``finished()`` run inside each episode while System 0 is armed."""
     from rplat.data.index import Index
     from rplat.data.session import SessionMeta, SessionWriter
     from rplat.safety import System0
@@ -1555,13 +1570,18 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
         holder: dict[str, ControlLoop] = {}
         kw: dict[str, Any] = {} if clock.real else {"clock_ns": clock.mono_ns}
         s0 = System0(robot, limits, station_id=station.id, workspace_id=workspace_id, session_id=session_id,
+                     line=line_cycle.line if line_cycle is not None else None,
                      on_event=lambda e: holder["loop"].on_system0_event(e) if "loop" in holder else None, **kw)
         grant_sim_slack(s0, (sensors,))  # every other device on the station: the sim slack needs them all fake
         settings = LoopSettings(rate_hz=rate, steps_per_call=steps_per_call, episode_s=episode_s, auto_home=auto_home)
         loop = ControlLoop(robot=robot, system0=s0, policy=policy, writer=writer, profile=expected.safety_profile,
                            settings=settings, clock=clock, checkpoint=ck, sensors=sensors, instruction=task.instruction,
-                           threaded=threaded, sim_latency_s=sim_latency_s)
+                           threaded=threaded, sim_latency_s=sim_latency_s,
+                           on_armed=line_cycle.armed if line_cycle is not None else None,
+                           on_finished=line_cycle.finished if line_cycle is not None else None)
         holder["loop"] = loop
+        if line_cycle is not None:
+            line_cycle.bind(s0, task.id)
         start = [x for r, x in zip(limits.joint_order, loop.start_pose.pose) if r.startswith(f"{role}/")]
     except BaseException:
         abandon_setup(writer, sim, [("closing the policy server failed", close_hosted)])
@@ -1574,6 +1594,8 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
             "runs": dict(hosted.facts) if hosted is not None else {"adapter": "in_process"}}))  # before anything moves
         loop.setup()
         for i in range(episodes):
+            if line_cycle is not None and not line_cycle.wait(i):
+                break  # the line gave no cycle start, or the station may not run it: its reason is on line_cycle
             ic = InitialCondition(seed=seed + i, arm_start={role: start})
             res = loop.run_episode(ic, source="sim", task_id=task.id, task_version=task.version)
             out.episodes.append(res)
