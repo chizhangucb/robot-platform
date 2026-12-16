@@ -184,4 +184,7 @@ def test_workflow_matrix_covers_every_shard_once():
     count_step = jobs["ci"]["steps"][-1]["run"]
     assert count_step == f"python3 tests/rules/shard_count.py results {len(matrix)}"
     assert jobs["ci"]["name"] == "ci" and set(jobs["ci"]["needs"]) == set(jobs) - {"ci"}
-    assert all(j["timeout-minutes"] == 25 for j in jobs.values())
+    assert all(j["timeout-minutes"] == 25 for name, j in jobs.items() if name != "test")
+    # the test job's cap comes per shard: 25 min, except timing-1 at 35 (it runs 16 to 22 min alone, CHI-1093)
+    assert jobs["test"]["timeout-minutes"] == "${{ matrix.timeout }}"
+    assert {e["shard"]: e["timeout"] for e in matrix} == {"timing-1": 35, "timing-2": 25, "rest-1": 25, "rest-2": 25}

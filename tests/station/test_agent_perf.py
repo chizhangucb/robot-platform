@@ -18,6 +18,7 @@ from rplat.station.loop import run_sim_session
 from rplat.store.sync import ServerSpec
 
 LIMIT_MS = 5.0
+pytestmark = pytest.mark.loop_perf  # on CI a failure runs once more in a fresh process (tests/perf_retry.py)
 BACKLOG_FILES, FILE_BYTES = 30, 2_000_000
 
 

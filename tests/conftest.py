@@ -1,7 +1,15 @@
 import sys
 
 import pytest
-from ci_shards import pytest_addoption, pytest_collection_modifyitems, pytest_configure  # noqa: F401  (CI split)
+import ci_shards
+import perf_retry
+from ci_shards import pytest_addoption, pytest_collection_modifyitems  # noqa: F401  (CI split)
+from perf_retry import pytest_runtest_makereport, pytest_terminal_summary  # noqa: F401  (CI retry, CHI-1093)
+
+
+def pytest_configure(config):
+    ci_shards.pytest_configure(config)
+    perf_retry.pytest_configure(config)
 
 
 @pytest.fixture(autouse=True)

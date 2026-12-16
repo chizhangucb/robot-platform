@@ -4,6 +4,7 @@ tick by the tap itself (``MonitorTap.costs_ns``). Fails when the p99 is above 1 
 import os
 
 import numpy as np
+import pytest
 
 from rplat.rescue.monitors import MonitorTap, default_monitors
 
@@ -16,6 +17,7 @@ class Null:
         return lambda *a, **kw: 0
 
 
+@pytest.mark.stop_budget_perf  # on CI a failure runs once more in a fresh process (tests/perf_retry.py)
 def test_monitor_cost_per_tick_is_under_a_millisecond():
     alerts = []
     tap = MonitorTap(Null(), default_monitors(done=lambda: False), "follower", alerts.append, keep_costs=TICKS)

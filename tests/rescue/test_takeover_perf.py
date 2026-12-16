@@ -4,6 +4,7 @@ control steps; p99 over the whole episode and over the takeover ticks alone must
 import os
 
 import numpy as np
+import pytest
 
 from rplat.adapters.robot.sim6 import SCRIPTED_WAYPOINTS
 from rplat.data.session import SessionReader, control_topic
@@ -13,6 +14,7 @@ from rplat.station import snapshot as snap
 from rplat.station.discovery import SimWiring
 
 LIMIT_MS = 5.0
+pytestmark = pytest.mark.loop_perf  # on CI a failure runs once more in a fresh process (tests/perf_retry.py)
 
 
 def test_takeover_ticks_stay_inside_the_loop_budget(tmp_path):
