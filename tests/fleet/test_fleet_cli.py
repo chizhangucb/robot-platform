@@ -186,3 +186,11 @@ def test_a_plan_without_its_run_record_is_not_compared(home):
                                       for i in range(2)]))
     with pytest.raises(fc.ResultError, match="0 fleet_run records"):
         fc.load_comparison(meta, WS, plan.id)
+
+
+@pytest.mark.parametrize("args", [["--target", "nan"], ["--target", "1.5"], ["--episode-s", "nan"], ["--seed", "-1"]])
+def test_bad_run_settings_are_refused_before_anything_runs(home, args):
+    fleet(n=2, sites=1)
+    r = cli("fleet", "run", "-t", "t", "-n", "1", *args)
+    assert r.exit_code == 2, r.output
+    assert store(home).find(TrialPlan) == []

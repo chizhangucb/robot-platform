@@ -102,6 +102,11 @@ def _delays(specs: list[str], names: dict[str, str]) -> dict[str, float]:
     return out
 
 
+def _check_target(target: float | None) -> None:
+    if target is not None and not (math.isfinite(target) and 0 < target < 1):
+        raise typer.BadParameter(f"{target} is not a success rate between 0 and 1", param_hint="--target")
+
+
 def register(app: typer.Typer) -> None:
     grp = typer.Typer(help="Stations from one template, grouped by site, compared across the fleet.",
                       no_args_is_help=True)
@@ -234,6 +239,11 @@ def register(app: typer.Typer) -> None:
                                      "--checkpoint)", param_hint="--policy")
         if policy is not None and checkpoint is not None:
             raise typer.BadParameter("give --policy or --checkpoint, not both", param_hint="--policy")
+        _check_target(target)
+        if not math.isfinite(episode_s) or episode_s <= 0:
+            raise typer.BadParameter(f"{episode_s} is not a number of seconds > 0", param_hint="--episode-s")
+        if seed < 0:
+            raise typer.BadParameter("seeds are whole numbers >= 0", param_hint="--seed")
         platform, ws, allow, t = _open_fleet(workspace, template)
         meta = scoped(platform.meta, ws)
         robot = next(d.adapter for d in t.devices if d.kind == "arm")
@@ -309,6 +319,7 @@ def register(app: typer.Typer) -> None:
         """The comparison of a stored fleet run: each station and site against the rest, with intervals."""
         from rplat.fleet import compare as fc
 
+        _check_target(target)
         platform, ws, _ = _open(workspace)
         try:
             cmp = fc.load_comparison(platform.meta, ws, plan, target=target)
