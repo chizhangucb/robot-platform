@@ -9,11 +9,16 @@ permissions:
   contents: read
 
 # Lint runs once. Tests run as a matrix of shards (see tests/ci_shards.py):
-# - timing-1, timing-2: every test marked `timing` (tests/station plus any module that reads a clock for
-#   a figure), run serially, so no other test shares their runner's CPU.
+# - timing-1 to timing-3: every test marked `timing` (tests/station plus any module that reads a clock for
+#   a figure), split by test and by how long each takes, run serially, so no other test shares their runner's CPU.
+#   Each first prints the runner's CPU and a calibration (tests/timing_calibration.py) that every loop lateness
+#   test reports against, and last the loop lateness lines it logged.
 # - rest-1, rest-2: everything else, split by module and run with pytest-xdist.
-# `ci` is the one check to require: it fails unless lint and every shard passed and the shards together
-# ran exactly the tests that `pytest --collect-only` finds.
+# timing-retry runs only when a shard failed: on a fresh runner it reruns, once, the loop and stop budget tests a
+# timing shard failed (tests/fresh_retry.py says exactly what it may rescue; anything else stays failed).
+# `ci` is the one check to require: it fails unless lint passed, every shard passed (or failed only those tests
+# and the fresh-runner retry passed them), and the shards together ran exactly the tests that
+# `pytest --collect-only` finds.
 
 jobs:
   lint:
@@ -48,18 +53,20 @@ jobs:
   test:
     name: test (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    # A wall-clock cap per shard, not a test limit. timing-1 runs 16 to 22 min on its own (CHI-1093); rebalancing the
-    # shards is a follow-up.
+    # A wall-clock cap per shard, not a test limit. Each timing shard holds about 10.5 min of tests (CHI-1003).
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - shard: timing-1
-            args: -m timing --shard 1/2
-            timeout: 35
+            args: -m timing --shard 1/3
+            timeout: 25
           - shard: timing-2
-            args: -m timing --shard 2/2
+            args: -m timing --shard 2/3
+            timeout: 25
+          - shard: timing-3
+            args: -m timing --shard 3/3
             timeout: 25
           - shard: rest-1
             args: -m "not timing" --shard 1/2 -n auto
@@ -74,12 +81,71 @@ jobs:
           enable-cache: true
           python-version-file: .python-version
       - run: uv sync --frozen
-      - run: uv run pytest ${{ matrix.args }} --junitxml=junit-${{ matrix.shard }}.xml
+      - name: Runner calibration
+        if: startsWith(matrix.shard, 'timing-')
+        run: |
+          lscpu | grep -E '^(Model name|Vendor ID|CPU\(s\)|Thread\(s\) per core|CPU max MHz|Hypervisor vendor)' || true
+          uv run python tests/timing_calibration.py --out "$PWD/calibration-${{ matrix.shard }}.json"
+          echo "RPLAT_TIMING_CALIBRATION=$PWD/calibration-${{ matrix.shard }}.json" >> "$GITHUB_ENV"
+          echo "RPLAT_PERF_LOG=$PWD/perf-${{ matrix.shard }}.log" >> "$GITHUB_ENV"
+      - name: Tests
+        run: |
+          set +e
+          uv run pytest ${{ matrix.args }} --junitxml=junit-${{ matrix.shard }}.xml
+          code=$?
+          echo "$code" > exit-${{ matrix.shard }}.txt
+          exit "$code"
+      - name: Loop lateness against this runner's calibration
+        if: ${{ !cancelled() && startsWith(matrix.shard, 'timing-') }}
+        run: cat "perf-${{ matrix.shard }}.log" 2>/dev/null || echo "no loop lateness test ran in this shard"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
           name: junit-${{ matrix.shard }}
-          path: junit-${{ matrix.shard }}.xml
+          path: |
+            junit-${{ matrix.shard }}.xml
+            exit-${{ matrix.shard }}.txt
+            calibration-${{ matrix.shard }}.json
+            perf-${{ matrix.shard }}.log
+
+  # A shard that failed only loop or stop budget tests gets them rerun once here, on another runner (CHI-1021): a
+  # slow runner fails the same way twice, so the in-process retry cannot tell a slow runner from a slow loop.
+  timing-retry:
+    name: timing retry (fresh runner)
+    needs: [test]
+    if: ${{ always() && needs.test.result == 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version-file: .python-version
+      - run: uv sync --frozen
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: junit-*
+          path: results
+      - name: Runner calibration
+        run: |
+          lscpu | grep -E '^(Model name|Vendor ID|CPU\(s\)|Thread\(s\) per core|CPU max MHz|Hypervisor vendor)' || true
+          uv run python tests/timing_calibration.py --out "$PWD/calibration-retry.json"
+          echo "RPLAT_TIMING_CALIBRATION=$PWD/calibration-retry.json" >> "$GITHUB_ENV"
+          echo "RPLAT_PERF_LOG=$PWD/perf-retry.log" >> "$GITHUB_ENV"
+      - name: Rerun the failed timing tests once, on this runner
+        run: uv run python tests/fresh_retry.py results timing-1 timing-2 timing-3 rest-1 rest-2
+      - name: Loop lateness against this runner's calibration
+        if: ${{ !cancelled() }}
+        run: cat perf-retry.log 2>/dev/null || echo "no loop lateness test ran here"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: timing-retry
+          path: |
+            junit-fresh-retry.xml
+            calibration-retry.json
+            perf-retry.log
 
   # The meta store on a live Postgres (CHI-985): the fence tests (two connections, the SHARE / ROW EXCLUSIVE lock
   # on fences), the migrations, row level security and the meta:postgres conformance suite, against a throwaway
@@ -126,19 +192,21 @@ jobs:
   ci:
     name: ci
     if: ${{ always() }}
-    needs: [lint, test, postgres]
+    needs: [lint, test, timing-retry, postgres]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Lint, every shard and the Postgres job passed
+      - name: Lint, every shard (or the fresh-runner retry of its timing failures) and the Postgres job passed
         run: |
-          echo "lint=${{ needs.lint.result }} test=${{ needs.test.result }} postgres=${{ needs.postgres.result }}"
+          echo "lint=${{ needs.lint.result }} test=${{ needs.test.result }}" \
+            "timing-retry=${{ needs.timing-retry.result }} postgres=${{ needs.postgres.result }}"
           test "${{ needs.lint.result }}" = success
-          test "${{ needs.test.result }}" = success
+          test "${{ needs.test.result }}" = success || {
+            test "${{ needs.test.result }}" = failure && test "${{ needs.timing-retry.result }}" = success; }
           test "${{ needs.postgres.result }}" = success
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: results
       - name: Shards ran every collected test
-        run: python3 tests/rules/shard_count.py results 4
+        run: python3 tests/rules/shard_count.py results 5
