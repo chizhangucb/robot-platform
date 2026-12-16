@@ -1,7 +1,7 @@
 """CI's fresh-runner retry (CHI-1021): rerun, once and on another runner, the timing tests a shard failed.
 
 Usage: python tests/fresh_retry.py run RESULTS_DIR SHARD [SHARD ...]   (each attempt, on its own fresh runner)
-       python tests/fresh_retry.py judge RESULTS_DIR ATTEMPTS         (the ``ci`` job, over every attempt)
+       python tests/fresh_retry.py judge RESULTS_DIR ATTEMPTS SHARD [SHARD ...]   (the ``ci`` job, over every attempt)
 
 The in-process retry (``tests/perf_retry.py``) runs on the runner that failed, and a slow runner fails the same way
 twice. CI runs ``ATTEMPTS`` of these at once, each on a fresh runner, after the test matrix. An attempt plans the
@@ -16,9 +16,12 @@ rerun, and refuses with a named reason unless all of this holds:
   exactly once: not skipped, not deselected.
 
 Each attempt runs with the in-process retry off: once on its runner, no more. It writes its verdict (passed,
-failed or refused, with its runner's calibrated class) to ``verdict.json``; both runners' calibrations are printed
-beside the tests. ``judge`` rescues the run only if no attempt refused, none failed on a runner that did not
-calibrate slow, and at least one passed. The hosted runners come in two classes 2x apart, and on the slow one sim6's
+failed, error or refused, with its runner's calibrated class, the tests it ran and the workflow run attempt) to
+``verdict.json``; both runners' calibrations are printed beside the tests. ``failed`` means every planned test ran
+and the only problem was test failures; anything else that went wrong (an error, a skip, a missing or short report,
+an exit other than 0 or 1) is ``error``. ``judge`` replans from the shard results it was given and rescues the run
+only if every attempt's verdict is from this run attempt and ran exactly the planned tests, no attempt refused or
+erred, none failed on a runner that did not calibrate slow, and at least one passed. The hosted runners come in two classes 2x apart, and on the slow one sim6's
 own tick work fills the 20 ms period: a failure there proves nothing, a failure on a normal runner is a failure.
 Standard library and a pytest subprocess only.
 """
@@ -134,27 +137,41 @@ def _calibration(path: Path | None) -> tuple[str, str]:
         sys.path.remove(str(ROOT / "tests"))
 
 
+def _counts(junit: Path) -> dict[str, int]:
+    suites = _suites(junit)
+    return {k: sum(int(s.get(k) or 0) for s in suites) for k in ("tests", "failures", "errors", "skipped")}
+
+
+def only_test_failures(junit: Path, want: int) -> bool:
+    """True when the retry's report says exactly ``want`` tests ran, none erred or was skipped, and some failed."""
+    try:
+        got = _counts(junit)
+    except RetryRefused:
+        return False
+    return got["tests"] == want and got["errors"] == 0 and got["skipped"] == 0 and got["failures"] > 0
+
+
 def one_pass_each(junit: Path, want: int) -> str | None:
     """None when the retry's report says exactly ``want`` tests ran and every one passed, else what was wrong."""
     try:
-        suites = _suites(junit)
+        got = _counts(junit)
     except RetryRefused as e:
         return str(e)
-    got = {k: sum(int(s.get(k) or 0) for s in suites) for k in ("tests", "failures", "errors", "skipped")}
     if got != {"tests": want, "failures": 0, "errors": 0, "skipped": 0}:
         return f"expected {want} tests to pass, the retry reports {got}"
     return None
 
 
 def run(results: Path, shards: list[str], verdict: Path) -> int:
-    """Rerun the failed tests here and write this attempt's verdict: ``passed``, ``failed`` or ``refused``, with this
-    runner's class. Exit 0 only if every one passed."""
+    """Rerun the failed tests here and write this attempt's verdict: ``passed``, ``failed``, ``error`` or
+    ``refused``, with this runner's class, the tests and the workflow run attempt. Exit 0 only if every one passed."""
     here = os.environ.get("RPLAT_TIMING_CALIBRATION")
     cls, line = _calibration(Path(here) if here else None)
+    run_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
 
     def say(outcome: str, tests: list[str], why: str) -> None:
         verdict.write_text(json.dumps({"outcome": outcome, "runner_class": cls, "runner": line, "tests": tests,
-                                       "why": why}, indent=1) + "\n", encoding="utf-8")
+                                       "run_attempt": run_attempt, "why": why}, indent=1) + "\n", encoding="utf-8")
 
     try:
         todo = plan(results, shards)
@@ -178,21 +195,28 @@ def run(results: Path, shards: list[str], verdict: Path) -> int:
     wrong = one_pass_each(junit, len(tests))
     if r.returncode != 0 or wrong:
         why = f"pytest exit {r.returncode}; {wrong or 'see the log'}"
-        say("failed", tests, why)
-        print(f"fresh-runner retry failed on a {cls} runner: {why}", file=sys.stderr)
+        # Only a clean report of test failures may count as "failed" (which a slow runner excuses); an error, a
+        # skip, a short or missing report or any other exit is "error", which is never excused.
+        outcome = "failed" if r.returncode == 1 and only_test_failures(junit, len(tests)) else "error"
+        say(outcome, tests, why)
+        print(f"fresh-runner retry {outcome} on a {cls} runner: {why}", file=sys.stderr)
         return 1
     say("passed", tests, "")
     print(f"fresh-runner retry passed: {len(tests)} tests that failed on their shard's runner passed here")
     return 0
 
 
-def judge(results: Path, attempts: int) -> str:
+def judge(results: Path, attempts: int, shards: list[str], run_attempt: str) -> str:
     """The run's verdict over every fresh-runner attempt (``timing-retry-<i>/verdict.json``). Rescued only when every
-    attempt left a verdict, none refused, none failed on a runner that was not calibrated slow, and one passed. A
-    failure on a slow runner proves nothing either way: it cannot hold the loop budget however healthy the loop is.
-    Raises ``RetryRefused`` with the reason otherwise."""
+    attempt left a verdict from this workflow run attempt that ran exactly the tests the shard results in
+    ``results`` call for, none refused or erred, none failed on a runner that was not calibrated slow, and one
+    passed. A failure on a slow runner proves nothing either way: it cannot hold the loop budget however healthy the
+    loop is. Raises ``RetryRefused`` with the reason otherwise."""
     if attempts < 1:
         raise RetryRefused(f"need at least one attempt, got {attempts}")
+    if not run_attempt:
+        raise RetryRefused("no workflow run attempt to match the verdicts against")
+    want = [t for ts in plan(results, shards).values() for t in ts]
     seen = []
     for i in range(1, attempts + 1):
         path = results / f"timing-retry-{i}" / "verdict.json"
@@ -201,10 +225,17 @@ def judge(results: Path, attempts: int) -> str:
             outcome, cls = v["outcome"], v["runner_class"]
         except (OSError, ValueError, TypeError, KeyError) as e:
             raise RetryRefused(f"attempt {i} left no verdict ({path}: {e})") from None
-        if outcome not in ("passed", "failed", "refused"):
+        if outcome not in ("passed", "failed", "error", "refused"):
             raise RetryRefused(f"attempt {i}: unknown outcome {outcome!r}")
+        if str(v.get("run_attempt")) != run_attempt:
+            raise RetryRefused(f"attempt {i}: verdict is from run attempt {v.get('run_attempt')!r}, this is "
+                               f"{run_attempt!r}: stale")
         if outcome == "refused":
             raise RetryRefused(f"attempt {i} refused: {v.get('why')}")
+        if v.get("tests") != want:
+            raise RetryRefused(f"attempt {i} ran {v.get('tests')}, the shard results call for {want}")
+        if outcome == "error":
+            raise RetryRefused(f"attempt {i} erred on a {cls} runner: {v.get('why')}")
         if outcome == "failed" and cls != "slow":
             raise RetryRefused(f"attempt {i} failed on a {cls} runner ({v.get('runner')}): {v.get('why')}")
         seen.append((i, outcome, v.get("runner")))
@@ -218,15 +249,15 @@ def judge(results: Path, attempts: int) -> str:
 
 
 USAGE = ("usage: fresh_retry.py run RESULTS_DIR SHARD [SHARD ...]\n"
-         "       fresh_retry.py judge RESULTS_DIR ATTEMPTS")
+         "       fresh_retry.py judge RESULTS_DIR ATTEMPTS SHARD [SHARD ...]   (GITHUB_RUN_ATTEMPT set)")
 
 
 def main(argv: list[str]) -> int:
     if len(argv) >= 4 and argv[1] == "run":
         return run(Path(argv[2]), argv[3:], Path("verdict.json").resolve())
-    if len(argv) == 4 and argv[1] == "judge" and argv[3].isdigit():
+    if len(argv) >= 5 and argv[1] == "judge" and argv[3].isdigit():
         try:
-            print(judge(Path(argv[2]), int(argv[3])))
+            print(judge(Path(argv[2]), int(argv[3]), argv[4:], os.environ.get("GITHUB_RUN_ATTEMPT", "")))
         except RetryRefused as e:
             print(f"not rescued: {e}", file=sys.stderr)
             return 1

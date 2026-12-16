@@ -246,9 +246,11 @@ def test_the_fresh_runner_retry_job_names_every_shard_and_ci_accepts_it_only_aft
     assert up["name"] == "timing-retry-${{ matrix.attempt }}" and up["path"].splitlines()[0] == "verdict.json"
     steps = jobs["ci"]["steps"]
     gate = next(s["run"] for s in steps if s.get("name", "").startswith("Lint, every shard"))
-    assert 'test "${{ needs.test.result }}" = success || {' in gate
-    assert (f'test "${{{{ needs.test.result }}}}" = failure && python3 tests/fresh_retry.py judge results '
-            f'{len(attempts)}; }}' in gate)
+    # every result of the matrix and the retry is named; nothing but success, or a judged failure, gets through
+    assert 'case "${{ needs.test.result }}" in' in gate and "success) ;;" in gate
+    assert 'case "${{ needs.timing-retry.result }}" in' in gate and "success | failure) ;;" in gate
+    assert gate.count("exit 1 ;;") == 2
+    assert f"python3 tests/fresh_retry.py judge results {len(attempts)} {' '.join(shards)} ;;" in gate
     # the verdicts are on disk before the gate reads them
     names = [s.get("uses") or s.get("name") for s in steps]
     assert names.index("actions/download-artifact@v4") < names.index(next(n for n in names if n.startswith("Lint")))

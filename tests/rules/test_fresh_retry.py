@@ -192,6 +192,8 @@ def test_a_refusal_runs_nothing_and_says_so(tmp_path, monkeypatch, capsys):
 
 
 def attempts(root, *verdicts):
+    """Shard results where timing-2 failed AGENT, plus the attempts' verdicts."""
+    results(root, **{"timing-2": (1, [case(AGENT, "failed")])})
     for i, v in enumerate(verdicts, 1):
         d = root / f"timing-retry-{i}"
         d.mkdir(parents=True)
@@ -200,8 +202,13 @@ def attempts(root, *verdicts):
     return root
 
 
-def V(outcome, cls, why="p99 over"):
-    return {"outcome": outcome, "runner_class": cls, "runner": f"runner {cls}: CPU", "tests": [AGENT], "why": why}
+def V(outcome, cls, why="p99 over", tests=(AGENT,), run_attempt="1"):
+    return {"outcome": outcome, "runner_class": cls, "runner": f"runner {cls}: CPU", "tests": list(tests),
+            "run_attempt": run_attempt, "why": why}
+
+
+def judge(root, n):
+    return fr.judge(root, n, SHARDS, "1")
 
 
 @pytest.mark.parametrize("verdicts,want", [
@@ -212,7 +219,7 @@ def V(outcome, cls, why="p99 over"):
 ])
 def test_rescued_when_one_attempt_passed_and_none_failed_on_a_runner_that_can_hold_the_budget(tmp_path, verdicts,
                                                                                                want):
-    assert want in fr.judge(attempts(tmp_path, *verdicts), len(verdicts))
+    assert want in judge(attempts(tmp_path, *verdicts), len(verdicts))
 
 
 @pytest.mark.parametrize("verdicts,n,match", [
@@ -226,20 +233,68 @@ def test_rescued_when_one_attempt_passed_and_none_failed_on_a_runner_that_can_ho
     ((V("passed", "normal"), {"outcome": "passed"}), 2, "attempt 2 left no verdict"),
     ((V("passed", "normal"), V("maybe", "normal")), 2, "unknown outcome 'maybe'"),
     ((), 0, "at least one attempt"),
+    # an error (setup, collection, skip, short report) is never excused, not even on a slow runner
+    ((V("passed", "normal"), V("error", "slow", "pytest exit 1; errors")), 2, "attempt 2 erred on a slow runner"),
+    # a verdict left over from an earlier run attempt (a rerun of failed jobs whose retry never uploaded)
+    ((V("passed", "normal"), V("passed", "normal", run_attempt="0")), 2, "attempt 2: verdict is from run attempt"),
+    ((V("passed", "normal"), {**V("passed", "normal"), "run_attempt": None}), 2, "stale"),
+    # a verdict for other tests than the ones the shard results call for now
+    ((V("passed", "normal", tests=(JITTER,)), V("passed", "normal")), 2, "attempt 1 ran"),
+    ((V("passed", "normal", tests=(AGENT, JITTER)), V("passed", "normal")), 2, "attempt 1 ran"),
 ])
 def test_not_rescued_otherwise(tmp_path, verdicts, n, match):
     with pytest.raises(fr.RetryRefused, match=match):
-        fr.judge(attempts(tmp_path, *verdicts), n)
+        judge(attempts(tmp_path, *verdicts), n)
 
 
-def test_the_command_line(tmp_path, capsys):
+def test_judge_replans_and_needs_the_run_attempt(tmp_path):
+    r = attempts(tmp_path, V("passed", "normal"), V("passed", "normal"))
+    with pytest.raises(fr.RetryRefused, match="no workflow run attempt"):
+        fr.judge(r, 2, SHARDS, "")
+    (r / "junit-rest-1" / "exit-rest-1.txt").write_text("1\n")  # the shard results now show a non-timing failure
+    with pytest.raises(fr.RetryRefused):
+        judge(r, 2)
+
+
+@pytest.mark.parametrize("report,code,outcome", [
+    ('tests="1" failures="1" errors="0" skipped="0"', 1, "failed"),
+    ('tests="1" failures="0" errors="1" skipped="0"', 1, "error"),
+    ('tests="1" failures="0" errors="0" skipped="1"', 1, "error"),
+    ('tests="0" failures="0" errors="0" skipped="0"', 5, "error"),
+    ('tests="1" failures="1" errors="0" skipped="0"', 2, "error"),
+    (None, 1, "error"),
+])
+def test_only_a_clean_report_of_test_failures_counts_as_failed(tmp_path, monkeypatch, report, code, outcome):
+    r = results(tmp_path / "r", **{"timing-2": (1, [case(AGENT, "failed")])})
+
+    def fake_run(cmd, cwd, env):
+        junit = Path(next(a for a in cmd if a.startswith("--junitxml=")).split("=", 1)[1])
+        if report is not None:
+            junit.write_text(f"<testsuites><testsuite {report}/></testsuites>")
+        return subprocess.CompletedProcess(cmd, code)
+
+    monkeypatch.setattr(fr.subprocess, "run", fake_run)
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "3")
+    _here(tmp_path, monkeypatch, SLOW_CAL)
+    verdict = tmp_path / "verdict.json"
+    assert fr.run(r, SHARDS, verdict) == 1
+    v = json.loads(verdict.read_text())
+    assert v["outcome"] == outcome and v["run_attempt"] == "3" and v["tests"] == [AGENT]
+
+
+def test_the_command_line(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
     r = attempts(tmp_path, V("passed", "normal"), V("failed", "slow"))
-    assert fr.main(["fresh_retry.py", "judge", str(r), "2"]) == 0
+    assert fr.main(["fresh_retry.py", "judge", str(r), "2", *SHARDS]) == 0
     assert capsys.readouterr().out.startswith("ok: passed attempt 1")
-    assert fr.main(["fresh_retry.py", "judge", str(r), "3"]) == 1
+    assert fr.main(["fresh_retry.py", "judge", str(r), "3", *SHARDS]) == 1
     assert "not rescued: attempt 3 left no verdict" in capsys.readouterr().err
-    for bad in (["fresh_retry.py"], ["fresh_retry.py", "judge", str(r)], ["fresh_retry.py", "judge", str(r), "two"],
-                ["fresh_retry.py", "run", str(r)], ["fresh_retry.py", str(r), "timing-1"]):
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    assert fr.main(["fresh_retry.py", "judge", str(r), "2", *SHARDS]) == 1
+    assert "stale" in capsys.readouterr().err
+    for bad in (["fresh_retry.py"], ["fresh_retry.py", "judge", str(r)], ["fresh_retry.py", "judge", str(r), "2"],
+                ["fresh_retry.py", "judge", str(r), "two", *SHARDS], ["fresh_retry.py", "run", str(r)],
+                ["fresh_retry.py", str(r), "timing-1"]):
         assert fr.main(bad) == 2
     # judge runs on the ci job's bare python3: the standard library only
     src = (ROOT / "tests" / "fresh_retry.py").read_text()

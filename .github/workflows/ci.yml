@@ -147,6 +147,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
+          overwrite: true  # a rerun of failed jobs replaces this attempt's verdict (CHI-1139)
           name: timing-retry-${{ matrix.attempt }}
           path: |
             verdict.json
@@ -212,8 +213,17 @@ jobs:
           echo "lint=${{ needs.lint.result }} test=${{ needs.test.result }}" \
             "timing-retry=${{ needs.timing-retry.result }} postgres=${{ needs.postgres.result }}"
           test "${{ needs.lint.result }}" = success
-          test "${{ needs.test.result }}" = success || {
-            test "${{ needs.test.result }}" = failure && python3 tests/fresh_retry.py judge results 2; }
+          # Every test result is named: a cancelled or skipped matrix (or retry) fails here, never falls through.
+          case "${{ needs.test.result }}" in
+            success) ;;
+            failure)
+              case "${{ needs.timing-retry.result }}" in
+                success | failure) ;;
+                *) echo "timing-retry did not run to the end: ${{ needs.timing-retry.result }}"; exit 1 ;;
+              esac
+              python3 tests/fresh_retry.py judge results 2 timing-1 timing-2 timing-3 rest-1 rest-2 ;;
+            *) echo "the test matrix did not finish: ${{ needs.test.result }}"; exit 1 ;;
+          esac
           test "${{ needs.postgres.result }}" = success
       - name: Shards ran every collected test
         run: python3 tests/rules/shard_count.py results 5
