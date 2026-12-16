@@ -89,6 +89,40 @@ class RoundStopped(RuntimeError):
                          + ("" if report.recorded else f" (its end could not be recorded: {report.record_error})"))
 
 
+class TrialUnjudged(RuntimeError):
+    """A trial of a comparison has no judged outcome: its run stopped (the stop latch, a System 0 refusal) or did not
+    finish. ``run_plan`` keeps no word of why, so it is read as a stop: no comparison is saved and the round ends,
+    the beside step included."""
+
+
+class ScriptedStopped(RuntimeError):
+    """The scripted baseline's session stopped (the stop latch and System 0's refusals among the reasons): the round
+    ends, as at any other step."""
+
+
+def ends_the_round(e: BaseException) -> bool:
+    """True when ``e``, or any exception it was raised from or while handling, always ends a round, wherever it is
+    raised, the beside step included: the stop latch and System 0's refusals (``Stopped``, ``NoStopPath``,
+    ``StationBlocked``, ``StartPoseBlocked``, ``SafetyError``), a trial with no judged outcome and a stopped scripted
+    session. Only other failures of the beside step are recorded as ``beside_error``."""
+    from rplat.safety import SafetyError
+    from rplat.station.loop import NoStopPath, StationBlocked, Stopped
+    from rplat.station.startpose import StartPoseBlocked
+
+    fatal = (SafetyError, Stopped, NoStopPath, StationBlocked, StartPoseBlocked, TrialUnjudged, ScriptedStopped)
+    seen: set[int] = set()
+    todo: list[BaseException | None] = [e]
+    while todo:
+        x = todo.pop()
+        if x is None or id(x) in seen:
+            continue
+        seen.add(id(x))
+        if isinstance(x, fatal):
+            return True
+        todo += [x.__cause__, x.__context__]
+    return False
+
+
 @dataclass(frozen=True)
 class Number:
     name: str
@@ -445,8 +479,10 @@ def compare_step(platform: Any, wiring: Any, *, station: Any, baseline_id: str, 
         unjudged = sorted(t.index for t in got if t.success is None)
         if unjudged:
             judged = result.pairs.n if result is not None else 0
-            raise RuntimeError(f"pair {pair}: trial {unjudged[0]} has no judged outcome ({judged} of {len(planned)} "
-                               "pairs judged before it): no comparison is saved and no decision rests on it")
+            who = next(t.checkpoint_id for t in got if t.index == unjudged[0])
+            raise TrialUnjudged(f"pair {pair}: trial {unjudged[0]} ({who}) has no judged outcome ({judged} of "
+                                f"{len(planned)} pairs judged before it): no comparison is saved and no decision "
+                                "rests on it")
         trials += got
         result = compare(plan, trials, baseline_id, candidate_id)
         if result.comparison.decision != "continue":
@@ -535,7 +571,7 @@ def beside_step(platform: Any, wiring: Any, *, station: Any, candidate_id: str, 
     ses = run_sim_session(platform, wiring, episodes=pairs, workspace_id=workspace_id, policy_name="scripted",
                           seed=seed, episode_s=episode_s, sim_time=True, threaded=False, allow_fakes=allow_fakes)
     if ses.stopped:
-        raise RuntimeError(f"the scripted baseline session {ses.session_id} stopped: {ses.stopped}")
+        raise ScriptedStopped(f"the scripted baseline session {ses.session_id} stopped: {ses.stopped}")
     seeds = []
     for r in ses.episodes:
         ep = platform.meta.try_get(Episode, r.episode_id) if r.episode_id else None
@@ -847,7 +883,7 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
         run.update(checkpoint_id=ck.id)
         beside_ids: dict[str, Any] = {}
         if upper:  # the simpler rung, on the same revision, sits beside the result. Informational: a failure is
-            # recorded and the round goes on to decide on its own comparison
+            # recorded and the round goes on to decide on its own comparison, unless it is a stop (``ends_the_round``)
             try:
                 simple, _sb, sjob = train_step(platform, recipe=simpler_recipe(), revision_id=revised.revision.id,
                                                member_id=member_id, workspace_id=workspace_id)
@@ -857,6 +893,8 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
                 report.simpler_checkpoint_id = simple.id
                 beside_ids = {"simpler_checkpoint_id": simple.id, "simpler_training_job_id": sjob.training_job_id}
             except Exception as e:  # noqa: BLE001 - recorded on the step and the report
+                if ends_the_round(e):
+                    raise
                 report.beside_error = f"the simpler rung did not train: {type(e).__name__}: {e}"
                 beside_ids = {"beside_error": report.beside_error[:2000]}
         run.done(checkpoint_id=ck.id, training_job_id=job.training_job_id, recipe_id=job.recipe.id if job.recipe
@@ -876,7 +914,7 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
         pairs_run = result.pairs.n + result.pairs_excluded
         beside_ids = {}
         if upper and report.simpler_checkpoint_id is not None:  # informational: a failure is recorded, the round
-            # decides on its own comparison
+            # decides on its own comparison. A stop, a System 0 refusal or an unjudged trial ends it (``ends_the_round``)
             try:
                 ses, bplan, _bres, bc = beside_step(
                     platform, wiring, station=station, candidate_id=ck.id, simpler_id=report.simpler_checkpoint_id,
@@ -887,6 +925,8 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
                 beside_ids = {"scripted_session_id": ses.session_id, "beside_plan_id": bplan.id,
                               "beside_comparison_id": bc.id}
             except Exception as e:  # noqa: BLE001 - recorded on the step and the report
+                if ends_the_round(e):
+                    raise
                 report.beside_error = f"the beside step failed: {type(e).__name__}: {e}"
                 beside_ids = {"beside_plan_id": report.beside_plan_id, "beside_error": report.beside_error[:2000]}
         elif upper:

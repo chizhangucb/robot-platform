@@ -229,3 +229,154 @@ def test_a_failed_beside_result_never_stops_the_round(started, tmp_path, monkeyp
     if part == "simpler":
         assert f"{part} broke in a test" in ev["train"]["beside_error"]
     assert "beside    not complete" in rep.render()
+
+
+# ---------------------------------------------------------------- final fix (PR 126): a stop always ends the round
+
+
+def _stop(kind):
+    """What a person's stop or a System 0 refusal looks like when it reaches the round."""
+    from types import SimpleNamespace
+
+    from rplat.safety import GateRefused, StopLatched
+    from rplat.station.loop import NoStopPath, StationBlocked, Stopped
+    from rplat.station.startpose import StartPoseBlocked
+
+    if kind == "wrapped":  # a stop some layer re-raised as an ordinary error
+        try:
+            raise Stopped("stop latch: a person pressed stop")
+        except Stopped as inner:
+            try:
+                raise RuntimeError("the beside session ended early") from inner
+            except RuntimeError as outer:
+                return outer
+    return {"stopped": Stopped("stop latch: a person pressed stop"), "latched": StopLatched("stop latch is set"),
+            "gate": GateRefused(["torque off"]), "blocked": StationBlocked(SimpleNamespace(text=lambda: "blocked")),
+            "no_stop_path": NoStopPath("episode off the main thread"),
+            "start_pose": StartPoseBlocked(["shoulder off"])}[kind]
+
+
+def _rows(p, station="sim6"):
+    from rplat.improve.promote import history
+    from rplat.schema import Station
+
+    st = next(s for s in p.meta.find(Station, name=station) if s.workspace_id == WS)
+    return [r.id for r in history(p.meta, WS, st.id).rows]
+
+
+def _stopped_round(started, tmp_path):
+    """A round that must stop part way: what it raised, its stored Round record and its step events."""
+    from rplat.improve.round import RoundStopped
+    from rplat.safety import reset_stations
+    from rplat.schema import Round
+
+    src, member, _ = started
+    home = tmp_path / "home"
+    shutil.copytree(src, home)
+    p = Platform.ephemeral(home)
+    before = _rows(p)
+    reset_stations()
+    try:
+        with pytest.raises(RoundStopped) as got:
+            run_round(p, member_id=member, workspace_id=WS, allow_fakes=True,
+                      settings=RoundSettings(episodes=3, pairs=2, recipe=quick("dagger_weighted")))
+    finally:
+        reset_stations()
+    rep = got.value.report
+    assert rep.status == "stopped" and rep.promotion_id is None and rep.recorded, rep.reason
+    assert _rows(p) == before  # no promotion row
+    rec = p.meta.get(Round, rep.round_id)
+    assert rec.state == "stopped" and rec.decision == "pause"
+    ev = {e.data["step"] for e in p.meta.find(Event, type=STEP_EVENT) if e.data.get("round_id") == rep.round_id}
+    assert "promote" not in ev and "advise" not in ev
+    return p, rep
+
+
+@pytest.mark.parametrize("kind", ["stopped", "latched", "gate", "blocked", "no_stop_path", "start_pose", "wrapped"])
+def test_a_stop_in_the_beside_step_ends_the_round_with_no_promotion(started, tmp_path, monkeypatch, kind):
+    """Round 1 made the beside step informational with ``except Exception``, which also swallowed a pressed stop and
+    System 0's refusals: the round went on and promoted (the live lane's stop_in_beside.py). A stop always ends the
+    round: stopped at compare, no promotion row, the stop named."""
+    from rplat.improve import round as rnd
+
+    err = _stop(kind)
+
+    def stop(*a, **k):
+        raise err
+
+    monkeypatch.setattr(rnd, "beside_step", stop)
+    monkeypatch.setattr(rnd, "promotion_problem", lambda c: None)  # the main comparison would promote
+    monkeypatch.setattr(rnd, "rests_on_every_pair", lambda meta, c: None)
+    _, rep = _stopped_round(started, tmp_path)
+    assert rep.stopped_at == "compare" and type(err).__name__ in rep.reason and rep.beside_error is None
+
+
+def test_a_stop_while_the_simpler_rung_trains_ends_the_round(started, tmp_path, monkeypatch):
+    from rplat.improve import round as rnd
+
+    def stop():
+        raise _stop("stopped")
+
+    monkeypatch.setattr(rnd, "simpler_recipe", stop)
+    monkeypatch.setattr(rnd, "promotion_problem", lambda c: None)
+    monkeypatch.setattr(rnd, "rests_on_every_pair", lambda meta, c: None)
+    _, rep = _stopped_round(started, tmp_path)
+    assert rep.stopped_at == "train" and "Stopped" in rep.reason and rep.beside_error is None
+
+
+def test_an_unjudged_candidate_trial_in_the_beside_comparison_ends_the_round(started, tmp_path, monkeypatch):
+    """A candidate trial of the beside comparison with no judged outcome (what a stop during a trial leaves: run_plan
+    stores it unjudged) stopped the round at 8fa3c23 and was recorded as beside_error after round 1."""
+    from rplat.improve import promote as pm
+    from rplat.improve import round as rnd
+    from rplat.improve.round import beside_event_id
+
+    real = pm.run_plan
+
+    def unjudged(platform, plan, **kw):
+        got = real(platform, plan, **kw)
+        if platform.meta.try_get(Event, beside_event_id(plan.workspace_id, plan.id)) is None:
+            return got  # the main comparison runs as it is
+        cand = next(e for e in platform.meta.find(Event, type=rnd.BESIDE_EVENT)
+                    if e.data["plan_id"] == plan.id).data["candidate_id"]
+        return [t.model_copy(update={"success": None}) if t.checkpoint_id == cand else t for t in got]
+
+    monkeypatch.setattr(pm, "run_plan", unjudged)
+    monkeypatch.setattr(rnd, "promotion_problem", lambda c: None)
+    monkeypatch.setattr(rnd, "rests_on_every_pair", lambda meta, c: None)
+    p, rep = _stopped_round(started, tmp_path)
+    assert rep.stopped_at == "compare" and "TrialUnjudged" in rep.reason and "has no judged outcome" in rep.reason
+    assert rep.checkpoint_id in rep.reason and rep.beside_comparison_id is None and rep.beside_error is None
+    assert rep.comparison_id is not None  # the main comparison was stored; nothing rests on it
+
+
+def test_a_stopped_scripted_session_beside_the_result_ends_the_round(started, tmp_path, monkeypatch):
+    """The scripted baseline's session stopped (run_sim_session turns a pressed stop into ``stopped``): the round
+    ends, it is not an informational beside_error."""
+    from rplat.improve import round as rnd
+    from rplat.station import loop
+
+    real = loop.run_sim_session
+
+    def latched(platform, wiring, **kw):
+        out = real(platform, wiring, **kw)
+        if kw.get("policy_name") == "scripted" and kw.get("seed", 0) >= rnd.TRIAL_SEED_BASE:
+            out.stopped = "Stopped: stop latch: a person pressed stop"
+        return out
+
+    monkeypatch.setattr(loop, "run_sim_session", latched)
+    monkeypatch.setattr(rnd, "promotion_problem", lambda c: None)
+    monkeypatch.setattr(rnd, "rests_on_every_pair", lambda meta, c: None)
+    _, rep = _stopped_round(started, tmp_path)
+    assert rep.stopped_at == "compare" and "ScriptedStopped" in rep.reason and "a person pressed stop" in rep.reason
+    assert rep.beside_error is None
+
+
+def test_only_a_stop_or_an_unjudged_trial_ends_the_round_from_the_beside_step():
+    from rplat.improve.round import ScriptedStopped, TrialUnjudged, ends_the_round
+
+    for kind in ("stopped", "latched", "gate", "blocked", "no_stop_path", "start_pose", "wrapped"):
+        assert ends_the_round(_stop(kind)), kind
+    assert ends_the_round(TrialUnjudged("x")) and ends_the_round(ScriptedStopped("x"))
+    for ordinary in (RuntimeError("beside broke"), ValueError("trial seeds clash"), KeyError("no such record")):
+        assert not ends_the_round(ordinary)
