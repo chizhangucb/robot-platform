@@ -1,0 +1,17 @@
+station sim6-b (sta_3qx63cm2nb7kehym)  session ses_s8rtt68paewge4tp  sealed and indexed
+  #0 ep_jyc4fxhgxv03sbqw  finished  success
+  alert stuck (error): no joint moved more than 0.01 for 2.00 s while the policy drove and the task is not done
+  ladder: operator_rescue (level 5, skipped retry, switch_skill, replan, safe_stop)
+  rescue_queued  operator_rescue
+  rescue_claimed  mem_tbzc9ft7pdmhwp51
+  rescue_takeover_asked  mem_tbzc9ft7pdmhwp51
+  rescue_handback_asked  mem_tbzc9ft7pdmhwp51
+  rescue_handed_back  mem_tbzc9ft7pdmhwp51
+  rescue_takeover_asked  mem_tbzc9ft7pdmhwp51
+  rescue_handback_asked  mem_tbzc9ft7pdmhwp51
+  rescue_handed_back  mem_tbzc9ft7pdmhwp51
+  rescue_resolved  mem_tbzc9ft7pdmhwp51
+  label ep_jyc4fxhgxv03sbqw: success   finished with the ball in the tray (stuck fired)
+  index ep_jyc4fxhgxv03sbqw: outcome=success, label=alert:stuck, label=rescued
+  frames that train / frames, by phase: autonomous 3097/3097, blend 0/65, correcting 351/351, handback 2/2, pause 0/61, sync 0/23, takeover_start 2/2
+  monitors per tick: p50 16.96 us, p99 38.33 us, max 679.25 us (3601 ticks)

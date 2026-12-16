@@ -1,0 +1,6 @@
+station sim6-c (sta_sap0zqc03kfpz8s0)  session ses_krw56zhkkbc5twma  sealed and indexed
+  #0 ep_cd8eb470018jwtd7  finished  success
+  label ep_cd8eb470018jwtd7: success   finished with the ball in the tray
+  index ep_cd8eb470018jwtd7: outcome=success
+  frames that train / frames, by phase: autonomous 3601/3601
+  monitors per tick: p50 16.96 us, p99 35.67 us, max 218.79 us (3601 ticks)
