@@ -1,6 +1,12 @@
 """`rplat collect`: collect episodes with a teleop device into one recorded session, labelled, with a coverage map.
 
   rplat collect --station sim6 --teleop scripted_expert -n 20
+  rplat collect --station sim6 --teleop sim_leader --leader-path leader.yaml -n 5
+  rplat collect --station sim6 --teleop sim_leader --leader-scripted -n 5
+
+The sim leader follows a path a person's hand would: ``--leader-path`` (a YAML file stating units, joints, speed and
+waypoints) or ``--leader-scripted`` (the station arm's own scripted ball into tray path). It needs exactly one:
+without a path it would only hold still, so the command refuses by name (exit 2) before anything is recorded.
 
 Hands free: it runs every episode without waiting for anyone, labels each committed episode afterwards (its outcome
 from the simulator, ``teleop:<device>`` and any ``--label``) and prints where the episodes started. Every command goes
@@ -61,6 +67,10 @@ def register(app: typer.Typer) -> None:
                 sim_time: bool = typer.Option(False, "--sim-time", hidden=True, help="Run in sim time, as fast as the "
                                               "machine (tests)."),
                 label: list[str] = typer.Option([], "--label", help="A label added to every committed episode."),
+                leader_path: Path = typer.Option(None, "--leader-path", help="sim_leader only: the path it follows, "
+                                                 "a YAML file with units (rad), joints, speed and waypoints."),
+                leader_scripted: bool = typer.Option(False, "--leader-scripted", help="sim_leader only: follow the "
+                                                     "station arm's scripted ball into tray path."),
                 as_json: bool = JsonOption) -> None:
         """Collect episodes on STATION with TELEOP, recorded as one session: labelled, indexed, with coverage."""
         # SIGTERM and SIGHUP stop the run like a Ctrl-C (sealed and indexed), and the stop handler is in place for
@@ -73,7 +83,7 @@ def register(app: typer.Typer) -> None:
                 typer.echo("interrupted before the run started: nothing was recorded", err=True)
                 raise typer.Exit(stop_signals.exit_code(e)) from None
             _collect(ctx, station, teleop, episodes, config, workspace, seed, episode_s, placement, grid, stall_s,
-                     sim_time, label, as_json)
+                     sim_time, label, as_json, leader_path, leader_scripted)
 
 
 def _imports() -> None:
@@ -95,8 +105,65 @@ def _imports() -> None:
         sim6.load_engine()
 
 
+def _leader_path(teleop: str, leader_path: Path | None, leader_scripted: bool) -> dict | None:
+    """The sim leader's path from the command line: the file's ``SimLeader`` arguments, ``{}`` for the station arm's
+    scripted path (resolved once the station config is read), or None for any other teleop device. Exactly one
+    source with ``sim_leader``, none with anything else; every other case is a usage error that names it."""
+    from rplat.adapters.teleop.sim_leader import read_path
+
+    if teleop != "sim_leader":
+        if leader_path is not None or leader_scripted:
+            raise typer.BadParameter(f"only --teleop sim_leader follows a path; {teleop!r} does not take one",
+                                     param_hint="--leader-path/--leader-scripted")
+        return None
+    if leader_path is not None and leader_scripted:
+        raise typer.BadParameter("give one path for the sim leader, not both", param_hint="--leader-path/--leader-scripted")
+    if leader_path is None and not leader_scripted:
+        raise typer.BadParameter("--teleop sim_leader needs a path to follow: --leader-path FILE or --leader-scripted. "
+                                 "Without one it holds still and every episode fails; nothing was recorded",
+                                 param_hint="--leader-path/--leader-scripted")
+    if leader_scripted:
+        return {}
+    try:
+        text = Path(leader_path).read_bytes().decode("utf-8")  # read once: the bytes parsed are the bytes used
+    except (OSError, UnicodeError) as e:
+        raise typer.BadParameter(f"{leader_path}: cannot read the leader path: {type(e).__name__}: "
+                                 f"{getattr(e, 'strerror', None) or e}", param_hint="--leader-path") from None
+    try:
+        return read_path(text)
+    except ValueError as e:
+        raise typer.BadParameter(f"{leader_path}: {e}", param_hint="--leader-path") from None
+
+
+def _leader_for(leader: dict | None, wiring) -> dict | None:
+    """The sim leader's path checked against the arm the station config names, before the station is touched:
+    ``{}`` (``--leader-scripted``) becomes that arm's own scripted path, and a file's joints must be that arm's
+    joints by name. Refused (``ConfigError``) when the arm states no joints or no scripted path, or they differ."""
+    from rplat import slots
+    from rplat.config import ConfigError
+    from rplat.improve.round import device_kwargs
+
+    if leader is None:
+        return None
+    cls = slots.adapters("robot").get(getattr(wiring, "robot", None))
+    if leader == {}:
+        found = device_kwargs("sim_leader", wiring)
+        if found is None:
+            raise ConfigError(f"--leader-scripted: robot {getattr(wiring, 'robot', None)!r} states no scripted path; "
+                              "give --leader-path")
+        return found
+    joints = tuple(getattr(cls, "JOINTS", None) or ())
+    if not joints:
+        raise ConfigError(f"--leader-path: robot {getattr(wiring, 'robot', None)!r} states no joints to match the "
+                          "leader path's joints against; nothing was recorded")
+    if set(leader["joints"]) != set(joints):
+        raise ConfigError(f"--leader-path: the path names joints {list(leader['joints'])}, the arm's joints are "
+                          f"{list(joints)}; joints are matched by name only, nothing was recorded")
+    return leader
+
+
 def _collect(ctx, station, teleop, episodes, config, workspace, seed, episode_s, placement, grid, stall_s, sim_time,
-             label, as_json) -> None:
+             label, as_json, leader_path=None, leader_scripted=False) -> None:
     from rplat.config import Config, ConfigError
     from rplat.platform import Platform
     from rplat.station.collect import PLACEMENTS, collect_sim_session
@@ -115,11 +182,13 @@ def _collect(ctx, station, teleop, episodes, config, workspace, seed, episode_s,
         g = Grid.parse(grid, SIM6_BALL_GRID)
     except ValueError as e:
         raise typer.BadParameter(str(e), param_hint="--grid") from None
+    leader = _leader_path(teleop, leader_path, leader_scripted)  # before anything is created or written
     try:
         cfg = Config.load(create_home=False)
         require_allowed("robot", "sim6", cfg.allow_fakes)  # before anything is created or written
         require_allowed("teleop", teleop, cfg.allow_fakes)
         wiring = load_wiring(config)
+        leader = _leader_for(leader, wiring)  # still before anything is created or written
         platform = Platform(Config.load())
     except ConfigError as e:
         typer.echo(str(e), err=True)
@@ -136,7 +205,7 @@ def _collect(ctx, station, teleop, episodes, config, workspace, seed, episode_s,
                                 workspace_id=workspace or LOCAL_WORKSPACE_ID, seed=seed, episode_s=episode_s,
                                 placement=placement, grid=g, tags=tuple(label), stall_s=stall_s,
                                 allow_fakes=cfg.allow_fakes, sim_time=sim_time, threaded=not sim_time,
-                                device_kwargs={"keys": keys} if keys else None)
+                                device_kwargs={"keys": keys} if keys else leader)
     except SessionInterrupted as e:  # a stop signal: the session is sealed and indexed first; say where it is
         emit(e.result.to_dict(), wants_json(ctx, as_json), _text(e.result))
         typer.echo(f"interrupted: session {e.result.path} is {e.result.file_state}", err=True)

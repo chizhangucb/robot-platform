@@ -1,8 +1,8 @@
 import pytest
 
+from _helpers.system0_rig import EveryStation
 from rplat import slots
 from rplat.safety import SafetyLimits, System0, reset_stations
-
 
 
 @pytest.fixture(autouse=True)
@@ -11,17 +11,6 @@ def clean_stations():
     reset_stations()
     yield
     reset_stations()
-
-
-class EveryStation(dict):
-    """Station id -> store key, where every station names the same store."""
-
-    def __init__(self, key):
-        super().__init__()
-        self.key = key
-
-    def get(self, station_id, default=None):
-        return self.key
 
 
 @pytest.fixture(autouse=True)
@@ -35,6 +24,7 @@ def spent_tokens_in_the_stations_store(clean_stations, monkeypatch):
     store = FakeMetaStore().spent_tokens()
     SPENT.bind(store)
     monkeypatch.setattr(SPENT, "_stations", EveryStation(store.key))
+
 
 @pytest.fixture
 def robot():
