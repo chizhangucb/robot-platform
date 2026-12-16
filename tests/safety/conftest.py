@@ -1,25 +1,8 @@
 import pytest
 
+from _helpers.system0_rig import Clock, EveryStation, limits_for
 from rplat import slots
-from rplat.safety import SafetyLimits, System0, reset_stations
-
-
-class Clock:
-    """A monotonic clock the test moves by hand. The watchdog and the fake robot read it too, so the watchdog
-    never trips unless the test moves it, and pose readings are always fresh."""
-
-    def __init__(self, ns: int = 1_000_000_000):
-        self.ns = ns
-
-    def __call__(self) -> int:
-        return self.ns
-
-    def seconds(self) -> float:
-        return self.ns / 1e9
-
-    def tick(self, s: float) -> None:
-        self.ns += int(s * 1e9)
-
+from rplat.safety import System0, reset_stations
 
 
 @pytest.fixture(autouse=True)
@@ -28,17 +11,6 @@ def clean_stations():
     reset_stations()
     yield
     reset_stations()
-
-
-class EveryStation(dict):
-    """Station id -> store key, where every station names the same store."""
-
-    def __init__(self, key):
-        super().__init__()
-        self.key = key
-
-    def get(self, station_id, default=None):
-        return self.key
 
 
 @pytest.fixture(autouse=True)
@@ -53,6 +25,7 @@ def spent_tokens_in_the_stations_store(clean_stations, monkeypatch):
     SPENT.bind(store)
     monkeypatch.setattr(SPENT, "_stations", EveryStation(store.key))
 
+
 @pytest.fixture
 def clock():
     return Clock()
@@ -63,12 +36,6 @@ def robot(clock):
     r = slots.create("robot", "fake", clock=clock.seconds)
     r.connect()
     return r
-
-
-def limits_for(robot, **kw) -> SafetyLimits:
-    kw.setdefault("watchdog_s", 2.0)
-    kw.setdefault("max_step", 10.0)  # speed (3 units/s on the fake) is then the only motion limit
-    return SafetyLimits.from_equipment(robot.equipment(), **kw)
 
 
 @pytest.fixture

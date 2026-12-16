@@ -1,7 +1,7 @@
 """Reference image check, stream health, skipped checks as recorded exceptions."""
 import numpy as np
 import pytest
-from conftest import SWAP
+from _helpers.station_world import SWAP
 
 from rplat.schema import CheckException
 from rplat.station import health

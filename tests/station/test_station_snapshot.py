@@ -1,6 +1,6 @@
 """The hashed snapshot, the camera bundle, and what depends on a snapshot."""
 import pytest
-from conftest import SWAP
+from _helpers.station_world import SWAP
 
 from rplat.schema import Session, StationSnapshot, Twin
 from rplat.station import snapshot as snap
