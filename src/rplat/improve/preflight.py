@@ -8,8 +8,11 @@ Every check runs and is reported, passed or not, each with its reason (``Preflig
 - **audit**: the model-free loader audit passes (A03 ``audit_view``).
 - **model**: the policy and trainer smoke-load: the policy adapter is created and reports itself unloaded (no silent
   fallback to random weights: a trained checkpoint never comes from an adapter that loaded nothing), the trainer
-  accepts the recipe. A recipe naming a base checkpoint to start from is refused: no rung loads one today, so it would
-  silently start from scratch.
+  accepts the recipe.
+- **base**: a rung that starts from a base checkpoint (``needs_base``, C04: residual, distill) is given one, and it
+  opens as a base for this revision (``rplat.improve.checkpoint.base_checkpoint``: verified, same workspace and
+  task, every parent stored); any other rung is given none. Refused by name otherwise. ``train_checkpoint`` checks
+  it again, with the rights and use of every episode it rests on, when the job runs.
 - **access**: gated repositories and tokens. The built rungs use no remote model or dataset, so there is nothing to
   check; a recipe that names one is refused until its adapter (B02) checks it.
 - **compute**: the compute adapter exists and runs on this machine.
@@ -77,10 +80,46 @@ def estimate_for(recipe: Any, *, currency: str = CURRENCY) -> Estimate:
                              f"{recipe.train.max_seconds:g} s", basis=LOCAL_BASIS)
 
 
+def _base_check(pf: Preflight, platform: Any, recipe: Any, rev: Any, base_checkpoint_id: Any) -> None:
+    """The **base** check: a rung with ``needs_base`` is given a base that opens as one for ``rev``; any other rung
+    is given none."""
+    from rplat.improve.checkpoint import TrainingRefused, base_checkpoint
+    from rplat.schema import is_id
+
+    rung = f"rung {recipe.rung.number} ({recipe.rung.name}, trainer {recipe.train.trainer})"
+    if not recipe.rung.needs_base:
+        if base_checkpoint_id is not None:
+            pf.add("base", False, f"{rung} trains from scratch: base checkpoint {base_checkpoint_id} would be ignored, "
+                                  "so it is refused")
+        else:
+            pf.add("base", True, f"{rung} trains from scratch: no base checkpoint")
+        return
+    if base_checkpoint_id is None:
+        pf.add("base", False, f"{rung} starts from a base checkpoint and none was given (a round passes the "
+                              "station's promoted checkpoint)")
+        return
+    if not is_id(base_checkpoint_id, "ck"):
+        pf.add("base", False, f"base checkpoint {base_checkpoint_id!r} is not a checkpoint id (ck_...)")
+        return
+    if rev is None:
+        pf.add("base", False, f"base checkpoint {base_checkpoint_id} cannot be checked without a usable revision")
+        return
+    try:
+        b = base_checkpoint(platform, base_checkpoint_id, rev)
+    except TrainingRefused as e:
+        pf.add("base", False, "; ".join(e.reasons))
+        return
+    except Exception as e:  # noqa: BLE001 - a check that cannot run is a failed check, named
+        pf.add("base", False, f"base checkpoint {base_checkpoint_id} could not be checked: {type(e).__name__}: {e}")
+        return
+    pf.add("base", True, f"{rung} starts from {b.checkpoint.id} (artifact {b.sha[:12]}, {len(b.episodes)} episodes "
+                         "under it), checked again with their rights and use when the job runs")
+
+
 def preflight(platform: Any, recipe: Any, revision_id: Any, *, workspace_id: str | None = None, index: Any = None,
-              currency: str = CURRENCY) -> Preflight:
-    """Run every check for ``recipe`` (a ``RecipeConfig``) on revision ``revision_id``. Never raises for a failed
-    check: the report names it."""
+              currency: str = CURRENCY, base_checkpoint_id: str | None = None) -> Preflight:
+    """Run every check for ``recipe`` (a ``RecipeConfig``) on revision ``revision_id``, starting from
+    ``base_checkpoint_id`` for a rung that needs a base. Never raises for a failed check: the report names it."""
     from rplat import slots
     from rplat.data.index import Index
     from rplat.data.loader import audit_view
@@ -136,8 +175,9 @@ def preflight(platform: Any, recipe: Any, revision_id: Any, *, workspace_id: str
 
     # model: smoke-load the policy adapter and the trainer's recipe check, and refuse a silent fallback
     try:
-        from rplat.adapters.trainer.bc import check_recipe
+        from rplat.improve.checkpoint import trainer_module
 
+        check_recipe = trainer_module(recipe.train.trainer).check_recipe
         pol = slots.create("policy", recipe.train.policy)
         if not hasattr(pol, "artifact_sha256"):
             pf.add("model", False, f"policy {recipe.train.policy} cannot say whether it holds an artifact, so a "
@@ -148,10 +188,12 @@ def preflight(platform: Any, recipe: Any, revision_id: Any, *, workspace_id: str
             check_recipe(recipe.train.trainer_recipe())
             pf.add("model", True, f"policy {recipe.train.policy} created and reports no artifact (its untrained "
                                   "default can never pass a start check); trainer "
-                                  f"{recipe.train.trainer} accepts the recipe; trains from scratch (no base "
-                                  "checkpoint)")
+                                  f"{recipe.train.trainer} accepts the recipe; "
+                                  + ("starts from a base checkpoint" if recipe.rung.needs_base
+                                     else "trains from scratch (no base checkpoint)"))
     except Exception as e:  # noqa: BLE001
         pf.add("model", False, f"smoke load failed: {type(e).__name__}: {e}")
+    _base_check(pf, platform, recipe, rev, base_checkpoint_id)
     pf.add("access", True, f"policy {recipe.train.policy} and trainer {recipe.train.trainer} use no remote model, "
                            "dataset or token: nothing gated to check")
     try:

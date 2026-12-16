@@ -1,0 +1,16 @@
+# rung 6: a smaller student fit to the station's promoted checkpoint (the round's baseline, the teacher)
+key: distill-sim6
+rung: distill
+name: distill sim6 ball into tray
+trainer: distill
+policy: bc_mlp
+compute: local
+max_seconds: 180
+execution: {horizon: 10, steps_per_call: 5}
+train:
+  seed: 0
+  steps: 3000
+  batch_size: 256
+  lr: 0.001
+  hidden: [64, 64]
+  teacher_weight: 1.0      # 1: the teacher's chunk only; 0: the recorded chunk only

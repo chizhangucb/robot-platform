@@ -8,6 +8,16 @@ It reads a *training dataset directory*, the frames of one dataset revision's tr
     episode.npy, step.npy   (frames,) int64: which episode (0..), control step index
     weight.npy              (frames,) float64: the revision's mix weight
 
+A labeled dataset (``version`` 2, ``LABELED_VERSION``) adds what the upper rungs (C04) weigh frames by, each an
+index into the word list ``dataset.json`` names under ``labels`` (``LABELS``, checked equal):
+
+    source.npy              (frames,) int64: the frame's control source (policy, human, ...)
+    phase.npy               (frames,) int64: its takeover phase (autonomous, correcting, ...)
+    outcome.npy             (frames,) int64: its episode's outcome (success, failure, unknown), the same per episode
+
+bc reads both versions and uses neither label. ``load_dataset`` also returns the sha256 of the ``dataset.json`` bytes
+it parsed (read once), which an artifact records.
+
 Every array is hashed against ``dataset.json`` before it is used. Targets: for a frame at step ``s`` of an
 episode, row ``i`` is the commanded action at step ``s + i``, or the latest one before it in the same episode (the
 arm holds at the end, and a gap left by a frame that may not train is bridged by the last action before it). The
@@ -34,7 +44,15 @@ from rplat.slots import CostEstimate, Trainer, TrainResult, register
 
 DATASET_FORMAT = "rplat.bc_dataset"
 DATASET_VERSION = 1
+LABELED_VERSION = 2
 ARRAYS = ("state", "action", "episode", "step", "weight")
+LABEL_ARRAYS = ("source", "phase", "outcome")
+#: the word lists a labeled dataset's label arrays index into, in this order (``dataset.json`` ``labels``)
+LABELS: dict[str, list[str]] = {
+    "source": ["policy", "human", "scripted_skill", "planner", "safety_override"],
+    "phase": ["autonomous", "takeover_start", "correcting", "handback", "pause", "sync", "blend", "rewind"],
+    "outcome": ["success", "failure", "unknown"],
+}
 ARTIFACT_NAME = "model.bcmlp"
 RESULT_NAME = "result.json"
 #: what a recipe may set, with the values a recipe that leaves them out gets (conformance passes only some)
@@ -42,6 +60,7 @@ DEFAULTS: dict[str, Any] = {"seed": 0, "steps": 2000, "batch_size": 256, "lr": 1
                             "horizon": 10}
 DATASET_KEYS = frozenset({"format", "version", "revision_id", "revision_digest", "norm", "arm", "joints", "units",
                           "rate_hz", "episodes", "frames", "arrays"})
+LABELED_KEYS = DATASET_KEYS | {"labels"}
 
 
 def _sha(path: Path) -> str:
@@ -80,12 +99,16 @@ def write_dataset(path: str | Path, info: Mapping[str, Any], arrays: Mapping[str
     ``dataset.json`` body written."""
     import numpy as np
 
+    labeled = set(arrays) == set(ARRAYS) | set(LABEL_ARRAYS)
+    if set(arrays) != set(ARRAYS) and not labeled:
+        raise ValueError(f"a dataset has exactly the arrays {list(ARRAYS)}, or those and {list(LABEL_ARRAYS)}")
+    names = array_names(info.get("version"))
+    if set(arrays) != set(names):
+        raise ValueError(f"a version {info.get('version')!r} dataset has exactly the arrays {list(names)}")
     d = Path(path)
     d.mkdir(parents=True, exist_ok=False)
-    if set(arrays) != set(ARRAYS):
-        raise ValueError(f"a dataset has exactly the arrays {list(ARRAYS)}")
     hashes = {}
-    for name in ARRAYS:
+    for name in names:
         a = np.ascontiguousarray(arrays[name])
         f = d / f"{name}.npy"
         np.save(f, a, allow_pickle=False)
@@ -96,36 +119,59 @@ def write_dataset(path: str | Path, info: Mapping[str, Any], arrays: Mapping[str
     return body
 
 
+def array_names(version: Any) -> tuple[str, ...]:
+    """The arrays a dataset of ``version`` holds. Any other version is refused."""
+    if version == DATASET_VERSION and not isinstance(version, bool):
+        return ARRAYS
+    if version == LABELED_VERSION and not isinstance(version, bool):
+        return ARRAYS + LABEL_ARRAYS
+    raise ValueError(f"not a {DATASET_FORMAT} v{DATASET_VERSION} or v{LABELED_VERSION} dataset (version {version!r})")
+
+
 def check_dataset_info(info: Any) -> dict[str, Any]:
-    if not isinstance(info, dict) or set(info) != DATASET_KEYS:
+    version = info.get("version") if isinstance(info, dict) else None
+    want = LABELED_KEYS if version == LABELED_VERSION and not isinstance(version, bool) else DATASET_KEYS
+    if not isinstance(info, dict) or set(info) != want:
         got = set(info) if isinstance(info, dict) else set()
-        raise ValueError(f"dataset.json has missing keys {sorted(DATASET_KEYS - got)} and unknown keys "
-                         f"{sorted(got - DATASET_KEYS)}")
-    if info["format"] != DATASET_FORMAT or info["version"] != DATASET_VERSION:
-        raise ValueError(f"not a {DATASET_FORMAT} v{DATASET_VERSION} dataset")
+        raise ValueError(f"dataset.json has missing keys {sorted(want - got)} and unknown keys "
+                         f"{sorted(got - want)}")
+    if info["format"] != DATASET_FORMAT:
+        raise ValueError(f"not a {DATASET_FORMAT} dataset")
+    names = array_names(info["version"])
+    if "labels" in info and info["labels"] != LABELS:
+        raise ValueError(f"dataset.json labels must be exactly {LABELS}: label words are never guessed")
     joints = info["joints"]
     if not isinstance(joints, list) or not joints or len(set(joints)) != len(joints):
         raise ValueError("dataset joints must name each joint once")
     hz = info["rate_hz"]
     if isinstance(hz, bool) or not isinstance(hz, (int, float)) or not (math.isfinite(hz) and hz > 0):
         raise ValueError(f"dataset rate_hz must be a finite number > 0, got {hz!r}")
-    if not isinstance(info["arrays"], dict) or set(info["arrays"]) != set(ARRAYS):
-        raise ValueError(f"dataset arrays must hash exactly {list(ARRAYS)}")
+    if not isinstance(info["arrays"], dict) or set(info["arrays"]) != set(names):
+        raise ValueError(f"dataset arrays must hash exactly {list(names)}")
     return info
 
 
 def read_dataset(path: str | Path) -> tuple[dict[str, Any], dict[str, Any]]:
     """``dataset.json`` and the arrays, each array checked against its recorded hash, shapes against each other."""
+    info, arrays, _ = load_dataset(path)
+    return info, arrays
+
+
+def load_dataset(path: str | Path) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """``read_dataset`` plus the sha256 of the ``dataset.json`` bytes parsed: read once, so the digest an artifact
+    records is of exactly what was used."""
     import numpy as np
 
     d = Path(path)
     try:
-        info = json.loads((d / "dataset.json").read_text())
-    except (OSError, json.JSONDecodeError) as e:
+        raw = (d / "dataset.json").read_bytes()
+        info = json.loads(raw)
+    except (OSError, UnicodeError, json.JSONDecodeError) as e:
         raise ValueError(f"{d}: no readable dataset.json: {e}") from None
     check_dataset_info(info)
+    names = array_names(info["version"])
     arrays = {}
-    for name in ARRAYS:
+    for name in names:
         f = d / f"{name}.npy"
         data = f.read_bytes()
         if hashlib.sha256(data).hexdigest() != info["arrays"][name]:
@@ -146,7 +192,29 @@ def read_dataset(path: str | Path) -> tuple[dict[str, Any], dict[str, Any]]:
             raise ValueError(f"{k} holds NaN or infinity")
     if np.any(arrays["weight"] < 0) or not np.any(arrays["weight"] > 0):
         raise ValueError("weights must be >= 0 and not all zero")
-    return info, arrays
+    for k in LABEL_ARRAYS if "labels" in info else ():
+        a = arrays[k]
+        if a.shape != (n,) or a.dtype.kind not in "iu":
+            raise ValueError(f"{k} must hold one whole number per frame")
+        if len(a) and (int(a.min()) < 0 or int(a.max()) >= len(LABELS[k])):
+            raise ValueError(f"{k} holds a code outside its word list {LABELS[k]}")
+    if "labels" in info:
+        ep, out = arrays["episode"], arrays["outcome"]
+        for e in np.unique(ep):
+            if len(np.unique(out[ep == e])) != 1:
+                raise ValueError(f"episode {int(e)} has more than one outcome: an outcome is the episode's")
+    return info, arrays, hashlib.sha256(raw).hexdigest()
+
+
+def label_of(info: Mapping[str, Any], arrays: Mapping[str, Any], kind: str) -> Any:
+    """The words of label ``kind`` per frame (an array of str). An unlabeled (v1) dataset is refused by name: an upper
+    rung never treats a missing label as any word."""
+    import numpy as np
+
+    if "labels" not in info:
+        raise ValueError(f"the dataset has no {kind} labels (a v{DATASET_VERSION} dataset): this trainer weighs "
+                         f"frames by them, so it needs a v{LABELED_VERSION} dataset")
+    return np.asarray(LABELS[kind], dtype=object)[arrays[kind]]
 
 
 def chunk_targets(arrays: Mapping[str, Any], horizon: int) -> Any:
@@ -178,6 +246,31 @@ def fit(info: Mapping[str, Any], arrays: Mapping[str, Any], recipe: Mapping[str,
     from rplat.adapters.policy.bc_mlp import init_weights
 
     r = check_recipe(recipe)
+    x, y, _ = inputs_and_targets(info, arrays, r["horizon"])
+    w = arrays["weight"].astype(np.float64)
+    w = w / w.mean()
+    sizes = [len(info["joints"]), *r["hidden"], r["horizon"] * len(info["joints"])]
+    params = init_weights(sizes, r["seed"])
+    loss = train_mlp(params, x, y, w, seed=r["seed"], steps=r["steps"], batch_size=r["batch_size"], lr=r["lr"])
+    return params, {"loss": weighted_loss(params, x, y, w), "last_batch_loss": loss, "frames": float(len(x)),
+                    "episodes": float(len(np.unique(arrays["episode"]))), "steps": float(r["steps"])}
+
+
+def weighted_loss(params: list[Any], x: Any, y: Any, w: Any) -> float:
+    """The weighted mean squared error of the network over every frame. Not finite: ``FloatingPointError``."""
+    import numpy as np
+
+    final = float(np.mean(w[:, None] * (forward_all(params, x) - y) ** 2))
+    if not math.isfinite(final):
+        raise FloatingPointError("training diverged: the final loss is not finite")
+    return final
+
+
+def inputs_and_targets(info: Mapping[str, Any], arrays: Mapping[str, Any], horizon: int) -> tuple[Any, Any, Any]:
+    """``(x, y, norm arrays)``: the normalized state, the chunk targets as offsets from the state over the action
+    std, flattened (frames, horizon * joints), and ``(state_mean, state_std, action_std)``. The same for every rung."""
+    import numpy as np
+
     norm = info["norm"]
     n = len(info["joints"])
     mu = np.asarray(norm["state_mean"], dtype=np.float64)
@@ -185,23 +278,27 @@ def fit(info: Mapping[str, Any], arrays: Mapping[str, Any], recipe: Mapping[str,
     asd = np.asarray(norm["action_std"], dtype=np.float64)
     if mu.shape != (n,) or sd.shape != (n,) or asd.shape != (n,) or np.any(sd <= 0) or np.any(asd <= 0):
         raise ValueError("norm must give a mean and a positive std per joint")
-    H = r["horizon"]
     state = arrays["state"]
     x = (state - mu) / sd
-    y = ((chunk_targets(arrays, H) - state[:, None, :]) / asd).reshape(len(state), H * n)
-    w = arrays["weight"].astype(np.float64)
-    w = w / w.mean()
-    sizes = [n, *r["hidden"], H * n]
-    params = init_weights(sizes, r["seed"])
+    y = ((chunk_targets(arrays, horizon) - state[:, None, :]) / asd).reshape(len(state), horizon * n)
+    return x, y, (mu, sd, asd)
+
+
+def train_mlp(params: list[Any], x: Any, y: Any, w: Any, *, seed: int, steps: int, batch_size: int,
+              lr: float) -> float:
+    """Weighted mean squared error, Adam, minibatches from a generator seeded with ``seed + 1``. Trains ``params`` in
+    place and returns the last batch's loss. Deterministic; a loss that is not finite raises."""
+    import numpy as np
+
     m = [np.zeros_like(p) for p in params]
     v = [np.zeros_like(p) for p in params]
     b1, b2, eps = 0.9, 0.999, 1e-8
-    rng = np.random.default_rng(r["seed"] + 1)
-    N, B = len(x), min(r["batch_size"], len(x))
+    rng = np.random.default_rng(seed + 1)
+    N, B = len(x), min(batch_size, len(x))
     order, pos = rng.permutation(N), 0
     layers = len(params) // 2
     loss = float("nan")
-    for t in range(1, r["steps"] + 1):
+    for t in range(1, steps + 1):
         if pos + B > N:
             order, pos = rng.permutation(N), 0
         idx = order[pos:pos + B]
@@ -223,19 +320,14 @@ def fit(info: Mapping[str, Any], arrays: Mapping[str, Any], recipe: Mapping[str,
             grads[2 * i + 1] = g.sum(axis=0)
             if i > 0:
                 g = (g @ params[2 * i].T) * (1.0 - hs[i] * hs[i])
-        lr_t = r["lr"] * math.sqrt(1 - b2 ** t) / (1 - b1 ** t)
+        lr_t = lr * math.sqrt(1 - b2 ** t) / (1 - b1 ** t)
         for k, p in enumerate(params):
             m[k] = b1 * m[k] + (1 - b1) * grads[k]
             v[k] = b2 * v[k] + (1 - b2) * grads[k] * grads[k]
             p -= lr_t * m[k] / (np.sqrt(v[k]) + eps)
         if not math.isfinite(loss):
             raise FloatingPointError(f"training diverged at step {t}: loss is not finite")
-    full = forward_all(params, x)
-    final = float(np.mean(w[:, None] * (full - y) ** 2))
-    if not math.isfinite(final):
-        raise FloatingPointError("training diverged: the final loss is not finite")
-    return params, {"loss": final, "last_batch_loss": loss, "frames": float(N),
-                    "episodes": float(len(np.unique(arrays["episode"]))), "steps": float(r["steps"])}
+    return loss
 
 
 def forward_all(params: list[Any], x: Any) -> Any:
@@ -283,7 +375,7 @@ class BcTrainer(Trainer):
         if base_artifact is not None:
             raise self._unsupported("finetune")
         r = check_recipe(recipe)
-        info, arrays = read_dataset(dataset_dir)
+        info, arrays, dataset_sha = load_dataset(dataset_dir)
         t0 = time.perf_counter()
         params, metrics = fit(info, arrays, r)
         seconds = time.perf_counter() - t0
@@ -292,7 +384,7 @@ class BcTrainer(Trainer):
                   "activation": "tanh", "layers": r["hidden"], "arrays": [], "norm": info["norm"],
                   "meta": {"trainer": "bc", "recipe": r, "seed": r["seed"], "revision_id": info["revision_id"],
                            "revision_digest": info["revision_digest"], "rate_hz": float(info["rate_hz"]),
-                           "dataset_sha256": hashlib.sha256((Path(dataset_dir) / "dataset.json").read_bytes()).hexdigest(),
+                           "dataset_sha256": dataset_sha,
                            "episodes": len(info["episodes"]), "frames": int(info["frames"]),
                            "metrics": metrics}}
         data = pack(header, params)
