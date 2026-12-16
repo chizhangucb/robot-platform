@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 from rplat.adapters.robot.sim6 import BALL_RADIUS, REST_SPEED, SETTLE_S, ball_in_tray
 from rplat.slots import Evidence, Judge, Verdict, register
@@ -29,6 +30,10 @@ class SimTruthJudge(Judge):
     #: (``rplat.eval.judge_validation``) shows it only these, never ``in_tray``: the station's flag is what a judge
     #: reads, and a reference that saw it would go unknown exactly where the flag (and so the judge) is wrong.
     TRUTH_FACTS = ("ball_pos", "tray_pos", "ball_radius", "ball_speed", "settled_s")
+
+    def normalized_config(self) -> dict[str, Any]:
+        """Its full parameter set, defaults filled in (``judge_validation.judge_digest``): it takes none."""
+        return {}
 
     def example_evidence(self) -> list[tuple[Evidence, str]]:
         ok = {"ball_pos": [0.14, 0.16, 0.024], "tray_pos": [0.141, 0.162, 0.0], "ball_radius": BALL_RADIUS,

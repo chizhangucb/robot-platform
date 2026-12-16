@@ -27,7 +27,8 @@ Data shape:
   (``earlier_session_ids``) and every ``judge_validation`` event's. Validation refuses, the other way round
   (``record``), sessions holding trials or episode outcomes this judge already scored.
 - Separation holds per judge, not per judge record (C09 round 2). Two judge records are the same judge when they name
-  the same adapter, kind and config (``judge_digest``; the record id, name and adapter code version do not matter): a
+  the same adapter, kind and config (``judge_digest``, over the adapter's normalized config: ``{}``, the defaults
+  spelled out and ``2`` for ``2.0`` are one config; the record id, name and adapter code version do not matter): a
   judge recreated with the same settings, or one whose config was once the same, inherits every session the others
   were validated on and every session they scored (``same_judge``). A record's own history always counts, whatever
   its config was then.
@@ -50,7 +51,7 @@ __all__ = ["REFERENCE_KINDS", "REFERENCE_ONLY_FACTS", "EVENT", "MIN_AGREEMENT_FL
            "ValidationRefused", "Item", "ValidationReport", "JudgeStanding", "adapter_for", "judge_digest",
            "adapter_digest", "evidence_from_index", "measure", "validate", "record", "standing",
            "sessions_scored_by", "validation_sessions", "validation_sessions_by", "parse_evidence", "truth_facts",
-           "same_judge", "record_verdict"]
+           "same_judge", "record_verdict", "normalized_config"]
 
 REFERENCE_KINDS = frozenset({"ground_truth", "person"})
 #: facts only a reference may read: a person's label and the station's own verdict
@@ -92,9 +93,55 @@ def _digest(obj: Any) -> str:
     return hashlib.sha256(json.dumps(_plain(obj), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _canon(v: Any) -> Any:
+    """``v`` with every number a float and no negative zero: 2, 2.0 and -0.0 against 0 are one value."""
+    if isinstance(v, Mapping):
+        return {str(k): _canon(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_canon(x) for x in v]
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v) + 0.0
+    return v
+
+
+def normalized_config(rec: Any, judge: Any = None) -> dict[str, Any]:
+    """The judge adapter's own statement of the config ``rec`` builds it with: its full parameter set, defaults
+    filled in, numbers in one type. ``judge`` is the adapter ``adapter_for(rec)`` built, when the caller has it.
+    Refused (``ValidationRefused``) when the config does not build, the adapter states no normalized config, or the
+    record names a key the adapter does not have (an unknown key is refused, never ignored)."""
+    judge = adapter_for(rec) if judge is None else judge
+    fn = getattr(judge, "normalized_config", None)
+    if not callable(fn):
+        raise ValidationRefused(f"judge {rec.id}: adapter {rec.adapter!r} states no normalized config, so which "
+                                "judge it is cannot be told")
+    try:
+        got = fn()
+    except Exception as e:  # noqa: BLE001 (a config the adapter cannot state is a refusal, named)
+        raise ValidationRefused(f"judge {rec.id}: adapter {rec.adapter!r} cannot state its config: "
+                                f"{type(e).__name__}: {e}") from None
+    if not isinstance(got, Mapping):
+        raise ValidationRefused(f"judge {rec.id}: adapter {rec.adapter!r} states its config as "
+                                f"{type(got).__name__}, not a mapping")
+    unknown = sorted(str(k) for k in rec.config if str(k) not in got)
+    if unknown:
+        raise ValidationRefused(f"judge {rec.id}: adapter {rec.adapter!r} has no setting {', '.join(unknown)}: an "
+                                "unknown key is refused, never ignored")
+    return _canon(got)
+
+
 def judge_digest(rec: Any) -> str:
-    """What a validation is bound to on the record: adapter, kind and config."""
-    return _digest({"adapter": rec.adapter, "kind": rec.kind, "config": rec.config})
+    """What a validation is bound to on the record: adapter, kind and the adapter's normalized config
+    (``normalized_config``), so equal configs written differently ({} and the defaults spelled out, 2 and 2.0) are
+    one judge. Refused (``ValidationRefused``) for a record whose config does not build."""
+    return _digest({"adapter": rec.adapter, "kind": rec.kind, "config": normalized_config(rec)})
+
+
+def _digest_or_none(rec: Any) -> str | None:
+    """``judge_digest``, or None for a record whose config does not build: it is no judge, so the same as none."""
+    try:
+        return judge_digest(rec)
+    except ValidationRefused:
+        return None
 
 
 def adapter_digest(cls: type) -> str:
@@ -125,10 +172,12 @@ def adapter_for(rec: Any) -> Any:
         raise ValidationRefused(f"judge {rec.id} says kind {rec.kind!r}, its adapter {rec.adapter!r} is "
                                 f"{cls.KIND!r}")
     try:
-        return cls(**dict(rec.config))
+        judge = cls(**dict(rec.config))
     except Exception as e:  # noqa: BLE001 (a config that does not build is a refusal, named)
         raise ValidationRefused(f"judge {rec.id}: adapter {rec.adapter!r} refuses its config: "
                                 f"{type(e).__name__}: {e}") from None
+    normalized_config(rec, judge)  # an unknown key, or a config it cannot state, is refused here, at config time
+    return judge
 
 
 # ---------------------------------------------------------------- evidence
@@ -427,7 +476,7 @@ def same_judge(meta: Any, rec: Any) -> frozenset[str]:
     me = judge_digest(rec)
     out = {rec.id}
     for j in meta.all(Judge):
-        if judge_digest(j) == me or _loose(j.validation_evidence).get("config_digest") == me:
+        if _digest_or_none(j) == me or _loose(j.validation_evidence).get("config_digest") == me:
             out.add(j.id)
     for e in meta.find(Event, type=EVENT):
         d = e.data if isinstance(e.data, Mapping) else {}

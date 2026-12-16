@@ -86,6 +86,11 @@ class ValueJudge(Judge):
         self.bias = float(bias)
         self.abstain = float(abstain)
 
+    def normalized_config(self) -> dict[str, Any]:
+        """Its full parameter set, defaults filled in and every number a float: the same model however its config
+        spells it (``judge_validation.judge_digest``)."""
+        return {"weights": dict(self.weights), "bias": self.bias, "abstain": self.abstain}
+
     def example_evidence(self) -> list[tuple[Evidence, str]]:
         tray = [0.141, 0.162, 0.0]
         ok = {"ball_pos": [0.14, 0.16, 0.024], "tray_pos": tray, "ball_speed": 0.0, "settled_s": 0.5}

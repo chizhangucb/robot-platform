@@ -132,6 +132,11 @@ class VLMJudge(Judge):
             raise ValueError(f"timeout_s must be a number in (0, 600], got {timeout_s!r}")
         self.model, self.timeout_s = model.strip(), float(timeout_s)
 
+    def normalized_config(self) -> dict[str, Any]:
+        """Its full parameter set, defaults filled in, the model name stripped and the timeout a float
+        (``judge_validation.judge_digest``)."""
+        return {"model": self.model, "timeout_s": self.timeout_s}
+
     def example_evidence(self) -> list[tuple[Evidence, str]]:
         # no images: answered without asking the model, so a conformance run spends nothing
         return [(Evidence("ep_0000000000000000", "ball_into_tray", {"in_tray": True}), "unknown")]
@@ -223,6 +228,12 @@ class FakeVLMJudge(VLMJudge):
         super().__init__(**kw)
         self._reply = reply
         self.asked: list[Sequence[Mapping[str, Any]]] = []
+
+    def normalized_config(self) -> dict[str, Any]:
+        """``VLMJudge``'s, and its canned reply: a reply function has no config to tell it by, so it is refused."""
+        if callable(self._reply):
+            raise ValueError("a reply function is not a config: it cannot be told apart from another")
+        return {**super().normalized_config(), "reply": self._reply}
 
     def example_evidence(self) -> list[tuple[Evidence, str]]:
         import numpy as np

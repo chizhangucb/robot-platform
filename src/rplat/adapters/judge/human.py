@@ -1,6 +1,8 @@
 """Human label judge: the outcome a person gave the episode. The reference other judges are validated against."""
 from __future__ import annotations
 
+from typing import Any
+
 from rplat.slots import Evidence, Judge, Verdict, register
 
 #: the facts a person's label arrives in. ``rplat.eval.judge_validation`` keeps them from any judge it validates
@@ -17,6 +19,10 @@ class HumanJudge(Judge):
     KIND = "person"
     #: the facts that are its own truth: validation shows it only these
     TRUTH_FACTS = HUMAN_FACTS
+
+    def normalized_config(self) -> dict[str, Any]:
+        """Its full parameter set, defaults filled in (``judge_validation.judge_digest``): it takes none."""
+        return {}
 
     def example_evidence(self) -> list[tuple[Evidence, str]]:
         ep = "ep_000000000000000{}"

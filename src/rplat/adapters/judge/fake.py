@@ -1,6 +1,8 @@
 """In-memory judge: a rule on one fact, ``in_tray``."""
 from __future__ import annotations
 
+from typing import Any
+
 from rplat.slots import Evidence, Judge, Verdict, register
 
 
@@ -11,6 +13,10 @@ class FakeJudge(Judge):
     CAPABILITIES = frozenset({"confidence"})
     FAKE = True
     KIND = "rule"
+
+    def normalized_config(self) -> dict[str, Any]:
+        """Its full parameter set, defaults filled in (``judge_validation.judge_digest``): it takes none."""
+        return {}
 
     def example_evidence(self) -> list[tuple[Evidence, str]]:
         return [(Evidence("ep_0000000000000000", "ball_into_tray", {"in_tray": True}), "success"),
