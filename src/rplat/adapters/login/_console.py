@@ -60,6 +60,7 @@ class ConsoleLogin(Login):
         self._say = say
         self.clock = clock
         self.on_sign_in: Callable[[LoginSession], None] | None = None
+        self.notes: dict[str, str] = {}  # login subject -> what the workspaces page tells it (``notice``)
         self._lock = threading.Lock()
         self._challenges: dict[str, tuple[str, str, float]] = {}  # challenge -> (email, code, good until)
         self._tokens: dict[str, tuple[Identity, int]] = {}  # token -> (identity, expires_at_ns)
@@ -120,6 +121,10 @@ class ConsoleLogin(Login):
             yield token
         finally:
             self.revoke(token)
+
+    def notice(self, identity: Any) -> str | None:
+        """A line for the workspaces page of this signed-in person, or None (``rplat web`` sets them)."""
+        return self.notes.get(getattr(identity, "subject", None) or "")
 
     def verify(self, token: str) -> Identity:
         with self._lock:

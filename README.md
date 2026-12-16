@@ -27,7 +27,7 @@ uv run rplat web --home ~/rplat-demo --allow-fakes
 ```
 
 - Open `http://127.0.0.1:8765/web`, type any email, and paste the code `rplat web` prints in its terminal. Nothing is emailed.
-- Whoever runs the command owns the home. A first sign-in adds that email to the home's local workspace as Admin, Engineer and Operator of its simulated stations, and nowhere else.
+- Whoever runs the command owns the home. An email's first sign-in adds it to the home's local workspace as Admin, Engineer and Operator of its simulated stations, and nowhere else. That happens once per email, ever: an email that is already a member there (invited, or signed in another way), or was removed, or got the grant before, signs in with what it already holds, and the page and terminal say why.
 - `--allow-fakes` lets the Collect screen run `sim6` from this server. Leave it off to only look.
 - This machine only: it binds `127.0.0.1` (`--host ::1` also works; any other address is refused) and answers only requests to that address. `--port` changes the port. `--home` defaults to `$RPLAT_HOME`.
 - Sign-ins live in memory: stopping `rplat web` signs everyone out. `rplat serve` never offers this sign-in.

@@ -35,7 +35,7 @@ class Local:
         return TestClient(self.app, base_url=base, client=(peer, 50000))
 
     def code_for(self, email: str) -> str:
-        found = [m.group(2) for m in map(CODE_LINE.match, self.lines) if m and m.group(1) == email]
+        found = [m.group(2) for m in map(CODE_LINE.match, self.lines) if m and m.group(1) == email.strip().lower()]
         assert found, self.lines
         return found[-1]
 
@@ -161,14 +161,16 @@ def test_a_first_sign_in_grants_admin_engineer_operator_on_the_sim_stations_in_t
 
 
 def test_the_owner_token_used_for_the_grant_is_gone_after_it(local, monkeypatch):
+    import rplat.api.local_web as lw
+
     seen = []
-    real = local.app.state.access.add_member
+    real = lw.grant_once
 
-    def spy(token, *a, **kw):
+    def spy(access, token, *a, **kw):
         seen.append(token)
-        return real(token, *a, **kw)
+        return real(access, token, *a, **kw)
 
-    monkeypatch.setattr(local.app.state.access, "add_member", spy)
+    monkeypatch.setattr(lw, "grant_once", spy)
     local.sign_in(local.browser(), "chi@example.com")
     (tok,) = seen
     from rplat.slots import AuthError
@@ -206,7 +208,7 @@ def test_a_grant_that_fails_signs_nobody_in(local, monkeypatch):
         raise RuntimeError("store is down")
 
     monkeypatch.setattr(local.login, "_issue", issue)
-    monkeypatch.setattr(local.app.state.access, "add_member", boom)
+    monkeypatch.setattr(local.app.state.access, "_change", boom)
     c = local.browser()
     r = local.sign_in(c, "chi@example.com")
     assert r.status_code == 401 and "set-cookie" not in r.headers and "store is down" in r.text
@@ -222,7 +224,8 @@ def test_a_grant_that_fails_signs_nobody_in(local, monkeypatch):
 
 def test_an_address_another_sign_in_claimed_is_refused_not_granted_to_that_sign_in(local):
     """Found by the self-check's Grok pass: the address resolved to another login's member, which got Admin, while
-    the console sign-in got nothing and still went through."""
+    the console sign-in got nothing. Now the grant is refused, and the sign-in goes through with no roles and says
+    why, on the page and in the terminal."""
     from rplat.schema import Member
     from rplat.slots import Identity
 
@@ -235,11 +238,19 @@ def test_an_address_another_sign_in_claimed_is_refused_not_granted_to_that_sign_
     before = _roles_by_subject(local.plat, "user:chi@example.com")
     c = local.browser()
     r = local.sign_in(c, "chi@example.com")
-    assert r.status_code == 401 and "set-cookie" not in r.headers
-    assert "already a member of the local workspace through another sign-in" in r.text
+    assert r.status_code == 303
     assert _roles_by_subject(local.plat, "user:chi@example.com") == before == {WS: {"engineer"}}
     assert WS not in _person_roles(local.plat, "chi@example.com")
-    assert c.get("/web", headers=HTML).status_code == 401
+    _says_no_roles(local, c, "chi@example.com", "already a member of the local workspace")
+
+
+def _says_no_roles(local, c, email, why):
+    """Signed in with no roles in the local workspace, and told why on the workspaces page and in the terminal."""
+    home = c.get("/web", headers=HTML)
+    assert home.status_code == 200 and WS not in home.text, home.text[:500]
+    assert "rplat web granted this address no roles in the local workspace" in home.text and why in home.text
+    said = [x for x in local.lines if x.startswith(f"no roles granted to {email} in the local workspace: ")]
+    assert said and why in said[-1], local.lines
 
 
 def _roles_by_subject(plat, subject):
@@ -697,30 +708,131 @@ def test_console_a_sign_in_hook_that_fails_or_is_interrupted_leaves_nobody_signe
     assert len(issued) == 2 and login._tokens == {}
 
 
-def test_two_first_sign_ins_at_once_add_one_member(local, monkeypatch):
-    """The grant's check and add are one step: a second first sign-in waits for the first, then finds a member."""
-    import threading
+def _invite_and_claim_elsewhere(home, email):
+    """Another process on the same home (a second server or an rplat command, with a login of its own): the local
+    owner invites ``email`` as Engineer, and that login claims it."""
+    import json
+    import subprocess
+    import sys
 
+    child = """
+import json, sys
+from pathlib import Path
+from rplat.adapters.login.fake import FakeLogin
+from rplat.api.auth import Access
+from rplat.config import Config
+from rplat.platform import Platform
+from rplat.schema import Member
+from rplat.slots import Identity
+home, email = Path(sys.argv[1]), sys.argv[2]
+plat = Platform(Config(home=home))
+login = FakeLogin()
+access = Access(plat.meta, login, cache_s=0)
+owner = next(m for m in plat.meta.find(Member) if (m.login_subject or "").startswith("local:"))
+tok = login._issue(Identity(subject=owner.login_subject, kind="person")).token
+access.add_member(tok, "ws_000000000000000a", email=email, roles=["engineer"])
+got = access._memberships(Identity(subject="user:" + email, kind="person", email=email), fresh=True)
+print(json.dumps({"claimed": "ws_000000000000000a" in got, "pid": __import__("os").getpid()}))
+"""
+    out = subprocess.run([sys.executable, "-c", child, str(home), email], capture_output=True, text=True,
+                         timeout=120, env={k: v for k, v in __import__("os").environ.items() if k != "RPLAT_TOKEN"})
+    assert out.returncode == 0, out.stderr[-2000:]
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def test_another_process_inviting_and_claiming_mid_grant_is_never_raised_to_admin(local, monkeypatch):
+    """Coordinator round 1, probe_console_claim_race: the grant checked, then another process invited and claimed
+    the address, then the grant's add found that other login's member and raised it to Admin, Engineer, Operator.
+    Here the other process runs for real, at the worst moment: after the grant's checks, before its commit."""
+    import os
+
+    import rplat.api.local_web as lw
+
+    real, ran = lw.simulated_stations, []
+
+    def between(meta):  # the grant reads the stations after its checks and before it commits
+        if not ran:
+            ran.append(None)
+            ran[0] = _invite_and_claim_elsewhere(local.home, "chi@example.com")
+        return real(meta)
+
+    monkeypatch.setattr(lw, "simulated_stations", between)
+    c = local.browser()
+    assert local.sign_in(c, "chi@example.com").status_code == 303
+    assert ran and ran[0]["claimed"] and ran[0]["pid"] != os.getpid()
+    assert _roles_by_subject(local.plat, "user:chi@example.com") == {WS: {"engineer"}}
+    assert WS not in _person_roles(local.plat, "chi@example.com")
+    from rplat.schema import Event
+
+    assert local.plat.meta.try_get(Event, lw.grant_record_id("chi@example.com")) is None
+    _says_no_roles(local, c, "chi@example.com", "already a member of the local workspace")
+
+
+def test_a_removed_member_signing_in_again_gets_nothing_back(local):
+    """Coordinator round 1, probe_removed_console_member: an Admin removed the granted member, and signing in again
+    granted Admin, Engineer and Operator back."""
     from rplat.schema import Member
 
-    access = local.app.state.access
-    real_add = access.add_member
-    calls, second = [], {}
+    c = local.browser()
+    assert local.sign_in(c, "chi@example.com").status_code == 303
+    me = next(m for m in local.plat.meta.find(Member)
+              if m.workspace_id == WS and m.login_subject == "console:chi@example.com")
+    owner = next(m for m in local.plat.meta.find(Member) if (m.login_subject or "").startswith("local:"))
+    with local.login.owner_token(owner.login_subject) as tok:
+        local.app.state.access.remove_member(tok, WS, me.id)
+    assert WS not in _person_roles(local.plat, "chi@example.com")
+    c2 = local.browser()
+    assert local.sign_in(c2, "chi@example.com").status_code == 303
+    assert WS not in _person_roles(local.plat, "chi@example.com")
+    _says_no_roles(local, c2, "chi@example.com", "got its first-sign-in roles once already")
 
-    def add(*a, **kw):
-        calls.append(kw["email"])
-        if len(calls) == 1:  # the first is inside its add: start the second now, and see that it waits
-            t = threading.Thread(target=lambda: second.setdefault("r", local.sign_in(local.browser(), "chi@example.com")))
-            t.start()
-            t.join(1.0)
-            second["blocked"] = t.is_alive()
-            second["t"] = t
-        return real_add(*a, **kw)
 
-    monkeypatch.setattr(access, "add_member", add)
+def test_an_invited_address_is_not_auto_granted_it_keeps_what_it_was_invited_to(local):
+    from rplat.schema import Member
+
+    owner = next(m for m in local.plat.meta.find(Member) if (m.login_subject or "").startswith("local:"))
+    with local.login.owner_token(owner.login_subject) as tok:
+        local.app.state.access.add_member(tok, WS, email="chi@example.com", roles=["engineer"])
+    c = local.browser()
+    assert local.sign_in(c, "chi@example.com").status_code == 303
+    assert _person_roles(local.plat, "chi@example.com")[WS][0] == {"engineer"}  # the invite, claimed as usual
+    said = [x for x in local.lines if x.startswith("no roles granted to chi@example.com")]
+    assert said and "already a member of the local workspace" in said[-1]
+
+
+def test_the_grant_is_recorded_once_with_the_member_it_made(local):
+    import rplat.api.local_web as lw
+    from rplat.schema import Event, Member
+
+    assert local.sign_in(local.browser(), "Chi@Example.com").status_code == 303
+    rec = local.plat.meta.get(Event, lw.grant_record_id("chi@example.com"))
+    me = local.plat.meta.get(Member, rec.data["member_id"])
+    assert (me.workspace_id, me.login_subject, rec.type) == (WS, "console:chi@example.com", "console_first_sign_in")
+    assert sorted(rec.data["roles"]) == ["admin", "engineer", "operator"]
     assert local.sign_in(local.browser(), "chi@example.com").status_code == 303
-    second["t"].join(30)
-    assert second["blocked"] and second["r"].status_code == 303
-    assert calls == ["chi@example.com"]
+    assert len([e for e in local.plat.meta.find(Event, type="console_first_sign_in")]) == 1
+    assert not [x for x in local.lines if x.startswith("no roles granted")]  # its own member: nothing to say
+    assert local.login.notes == {}
+
+
+def test_two_first_sign_ins_at_once_add_one_member(local, monkeypatch):
+    """The grant's checks and writes commit at one version of the workspace's log: a second first sign-in that
+    lands in between makes the first one's commit lose, and its rerun finds the member the second made."""
+    import rplat.api.local_web as lw
+    from rplat.schema import Event, Member
+
+    real, nested = lw.simulated_stations, []
+
+    def between(meta):
+        if not nested:  # inside the first grant, after its checks: a second sign-in runs its grant to the end
+            nested.append(None)
+            nested[0] = local.sign_in(local.browser(), "chi@example.com")
+        return real(meta)
+
+    monkeypatch.setattr(lw, "simulated_stations", between)
+    assert local.sign_in(local.browser(), "chi@example.com").status_code == 303
+    assert nested[0].status_code == 303
     assert len([m for m in local.plat.meta.find(Member)
                 if m.workspace_id == WS and m.login_subject == "console:chi@example.com"]) == 1
+    assert len(local.plat.meta.find(Event, type="console_first_sign_in")) == 1
+    assert _person_roles(local.plat, "chi@example.com")[WS][0] == {"admin", "engineer", "operator"}

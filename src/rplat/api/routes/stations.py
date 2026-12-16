@@ -123,7 +123,9 @@ def home_page(request: Request) -> Any:
     from rplat.api import web
 
     me = answer(lambda: workspaces(request))
-    return web.render("home.html", me=me, ws=None, active="home")
+    notice = getattr(request.app.state.login, "notice", None)  # a login may have a word for this person (rplat web)
+    note = notice(getattr(request.state, "identity", None)) if callable(notice) else None
+    return web.render("home.html", me=me, ws=None, active="home", note=note if isinstance(note, str) else None)
 
 
 @router.get("/web/workspaces/{workspace_id}/stations")

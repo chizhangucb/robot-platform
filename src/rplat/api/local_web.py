@@ -11,10 +11,19 @@ The app is ``create_app``'s, unchanged, with two things around it:
   read, so nothing a request says moves where it came from.
 
 **Who you are.** Whoever runs the command owns the home: its local owner (``rplat.api.local_owner``), the Admin of
-``ws_000000000000000a``. On a person's first sign-in here (they are not yet a live member of that workspace), the
-local owner adds their address there through ``Access.add_member``, as any Admin would: Admin, Engineer and
-Operator, with the workspace's simulated stations (``simulated_stations``) on the Admin and Operator roles. Nothing
-is granted in any other workspace. A later sign-in grants nothing again, so an Admin's later changes stay.
+``ws_000000000000000a``. An address's first console sign-in here has the local owner make a new member for it in
+that workspace: Admin, Engineer and Operator, with the workspace's simulated stations (``simulated_stations``) on
+the Admin and Operator roles. Nothing is granted in any other workspace. That grant (``grant_once``) happens at
+most once per home and address, ever, and only to the member it creates:
+
+- It is one change through the workspace's membership log (``rplat.api.membership_log``), whose commit is a
+  compare-and-set on the workspace record in the store. Its checks and its writes land at one version or not at
+  all, against every other change of membership from any process (an invite, a claim, a removal).
+- It is refused when the address already has any member there (invited, claimed by any login, or this one), has
+  ever been bound there (a ``member_bound`` event), or was granted before (its ``console_first_sign_in`` record,
+  at an id derived from the address). So after a removal or a role change a later sign-in grants nothing.
+- A refused grant still signs the person in, with whatever they already hold (often nothing there), and says why
+  in the terminal and on the workspaces page. Any other failure refuses the sign-in.
 
 Refused by name, before anything is served: a home that does not exist, or one that is not a plain local home
 (``local_owner.plain_local_home``: no sync, its own sqlite store, a config that describes it). The grant gives Admin,
@@ -128,36 +137,97 @@ def simulated_stations(meta: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
-def first_sign_in(access: Any, login: Any, owner_subject: str, meta: Any) -> Callable[[Any], None]:
-    """The console login's ``on_sign_in``: a person who is not yet a live member of the local workspace is added
-    there by the local owner (Admin, Engineer, Operator on its simulated stations). Raises on any failure, which
-    refuses the sign-in.
+GRANT_EVENT = "console_first_sign_in"  # meta event: the one grant an address ever gets from rplat web
 
-    An address that another sign-in already claimed there (a member bound to another login subject, found the way
-    ``Access.add_member`` finds a person) is refused by name: adding it would grant that other login, not this one."""
-    import threading
 
-    from rplat.api.auth import NotFound
-    from rplat.store.scope import scoped
+class GrantRefused(PermissionError):
+    """The first-sign-in grant does not apply; the message says why. ``quiet``: this login already holds the
+    member that grant made, so there is nothing to tell."""
 
-    once = threading.Lock()  # the check and the add are one step: two first sign-ins at once add one member
+    def __init__(self, message: str, quiet: bool = False):
+        super().__init__(message)
+        self.quiet = quiet
+
+
+def grant_record_id(email: str) -> str:
+    from rplat.api.auth import _email_key
+    from rplat.schema.ids import derived_id
+
+    return derived_id("ev", GRANT_EVENT, LOCAL_WORKSPACE_ID, _email_key(email))
+
+
+def grant_once(access: Any, owner_token: str, email: str, meta: Any) -> str:
+    """Make the member ``console:<email>`` in the local workspace with Admin, Engineer and Operator, as the local
+    owner (``owner_token``), and record that it was granted; the new member's id. One change through the
+    workspace's membership log: the checks below are read at the version it commits at, and it commits only if no
+    other change took that version (else it runs again on what that change left). ``GrantRefused`` when the address
+    already has a member there, was ever bound there, or was granted before."""
+    from rplat.api.auth import ADMIN, STATION_ROLES, _email_key
+    from rplat.adapters.login._console import SUBJECT_PREFIX
+    from rplat.schema import Event, Member, Role
+
+    subject, key, gid = f"{SUBJECT_PREFIX}{email}", _email_key(email), grant_record_id(email)
+    roles = FIRST_SIGN_IN_ROLES
+
+    def run(plan: Any, store: Any) -> Callable[[int], Any]:
+        p = access._admin(owner_token, LOCAL_WORKSPACE_ID, "member:write")
+        if ADMIN not in p.roles:
+            raise GrantRefused("the local owner is not an Admin of the local workspace")
+        done = store.try_get(Event, gid)
+        if done is not None:
+            mine = store.try_get(Member, done.data.get("member_id")) if isinstance(done.data.get("member_id"), str) else None
+            raise GrantRefused(f"{email} got its first-sign-in roles once already; rplat web grants an address once, "
+                               "ever, so an Admin's later changes (a removal, a role taken away) stay",
+                               quiet=mine is not None and mine.login_subject == subject)
+        same = access._person(store, {subject, key}, "person")
+        if same:
+            raise GrantRefused(f"{email} is already a member of the local workspace ({same[0].login_subject}): "
+                               "invited or signed in another way, so rplat web grants it nothing; an Admin there "
+                               "decides its roles")
+        bound = [e for e in store.find(Event, type="member_bound")
+                 if e.data.get("subject") == subject or _email_key(str(e.data.get("email") or "")) == key]
+        if bound:
+            raise GrantRefused(f"{email} was a member of the local workspace before (bound to "
+                               f"{bound[0].data.get('subject')}), so rplat web grants it nothing; an Admin there "
+                               "decides its roles")
+        stations = simulated_stations(meta)
+        m = plan.create(Member(workspace_id=LOCAL_WORKSPACE_ID, kind="person", display_name=email,
+                               login_subject=subject))
+        for role in roles:
+            plan.create(Role(workspace_id=LOCAL_WORKSPACE_ID, member_id=m.id, name=role,
+                             station_ids=stations if role in STATION_ROLES else (), granted_by=p.member_id))
+        plan.create(Event(id=gid, workspace_id=LOCAL_WORKSPACE_ID, type=GRANT_EVENT,
+                          data={"member_id": m.id, "email": email, "subject": subject, "roles": list(roles),
+                                "station_ids": list(stations), "by": p.member_id}))
+        plan.event("member_bound", member_id=m.id, email=email, subject=subject)
+        plan.event("member_added", by=p.member_id, member_id=m.id, roles=list(roles), station_ids=list(stations),
+                   via="rplat web first sign-in")
+        return lambda v: m.id
+
+    try:
+        return access._change(LOCAL_WORKSPACE_ID, GRANT_EVENT, run)
+    finally:
+        access.invalidate()
+
+
+def first_sign_in(access: Any, login: Any, owner_subject: str, meta: Any,
+                  say: Callable[[str], None]) -> Callable[[Any], None]:
+    """The console login's ``on_sign_in``: ``grant_once`` for the signed-in address. A refused grant signs the
+    person in anyway and says why, in the terminal (``say``) and on the workspaces page (``login.notes``). Any other
+    failure raises, which refuses the sign-in."""
 
     def grant(session: Any) -> None:
-        with once:
-            try:
-                access.authorize(session.token, LOCAL_WORKSPACE_ID, "workspace:read", fresh=True)
-                return  # a member already: a first sign-in grants, a later one leaves their roles as they are
-            except NotFound:
-                pass
-            email = session.identity.email
-            other = access._find_person(scoped(meta, LOCAL_WORKSPACE_ID), email)  # the person add_member would grant
-            if other:
-                raise PermissionError(f"{email} is already a member of the local workspace through another sign-in "
-                                      f"({other[0].login_subject}); rplat web will not grant that sign-in from here. "
-                                      "Sign in with another address")
+        email, subject = session.identity.email, session.identity.subject
+        try:
             with login.owner_token(owner_subject) as tok:
-                access.add_member(tok, LOCAL_WORKSPACE_ID, email=email, roles=FIRST_SIGN_IN_ROLES,
-                                  station_ids=simulated_stations(meta))
+                grant_once(access, tok, email, meta)
+        except GrantRefused as e:
+            if not e.quiet:
+                login.notes[subject] = f"rplat web granted this address no roles in the local workspace: {e}."
+                say(f"no roles granted to {email} in the local workspace: {e}")
+            return
+        login.notes.pop(subject, None)
+        say(f"{email} signed in for the first time: Admin, Engineer and Operator of the local workspace")
     return grant
 
 
@@ -196,7 +266,7 @@ def build_app(home: Path | None = None, *, host: str = "127.0.0.1", port: int = 
         owner = platform.meta.get(Member, ensure_local_owner(platform.meta))
     login = ConsoleLogin(say=say)
     app = create_app(platform, login)
-    login.on_sign_in = first_sign_in(app.state.access, login, owner.login_subject, platform.meta)
+    login.on_sign_in = first_sign_in(app.state.access, login, owner.login_subject, platform.meta, say)
     app.add_middleware(LocalOnly, hosts=allowed_hosts(host, port))
     app.state.local_web = {"home": str(home), "url": f"{url_of(host, port)}/web", "host": host, "port": port}
     return app

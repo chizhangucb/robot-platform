@@ -5,6 +5,7 @@
   <h1>Your workspaces</h1>
   <p class="muted">Signed in as {{ me.email or me.subject }}</p>
 </div></div>
+{% if note %}<div class="note">{{ note }}</div>{% endif %}
 <div class="card">
   {% if me.workspaces %}
   <div class="table"><table>
