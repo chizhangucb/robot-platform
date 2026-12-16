@@ -28,7 +28,8 @@ caller's token, never an identity or principal object, so nothing a caller build
 - An agent is a member of kind ``agent`` whose key the login slot issues for subject ``agent:<member id>``. It has
   its roles' reach and nothing more, and it can never get a start token (ADR 0005: a person gives the start).
 - Removing a member clears its ``login_subject`` (the record stays for lineage), takes out any other membership
-  of the same person in that workspace, and revokes an agent's key.
+  of the same person in that workspace, and revokes an agent's key. Events stay, so an address added by email
+  is still on its ``member_added`` event after the member is removed, claimed or not.
 - Not a member, or a workspace that does not exist: ``NotFound``, the same words either way. A member without
   the permission: ``Forbidden``.
 
@@ -608,7 +609,7 @@ class Access:
             for role, st in grants:
                 self._merge_role(store, same, role, st, p.member_id, plan)
             plan.event("member_added", by=p.member_id, member_id=same[0].id, roles=list(names),
-                       station_ids=list(stations))
+                       station_ids=list(stations), email=email.strip().lower())
             return lambda v: self._describe_person(store, same[0].id)
 
         return self._change(workspace_id, "add_member", run)

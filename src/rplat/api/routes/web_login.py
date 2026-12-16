@@ -58,6 +58,12 @@ def _login(request: Request) -> Any:
     return getattr(request.app.state, "login", None)
 
 
+def _in_terminal(request: Request) -> bool:
+    """Whether this server's login prints the sign-in code in its terminal instead of mailing it (``rplat web``'s
+    console login), so the pages say where to look."""
+    return getattr(_login(request), "CODE_IN_TERMINAL", False) is True
+
+
 def _unavailable(e: LoginUnavailable, email: str = "") -> Any:
     """The sign-in page when the login service cannot be asked: what happened, in plain words, and a 503."""
     log.warning("sign-in: the login service cannot be asked: %s", e)
@@ -103,7 +109,7 @@ def _refused(request: Request) -> Any | None:
 
 @router.get("/web/login")
 def login_page(request: Request) -> Any:
-    return _page("login.html", error=None, email="")
+    return _page("login.html", error=None, email="", in_terminal=_in_terminal(request))
 
 
 @router.post("/web/login")
@@ -118,10 +124,10 @@ def start_sign_in(request: Request, email: str = Form("")) -> Any:
     try:
         challenge = _login(request).start_email_link(email)
     except (ValueError, AuthError) as e:
-        return _page("login.html", 422, error=str(e), email=email)
+        return _page("login.html", 422, error=str(e), email=email, in_terminal=_in_terminal(request))
     except LoginUnavailable as e:
         return _unavailable(e, email)
-    return _page("code.html", email=email, challenge=challenge, error=None)
+    return _page("code.html", email=email, challenge=challenge, error=None, in_terminal=_in_terminal(request))
 
 
 @router.post("/web/login/code")
@@ -139,7 +145,8 @@ def finish_sign_in(request: Request, challenge: str = Form(""), code: str = Form
         session = _login(request).complete_email_link(challenge, code.strip())
         request.app.state.access.me(session.token)  # a first sign-in makes their own workspace (ADR 0004)
     except AuthError as e:
-        return _page("login.html", 401, error=f"That code did not work ({e}). Ask for a new one.", email=email)
+        return _page("login.html", 401, error=f"That code did not work ({e}). Ask for a new one.", email=email,
+                     in_terminal=_in_terminal(request))
     except LoginUnavailable as e:
         return _unavailable(e, email)
     return _keep(request, web.redirect(web.PREFIX), session.token,
