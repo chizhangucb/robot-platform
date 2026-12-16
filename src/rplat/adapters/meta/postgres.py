@@ -32,6 +32,26 @@ def check_session_url(url: str) -> None:
                          "use the direct connection or the session pooler (port 5432)")
 
 
+def password_args(url: str) -> dict[str, str]:
+    """The password from ``RPLAT_PG_PASSWORD_FILE`` (or ``RPLAT_PG_PASSWORD``) as a connect argument, for a URL
+    that holds none (the on-prem stack keeps it out of the environment: ``deploy/compose.yaml``). Empty when
+    neither is set. A URL that already has a password and a second one from the environment is refused."""
+    from urllib.parse import urlsplit
+
+    from rplat.secretfile import env_secret
+
+    password = env_secret("RPLAT_PG_PASSWORD")
+    if password is None:
+        return {}
+    try:
+        in_url = urlsplit(url).password is not None
+    except ValueError:
+        in_url = False  # a malformed url fails properly when it is opened
+    if in_url:
+        raise ValueError("RPLAT_PG_URL holds a password and RPLAT_PG_PASSWORD(_FILE) gives another; give only one")
+    return {"password": password}
+
+
 def sqlalchemy_url(url: str) -> str:
     for scheme in ("postgres://", "postgresql://"):
         if url.startswith(scheme):
@@ -96,9 +116,9 @@ class PostgresStore(SQLBackedStore):
         if schema is not None and not _SCHEMA.match(schema):
             raise ValueError(f"bad schema name {schema!r}")
         self.schema = schema
-        args = {"options": f"-csearch_path={schema}"} if schema else None
+        args = {**password_args(self.url), **({"options": f"-csearch_path={schema}"} if schema else {})}
         rls_on_create()
-        self._open(sqlalchemy_url(self.url), args)
+        self._open(sqlalchemy_url(self.url), args or None)
         refuse_open_tables(self.engine)
 
     def reopen(self) -> "PostgresStore":
@@ -113,7 +133,7 @@ class PostgresStore(SQLBackedStore):
         url = os.environ["RPLAT_PG_URL"]
         check_session_url(url)
         schema = f"rplat_conformance_{secrets.token_hex(4)}"
-        admin = create_engine(sqlalchemy_url(url), future=True)
+        admin = create_engine(sqlalchemy_url(url), future=True, connect_args=password_args(url))
         try:
             with admin.begin() as c:
                 c.execute(text(f'CREATE SCHEMA "{schema}"'))

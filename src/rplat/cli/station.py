@@ -81,10 +81,11 @@ def register(app: typer.Typer) -> None:
                as_json: bool = JsonOption) -> None:
         """Record the station as it should be: its devices by serial, one reference image per camera role, the
         calibration file, and a snapshot. A simulated station always enrolls with its nominal wiring."""
+        from rplat.data.index import Index
         from rplat.station import snapshot as snap
 
         c = _Ctx(target, config, workspace)
-        with c.live(nominal=True) as live:
+        with c.live(nominal=True) as live, Index(c.platform.home / "index").locked():  # as a run's first-use enrol
             try:
                 done = snap.enroll(c.platform.meta, c.platform.blob, c.station, live.found(), live.sensors, c.files,
                                    c.device, c.wiring.control_hz, replace=replace,

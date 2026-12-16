@@ -11,6 +11,7 @@ A13 adds login and roles. Roles are not a frozen surface (ADR 0010, "Not frozen 
 | `data:read`, `train:run`, `compare:run`, `sim:run` | no | yes | no |
 | `member:read` | no | yes | yes |
 | `member:write`, `station:assign`, `agent:write` (changing access) | no | no | yes |
+| `rights:decide` (an episode's licence and which exports it allows, ADR 0016) | no | no | yes |
 
 Roles add up: a member holds the union of its roles. Not a member is the same 404 as no such workspace; a member without the permission is 403.
 
@@ -79,6 +80,16 @@ Requests read membership and logins through short caches (5 s and 30 s). Every c
   - every membership, role, station and agent change: `add_member`, `grant_role`, `assign_stations`, `remove_member` and `add_agent` check the caller with `_admin`;
   - issuing an agent key: `add_agent` checks the new member is still live after the key exists;
   - issuing a start token: `issue_start_token` checks before and after.
+
+## R3: the rights permission (CHI-987)
+
+Up to R3 only a member holding the Admin role by name could decide a licence (`RIGHTS_ROLES` in `rplat.data.index`), and the check read members and roles through `Access`'s private helpers. Now:
+
+- **`rights:decide` is a permission like any other.** `ROLE_PERMISSIONS` gives it to Admin, and only Admin, so who may decide is unchanged. Deciding a licence (`Index.add_label(..., "license", ...)`, `rplat data license`) and granting or withdrawing an export (`Index.decide_export`, `rplat data allow-export`) check the permission, not the role name: a role table that gives it to another role lets that role decide, with no other code change. The refusal names the member, the roles it holds and the roles that grant the permission.
+- **A person's only.** An agent member is refused whatever its roles grant (ADR 0016), as before.
+- **Always fresh.** `rights:decide` is in `ALWAYS_FRESH`: a route that checks it with `authorize` reads the login and the membership past every cache, as for changes of access and starts. No route checks it today.
+- **The public member check.** `Access.member_access(workspace_id, member_id)` returns the `Principal` a login of that member would get (its whole person's roles, an agent never holding `ACCESS_WRITES`), read past every cache at one settled version of the workspace's membership. `Access.check_member(workspace_id, member_id, permission)` adds the permission check, with `authorize`'s words. `WorkspaceNotFound` (a `NotFound`) when the workspace has no record, `NotFound` when the member is not live there. It is for checks of a named member who is not the caller (a licence decision records who made it); a caller's own request still goes through `authorize`. The rights check uses it and no private helper.
+- **Open (Chi):** whether any role other than Admin should hold `rights:decide` (for example a data steward, or Engineer). Unchanged here; giving it to a role changes what that role means and needs this table amended.
 
 ## Considered Options
 

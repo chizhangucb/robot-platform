@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 from b08_helpers import run_all, upgrade
-from test_b10 import _gen, rig  # noqa: F401  fixture for this module
+from test_b10 import _gen, grant, rig  # noqa: F401  fixture for this module
 from test_b10_round2 import _sealed
 
 from rplat import assets
@@ -82,7 +82,7 @@ def test_a_generated_failure_replays_from_the_start_it_ran(rig, monkeypatch):  #
     assert list(ep.initial_condition.objects["tray"]) == pytest.approx([0.3, 0.3, 0.1])
     recorded = actions_of(ep, result.path, sha256_file(result.path))
     replay = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
-                       times_ns=recorded.times_ns, station_id=rig.station.id)
+                       times_ns=recorded.times_ns, station_id=rig.station.id, states=recorded.states)
     assert len(seen) == 2  # the generation's reset and the replay's: no seed drawn again anywhere
     assert seen[0][0] == pytest.approx(seen[1][0]) and seen[0][1] == pytest.approx(seen[1][1])
     assert replay.applied_start["objects"]["tray"] == pytest.approx([0.3, 0.3, 0.1])
@@ -94,13 +94,15 @@ def test_a_seed_only_episode_is_drawn_on_the_scene_it_recorded():
     scene, state = _l3(geometry__tray__pos_m=[0.3, 0.3, 0.1], geometry__ball__radius_m=0.03)
     ic = InitialCondition(seed=3, tags=(f"scene:{scene.digest()}",))
     ep = SimpleNamespace(id="ep_seed_scene", outcome="failure", station_id="sta_sim", initial_condition=ic)
-    result = reproduce(scene, state, ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim")
+    result = reproduce(scene, state, ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim",
+                       states=[HOME, HOME])
     assert result.start["objects"]["tray"] == pytest.approx([0.3, 0.3, 0.1])
     assert result.start["objects"]["ball"][2] == pytest.approx(0.03)
     assert result.applied_start["objects"]["tray"] == pytest.approx([0.3, 0.3, 0.1])
     other, other_state = _l3(geometry__tray__pos_m=[0.25, 0.25, 0.0])
     with pytest.raises(ReproduceRefused, match="recorded on scene"):
-        reproduce(other, other_state, ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim")
+        reproduce(other, other_state, ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim",
+                  states=[HOME, HOME])
 
 
 @pytest.mark.parametrize("pins,match", [
@@ -116,9 +118,9 @@ def test_a_seed_only_station_episode_needs_the_asset_pin_it_ran_on(pins, match):
                          initial_condition=InitialCondition(seed=3))
     with pytest.raises(ReproduceRefused, match=match):
         reproduce(scene, state, ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim",
-                  asset_pins=pins)
+                  asset_pins=pins, states=[HOME, HOME])
     result = reproduce(scene, state, ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim",
-                       asset_pins=assets.pins())
+                       asset_pins=assets.pins(), states=[HOME, HOME])
     asset_tray = [float(x) for x in sg.asset_scene().values["geometry.tray.pos_m"].value]
     assert result.start["objects"]["tray"] == pytest.approx(asset_tray)  # where it ran, not the twin's tray
     assert result.applied_start["objects"]["tray"] == pytest.approx(asset_tray)
@@ -161,7 +163,7 @@ def test_reproduced_needs_the_applied_start_to_equal_the_recorded_one(rig, monke
     monkeypatch.setattr(sg, "start_of", moved)
     with pytest.raises(ReproduceRefused, match="did not start where the episode did: tray"):
         reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
-                  times_ns=recorded.times_ns, station_id=rig.station.id)
+                  times_ns=recorded.times_ns, station_id=rig.station.id, states=recorded.states)
 
 
 # ---------------------------------------------------------------- 2. provenance is what executed
@@ -673,7 +675,7 @@ def test_a_generated_episode_never_reads_as_captured_downstream(rig, tmp_path): 
     capture = Rights().provenance
     done = _gen(rig, count=2)
     for eid in done.episode_ids:
-        rig.ds.index.add_label(eid, "allowed_export", "rlds")
+        grant(rig, eid, "rlds")
     rig.ds.refresh()
     revised = revise(rig.ds, RevisionRecipe.from_dict({
         "name": "generated only", "task": rig.task, "sessions": [done.session_id],
@@ -716,7 +718,7 @@ def test_the_replay_digest_names_the_tray_the_episode_put_there():
     ep = SimpleNamespace(id="ep_tray", outcome="failure", station_id="sta_sim",
                          initial_condition=InitialCondition(seed=3))
     result = reproduce(scene, state, ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim",
-                       asset_pins=assets.pins())
+                       asset_pins=assets.pins(), states=[HOME, HOME])
     asset_tray = [float(x) for x in sg.asset_scene().values["geometry.tray.pos_m"].value]
     assert result.applied_start["objects"]["tray"] == pytest.approx(asset_tray)
     assert result.twin_scene_digest == scene.digest()
@@ -726,7 +728,7 @@ def test_the_replay_digest_names_the_tray_the_episode_put_there():
     assert "with the episode's tray" in result.text() and "applied ball" in result.text()
     same = _l3()[0]  # a twin whose tray is the asset's: what ran is the twin itself
     result = reproduce(same, _l3()[1], ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim",
-                       asset_pins=assets.pins())
+                       asset_pins=assets.pins(), states=[HOME, HOME])
     assert result.scene_digest == result.twin_scene_digest == same.digest()
 
 
@@ -749,7 +751,8 @@ def test_a_start_the_loaded_scene_cannot_hold_is_refused_before_motion(ball, mat
 
     monkeypatch.setattr(sg, "_open", opened)
     with pytest.raises(ReproduceRefused, match=f"not physically valid for the loaded scene: {match}"):
-        reproduce(scene, state, ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim")
+        reproduce(scene, state, ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim",
+                  states=[HOME, HOME])
     assert commands == []
 
 

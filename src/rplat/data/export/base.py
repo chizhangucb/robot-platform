@@ -97,7 +97,7 @@ from typing import Any
 import numpy as np
 
 from rplat.data.loader import TrainingView, stated_hz, training_view
-from rplat.data.index import export_withdrawal_problem
+from rplat.data.index import export_row_problem, export_withdrawal_problem
 from rplat.data import rights
 from rplat.data.revision import (
     Datasets,
@@ -165,23 +165,6 @@ class RetractionFailed(ExportRefused):
 # ---------------------------------------------------------------- the allowed-exports decision
 
 
-def _versions(ds: Datasets, episode_id: str) -> list[tuple[str, Episode]]:
-    """Every stored version of an episode as the stores hold it now, nothing cached: ``(store, record)`` from the
-    index (with its labels) and from the meta store."""
-    found: list[tuple[str, Episode]] = []
-    if ds.index is not None:
-        try:
-            found.append(("index", ds.index.episode(episode_id)))
-        except KeyError:
-            pass
-    got = ds.meta.try_get(Episode, episode_id)
-    if got is not None:
-        found.append(("meta", got))
-    if not found:
-        raise KeyError(f"no episode {episode_id} in the index or the meta store")
-    return found
-
-
 def _rights_of(e: Episode) -> dict[str, Any]:
     r = e.rights
     return {"license": r.license, "restrictions": sorted(r.restrictions), "allowed_exports": sorted(e.allowed_exports),
@@ -233,14 +216,14 @@ def _export_decision(ds: Datasets, episode_id: str, fmt: str, read: rights.Right
         seen.add(cur)
         # the captured episode is named by ``who`` already: say "its source" only for one in between
         where = "" if cur == episode_id or cur == root else f" (its source {cur})"
-        withdrawn = export_withdrawal_problem(ds.index, ds.meta, cur, fmt) if reason is None else None
+        withdrawn = export_withdrawal_problem(ds.index, ds.meta, cur, fmt, read) if reason is None else None
         if withdrawn:
             # read from the label rows and the meta store's records alone: a withdrawal holds when the index lost the
             # episode's own row, and whatever index the export was pointed at
             who = who or _who(ds, episode_id)
             reason = f"{who}{where}: {withdrawn}"
         try:
-            versions = _versions(ds, cur)
+            versions = read.versions(cur)  # this decision's one read of the index (CHI-1031)
         except KeyError as e:
             return {"episode_id": episode_id, "format": fmt, "allowed": False, "reason": reason or str(e.args[0]),
                     "chain": chain}
@@ -258,12 +241,14 @@ def _export_decision(ds: Datasets, episode_id: str, fmt: str, read: rights.Right
                 who = who or _who(ds, episode_id)
                 how = ("a workspace admin allows one with rplat data allow-export" if store == "index" else
                        "this copy keeps what was allowed when the latest rplat data revise that holds the episode "
-                       "ran: allow it with rplat data allow-export, then run rplat data revise again")
+                       f"ran: allow it with rplat data allow-export, then {rights.revise_step(read, e)}")
                 reason = (f"{who}{where} does not allow a {fmt} export in the {store} "
                           f"(allowed exports: {sorted(e.allowed_exports) or 'none'}; {how})")
             if reason is None and own:
                 who = who or _who(ds, episode_id)
                 reason = f"{who}{where}: {own} in the {store}"
+        if reason is None and (loose := export_row_problem(ds.index, ds.meta, cur, fmt, read)):
+            reason = f"{who or _who(ds, episode_id)}{where}: {loose}"  # a grant row with no record (R2 round 1)
         todo += sorted({e.derived_from for _, e in versions if e.derived_from is not None})
     return {"episode_id": episode_id, "format": fmt, "allowed": reason is None, "reason": reason, "chain": chain}
 

@@ -2,12 +2,11 @@
 confirms nothing (J2), and every file a record names is resolved at sync and at verify (J3). Each test fails on
 98b393e unless it says it is a guard."""
 import json
-import os
 import sqlite3
 from pathlib import Path
 
 import pytest
-from sync_kit import SERVER, Rig, sha
+from sync_kit import SERVER, Rig, lose_station_copies, sha
 from test_sync_round1 import FAR, blob_session, content_key, row, synced, verdict
 
 from rplat.data import retention
@@ -127,8 +126,7 @@ def test_a_damaged_server_copy_whose_bytes_the_station_no_longer_has_is_named_on
     assert rig.syncer.drain(0).exit_code == 0
     key = f"sessions/{r.session_id}.mcap"
     truncate_on_server(rig, key)
-    os.chmod(r.path, 0o644)
-    os.unlink(r.path)
+    lose_station_copies(rig, r.path, key)
     rep = rig.syncer.drain(0)
     assert rep.exit_code == 3 and not rep.repaired, rep.to_dict()
     got = row(rig, f"blob:{key}")

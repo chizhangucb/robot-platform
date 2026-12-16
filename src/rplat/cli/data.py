@@ -192,8 +192,9 @@ def register(app: typer.Typer) -> None:
         or unknown licence, no_export or no_export:FORMAT) on any copy it reads, the meta store's copy included:
         when that copy is older than a licence decision, run `rplat data revise` again first. All or nothing. A revision reads the meta store's one
         copy of each episode, written by the latest `rplat data revise` that holds it: a revision whose copy was
-        written before a grant exports once `rplat data revise` runs again with those episodes (the command names
-        such revisions). A withdrawal refuses the next export of every revision. Exit 1 when refused (the reason
+        written before a grant exports once `rplat data revise` runs again with those episodes, or, for a derived
+        copy (trim_idle, a split piece), once that revision's own recipe runs again (the command names such
+        revisions). A withdrawal refuses the next export of every revision. Exit 1 when refused (the reason
         is named), 2 on a bad input."""
         from rplat.data.export import FORMATS
         from rplat.data.index import RightsRefused
@@ -219,14 +220,21 @@ def register(app: typer.Typer) -> None:
         rec = meta.try_get(Member, by)
         local = rec is not None and (rec.login_subject or "").startswith(LOCAL_SUBJECT_PREFIX)
         action = "withdrawn" if withdraw else "allowed"
-        stale, revs = ([], []) if withdraw else _held_without(meta, {e.workspace_id for e in eps}, done, fmt)
+        stale, revs, derived = ([], [], []) if withdraw else _held_without(meta, {e.workspace_id for e in eps},
+                                                                           done, fmt)
+        own = [r for r in revs if r not in derived]
         emit({"format": fmt, "action": action, "member_id": by, "local_owner": local, "episodes": done,
-              "revise_again": stale, "revisions": revs}, wants_json(ctx, as_json),
+              "revise_again": stale, "revisions": revs, "rerun_recipe_of": derived}, wants_json(ctx, as_json),
              f"{fmt} export {action} for {len(done)} episode(s) by {by}" + (" (the local owner)" if local else "")
              + (f"\n{len(stale)} episode(s) are in revision(s) {', '.join(revs)} through a meta store copy written "
-                f"before this grant, without {fmt}: exporting those stays refused until `rplat data revise` runs "
-                "again with these episodes. Revisions share one copy per episode, so once it is rewritten the "
-                "older revisions export too" if stale else ""))
+                f"before this grant, without {fmt}: exporting those stays refused until that copy is written again"
+                if stale else "")
+             + (f"\nRevision(s) {', '.join(own)} hold the episode's own copy: `rplat data revise` again with these "
+                "episodes rewrites it, and since revisions share one copy per episode the older revisions export too"
+                if own else "")
+             + (f"\nRevision(s) {', '.join(derived)} hold a derived copy (trim_idle, a split piece): only the revise "
+                "that derives it writes it again, so run `rplat data revise` again with each one's own recipe; a "
+                "revise of the episodes alone leaves it as it is" if derived else ""))
 
     _register_datasets(grp)
     app.add_typer(grp, name="data")
@@ -236,16 +244,19 @@ class _Refused(Exception):
     pass
 
 
-def _held_without(meta, workspaces, granted, fmt) -> tuple[list[str], list[str]]:
-    """``(episodes, revisions)``: the granted episodes some revision holds through a meta store copy (the episode's
-    own or one derived from it) that does not list ``fmt``, and those revisions. The meta store keeps one copy per
-    episode, written by the latest revise that holds it; a copy no revision holds (a capture's) is no revision."""
+def _held_without(meta, workspaces, granted, fmt) -> tuple[list[str], list[str], list[str]]:
+    """``(episodes, revisions, revisions through a derived copy)``: the granted episodes some revision holds through
+    a meta store copy (the episode's own or one derived from it) that does not list ``fmt``, those revisions, and the
+    ones among them where the copy without ``fmt`` is a derived one. The meta store keeps one copy per episode,
+    written by the latest revise that holds it; a copy no revision holds (a capture's) is no revision. A derived
+    copy is written only by the revise that derives it, so a revise of the captured episode alone does not reach
+    it (CHI-1031): those revisions need their own recipe run again."""
     from rplat.schema import DatasetRevision, Episode
 
-    want, eps, revs = set(granted), set(), []
+    want, eps, revs, derived = set(granted), set(), [], []
     for ws in sorted(workspaces):
         for rev in sorted(meta.find(DatasetRevision, workspace_id=ws), key=lambda r: r.id):
-            hit = False
+            hit = via_derived = False
             for eid in rev.episode_ids:
                 chain, cur, seen = [], eid, set()
                 while cur is not None and cur not in seen:  # down the copies to the captured episode
@@ -259,9 +270,13 @@ def _held_without(meta, workspaces, granted, fmt) -> tuple[list[str], list[str]]
                 if mine and any(fmt not in c.allowed_exports for c in chain):
                     eps |= mine
                     hit = True
+                    via_derived = via_derived or any(fmt not in c.allowed_exports for c in chain
+                                                     if c.derived_from is not None)
             if hit:
                 revs.append(rev.id)
-    return [i for i in granted if i in eps], revs
+            if via_derived:
+                derived.append(rev.id)
+    return [i for i in granted if i in eps], revs, derived
 
 
 def _check_decider(meta, eps, member) -> None:
@@ -286,13 +301,22 @@ def _decision_target(targets: list[str], index: Path | None):
     """``(index, meta, episodes, member id or None)`` for ``rplat data license`` and ``allow-export``. The member is the signed-in one's in
     the episodes' workspace; None with no login state at all, so ``add_label`` lets the system pick the local owner
     (or refuses). Login state that cannot be used is refused, never read as signed out."""
-    from rplat.api.local_owner import SIGNED_IN, login_state, upgrade_older_licence_rows
-    from rplat.data.index import Index
+    from rplat.api.local_owner import SIGNED_IN, home_problem, login_state, upgrade_older_licence_rows
+    from rplat.config import Config
+    from rplat.data.index import Index, IndexCorrupt
     from rplat.platform import Platform
 
-    platform = Platform()
+    cfg = Config.load()
+    why = home_problem(cfg.home, index)  # before any store is opened: named, never a sqlite traceback (CHI-1011)
+    if why:
+        raise _Refused(f"home {cfg.home} cannot be used: {why}; fix its permissions, nothing was recorded")
+    platform = Platform(cfg)
     idx = Index(index or platform.home / "index")
-    upgrade_older_licence_rows(idx, platform.meta)
+    try:
+        upgrade_older_licence_rows(idx, platform.meta)
+        idx.episodes()  # an index this build cannot read (another format, CHI-993) is refused here, by name
+    except IndexCorrupt as e:
+        raise _Refused(f"{e}; nothing was recorded") from None
     eps = []
     for target in dict.fromkeys(targets):  # every target is found before anything is recorded
         if target.startswith("ses_"):
@@ -339,8 +363,8 @@ def _signed_in_member(spaces: list[str], how: str, meta) -> str:
     except AuthError:
         raise _Refused("your sign-in is not valid any more: run `rplat login`") from None
     except (NotFound, Forbidden):
-        raise _Refused(f"you are not a member of workspace {spaces[0]}: only its Admin decides a licence "
-                       "there") from None
+        raise _Refused(f"you are not a member of workspace {spaces[0]}: only a member there holding rights:decide "
+                       "(an Admin) decides a licence there") from None
 
 
 # ---------------------------------------------------------------- dataset revisions (A03)
@@ -381,7 +405,7 @@ def _register_datasets(grp: typer.Typer) -> None:
         try:
             rc = RevisionRecipe.load(recipe)
         except (ValueError, OSError) as e:
-            typer.echo(f"recipe {recipe}: {e}", err=True)
+            typer.echo(str(e), err=True)
             raise typer.Exit(2) from None
         ds = _datasets(index, raw_dir)
         try:

@@ -92,7 +92,7 @@ import numpy as np
 
 from rplat.safety import StopLatched
 from rplat.station.blend import Blend, step_cap, tick_cap, toward
-from rplat.station.collect import TeleopRefused, reading_time_ns, teleop_joints
+from rplat.station.collect import TeleopRefused, reading_time_ns, reading_values, teleop_joints
 from rplat.station.executor import LoadRefused, Pick, PolicyError
 from rplat.station.loop import ControlLoop
 
@@ -500,12 +500,7 @@ class Takeover:
         n = len(self._idx)
         if not isinstance(vals, (tuple, list)) or len(vals) != n:
             raise TeleopRefused("wrong_shape", f"leader reading is not {n} values: {vals!r}")
-        try:
-            v = np.asarray([float(x) for x in vals], dtype=float)
-        except (TypeError, ValueError):
-            raise TeleopRefused("not_finite", f"leader reading is not numbers: {list(vals)}") from None
-        if not np.isfinite(v).all():
-            raise TeleopRefused("not_finite", f"leader reading is not {n} finite values: {list(vals)}")
+        v = reading_values(vals)  # finite real numbers only: a bool or a string is refused
         engaged = getattr(r, "engaged", None)
         if not isinstance(engaged, (bool, np.bool_)):
             raise TeleopRefused("wrong_shape", f"engaged is {engaged!r}, not a bool")
@@ -817,6 +812,7 @@ def run_takeover_session(platform: Any, wiring: Any, *, workspace_id: str, opera
     from rplat.data.index import Index
     from rplat.data.session import SessionMeta, SessionWriter
     from rplat.safety import SafetyError, System0
+    from rplat.safety.system0 import grant_sim_slack
     from rplat.schema import Event, InitialCondition, new_id
     from rplat.station import calibration as cal
     from rplat.station import health
@@ -863,12 +859,8 @@ def run_takeover_session(platform: Any, wiring: Any, *, workspace_id: str, opera
     folder = platform.workdir("stations", wiring.station)
     files = cal.CalibrationFile(folder / "calibration", station.id, workspace_id)
     device_cal = cal.SimCalibrationDevice(folder / "device")
-    enrolled = False
-    if snap.current_snapshot(meta, station) is None:
-        with SimStation(wiring.nominal(), allow_fakes) as live:
-            snap.enroll(meta, blob, station, live.found(), live.sensors, files, device_cal, wiring.control_hz,
-                        safety_profile=live.safety_profile())
-        enrolled = True
+    enrolled = snap.enroll_on_first_use(meta, blob, station, wiring, files, device_cal, allow_fakes,
+                                        Index(platform.home / "index").locked())
     expected = snap.current_snapshot(meta, station)
     with SimStation(wiring, allow_fakes) as live:
         report = health.run_check(
@@ -916,6 +908,7 @@ def run_takeover_session(platform: Any, wiring: Any, *, workspace_id: str, opera
         s0 = System0(robot, limits, station_id=station.id, workspace_id=workspace_id, session_id=session_id,
                      teleop=leader, on_event=lambda e: holder["loop"].on_system0_event(e) if "loop" in holder else None,
                      **kw)
+        grant_sim_slack(s0, (sensors,))  # every other device on the station: the sim slack needs them all fake
         machine = Takeover(leader, settings, operator=operator)
         loop = TakeoverLoop(robot=robot, system0=s0, policy=policy, writer=writer, profile=expected.safety_profile,
                             settings=LoopSettings(rate_hz=rate, steps_per_call=steps_per_call, episode_s=episode_s),

@@ -29,8 +29,9 @@ Bounded replies. Every reply is read under a byte budget fixed before the read: 
 ``HEAD_LIMIT``, then a body limit per call (info ``INFO_LIMIT``, reset ``RESET_LIMIT``, any non-200 body
 ``ERROR_LIMIT``, infer the expected chunk: ``reply_limit`` of the action spec's names and the stated horizon). A
 stated length over the limit is refused unread, a body without one is cut one byte past it (``ReplyTooLarge``); no
-byte past a budget is parsed. ``MAX_REPLY_BYTES`` caps the infer limit, so the largest reply a client parses holds
-the interpreter for well under a millisecond or two, never long enough to delay a stop.
+byte past a budget is parsed. ``MAX_REPLY_BYTES`` caps the infer limit, and no step of an infer reply's decode
+does work that grows with what the reply holds, only with its size (``decode_infer_reply``, CHI-1121), so the worst
+reply under the cap holds the interpreter for a millisecond or two, never long enough to delay a stop.
 
 Every reply is the session's. The identity read at load (or pinned by the caller) is the only one accepted: an infer
 reply that echoes another call's id or states another identity raises ``WrongReply`` (a ``RemotePolicyError``, so
@@ -100,6 +101,17 @@ MAX_REPLY_BYTES = 128 * 1024  # no infer limit is larger: a server whose chunks 
 MAX_CALL_ID = 64
 _SHA = re.compile(r"^[0-9a-f]{64}\Z")  # \Z: "$" also matches before a final newline
 _IDENTITY = re.compile(r"^(artifact|settings):[0-9a-f]{64}\Z")
+# The keys an infer reply may hold, at each level (``rplat.schema`` ActionChunk, PredictedStates, PredictedFrame).
+_REPLY_KEYS = frozenset({"call_id", "identity", "chunk"})
+_ROWS_KEYS = frozenset({"names", "horizon", "dt", "data"})
+_CHUNK_KEYS = _ROWS_KEYS | {"predicted_states", "predicted_frames"}
+_FRAME_KEYS = frozenset({"role", "offset", "dt", "format", "data"})
+_FRAME_NEEDS = _FRAME_KEYS - {"dt"}
+_NUMBER = frozenset({int, float})  # a JSON number as parsed; never bool or text
+MAX_LISTED_ERRORS = 5  # a schema error lists its first few problems; past that, only their count
+# On a reconnect, specs of more than this many times the loaded specs' JSON values (plus the slack) are refused
+# before the schema reads them; the same specs written another way stay well inside it.
+SPEC_GROWTH, SPEC_SLACK = 4, 64
 
 
 class RemotePolicyError(RuntimeError):
@@ -121,6 +133,78 @@ class WrongReply(RemotePolicyError):
 
 class ServerRefused(ValueError):
     """The server is not the one this client may use: protocol, version, artifact, specs or capabilities differ."""
+
+
+def validation_line(e: Any, limit: int = 300) -> str:
+    """A pydantic ``ValidationError`` as one short line that never shows the input. ``str(e)`` renders every error
+    with a repr of its input: for an infer reply near the cap that is the whole chunk, built in one C call that holds
+    the interpreter lock a stop waits on (1.2 ms of a 3 ms parse on the builder's Mac, 50 ms for a reply of 43,000
+    bad values), then cut to a few hundred characters (CHI-1121). Listing the errors costs per error, so only a few
+    are listed, and only when there are few."""
+    n = e.error_count()
+    if n > MAX_LISTED_ERRORS:
+        return f"{n} validation errors for {e.title}"[:limit]
+    parts = [f"{'.'.join(str(x) for x in err['loc']) or e.title}: {err['msg']}"
+             for err in e.errors(include_url=False, include_input=False, include_context=False)]
+    return f"{n} validation error{'s' if n > 1 else ''} for {e.title}: {'; '.join(parts)}"[:limit]
+
+
+def _error_line(e: Exception) -> str:
+    """``validation_line`` for a ``ValidationError``, else the error's own text, cut short."""
+    if hasattr(e, "error_count"):
+        return validation_line(e)
+    return " ".join(str(e).split())[:300]
+
+
+def _shape(x: Any) -> str:
+    """What a server sent, for a message: its JSON type and size, never its value. A repr of a server's values costs
+    time under the GIL that grows with the value, not only with the reply's size (a short list of 4,299 digit
+    numbers took 5 ms), and would echo whatever the server chose to send (CHI-1121 round 1)."""
+    if x is None:
+        return "null"
+    if isinstance(x, bool):
+        return "a bool"
+    if isinstance(x, int):
+        return f"a whole number of {x.bit_length()} bits"
+    if isinstance(x, float):
+        return "a number"
+    if isinstance(x, str):
+        return f"text of {len(x)} characters"
+    if isinstance(x, list):
+        return f"a list of {len(x)} items"
+    if isinstance(x, dict):
+        return f"an object of {len(x)} keys"
+    return f"a {type(x).__name__}"
+
+
+def _text(x: Any, n: int) -> str:
+    """A field a server states as text (a version, a sha, an identity), cut to ``n`` characters for a message; any
+    other value only by ``_shape``."""
+    return repr(x[:n]) if isinstance(x, str) else _shape(x)
+
+
+def _nodes(x: Any, stop: int) -> int:
+    """How many JSON values ``x`` holds, counted in Python (which hands the GIL over) and no further than past
+    ``stop``."""
+    n, todo = 0, [x]
+    while todo and n <= stop:
+        v = todo.pop()
+        n += 1
+        if isinstance(v, dict):
+            todo.extend(v.values())
+        elif isinstance(v, (list, tuple)):
+            todo.extend(v)
+    return n
+
+
+def _check_numbers(values: Any, n: int, what: str) -> None:
+    """``values`` is a list of exactly ``n`` JSON numbers. The length first: a reply of any length costs no more
+    than one of the right length."""
+    if not isinstance(values, list) or len(values) != n:
+        got = f"{len(values)} values" if isinstance(values, list) else _shape(values)
+        raise RemotePolicyError(f"{what} holds {got}, its rows and names need {n}")
+    if not all(type(x) in _NUMBER for x in values):
+        raise RemotePolicyError(f"{what} holds a value that is not a number")
 
 
 # ---------------------------------------------------------------- wire format (shared with fake_remote)
@@ -582,7 +666,7 @@ class HttpPolicy(Policy):
 
         problems: list[str] = []
         if info.get("protocol") != PROTOCOL:
-            problems.append(f"it speaks {info.get('protocol')!r}, this client {PROTOCOL!r}")
+            problems.append(f"it speaks {_text(info.get('protocol'), 80)}, this client {PROTOCOL!r}")
         version = info.get("server_version")
         if not isinstance(version, str) or not version:
             problems.append("it states no server_version")
@@ -590,26 +674,26 @@ class HttpPolicy(Policy):
             problems.append(f"it is version {version!r}, {self.expect_version!r} is pinned")
         sha = info.get("artifact_sha256")
         if sha is not None and not (isinstance(sha, str) and _SHA.match(sha)):
-            problems.append(f"its artifact_sha256 {str(sha)[:80]!r} is not a sha256")
+            problems.append(f"its artifact_sha256 {_text(sha, 80)} is not a sha256")
         elif self.expect_artifact is not None and sha != self.expect_artifact:
             problems.append(f"it serves artifact {str(sha)[:12]}, {self.expect_artifact[:12]} is pinned")
         ident = info.get("identity")
         if not (isinstance(ident, str) and _IDENTITY.match(ident)):
-            problems.append(f"its identity {str(ident)[:80]!r} is not artifact:<sha256> or settings:<sha256>")
+            problems.append(f"its identity {_text(ident, 80)} is not artifact:<sha256> or settings:<sha256>")
         elif (sha is None) != ident.startswith("settings:") or (sha is not None and ident != f"artifact:{sha}"):
             problems.append(f"its identity {ident[:21]} does not match its artifact_sha256 {str(sha)[:12]}")
         elif self.expect_identity is not None and ident != self.expect_identity:
             problems.append(f"it serves identity {ident[:21]}, {self.expect_identity[:21]} is pinned")
         caps = info.get("capabilities")
-        if not isinstance(caps, list) or not set(caps) <= SERVED_CAPABILITIES:
-            problems.append(f"its capabilities {caps!r} are not a list from {sorted(SERVED_CAPABILITIES)}")
+        if not isinstance(caps, list) or not all(isinstance(c, str) and c in SERVED_CAPABILITIES for c in caps):
+            problems.append(f"its capabilities ({_shape(caps)}) are not a list from {sorted(SERVED_CAPABILITIES)}")
             caps = []
         elif frozenset(caps) | {"remote"} != type(self).CAPABILITIES:
             problems.append(f"it serves capabilities {sorted(caps)}, this client states "
                             f"{sorted(type(self).CAPABILITIES - {'remote'})} (use http.connect, which reads them)")
         horizon = info.get("horizon")
         if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
-            problems.append(f"its horizon {horizon!r} is not a whole number >= 1")
+            problems.append(f"its horizon ({_shape(horizon)}) is not a whole number >= 1")
             horizon = None
         elif self.expect_horizon is not None and horizon != self.expect_horizon:
             problems.append(f"its horizon is {horizon}, {self.expect_horizon} is pinned")
@@ -617,7 +701,7 @@ class HttpPolicy(Policy):
             obs = tuple(ObservationPart.model_validate(p) for p in info.get("observation_spec") or ())
             act = ActionSpec.model_validate(info.get("action_spec"))
         except (ValidationError, TypeError) as e:
-            problems.append(f"its specs do not validate: {' '.join(str(e).split())[:300]}")
+            problems.append(f"its specs do not validate: {_error_line(e)}")
             obs, act = (), None
         if act is not None and not obs:
             problems.append("it states no observation spec")
@@ -640,7 +724,16 @@ class HttpPolicy(Policy):
                          "cover the next call (protocol 2 needs keep-alive)")
         info = _json(status, data, "info")
         if status != 200 or not isinstance(info, dict):
-            raise refuse(f"policy server {self.url}: info replied {status}: {str(info)[:200]}")
+            raise refuse(f"policy server {self.url}: info replied {status}: {_shape(info)}")
+        specs = (info.get("observation_spec"), info.get("action_spec"))
+        bound = SPEC_GROWTH * self._spec_nodes + SPEC_SLACK if loaded else 0
+        if loaded and _nodes(specs, bound) > bound:
+            # Before the schema reads them: a reconnect can come mid-episode, and the schema validates in one C call
+            # whose work grows with every part. The same specs written another way (a null left out, a default
+            # written out) stay within a few times the loaded ones' size and are validated and compared below.
+            raise WrongReply(f"policy server {self.url}: on a new connection it serves another policy (specs differ; "
+                             f"identity {_text(info.get('identity'), 21)}, the session loaded "
+                             f"{str(self._info['identity'])[:21]}): no call sent")
         problems, got = self._info_problems(info)
         if problems:
             raise refuse(f"policy server {self.url}: " + "; ".join(problems))
@@ -656,6 +749,7 @@ class HttpPolicy(Policy):
                                  f"loaded {str(was['identity'])[:21]}): no call sent")
             return
         self._info = got["info"]
+        self._spec_nodes = _nodes(specs, INFO_LIMIT)
         self._obs, self._act, self._limit = got["observation_spec"], got["action_spec"], got["limit"]
         self._names = tuple(self._act.names)
 
@@ -687,33 +781,92 @@ class HttpPolicy(Policy):
 
     def decode_infer_reply(self, data: bytes, call_id: str):
         """The chunk in an infer reply to ``call_id``, checked: this call's id, the loaded identity, the action
-        spec's names, the loaded horizon, finite values, no undeclared futures. ``data`` is already bounded."""
+        spec's names, the loaded horizon, finite values, no undeclared futures. ``data`` is already bounded.
+
+        A stop waits for the interpreter lock, and a C call holds it from start to end (``rplat.stop_signals``). So
+        no C call here does work that grows with what a reply holds, only with its size (CHI-1121): one JSON parse,
+        then checks in Python, which hands the lock over, that stop at the first fault: the keys, this call's id and
+        identity, the futures, the names, the horizon and exactly ``horizon x names`` values, all numbers. Only a
+        reply that passes them goes to the schema, which then finds a few problems at most, reported without the
+        reply's input (``validation_line``)."""
+        import pydantic_core
         from pydantic import ValidationError
 
+        where = f"policy server {self.url}"
+        bad = f"{where}: the reply is not an action chunk"
         try:
-            reply = _reply_model().model_validate_json(data)
+            raw = pydantic_core.from_json(data, allow_inf_nan=False)
+        except ValueError as e:
+            raise RemotePolicyError(f"{bad}: {' '.join(str(e).split())[:200]}") from None
+        if not isinstance(raw, dict) or raw.keys() != _REPLY_KEYS:
+            raise RemotePolicyError(f"{bad}: it is {_shape(raw)}, not an object of the keys {sorted(_REPLY_KEYS)}")
+        echo, ident, body = raw["call_id"], raw["identity"], raw["chunk"]
+        if not isinstance(echo, str) or not isinstance(ident, str):
+            raise RemotePolicyError(f"{bad}: its call_id and identity must be text")
+        if echo != call_id:
+            raise WrongReply(f"{where}: the reply answers another call (its call_id is {_shape(echo)}), not this "
+                             f"call {call_id!r}")
+        if ident != self.identity:
+            raise WrongReply(f"{where}: the reply comes from another identity ({_shape(ident)}) than the one the "
+                             f"session loaded, {self.identity[:21]!r}")
+        self._check_chunk_shape(body, bad)
+        try:
+            chunk = _reply_model().model_validate_json(data).chunk
         except ValidationError as e:
-            raise RemotePolicyError(f"policy server {self.url}: the reply is not an action chunk: "
-                                    f"{' '.join(str(e).split())[:300]}") from None
-        if reply.call_id != call_id:
-            raise WrongReply(f"policy server {self.url}: the reply answers call {reply.call_id[:MAX_CALL_ID]!r}, not "
-                             f"this call {call_id!r}")
-        if reply.identity != self.identity:
-            raise WrongReply(f"policy server {self.url}: the reply comes from identity {reply.identity[:21]!r}, the "
-                             f"session loaded {self.identity[:21]!r}")
-        chunk = reply.chunk
-        if tuple(chunk.names) != self._names:
-            raise RemotePolicyError(f"policy server {self.url}: the chunk's columns {list(chunk.names)} are not the "
-                                    f"action spec's {list(self._names)}")
-        if chunk.horizon != self.horizon:
-            raise RemotePolicyError(f"policy server {self.url}: the chunk has {chunk.horizon} rows, the server "
-                                    f"stated {self.horizon}")
+            raise RemotePolicyError(f"{bad}: {validation_line(e)}") from None
+        if tuple(chunk.names) != self._names or chunk.horizon != self.horizon:  # checked above; kept as a backstop
+            raise RemotePolicyError(f"{where}: the chunk is not {self.horizon} rows of the action spec's names")
         if not all(math.isfinite(x) for x in chunk.data):
             raise RemotePolicyError(f"policy server {self.url}: the chunk holds NaN or infinity")
         if not self.has("predicted_futures") and (chunk.predicted_states is not None or chunk.predicted_frames):
             raise RemotePolicyError(f"policy server {self.url}: the chunk carries predicted futures the server did not "
                                     "declare")
         return chunk
+
+    def _check_chunk_shape(self, body: Any, bad: str) -> None:
+        """The parsed chunk has this session's shape, checked in Python and stopping at the first fault (see
+        ``decode_infer_reply``): every list the schema would walk has the expected length, every value is of its
+        JSON type. Lengths are compared before any item is looked at."""
+        where = f"policy server {self.url}"
+        if not isinstance(body, dict) or not (_ROWS_KEYS <= body.keys() <= _CHUNK_KEYS):
+            raise RemotePolicyError(f"{bad}: the chunk is {_shape(body)}, not an object of the keys "
+                                    f"{sorted(_ROWS_KEYS)} and optional predicted futures")
+        states, frames = body.get("predicted_states"), body.get("predicted_frames")
+        if not self.has("predicted_futures") and (states is not None or frames):
+            raise RemotePolicyError(f"{where}: the chunk carries predicted futures the server did not declare")
+        names, horizon = body["names"], body["horizon"]
+        if names != list(self._names):
+            raise RemotePolicyError(f"{where}: the chunk's columns ({_shape(names)}) are not the action spec's "
+                                    f"{list(self._names)}")
+        if type(horizon) is not int or horizon != self.horizon:
+            raise RemotePolicyError(f"{where}: the chunk's rows ({_shape(horizon)}) are not the {self.horizon} the "
+                                    "server stated")
+        if type(body["dt"]) not in _NUMBER:  # the schema would read true as 1.0 and "0.02" as 0.02
+            raise RemotePolicyError(f"{where}: the chunk's dt ({_shape(body['dt'])}) is not a number")
+        _check_numbers(body["data"], self.horizon * len(self._names), f"{where}: the chunk")
+        if states is not None:
+            if not isinstance(states, dict) or states.keys() != _ROWS_KEYS:
+                raise RemotePolicyError(f"{bad}: its predicted states are {_shape(states)}, not an object of the "
+                                        f"keys {sorted(_ROWS_KEYS)}")
+            s_names, s_horizon = states["names"], states["horizon"]
+            if not (isinstance(s_names, list) and all(type(s) is str and s for s in s_names)):
+                raise RemotePolicyError(f"{bad}: its predicted states' names are not all text")
+            if type(s_horizon) is not int or s_horizon < 1:
+                raise RemotePolicyError(f"{bad}: its predicted states' horizon ({_shape(s_horizon)}) is not a "
+                                        "whole number >= 1")
+            if type(states["dt"]) not in _NUMBER:
+                raise RemotePolicyError(f"{where}: the predicted states' dt ({_shape(states['dt'])}) is not a number")
+            _check_numbers(states["data"], s_horizon * len(s_names), f"{where}: the predicted states")
+        if frames is not None:
+            if not isinstance(frames, list):
+                raise RemotePolicyError(f"{bad}: its predicted frames are {_shape(frames)}, not a list")
+            for f in frames:
+                if not (isinstance(f, dict) and _FRAME_NEEDS <= f.keys() <= _FRAME_KEYS
+                        and all(type(f[k]) is str and f[k] for k in ("role", "format", "data"))
+                        and type(f["offset"]) is int and f["offset"] >= 0
+                        and (f.get("dt") is None or (type(f["dt"]) in _NUMBER and f["dt"] > 0))):
+                    raise RemotePolicyError(f"{bad}: a predicted frame ({_shape(f)}) is not role, offset >= 0, "
+                                            "format, data and an optional dt > 0")
 
     def close(self) -> None:
         self._wire.close()
@@ -853,6 +1006,8 @@ _BOUND_LOCK = threading.Lock()
 def client_class(capabilities: Sequence[str]) -> type:
     """The client class that states ``capabilities`` (from ``SERVED_CAPABILITIES``) plus ``remote``. One class per
     set, made once: ``has`` reads the class, so each client says exactly what its server serves."""
+    if not all(isinstance(c, str) for c in capabilities):
+        raise ServerRefused("capabilities must be a list of text")
     caps = frozenset(capabilities)
     if not caps <= SERVED_CAPABILITIES:
         raise ServerRefused(f"capabilities {sorted(caps - SERVED_CAPABILITIES)} cannot be served over the wire")

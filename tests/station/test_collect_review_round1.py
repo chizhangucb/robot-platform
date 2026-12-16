@@ -162,9 +162,11 @@ def test_the_first_engaged_reading_must_be_where_the_follower_is(tmp_path):
     assert ends(r) == []  # refused before the first chunk: the episode never started
 
 
-def test_the_bound_is_system0_max_step_times_ticks_per_call(tmp_path):
+def test_one_calls_budget_is_system0_max_speed_over_the_call_capped_by_max_step_times_ticks(tmp_path):
     r = teleop_rig(tmp_path, Probe(), steps_per_call=3)
-    assert np.allclose(r.driver.bound, np.asarray(r.s0.limits.max_step)[:6] * 3)
+    lim = r.s0.limits
+    want = np.minimum(np.asarray(lim.max_speed)[:6] * 3 / 50.0, np.asarray(lim.max_step)[:6] * 3)
+    assert np.allclose(r.driver.budget, want)
     r.loop.close()
     r.writer.close()
 
@@ -195,7 +197,7 @@ def test_a_device_whose_joints_cannot_be_matched_by_name_is_refused(bad, why):
 
     with pytest.raises(LoadRefused, match=why):
         TeleopDriver(Dev(), arm=ROLE, joints=JOINTS, horizon=4, dt=0.02, clock_ns=lambda: 0,
-                     max_step=dict.fromkeys(JOINTS, 0.1), steps_per_call=2)
+                     max_step=dict.fromkeys(JOINTS, 0.1), max_speed=dict.fromkeys(JOINTS, 3.0), steps_per_call=2)
 
 
 def test_a_device_with_two_parts_is_refused():
@@ -206,14 +208,14 @@ def test_a_device_with_two_parts_is_refused():
 
     with pytest.raises(LoadRefused, match="parts"):
         TeleopDriver(Dev(), arm=ROLE, joints=JOINTS, horizon=4, dt=0.02, clock_ns=lambda: 0,
-                     max_step=dict.fromkeys(JOINTS, 0.1), steps_per_call=2)
+                     max_step=dict.fromkeys(JOINTS, 0.1), max_speed=dict.fromkeys(JOINTS, 3.0), steps_per_call=2)
 
 
 @pytest.mark.parametrize("max_step", [{}, dict.fromkeys(JOINTS, float("nan")), dict.fromkeys(JOINTS, 0.0)])
 def test_a_driver_without_a_step_limit_for_every_joint_is_refused(max_step):
     with pytest.raises(ValueError, match="max_step"):
         TeleopDriver(Probe(), arm=ROLE, joints=JOINTS, horizon=4, dt=0.02, clock_ns=lambda: 0, max_step=max_step,
-                     steps_per_call=2)
+                     max_speed=dict.fromkeys(JOINTS, 3.0), steps_per_call=2)
 
 
 # ---------------------------------------------------------------- finding 2: joints by name everywhere
@@ -519,9 +521,13 @@ def test_the_outcome_label_can_be_checked_from_the_raw_file(tmp_path):
         assert idx.episode(e["episode_id"]).outcome == ev["outcome"]  # the label is what the file says
 
 
-def test_with_defaults_an_a06_episode_end_records_nothing_new(tmp_path):
+def test_with_defaults_an_a06_episode_end_records_nothing_new_but_its_outcome_evidence(tmp_path):
+    """S3 round 2: ``rplat run`` records the outcome it reads (``task_success()``) as ``outcome_evidence``, so a run
+    cut before its outcomes reach the index gets them back from catch-up. Nothing else new is recorded."""
     out = run_sim_session(Platform.ephemeral(tmp_path / "home"), SimWiring(control_hz=50.0), episodes=1,
                           policy_name="scripted", episode_s=0.3, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, sim_time=True,
                           threaded=False)
     data = [e["data"] for e in SessionReader(out.path).events() if e["type"] == "episode_end"]
-    assert data and all(set(d) == {"episode_id", "reason"} for d in data)
+    assert data and all(set(d) <= {"episode_id", "reason", "outcome_evidence"} for d in data)
+    assert all(d["outcome_evidence"] == {"outcome": o.outcome} for d, o in zip(data, out.episodes)
+               if "outcome_evidence" in d)

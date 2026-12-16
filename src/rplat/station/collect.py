@@ -18,8 +18,9 @@ commit, checked and written in one locked step.
 
 A run ends the same way on every path, Ctrl-C included (``rplat.station.loop.end_session``): close the loop, mark the
 recording whole (only when no write failed or was interrupted), seal the file, disconnect the device, close the
-simulator, then index the sealed file. A Ctrl-C is raised after that as
-``SessionInterrupted``, carrying where the session is and what state it is in.
+simulator, then put the sealed file in the blob store and index it (``finish_run``). A run stopped before its first
+episode moved nothing and keeps no file. A Ctrl-C is raised after that as ``SessionInterrupted``, carrying where the
+session is and what state it is in.
 """
 from __future__ import annotations
 
@@ -37,11 +38,7 @@ from rplat.slots import Policy, PolicyInput, check_input
 from rplat.station.coverage import SIM6_BALL_GRID, Coverage, Grid
 from rplat.station.executor import PolicyError
 from rplat.station.loop import (
-    FILE_FAILED,
-    FILE_INDEXED,
     FILE_NOT_ENDED,
-    FILE_NOT_INDEXED,
-    FILE_UNSEALED,
     ControlLoop,
     EpisodeResult,
     LoopSettings,
@@ -53,11 +50,10 @@ from rplat.station.loop import (
     abandon_setup,
     end_session,
     ensure_task,
+    finish_run,
     index_pending,
-    index_session,
     jitter,
     own_store,
-    raise_interrupt,
 )
 from rplat.station.startpose import StartPoseBlocked
 
@@ -95,6 +91,17 @@ def reading_time_ns(t: Any, last_ns: int | None) -> int:
     return ns
 
 
+def reading_values(vals: Sequence[Any]) -> np.ndarray:
+    """A reading's joint values as floats, refused (``TeleopRefused``, ``not_finite``) unless every one is a finite
+    real number. A bool or a string is not a joint position, even where ``float`` would take it."""
+    if any(isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, float, np.integer, np.floating)) for x in vals):
+        raise TeleopRefused("not_finite", f"reading is not numbers: {list(vals)!r}")
+    v = np.asarray([float(x) for x in vals], dtype=float)
+    if not np.isfinite(v).all():
+        raise TeleopRefused("not_finite", f"reading is not {len(v)} finite values: {list(vals)}")
+    return v
+
+
 def teleop_joints(spec: Any, arm: str, joints: Sequence[str]) -> tuple[str, ...]:
     """The joint names of a teleop device's action spec, in its own order, checked against the arm's ``joints``:
     one absolute joint position part (rad) for ``arm`` that names every joint of the arm exactly once. Anything else
@@ -116,6 +123,27 @@ def teleop_joints(spec: Any, arm: str, joints: Sequence[str]) -> tuple[str, ...]
     return names
 
 
+def _per_joint(limit: Any, names: Sequence[str], what: str) -> np.ndarray:
+    """One finite value > 0 per joint name, from a name -> value mapping; anything else refused (``ValueError``)."""
+    out = []
+    for j in names:
+        s = limit.get(j) if isinstance(limit, Mapping) else None
+        if isinstance(s, bool) or not isinstance(s, (int, float)) or not math.isfinite(s) or s <= 0:
+            raise ValueError(f"{what} for joint {j!r} must be finite and > 0, got {s!r}")
+        out.append(float(s))
+    return np.asarray(out)
+
+
+def motion_bound(max_speed: np.ndarray, max_step: np.ndarray, steps_per_call: int, call_s: float,
+                 elapsed_s: float) -> np.ndarray:
+    """How far a teleop target may move from the last accepted one, per joint (rad): the arm's max speed over the
+    real time since that target, never more than one call (``call_s``) of it, and never more than System 0's max step
+    over the ticks of one call. A gap that is not a finite number >= 0 counts as no time at all."""
+    e = float(elapsed_s)
+    e = min(e, float(call_s)) if math.isfinite(e) and e >= 0 else 0.0
+    return np.minimum(max_speed * e, max_step * steps_per_call)
+
+
 # ---------------------------------------------------------------- the driver
 
 
@@ -133,38 +161,52 @@ class TeleopDriver(Policy):
     order, and the executor maps the chunk to the robot by name.
 
     Every reading is checked before the arm may follow it. Its time is a finite whole number of ns, strictly after
-    the last (``reading_time_ns``); it has one finite value per joint; and an engaged reading lies within
-    ``bound[j] = max_step[j] * steps_per_call`` of the last target on every joint j (rad): the farthest System 0 lets
-    joint j move in the ticks between two reads. The first engaged reading of a take is held to the same bound from
-    the follower's pose at ``begin``. Anything else is a ``TeleopRefused`` with a named reason: the call fails, the
-    loop holds and the episode ends aborted, so it is never labelled a demo.
+    the last (``reading_time_ns``); it has one finite value per joint; and an engaged reading lies within the motion
+    bound of the last accepted target on every joint j (rad, ``motion_bound``)::
+
+        bound[j] = min(max_speed[j] * min(elapsed_s, call_s), max_step[j] * steps_per_call)
+
+    ``max_speed`` and ``max_step`` are System 0's own limits. ``elapsed_s`` is the real time on the station clock
+    since the last target was accepted, read after the device answered; ``call_s`` is ``steps_per_call * dt``, the
+    time one target is followed for. So the target never runs ahead of what the arm's speed limit allows in the time
+    that really passed: a bursty read (two reads close together) gets a smaller bound, and a late or stalled read
+    gets no more than one call's worth, however long the gap. A step count alone never sets the bound. The first
+    engaged reading of a take is held to one call's worth (``budget``) from the follower's pose at ``begin``, where
+    the arm is at rest. Anything else is a ``TeleopRefused`` with a named reason: the call fails, the loop holds and
+    the episode ends aborted, so it is never labelled a demo. System 0 still checks every row of every chunk.
+
+    Slow drift is expected operator behaviour, not capped here: many small readings, each inside the bound, walk
+    the arm anywhere inside its joint limits at up to its max speed, as a person's hand would. Only the joint limits
+    (System 0) bound where it ends up.
     """
 
     CAPABILITIES = frozenset({"chunks"})
 
     def __init__(self, device: Any, *, arm: str, joints: Sequence[str], horizon: int, dt: float,
-                 clock_ns: Callable[[], int], max_step: Mapping[str, float], steps_per_call: int,
-                 stall_s: float = 0.5):
+                 clock_ns: Callable[[], int], max_step: Mapping[str, float], max_speed: Mapping[str, float],
+                 steps_per_call: int, stall_s: float = 0.5):
         if not (isinstance(stall_s, (int, float)) and math.isfinite(stall_s) and stall_s > 0):
             raise ValueError(f"stall_s must be finite and > 0, got {stall_s!r}")
         if isinstance(steps_per_call, bool) or not isinstance(steps_per_call, int) or steps_per_call < 1:
             raise ValueError(f"steps_per_call must be a whole number >= 1, got {steps_per_call!r}")
+        if isinstance(dt, bool) or not isinstance(dt, (int, float)) or not (math.isfinite(dt) and dt > 0):
+            raise ValueError(f"dt must be finite and > 0, got {dt!r}")
         self.device, self.arm, self.joints = device, arm, tuple(joints)
         self._spec = device.action_spec()  # read once: the names checked here are the names every chunk carries
         self.names = teleop_joints(self._spec, arm, self.joints)  # the device's joint order
-        steps = []
-        for j in self.names:
-            s = max_step.get(j) if isinstance(max_step, Mapping) else None
-            if isinstance(s, bool) or not isinstance(s, (int, float)) or not math.isfinite(s) or s <= 0:
-                raise ValueError(f"max_step for joint {j!r} must be finite and > 0, got {s!r}")
-            steps.append(float(s))
-        self.bound = np.asarray(steps) * steps_per_call  # rad per read, device order
+        self.max_step = _per_joint(max_step, self.names, "max_step")  # rad per tick, device order
+        self.max_speed = _per_joint(max_speed, self.names, "max_speed")  # rad/s, device order
+        self.steps_per_call = steps_per_call
+        self.call_s = steps_per_call * float(dt)  # how long one target is followed for
+        #: the most one accepted target may move from the last, per joint: one call's worth (``motion_bound``)
+        self.budget = motion_bound(self.max_speed, self.max_step, steps_per_call, self.call_s, self.call_s)
         self._to_device = np.asarray([self.joints.index(j) for j in self.names])  # equipment index per device joint
         self.horizon, self.dt = horizon, dt
         self.stall_s = float(stall_s)
         self._clock = clock_ns
         self._begun = False
         self._target = np.zeros(0)
+        self._accepted_ns: int | None = None  # station time the last engaged target was accepted
         self._last_read_ns: int | None = None
         self._last_time_ns: int | None = None
         self.reads = 0
@@ -194,6 +236,7 @@ class TeleopDriver(Policy):
         moving)."""
         with self._take:
             self._begun, self._target, self._last_read_ns, self._last_time_ns = False, np.zeros(0), None, None
+            self._accepted_ns = None
             self.reads_engaged = 0
 
     def infer(self, inp: PolicyInput):
@@ -217,28 +260,31 @@ class TeleopDriver(Policy):
         if vals is None or len(vals) != len(self.names):
             raise TeleopRefused("wrong_shape", f"reading is not {len(self.names)} values {list(self.names)}: "
                                 f"{r.values!r}")
-        try:
-            v = np.asarray([float(x) for x in vals], dtype=float)
-        except (TypeError, ValueError):
-            raise TeleopRefused("not_finite", f"reading is not numbers: {list(vals)}") from None
-        if not np.isfinite(v).all():
-            raise TeleopRefused("not_finite", f"reading is not {len(self.names)} finite values: {list(vals)}")
+        v = reading_values(vals)
         if not isinstance(r.engaged, (bool, np.bool_)):
             raise TeleopRefused("wrong_shape", f"engaged is {r.engaged!r}, not a bool")
+        now = int(self._clock())  # after the device answered: a slow read is time that really passed
+        if self._accepted_ns is not None and now < self._accepted_ns:
+            raise TeleopRefused("time_not_increasing", f"the station clock reads {now}, before the last accepted "
+                                f"target at {self._accepted_ns}: no time can be counted as motion budget")
         if r.engaged:
-            off = np.abs(v - self._target) - self.bound
+            first = self.reads_engaged == 0 or self._accepted_ns is None
+            elapsed_s = self.call_s if first else max(0, now - self._accepted_ns) / 1e9
+            bound = motion_bound(self.max_speed, self.max_step, self.steps_per_call, self.call_s, elapsed_s)
+            off = np.abs(v - self._target) - bound
             if (off > 1e-9).any():
-                first = self.reads_engaged == 0
                 j = int(np.argmax(off))
                 raise TeleopRefused(
                     "off_pose" if first else "jump",
-                    f"{self.names[j]} {'is' if first else 'moves'} {abs(v[j] - self._target[j]):.3f} rad from "
-                    f"{'the follower pose' if first else 'the last target'} (bound {self.bound[j]:.3f} rad = "
-                    f"System 0 max step x ticks per call)")
+                    f"{self.names[j]} {'is' if first else 'moves'} {abs(v[j] - self._target[j]):.4f} rad from "
+                    f"{'the follower pose' if first else 'the last target'} (bound {bound[j]:.4f} rad: max speed "
+                    f"{self.max_speed[j]:g} rad/s over {min(elapsed_s, self.call_s):.4f} s, at most max step x "
+                    f"{self.steps_per_call} ticks)")
             self._target = v
+            self._accepted_ns = now
             self.reads_engaged += 1
         self._last_time_ns = t
-        self._last_read_ns = self._clock()
+        self._last_read_ns = now
         self.reads += 1
         return ActionChunk(names=self._spec.names, horizon=self.horizon, dt=self.dt,
                            data=tuple(float(x) for _ in range(self.horizon) for x in self._target))
@@ -288,12 +334,15 @@ class CollectResult:
     file_state: str = FILE_NOT_ENDED  # what the session file is now (``rplat.station.loop.FILE_STATES``)
     caught_up: list[str] = field(default_factory=list)  # sealed sessions an earlier run left unindexed, indexed now
     catch_up_skipped: list[str] = field(default_factory=list)  # one line per file catch-up did not index, and why
+    blob_key: str | None = None  # the blob store key the session is stored under, as indexed (``store_session``)
+    blob_problem: str | None = None  # why an indexed session is not in the blob store as indexed
 
     def to_dict(self) -> dict[str, Any]:
         return {"session_id": self.session_id, "path": self.path, "station_id": self.station_id,
                 "snapshot_id": self.snapshot_id, "teleop": self.teleop, "rate_hz": self.rate_hz,
                 "stopped": self.stopped, "enrolled": self.enrolled, "committed": self.committed,
-                "gate_passed": self.gate_passed, "file_state": self.file_state, "caught_up": self.caught_up,
+                "gate_passed": self.gate_passed, "file_state": self.file_state, "blob_key": self.blob_key,
+                "blob_problem": self.blob_problem, "caught_up": self.caught_up,
                 "catch_up_skipped": self.catch_up_skipped,
                 "jitter": self.jitter, "coverage": self.coverage, "labels": self.labels,
                 "episodes": [{"episode_id": e.episode_id, "index": e.index, "end_reason": e.end_reason,
@@ -326,6 +375,7 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
     from rplat.data.index import Index
     from rplat.data.session import SessionMeta, SessionWriter
     from rplat.safety import SafetyError, System0
+    from rplat.safety.system0 import grant_sim_slack
     from rplat.schema import InitialCondition, new_id
     from rplat.station import calibration as cal
     from rplat.station import health
@@ -341,7 +391,7 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
     name = teleop if isinstance(teleop, str) else getattr(type(teleop), "ADAPTER_NAME", "") or type(teleop).__name__
     if isinstance(teleop, str):
         require_allowed("teleop", teleop, allow_fakes)
-    elif slots.is_fake(type(teleop)) and allow_fakes is not True:
+    elif slots.is_fake(teleop) and allow_fakes is not True:
         raise ConfigError(f"teleop: {name!r} is a fake (tests only); set allow_fakes to use it")
     meta, blob = platform.meta, platform.blob
     station = snap.ensure_station(meta, wiring.station, workspace_id, Index(platform.home / "index").locked())
@@ -349,12 +399,8 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
     folder = platform.workdir("stations", wiring.station)
     files = cal.CalibrationFile(folder / "calibration", station.id, workspace_id)
     device_cal = cal.SimCalibrationDevice(folder / "device")
-    enrolled = False
-    if snap.current_snapshot(meta, station) is None:
-        with SimStation(wiring.nominal(), allow_fakes) as live:
-            snap.enroll(meta, blob, station, live.found(), live.sensors, files, device_cal, wiring.control_hz,
-                        safety_profile=live.safety_profile())
-        enrolled = True
+    enrolled = snap.enroll_on_first_use(meta, blob, station, wiring, files, device_cal, allow_fakes,
+                                        Index(platform.home / "index").locked())
     expected = snap.current_snapshot(meta, station)
     with SimStation(wiring, allow_fakes) as live:
         report = health.run_check(
@@ -370,7 +416,7 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
     clock: RealClock | SimClock = SimClock() if sim_time else RealClock()
     now_ns = lambda: clock.mono_ns() + clock.offset_ns  # noqa: E731
     rate = float(expected.control_hz)
-    sim, device, writer = None, None, None
+    sim, device, writer, loop = None, None, None, None
     try:  # whatever fails while building (Ctrl-C included) leaves no live sim, no connected device, no session file
         sim = SimStation(wiring, allow_fakes, clock=clock.seconds).open()
         robot, sensors = sim.robot, sim.sensors
@@ -386,10 +432,11 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
         else:
             device = teleop
         device.connect()
-        max_step = {n.split("/", 1)[1]: float(s) for n, s in zip(limits.joint_order, limits.max_step)
-                    if n.startswith(f"{role}/")}  # System 0's own limits, by joint name
+        max_step, max_speed = ({n.split("/", 1)[1]: float(s) for n, s in zip(limits.joint_order, lim)
+                                if n.startswith(f"{role}/")} for lim in (limits.max_step, limits.max_speed))
         driver = TeleopDriver(device, arm=role, joints=[j.name for j in arm.joints], horizon=horizon, dt=1.0 / rate,
-                              clock_ns=now_ns, max_step=max_step, steps_per_call=steps_per_call, stall_s=stall_s)
+                              clock_ns=now_ns, max_step=max_step, max_speed=max_speed, steps_per_call=steps_per_call,
+                              stall_s=stall_s)  # System 0's own limits, by joint name
         ck = teleop_checkpoint(driver, name, steps_per_call, task_id=task.id, workspace_id=workspace_id)
         session_id = new_id("ses")
         path = platform.home / "sessions" / f"{session_id}.mcap"
@@ -404,6 +451,7 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
         kw2: dict[str, Any] = {} if clock.real else {"clock_ns": clock.mono_ns}
         s0 = System0(robot, limits, station_id=station.id, workspace_id=workspace_id, session_id=session_id,
                      on_event=lambda e: holder["loop"].on_system0_event(e) if "loop" in holder else None, **kw2)
+        grant_sim_slack(s0, (sensors, device))  # every other device on the station: the sim slack needs them all fake
         settings = LoopSettings(rate_hz=rate, steps_per_call=steps_per_call, episode_s=episode_s, auto_home=auto_home)
 
         def where() -> dict[str, list[float]]:
@@ -422,8 +470,8 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
             before = [e for e in idx.episodes() if e.station_id == station.id and e.source == "sim"]
             plan = Coverage.from_episodes(before, grid).next_placements(episodes)
     except BaseException:
-        abandon_setup(writer, sim, [("disconnecting the teleop device",
-                                     device.disconnect if device is not None else (lambda: None))])
+        abandon_setup(writer, sim, [("disconnecting the teleop device failed",
+                                     device.disconnect if device is not None else (lambda: None))], loop=loop)
         raise
     interrupt: BaseException | None = None
     try:
@@ -443,25 +491,9 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
         out.stopped = f"interrupted: {type(e).__name__}: {e}".rstrip(": ")
     finally:
         ended = end_session(loop, writer, path, [("disconnecting the teleop device failed", device.disconnect),
-                                                  ("closing the simulator failed", sim.close)])
-    interrupt = interrupt or ended.interrupt
-    closed = ended.closed
-    if ended.problems:
-        out.stopped = out.stopped or "; ".join(ended.problems)
-    if closed is not None and (closed.record_failure is not None or closed.abandoned):
-        out.stopped = out.stopped or f"recording failed: {closed.record_failure}; abandoned calls {closed.abandoned}"
-    out.file_state = FILE_NOT_INDEXED if ended.indexable else FILE_FAILED if ended.failed else FILE_UNSEALED
-    try:
-        if ended.indexable:  # a failed or unsealed recording is never indexed or labelled
-            index_session(platform, path)
-            out.file_state = FILE_INDEXED
-            _label_and_map(out, idx, path, name, tags, grid)
-    except BaseException as e:
-        if isinstance(e, Exception) and interrupt is None:
-            raise
-        interrupt = interrupt or e
-    if interrupt is not None:
-        raise_interrupt(interrupt, out)
+                                                  ("closing the simulator failed", sim.close)], drop_if_nothing_ran=True)
+    # a failed or unsealed recording is never stored, indexed or labelled
+    finish_run(platform, out, ended, interrupt, lambda built: _label_and_map(out, idx, path, name, tags, grid))
     return out
 
 
@@ -476,26 +508,38 @@ def judge_sim6(robot: Any) -> tuple[bool, dict[str, Any]]:
 
 
 def _label_and_map(out: CollectResult, idx: Any, path: Any, name: str, tags: Sequence[str], grid: Grid) -> None:
-    """Label each finished episode (outcome, ``teleop:<name>``, tags) in one locked check-and-write each, count the
-    committed ones, run the gate and map coverage."""
+    """Label each finished episode (outcome, ``teleop:<name>``, tags), count the committed ones, run the gate and
+    map coverage. The labels already there are read and the missing ones written under one index lock: a label a
+    catch-up already restored (another run indexed this file first) is never added twice, and an outcome already
+    decided is never overridden. Each write is ``attach_label`` (checked and written in one locked step)."""
     from rplat.data.gate import gate_session
 
-    for res in out.episodes:
-        if not res.episode_id:
-            continue
-        mine: list[tuple[str, str]] = []
-        if res.end_reason == "finished" and res.outcome != "unknown":
-            mine.append(("outcome", res.outcome))
-        if res.end_reason == "finished":
-            mine += [("label", f"teleop:{name}"), *(("label", t) for t in tags)]
-        done = []
-        for key, value in mine:
-            try:
-                attach_label(idx, res.episode_id, key, value)
-                done.append([key, value])
-            except LabelRefused as e:
-                out.stopped = out.stopped or f"label refused: {e}"
-        out.labels[res.episode_id] = done
+    with idx.locked():
+        rows = idx.rows("label")
+        for res in out.episodes:
+            if not res.episode_id:
+                continue
+            mine: list[tuple[str, str]] = []
+            if res.end_reason == "finished" and res.outcome != "unknown":
+                mine.append(("outcome", res.outcome))
+            if res.end_reason == "finished":
+                mine += [("label", f"teleop:{name}"), *(("label", t) for t in tags)]
+            there = [(r["key"], r["value"]) for r in rows if r["episode_id"] == res.episode_id]
+            done = []
+            for key, value in mine:
+                if key == "outcome" and any(k == "outcome" for k, _ in there):
+                    done += [[k, v] for k, v in there if k == "outcome"][-1:]  # decided already: never overridden
+                    continue
+                if (key, value) in there:
+                    done.append([key, value])
+                    continue
+                try:
+                    attach_label(idx, res.episode_id, key, value)
+                    done.append([key, value])
+                    there.append((key, value))
+                except LabelRefused as e:
+                    out.stopped = out.stopped or f"label refused: {e}"
+            out.labels[res.episode_id] = done
     mine_eps = idx.episodes(out.session_id)
     out.committed = sum(1 for e in mine_eps if e.end_reason == "finished" and "incomplete" not in e.validity_flags)
     out.gate_passed = gate_session(path).passed

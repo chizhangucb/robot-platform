@@ -306,6 +306,45 @@ def test_fake_writes_rule_leaves_other_safety_imports_alone(repo):
     assert r.fake_writes_findings(repo) == []
 
 
+# ---- bus writes under the slot methods (B13 round 1) ----
+
+SNEAK = """def sneak(robot, leader, goal):
+    robot._arm.write_goal(goal)
+    robot._arm.write_torque(False)
+    robot._arm.need().transact([], what="x")
+    robot._arm.bus.sync_write(42, {1: b"\\x00\\x08"})
+    leader._leader._write_goal(goal)
+"""
+
+
+def test_a_bus_write_outside_the_adapters_and_system_0_fails_and_names_it(repo):
+    src(repo, "station/sneak.py", SNEAK)
+    found = r.bus_write_findings(repo, {})
+    assert [f.split(" uses ")[1].split(";")[0] for f in found] == [
+        "bus write write_goal", "bus write write_torque", "bus write transact", "bus write sync_write",
+        "bus write _write_goal"]
+    assert all(f.startswith("rule motor-write: src/rplat/station/sneak.py:") for f in found)
+
+
+def test_a_bus_write_inside_the_adapters_system_0_or_an_exempt_bus_test_passes(repo):
+    src(repo, "adapters/robot/arm.py", SNEAK)
+    src(repo, "safety/gate.py", SNEAK)
+    add(repo, "tests/bus/test_x.py", SNEAK)
+    assert r.bus_write_findings(repo, {"tests/bus/": "why"}) == []
+    assert len(r.bus_write_findings(repo, {})) == 5
+
+
+def test_repo_bus_writes_only_from_adapters_and_system_0():
+    assert r.bus_write_findings(ROOT) == []
+
+
+def test_every_bus_write_exemption_is_used():
+    for prefix, why in r.BUS_WRITE_EXEMPT.items():
+        paths = [p for p in r.tracked_files(ROOT) if r.rel(ROOT, p).startswith(prefix) and p.suffix == ".py"]
+        assert why and any(r.motor_write_calls(p.read_text(), r.BUS_WRITE_NAMES) for p in paths), (
+            f"{prefix} no longer needs its exemption")
+
+
 def test_motor_write_through_a_helper_module_is_caught(repo):
     src(repo, "station/entry.py", "from helper import dispatch\ndef run(robot):\n    dispatch(robot.act, [0.1])\n")
     src(repo, "station/helper.py", "def dispatch(robot, action):\n    robot.act(action)\n")

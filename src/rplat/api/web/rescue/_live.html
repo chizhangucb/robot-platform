@@ -1,0 +1,35 @@
+{# Keeps the part of the page in #live current: asks the server for it every data-every ms and puts it in when it
+   changed. No logic: the server renders the part. It also notes how long after its change each new state showed. #}
+<p class="small muted"><span id="lag"></span> <span id="stale" class="pill bad" hidden>not updating: the server did not answer</span></p>
+<script>
+(function () {
+  var box = document.getElementById("live");
+  if (!box || !window.fetch) return;
+  var last = null, busy = false;
+  function changed() { var r = box.querySelector("[data-changed-ns]"); return r ? r.getAttribute("data-changed-ns") : ""; }
+  var seen = changed();
+  window.rplatLag = [];
+  document.addEventListener("submit", function () { busy = true; });
+  function stale(on) { var el = document.getElementById("stale"); if (el) el.hidden = !on; }
+  function tick() {
+    if (busy || document.hidden) return;
+    fetch(box.getAttribute("data-src"), {credentials: "same-origin", headers: {accept: "text/html"}})
+      .then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.text(); })
+      .then(function (h) {
+        stale(false);
+        if (h === last) return;
+        last = h;
+        box.innerHTML = h;
+        var c = changed();
+        if (c && c !== seen) {
+          seen = c;
+          var ms = Date.now() - Number(c) / 1e6;
+          window.rplatLag.push(ms);
+          document.getElementById("lag").textContent = "Last change shown " + Math.round(ms) + " ms after it happened.";
+        }
+      })
+      .catch(function () { stale(true); });
+  }
+  setInterval(tick, Number(box.getAttribute("data-every")) || 250);
+})();
+</script>

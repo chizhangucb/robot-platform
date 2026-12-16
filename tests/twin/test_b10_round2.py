@@ -100,7 +100,7 @@ def test_failure_recording_reset_matches_replay_reset(tmp_path, monkeypatch):
     with pytest.raises(ReproduceRefused, match="not physically valid for the loaded scene: ball_geom is 20.0 mm "
                                                "inside table"):
         reproduce(scene, state, episode, recorded.actions, twin_id="tw_0000000000000001", hz=recorded.hz,
-                  times_ns=recorded.times_ns, station_id=episode.station_id)
+                  times_ns=recorded.times_ns, station_id=episode.station_id, states=recorded.states)
     assert seen[1][0] == pytest.approx(seen[0][0])  # the replay applied the episode's ball, then refused it
 
 

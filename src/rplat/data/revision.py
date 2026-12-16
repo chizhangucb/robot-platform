@@ -114,7 +114,31 @@ class Datasets:
     def captured(self) -> dict[str, Episode]:
         if self._captured is None:
             self._captured = {e.id: e for e in self.index.episodes()} if self.index is not None else {}
+            grants: dict[str, list[dict[str, Any]]] = {}
+            if self._captured:
+                for r in self.index.rows("label"):
+                    if r["episode_id"] in self._captured:
+                        grants.setdefault(r["episode_id"], []).append(r)
+            for eid, rows in grants.items():
+                self._captured[eid] = self._counted_exports(self._captured[eid], rows)
         return self._captured
+
+    def _counted_exports(self, e: Episode, rows: Sequence[Mapping[str, Any]] | None = None) -> Episode:
+        """``e`` with only the allowed exports the export counts (R2 round 2): a format the index's grant rows allow
+        with no record behind them in this meta store (``index.unbacked_grant_problem``) is dropped, so no copy a
+        revise writes (the meta store's, a derived one) allows what the export of the index copy would refuse."""
+        if self.index is None or not e.allowed_exports:
+            return e
+        from rplat.data.index import recorded_export_decisions, unbacked_grant_problem
+
+        if rows is None:
+            rows = [r for r in self.index.rows("label") if r["episode_id"] == e.id]
+        if not any(r["key"] == "allowed_export" for r in rows):
+            return e
+        recs, _ = recorded_export_decisions(self.meta, e.id)
+        drop = {f for f in e.allowed_exports if unbacked_grant_problem(rows, recs, f)}
+        return e.model_copy(update={"allowed_exports": tuple(f for f in e.allowed_exports if f not in drop)}) \
+            if drop else e
 
     def refresh(self) -> None:
         self._captured = None
@@ -269,6 +293,8 @@ class Datasets:
                     self.meta.put(self.session(e.session_id))
                 except KeyError:
                     pass
+            if (self._captured or {}).get(e.id) is not e:  # captured() counted it already
+                e = self._counted_exports(e)  # never a format the export would not count (R2 round 2)
             old = self.meta.try_get(Episode, e.id)
             if old is not None and old.source != e.source:
                 e = e.model_copy(update={"source": "generated"})
@@ -703,7 +729,7 @@ def use_problem(ds: Datasets, rev: DatasetRevision, episode_id: str) -> str | No
         return f"episode {episode_id}: {_deleting_reason(sid)}"
     why = licence_problem(ds, episode_id, read)  # training is a use, like export (ADR 0016): the same check
     if why:
-        return f"{why}: no training or export until a workspace admin decides the licence (rplat data license)"
+        return licence_refusal(why)
     held = {e for h in held_out_sets(ds, rev.workspace_id) for e in h.episode_ids}
     if not held:
         return None
@@ -722,6 +748,16 @@ def use_problem(ds: Datasets, rev: DatasetRevision, episode_id: str) -> str | No
     return None
 
 
+def licence_refusal(why: str) -> str:
+    """A use refused for its licence: ``why`` and what to do. A refusal that already names ``rplat data revise`` (a
+    revision's copy written before a recorded decision, CHI-1011) is not told to decide again: the decision stands."""
+    from rplat.data.rights import REVISE_FIX
+
+    if REVISE_FIX in why:
+        return f"{why}: no training or export from this copy until then"
+    return f"{why}: no training or export until a workspace admin decides the licence (rplat data license)"
+
+
 def training_licence_problems(ds: Datasets, rev: DatasetRevision) -> list[str]:
     """Every train episode of ``rev`` whose licence is not decided (ADR 0016), each named. Building a revision is
     not refused for it (the decision may come later, and every read checks again); using it to train is. One read
@@ -733,7 +769,7 @@ def training_licence_problems(ds: Datasets, rev: DatasetRevision) -> list[str]:
     for eid in train_episode_ids(rev):
         why = licence_problem(ds, eid, read)
         if why:
-            out.append(f"{why}: no training or export until a workspace admin decides the licence (rplat data license)")
+            out.append(licence_refusal(why))
     return out
 
 
@@ -989,17 +1025,57 @@ def made_by(ds: Datasets, workspace_id: str, session_id: str) -> list[dict[str, 
 
 
 def export_permissions(ds: Datasets, rev: DatasetRevision) -> list[dict[str, Any]]:
-    """Every export grant and withdrawal recorded in the index for the captured episodes behind ``rev``, oldest
-    first, with who made it (``rplat data allow-export``). Empty with no index."""
-    if ds.index is None:
-        return []
+    """Every export grant and withdrawal recorded for the captured episodes behind ``rev``, oldest first, with who
+    made it (``rplat data allow-export``): the index's label rows, and the meta store's ``export_decided`` records the
+    index has no row for (CHI-1031, CHI-1028). The export reads both, so the audit does too:
+
+    - a withdrawal record with no row (a withdrawal killed after its record, before its row) refuses the export, so
+      it is listed as a withdrawal, ``recorded`` ``meta store only``;
+    - a grant record with no row allows nothing, and is listed as ``recorded`` ``meta store only, allows nothing``;
+    - a record that does not check out refuses every format of its episode: listed with action ``unclear``.
+
+    A row the index has is ``recorded`` ``index`` when the store holds its record; a row with none says what the
+    export makes of it (``counted_export_rows``): a member's grant with no record allows nothing, a pre-R2 grant
+    with no member counts only while no decision is recorded (R2 round 1). With no index, only the records."""
+    from rplat.data.index import EXPORT_WITHDRAWN, recorded_export_decisions
+
     roots: list[str] = []
     for eid in rev.episode_ids:
         try:
             roots.append(root_of(ds, eid))
         except (KeyError, ValueError):
             continue  # an episode that cannot be traced is named by the revision's own checks
-    return ds.index.export_history(roots)
+    roots = list(dict.fromkeys(roots))
+    found = {eid: recorded_export_decisions(ds.meta, eid) for eid in roots}
+
+    def where(r: Mapping[str, Any]) -> str:  # what the export makes of an index row (R2 round 1)
+        recs = [x for x in found[r["episode_id"]][0] if x["value"] == r["format"]]
+        key = "allowed_export" if r["action"] == "allowed" else EXPORT_WITHDRAWN
+        if r["member_id"] and (key, r["member_id"], r["time_ns"]) in {(x["key"], x["member_id"], x["time_ns"])
+                                                                        for x in recs}:
+            return "index"
+        if r["member_id"]:
+            return "index only, no record in this meta store: " + ("allows nothing" if key == "allowed_export"
+                                                                   else "still refuses")
+        if key != "allowed_export":
+            return "index only, no member or record: still refuses"
+        return ("index only, no member or record (pre-R2): a recorded decision outranks it" if recs else
+                "index only, no member or record (pre-R2): counts while no decision is recorded")
+
+    rows = [{**r, "recorded": where(r)} for r in ds.index.export_history(roots)] if ds.index is not None else []
+    have = {(r["episode_id"], r["format"], r["action"], r["member_id"], r["time_ns"]) for r in rows}
+    for eid in roots:
+        recs, bad = found[eid]
+        for r in recs:
+            action = "withdrawn" if r["key"] == EXPORT_WITHDRAWN else "allowed"
+            if (eid, r["value"], action, r["member_id"], r["time_ns"]) in have:
+                continue
+            rows.append({"episode_id": eid, "format": r["value"], "action": action, "member_id": r["member_id"],
+                         "time_ns": r["time_ns"], "recorded": "meta store only" if action == "withdrawn"
+                         else "meta store only, allows nothing"})
+        rows += [{"episode_id": eid, "format": None, "action": "unclear", "member_id": None, "time_ns": None,
+                  "recorded": f"record {b} does not check out: every format refused"} for b in bad]
+    return sorted(rows, key=lambda r: (r["time_ns"] is None, r["time_ns"] or 0))
 
 
 def render_exports(rows: Sequence[Mapping[str, Any]]) -> list[str]:
@@ -1010,9 +1086,13 @@ def render_exports(rows: Sequence[Mapping[str, Any]]) -> list[str]:
 
     out = ["export permissions:"]
     for r in rows:
+        if r["action"] == "unclear":
+            out.append(f"  {r['episode_id']}  every format refused: {r['recorded']}")
+            continue
         when = datetime.fromtimestamp(r["time_ns"] / 1e9, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        where = "" if r.get("recorded", "index") == "index" else f" ({r['recorded']})"
         out.append(f"  {r['episode_id']}  {r['format']} export {r['action']} by {r['member_id'] or 'no member'} "
-                   f"at {when}")
+                   f"at {when}{where}")
     return out
 
 

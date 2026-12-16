@@ -191,6 +191,28 @@ def key_problem(key: str, digest: str, owner: Mapping[str, Session], stations: s
             "(its sha256): another station could hold the same key, so it stays on this station")
 
 
+def _artifact(key: str) -> bool:
+    """Whether ``key`` is a checkpoint artifact (under ``checkpoints/``, any case), which the checkpoint cleanup
+    deletes once it is old and no record names it."""
+    return key.split("/", 1)[0].lower() == "checkpoints"
+
+
+def _refresh_artifact(srv: Any, key: str, data: bytes | None = None) -> bool:
+    """Put the checkpoint artifact ``key`` on the server again (``data``, else the bytes it holds now), so a record
+    about to name it finds it there: the blob put holds the artifact lock the cleanup holds from its first list to
+    its last delete, and leaves a fresh age the cleanup keeps. False when the server holds no such file. Lock order,
+    the same everywhere: the cleanup takes the blob directory's users list, then the artifact lock, then the meta
+    store's writers; this takes only the artifact lock, inside the put (the storage cap's ledger write is done before
+    it and after it, never while it is held), so the two never wait on each other in a cycle."""
+    if data is None:
+        try:
+            data = srv.blob.get(key)
+        except KeyError:
+            return False
+    srv.blob.put(key, data)  # the same bytes: no new storage charge
+    return True
+
+
 def _top(key: str) -> str:
     """How ``scan`` counts a file that stays on the station: by its top folder (``file:.`` at the top)."""
     return "file:" + (key.split("/", 1)[0] if "/" in key else ".")
@@ -689,7 +711,11 @@ class Syncer:
         if srv.blob.exists(key):
             there = sha256(srv.blob.get(key))
             if there == digest:
-                return 0, digest, False  # already there (a replay): no write, no storage charge
+                if _artifact(key):
+                    # a checkpoint artifact already there may be an old unreferenced file the checkpoint cleanup is
+                    # about to delete: put again, so the record that names it next finds it there
+                    _refresh_artifact(srv, key, data)
+                return 0, digest, False  # already there (a replay): no new bytes, no new storage charge
             if row.pushed != digest:
                 raise _Refuse(f"the server holds other bytes under {key}; not overwritten")
             # this station wrote exactly these bytes under this key before (``pushed``), and the server's copy has
@@ -732,7 +758,22 @@ class Syncer:
                     raise _Wait(f"names file {v}, which is not queued for the server (a key another station could "
                                 "hold stays on this station): the record waits rather than point at nothing there")
             for ref in file_refs(rec):  # every file it names resolves: here (queued, above) or on the server
-                if f"{BLOB}:{ref}" not in state and not srv.blob.exists(ref):
+                queued = f"{BLOB}:{ref}" in state
+                if _artifact(ref):
+                    # a checkpoint artifact is put again right before the record (``_refresh_artifact``): the
+                    # cleanup cannot delete it between this check and the record landing. One the server no longer
+                    # holds (the cleanup deleted it since it was synced) holds the record, queued here or not: its
+                    # file row goes back to pending, so the next pass sends the bytes again before the record
+                    if not _refresh_artifact(srv, ref):
+                        why = (f"names file {ref}, which the server no longer holds (deleted there since it was "
+                               "synced): the record waits; the file goes again first")
+                        if queued:
+                            self.outbox.requeue(self.server_id, state[f"{BLOB}:{ref}"].item, why)
+                        raise _Wait(why if queued else f"names file {ref}, which neither this station nor the server "
+                                    "holds: the record waits rather than point at nothing there; it goes once the "
+                                    "file is put back")
+                    continue
+                if not queued and not srv.blob.exists(ref):
                     raise _Wait(f"names file {ref}, which neither this station nor the server holds: the record "
                                 "waits rather than point at nothing there; it goes once the file is put back")
         for ref in refs_of(rec):

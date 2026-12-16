@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Failures{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/rescue">Rescue</a> / Failures</div>
+  <h1>Failures</h1>
+</div>
+<form method="get" action="{{ prefix }}/workspaces/{{ ws.id }}/failures" class="inline">
+  <div class="field"><label for="station_id">Station</label><select id="station_id" name="station_id" onchange="this.form.submit()">
+    <option value="">every station</option>
+    {% for s in view.stations %}<option value="{{ s.id }}"{{ " selected" if s.id == view.station_id else "" }}>{{ s.name }}</option>{% endfor %}
+  </select></div>
+</form></div>
+
+{% for pr in view.problems %}<div class="note bad"><b>{{ pr.station }}</b>: its rescue requests cannot be read: {{ pr.why }}</div>{% endfor %}
+
+<div class="stats" style="margin-bottom:16px">
+  <div class="stat"><div class="k">Failures</div><div class="v">{{ view.total }}</div><div class="s">{% if view.total > view.episodes | length %}newest {{ view.episodes | length }} shown{% else %}failed or to review{% endif %}</div></div>
+  {% for t, n in view.counts.items() if n %}<div class="stat"><div class="k">{{ t | replace("_", " ") }}</div><div class="v">{{ n }}</div></div>{% endfor %}
+</div>
+
+{% if view.episodes %}
+{% for r in view.episodes %}
+<div class="card">
+  <div class="head" style="margin-bottom:6px"><div>
+    <b>{{ r.station }}</b> <span class="muted small">{{ r.start_time_ns | when }}</span>
+    <div class="mono muted small" title="{{ r.episode_id }}">{{ r.episode_id }}</div>
+  </div>
+  <div>{% if r.failure_label %}<span class="pill bad">{{ r.failure_label | replace("_", " ") }}</span>{% endif %}{% if r.needs_review %} <span class="pill warn">needs review</span>{% endif %}{% if r.rescued %} <span class="pill accent">rescued</span>{% endif %}</div></div>
+  <dl class="kv">
+    <dt>Ended</dt><dd>{{ r.end_reason or "unknown" }}, outcome {{ r.outcome or "unknown" }}</dd>
+    <dt>Monitors</dt><dd>{{ r.alerts | join(", ") if r.alerts else "none fired" }}</dd>
+    <dt>Session</dt><dd>{{ m.rid(r.session_id) }}</dd>
+    {% if r.rescue %}<dt>Rescue</dt><dd>{{ r.rescue.rung | replace("_", " ") }}, resolved by <span class="mono">{{ r.rescue.resolved_by | short }}</span>: {{ r.rescue.how }}</dd>{% endif %}
+  </dl>
+</div>
+{% endfor %}
+{% else %}
+<div class="card"><p class="empty">No failed episode{{ " on this station" if view.station_id else "" }}.</p></div>
+{% endif %}
+{% endblock %}

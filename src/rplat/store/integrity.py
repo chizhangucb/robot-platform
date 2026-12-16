@@ -131,6 +131,14 @@ KEY_PREFIX = "key:"
 FENCE_LIFECYCLE = frozenset({*FENCE_EVENTS, "raw_session_delete_cancelled", "raw_session_delete_aborted"})
 
 
+class WritesBusy(RuntimeError):
+    """``hold_writes`` could not take the database's write lock in time: another writer holds it."""
+
+
+class HoldUnsupported(RuntimeError):
+    """This meta adapter cannot hold every writer off (``hold_writes``)."""
+
+
 class Fenced(ValueError):
     """A record names an id that retention is deleting (or has deleted): refused, nothing written."""
 

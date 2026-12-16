@@ -6,6 +6,7 @@ import shutil
 import pyarrow.parquet as pq
 import pytest
 from data_helpers import STEP, T0, jpeg, new_writer, record_episode
+from export_helpers import side_door_grant
 
 from rplat.data.index import RAW_TABLES, TABLES, Index, RebuildError, build_records, describe
 from rplat.data.session import SessionReader, recover_unsealed, sha256_file
@@ -105,7 +106,7 @@ def test_what_people_decide_lives_in_labels_and_survives_a_rebuild(tmp_path):
     idx.add_label(ep2, "failure_label", "dropped the ball")
     idx.add_label(ep2, "label", "needs_regrasp")
     idx.add_label(ep2, "validity_flag", "needs_review")
-    idx.add_label(ep1, "allowed_export", "lerobot_v3")
+    side_door_grant(idx, ep1, "lerobot_v3")  # a row as main wrote it: a rebuild keeps it
     idx.set_outcome(ep2, "success")  # corrected later: the latest decision wins
     idx.rebuild(raw)
     e1, e2 = idx.episodes(w.meta.session_id)

@@ -52,6 +52,7 @@ from rplat.adapters.policy.http import (
     RemoteTimeout,
     ServerRefused,
     WrongReply,
+    _error_line,
     round_trips,
     served_identity,
 )
@@ -171,7 +172,7 @@ class VendorPolicy(Policy):
                         for p in observation_spec or ())
             act = action_spec if isinstance(action_spec, ActionSpec) else ActionSpec.model_validate(action_spec)
         except (ValidationError, TypeError) as e:
-            raise ValueError(f"the specs do not validate: {' '.join(str(e).split())[:300]}") from None
+            raise ValueError(f"the specs do not validate: {_error_line(e)}") from None
         if not obs:
             raise ValueError("observation_spec is empty: a remote policy reads at least one observation")
         if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
