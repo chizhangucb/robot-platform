@@ -478,6 +478,10 @@ def _person_problems(meta: Any, ws: str, mid: Any, subject: Any, label: str,
 # ---------------------------------------------------------------- the ledger
 
 
+class _Nothing(Exception):
+    """Nothing to write (``record_shortfall``: nothing is short)."""
+
+
 def row_id(workspace_id: str, seq: int) -> str:
     from rplat.schema import derived_id
 
@@ -500,6 +504,8 @@ class Row:
     attempt: int | None = None
     #: An actual settled by hand (``Ledger.settle``): who settled it and why.
     settled: dict[str, Any] | None = None
+    #: A shortfall (``Ledger.record_shortfall``): an actual that adds to this earlier actual of the same estimate.
+    adds_to: str | None = None
 
 
 @dataclass
@@ -513,7 +519,12 @@ class LedgerState:
         return [r for r in self.rows if r.entry.kind == "estimate"]
 
     def actual_of(self, estimate_id: str) -> Row | None:
-        return next((r for r in self.rows if r.against == estimate_id), None)
+        """The estimate's actual (its first; a shortfall adds to it and is counted in ``actuals_total``)."""
+        return next((r for r in self.rows if r.against == estimate_id and r.adds_to is None), None)
+
+    def charged(self, estimate_id: str) -> Decimal:
+        """Everything recorded against the estimate: its actual and any shortfalls."""
+        return sum((r.entry.amount for r in self.rows if r.against == estimate_id), Decimal("0.00"))
 
     @property
     def actuals_total(self) -> Decimal:
@@ -584,8 +595,11 @@ class Ledger:
             settled = note.get("settled")
             if settled is not None and not (entry.kind == "actual" and isinstance(settled, dict)):
                 problems.append(f"ledger row {seq}: its hand settlement does not read")
+            adds_to = note.get("adds_to")
+            if adds_to is not None and not (entry.kind == "actual" and isinstance(adds_to, str)):
+                problems.append(f"ledger row {seq}: the actual it adds to does not read")
             rows.append(Row(seq, entry, against, note.get("request_id"), note.get("approval_id"), run_id, attempt,
-                            settled))
+                            settled, adds_to if isinstance(adds_to, str) else None))
             seq += 1
         versions[(CostEntry.record_kind(), row_id(self.workspace_id, seq))] = None  # the free slot
         stray = sorted(set(found) - {r.entry.id for r in rows})
@@ -600,6 +614,12 @@ class Ledger:
             est = by_id.get(r.against)
             if est is None or est.entry.kind != "estimate" or est.seq >= r.seq:
                 problems.append(f"ledger row {r.seq} is an actual against {r.against}, which is no earlier estimate")
+            if r.adds_to is not None:  # a shortfall: names the estimate's first actual, an earlier row
+                first = by_id.get(r.adds_to)
+                if first is None or first.seq >= r.seq or first.against != r.against or first.adds_to is not None:
+                    problems.append(f"ledger row {r.seq} adds to {r.adds_to}, which is not the first actual of "
+                                    f"{r.against}")
+                continue
             if r.against in seen:
                 problems.append(f"estimate {r.against} has two actuals")
             seen.add(r.against)
@@ -714,6 +734,36 @@ class Ledger:
 
         return self._append(make)
 
+    def record_shortfall(self, estimate_id: str, total: Any, *, recorded_by: str | None,
+                         training_job_id: str | None = None, note: str = "") -> Any:
+        """The provider charged ``total`` for the job behind ``estimate_id``, more than is recorded against it (an
+        actual settled by hand, or recorded before the provider's figure was in): record the difference as an actual
+        that adds to the first. None when nothing is short. Like any actual, never refused by the cap: it happened."""
+        from rplat.schema import CostEntry
+
+        want = money(total, "provider charge")
+        out: list[Any] = [None]
+
+        def make(st: LedgerState, seq: int, pins: dict) -> Any:
+            first = st.actual_of(estimate_id)
+            if first is None:
+                raise SpendRefused(f"estimate {estimate_id} has no actual to add to")
+            short = want - st.charged(estimate_id)
+            if short <= 0:
+                raise _Nothing()
+            d = {"seq": seq, "against": estimate_id, "adds_to": first.entry.id,
+                 "why": (note or f"the provider charged {_s(want)}, {_s(short)} more than recorded")[:400]}
+            return CostEntry(id=row_id(self.workspace_id, seq), workspace_id=self.workspace_id, kind="actual",
+                             amount=short, currency=first.entry.currency, provider=first.entry.provider,
+                             resource=first.entry.resource, basis=f"shortfall against {estimate_id}",
+                             training_job_id=training_job_id, recorded_by=recorded_by, note=_note(d))
+
+        try:
+            out[0] = self._append(make)
+        except _Nothing:
+            pass
+        return out[0]
+
     def settle(self, estimate_id: str, amount: Any, *, reason: str, member_id: str, approver: Any = None,
                run: tuple[str, int] | None = None) -> Any:
         """Close a stranded estimate by hand: record its actual at ``amount``, named in the ledger as settled by
@@ -722,12 +772,18 @@ class Ledger:
         its actual already, a blank reason, a malformed member, and an estimate admitted for a compute run's attempt
         unless ``run`` names that attempt (``rplat jobs close`` checks the run first).
 
-        At or above the estimate frees nothing under the cap, so any member may settle. Below it frees money, so it
-        takes the same yes as spend above the threshold: ``approver.person`` (a person signed in, holding
-        ``train:run`` in the workspace, read fresh; ``ApprovalRefused`` otherwise), who is then the one recorded."""
-        from rplat.schema import CostEntry, is_id
+        Exactly at the estimate changes nothing under the cap, so any member of this workspace may settle. Any other
+        amount moves money under the cap (below frees it; above spends it, and a large one would freeze all spend), so
+        it takes the same yes as spend above the threshold: ``approver.person`` (a person signed in, holding
+        ``train:run`` in the workspace, read fresh and read again, pinned, in the step that writes;
+        ``ApprovalRefused`` otherwise), who is then the one recorded. ``member_id`` must be a member of this
+        workspace in this home."""
+        from rplat.schema import CostEntry, Member, is_id
 
-        amt = money(amount, "settled amount")
+        try:
+            amt = money(amount, "settled amount")
+        except ValueError as e:
+            raise SpendRefused(str(e)) from None
         if not isinstance(reason, str) or not reason.strip():
             raise SpendRefused("a hand settlement needs a reason")
         if not is_id(member_id, "mem"):
@@ -745,19 +801,29 @@ class Ledger:
                                    f"rplat jobs close {est.run_id} --attempt {est.attempt}, which checks the run first")
             return est
 
+        def asker(pins: dict) -> None:
+            m = self.meta.try_get(Member, member_id)
+            if m is None or m.workspace_id != self.workspace_id:
+                raise SpendRefused(f"member {member_id} is not a member of workspace {self.workspace_id} in this home")
+            pins[(Member.record_kind(), member_id)] = self.meta.get_versioned(Member, member_id)[1]
+
+        asker({})
         est = find(self.state())
         who: dict[str, Any] | None = None
-        if amt < est.entry.amount:
+        if amt != est.entry.amount:
             if approver is None:
-                raise SpendRefused(f"settling {estimate_id} at {_s(amt)}, below its estimate {_s(est.entry.amount)}, "
-                                   "frees money under the cap: it needs a person signed in (rplat login)")
+                how = "below" if amt < est.entry.amount else "above"
+                raise SpendRefused(f"settling {estimate_id} at {_s(amt)}, {how} its estimate {_s(est.entry.amount)}, "
+                                   f"{'frees' if how == 'below' else 'spends'} money under the cap: it needs a person "
+                                   "signed in (rplat login)")
             who = approver.person(self.meta, self.workspace_id)
 
         def make(st: LedgerState, seq: int, pins: dict) -> Any:
             e = find(st)
+            asker(pins)
             if who is not None:  # the person read above, read again and pinned: a role lost before the write refuses
                 problems = _person_problems(self.meta, self.workspace_id, who["member_id"], who["subject"],
-                                            "settling below the estimate", pins)
+                                            "settling off the estimate", pins)
                 if problems:
                     raise SpendRefused(problems)
             by = who["member_id"] if who else member_id
@@ -787,6 +853,6 @@ class Ledger:
                           "currency": r.entry.currency, "provider": r.entry.provider, "resource": r.entry.resource,
                           "basis": r.entry.basis, "against": r.against, "training_job_id": r.entry.training_job_id,
                           "request_id": r.request_id, "approval_id": r.approval_id,
-                          "run_id": r.run_id, "attempt": r.attempt, "settled": r.settled,
+                          "run_id": r.run_id, "attempt": r.attempt, "settled": r.settled, "adds_to": r.adds_to,
                           "recorded_by": r.entry.recorded_by,
                           "at": r.entry.created_at.isoformat()} for r in st.rows]}

@@ -14,7 +14,8 @@ import sys
 from decimal import Decimal
 
 import pytest
-from b14_kit import MEM, WS, cloud, dead_runner, drop_first, home, ledger_rows, policy, run
+from b14_kit import MEM, WS, cloud, dead_runner, drop_first, ledger_rows, policy, run
+from b14_kit import home as _bare_home
 from typer.testing import CliRunner
 
 from rplat.adapters.compute.fake_cloud import FakeCloud
@@ -23,6 +24,20 @@ from rplat.improve import jobs
 from rplat.improve.ledger import (ApprovalRefused, Estimate, Ledger, NoSignedInMember, SignedInApprover,
                                   SpendRefused)
 from rplat.slots import JobSpec
+
+
+def _member(meta) -> None:
+    """MEM, a member of WS in this home (a hand settlement is asked by a member of the workspace)."""
+    from rplat.schema import Member
+
+    if meta.try_get(Member, MEM) is None:
+        meta.put(Member(id=MEM, workspace_id=WS, kind="person", display_name="settler"))
+
+
+def home(tmp_path):
+    p = _bare_home(tmp_path)
+    _member(p.meta)
+    return p
 
 
 class Killed(BaseException):
@@ -124,6 +139,10 @@ def cli(tmp_path, monkeypatch):
     monkeypatch.delenv("RPLAT_LOGIN", raising=False)
     monkeypatch.delenv("RPLAT_TOKEN", raising=False)
 
+    from rplat.platform import Platform
+
+    _member(Platform().meta)
+
     def go(*args, code=0):
         r = CliRunner().invoke(build_app(), [str(a) for a in args])
         assert r.exit_code == code, r.output
@@ -205,6 +224,11 @@ def test_an_unknown_submit_is_closed_by_hand_only_once_nothing_could_be_its_mach
     with pytest.raises(jobs.JobsRefused, match="its runner is this process"):
         jobs.close_attempt(p, amount=est["amount"], **args)
     monkeypatch.setattr(jobs, "_runner_state", lambda c: ("unknown", "its runner ran on 'other-host'"))
+    with pytest.raises(jobs.JobsRefused, match="may still be inside submit"):  # Round 1: an empty list proves nothing
+        jobs.close_attempt(p, amount=est["amount"], **args)
+    import time
+
+    args["now"] = time.time() + jobs.SUBMIT_S + jobs.STALE_S + 1
     stray = FakeCloud(root=tmp_path / "books", usd_per_hour=36.0)
     jid = stray.submit(JobSpec(name="stray", command=("sleep", "60"), max_cost_usd=1.0, max_seconds=60))
     try:
@@ -462,12 +486,176 @@ def test_a_close_below_the_estimate_asks_its_person_before_it_reads_the_provider
             return {"member_id": MEM, "subject": "alice", "roles": ["engineer"]}
 
     yes = YesThenBill()
+    later = time.time() + jobs.SUBMIT_S + jobs.STALE_S + 1
     with pytest.raises(jobs.JobsRefused, match="i-late"):
         jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="0.00", reason="nothing listed",
-                           member_id=MEM, approver=yes, adapter=listed, policy=policy())
+                           member_id=MEM, approver=yes, adapter=listed, policy=policy(), now=later)
     assert _outstanding(p) == Decimal("2.00")
     listed.rs.clear()
-    with pytest.raises(jobs.JobsRefused, match="settling below the estimate"):  # no signed-in person here
+    with pytest.raises(jobs.JobsRefused, match="settling off the estimate"):  # no signed-in person here
         jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="0.00", reason="nothing listed",
-                           member_id=MEM, approver=yes, adapter=listed, policy=policy())
+                           member_id=MEM, approver=yes, adapter=listed, policy=policy(), now=later)
     assert _outstanding(p) == Decimal("2.00")
+
+
+# ---------------------------------------------------------------- PR 112 round 1 (live lane: money past the cap)
+
+
+def _alice(p):
+    from a11_kit import people
+
+    ppl = people(p.meta, WS)
+    return SignedInApprover(ppl.access, ppl.alice)
+
+
+def _priced(job_id: str, usd: float, state: str = "stopped"):
+    from rplat.adapters.compute._paid import Resource
+
+    return Resource(id=f"i-{job_id}", job_id=job_id, state=state, usd_per_hour=36.0, cost_usd=usd, started_at=0.0)
+
+
+def test_a_runner_whose_attempt_was_closed_during_its_submit_stops_its_job_and_records_the_charge(tmp_path):
+    """Round 1 blocker 1: a close (at 0.00) while a runner on another host was inside submit; the runner then
+    journaled its attempt anyway, ran the job, and it billed against a 0.00 actual. Now the attempt entry is
+    written only if the attempt has no end: the runner cancels and tears the job down, records what the provider
+    charged beyond the 0.00, and alerts."""
+    p, fc = home(tmp_path), cloud(tmp_path)
+    yes = _alice(p)
+
+    class ClosedMeanwhile(FakeCloud):
+        def submit_resumable(self, job, resume_from):
+            jid = super().submit_resumable(job, resume_from)
+            (j,) = jobs.journals(p.meta, WS)
+            led = Ledger(p.meta, WS, policy())
+            est = led.state().rows[-1]
+            led.settle(est.entry.id, "0.00", reason="closed while submitting", member_id=MEM, approver=yes,
+                       run=(j.run_id, 1))
+            jobs._end_attempt(p.meta, WS, j.run_id, 1, state="failed", dropped=False, cost_usd=0.0, seconds=0.0,
+                              closed_by=MEM, detail="closed by hand")
+            return jid  # it bills (a cent per started second) before the runner sees the close
+
+    sc = ClosedMeanwhile(root=fc.root, usd_per_hour=36.0, poll_s=0.01)
+    r = run(p, sc, cmd=["sleep", "30"])
+    j = jobs.journal(p.meta, WS, r.run_id)
+    assert j.attempts() == [], "no attempt entry under a closed attempt"
+    assert all(not x.billing for x in sc.resources()), "its job is torn down"
+    charged = sum(x.cost_usd for x in sc.resources())
+    rows = ledger_rows(p)
+    assert charged > 0 and rows[-1]["adds_to"] == rows[-2]["id"], rows
+    assert Decimal(Ledger(p.meta, WS, policy()).summary()["actuals"]) == jobs.cents_up(charged)
+    from rplat.schema import Event
+
+    whys = [e.data.get("why", "") for e in p.meta.find(Event, type=jobs.LEFTOVER)]
+    assert any("a job started under a closed attempt" in w for w in whys)
+    assert any("charged more than its actual" in w for w in whys)
+
+
+def test_a_claim_on_another_host_with_no_job_named_waits_out_a_submit_before_a_close(tmp_path):
+    """Round 1 blocker 1: another host's runner reads unknown, and an empty provider list let a close at 0.00 go
+    ahead while that runner was still inside submit."""
+    import time
+
+    p, rid = home(tmp_path), "job_00000000000000d1"
+    _orphan_claim(p, rid, attempt_entry=False)
+    args = dict(workspace_id=WS, run_id=rid, attempt=1, amount="1.00", reason="nothing listed", member_id=MEM,
+                adapter=_Listed(), policy=policy())
+    with pytest.raises(jobs.JobsRefused, match="may still be inside submit"):
+        jobs.close_attempt(p, **args)
+    assert _outstanding(p) == Decimal("1.00")
+    done = jobs.close_attempt(p, now=time.time() + jobs.SUBMIT_S + jobs.STALE_S + 1, **args)
+    assert done.wrote_actual and _outstanding(p) == 0
+
+
+def test_a_close_is_refused_while_the_runner_runs_here_even_after_its_attempt_ended(tmp_path):
+    """Round 1 blocker 2: the live-runner check applied only while the attempt had no end; a runner between its
+    attempt_end and its actual lost its actual to the hand amount."""
+    import time
+
+    p = home(tmp_path)
+    rid = "job_00000000000000d2"
+    est = Ledger(p.meta, WS, policy()).admit(_estimate("1.00"), requested_by=MEM, run=(rid, 1))
+    jobs.append(p.meta, WS, rid, "run", target="gpu", adapter="fake_cloud", name="fit", max_seconds=60.0,
+                paid=True, member_id=MEM)
+    jobs.append(p.meta, WS, rid, "claim", attempt=1, runner=jobs._runner())  # this process: alive
+    jobs.append(p.meta, WS, rid, "attempt", attempt=1, job_id="fc-x", estimate_id=est.id, max_seconds=60.0,
+                started_at=time.time())
+    jobs._end_attempt(p.meta, WS, rid, 1, state="succeeded", dropped=False, cost_usd=0.09, seconds=1.0)
+    with pytest.raises(jobs.JobsRefused, match="its runner is this process"):
+        jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="1.00", reason="x", member_id=MEM,
+                           adapter=_Listed([_priced("fc-x", 0.09)]), policy=policy())
+    assert _outstanding(p) == Decimal("1.00")
+
+
+def test_a_close_below_what_the_provider_says_the_job_charged_is_refused(tmp_path):
+    """Round 1 blocker 2: the provider's list (read by the close) priced the job at 0.09, and a close at 0.00
+    went ahead."""
+    p, rid = home(tmp_path), "job_00000000000000d3"
+    _orphan_claim(p, rid, attempt_entry=True)
+    listed = _Listed([_priced("fc-settled", 0.09)])
+    args = dict(workspace_id=WS, run_id=rid, attempt=1, reason="from the bill", member_id=MEM, approver=_alice(p),
+                adapter=listed, policy=policy())
+    with pytest.raises(jobs.JobsRefused, match="charged 0.09, more than 0.05"):
+        jobs.close_attempt(p, amount="0.05", **args)
+    assert _outstanding(p) == Decimal("1.00")
+    assert jobs.close_attempt(p, amount="0.09", **args).amount == "0.09"
+
+
+def test_a_charge_above_an_actual_already_written_is_recorded_and_alerted(tmp_path):
+    """Round 1 blocker 2: _record_actual silently kept a hand actual below what the provider charged."""
+    from rplat.schema import Event
+
+    p, rid = home(tmp_path), "job_00000000000000d4"
+    est = _orphan_claim(p, rid, attempt_entry=True)
+    led = Ledger(p.meta, WS, policy())
+    led.settle(est.id, "0.00", reason="looked idle", member_id=MEM, approver=_alice(p), run=(rid, 1))
+    row, wrote = jobs._record_actual(led, p.meta, WS, rid, 1, est.id, 0.09, MEM, "attempt 1: succeeded")
+    assert not wrote and row.amount == Decimal("0.00")
+    s = Ledger(p.meta, WS, policy()).summary()
+    assert s["ok"] and s["actuals"] == "0.09" and s["outstanding"] == "0.00"
+    assert [r["amount"] for r in s["rows"] if r["kind"] == "actual"] == ["0.00", "0.09"]
+    assert jobs.list_runs(p, WS)[0]["spent"] == "0.09"
+    assert any("charged more than its actual" in e.data.get("why", "") for e in p.meta.find(Event, type=jobs.LEFTOVER))
+    jobs._record_actual(led, p.meta, WS, rid, 1, est.id, 0.09, MEM, "again")  # once only
+    assert Ledger(p.meta, WS, policy()).summary()["actuals"] == "0.09"
+
+
+def test_a_settlement_off_the_estimate_either_way_needs_a_person_and_a_real_member(tmp_path):
+    """Round 1 item 3: above the estimate needed no person and had no bound (1,000,000.00 froze all spend), and a
+    well-formed member id that is no member was taken."""
+    p = home(tmp_path)
+    led = Ledger(p.meta, WS, policy())
+    est = led.admit(_estimate("1.00"), requested_by=MEM)
+    for amt in ("1.01", "1000000.00"):
+        with pytest.raises(SpendRefused, match="above its estimate.*needs a person"):
+            led.settle(est.id, amt, reason="x", member_id=MEM)
+    with pytest.raises(SpendRefused, match="not a member of workspace"):
+        led.settle(est.id, "1.00", reason="x", member_id="mem_0000000000000001")
+    with pytest.raises(SpendRefused, match="settled amount"):
+        led.settle(est.id, "1,000", reason="x", member_id=MEM)
+    assert _outstanding(p) == Decimal("1.00")
+    assert led.settle(est.id, "1.20", reason="the bill", member_id=MEM, approver=_alice(p)).amount == Decimal("1.20")
+
+
+def test_rplat_ledger_settle_with_a_bad_amount_is_refused_not_a_traceback(cli):
+    from rplat.platform import Platform
+    from rplat.station.snapshot import LOCAL_WORKSPACE_ID
+
+    p = Platform()
+    est = Ledger(p.meta, LOCAL_WORKSPACE_ID, policy()).admit(_estimate("1.00"), requested_by=MEM)
+    out = cli("ledger", "settle", est.id, "--amount", "abc", "--reason", "x", "--member", MEM, code=2).output
+    assert "refused" in out and "Traceback" not in out
+
+
+def test_a_close_of_an_estimate_already_settled_says_its_amount_is_not_used_and_journals_the_ledger_figure(tmp_path):
+    """Round 1 item 5: the given amount was ignored without a word, and the attempt end said that amount, not the
+    ledger's."""
+    import time
+
+    p, rid = home(tmp_path), "job_00000000000000d5"
+    est = _orphan_claim(p, rid, attempt_entry=True)
+    Ledger(p.meta, WS, policy()).settle(est.id, "1.00", reason="first", member_id=MEM, run=(rid, 1))
+    done = jobs.close_attempt(p, workspace_id=WS, run_id=rid, attempt=1, amount="0.30", reason="second",
+                              member_id=MEM, adapter=_Listed(), policy=policy(),
+                              now=time.time() + jobs.SUBMIT_S + jobs.STALE_S + 1)
+    assert "already settled at 1.00" in done.note and "0.30 given is not used" in done.note
+    assert done.attempt_end["cost_usd"] == 1.0 and done.amount == "1.00"

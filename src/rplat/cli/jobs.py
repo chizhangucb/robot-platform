@@ -343,7 +343,8 @@ def register(app: typer.Typer) -> None:
     def close_cmd(ctx: typer.Context, run: str = typer.Argument(..., help="Run id (job_...)."),
                   attempt: int = typer.Option(..., "--attempt", help="The attempt to close."),
                   amount: str = typer.Option(..., "--amount", help="What it cost, as plain money (\"0.40\"), in "
-                                             "the ledger's currency. Below its estimate needs a person signed in."),
+                                             "the ledger's currency. Anything but its estimate needs a person "
+                                             "signed in."),
                   reason: str = typer.Option(..., "--reason", help="Why it is closed by hand (recorded)."),
                   member: str = typer.Option(..., "--member", help="Member id of who closes it."),
                   workspace: str = WorkspaceOption, settings: Path = SpendOption,
@@ -368,6 +369,6 @@ def register(app: typer.Typer) -> None:
             + (f"  actual {res.amount} ({res.actual_id})" if res.actual_id else "  (no estimate to settle)"),
             "  attempt end written" if res.attempt_end else "  attempt already had its end",
             f"  run ended {res.run_end['state']}" if res.run_end else "  run not ended (other attempts open, or it "
-            "already has an end)"]))
+            "already has an end)"] + ([f"  note: {res.note}"] if res.note else [])))
 
     app.add_typer(grp, name="jobs")

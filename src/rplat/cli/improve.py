@@ -263,7 +263,8 @@ def register(app: typer.Typer) -> None:
     @lgrp.command("settle")
     def ledger_settle(ctx: typer.Context, estimate: str = typer.Argument(..., help="Estimate row id (cost_...)."),
                       amount: str = typer.Option(..., "--amount", help="What the job cost, as plain money "
-                                                 "(\"0.40\"). Below the estimate needs a person signed in."),
+                                                 "(\"0.40\"). Anything but the estimate needs a person "
+                                                 "signed in."),
                       reason: str = typer.Option(..., "--reason", help="Why it is settled by hand (recorded)."),
                       member: str = typer.Option(..., "--member", help="Member id of who settles it."),
                       workspace: str = WorkspaceOption, settings: Path = SettingsOption,
