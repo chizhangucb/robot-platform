@@ -191,3 +191,46 @@ def test_a_held_block_alone_keeps_sigterm_default_action():
     """)
     r = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
     assert r.returncode == -signal.SIGTERM and "survived" not in r.stdout
+
+
+WINDOW_SCRIPT = textwrap.dedent("""
+    import json, signal, sys
+    sig = getattr(signal, sys.argv[1])
+    signal.signal(sig, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_SETMASK, [])
+    from rplat import stop_signals
+    from rplat.safety.proof import fake_station
+    real, shot = stop_signals._hand_to_taker, []
+
+    def window():  # the handler is in place, the stop thread not yet told: the last step of putting it in
+        if not shot:
+            shot.append(True)
+            signal.raise_signal(sig)
+        real()
+
+    stop_signals._hand_to_taker = window
+    robot, s0 = fake_station(2.0)
+    out = {}
+    try:
+        with stop_signals.armed(s0, what="probe"):
+            s0.command(robot.observe().joints)
+        out["ended"] = "returned"
+    except BaseException as e:
+        out["ended"] = type(e).__name__
+        out["exit_code"] = stop_signals.exit_code(e)
+    out.update(shot=bool(shot), latched=s0.latched, armed=s0.armed, writes=s0.arm_writes)
+    print(json.dumps(out))
+""")
+
+
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGHUP"])
+def test_sigterm_while_the_scope_puts_its_handler_in_ends_the_run_like_a_ctrl_c(sig):
+    """A SIGTERM or SIGHUP that lands once the scope's handler is in, before the scope is done going in: latched,
+    nothing armed, and the run ends with ``Terminated``. Before, the scope took it for the default action and the
+    process was killed on the way in."""
+    r = subprocess.run([sys.executable, "-c", WINDOW_SCRIPT, sig], capture_output=True, text=True, timeout=60,
+                       cwd=Path(__file__).resolve().parents[2])
+    assert r.returncode == 0, (r.returncode, r.stderr[-2000:])
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert out == {"ended": "Terminated", "exit_code": 128 + getattr(signal, sig), "shot": True, "latched": True,
+                   "armed": False, "writes": 0}, out

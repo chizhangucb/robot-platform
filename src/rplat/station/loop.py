@@ -150,22 +150,31 @@ class _FrozenHeap:
     with nothing armed. An interrupt there leaves at worst the heap thawed and not yet collected.
 
     Overlapping episodes (one starts on a thread before another ends) never bring the count to 0, so on their own they
-    would keep the heap frozen, and growing, for good. Once ``MAX_FROZEN_EPISODES`` episodes have frozen since the
-    last thaw, a new one first waits (``make_room``, before its scope, with nothing of it armed) until every counted
+    would keep the heap frozen, and growing, for good. Once ``MAX_FROZEN_EPISODES`` episodes have been let through
+    or frozen since the last thaw, a new one first waits (``make_room``, before its scope, with nothing of it armed;
+    the check and the count are one step, so episodes starting together cannot all pass) until every counted
     episode has ended, so the last one's end thaws and collects; it waits at most ``THAW_WAIT_S`` and never for a
     System 0 armed outside an episode (the heap then stays frozen, as before, and ``make_room`` says why)."""
 
     _lock = threading.Lock()
     _ended = threading.Condition()  # told whenever an episode counts itself out or the heap is thawed
     _users = 0
-    _since_thaw = 0  # episodes that froze the heap since it was last thawed and collected
+    _since_thaw = 0  # episodes let through (``make_room``) or frozen since the heap was last thawed and collected
+    _admitted = 0  # of those, the ones ``make_room`` let through that have not frozen yet
     _waiting = 0  # episodes waiting in ``make_room`` now
+
+    def __init__(self, admitted: bool = False) -> None:
+        self._ticket = admitted  # let through by ``make_room``: already counted toward the bound
 
     def __enter__(self) -> None:
         with _FrozenHeap._lock:
             gc.freeze()
             _FrozenHeap._users += 1
-            _FrozenHeap._since_thaw += 1
+            if self._ticket:
+                self._ticket = False
+                _FrozenHeap._admitted -= 1
+            else:
+                _FrozenHeap._since_thaw += 1
 
     def __exit__(self, *exc: Any) -> bool:
         with _FrozenHeap._lock:
@@ -174,39 +183,55 @@ class _FrozenHeap:
             _FrozenHeap._ended.notify_all()
         return False
 
+    def release(self) -> None:
+        """Let through and never frozen (the episode failed going in): its place under the bound goes back."""
+        with _FrozenHeap._lock:
+            if self._ticket:
+                self._ticket = False
+                _FrozenHeap._admitted -= 1
+                _FrozenHeap._since_thaw = max(0, _FrozenHeap._since_thaw - 1)
+
     @staticmethod
     def thaw_if_last() -> None:
         with _FrozenHeap._lock:  # an episode entering meanwhile waits here, before it arms
             if _FrozenHeap._users == 0 and run_if_none_armed(_thaw_and_collect):
-                _FrozenHeap._since_thaw = 0
+                _FrozenHeap._since_thaw = _FrozenHeap._admitted  # let through, not frozen yet: they still count
         with _FrozenHeap._ended:
             _FrozenHeap._ended.notify_all()
 
     @staticmethod
-    def make_room(timeout_s: float | None = None) -> str | None:
-        """Before an episode's scope: once ``MAX_FROZEN_EPISODES`` episodes froze the heap since its last thaw, wait
-        until no episode is counted, then thaw and collect if no System 0 is armed. None when the heap is under the
-        bound (or was thawed here), else why it stays frozen. Interruptible: nothing of this episode is armed."""
+    def make_room(timeout_s: float | None = None) -> tuple[_FrozenHeap, str | None]:
+        """Before an episode's scope: once ``MAX_FROZEN_EPISODES`` episodes were let through or froze the heap since
+        its last thaw, wait until no episode is counted, then thaw and collect if no System 0 is armed. The check and
+        the count are one step under the lock, so episodes starting together never pass the bound between them.
+        Returns the episode's heap scope (counted already; ``release`` it if the episode never enters it) and None,
+        or why the heap stays frozen. Interruptible: nothing of this episode is armed or counted until it returns."""
         timeout_s = THAW_WAIT_S if timeout_s is None else timeout_s
         end = time.monotonic() + timeout_s
+        left = timeout_s
         with _FrozenHeap._ended:
             _FrozenHeap._waiting += 1
         try:
             while True:
                 with _FrozenHeap._lock:
-                    if _FrozenHeap._since_thaw < MAX_FROZEN_EPISODES:
-                        return None
-                    if _FrozenHeap._users == 0:
+                    why: str | None = None
+                    h = _FrozenHeap
+                    # thaw only what froze: one let through and not yet frozen holds nothing to collect
+                    if h._since_thaw >= MAX_FROZEN_EPISODES and h._users == 0 and h._since_thaw > h._admitted:
                         if run_if_none_armed(_thaw_and_collect):
-                            _FrozenHeap._since_thaw = 0
-                            return None
-                        return (f"the heap stays frozen after {_FrozenHeap._since_thaw} episodes: a System 0 is "
-                                "armed outside any episode")
-                    users = _FrozenHeap._users
-                left = end - time.monotonic()
-                if left <= 0:
-                    return (f"the heap stays frozen after {_FrozenHeap._since_thaw} episodes: {users} other "
-                            f"episode(s) still ran after {timeout_s} s")
+                            h._since_thaw = h._admitted  # let through, not frozen yet: they still count
+                        else:
+                            why = (f"the heap stays frozen after {h._since_thaw} episodes: a System 0 is armed "
+                                   "outside any episode")
+                    if why is None and h._since_thaw >= MAX_FROZEN_EPISODES:
+                        left = end - time.monotonic()
+                        if left <= 0:
+                            why = (f"the heap stays frozen after {h._since_thaw} episodes: "
+                                   f"{h._users + h._admitted} other episode(s) still ran after {timeout_s} s")
+                    if why is not None or h._since_thaw < MAX_FROZEN_EPISODES:
+                        h._since_thaw += 1
+                        h._admitted += 1
+                        return _FrozenHeap(admitted=True), why
                 with _FrozenHeap._ended:  # woken by an episode's end; the short cap covers a wake before this wait
                     _FrozenHeap._ended.wait(min(left, 0.05))
         finally:
@@ -219,7 +244,8 @@ def _thaw_and_collect() -> None:
     gc.collect()
 
 
-stop_signals.wait_in(_FrozenHeap.__enter__, _FrozenHeap.__exit__)  # an interrupt there would leave the count wrong
+# an interrupt there would leave the count wrong
+stop_signals.wait_in(_FrozenHeap.__enter__, _FrozenHeap.__exit__, _FrozenHeap.release)
 
 
 #: an episode off the main thread with no working stop path: it does not arm, or holds before its first write
@@ -802,14 +828,15 @@ class ControlLoop:
         # thread no scope can put it in place: the episode arms only if the main thread's has (``_stop_path``)
         self._off_main = threading.current_thread() is not threading.main_thread()
         self._stop_path()
-        frozen = _FrozenHeap.make_room()  # before anything of this episode arms: other episodes may end meanwhile
-        if frozen is not None:
-            self._event("heap_frozen", {"why": frozen})
+        heap, frozen = _FrozenHeap.make_room()  # before anything of this episode arms: others may end meanwhile
         try:
-            with stop_signals.watching(), _FrozenHeap():
+            if frozen is not None:
+                self._event("heap_frozen", {"why": frozen})
+            with stop_signals.watching(), heap:
                 return self._run_episode(initial_condition, source=source, task_id=task_id, task_version=task_version,
                                          trial_plan_id=trial_plan_id, trial_index=trial_index)
         finally:
+            heap.release()  # counted by ``make_room`` and never entered: its place goes back
             _FrozenHeap.thaw_if_last()  # after the scope: System 0 disarmed, the stop handler put back
 
     def _stop_path(self, armed: bool = False) -> None:

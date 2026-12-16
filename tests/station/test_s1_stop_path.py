@@ -196,3 +196,44 @@ def test_with_a_system0_armed_outside_any_episode_the_next_episode_does_not_wait
     assert took < 10, took
     events = [e for e in SessionReader(rig.path).events() if e["type"] == "heap_frozen"]
     assert len(events) == 1 and "armed outside any episode" in events[0]["data"]["why"], events
+
+
+def test_episodes_starting_together_never_pass_the_frozen_bound_between_them(monkeypatch):
+    """Several episodes reach ``make_room`` together, one slot under the bound. Before, each read the count before
+    any had frozen, all were let through, and the heap froze past the bound (Grok self-check: 8 let through from 7,
+    frozen to 15). Now the check and the count are one step: past the bound an episode waits, and one let through
+    when the wait runs out says why."""
+    bound, n = 2, 4
+    monkeypatch.setattr(loop_mod, "MAX_FROZEN_EPISODES", bound, raising=False)
+    monkeypatch.setattr(loop_mod._FrozenHeap, "_since_thaw", bound - 1, raising=False)
+    monkeypatch.setattr(loop_mod._FrozenHeap, "_admitted", 0, raising=False)
+    monkeypatch.setattr(loop_mod._FrozenHeap, "_users", 0, raising=False)
+    got, lock, all_in = [], threading.Lock(), threading.Event()
+
+    def episode():
+        heap, why = loop_mod._FrozenHeap.make_room(timeout_s=0.5)
+        with lock:
+            got.append(why)
+            if len(got) == n:
+                all_in.set()
+        all_in.wait(10)  # none freezes before every one was let through or gave up waiting
+        try:
+            with heap:
+                pass
+        finally:
+            heap.release()
+            loop_mod._FrozenHeap.thaw_if_last()
+
+    threads = [threading.Thread(target=episode, name=f"ep{i}") for i in range(n)]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(20)
+    finally:
+        gc.unfreeze()
+    assert len(got) == n, got
+    plain = [w for w in got if w is None]
+    assert len(plain) <= bound, got  # one the bound already held, one after thawing it
+    assert all("still ran after 0.5 s" in w for w in got if w is not None), got
+    assert (loop_mod._FrozenHeap._users, loop_mod._FrozenHeap._admitted) == (0, 0)

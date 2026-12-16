@@ -440,16 +440,17 @@ def _drain() -> None:
         raise first
 
 
-def _install() -> bool:
+def _install(terminate: bool = False) -> bool:
     """Put the handler in place for every stop signal. False if it already is (an outer scope did). Nothing can be
     open without the handler, so a block or signal left listed by an interrupted scope is dropped (its effect was
-    the interrupt that cut that scope short)."""
+    the interrupt that cut that scope short). ``terminate`` (a ``watching`` scope) is set before the first handler
+    goes in, so a SIGTERM or SIGHUP on it is never taken for the default action."""
     if _st.installed:
         return False
     if not _st.draining:  # a follow-up that writes puts it back in place mid drain: what came is still to run
         _st.blocks.clear()
         _st.came.clear()
-    _st.terminate = False  # likewise no ``watching`` scope is open: one that is sets it right after this
+    _st.terminate = terminate  # likewise no scope is open: a stale value from an interrupted one goes
     # a new number before the first handler goes in: a signal on it from here counts against this number, and no
     # System 0 arms under it until it is marked in place
     _st.gen += 1
@@ -465,6 +466,7 @@ def _install() -> bool:
             _hand_to_taker()  # last: a signal before this is the main thread's, on our handler
     except BaseException:
         _uninstall()
+        _st.terminate = False
         raise
     return True
 
@@ -583,8 +585,8 @@ class watching:
             return self
         try:
             _st.busy = True
-            self._mine = _install()
-            if not _st.terminate:
+            self._mine = self._term = _install(terminate=True)  # set before its handler goes in
+            if not _st.terminate:  # under a held block's handler: from here on
                 _st.terminate = self._term = True
         finally:
             _st.busy = False
