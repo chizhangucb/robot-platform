@@ -9,7 +9,8 @@ moves and again at every cycle start: an open, skipped or cancelled changeover, 
 station (exit 1). ``--line-config`` is a YAML mapping of the adapter's settings (host, port, signals, ...).
 ``--simulate-line`` drives the line's side from this process too (fake PLC or a local test server; for proofs).
 Only simulated stations exist today; a real line on a simulated station still needs a start token for its outputs.
-Exit 0 when every cycle ran and finished, 1 when the station stopped early or was blocked, 2 on a bad argument.
+Exit 0 when every cycle ran and finished, 1 when the station stopped early, was blocked or failed (named, never a
+traceback), 2 on a bad argument, 128 + the signal on a stop signal (130 for Ctrl-C).
 """
 from __future__ import annotations
 
@@ -41,6 +42,11 @@ def _text(r: Any) -> str:
         if v:
             lines.append(f"  {k}: {v}")
     return "\n".join(lines)
+
+
+def _notes(e: BaseException) -> str:
+    """The notes a run added to what ended it (where its session is, a line log not stored), one per line."""
+    return "".join(f"\n  {n}" for n in getattr(e, "__notes__", ()))
 
 
 def register(app: typer.Typer) -> None:
@@ -113,7 +119,12 @@ def register(app: typer.Typer) -> None:
                                      policy_name=None if checkpoint else policy, checkpoint_id=checkpoint,
                                      episode_s=episode_s)
         except SessionInterrupted as e:
-            typer.echo(f"interrupted: session {e.result.path} is {e.result.file_state}", err=True)
+            # what else went wrong on the way out (a line log that could not be stored) is said too, by name
+            why = f"\n  stopped: {e.result.stopped}" if e.result.stopped else ""
+            typer.echo(f"interrupted: session {e.result.path} is {e.result.file_state}{why}{_notes(e)}", err=True)
+            raise typer.Exit(stop_signals.exit_code(e)) from None
+        except KeyboardInterrupt as e:  # before the session existed (station check, setup): nothing to seal
+            typer.echo(f"interrupted before the session started: {type(e).__name__}{_notes(e)}", err=True)
             raise typer.Exit(stop_signals.exit_code(e)) from None
         except (ChangeoverRefused, StationBlocked) as e:
             typer.echo(f"station blocked, nothing moved:\n{e}", err=True)
@@ -121,6 +132,12 @@ def register(app: typer.Typer) -> None:
         except (LineRefused, LoadRefused, ConfigError, ConnectionError, ValueError) as e:
             typer.echo(str(e), err=True)
             raise typer.Exit(2) from None
+        except Exception as e:  # noqa: BLE001 (a failure inside the run, System 0's start included: said by name)
+            if stop_signals.interrupted(e):  # a stop that landed inside a lazy import came back as that import's error
+                typer.echo(f"interrupted: {type(e).__name__}: {e}{_notes(e)}", err=True)
+                raise typer.Exit(stop_signals.exit_code(e)) from None
+            typer.echo(f"station stopped: {type(e).__name__}: {e}{_notes(e)}", err=True)
+            raise typer.Exit(1) from None
         emit(r.to_dict(), wants_json(ctx, as_json), _text(r))
         ok = (r.cycles == cycles and not r.ended and not r.session.stopped and not r.line_error
               and all(e.end_reason == "finished" for e in r.session.episodes))

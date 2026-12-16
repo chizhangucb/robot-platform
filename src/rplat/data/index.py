@@ -249,6 +249,17 @@ class IndexCorrupt(SessionError):
     """The index manifest cannot be read. Nothing is guessed: fix or rebuild the index."""
 
 
+class IndexBusy(TimeoutError):
+    """The index lock was not free within the wait asked for (``Index.locked(timeout_s=...)``): another process or
+    thread holds it. Nothing was done under it."""
+
+
+#: the longest pause between two tries of a lock wait with a deadline: a stop signal's handler runs on the main
+#: thread between tries (the stop signals are blocked there while a scope is open), so a stopped run leaves the
+#: wait within about this
+LOCK_POLL_MAX_S = 0.002
+
+
 def _refuse_staging_pointer(key: str) -> None:
     """An index row names the published file. It never names the generator's staging directory."""
     if STAGING_DIR_NAME in Path(key).parts:
@@ -445,11 +456,42 @@ def _none(v: Any) -> Any:
     return None if v == "" else v
 
 
+def _lock_wait(timeout_s: Any) -> float | None:
+    """A lock wait as given: None, or a positive number of seconds. Anything else is refused by name."""
+    if timeout_s is not None and (isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float))
+                                  or not 0 < timeout_s < 1e6):
+        raise ValueError(f"timeout_s must be a positive number of seconds, got {timeout_s!r}")
+    return timeout_s
+
+
+def _flock_within(f: Any, timeout_s: float, path: Path) -> None:
+    """Take ``flock(LOCK_EX)`` on ``f`` within ``timeout_s``, else raise ``IndexBusy``. Tries without blocking and
+    sleeps between tries (at most ``LOCK_POLL_MAX_S``): a blocking ``flock`` is one C call that a stop signal does
+    not cut short on a main thread with the stop signals blocked (``rplat.stop_signals``), so a stopped run would
+    wait for whoever holds the lock."""
+    deadline = time.monotonic() + timeout_s
+    pause = 0.0002
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            pass
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise IndexBusy(f"{path}: the index lock was not free within {timeout_s:g} s (another process or thread "
+                            "holds it)")
+        time.sleep(min(pause, left))
+        pause = min(pause * 2, LOCK_POLL_MAX_S)
+
+
 class Index:
     """The Parquet tables of one directory."""
 
-    def __init__(self, root: str | Path):
+    def __init__(self, root: str | Path, *, lock_timeout_s: float | None = None):
         self.root = Path(root)
+        #: the most every lock this object takes waits (``IndexBusy`` past it), opening included; None: no limit
+        self.lock_timeout_s = _lock_wait(lock_timeout_s)
         self.root.mkdir(parents=True, exist_ok=True)
         self.incomplete_imports: dict[str, str] = {}  # session id -> why the last rebuild left it out
         self.swept: list[str] = []  # what the last rebuild swept or rolled forward, one line per import
@@ -541,8 +583,11 @@ class Index:
         return owner[1] if owner is not None and owner[0] == os.getpid() else 0
 
     @contextmanager
-    def _locked(self) -> Iterator[None]:
-        """The writer lock. Reentrant within this object, so a step that already holds it can call one that takes it."""
+    def _locked(self, timeout_s: float | None = None) -> Iterator[None]:
+        """The writer lock. Reentrant within this object, so a step that already holds it can call one that takes it.
+        ``timeout_s``: wait at most this long for it, else raise ``IndexBusy`` (None: this object's
+        ``lock_timeout_s``, None by default: wait as long as it takes)."""
+        timeout_s = self.lock_timeout_s if timeout_s is None else timeout_s
         depth = self._depth()
         if depth:
             self._held.owner = (os.getpid(), depth + 1)
@@ -552,7 +597,10 @@ class Index:
                 self._held.owner = (os.getpid(), depth)
             return
         with open(self.root / ".lock", "a") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
+            if timeout_s is None:
+                fcntl.flock(f, fcntl.LOCK_EX)
+            else:
+                _flock_within(f, timeout_s, self.root / ".lock")
             self._held.owner = (os.getpid(), 1)
             try:
                 yield
@@ -560,10 +608,11 @@ class Index:
                 self._held.owner = None
                 fcntl.flock(f, fcntl.LOCK_UN)
 
-    def locked(self) -> Any:
+    def locked(self, timeout_s: float | None = None) -> Any:
         """The index lock, for a check and a write outside the index that must not interleave with another run's
-        (a station or task made on first use)."""
-        return self._locked()
+        (a station or task made on first use). ``timeout_s``: wait at most this long, else ``IndexBusy``; the wait
+        polls (never one blocking call), so a stop signal ends it within ``LOCK_POLL_MAX_S``."""
+        return self._locked(_lock_wait(timeout_s))
 
     def snapshot(self, tables: Sequence[str] = TABLES) -> dict[str, list[dict[str, Any]]]:
         """The rows of ``tables``, all from one generation: never one table from before a switch and one after."""

@@ -166,3 +166,67 @@ def test_a_stop_signal_while_the_station_waits_seals_and_indexes_the_session(hom
     stored = [dict(e.data) for e in Platform(Config.load()).meta.find(Event, type=SIGNAL_EVENT)]
     name = "Terminated: SIGTERM" if sig == "SIGTERM" else "KeyboardInterrupt"
     assert [(e["kind"], e["why"]) for e in stored] == [("ended", f"interrupted: {name}")]
+
+
+# ------------------------------------------------------------ round 2 (PR 123): failures said by name
+
+
+def test_an_exception_inside_system0_start_is_said_by_name_never_a_traceback(home, monkeypatch):
+    """Live lane: an exception inside the start printed a raw traceback with exit 1."""
+    from rplat.safety.system0 import System0
+
+    def start(self, token=None):
+        raise RuntimeError("bus gone at torque on")
+
+    monkeypatch.setattr(System0, "start", start)
+    r = line_run()
+    assert r.exit_code == 1 and isinstance(r.exception, SystemExit), r.output
+    assert "station stopped: RuntimeError: bus gone at torque on" in r.output and "Traceback" not in r.output
+    assert "sealed and indexed" in r.output  # where the session is, from the run's note
+
+
+def test_an_index_lock_that_cannot_be_taken_refuses_the_episode_by_name(home, monkeypatch):
+    """Live lane: a lock that could not be taken at arming printed a raw traceback with exit 1."""
+    from rplat.data.index import Index
+    from rplat.fleet.line import LOCK_WAIT_S
+
+    real = Index._locked
+
+    def locked(self, timeout_s=None):
+        if (timeout_s or getattr(self, "lock_timeout_s", None)) == LOCK_WAIT_S:  # the arming lock only
+            raise PermissionError(13, "Permission denied", str(self.root / ".lock"))
+        return real(self, timeout_s)
+
+    monkeypatch.setattr(Index, "_locked", locked)
+    r = line_run()
+    assert r.exit_code == 1 and isinstance(r.exception, SystemExit), r.output
+    out = json.loads(r.stdout)
+    assert out["cycles"] == 0 and out["session"]["episodes"] == []
+    assert out["ended"].startswith("the index lock cannot be taken, so the changeover gate could not be read under "
+                                   "it: PermissionError: [Errno 13] Permission denied")
+    assert out["session"]["stopped"] == f"GateRefused: motion gate refused: {out['ended']}"
+
+
+def test_an_interrupted_run_says_when_its_line_log_was_not_stored(home, monkeypatch):
+    """Grok: a line log that failed to store on Ctrl-C or SIGTERM became only an exception note, and the interrupt
+    message printed the session's state alone, so the failure was never shown. It is said by name, exit 130."""
+    from rplat.fleet import line as LN
+
+    def recorder(meta, ws, station):
+        def record(e):
+            raise OSError("meta store gone")
+
+        return record
+
+    armed = LN.LineCycle.armed
+
+    def pressed(self):
+        armed(self)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(LN, "meta_recorder", recorder)
+    monkeypatch.setattr(LN.LineCycle, "armed", pressed)
+    r = line_run()
+    assert r.exit_code == 130 and isinstance(r.exception, SystemExit), r.output
+    assert "interrupted: session " in r.output
+    assert "storing the line log failed: OSError: meta store gone" in r.output

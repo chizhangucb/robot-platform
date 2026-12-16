@@ -261,8 +261,8 @@ def test_the_last_gate_read_and_the_start_run_under_the_changeover_lock(plc):
     trail = []
 
     @contextlib.contextmanager
-    def lock():
-        trail.append("lock")
+    def lock(wait_s):
+        trail.append(f"lock {wait_s:g}")
         try:
             yield
         finally:
@@ -278,7 +278,7 @@ def test_the_last_gate_read_and_the_start_run_under_the_changeover_lock(plc):
     trail.clear()
     with lc.arming():
         trail.append("start")
-    assert trail == ["lock", "gate", "start", "unlock"]
+    assert trail == ["lock 5", "gate", "start", "unlock"]
 
 
 def test_arming_with_no_start_taken_is_refused(plc):
@@ -318,3 +318,154 @@ def test_a_count_outside_the_register_range_holds(plc, bad):
     with pytest.raises(LineFault, match=f"reading count failed: ValueError: count read {bad}, not a whole number"):
         lc.finished()
     assert lc.s0.writes == [] and "reading count failed" in lc.s0.held
+
+
+# ------------------------------------------------------------ round 2 (PR 123): what System 0 did, the line again, the lock
+
+
+def _taken(plc, **kw):
+    """A LineCycle with a cycle start taken (``wait`` returned True)."""
+    plc.inject("part_present", True)
+    lc = cycle(plc, **kw)
+    script(plc, {2: [("cycle_start", True)]})
+    assert lc.wait(0) is True
+    return lc
+
+
+def test_a_start_system0_made_counts_even_if_the_loop_never_reported_it(plc):
+    """Codex: a stop between System0.start returning and the loop's ``armed`` step left the cycle pending, and the
+    end of the session logged it refused with 0 cycles, while the session file held motion_started. Whether it
+    counts follows System 0's own record."""
+    lc = _taken(plc)
+    with lc.arming():
+        lc.s0.events.append({"type": "motion_started", "t_ns": 10**9})  # System0.start armed
+    # interrupted here: ``armed`` never runs
+    lc.close("interrupted: KeyboardInterrupt", interrupted=True)
+    assert lc.cycles == 1
+    assert [e["kind"] for e in lc.log] == ["signal", "motion_started", "ended"]
+    m = lc.log[1]
+    assert m["cycle"] == 1 and m["t_motion_ns"] == 10**9 and "interrupted: KeyboardInterrupt" in m["note"]
+    assert not any(e["kind"] == "refused" for e in lc.log) and lc.s0.writes == []
+
+
+def test_a_start_system0_refused_after_the_checks_is_still_not_counted(plc):
+    """The other side: the checks passed but System 0 recorded no start (its own gate refused): refused, 0."""
+    lc = _taken(plc)
+    with pytest.raises(GateRefused):
+        with lc.arming():
+            raise GateRefused(["stop latch is set (stop button)"])  # System0.start refusing
+    lc.close("GateRefused: motion gate refused: stop latch is set (stop button)")
+    assert lc.cycles == 0 and lc.log[-1]["kind"] == "refused" and "stop latch" in lc.log[-1]["why"]
+
+
+def test_an_old_motion_start_is_not_taken_for_this_cycles(plc):
+    """Only a start System 0 recorded after the last checks counts (the stand-in holds one from before)."""
+    lc = _taken(plc)
+    assert lc.s0.events == [{"type": "motion_started", "t_ns": 5}]
+    with lc.arming():
+        pass  # System0.start recorded nothing
+    lc.close("interrupted: KeyboardInterrupt", interrupted=True)
+    assert lc.cycles == 0 and [e["kind"] for e in lc.log] == ["signal", "refused", "ended"]
+
+
+@pytest.mark.parametrize("change, why", [
+    ({"cycle_start": False}, "line: cycle_start reads False right before arming (True at the cycle start): the line "
+                             "withdrew its start, nothing answered"),
+    ({"part_present": False}, "line: part_present reads False right before arming: no part, nothing answered"),
+])
+def test_a_line_that_withdrew_its_start_is_not_answered(plc, change, why):
+    """Live lane: the line dropped cycle_start while the station waited for the index lock; 2 s later the station
+    armed and ran a whole episode for it. The line is read again under the lock, last before the start."""
+    lc = _taken(plc)
+    for signal, value in change.items():
+        plc.inject(signal, value)
+    entered = []
+    with pytest.raises(GateRefused, match="right before arming"):
+        with lc.arming():
+            entered.append(True)
+    assert entered == [] and lc.cycles == 0 and lc.s0.writes == [] and lc.ended == why
+    assert lc.log[-1]["kind"] == "ended" and lc.log[-1]["cycle"] == 1
+
+
+def test_a_line_that_cannot_be_read_right_before_arming_is_not_answered(plc):
+    lc = _taken(plc)
+    orig = plc.read
+
+    def read(name):
+        if name == "cycle_start":
+            raise ConnectionError("PLC gone")
+        return orig(name)
+
+    plc.read = read
+    with pytest.raises(GateRefused, match="reading cycle_start right before arming failed: ConnectionError: PLC gone"):
+        with lc.arming():
+            pass
+    assert lc.cycles == 0 and lc.s0.writes == []
+
+
+def test_the_line_is_read_under_the_lock_after_the_gate_and_before_the_start(plc):
+    trail = []
+
+    @contextlib.contextmanager
+    def lock(wait_s):
+        trail.append("lock")
+        try:
+            yield
+        finally:
+            trail.append("unlock")
+
+    def gate(task):
+        trail.append("gate")
+        return []
+
+    lc = _taken(plc, gate=gate, lock=lock)
+    orig = plc.read
+    plc.read = lambda name: (trail.append(f"read {name}"), orig(name))[1]
+    trail.clear()
+    with lc.arming():
+        trail.append("start")
+    assert trail == ["lock", "gate", "read cycle_start", "read part_present", "start", "unlock"]
+
+
+@pytest.mark.parametrize("err, why", [
+    (TimeoutError("index/.lock: the index lock was not free within 5 s"),
+     "the index lock was not free within 5 s, so the changeover gate could not be read under it (TimeoutError)"),
+    (PermissionError(13, "Permission denied"),
+     "the index lock cannot be taken, so the changeover gate could not be read under it: PermissionError: [Errno 13] "
+     "Permission denied"),
+])
+def test_a_lock_not_taken_refuses_the_episode_by_name(plc, err, why):
+    """Live lane: the lock wait had no deadline, and a lock that could not be taken was a raw traceback. Both refuse
+    the episode by name, as a closed gate does: nothing armed, nothing written, not counted."""
+    asked = []
+
+    def lock(wait_s):
+        asked.append(wait_s)
+        raise err
+
+    lc = _taken(plc, lock=lock)
+    entered = []
+    with pytest.raises(GateRefused) as got:
+        with lc.arming():
+            entered.append(True)
+    assert got.value.reasons == [why] and lc.ended == why
+    assert asked == [5.0] and entered == [] and lc.cycles == 0 and lc.s0.writes == []
+
+
+@pytest.mark.parametrize("bad", [0, -1, float("nan"), True, "5", 1e6])
+def test_the_lock_wait_must_be_a_positive_number_of_seconds(plc, bad):
+    with pytest.raises(ValueError, match="lock_wait_s must be a positive number"):
+        LineCycle(plc, wait_s=1.0, lock_wait_s=bad)
+
+
+def test_the_motion_start_log_says_how_long_the_lock_took(plc):
+    @contextlib.contextmanager
+    def lock(wait_s):
+        yield
+
+    lc = _taken(plc, lock=lock)
+    with lc.arming():
+        lc.s0.events.append({"type": "motion_started", "t_ns": 10**9})
+    lc.armed()
+    m = next(e for e in lc.log if e["kind"] == "motion_started")
+    assert m["lock_wait_ms"] == 1.0 and lc.cycles == 1  # FakeClock: one read before and one after, 1 ms apart

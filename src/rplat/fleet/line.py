@@ -9,18 +9,28 @@ The handshake, from the station's side (``LineCycle``):
 2. Right at the edge, the changeover gate (``rplat.fleet.changeover.gate_problems``) for this station and the
    session's task: an open, skipped or cancelled changeover, or a changeover to another task, ends the session
    with the reason, before anything moves.
-3. The episode starts (``rplat.station.loop``): the policy warms up, then, after the start token, the changeover
-   gate is read again and System 0 starts in one critical section (``arming``): under the index lock, which every
-   changeover write takes (``rplat.cli.changeover``), so none lands between that read and ``System0.start``, whose
-   torque on is the first write. A changeover opened since the edge (during the warm-up) refuses the episode there
-   with the gate's reason (``GateRefused``): nothing armed, nothing written, and the session ends. A changeover
-   written after the lock is let go was opened mid-episode: that episode runs to its done. Left open: a changeover
-   written without the lock (the library calls with ``lock=None``; the CLI always passes it).
-4. Once System 0 has armed, the cycle counts as answered (``cycles``) and ``done`` is cleared (False). After the
-   last tick, still armed, ``done`` is raised (True) and ``count``, if declared, goes up by one. Every write goes
-   through System 0 (``line_output``): a real line needs a start token like the arm, and a failed write holds the
-   station. A cycle start that never armed (the gate above, a stop latch, a refused start token) is not counted,
-   and the log says why it was refused.
+3. The episode starts (``rplat.station.loop``): the policy warms up, then, after the start token, the last checks
+   and System 0's start run in one critical section (``arming``): under the index lock, which every changeover
+   write takes (``rplat.cli.changeover``), so none lands between the checks and ``System0.start``, whose torque on
+   is the first write. The checks: the changeover gate again, then the line again (``cycle_start`` still True, and
+   ``part_present`` True if declared): a line that withdrew its start while the station warmed up or waited for
+   the lock is not answered. Any of them failing refuses the episode there by name (``GateRefused``): nothing
+   armed, nothing written, and the session ends. A changeover written after the lock is let go was opened
+   mid-episode: that episode runs to its done. Left open: a changeover written without the lock (the library calls
+   with ``lock=None``; the CLI always passes it).
+
+   The lock wait has a deadline, ``LOCK_WAIT_S`` (5 s, ``lock_wait_s``): another process indexing a session on
+   the same home holds the lock for well under that, and a line that gives up meanwhile is seen by the line check
+   above. Past it, or if the lock cannot be taken at all, the episode is refused by name like a closed gate. The
+   wait polls (``Index.locked(timeout_s=...)``), so a stop signal during it ends the run at once. Each motion
+   start logs how long the lock took (``lock_wait_ms``).
+4. A cycle counts as answered (``cycles``) when System 0 armed for it: when its own record (``motion_started``,
+   the event the session file holds) shows a start since the last checks, on every path, an interrupt that lands
+   right after the start returned included. Once armed, ``done`` is cleared (False). After the last tick, still
+   armed, ``done`` is raised (True) and ``count``, if declared, goes up by one. Every write goes through System 0
+   (``line_output``): a real line needs a start token like the arm, and a failed write holds the station. A cycle
+   start that never armed (the checks above, a stop latch, a refused start token) is not counted, and the log says
+   why it was refused.
 5. An episode that does not finish (a stop, a fault) raises no done: System 0 is held and writes nothing more. The
    line's own timeout sees it.
 
@@ -42,6 +52,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from rplat import stop_signals
 from rplat.safety.system0 import GateRefused, SafetyError
 
 REQUIRED = {"cycle_start": ("in", "bool"), "done": ("out", "bool")}
@@ -50,6 +61,11 @@ SIGNAL_EVENT = "line_signal"
 CYCLE_EVENT = "line_cycle"
 #: the count's top: one 16-bit register (Modbus), which every line I/O adapter's int holds. After it, 0
 COUNT_MAX = 0xFFFF
+#: the longest the station waits for the index lock before it arms (``arming``); past it the episode is refused
+LOCK_WAIT_S = 5.0
+#: after a stop signal, the most the station waits for the index lock to index its session before it exits; past
+#: it the session stays sealed, not indexed, and the next run indexes it
+STOPPED_INDEX_WAIT_S = 1.0
 
 
 class LineRefused(RuntimeError):
@@ -93,9 +109,11 @@ class LineCycle:
     poll_s: float = 0.001
     clock_ns: Callable[[], int] = time.monotonic_ns
     wall_ns: Callable[[], int] = time.time_ns
-    #: the lock every changeover write takes (``Index.locked``, made fresh per use): held from the last gate read
-    #: until System 0 has armed (``arming``). None: no lock (unit tests with a stand-in gate)
-    lock: Callable[[], Any] | None = None
+    #: the lock every changeover write takes, given the most seconds to wait for it (``Index.locked(timeout_s=)``,
+    #: made fresh per use): held from the last checks until System 0 has armed (``arming``). It raises past the
+    #: wait (``TimeoutError``). None: no lock (unit tests with a stand-in gate)
+    lock: Callable[[float], Any] | None = None
+    lock_wait_s: float = LOCK_WAIT_S
     log: list[dict[str, Any]] = field(default_factory=list)
     ended: str | None = None  # why the station stopped waiting for the line, if it did
     cycles: int = 0  # cycle starts answered: System 0 armed for them
@@ -107,6 +125,9 @@ class LineCycle:
             raise ValueError(f"wait_s must be a positive number of seconds, got {self.wait_s!r}")
         if isinstance(self.poll_s, bool) or not isinstance(self.poll_s, (int, float)) or not 0 < self.poll_s <= 1:
             raise ValueError(f"poll_s must be more than 0 and at most 1 s, got {self.poll_s!r}")
+        if (isinstance(self.lock_wait_s, bool) or not isinstance(self.lock_wait_s, (int, float))
+                or not 0 < self.lock_wait_s < 1e6):
+            raise ValueError(f"lock_wait_s must be a positive number of seconds, got {self.lock_wait_s!r}")
         self.specs = check_line(self.line)
         self._low_seen = False  # cycle_start read False since the last answered start
         self._seen_ns: int | None = None
@@ -114,6 +135,10 @@ class LineCycle:
         #: is refused (never counted)
         self._pending: int | None = None
         self._gate_ns: int | None = None  # when ``before_arm`` last read the gate (monotonic ns)
+        self._lock_wait_ns: int | None = None  # how long ``arming`` waited for the lock, this episode
+        #: how many events System 0 had when the last checks passed (``before_arm``): a ``motion_started`` after
+        #: that is the start for the pending cycle. None: no start was let go since
+        self._mark: int | None = None
         #: set while the station waits with cycle_start seen low (ready for a start); a simulated line waits for it
         self.ready = threading.Event()
         self._unstored: list[dict[str, Any]] = []
@@ -153,7 +178,7 @@ class LineCycle:
         answered cycle: it counts once System 0 arms for it (``armed``)."""
         if self.s0 is None:
             raise LineRefused("bind first: the station does not know its System 0 and task")
-        self._pending = None
+        self.unanswered("the station went back to waiting before System 0 armed for it")
         try:
             self.flush()  # the last cycle's signals, stored before the next start is answered
         except Exception as e:  # noqa: BLE001 (an unlogged signal: no further cycle)
@@ -222,37 +247,101 @@ class LineCycle:
     @contextlib.contextmanager
     def arming(self) -> Iterator[None]:
         """Entered by the loop around ``System0.start`` alone, after the policy warm-up and the start token: takes
-        the changeover lock, reads the gate (``before_arm``), and holds the lock until the start has returned, so no
-        changeover is written between the last check and the first write (the start's torque on)."""
-        with self.lock() if self.lock is not None else contextlib.nullcontext():
+        the changeover lock (within ``lock_wait_s``), runs the last checks (``before_arm``), and holds the lock until
+        the start has returned, so no changeover is written between the last check and the first write (the start's
+        torque on). A lock not free in time, or one that cannot be taken, refuses the episode by name
+        (``GateRefused``), as a closed gate does. A stop signal during the wait ends it at once (it polls)."""
+        self._mark = self._lock_wait_ns = None
+        with contextlib.ExitStack() as held:
+            if self.lock is not None:
+                t0 = self.clock_ns()
+                try:
+                    held.enter_context(self.lock(self.lock_wait_s))
+                except TimeoutError as e:
+                    self._refuse(f"the index lock was not free within {self.lock_wait_s:g} s, so the changeover "
+                                 f"gate could not be read under it ({type(e).__name__})")
+                except Exception as e:  # noqa: BLE001 (a lock that cannot be taken is a closed gate, never a crash)
+                    self._refuse(f"the index lock cannot be taken, so the changeover gate could not be read under "
+                                 f"it: {type(e).__name__}: {e}")
+                self._lock_wait_ns = self.clock_ns() - t0
             self.before_arm()
             yield
 
+    def _refuse(self, why: str) -> None:
+        """Refuse this episode before anything arms: the session ends (``ended``), the cycle is not counted."""
+        cycle, self._pending, self._mark = self._pending, None, None
+        self._end(why, cycle=cycle)
+        raise GateRefused([why])
+
     def before_arm(self) -> None:
-        """The last check before the first write: the changeover gate again (inside ``arming``, under the lock).
-        Closed (a changeover opened since the cycle start), it refuses the episode with the gate's reason
-        (``GateRefused``, a refusal: nothing armed, nothing held) and ends the session (``ended``); that cycle is not
-        counted. Open, the episode is under way for the changeover: one opened from here on runs it to its done."""
+        """The last checks before the first write (inside ``arming``, under the lock): the changeover gate again,
+        then the line again, last, right before the start: ``cycle_start`` must still read True, and
+        ``part_present`` True if declared. Any failing (a changeover opened since the cycle start, a line that
+        withdrew its start or lost its part, a read that fails) refuses the episode by name (``GateRefused``, a
+        refusal: nothing armed, nothing held) and ends the session (``ended``); that cycle is not counted. Passed,
+        the episode is under way for the changeover: one opened from here on runs it to its done."""
         self._gate_ns = self.clock_ns()  # before the read: gate to motion is the most this check can be stale by
-        why = (self._gate_closed() if self._pending is not None else
+        why = ((self._gate_closed() or self._line_withdrew()) if self._pending is not None else
                "no cycle start was taken for this episode (wait first)")
         if why:
-            cycle, self._pending = self._pending, None
-            self._end(why, cycle=cycle)
-            raise GateRefused([why])
+            self._refuse(why)
+        self._mark = len(getattr(self.s0, "events", ()))  # System 0's start, if it comes, is recorded after this
+
+    def _line_withdrew(self) -> str | None:
+        """Why the line no longer asks for the cycle taken (read now), or None while it still does."""
+        try:
+            start = self.line.read("cycle_start")
+        except Exception as e:  # noqa: BLE001 (a line that cannot be read asks for nothing)
+            return f"line: reading cycle_start right before arming failed: {type(e).__name__}: {e}"
+        if start is not True:
+            return (f"line: cycle_start reads {start!r} right before arming (True at the cycle start): the line "
+                    "withdrew its start, nothing answered")
+        if "part_present" in self.specs:
+            try:
+                present = self.line.read("part_present")
+            except Exception as e:  # noqa: BLE001
+                return f"line: reading part_present right before arming failed: {type(e).__name__}: {e}"
+            if present is not True:
+                return f"line: part_present reads {present!r} right before arming: no part, nothing answered"
+        return None
+
+    def _motion_since_mark(self) -> dict[str, Any] | None:
+        """System 0's ``motion_started`` for the start let go by the last checks, if it recorded one: what System 0
+        actually did, whatever ran or did not run after."""
+        if self._mark is None:
+            return None
+        events = list(getattr(self.s0, "events", ()))[self._mark:]
+        return next((e for e in events if isinstance(e, dict) and e.get("type") == "motion_started"), None)
+
+    def _log_motion(self, motion: dict[str, Any] | None, **extra: Any) -> None:
+        t_motion = motion.get("t_ns") if motion else None
+        timed = isinstance(t_motion, int)
+        self._log("motion_started", t_motion_ns=t_motion, signal_to_motion_ms=(
+            (t_motion - self._seen_ns) / 1e6 if timed and self._seen_ns is not None else None),
+            gate_to_motion_ms=(t_motion - self._gate_ns) / 1e6 if timed and self._gate_ns is not None else None,
+            lock_wait_ms=self._lock_wait_ns / 1e6 if self._lock_wait_ns is not None else None, **extra)
 
     def unanswered(self, why: str) -> None:
-        """The session ended with a cycle start taken that System 0 never armed for (a stop latch, a refused
-        start): logged as refused with ``why``, never counted. Nothing when there is none."""
-        if self._pending is not None:
-            cycle, self._pending = self._pending, None
+        """Settle a cycle start taken and not yet counted, by what System 0 did: armed for it (its own
+        ``motion_started`` since the last checks, as when a stop lands right after the start returned, before the
+        loop's ``armed`` step), it counts and its motion start is logged with ``why``; never armed (a stop latch, a
+        refused start), it is logged as refused with ``why`` and never counted. Nothing when there is none."""
+        if self._pending is None:
+            return
+        cycle, self._pending = self._pending, None
+        motion = self._motion_since_mark()
+        self._mark = None
+        if motion is not None:
+            self.cycles = cycle
+            self._log_motion(motion, cycle=cycle, note=f"armed; the episode ended before done was cleared: {why}")
+        else:
             self._log("refused", signal="cycle_start", why=why, cycle=cycle)
 
     def close(self, why: str | None, *, interrupted: bool = False) -> str | None:
         """The end of the session, on every path out of it: a cycle start taken that never armed is logged refused
-        (``why``); a session cut short (``interrupted``: a Ctrl-C, SIGTERM, a failure after the run) logs its end
-        if nothing did; then the rest of the log is stored. Returns why storing failed (what was not stored stays
-        queued), or None."""
+        (``why``), one System 0 armed for is counted (``unanswered``); a session cut short (``interrupted``: a
+        Ctrl-C, SIGTERM, a failure after the run) logs its end if nothing did; then the rest of the log is stored.
+        Returns why storing failed (what was not stored stays queued), or None."""
         self.unanswered(why or "the session ended before System 0 armed for it")
         if interrupted and self.ended is None:
             self._end(why or "the session ended")
@@ -277,15 +366,13 @@ class LineCycle:
     def armed(self) -> None:
         """System 0 has armed for the episode: the cycle is answered (counted), and done is cleared, through System
         0. Logs motion start's time too."""
-        if self._pending is not None:
-            self.cycles, self._pending = self._pending, None
-        motion = next((e for e in reversed(getattr(self.s0, "events", [])) if e.get("type") == "motion_started"),
-                      None)
-        t_motion = motion.get("t_ns") if motion else None
-        timed = isinstance(t_motion, int)
-        self._log("motion_started", t_motion_ns=t_motion, signal_to_motion_ms=(
-            (t_motion - self._seen_ns) / 1e6 if timed and self._seen_ns is not None else None),
-            gate_to_motion_ms=(t_motion - self._gate_ns) / 1e6 if timed and self._gate_ns is not None else None)
+        motion = self._motion_since_mark() or next(
+            (e for e in reversed(getattr(self.s0, "events", [])) if e.get("type") == "motion_started"), None)
+        with stop_signals.held():  # counted and logged as one: a stop during it lands after
+            if self._pending is not None:
+                self.cycles, self._pending = self._pending, None
+            self._mark = None
+            self._log_motion(motion)
         self._guard("line output done", self.s0.line_output, "done", False)
         self._log("signal", signal="done", value=False)
 
@@ -409,8 +496,8 @@ def run_line_session(platform: Any, wiring: Any, line: Any, *, cycles: int, work
     ``simulate``: drive the line's side from this process too (``SimulatedLine``; needs ``inject``).
 
     The changeover gate runs before anything is set up, again at every cycle start, and again right before System 0
-    arms for each cycle's episode, under the index lock (``LineCycle.arming``). The line log is stored on every path out, a raise
-    included."""
+    arms for each cycle's episode, with the line's start, under the index lock (``LineCycle.arming``). The line log
+    is stored on every path out, a raise included."""
     from rplat.data.index import Index
     from rplat.fleet import changeover
     from rplat.station import snapshot as snap
@@ -435,12 +522,13 @@ def run_line_session(platform: Any, wiring: Any, line: Any, *, cycles: int, work
     unstored: str | None = None
     try:
         cycle = LineCycle(line, wait_s, gate=gate, record=meta_recorder(meta, workspace_id, station.id),
-                          poll_s=poll_s, lock=lambda: Index(platform.home / "index").locked())
+                          poll_s=poll_s,
+                          lock=lambda most_s: Index(platform.home / "index", lock_timeout_s=most_s).locked())
         if simulate:
             sim = SimulatedLine(line, cycles, ready=cycle.ready, timeout_s=max(wait_s, episode_s * 4)).start()
         r = run_sim_session(platform, wiring, episodes=cycles, workspace_id=workspace_id, policy_name=policy_name,
                             checkpoint_id=checkpoint_id, seed=seed, episode_s=episode_s, allow_fakes=allow_fakes,
-                            line_cycle=cycle)
+                            line_cycle=cycle, index_wait_s=STOPPED_INDEX_WAIT_S)
     except BaseException as e:
         out = e
         raise

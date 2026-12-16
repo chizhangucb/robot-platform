@@ -273,7 +273,7 @@ def test_the_line_log_is_stored_whatever_ends_the_run(tmp_path, monkeypatch, how
             go(p, slots.create("line_io", "fake"), cycles=1)
         assert got.value.result.file_state.startswith("sealed")
     else:
-        def broken(platform, path):
+        def broken(platform, path, **kw):
             raise OSError("index disk gone")
 
         monkeypatch.setattr(loop_mod, "index_session", broken)
@@ -305,3 +305,126 @@ def test_the_count_wraps_at_the_register_top_over_modbus(tmp_path):
     assert [e.end_reason for e in r.session.episodes] == ["finished", "finished"]
     assert [e["value"] for e in r.log if e.get("signal") == "count"] == [0, 1]
     assert line._store.get("hr", 0) == 1
+
+
+# ------------------------------------------------------------ round 2 (PR 123)
+
+
+def _sigint():
+    import os
+    import signal
+
+    os.kill(os.getpid(), signal.SIGINT)
+
+
+def _stored(p):
+    return [dict(e.data) for e in p.meta.find(Event, type=SIGNAL_EVENT)]
+
+
+def test_a_stop_right_after_system0_armed_counts_the_cycle_the_file_holds(tmp_path, monkeypatch):
+    """Codex (blocker): a real SIGINT between System0.start returning and the loop's ``armed`` step gave a sealed
+    session with motion_started, a line log with the cycle refused, and 0 cycles. The count follows System 0."""
+    import contextlib
+
+    from rplat import stop_signals
+    from rplat.data.session import SessionReader
+
+    p = Platform.ephemeral(tmp_path / "home")
+    real, seen = LineCycle.arming, {}
+
+    @contextlib.contextmanager
+    def arming(self):
+        seen["cycle"] = self
+        with real(self):
+            yield
+        seen["armed"] = self.s0.armed
+        _sigint()  # right after the lock is let go, before the loop's next step
+        threading.Event().wait(0.02)  # the signal lands here, before the loop's ``armed`` step
+
+    monkeypatch.setattr(LineCycle, "arming", arming)
+    with stop_signals.as_interrupt(), stop_signals.watching():
+        with pytest.raises(SessionInterrupted) as got:
+            go(p, slots.create("line_io", "fake"), cycles=1)
+    lc, r = seen["cycle"], got.value.result
+    assert seen["armed"] is True and r.file_state == "sealed and indexed"
+    assert "motion_started" in [e["type"] for e in SessionReader(r.path).events()]
+    assert lc.cycles == 1
+    stored = _stored(p)
+    assert [(e["kind"], e["cycle"]) for e in stored] == [("signal", 1), ("motion_started", 1), ("ended", 1)]
+    assert "interrupted: KeyboardInterrupt" in stored[1]["note"] and isinstance(stored[1]["t_motion_ns"], int)
+
+
+def test_a_line_that_withdrew_its_start_during_the_warm_up_is_not_answered(tmp_path, monkeypatch):
+    """Live lane: the line dropped cycle_start while the station got ready; the station armed and ran a whole
+    episode for it anyway. It reads the line again under the lock: refused by name, nothing armed or written."""
+    p = Platform.ephemeral(tmp_path / "home")
+    plc = slots.create("line_io", "fake")
+    warm_up, seen = loop_mod.ControlLoop._warm_up, {}
+
+    def withdrawn(self, index):
+        warm_up(self, index)
+        seen["s0"] = self.s0
+        plc.inject("cycle_start", False)  # the line gave up on this cycle
+
+    monkeypatch.setattr(loop_mod.ControlLoop, "_warm_up", withdrawn)
+    r = go(p, plc, cycles=1)
+    assert r.cycles == 0 and r.session.episodes == []
+    assert r.ended == ("line: cycle_start reads False right before arming (True at the cycle start): the line "
+                       "withdrew its start, nothing answered")
+    assert r.session.stopped == f"GateRefused: motion gate refused: {r.ended}"
+    assert not any(e["type"] == "motion_started" for e in seen["s0"].events) and not seen["s0"].latched
+    assert not any(e.get("signal") == "done" for e in r.log)
+    plc.connect()
+    assert plc.read("done") is False and plc.read("count") == 0
+
+
+def test_a_stop_while_waiting_for_the_index_lock_ends_the_run_with_the_lock_still_held(tmp_path, monkeypatch):
+    """Live lane: the lock wait was one blocking flock and the stop signals are blocked on the main thread, so a
+    stopped station could not exit while another process held the index lock. The wait polls: the stop ends it at
+    once, nothing arms, and the session is left sealed for the next run to index (it does not wait for the lock)."""
+    import contextlib
+    import threading
+
+    from rplat import stop_signals
+    from rplat.data.index import Index
+    from rplat.station.loop import FILE_NOT_INDEXED
+
+    p = Platform.ephemeral(tmp_path / "home")
+    take, holding, release = threading.Event(), threading.Event(), threading.Event()
+
+    def holder():  # another holder of the index lock (its own open file, as another process would have)
+        take.wait(60)
+        with Index(tmp_path / "home" / "index").locked():
+            holding.set()
+            release.wait(60)
+
+    th = threading.Thread(target=holder, daemon=True)
+    th.start()
+    real, seen = LineCycle.arming, {}
+
+    @contextlib.contextmanager
+    def arming(self):
+        seen["cycle"] = self
+        take.set()
+        assert holding.wait(30)
+        threading.Timer(0.2, _sigint).start()  # while the station waits for the lock
+        with real(self):
+            yield
+
+    monkeypatch.setattr(LineCycle, "arming", arming)
+    try:
+        with stop_signals.as_interrupt(), stop_signals.watching():
+            with pytest.raises(SessionInterrupted) as got:
+                go(p, slots.create("line_io", "fake"), cycles=1)
+        held_at_exit = holding.is_set() and not release.is_set() and th.is_alive()
+    finally:
+        release.set()
+        th.join(10)
+    assert held_at_exit  # the run ended while the other holder still had the lock
+    r = got.value.result
+    assert r.file_state == FILE_NOT_INDEXED and r.episodes == []
+    assert "the index lock was not free within 1 s" in r.stopped
+    lc = seen["cycle"]
+    assert lc.cycles == 0 and not lc.s0.armed and not any(e["type"] == "motion_started" for e in lc.s0.events)
+    assert [(e["kind"], e.get("why")) for e in _stored(p)] == [
+        ("signal", None), ("refused", "interrupted: KeyboardInterrupt"), ("ended", "interrupted: KeyboardInterrupt")]

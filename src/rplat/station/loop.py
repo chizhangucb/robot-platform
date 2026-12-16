@@ -1271,13 +1271,14 @@ def end_session(loop: Any, writer: Any, path: Any, release: Sequence[tuple[str, 
     return Ended(closed, sealed, why is None, problems, interrupt, left)
 
 
-def index_session(platform: Any, path: Any) -> Any:
+def index_session(platform: Any, path: Any, *, lock_timeout_s: float | None = None) -> Any:
     """Index one sealed session file and store its session and episode records. Safe to run again on a file a
     Ctrl-C left half indexed: the index rows are replaced with the same rows, and only records the meta store does
-    not hold yet are put. Returns what ``ingest`` built."""
+    not hold yet are put. Returns what ``ingest`` built. ``lock_timeout_s``: the most it waits for the index lock
+    (``IndexBusy`` past it, nothing indexed); None: as long as it takes."""
     from rplat.data.index import Index
 
-    built = Index(platform.home / "index").ingest(path, meta=platform.meta)
+    built = Index(platform.home / "index", lock_timeout_s=lock_timeout_s).ingest(path, meta=platform.meta)
     for rec in (built.session, *built.episodes):
         if platform.meta.try_get(type(rec), rec.id) is None:
             platform.meta.put(rec)
@@ -1445,7 +1446,8 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
                     horizon: int | None = None, auto_home: bool = True, sim_time: bool = False, threaded: bool = True,
                     sim_latency_s: float | Callable[[int], float] = 0.0, allow_fakes: bool = False,
                     on_episode: Callable[[EpisodeResult], None] | None = None,
-                    checkpoint_id: str | None = None, line_cycle: Any = None) -> SessionResult:
+                    checkpoint_id: str | None = None, line_cycle: Any = None,
+                    index_wait_s: float | None = None) -> SessionResult:
     """Check the station, then run ``episodes`` episodes of a policy on a simulated station into one session file,
     index it and store its records. A station never enrolled is enrolled first (nominal wiring), which only a
     simulated station allows.
@@ -1465,8 +1467,13 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
     ``wait(index)`` runs before each episode and returns False to end the session there (no cycle start, a blocked
     changeover); ``arming()`` is entered around each episode's ``System0.start`` (the changeover gate again, under
     the index lock: what it raises refuses the episode, nothing armed); ``armed()`` and ``finished()`` run inside
-    each episode while System 0 is armed."""
-    from rplat.data.index import Index
+    each episode while System 0 is armed.
+
+    ``index_wait_s``: after a stop signal (or any interrupt), index the session waiting at most this long for the
+    index lock, so a stopped run ends even while another process holds it; past it the file stays sealed, not
+    indexed (``FILE_NOT_INDEXED``: the next run's catch-up indexes it) and ``stopped`` says why. None: wait as long
+    as it takes, as before."""
+    from rplat.data.index import Index, IndexBusy
     from rplat.data.session import SessionMeta, SessionWriter
     from rplat.safety import System0
     from rplat.safety.system0 import grant_sim_slack
@@ -1635,8 +1642,9 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
     out.file_state = FILE_NOT_INDEXED if ended.indexable else FILE_FAILED if ended.failed else FILE_UNSEALED
     try:
         if ended.indexable:
-            idx = Index(platform.home / "index")
-            index_session(platform, path)
+            wait = index_wait_s if interrupt is not None else None
+            idx = Index(platform.home / "index", lock_timeout_s=wait)
+            index_session(platform, path, lock_timeout_s=wait)
             out.file_state = FILE_INDEXED
             for res in out.episodes:
                 if res.episode_id and res.outcome != "unknown":
@@ -1645,6 +1653,8 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
     except BaseException as e:
         if isinstance(e, Exception) and interrupt is None:
             raise
+        if isinstance(e, IndexBusy):  # the stopped run did not wait for the lock: said, never silent
+            out.stopped = f"{out.stopped + '; ' if out.stopped else ''}{e}"
         interrupt = interrupt or e
     if interrupt is not None:
         raise_interrupt(interrupt, out)
