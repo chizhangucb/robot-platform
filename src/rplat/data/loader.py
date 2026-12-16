@@ -87,6 +87,7 @@ class ArmTrack:
     applied: np.ndarray | None = None  # float64 (n, a): the applied action, NaN where the step has none
     applied_space: str = "joint_position"  # what the applied action's values are (ADR 0008)
     nominal_hz: float | None = None  # the rate the control-step stream states; None when it states none
+    commanded_space: str | None = "joint_position"  # the commanded action's space; None when its steps mix spaces
 
     def window(self, start_ns: int, end_ns: int) -> tuple[int, int]:
         """Row range of the steps stamped inside [start, end]."""
@@ -108,6 +109,9 @@ class ArmTrack:
 class SessionTracks:
     session_id: str
     arms: Mapping[str, ArmTrack]
+    #: the ``importer`` the session's own ``source_import`` event names (``lerobot_import``), read from the same
+    #: bytes as the frames; None for a session with no such event (captured here) or one that names no importer
+    importer: str | None = None
 
 
 def after_commit(reader: SessionReader) -> Callable[[str, int, int], bool]:
@@ -145,11 +149,13 @@ def read_tracks(path: str | Path) -> SessionTracks:
             jt.append(m.log_time_ns)
             jv.append(list(m.data["position"]))
         cmd: dict[int, list[float]] = {}
+        cmd_spaces: set[str] = set()
         for m in reader.messages([commanded_topic(r)]):
             if late(m.topic, m.log_time_ns, m.sequence):
                 continue
             d = m.data
             cmd[m.log_time_ns] = list(d["position"] or d["velocity"])
+            cmd_spaces.add("joint_position" if d["position"] else "joint_velocity")
         app: dict[int, list[float]] = {}
         app_space = "joint_position"
         for m in reader.messages([applied_topic(r)]):
@@ -195,8 +201,19 @@ def read_tracks(path: str | Path) -> SessionTracks:
             action=np.array([x[2] for x in rows], dtype=np.float64).reshape(len(rows), n_a), state=state,
             phase=tuple(x[3] for x in rows), source=tuple(x[4] for x in rows),
             stop_latch=np.array([x[5] for x in rows], dtype=bool), skipped=skipped, applied=applied,
-            applied_space=app_space, nominal_hz=hz.get(r))
-    return SessionTracks(reader.meta.session_id, arms)
+            applied_space=app_space, nominal_hz=hz.get(r),
+            commanded_space=next(iter(cmd_spaces)) if len(cmd_spaces) == 1 else None)
+    return SessionTracks(reader.meta.session_id, arms, _importer(reader))
+
+
+def _importer(reader: SessionReader) -> str | None:
+    """The ``importer`` named by the session's ``source_import`` event (``rplat.data.index.IMPORT_EVENT``), or None:
+    no such event, several, or an importer that is not a non-blank string. Stated in the file, never guessed."""
+    found = [e for e in reader.events() if e.get("type") == "source_import"]
+    if len(found) != 1 or not isinstance(found[0].get("data"), dict):
+        return None
+    got = found[0]["data"].get("importer")
+    return got.strip() if isinstance(got, str) and got.strip() else None
 
 
 FileKey = tuple[int, int, int, int, int]

@@ -157,9 +157,17 @@ def test_every_generated_marker_refuses_an_import_as_real(rig, tmp_path):  # noq
     for name, root in cases.items():
         with pytest.raises(ImportRefused, match="generated data is never imported as real or sim"):
             LeRobotImport(root, source="real", units="radians")
-    # with every marker stripped there is nothing left to read: the caller's word is all there is
+    # with every marker stripped there is nothing left to read: the caller's word is all there is. E1 round 2: the
+    # export's timing data (side table, recorded rates) is stripped too, since without its manifest it cannot be
+    # verified and refuses the import by name
     bare = _forge(out, tmp_path, "h", manifest="drop", episodes=_drop_columns("episode_source", "provenance",
                                                                              "rplat_episode_id"))
+    with pytest.raises(ImportRefused, match="rplat_export.json is missing or cannot be read, and the dataset carries "
+                                            "rplat timing data"):
+        LeRobotImport(bare, source="real", units="radians")
+    _edit_info(bare, lambda j: j.pop("recorded_rates_hz", None))
+    _edit_episodes(bare, _drop_columns("recorded_hz"))
+    (bare / "meta" / "rplat_frames.parquet").unlink()
     assert LeRobotImport(bare, source="real", units="radians").source == "real"
 
 

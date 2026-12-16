@@ -1,0 +1,21 @@
+# rung 5: a residual head over the station's promoted checkpoint (the round's baseline), advantage weighted.
+# The head has the base's depth: two hidden layers for a rung 1 or rung 2 base.
+key: residual-rl-sim6
+rung: residual_rl
+name: residual rl sim6 ball into tray
+trainer: residual_rl
+policy: bc_mlp
+compute: local
+max_seconds: 180
+execution: {horizon: 10, steps_per_call: 5}
+train:
+  seed: 0
+  steps: 3000
+  batch_size: 256
+  lr: 0.001
+  hidden: [64, 64]
+  gamma: 0.99
+  beta: 0.3
+  max_weight: 10.0
+  value_hidden: [32]
+  value_steps: 500

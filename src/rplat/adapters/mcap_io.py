@@ -14,8 +14,8 @@ from pathlib import Path
 
 from mcap.exceptions import EndOfFile
 from mcap.reader import make_reader
-from mcap.records import Channel, Message, Metadata, Schema
-from mcap.stream_reader import StreamReader
+from mcap.records import Channel, Chunk, Message, Metadata, Schema
+from mcap.stream_reader import StreamReader, breakup_chunk
 from mcap.writer import CompressionType, Writer
 
 from rplat import stop_signals
@@ -44,6 +44,16 @@ class RawMessage:
     publish_time: int
     sequence: int
     data: bytes
+
+
+@dataclass(frozen=True)
+class RawChunk:
+    """One chunk of an unsealed file (``RawFile.iter_chunks``): its messages on known channels and, when some had
+    no channel record, why they were left out and the log time span they cover."""
+    index: int
+    messages: tuple[RawMessage, ...]
+    problem: str | None
+    gap: tuple[int, int] | None = None  # first and last log time of the messages left out
 
 
 class _Limited(io.RawIOBase):
@@ -196,9 +206,10 @@ class RawFile:
         if not self.sealed:
             self._scan_stream()
 
-    def _records(self) -> Iterator[object]:
+    def _records(self, chunks: bool = False) -> Iterator[object]:
         """Every whole top level record of an unsealed file, read as a stream: one record in memory at a time
-        (a chunk is the biggest). A torn or corrupt tail is not read and sets ``torn``."""
+        (a chunk is the biggest). A torn or corrupt tail is not read and sets ``torn``. With ``chunks`` a chunk comes
+        as itself, not as the records inside it."""
         with open(self.path, "rb") as f:
             end = len(MAGIC)
             size = os.fstat(f.fileno()).st_size
@@ -213,7 +224,7 @@ class RawFile:
             self.torn = end < size
             f.seek(0)
             try:
-                yield from StreamReader(_Limited(f, end), skip_magic=False, emit_chunks=False).records
+                yield from StreamReader(_Limited(f, end), skip_magic=False, emit_chunks=chunks).records
             except EndOfFile:
                 pass  # the stream stops at a record boundary: there is no footer to stop it
             except Exception:
@@ -241,6 +252,48 @@ class RawFile:
             return
         for rec in self._records():
             if isinstance(rec, Message):
-                ch = self.channels[rec.channel_id]
+                ch = self._channel_of(rec)
                 if topics is None or ch.topic in topics:
                     yield RawMessage(ch, rec.log_time, rec.publish_time, rec.sequence, rec.data)
+
+    def _channel_of(self, rec: Message) -> RawChannel:
+        ch = self.channels.get(rec.channel_id)
+        if ch is None:
+            raise ValueError(f"{self.path} holds a message on channel {rec.channel_id}, which has no channel record")
+        return ch
+
+    def iter_chunks(self) -> Iterator[RawChunk]:
+        """An unsealed file's messages chunk by chunk, in file order (for recovery). A message on a channel with no
+        channel record anywhere in the file is left out, and the chunk's ``problem`` names how many, on which
+        channels, over which log times (``gap``); every other message carries its own channel id and is kept. A
+        message outside any chunk comes as a chunk of its own. A chunk that does not decode ends the read and sets
+        ``torn``, as everywhere."""
+        if self.sealed:
+            raise ValueError(f"{self.path} is sealed: read it with iter_messages")
+        n = 0
+        for rec in self._records(chunks=True):
+            if isinstance(rec, Chunk):
+                try:
+                    inner = breakup_chunk(rec)
+                except Exception:  # noqa: BLE001 (a chunk that does not decode: nothing after it is trusted)
+                    self.torn = True
+                    return
+            elif isinstance(rec, Message):
+                inner = [rec]
+            else:
+                continue
+            msgs = [m for m in inner if isinstance(m, Message)]
+            if not msgs:
+                continue
+            kept = tuple(RawMessage(self.channels[m.channel_id], m.log_time, m.publish_time, m.sequence, m.data)
+                         for m in msgs if m.channel_id in self.channels)
+            lost = [m for m in msgs if m.channel_id not in self.channels]
+            if lost:
+                first, last = min(m.log_time for m in lost), max(m.log_time for m in lost)
+                unknown = sorted({m.channel_id for m in lost})
+                yield RawChunk(n, kept, f"chunk {n}: {len(lost)} message(s) on channel(s) {unknown} with no channel "
+                                        f"record, log time {first} to {last}: skipped ({len(kept)} other(s) kept)",
+                               (first, last))
+            else:
+                yield RawChunk(n, kept, None)
+            n += 1

@@ -451,11 +451,15 @@ def promote(platform: Any, checkpoint_id: str, *, station: str = "sim6", member_
             comparison_id: str | None = None, wiring: Any = None, allow_fakes: bool = False) -> Any:
     """Make ``checkpoint_id`` the station's default, recorded as a ``promote`` row. Refused (``PromotionRefused``,
     nothing recorded) unless it passes A10's start verification here, is in this workspace, and is not already the
-    station's default."""
+    station's default. A ``comparison_id`` must be about this checkpoint, must not be a result set beside a round's
+    (C04 ``beside_mark``: it never backs a promotion), and its baseline must be the checkpoint this promotion
+    replaces (what the station runs now), checked at the write."""
+    from rplat.improve.round import beside_mark
     from rplat.schema import Comparison, is_id
     from rplat.station.discovery import SimWiring
 
     bad = []
+    c = None
     if not is_id(checkpoint_id, "ck"):
         bad.append(f"{checkpoint_id!r} is not a checkpoint id (ck_...)")
     if not is_id(member_id, "mem"):
@@ -466,6 +470,9 @@ def promote(platform: Any, checkpoint_id: str, *, station: str = "sim6", member_
             bad.append(f"no comparison {comparison_id} in this workspace")
         elif c.candidate_id != checkpoint_id:
             bad.append(f"comparison {comparison_id} is about {c.candidate_id}, not {checkpoint_id}")
+        elif (mark := beside_mark(platform.meta, c)) is not None:
+            bad.append(f"comparison {comparison_id} is the simpler rung set beside round {mark.data.get('round_id')}'s "
+                       "result: it never decides or backs a promotion")
     if bad:
         raise PromotionRefused(bad)
     wiring = wiring or SimWiring(station=station)
@@ -479,6 +486,14 @@ def promote(platform: Any, checkpoint_id: str, *, station: str = "sim6", member_
                                    f"(check {found[-1].id}): it is never the default again")
         if h.current is not None and h.current.checkpoint_id == checkpoint_id:
             raise PromotionRefused(f"checkpoint {checkpoint_id} is already station {st.name}'s default")
+        if c is not None:  # the comparison speaks only for replacing its own baseline
+            replaced, why = h.runnable(st.name)
+            if replaced is None:
+                raise PromotionRefused(f"comparison {c.id} is against {c.baseline_id}, but {why}: it does not speak "
+                                       "for this promotion")
+            if c.baseline_id != replaced:
+                raise PromotionRefused(f"comparison {c.id} is against {c.baseline_id}, but station {st.name} runs "
+                                       f"{replaced}: the comparison does not speak for replacing it")
         return checkpoint_id, h.last_good(exclude=checkpoint_id)
 
     return _commit(platform, station=st, workspace_id=workspace_id, action="promote", member_id=member_id,

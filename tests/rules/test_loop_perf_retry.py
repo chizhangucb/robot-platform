@@ -107,8 +107,12 @@ def test_no_blanket_rerun_plugin_or_flag():
 
 CONFTEST = """
 import perf_retry
-from perf_retry import pytest_configure, pytest_runtest_makereport, pytest_terminal_summary  # noqa: F401
+from perf_retry import (pytest_addoption, pytest_collection_finish, pytest_configure,  # noqa: F401
+                        pytest_runtest_makereport, pytest_terminal_summary)
 """
+#: what a runner's calibration says: a normal runner, and one whose sim6 tick work leaves the loop no room
+NORMAL = '{"cpu_model": "Test CPU", "cpus": 2, "py_ms": 30.0, "tick_ms": {"p50": 6.0, "p90": 7.0, "max": 9.0}}'
+SLOW = '{"cpu_model": "Slow CPU", "cpus": 2, "py_ms": 60.0, "tick_ms": {"p50": 19.0, "p90": 22.0, "max": 30.0}}'
 
 BODY = """
 import os
@@ -140,17 +144,21 @@ def test_it(ARGS):
 """
 
 
-def _run(tmp_path, *, mark="loop_perf", fail_on=1, ci=True, setup_error=False, skip_on_retry=False):
+def _run(tmp_path, *, mark="loop_perf", fail_on=1, ci=True, setup_error=False, skip_on_retry=False, runner=NORMAL,
+         args=()):
     (tmp_path / "conftest.py").write_text(CONFTEST)
     body = (BODY.replace("MARK", f"@pytest.mark.{mark}" if mark else "").replace("FAIL_ON", str(fail_on))
             .replace("ARGS", "broken" if setup_error else "").replace("SKIP_ON_RETRY", str(skip_on_retry)))
     (tmp_path / "test_x.py").write_text(textwrap.dedent(body))
-    env = {k: v for k, v in os.environ.items() if k not in ("CI", perf_retry.CHILD_ENV, "PYTEST_ADDOPTS")}
+    (tmp_path / "calibration.json").write_text(runner)
+    drop = ("CI", perf_retry.CHILD_ENV, "PYTEST_ADDOPTS", "RPLAT_PERF_LOG")
+    env = {k: v for k, v in os.environ.items() if k not in drop}
     env["PYTHONPATH"] = os.pathsep.join([str(TESTS), env.get("PYTHONPATH", "")])
+    env["RPLAT_TIMING_CALIBRATION"] = str(tmp_path / "calibration.json")  # this runner, whatever really runs it
     if ci:
         env["CI"] = "true"
-    r = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", "test_x.py"], cwd=tmp_path,
-                       env=env, capture_output=True, text=True, timeout=120)
+    r = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", *args, "test_x.py"],
+                       cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
     runs = (tmp_path / "runs.txt").read_text().split() if (tmp_path / "runs.txt").exists() else []
     return r, runs
 
@@ -222,3 +230,42 @@ def test_a_retry_that_times_out_fails_and_keeps_both_streams(monkeypatch, tmp_pa
     passed, out = perf_retry.run_again("tests/x.py::test_it", tmp_path)
     assert passed is False
     assert "partial-out" in out and "partial-err" in out and "timed out" in out
+
+
+# ---- a slow runner, and the fresh-runner retry (CHI-1021) ----
+
+
+def test_a_runner_that_calibrated_slow_skips_the_same_runner_retry_and_says_so(tmp_path):
+    r, runs = _run(tmp_path, fail_on=1, runner=SLOW)
+    out = r.stdout + r.stderr
+    assert r.returncode == 1 and len(runs) == 1, out  # failed, loudly, and not run again on this runner
+    assert "not retried on this runner, it calibrated slow (runner slow: Slow CPU" in out
+    assert "tick p50 19.0" in out and "the fresh-runner retry job runs it once more" in out
+    assert "perf attempt 1: p99 19.1 ms" in out and "1 failed" in out
+
+
+def test_a_calibration_that_cannot_run_keeps_the_same_runner_retry(monkeypatch):
+    import timing_calibration as tc
+
+    def broken():
+        raise RuntimeError("no sim here")
+
+    monkeypatch.setattr(tc, "calibration", broken)
+    assert perf_retry.slow_runner() is None
+    monkeypatch.setattr(tc, "calibration", lambda: {"class": "unknown"})
+    assert perf_retry.slow_runner() is None
+    monkeypatch.setattr(tc, "calibration", lambda: {"class": "slow", "cpu_model": "Slow CPU"})
+    assert "runner slow: Slow CPU" in perf_retry.slow_runner()
+
+
+def test_the_fresh_runner_option_runs_marked_tests_only(tmp_path):
+    r, runs = _run(tmp_path, fail_on=0, args=[perf_retry.FRESH_OPTION])
+    assert r.returncode == 0 and len(runs) == 1 and "1 passed" in r.stdout, r.stdout
+    (tmp_path / "plain").mkdir()
+    r, runs = _run(tmp_path / "plain", mark=None, fail_on=0, args=[perf_retry.FRESH_OPTION])
+    out = r.stdout + r.stderr
+    assert r.returncode == 4 and runs == [], out
+    assert "only loop_perf or stop_budget_perf tests may be retried, not: test_x.py::test_it" in out
+    (tmp_path / "none").mkdir()
+    r, runs = _run(tmp_path / "none", fail_on=0, args=[perf_retry.FRESH_OPTION, "-k", "nothing_matches"])
+    assert r.returncode == 4 and runs == [] and "no test selected" in r.stdout + r.stderr, r.stdout

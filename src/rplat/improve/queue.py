@@ -72,14 +72,16 @@ def _request(meta: Any, request_id: str | None, workspace_id: str) -> Any:
 
 def submit(platform: Any, recipe: Any, *, revision_id: str, member_id: str, workspace_id: str,
            policy: SpendPolicy | None = None, request_id: str | None = None, index: Any = None,
-           raw_dir: Path | None = None, train: Any = None, quote: Any = None) -> JobResult:
+           raw_dir: Path | None = None, train: Any = None, quote: Any = None,
+           base_checkpoint_id: str | None = None) -> JobResult:
     """Run ``recipe`` (a ``RecipeConfig``) on ``revision_id`` through preflight, the ledger and A10's training.
 
     Raises ``JobRefused`` (nothing started, nothing recorded) or ``ApprovalNeeded`` (a request is recorded, nothing
     started). Otherwise returns the job's result, succeeded or failed, with its estimate and actual. ``train`` is
     A10's ``train_checkpoint`` unless a test passes a stand-in with its signature. ``quote`` is a price for the job
     from outside preflight (B14's compute quotes, tests, the live proof): it may raise the estimate, never lower it
-    below preflight's, and it is in the ledger's currency."""
+    below preflight's, and it is in the ledger's currency. ``base_checkpoint_id`` is the checkpoint a rung with
+    ``needs_base`` starts from (C04); it is part of what a spend approval is for."""
     from rplat.improve.checkpoint import TrainingFailed, TrainingRefused, train_checkpoint
     from rplat.improve.recipe import RecipeRefused, store_recipe
     from rplat.schema import is_id
@@ -89,7 +91,8 @@ def submit(platform: Any, recipe: Any, *, revision_id: str, member_id: str, work
     if not is_id(workspace_id, "ws"):
         raise JobRefused("preflight", [f"workspace {workspace_id!r} is not a workspace id (ws_...)"])
     policy = policy or SpendPolicy.load(platform.home)
-    pf = preflight(platform, recipe, revision_id, workspace_id=workspace_id, index=index, currency=policy.currency)
+    pf = preflight(platform, recipe, revision_id, workspace_id=workspace_id, index=index, currency=policy.currency,
+                   base_checkpoint_id=base_checkpoint_id)
     if not pf.ok:
         raise JobRefused("preflight", pf.problems)
     est = pf.estimate
@@ -109,6 +112,8 @@ def submit(platform: Any, recipe: Any, *, revision_id: str, member_id: str, work
     approval = None
     job = {"recipe_key": recipe.key, "rung": recipe.rung.number, "recipe_digest": recipe.train.digest(),
            "revision_id": revision_id}
+    if base_checkpoint_id is not None:
+        job["base_checkpoint_id"] = base_checkpoint_id
     if est.paid and policy.ask_above is not None and est.amount > policy.ask_above:
         cannot = ledger.fits(est)
         if cannot:  # nobody is asked to approve a job that could not run whatever they say
@@ -134,8 +139,9 @@ def submit(platform: Any, recipe: Any, *, revision_id: str, member_id: str, work
     rec = None
     try:
         rec, _ = store_recipe(meta, workspace_id, recipe)
+        base = {} if base_checkpoint_id is None else {"base_checkpoint_id": base_checkpoint_id}
         out = train(platform, revision_id=revision_id, recipe=recipe.train, member_id=member_id, index=index,
-                    raw_dir=raw_dir)
+                    raw_dir=raw_dir, **base)
     except (TrainingRefused, TrainingFailed, RecipeRefused) as e:
         job_id = getattr(e, "job_id", None)
         actual = ledger.record_actual(estimate.id, LOCAL_ACTUAL, recorded_by=member_id, training_job_id=job_id,
