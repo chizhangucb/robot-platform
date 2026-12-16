@@ -75,6 +75,8 @@ def worst_replies(c) -> dict[str, bytes]:
         "right count, not numbers": reply(c, data=["x" * 22] * (h * len(names))),
         "keys": env + b",".join(b'"k%d":0' % i for i in range(12_000)) + b"}}",
         "names": fill(env + b'"names":[', b'""', b'],"horizon":%d,"dt":0.02,"data":[0]}}' % h),
+        # numbers as long as a JSON parse takes (4,299 digits): a repr of a short list of them is quadratic
+        "big numbers": fill(env + b'"names":[[', b"7" * 4299, b']],"horizon":%d,"dt":0.02,"data":[0]}}' % h),
     }
     for kind, item in (("numbers", b"0"), ("texts", b'""'), ("nulls", b"null"), ("lists", b"[]"),
                        ("objects", b"{}")):
@@ -100,7 +102,7 @@ def test_the_worst_replies_are_at_the_cap_and_only_the_largest_good_one_is_accep
 
 
 @pytest.mark.parametrize("kind", ["numbers", "texts", "nulls", "lists", "objects", "names", "keys",
-                                  "right count, not numbers"])
+                                  "right count, not numbers", "big numbers"])
 def test_a_reply_not_of_the_session_shape_is_refused_before_the_schema_reads_it(at_cap, monkeypatch, kind):
     body = worst_replies(at_cap)[kind]
     monkeypatch.setattr(http, "_reply_model", lambda: pytest.fail("the schema read a reply of the wrong shape"))
@@ -150,6 +152,84 @@ def test_the_call_and_identity_are_checked_before_the_chunk(at_cap):
         at_cap.decode_infer_reply(body, "y")
     with pytest.raises(WrongReply, match="identity"):
         at_cap.decode_infer_reply(body.replace(at_cap.identity.encode(), b"settings:" + b"0" * 64, 1), "x")
+
+
+MARK = "PLANTED"
+
+
+def _planted(c) -> dict[str, bytes]:
+    """Replies refused at each check, each carrying ``MARK`` where the server's value goes."""
+    names, n = list(c.action_spec().names), c.horizon * 6
+
+    def env(**kw):
+        return json.dumps({"call_id": "x", "identity": c.identity, **kw}).encode()
+
+    return {
+        "not an object": json.dumps([MARK]).encode(),
+        "keys": json.dumps({MARK: 1}).encode(),
+        "call": env(call_id=MARK, chunk={}),
+        "identity": env(identity=MARK, chunk={}),
+        "chunk": env(chunk=[MARK]),
+        "chunk keys": env(chunk={MARK: 1}),
+        "names": env(chunk={"names": [MARK] * 6, "horizon": c.horizon, "dt": 0.02, "data": [0] * n}),
+        "horizon": env(chunk={"names": names, "horizon": MARK, "dt": 0.02, "data": [0] * n}),
+        "data": env(chunk={"names": names, "horizon": c.horizon, "dt": 0.02, "data": MARK}),
+        "values": env(chunk={"names": names, "horizon": c.horizon, "dt": 0.02, "data": [MARK] * n}),
+        "schema": env(chunk={"names": names, "horizon": c.horizon, "dt": MARK, "data": [0] * n}),
+    }
+
+
+def test_no_refusal_echoes_what_the_server_sent(at_cap):
+    """Round 1: a message names the field and the problem, and what was sent only by its type and size."""
+    for kind, body in _planted(at_cap).items():
+        with pytest.raises(RemotePolicyError) as e:
+            at_cap.decode_infer_reply(body, "x")
+        assert MARK not in str(e.value), (kind, str(e.value))
+
+
+def test_a_reconnect_with_the_same_specs_written_another_way_is_accepted(monkeypatch):
+    """Round 1: nulls left out and defaults not written are the same specs; a changed spec is still refused."""
+    def lean(info):
+        def drop(d):
+            return {k: v for k, v in d.items() if v is not None and not (k == "history" and v == 1)}
+
+        return {**info, "observation_spec": [drop(p) for p in info["observation_spec"]],
+                "action_spec": {"parts": [drop(p) for p in info["action_spec"]["parts"]]}}
+
+    with FakeRemoteServer(scripted(), address="unix") as server:
+        c = connect(server.url)
+        inp = zeros_for(c.observation_spec())
+        c.infer(inp)
+        real = http.info_for
+        monkeypatch.setattr(fake_remote, "info_for", lambda *a, **k: lean(real(*a, **k)))
+        assert lean(real(server.policy, server_version="v", artifact_sha256=None)) != real(
+            server.policy, server_version="v", artifact_sha256=None)
+        server.drop_next = True
+        with pytest.raises(RemotePolicyError):
+            c.infer(inp)
+        c.infer(inp)  # the new connection's info, written another way, is the loaded policy's
+        moved = lambda *a, **k: {**(i := lean(real(*a, **k))),  # noqa: E731
+                                 "observation_spec": [{**i["observation_spec"][0], "kind": "other"}]}
+        monkeypatch.setattr(fake_remote, "info_for", moved)
+        server.drop_next = True
+        with pytest.raises(RemotePolicyError):
+            c.infer(inp)
+        calls = server.calls
+        with pytest.raises(WrongReply, match="specs differ"):
+            c.infer(inp)
+        assert server.calls == calls
+        c.close()
+
+
+def test_capabilities_that_are_not_text_are_refused_by_name(monkeypatch):
+    """Round 1: ``set()`` of a list of lists raised TypeError, not a refusal with its reason."""
+    from rplat.adapters.policy.http import ServerRefused
+
+    real = http.info_for
+    monkeypatch.setattr(fake_remote, "info_for", lambda *a, **k: {**real(*a, **k), "capabilities": [["chunks"]]})
+    with FakeRemoteServer(scripted(), address="unix") as server:
+        with pytest.raises(ServerRefused, match="capabilities"):
+            connect(server.url)
 
 
 def test_a_reconnect_whose_specs_differ_is_refused_before_the_schema_reads_them(monkeypatch):
