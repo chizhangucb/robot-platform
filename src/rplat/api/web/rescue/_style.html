@@ -1,5 +1,6 @@
 {# the rescue screens' own look: big tap targets for a person with their hands full, one column on a phone #}
 <style>
+[hidden] { display: none !important; }  /* a pill sets display, which would show a hidden one */
 .rs-bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; font-size: 0.9rem; }
 .rs-bar .live { color: var(--muted); }
 .rs-card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px; margin-bottom: 12px; }

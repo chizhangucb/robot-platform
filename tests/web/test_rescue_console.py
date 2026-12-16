@@ -406,3 +406,29 @@ def test_the_failures_list_shows_failed_episodes_with_their_labels_and_rescue(fr
     bench = other_station(fresh_site)
     assert c.get(f"/workspaces/{WS}/failures?station_id={bench.id}").json()["episodes"] == []
     assert c.get(f"/workspaces/{WS}/failures?station_id=sta_0000000000000000").status_code == 404
+
+
+# ---------------------------------------------------------------- the live part
+
+
+def test_the_live_part_is_the_same_until_something_changes(fresh_site, monkeypatch):
+    """The page swaps the live part only when it differs: a clock in it would swap it, and move the person's place,
+    every second."""
+    import rplat.api.routes.rescue as rescue
+
+    q, e = seed(fresh_site)
+    c = fresh_site.client("op")
+    board = f"/web/workspaces/{WS}/rescue?part=board"
+    first = c.get(board, headers=HTML).text
+    real = rescue.time.time_ns
+    monkeypatch.setattr(rescue.time, "time_ns", lambda: real() + 3_600_000_000_000)  # an hour on
+    assert c.get(board, headers=HTML).text == first
+    c.post(f"{base(fresh_site)}/claim", json={"request_id": e.request_id}, headers=SAME)
+    assert c.get(board, headers=HTML).text != first
+
+
+def test_the_not_updating_note_stays_hidden_until_the_server_stops_answering(fresh_site):
+    """A pill sets its own display, which beats the hidden attribute unless the page says otherwise."""
+    page = fresh_site.client("op").get(f"/web/workspaces/{WS}/rescue", headers=HTML).text
+    assert 'id="stale" class="pill bad" hidden' in page
+    assert "[hidden] { display: none !important; }" in page

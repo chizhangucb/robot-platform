@@ -1,6 +1,6 @@
 {% import "rescue/_m.html" as rm with context %}
 <div data-changed-ns="{{ view.changed_ns }}">
-  <div class="rs-bar"><b>{{ view.waiting }} waiting</b><span>{{ view.claimed }} claimed</span><span class="live">{{ view.stations | length }} stations, as of {{ view.now_ns | clock }}</span></div>
+  <div class="rs-bar"><b>{{ view.waiting }} waiting</b><span>{{ view.claimed }} claimed</span><span class="live">{{ view.stations | length }} stations, live</span></div>
   {% for pr in view.problems %}<div class="note bad"><b>{{ pr.station }}</b> cannot be read: {{ pr.why }}</div>{% endfor %}
   {% if not view.stations and not view.problems %}<div class="card"><p class="empty">No stations in this workspace yet.</p></div>{% endif %}
   <div class="rs-grid">
