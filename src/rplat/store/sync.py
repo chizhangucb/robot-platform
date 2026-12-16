@@ -43,14 +43,30 @@ if absent, replaced only while the server still holds what this station last sen
 bytes is not written again; other bytes under its key are refused. So a sync replayed after a crash between a send
 and its mark makes no duplicate record, file or storage charge.
 
-Synced means the server holds it now. Every ``drain`` (``rplat agent sync``, the worker's last drain) first asks
-the server for each item marked synced (``recheck``) and queues again what the server no longer holds; ``verify``
-does the same. A file lost there and gone from the station too waits, named as lost on both sides: the server's
-records that name it point at nothing until it is put back. ``verify`` says the same only from bytes and records
-it has just read on both sides.
+Synced means the server holds the same bytes now. Every ``drain`` (``rplat agent sync``, the worker's last drain)
+first reads back and hashes each item marked synced on the server (``recheck``) and compares it with the sha256 this
+station sent. One the server no longer holds, or holds with other bytes (a truncated or altered file, another
+record), is pending again, named in the drain's report. A file whose bytes this station still has (it hashes to
+what this station sent) is written again in place of the bad copy; the adapter's put writes a temporary object and
+renames it over the key, and the upload is read back like any other. That is still one writer per key: the key is
+this station's, its session's or its content's (``key_problem``), and what is written is exactly what this station
+wrote there before. A record the server holds with other content is not overwritten: the push refuses it, by name.
+A file lost or damaged there and gone from the station too waits, named: the server's records that name it point at
+nothing until it is put back. ``verify`` does the same check from bytes and records it has just read on both sides,
+un-marks what it finds wrong, and says the same only when both sides match.
+
+A check that does not finish confirms nothing. The outbox marks the server unconfirmed before a check starts and
+confirmed only when it ends (``Outbox.unconfirm``, ``Outbox.confirm``); a check that cannot reach the server, or
+fails part way, leaves it unconfirmed: the drain exits 3 and says the server could not be checked, and retention
+treats every item for that server as not synced.
+
+File references. Every record's file references (``FILE_REF_FIELDS``, at any depth) are resolved when it is sent,
+at each recheck and at ``verify``. A record naming a file that neither this station nor the server holds waits,
+named, and ``verify`` names it as a difference: never the same.
 
 Retention on the station (``rplat.data.retention``) keeps every session whose record or files are not synced to
-every server the outbox lists (``sync_holds``): a station file is never deleted before it reaches the server.
+every server the outbox lists, or whose server is unconfirmed (``sync_holds``): a station file is never deleted
+before the server is known to hold the same bytes.
 
 Errors. A ``ValueError`` from the server's store (write-once clash, fence, foreign workspace, version chain) and
 every check here refuse the item, with the reason. The storage cap (``QuotaExceeded``) leaves the file pending, with
@@ -69,8 +85,10 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import timezone
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, get_args
 from urllib.parse import urlsplit, urlunsplit
+
+from pydantic import BaseModel
 
 from rplat import yamlfile
 from rplat.config import CHOOSABLE, Config, ConfigError
@@ -96,6 +114,11 @@ CAS_METHODS = ("get_versioned", "put_expecting", "put_if_unmoved")
 STATION_PREFIX = "stations/"
 #: the why of an item queued again because the server no longer holds it (``Syncer.recheck``)
 LOST = "lost on the server"
+#: the why of an item queued again because the server holds other bytes (or another record) under it
+DAMAGED = "different on the server"
+#: record fields, at any depth, that hold a blob key: what ``file_refs`` resolves
+FILE_REF_FIELDS = frozenset({"raw_log_key", "recovered_log_key", "reference_image", "scene_key", "data_key",
+                             "artifact_key"})
 #: at most this many passes in a ``drain(0)`` (one whole pass, plus the passes that send what waited in it)
 ONE_PASS_MAX = 8
 
@@ -186,6 +209,48 @@ def _strings(v: Any) -> Iterator[str]:
     elif isinstance(v, (list, tuple)):
         for x in v:
             yield from _strings(x)
+
+
+def file_refs(rec: Record) -> list[str]:
+    """The blob keys ``rec`` names (``FILE_REF_FIELDS`` at any depth: a snapshot's reference images, a session's
+    files, a checkpoint's artifact), in order, each once."""
+    out: list[str] = []
+
+    def walk(v: Any) -> None:
+        if isinstance(v, Mapping):
+            for k, x in v.items():
+                if k in FILE_REF_FIELDS and isinstance(x, str) and x:
+                    out.append(x)
+                else:
+                    walk(x)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                walk(x)
+
+    walk(rec.model_dump(mode="json"))
+    return list(dict.fromkeys(out))
+
+
+def _annotations(a: Any) -> Iterator[Any]:
+    yield a
+    for x in get_args(a):
+        yield from _annotations(x)
+
+
+def has_file_fields(model: type[BaseModel], seen: frozenset[type] = frozenset()) -> bool:
+    """Whether ``model`` has a ``FILE_REF_FIELDS`` field, itself or in a model it holds."""
+    for name, f in model.model_fields.items():
+        if name in FILE_REF_FIELDS:
+            return True
+        for t in _annotations(f.annotation):
+            if (isinstance(t, type) and issubclass(t, BaseModel) and t not in seen
+                    and has_file_fields(t, seen | {model})):
+                return True
+    return False
+
+
+#: record classes a station sends that can name a file
+FILE_REF_CLASSES = tuple(c for c in ALL_RECORDS if c.record_kind() in SYNC_KINDS and has_file_fields(c))
 
 
 # ---------------------------------------------------------------- the server
@@ -356,8 +421,10 @@ def server_problem(station: Any, server: Any) -> str | None:
 def sync_holds(home: str | Path | None, sessions: Mapping[str, Session]) -> dict[str, list[str]]:
     """For retention on a station (``rplat.data.retention.dependents``): each session in ``sessions`` whose session
     record or session file is not synced to every server the station's outbox lists, with why per item. A session
-    with no row yet counts as not synced. No outbox (or one with no server) means the station does not sync: no
-    hold. Raises ``LookupError`` when the outbox exists but cannot be read, so retention keeps everything."""
+    with no row yet counts as not synced, and so does every session while a server is unconfirmed (its last check
+    did not finish: nothing marked synced there is known to be held). No outbox (or one with no server) means the
+    station does not sync: no hold. Raises ``LookupError`` when the outbox exists but cannot be read, so retention
+    keeps everything."""
     if home is None:
         return {}
     path = outbox_path(home)
@@ -368,6 +435,7 @@ def sync_holds(home: str | Path | None, sessions: Mapping[str, Session]) -> dict
         try:
             servers = ob.servers()
             rows = {srv: {r.item.key: r for r in ob.rows(srv)} for srv in servers}
+            unconfirmed = {srv: ob.unconfirmed(srv) for srv in servers}
         finally:
             ob.close()
     except (sqlite3.Error, OSError) as e:
@@ -378,6 +446,8 @@ def sync_holds(home: str | Path | None, sessions: Mapping[str, Session]) -> dict
         if local_only(s) is not None:
             continue  # never sent by design
         for srv in servers:
+            if unconfirmed[srv]:
+                out.setdefault(sid, []).append(f"server {srv} is not confirmed: {unconfirmed[srv]}"[:300])
             for key in (f"{REC}:session:{sid}", *(f"{BLOB}:{k}" for k in session_keys(s))):
                 r = rows[srv].get(key)
                 if r is None or r.state != SYNCED:
@@ -405,6 +475,7 @@ class PassReport:
     bytes: int = 0  # bytes uploaded (a file the server already held costs none)
     refused: int = 0
     waiting: int = 0
+    repaired: list[str] = field(default_factory=list)  # files written again in place of a bad server copy
     stopped: str | None = None  # why the pass ended before its last item
     seconds: float = 0.0
 
@@ -420,6 +491,9 @@ class DrainReport:
     seconds: float = 0.0  # wall time of the drain, waits included
     sending_s: float = 0.0  # time spent in passes
     stopped: str | None = None  # why the last pass stopped, if it did
+    repaired: list[str] = field(default_factory=list)
+    unconfirmed: str | None = None  # why the server could not be checked (nothing marked synced is confirmed)
+    found: list[dict[str, Any]] = field(default_factory=list)  # what the check found wrong, and where it stands now
     counts: dict[str, int] = field(default_factory=dict)
     pending: list[dict[str, Any]] = field(default_factory=list)
     refusals: list[dict[str, Any]] = field(default_factory=list)
@@ -427,19 +501,22 @@ class DrainReport:
 
     @property
     def exit_code(self) -> int:
-        """0 everything is on the server, 3 something is still buffered, 4 the server refused something."""
-        if self.counts.get(PENDING):
+        """0 everything is on the server, 3 something is still buffered or the server could not be checked, 4 the
+        server refused something."""
+        if self.counts.get(PENDING) or self.unconfirmed:
             return 3
         return 4 if self.counts.get(REFUSED) else 0
 
     def to_dict(self) -> dict[str, Any]:
         s = self.sending_s
         return {"server": self.server, "passes": self.passes, "records": self.records, "blobs": self.blobs,
-                "bytes": self.bytes, "refused_now": self.refused, "seconds": round(self.seconds, 3),
-                "sending_s": round(s, 3), "bytes_per_s": round(self.bytes / s, 1) if s > 0 else None,
+                "bytes": self.bytes, "refused_now": self.refused, "repaired": self.repaired,
+                "seconds": round(self.seconds, 3), "sending_s": round(s, 3),
+                "bytes_per_s": round(self.bytes / s, 1) if s > 0 else None,
                 "records_per_s": round(self.records / s, 1) if s > 0 else None, "stopped": self.stopped,
-                "counts": self.counts, "pending": self.pending, "refused": self.refusals,
-                "local_only": self.local_only, "exit_code": self.exit_code}
+                "unconfirmed": self.unconfirmed, "found": self.found, "counts": self.counts,
+                "pending": self.pending, "refused": self.refusals, "local_only": self.local_only,
+                "exit_code": self.exit_code}
 
 
 def _brief(rows: list[Row], limit: int = 20) -> list[dict[str, Any]]:
@@ -588,8 +665,11 @@ class Syncer:
         return (f"session {session_id} is deleted or being deleted on the server (retention, ADR 0015): not sent "
                 "back")
 
-    def _push_blob(self, srv: Any, it: Item, owner: dict[str, Session], stations: set[str],
-                   fences: dict[str, bool]) -> tuple[int, str]:
+    def _push_blob(self, srv: Any, row: Row, owner: dict[str, Session], stations: set[str],
+                   fences: dict[str, bool]) -> tuple[int, str, bool]:
+        """Send one file. Returns (bytes uploaded, the sha256 the server now holds, whether a bad server copy was
+        replaced)."""
+        it = row.item
         key = it.ref
         data = self._read_local(key)  # read once: these exact bytes are hashed, checked and sent
         digest = sha256(data)
@@ -605,11 +685,19 @@ class Syncer:
                                   "was indexed; not sent")
             if self._fenced(srv, ses.id, fences):
                 raise _Refuse(self._fence_message(ses.id))
+        repair = False
         if srv.blob.exists(key):
-            if sha256(srv.blob.get(key)) == digest:
-                return 0, digest  # already there (a replay): no write, no storage charge
-            raise _Refuse(f"the server holds other bytes under {key}; not overwritten")
-        srv.blob.put(key, data)  # behind the server's storage cap
+            there = sha256(srv.blob.get(key))
+            if there == digest:
+                return 0, digest, False  # already there (a replay): no write, no storage charge
+            if row.pushed != digest:
+                raise _Refuse(f"the server holds other bytes under {key}; not overwritten")
+            # this station wrote exactly these bytes under this key before (``pushed``), and the server's copy has
+            # changed since (truncated, altered): written again in its place. One writer per key still holds: the
+            # key is this station's, its session's or its content's (key_problem, checked above on these bytes),
+            # so the copy replaced is a damaged copy of this station's own write, never another writer's file.
+            repair = True
+        srv.blob.put(key, data)  # behind the server's storage cap; the adapter writes a temp object and renames it
         # read back: a short write, or a writer that lands under the same key after this upload, ends refused,
         # never synced. The blob slot has no conditional put, so the exists() above and this put are two steps; the
         # key is this station's, its session's or its content's alone (key_problem), so the only writer that can
@@ -622,7 +710,7 @@ class Syncer:
             # file in retention's own recheck; one committed before it is seen here, and the upload is taken back.
             srv.blob.delete(key)
             raise _Refuse(self._fence_message(ses.id) + " (fenced during the upload; the upload was taken back)")
-        return len(data), digest
+        return len(data), digest, repair
 
     def _holds(self, srv: Any, rec: Record, state: dict[str, Row]) -> None:
         if isinstance(rec, Session):
@@ -643,6 +731,10 @@ class Syncer:
                 if r is None and v in self._here_only:
                     raise _Wait(f"names file {v}, which is not queued for the server (a key another station could "
                                 "hold stays on this station): the record waits rather than point at nothing there")
+            for ref in file_refs(rec):  # every file it names resolves: here (queued, above) or on the server
+                if f"{BLOB}:{ref}" not in state and not srv.blob.exists(ref):
+                    raise _Wait(f"names file {ref}, which neither this station nor the server holds: the record "
+                                "waits rather than point at nothing there; it goes once the file is put back")
         for ref in refs_of(rec):
             kind = kind_of_id(ref)
             r = state.get(f"{REC}:{kind}:{ref}") if kind else None
@@ -757,8 +849,10 @@ class Syncer:
             it = row.item
             try:
                 if it.is_blob:
-                    n, digest = self._push_blob(srv, it, owner, stations, fences)
+                    n, digest, repaired = self._push_blob(srv, row, owner, stations, fences)
                     rep.blobs, rep.bytes = rep.blobs + 1, rep.bytes + n
+                    if repaired:
+                        rep.repaired.append(it.key)
                 else:
                     digest = self._push_record(srv, it, state, fences)
                     rep.records += 1
@@ -769,9 +863,10 @@ class Syncer:
                 continue
             except _Wait as e:
                 w = str(e)
-                if (row.why or "").startswith(LOST) and "gone from this station" in w:
-                    w = (f"{LOST} and gone from this station too: nobody holds {it.key} now, and the server's records "
-                         f"that name it point at nothing until it is put back here ({w})")
+                for was in (LOST, DAMAGED):
+                    if (row.why or "").startswith(was) and "gone from this station" in w:
+                        w = (f"{was} and gone from this station too: nobody holds {it.key} as it was sent now, and the "
+                             f"server's records that name it point at nothing good until it is put back here ({w})")
                 self.outbox.wait(self.server_id, it, w, attempted=False)
                 state[it.key] = replace(row, why=w)
                 rep.waiting += 1
@@ -808,15 +903,17 @@ class Syncer:
         while True:
             sc = self.scan()
             if not rechecked:  # once per drain, as soon as the server can be reached
-                rechecked = self._try_recheck()
+                rechecked, rep.unconfirmed, found = self._try_recheck()
+                rep.found += found
             p = self.push(deadline=end if wait_s > 0 else None)
             on_pass(p)
             rep.passes += 1
             rep.records, rep.blobs, rep.bytes = rep.records + p.records, rep.blobs + p.blobs, rep.bytes + p.bytes
             rep.refused += p.refused
+            rep.repaired += p.repaired
             rep.sending_s += p.seconds
             rep.stopped, rep.local_only = p.stopped, sc.local_only
-            if not self.outbox.counts(self.server_id)[PENDING] or should_stop():
+            if (rechecked and not self.outbox.counts(self.server_id)[PENDING]) or should_stop():
                 break
             if clock() >= end:
                 # one whole pass (wait_s 0) goes on while a pass both sent something and left something waiting: an
@@ -831,39 +928,91 @@ class Syncer:
         rep.counts = self.outbox.counts(self.server_id)
         rep.pending = _brief(self.outbox.rows(self.server_id, PENDING))
         rep.refusals = _brief(self.outbox.rows(self.server_id, REFUSED))
+        for f in rep.found:
+            r = self.outbox.get(self.server_id, f["item"])
+            f["now"] = ("synced again: the server holds what this station sent" if r is not None and r.state == SYNCED
+                        else "gone from this station" if r is None else r.state + (f": {r.why}" if r.why else ""))
         return rep
 
-    # ---- synced means the server holds it now ----
-    def _on_server(self, srv: Any, it: Item) -> bool:
-        if it.is_blob:
-            return bool(srv.blob.exists(it.ref))
+    # ---- synced means the server holds the same bytes now ----
+    def _unmark(self, it: Item, why: str) -> None:
+        self.outbox.requeue(self.server_id, it, why)
+
+    @staticmethod
+    def _may_change_there(it: Item) -> bool:
+        """A mutable record: the server may change it (compare-and-set, see the module doc), so other content there
+        is the server's change, not damage. Files and write-once records are what this station sent, or wrong."""
         cls = _CLASSES.get(it.kind)
-        return cls is not None and srv.meta.try_get(cls, it.ref) is not None
+        return cls is not None and not issubclass(cls, WriteOnce)
 
-    def _lost(self, it: Item) -> None:
-        self.outbox.requeue(self.server_id, it, f"{LOST}: it was synced and the server no longer holds it; sent "
-                            "again")
+    @staticmethod
+    def _found_why(it: Item, sent: str, there: str | None) -> str:
+        if there is None:
+            return f"{LOST}: it was synced and the server no longer holds it; sent again"
+        if it.is_blob:
+            return (f"{DAMAGED}: the server holds other bytes (sha256 {there[:16]}) than this station sent (sha256 "
+                    f"{sent[:16]}); this station's copy is written again if it still has those bytes")
+        return (f"{DAMAGED}: the server holds another record (sha256 {there[:16]}) than this station sent (sha256 "
+                f"{sent[:16]}); not overwritten")
 
-    def recheck(self, srv: Any) -> int:
-        """Ask the server for every item marked synced, and queue again each one it no longer holds (a file or
-        record lost or deleted there). Returns how many. Writes nothing to the server."""
-        n = 0
-        for r in self.outbox.rows(self.server_id, SYNCED):
-            if not self._on_server(srv, r.item):
-                self._lost(r.item)
-                n += 1
-        return n
+    def _file_ref_records(self, keys: set[str]) -> Iterator[tuple[str, Record]]:
+        """The station's records among item ``keys`` that can name a file."""
+        for cls in FILE_REF_CLASSES:
+            for rec in self.station.meta.find(cls):
+                k = f"{REC}:{rec.record_kind()}:{rec.id}"
+                if k in keys:
+                    yield k, rec
 
-    def _try_recheck(self) -> bool:
-        """``recheck``, or False when the server cannot be reached now (the pass that follows says so)."""
+    def recheck(self, srv: Any, found: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        """Read back and hash, on the server, every item marked synced, and compare it with the sha256 this station
+        sent. Each one the server no longer holds, or holds with other bytes or another record, is pending again;
+        so is a record naming a file the server does not hold. Returns what was found, with why. Raises when the
+        server cannot be read: then nothing is confirmed (``_try_recheck``), and ``found`` (when given) still holds
+        what was un-marked before the failure. Writes nothing to the server."""
+        found = [] if found is None else found
+        rows = self.outbox.rows(self.server_id, SYNCED)
+        bad: set[str] = set()
+        for r in rows:
+            sent = r.pushed or r.item.digest
+            there = self._server_digest(srv, r.item)
+            if there == sent or (there is not None and self._may_change_there(r.item)):
+                continue
+            why = self._found_why(r.item, sent, there)
+            self._unmark(r.item, why)
+            bad.add(r.item.key)
+            found.append({"item": r.item.key, "why": why})
+        # a file this station queues is checked through its own row (above, or it is pending and named); a file it
+        # does not queue (gone from here before its first scan) is looked up on the server
+        tracked = {r.item.ref for r in self.outbox.rows(self.server_id) if r.item.is_blob}
+        recs = {r.item.key for r in rows if not r.item.is_blob and r.item.key not in bad}
+        for key, rec in self._file_ref_records(recs):
+            for ref in file_refs(rec):
+                if ref not in tracked and not srv.blob.exists(ref):
+                    why = (f"it names file {ref}, which the server does not hold: it waits for that file (sent "
+                           "again once the file is there)")
+                    self.outbox.requeue(self.server_id, Item(rec.record_kind(), rec.id, "", 0), why)
+                    found.append({"item": key, "why": why})
+                    break
+        return found
+
+    def _try_recheck(self) -> tuple[bool, str | None, list[dict[str, Any]]]:
+        """``recheck``, bracketed by the outbox's confirmation: the server is unconfirmed while the check runs, and
+        stays so (with why) when it cannot be reached or the check fails part way. Returns (finished, why not,
+        what it found)."""
+        self.outbox.unconfirm(self.server_id, "a check of the server started and has not finished")
+        found: list[dict[str, Any]] = []
         try:
-            self.recheck(self.server())
-            return True
+            self.recheck(self.server(), found)
         except SyncRefused:
             raise
-        except Exception:  # noqa: BLE001 - cannot reach the server: tried again next pass
+        except Exception as e:  # noqa: BLE001 - cannot reach or read the server: nothing marked synced is confirmed
             self._drop_connections()
-            return False
+            why = (f"the server could not be checked ({_err(e)}): nothing marked synced is confirmed until a check "
+                   "finishes")
+            self.outbox.unconfirm(self.server_id, why)
+            return False, why, found
+        self.outbox.confirm(self.server_id)
+        return True, None, found
 
     def _local_digest(self, it: Item) -> str | None:
         """The sha256 of the station's copy as it is now (read and hashed fresh), or None when it has none."""
@@ -897,31 +1046,62 @@ class Syncer:
     def verify(self) -> dict[str, Any]:
         """Check every item against the server from what both sides hold now: each side's bytes (or record) are
         read and hashed fresh, never taken from the outbox. A synced item is the same only when both sides have
-        it and the digests match; missing on either side, or different, is a difference with why. A synced item
-        the server no longer holds is queued again (``recheck``). Anything not synced is listed with why. Reads the
-        server, writes nothing to it."""
+        it and the digests match, and (a record) every file it names is on the server; missing on either side,
+        different, or naming a file the server does not hold is a difference with why. Each difference the server
+        side is wrong about is un-marked (pending again, as ``recheck`` does). Anything not synced is listed with
+        why. The server is unconfirmed while verify runs and confirmed when it finishes. Reads the server, writes
+        nothing to it."""
+        self.outbox.unconfirm(self.server_id, "a verify of the server started and has not finished")
         self.scan()
         srv = self.server()
         ok = {"records": 0, "files": 0}
         differs: list[dict[str, Any]] = []
         missing: list[dict[str, Any]] = []
+        on_server: dict[str, bool] = {}
+
+        def bad_ref(it: Item) -> str | None:
+            cls = _CLASSES.get(it.kind)
+            if it.is_blob or cls not in FILE_REF_CLASSES:
+                return None
+            rec = self.station.meta.try_get(cls, it.ref)
+            for ref in file_refs(rec) if rec is not None else ():
+                if ref not in on_server:
+                    on_server[ref] = bool(srv.blob.exists(ref))
+                if not on_server[ref]:
+                    return (f"names file {ref}, which the server does not hold" +
+                            ("" if self._local_bytes(ref) is not None else "; nor does this station"))
+            return None
+
         for r in self.outbox.rows(self.server_id):
             it = r.item
             if r.state != SYNCED:
                 missing.append({"item": it.key, "state": r.state, "why": r.why})
                 continue
+            sent = r.pushed or it.digest
             here, there = self._local_digest(it), self._server_digest(srv, it)
             if here is not None and here == there:
-                ok["files" if it.is_blob else "records"] += 1
-                continue
-            if there is None:
+                if (why := bad_ref(it)) is None:
+                    ok["files" if it.is_blob else "records"] += 1
+                    continue
+                self._unmark(it, f"{why}: it waits for that file (sent again once the file is there)")
+            elif there is None:
                 why = "missing on the server (queued again)" + ("; missing on this station too" if here is None
                                                                   else "")
-                self._lost(it)
+                self._unmark(it, self._found_why(it, sent, None))
             elif here is None:
                 why = "missing on this station"
+                if there != sent and not self._may_change_there(it):
+                    why += "; and the server's copy is not what this station sent"
+                    self._unmark(it, self._found_why(it, sent, there))
             else:
                 why = "different on the server and on this station"
+                if there == sent:
+                    self._unmark(it, "changed on this station since it was sent (found by verify)")
+                elif not self._may_change_there(it):
+                    self._unmark(it, self._found_why(it, sent, there))
+                else:
+                    why += " (changed on the server: kept as the server has it)"
             differs.append({"item": it.key, "server_sha256": there, "station_sha256": here, "why": why})
+        self.outbox.confirm(self.server_id)
         return {"server": self.server_id, "ok": ok, "differs": differs, "missing": missing,
                 "same": not differs and not missing}

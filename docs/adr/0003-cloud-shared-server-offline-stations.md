@@ -5,7 +5,9 @@ The shared copy of records, the API and the web app run in the cloud by default 
 ## Consequences (B07 sync)
 
 - A station's retention never deletes a raw session before its record and files are synced to every server the station syncs to (`rplat.store.sync.sync_holds`).
-- Synced means the server holds it now: a sync rechecks what it marked synced and sends again what the server lost.
+- Synced means the server holds the same bytes now: a sync reads back and hashes what it marked synced, sends again what the server lost, and writes its own bytes again over a damaged copy of its own write.
+- A check that does not finish confirms nothing: the sync exits nonzero and retention keeps every session for that server until a check finishes.
+- Every file a record names is resolved when it is sent and at verify: a record naming a file neither side holds waits, named.
 - A file goes to the server only under a key no other station can hold with other bytes (named for its session, under `stations/<id>/`, or naming its own sha256). Keys are not rewritten, since the server's records name them.
 
 ## Considered Options

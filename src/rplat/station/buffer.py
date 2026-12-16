@@ -14,6 +14,9 @@ other files to its own blob store. That local copy is the buffer. The outbox, on
   makes no duplicates.
 - Items are kept per server (``server`` is part of the key): moving a station to another server sends everything
   there, and nothing marked synced for one server counts for another.
+- A server is confirmed or not (``checks``). A check of everything marked synced (``rplat.store.sync``) marks the
+  server unconfirmed before it starts and confirmed only when it finishes, so a check that fails or dies part way
+  leaves nothing marked synced for that server confirmed; station retention keeps every session for it.
 - One drainer at a time: ``lock`` takes an exclusive ``flock`` on ``<home>/agent/sync.lock`` (the OS drops it when
   the process ends). A second one is refused with a named reason, never run beside the first.
 
@@ -67,6 +70,11 @@ CREATE TABLE IF NOT EXISTS runs (
     blobs INTEGER NOT NULL,
     bytes INTEGER NOT NULL,
     stopped TEXT
+);
+CREATE TABLE IF NOT EXISTS checks (
+    server TEXT PRIMARY KEY,
+    unconfirmed TEXT,
+    changed_ns INTEGER NOT NULL
 );
 """
 
@@ -219,11 +227,33 @@ class Outbox:
 
     @whole
     def requeue(self, server: str, item: Item, why: str) -> None:
-        """A synced item the server no longer holds: pending again, with why. A record's ``pushed`` is cleared, so
-        it is put back as new (meta stores have no delete: a record gone from the server was lost there)."""
+        """A synced item the server no longer holds, or holds with other content: pending again, with why. A
+        record's ``pushed`` is cleared, so it is put back as new (meta stores have no delete: a record gone from the
+        server was lost there). A file's ``pushed`` stays: it is what this station wrote under that key."""
         with self._tx() as c:
             c.execute("UPDATE items SET state = 'pending', why = ?, pushed = CASE WHEN kind = 'blob' THEN pushed "
                       "ELSE NULL END WHERE server = ? AND item = ? AND state = 'synced'", (why, server, item.key))
+
+    @whole
+    def unconfirm(self, server: str, why: str) -> None:
+        """Nothing marked synced for ``server`` is confirmed, with why (a check started, or failed)."""
+        with self._tx() as c:
+            c.execute("INSERT INTO checks (server, unconfirmed, changed_ns) VALUES (?, ?, ?) ON CONFLICT (server) "
+                      "DO UPDATE SET unconfirmed = excluded.unconfirmed, changed_ns = excluded.changed_ns",
+                      (server, why, time.time_ns()))
+
+    @whole
+    def confirm(self, server: str) -> None:
+        """A check of everything marked synced for ``server`` finished: what is still marked synced is confirmed."""
+        with self._tx() as c:
+            c.execute("INSERT INTO checks (server, unconfirmed, changed_ns) VALUES (?, NULL, ?) ON CONFLICT (server) "
+                      "DO UPDATE SET unconfirmed = NULL, changed_ns = excluded.changed_ns", (server, time.time_ns()))
+
+    def unconfirmed(self, server: str) -> str | None:
+        """Why nothing marked synced for ``server`` is confirmed now, or None."""
+        with self._mu:
+            r = self._db.execute("SELECT unconfirmed FROM checks WHERE server = ?", (server,)).fetchone()
+        return r[0] if r else None
 
     @whole
     def retry_refused(self, server: str) -> int:

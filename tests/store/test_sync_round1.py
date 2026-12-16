@@ -173,8 +173,12 @@ def test_a_server_that_cannot_be_reached_for_the_recheck_still_drains_later(tmp_
     assert rig.syncer.drain(0).exit_code == 0
     rig.net.up = False
     rep = rig.syncer.drain(0)
-    assert rep.exit_code == 0 and rep.stopped is None  # nothing pending: a recheck that cannot run changes nothing
+    # round 2: a recheck that cannot run confirms nothing (exit 3, named), and changes no row
+    assert rep.exit_code == 3 and rep.stopped is None and "could not be checked" in rep.unconfirmed
     assert rig.outbox.counts(SERVER)[SYNCED] > 0
+    rig.net.up = True
+    rep = rig.syncer.drain(0)
+    assert rep.exit_code == 0 and rep.unconfirmed is None and rig.outbox.unconfirmed(SERVER) is None
 
 
 # ---------------------------------------------------------------- F3: retention keeps what has not reached the server

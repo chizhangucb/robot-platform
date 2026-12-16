@@ -91,3 +91,24 @@ def test_a_second_sync_is_refused_while_one_runs(tmp_path):
     with ob.lock():
         out = agent("sync", "--server", str(srv))
     assert out.exit_code == 2 and "another sync" in out.output
+
+
+def test_sync_names_a_repair_and_status_says_when_the_server_could_not_be_checked(tmp_path):
+    """Round 2 (J1, J2) through the command line."""
+    r = session()
+    (tmp_path / "srv").mkdir()
+    srv = server_yaml(tmp_path)
+    assert agent("sync", "--server", str(srv)).exit_code == 0
+    f = tmp_path / "srv" / "blobs" / "sessions" / f"{r.session_id}.mcap"
+    f.chmod(0o644)
+    f.write_bytes(f.read_bytes()[:100])  # truncated on the server
+    out = agent("sync", "--server", str(srv))
+    assert out.exit_code == 0 and f"repaired blob:sessions/{r.session_id}.mcap" in out.output, out.output
+    (tmp_path / "srv").rename(tmp_path / "srv_away")  # the server cannot be reached
+    out = agent("sync", "--server", str(srv))
+    assert out.exit_code == 3 and "not confirmed: the server could not be checked" in out.output, out.output
+    st = agent("status")
+    assert st.exit_code == 3 and "not confirmed" in st.output, st.output
+    (tmp_path / "srv_away").rename(tmp_path / "srv")
+    assert agent("sync", "--server", str(srv)).exit_code == 0
+    assert agent("status").exit_code == 0

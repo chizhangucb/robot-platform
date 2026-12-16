@@ -223,7 +223,7 @@ def sync_summary(outbox: Any, server_id: str, since_ns: int | None = None) -> di
     secs = sum(r["seconds"] for r in runs)
     nbytes = sum(r["bytes"] for r in runs)
     recs = sum(r["records"] for r in runs)
-    return {"server": server_id, "counts": outbox.counts(server_id),
+    return {"server": server_id, "counts": outbox.counts(server_id), "unconfirmed": outbox.unconfirmed(server_id),
             "pending": [{"item": r.item.key, "why": r.why} for r in outbox.rows(server_id, PENDING)[:20]],
             "refused": [{"item": r.item.key, "why": r.why} for r in outbox.rows(server_id, REFUSED)[:20]],
             "sent": {"passes": len(runs), "records": recs, "blobs": sum(r["blobs"] for r in runs), "bytes": nbytes,

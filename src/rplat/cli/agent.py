@@ -10,9 +10,10 @@ and optionally its ``quota``. The station's own stores come from ``rplat.yaml`` 
 those never apply to the server. A server that cannot be reached is normal: the session runs anyway and what it
 recorded stays buffered until the server is back.
 
-Exit: 0 everything is on the server; 3 something is still buffered; 4 the server refused something (``status``
-says what and why); 2 refused to start (a bad config, another sync running); 1 the session stopped early or the
-station check failed; 130 or 128 + the signal on a stop.
+Exit: 0 everything is on the server; 3 something is still buffered, or the server could not be checked (nothing marked
+synced is confirmed until a check finishes); 4 the server refused something (``status`` says what and why); 2 refused
+to start (a bad config, another sync running); 1 the session stopped early or the station check failed; 130 or 128 +
+the signal on a stop.
 """
 from __future__ import annotations
 
@@ -61,13 +62,18 @@ def _sync_text(s: dict) -> str:
     lines = [f"sync to {s['server']}: {c['synced']} synced, {c['pending']} buffered, {c['refused']} refused",
              f"  sent {sent['records']} records and {sent['blobs']} files ({sent['bytes']} bytes) in "
              f"{sent['sending_s']:.3f} s of sending, {rate}"]
+    if s.get("unconfirmed"):
+        lines.append(f"  not confirmed: {s['unconfirmed']}")
+    lines += [f"  found on the server {f['item']}: {f['why']}; now {f['now']}" for f in s.get("found", [])]
+    lines += [f"  repaired {k}: the server's copy was not what this station sent; written again and read back"
+              for k in s.get("repaired", [])]
     lines += [f"  buffered {p['item']}: {p['why'] or 'not sent yet'}" for p in s["pending"]]
     lines += [f"  refused {p['item']}: {p['why']}" for p in s["refused"]]
     return "\n".join(lines)
 
 
-def _code(counts: dict) -> int:
-    return 3 if counts.get("pending") else 4 if counts.get("refused") else 0
+def _code(counts: dict, unconfirmed: bool = False) -> int:
+    return 3 if counts.get("pending") or unconfirmed else 4 if counts.get("refused") else 0
 
 
 def register(app: typer.Typer) -> None:
@@ -171,7 +177,7 @@ def register(app: typer.Typer) -> None:
         if wexit not in (0, 3, 4):
             typer.echo(f"the sync worker ended with exit {wexit}; see {worker.log}", err=True)
             raise typer.Exit(3)
-        raise typer.Exit(_code(s["counts"]))
+        raise typer.Exit(_code(s["counts"], bool(s["unconfirmed"])))
 
     @grp.command("sync")
     def sync(ctx: typer.Context,
@@ -206,6 +212,7 @@ def register(app: typer.Typer) -> None:
         s = sync_summary(outbox, spec.identity, t0)
         if rep.stopped:
             s["stopped"] = rep.stopped
+        s["found"], s["repaired"] = rep.found, rep.repaired
         emit({**s, "local_only": rep.local_only}, wants_json(ctx, as_json),
              _sync_text(s) + (f"\n  last pass stopped: {rep.stopped}" if rep.stopped else ""))
         raise typer.Exit(rep.exit_code)
@@ -224,8 +231,9 @@ def register(app: typer.Typer) -> None:
         outbox = Outbox(outbox_path(platform.home))
         out = [{**sync_summary(outbox, sid), "runs": outbox.runs(sid)} for sid in (ids or outbox.servers())]
         emit(out, wants_json(ctx, as_json), "\n".join(_sync_text(s) for s in out) or "nothing buffered yet")
-        if any(_code(s["counts"]) for s in out):
-            raise typer.Exit(_code({k: sum(s["counts"][k] for s in out) for k in ("pending", "refused")}))
+        if any(_code(s["counts"], bool(s["unconfirmed"])) for s in out):
+            raise typer.Exit(_code({k: sum(s["counts"][k] for s in out) for k in ("pending", "refused")},
+                                   any(s["unconfirmed"] for s in out)))
 
     @grp.command("verify")
     def verify(ctx: typer.Context,
