@@ -119,23 +119,28 @@ def test_tray_height_is_applied_and_read_back():
 
 
 def test_a_raised_tray_settles_for_the_time_that_was_simulated():
-    """A ball resting in a raised tray counts. The settle clock is the sim time just run, not one nominal tick."""
-    from rplat.adapters.data_source.sim_generator import NsClock, _open, _set_hold
+    """A ball resting in a raised tray counts. The settle clock is the sim time just run, not one nominal tick.
+
+    ``_open`` gives System 0 unarmed (S1): it is armed for the block through ``_armed``, as the generator's own
+    rollouts and replays arm it."""
+    from rplat.adapters.data_source.sim_generator import NsClock, _armed, _open, _set_hold
     from rplat.adapters.robot.sim6 import SETTLE_S, TRAY_FLOOR_TOP
 
     robot, s0 = _open(50.0, NsClock(1_000_000_000_000), None)
     try:
-        tx, ty = (float(v) for v in robot.model.body_pos[robot._tray_body][:2])
-        radius = float(robot.model.geom("ball_geom").size[0])
-        z = 0.1
-        s0.scene_reset({"objects": {"tray": (tx, ty, z), "ball": (tx, ty, z + TRAY_FLOOR_TOP + radius)}})
-        _set_hold(robot, int(SETTLE_S * 1e9))
-        s0.command(list(HOME))
+        assert not s0.armed  # never armed outside the block
+        with _armed(s0):
+            tx, ty = (float(v) for v in robot.model.body_pos[robot._tray_body][:2])
+            radius = float(robot.model.geom("ball_geom").size[0])
+            z = 0.1
+            s0.scene_reset({"objects": {"tray": (tx, ty, z), "ball": (tx, ty, z + TRAY_FLOOR_TOP + radius)}})
+            _set_hold(robot, int(SETTLE_S * 1e9))
+            s0.command(list(HOME))
+        assert not s0.armed
         assert robot.truth()["tray_pos"][2] == pytest.approx(z)
         assert robot.truth()["settled_s"] == pytest.approx(SETTLE_S, abs=1e-9)
         assert robot.task_success()
     finally:
-        s0.stop()
         robot.disconnect()
 
 
