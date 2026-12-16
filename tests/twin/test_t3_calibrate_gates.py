@@ -180,8 +180,11 @@ def test_the_one_way_format_and_the_standin_physics_are_written_down():
     text = " ".join(adr.read_text(encoding="utf-8").split())
     for must in ("scene.yaml", "gates.json", "sysid.json", "one way", "revert"):
         assert must in text, must
-    out = CliRunner().invoke(build_app(), ["twin", "calibrate", "--help"], env={"COLUMNS": "400"})
-    assert out.exit_code == 0 and "-9.81" in out.output and "0.5 ms" in out.output, out.output
+    import typer
+
+    cmd = typer.main.get_command(build_app()).commands["twin"].commands["calibrate"]  # its --help text, unrendered
+    helptext = " ".join(cmd.help.split())
+    assert "-9.81 m/s^2 and 0.5 ms" in helptext and "wrong gravity measurement still passes" in helptext, helptext
 
 
 # ---------------------------------------------------------------------------------- CHI-996 randomize scale at 0
