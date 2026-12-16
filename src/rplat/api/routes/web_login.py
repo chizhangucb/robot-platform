@@ -11,6 +11,7 @@ site cannot sign a browser in or out.
 """
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any
 
@@ -22,6 +23,7 @@ from rplat.slots.base import AuthError
 
 PUBLIC = True
 router = APIRouter()
+log = logging.getLogger("rplat.api.web")
 
 
 def _page(name: str, status_code: int = 200, **ctx: Any) -> Any:
@@ -96,12 +98,15 @@ def sign_out(request: Request) -> Any:
         return _page("login.html", 403, error="This form can only be sent from this site.", email="")
     token = (request.cookies.get(SESSION_COOKIE) or "").strip()
     login = _login(request)
+    resp: Any = web.redirect(f"{web.PREFIX}/login")
     if token and login is not None:
         try:
             login.revoke(token)
-        except Exception:  # noqa: BLE001 - the cookie is cleared either way; a dead token is no use kept
-            pass
-    resp = web.redirect(f"{web.PREFIX}/login")
+        except Exception as e:  # noqa: BLE001 - said on the page: this browser is out, the token may not be
+            log.warning("sign out: revoking the token failed: %s", e)
+            resp = _page("login.html", 502, email="",
+                         error=f"Signed out of this browser, but the login service did not revoke the sign-in "
+                               f"({type(e).__name__}: {e}), so it may still work until it expires.")
     resp.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="lax",
                        secure=request.url.scheme == "https")
     return resp

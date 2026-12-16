@@ -116,3 +116,19 @@ def test_a_websocket_never_signs_in_with_the_cookie(site):
                                                                        headers={"origin": ORIGIN}):
         pass
     assert e.value.code == 4401
+
+
+def test_a_sign_out_the_login_service_does_not_confirm_says_so_and_still_clears_the_cookie(site, monkeypatch):
+    """Failure paths honest: if revoking fails the page says the token may still work, never a plain signed out."""
+    c = site.client("eng")
+    token = c.cookies.get("rplat_session")
+
+    def broken(_token):
+        raise RuntimeError("login service unreachable")
+
+    monkeypatch.setattr(site.login, "revoke", broken)
+    r = c.post("/web/logout", headers={**HTML, "origin": ORIGIN}, follow_redirects=False)
+    assert r.status_code == 502
+    assert "login service unreachable" in r.text and "may still work" in r.text
+    assert 'rplat_session=""' in r.headers["set-cookie"] and "Max-Age=0" in r.headers["set-cookie"]
+    assert site.login.verify(token)  # it really was not revoked, and the page said so
