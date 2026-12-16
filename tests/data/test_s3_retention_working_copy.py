@@ -5,6 +5,7 @@ the same key. When retention deletes the blob it removes the working copy too, b
 the session recorded. Each test failed on 400b1db (main) unless its docstring says it is a guard.
 """
 import shutil
+from pathlib import Path
 
 import pytest
 from dataset_helpers import World
@@ -99,7 +100,7 @@ def test_a_working_copy_that_cannot_be_read_is_named_and_the_delete_is_recorded(
             pytest.skip("this user reads a file with no permissions (root)")
         p = retention.apply(world.ds, RULE, now_ns=NOW)
         v = verdict(p, ses.id)
-        assert v.reason == "deleted" and "not removed: PermissionError" in v.detail, v
+        assert v.reason == "deleted" and "cannot be read (PermissionError" in v.detail, v
         assert not world.ds.blob.exists(ses.raw_log_key) and copy.exists()
         assert not world.platform.meta.find(Event, type="raw_session_deleting")
         assert world.platform.meta.find(Event, type="raw_session_deleted")
@@ -200,9 +201,71 @@ def test_a_crash_at_each_step_of_the_claim_loses_no_file_and_recovery_finishes(w
     assert world.platform.meta.find(Event, type="raw_session_deleting")
     with Lease(world.ds) as lease:
         out = retention.recover(world.ds, lease=lease)
-    assert [v.reason for v in out if v.session_id == ses.id] == ["deleted"]
-    assert not list(copy.parent.glob(f".{copy.name}.retiring-*"))
-    if other is None:
-        assert not copy.exists()
-    else:
-        assert copy.read_bytes() == other
+    (v,) = [v for v in out if v.session_id == ses.id]
+    claims = list(copy.parent.glob(f".{copy.name}.retiring-*"))
+    assert v.reason == "deleted"
+    if other is None:  # recorded bytes: the claim is removed
+        assert not copy.exists() and not claims
+    else:  # other bytes, put back before the crash: the claim (a second link to them) is kept and named, never moved
+        (claim,) = claims
+        assert copy.read_bytes() == other and claim.read_bytes() == other and claim.name in v.detail, v
+
+
+def test_recovery_never_removes_a_put_back_claim_when_the_name_is_replaced_meanwhile(world, monkeypatch):
+    """Round 2 (Codex ``test_putback_replace_after_samefile``): a run stopped right after putting a copy with other
+    bytes back left the claim and the name as two links to one file. Recovery checked ``samefile`` and unlinked the
+    claim; the name replaced right after left the claim as the last link, and its bytes were lost. A claim is now
+    removed only for its own recorded bytes: here it is kept, whatever happens at the name."""
+    import os
+
+    ses, copy = station_session(world, "a")
+    other = other_session_bytes(world)
+    copy.write_bytes(other)
+    real_link = os.link
+
+    def link_then_die(a, b):
+        real_link(a, b)
+        if Path(b) == copy:
+            raise SystemExit("probe: the run dies after the put back")
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "link", link_then_die)
+        with pytest.raises(SystemExit):
+            retention.apply(world.ds, RULE, now_ns=NOW)
+    real = os.path.samefile
+    fired = []
+
+    def same_then_replace(a, b):
+        got = real(a, b)
+        if got and Path(b) == copy and not fired:
+            q = copy.with_suffix(".replacement")
+            q.write_bytes(b"newer session")
+            q.replace(copy)  # the name is replaced right after recovery saw it as the claim's file
+            fired.append(True)
+        return got
+
+    monkeypatch.setattr(os.path, "samefile", same_then_replace)
+    retention.recover(world.ds)
+    assert fired and copy.read_bytes() == b"newer session"
+    assert any(q.is_file() and q.read_bytes() == other for q in copy.parent.iterdir()), \
+        "DATA LOSS: the put back bytes were removed after the name was replaced"
+
+
+def test_a_claim_like_file_a_run_did_not_make_is_never_moved_onto_a_session_name(world):
+    """Round 2 (Codex): a file named like a claim but not made by retention (here a real session's working file
+    ``.a.mcap.retiring-real``, and a hand-placed ``.a.mcap.retiring-<32 hex>`` with other bytes) was moved onto
+    ``a.mcap`` with 'left as is'. A claim is moved nowhere unless its bytes are the deleted session's recorded ones
+    (then removed); the real session's file is not even a claim (wrong token)."""
+    from rplat.schema import DatasetRevision
+
+    ses, copy = station_session(world, "a")
+    keep, real = station_session(world, f".{copy.name}.retiring-real")
+    world.platform.meta.put(DatasetRevision(workspace_id=keep.workspace_id, name="keep", task_id=world.task,
+                                            episode_ids=(world.index.episodes(keep.id)[0].id,)))
+    placed = copy.with_name(f".{copy.name}.retiring-{'0' * 32}")
+    placed.write_bytes(b"hand placed")
+    data = real.read_bytes()
+    v = verdict(retention.apply(world.ds, RULE, now_ns=NOW), ses.id)
+    assert v.reason == "deleted" and not copy.exists(), v
+    assert real.read_bytes() == data, "a kept session's working file was touched"
+    assert placed.read_bytes() == b"hand placed" and placed.name in v.detail, v

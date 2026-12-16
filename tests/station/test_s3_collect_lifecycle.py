@@ -9,6 +9,7 @@ import os
 import signal
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from mcap.reader import make_reader
@@ -386,7 +387,7 @@ def test_catch_up_never_adds_a_label_twice_nor_overrides_a_decided_outcome(tmp_p
     idx.set_outcome(ep.id, other)
     before = idx.rows("label")
     built = L.index_session(p, out.path)
-    assert L.restore_labels(idx, out.path, built) == []
+    assert L.restore_labels(idx, out.path, built, built.session.raw_sha256) == []
     assert idx.rows("label") == before and idx.episode(ep.id).outcome == other
 
 
@@ -421,7 +422,7 @@ def test_a_person_s_outcome_set_during_a_catch_up_is_never_overridden(tmp_path, 
         return got
 
     monkeypatch.setattr(Index, "rows", rows)
-    assert L.restore_labels(idx, first.path, built) == []
+    assert L.restore_labels(idx, first.path, built, built.session.raw_sha256) == []
     assert done.wait(10)
     monkeypatch.undo()
     assert Index(p.home / "index").episode(ep.id).outcome == person
@@ -542,6 +543,63 @@ def test_a_run_whose_file_another_catch_up_indexed_first_adds_no_label_twice(tmp
     rows = label_rows(p, ep.id)
     assert rows and len(rows) == len(set(rows)), rows
     assert [k for k, _ in rows].count("outcome") <= 1, rows
+
+
+# ---------------------------------------------------------------- round 2: catch-up label identity, run outcomes
+
+
+def test_catch_up_never_labels_a_session_from_another_file_at_its_name(tmp_path, monkeypatch):
+    """Round 2 (Codex replaced.py): catch-up read whatever file was at an indexed session's name, so another
+    session's file there gave it that session's ``teleop:`` label and dropped its own outcome. The file's sha256 is
+    checked against the index first: on a mismatch nothing is read and the report names it."""
+    import shutil
+
+    from rplat.station import collect as C
+
+    p = Platform.ephemeral(tmp_path / "home")
+
+    def cut(*a, **kw):
+        raise KeyboardInterrupt("probe: cut before the labels")
+
+    monkeypatch.setattr(C, "_label_and_map", cut)
+    first = interrupted_collect(p, seed=3)
+    monkeypatch.undo()
+    path = Path(first.path)
+    path.rename(path.with_suffix(".hidden"))
+    reset_stations()
+    second = collect(p, teleop="sim_leader")
+    shutil.copyfile(second.path, path)  # another session's file at the first one's name
+    report: list[str] = []
+    index_pending(p, report)
+    (ep,) = Index(p.home / "index").episodes(first.session_id)
+    assert label_rows(p, ep.id) == [], label_rows(p, ep.id)
+    assert len(report) == 1 and path.name in report[0] and "nothing was read" in report[0], report
+
+
+def test_a_run_cut_after_indexing_gets_its_outcomes_back_from_catch_up(tmp_path, monkeypatch):
+    """Round 2 (Codex run_missing.py): ``rplat run`` recorded no ``outcome_evidence``, so a run cut between its
+    indexing and its outcomes lost them for good, though round 1 said the next catch-up restores them. The run's
+    outcome is now recorded at the episode's end, and the catch-up restores it."""
+    p = Platform.ephemeral(tmp_path / "home")
+    real = L.index_session
+
+    def index_then_cut(*a, **kw):
+        real(*a, **kw)
+        raise KeyboardInterrupt("probe: cut after the index, before the outcomes")
+
+    monkeypatch.setattr(L, "index_session", index_then_cut)
+    with pytest.raises(SessionInterrupted) as got:
+        run_sim_session(p, SimWiring(control_hz=30.0), episodes=1, workspace_id=WS, policy_name="scripted",
+                        episode_s=0.4, sim_time=True, threaded=False, allow_fakes=True)
+    monkeypatch.undo()
+    out = got.value.result
+    (res,) = out.episodes
+    assert res.outcome in ("success", "failure")
+    ends = [e["data"] for e in SessionReader(out.path).events() if e["type"] == "episode_end"]
+    assert ends[0]["outcome_evidence"]["outcome"] == res.outcome
+    report: list[str] = []
+    index_pending(p, report)
+    assert Index(p.home / "index").episode(res.episode_id).outcome == res.outcome and report == [], report
 
 
 # ---------------------------------------------------------------- CHI-992: a failed setup reports every cleanup failure

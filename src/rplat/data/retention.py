@@ -475,19 +475,21 @@ def _delete_keys(ds: Datasets, keys: Iterable[str], deciders: Iterable[Session],
     return done, None
 
 
-RETIRING = ".retiring-"  # a working copy claimed for removal: ``.<file name>.retiring-<token>``, next to it
+RETIRING = ".retiring-"  # a working copy claimed for removal: ``.<file name>.retiring-<32 hex>``, next to it
 
 
 def _drop_working_copies(ds: Datasets, keys: Iterable[str], deciders: Iterable[Session]) -> list[str]:
     """Once every blob key of a group is deleted: the working copy of each key in the home (``<home>/<key>``, where
     a station run writes its session file and stores the same bytes under the same key, CHI-980) is removed too,
     bound the same way as the blob delete (F1): only while its bytes are bytes a deciding session recorded for that
-    key. Each copy is first claimed: renamed (atomic, same folder) to a name only this step uses, then the claimed
-    file is hashed and removed only if it holds recorded bytes, so a file put at the key meanwhile is never removed
-    unchecked. One with other bytes is put back at the key (never over a file that is there now; then it stays
-    under its claimed name, named). A claim a crashed run left is finished the same way first, by the next apply or
-    recovery. One that cannot be read or removed is named, never a stuck delete. Returns one line per copy left."""
+    key. Each copy is first claimed: renamed (atomic, same folder) to ``.<file>.retiring-<32 hex>``, then the claimed
+    file is hashed. A claim is removed only when its own bytes are recorded bytes, never for any other reason, so a
+    file put at the key meanwhile is never removed. A copy this call claimed with other bytes (or that cannot be
+    read) is put back at its name by a hard link, never over a file there by then; its claimed name stays as a second
+    link to it, named. A claim a stopped run left (found by the next apply or recovery) is removed on recorded bytes
+    and otherwise never moved: it stays as is, named. Returns one line per copy or claim left."""
     import os
+    import re
     import uuid
 
     from rplat.data.session import sha256_file
@@ -499,30 +501,37 @@ def _drop_working_copies(ds: Datasets, keys: Iterable[str], deciders: Iterable[S
     for k in keys:
         p = ds.home / k
         want = set().union(*(_recorded(ds, s, k) for s in deciders if k in _keys(s)))
+        token = re.compile(re.escape(f".{p.name}{RETIRING}") + "[0-9a-f]{32}")
         try:  # the blob is deleted already: a copy that cannot be read or removed is named, never a stuck delete
-            claims = sorted(p.parent.glob(f".{p.name}{RETIRING}*")) if p.parent.is_dir() else []
-            if p.is_file():
-                claim = p.with_name(f".{p.name}{RETIRING}{uuid.uuid4().hex}")
-                os.rename(p, claim)  # from here on nothing written at the key can be this file
-                claims.append(claim)
+            claims = sorted(c for c in p.parent.glob(f".{p.name}{RETIRING}*") if token.fullmatch(c.name)) \
+                if p.parent.is_dir() else []
+            mine = None
+            # a copy put back by a stopped run is the same file as its kept claim: left at its name, not claimed
+            # again (a file put at the name meanwhile is claimed next time; nothing is removed for this check)
+            if p.is_file() and not any(os.path.samefile(c, p) for c in claims):
+                mine = p.with_name(f".{p.name}{RETIRING}{uuid.uuid4().hex}")
+                os.rename(p, mine)  # from here on nothing written at the key can be this file
+                claims.append(mine)
             for claim in claims:
                 try:
                     got = sha256_file(claim)
-                except OSError as e:  # cannot be read: never removed unchecked, put back like other bytes
-                    got, why = None, f"not removed: {type(e).__name__}: {e}"
+                except OSError as e:
+                    got, why = None, f"cannot be read ({type(e).__name__}: {e})"
                 else:
                     if got in want:
-                        claim.unlink()
+                        claim.unlink()  # its own bytes are the deleted session's: the only removal
                         continue
                     why = f"holds other bytes than the deleted session recorded (sha256 {got[:12]})"
+                if claim != mine:  # a stopped run's claim: where it came from is not known, it is never moved
+                    left.append(f"claimed working copy {claim} {why}: kept as is")
+                    continue
                 try:
                     os.link(claim, p)  # put back, never over a file that is at the key now
                 except FileExistsError:
-                    if not os.path.samefile(claim, p):  # a crash after the put back left both names: same file
-                        left.append(f"working copy {p} {why}, and a new file is at its name: kept as {claim.name}")
-                        continue
-                claim.unlink()
-                left.append(f"working copy {p} {why}: left as is")
+                    left.append(f"working copy {p} {why}, and a new file is at its name: kept as {claim.name}")
+                    continue
+                left.append(f"working copy {p} {why}: put back at its name ({claim.name} is a second link to it, "
+                            "kept)")
         except OSError as e:
             left.append(f"working copy {p} not removed: {type(e).__name__}: {e}")
     return left

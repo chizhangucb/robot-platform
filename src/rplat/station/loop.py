@@ -1416,18 +1416,30 @@ def not_stored(stored: tuple[str | None, str | None], built: Any) -> str | None:
     return why
 
 
-def restore_labels(index: Any, path: Any, built: Any) -> list[str]:
+def restore_labels(index: Any, path: Any, built: Any, raw_sha256: str) -> list[str]:
     """What a collect labels after indexing, rebuilt from the session file, for a file a catch-up indexed: each
     finished episode's outcome from the ``outcome_evidence`` its run recorded in ``episode_end`` (``success`` or
     ``failure``; nothing else, and nothing for an episode with no evidence), and for a teleop session (its
     ``teleop_load`` names the adapter ``teleop_<device>``) the ``teleop:<device>`` label. Tags given to the command
     (``--label``) are not in the file and are not rebuilt. An outcome already decided for an episode, or the same
-    label, is never added again. The check and every write run under the index lock (``Index.locked``).
+    label, is never added again. The check and every write run under the index lock (``Index.locked``). The file is
+    read only while its sha256 is ``raw_sha256``, the bytes the index recorded for the session (checked before and
+    after the read, as ``rplat index rebuild`` checks a listed file): a file replaced at the session's name gives it
+    no label of another session; nothing is restored and the one line returned names it.
     Returns one line per label refused."""
     from rplat.data.index import LabelRefused
-    from rplat.data.session import SessionReader
+    from rplat.data.session import SessionReader, sha256_file
 
-    evs = SessionReader(path).events()
+    def other_bytes() -> str | None:
+        got = sha256_file(path)
+        return None if got == raw_sha256 else (f"not restored: the file holds sha256 {got[:12]}, the index recorded "
+                                               f"{str(raw_sha256)[:12]} for the session; nothing was read from it")
+
+    why = other_bytes()
+    evs = SessionReader(path).events() if why is None else []
+    why = why or other_bytes()
+    if why is not None:
+        return [why]
     out: list[str] = []
     with index.locked():  # the check and the writes as one: a label a person or another catch-up adds waits
         labels = labels_by_episode(index.rows("label"))
@@ -1494,7 +1506,9 @@ def index_pending(platform: Any, report: list[str] | None = None) -> list[str]:
     if not folder.exists():
         return []
     idx = Index(platform.home / "index")
-    by_key = {r["raw_log_key"]: (r["session_id"], r["num_episodes"]) for r in idx.rows("session")}
+    sessions = idx.rows("session")
+    by_key = {r["raw_log_key"]: (r["session_id"], r["num_episodes"]) for r in sessions}
+    shas = {r["session_id"]: json.loads(r["record_json"]).get("raw_sha256") for r in sessions}
     eps: dict[str, list[str]] = {}
     ends: dict[str, list[str]] = {}
     for r in idx.rows("episode"):
@@ -1521,7 +1535,8 @@ def index_pending(platform: Any, report: list[str] | None = None) -> list[str]:
             # file, never over a decision. A session with nothing to restore is never read
             if labels_to_restore(evs.get(sid, []), ends.get(sid, []), labels):
                 try:
-                    lines = restore_labels(Index(platform.home / "index"), p, SimpleNamespace(episodes=idx.episodes(sid)))
+                    lines = restore_labels(Index(platform.home / "index"), p, SimpleNamespace(episodes=idx.episodes(sid)),
+                                           shas[sid])
                 except Exception as e:  # noqa: BLE001 - named, never stops the files after it
                     lines = [f"outcomes and labels not restored: {type(e).__name__}: {e}"]
                 if report is not None:
@@ -1539,7 +1554,7 @@ def index_pending(platform: Any, report: list[str] | None = None) -> list[str]:
                 blob_why = not_stored(stored, built)
                 lines = [] if blob_why is None else [f"not in the blob store: {blob_why}"]
                 try:
-                    lines += restore_labels(Index(platform.home / "index"), p, built)
+                    lines += restore_labels(Index(platform.home / "index"), p, built, built.session.raw_sha256)
                 except Exception as e:  # noqa: BLE001 - the session is indexed; its labels are named as missing
                     lines.append(f"outcomes and labels not restored: {type(e).__name__}: {e}")
                 if report is not None:
@@ -1610,7 +1625,8 @@ def finish_run(platform: Any, out: Any, ended: Ended, interrupt: BaseException |
             out.file_state = FILE_INDEXED  # cut short after the index committed: it is indexed, the catch-up labels it
         if not isinstance(e, Exception) and out.stopped is None:
             out.stopped = (f"interrupted while storing, indexing or labelling the session ({type(e).__name__}): it "
-                           "is as its file state says; the next collect or run restores what labels it lacks")
+                           "is as its file state says; the next collect or run restores the outcomes and teleop labels it lacks "
+                           "from the file (tags given with --label are not in the file)")
         interrupt = interrupt or e
     if interrupt is not None:
         raise_interrupt(interrupt, out)
@@ -1877,7 +1893,7 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
         settings = LoopSettings(rate_hz=rate, steps_per_call=steps_per_call, episode_s=episode_s, auto_home=auto_home)
         loop = ControlLoop(robot=robot, system0=s0, policy=policy, writer=writer, profile=expected.safety_profile,
                            settings=settings, clock=clock, checkpoint=ck, sensors=sensors, instruction=task.instruction,
-                           threaded=threaded, sim_latency_s=sim_latency_s)
+                           threaded=threaded, sim_latency_s=sim_latency_s, judge=run_judge(robot))
         holder["loop"] = loop
         start = [x for r, x in zip(limits.joint_order, loop.start_pose.pose) if r.startswith(f"{role}/")]
     except BaseException:
@@ -1916,6 +1932,15 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
 
     finish_run(platform, out, ended, interrupt, outcomes)
     return out
+
+
+def run_judge(robot: Any) -> Callable[[], tuple[bool, Mapping[str, Any]]] | None:
+    """``rplat run``'s outcome, read as A06 reads it (``robot.task_success()``) but at the episode's end, so it is
+    recorded as ``outcome_evidence`` in ``episode_end`` and a catch-up can restore it after a cut. None for a robot
+    with no success signal (no outcome, as before)."""
+    if not robot.has("success_signal"):
+        return None
+    return lambda: (bool(robot.task_success()), {})
 
 
 def with_notes(e: BaseException) -> str:
