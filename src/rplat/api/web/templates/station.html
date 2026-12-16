@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}{{ station.name }}{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/stations">Stations</a> / {{ station.name }}</div>
+  <h1>{{ station.name }} <span class="pill">{{ station.status }}</span></h1>
+  <div class="mono muted">{{ station.id }}</div>
+</div>
+<div class="row-links"><a class="button" href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ station.id }}/sessions">Collect and coverage</a></div>
+</div>
+
+<div class="stats" style="margin-bottom:16px">
+  <div class="stat"><div class="k">Runs by default</div><div class="v mono" style="font-size:1.05rem">{% if station.default.checkpoint_id %}{{ m.rid(station.default.checkpoint_id) }}{% else %}none{% endif %}</div><div class="s">{% if station.default.promotion_id %}promotion {{ station.default.promotion_id | short }}{% else %}{{ station.default.problem or "" }}{% endif %}</div></div>
+  <div class="stat"><div class="k">Snapshot</div><div class="v">{% if station.snapshot %}v{{ station.snapshot.version }}{% else %}none{% endif %}</div><div class="s mono">{% if station.snapshot %}{{ station.snapshot.digest[:16] }}{% endif %}</div></div>
+  <div class="stat"><div class="k">Rounds</div><div class="v">{{ station.rounds | length }}</div><div class="s">{% if station.rounds %}latest: {{ station.rounds[0].outcome }}{% endif %}</div></div>
+  <div class="stat"><div class="k">Sessions</div><div class="v">{{ station.sessions }}</div><div class="s">recorded here</div></div>
+</div>
+
+<div class="grid two">
+  <div class="card">
+    <h2>Devices</h2>
+    {% if station.snapshot %}
+    <div class="table"><table>
+      <thead><tr><th>Role</th><th>Kind</th><th>Adapter</th><th>Serial</th></tr></thead>
+      <tbody>{% for d in station.snapshot.devices %}<tr><td>{{ d.role }}</td><td>{{ d.kind }}</td><td>{{ d.adapter }}</td><td class="mono">{{ d.serial }}</td></tr>{% endfor %}</tbody>
+    </table></div>
+    <p class="small muted" style="margin-top:10px">Snapshot {{ m.rid(station.snapshot.id) }} at {{ station.snapshot.control_hz | num(0) }} Hz. {{ m.lineage(station.snapshot.id, "What depends on it") }}</p>
+    {% else %}<p class="empty">Not enrolled yet.</p>{% endif %}
+  </div>
+  <div class="card">
+    <h2>Promotion history</h2>
+    {% if station.default.promotions %}
+    <div class="table"><table>
+      <thead><tr><th>#</th><th>Action</th><th>Checkpoint</th><th>Over</th><th>On comparison</th></tr></thead>
+      <tbody>{% for r in station.default.promotions %}
+        <tr><td class="num">{{ r.seq }}</td><td><span class="pill {{ 'good' if r.action == 'promote' else 'warn' }}">{{ r.action }}</span></td>
+            <td>{{ m.rid(r.checkpoint_id) }}</td><td>{{ m.rid(r.previous_checkpoint_id) }}</td>
+            <td>{% if r.comparison_id %}{% if "data:read" in can %}{{ m.rid(r.comparison_id, "comparisons") }}{% else %}{{ m.rid(r.comparison_id) }}{% endif %}{% else %}<span class="muted">starting point</span>{% endif %}</td></tr>
+      {% endfor %}</tbody>
+    </table></div>
+    {% else %}<p class="empty">{{ station.default.problem or "Nothing promoted yet." }}</p>{% endif %}
+  </div>
+</div>
+
+<div class="card">
+  <h2>Rounds</h2>
+  {% if station.rounds %}
+  <div class="table"><table>
+    <thead><tr><th>Round</th><th>State</th><th>Rung</th><th>Advisor</th><th>Checkpoint</th><th>Comparison</th></tr></thead>
+    <tbody>{% for r in station.rounds %}
+      <tr><td>{% if "data:read" in can %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/rounds/{{ r.id }}">round {{ r.index }}</a>{% else %}round {{ r.index }}{% endif %}</td>
+          <td>{{ m.outcome(r.outcome) }}</td><td>{{ r.rung }}</td><td>{{ r.decision or "" }}</td>
+          <td>{{ m.rid(r.checkpoint_id) }}</td><td>{% if r.comparison_id and "data:read" in can %}{{ m.rid(r.comparison_id, "comparisons") }}{% else %}{{ m.rid(r.comparison_id) }}{% endif %}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No rounds on this station yet. <span class="mono">rplat round --station {{ station.name }}</span> runs one.</p>{% endif %}
+</div>
+{% endblock %}

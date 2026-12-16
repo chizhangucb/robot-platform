@@ -46,14 +46,17 @@ def build_login(env: dict[str, str] | None = None) -> Any | None:
 log = logging.getLogger("rplat.api")
 
 
-def _identity(login: Any, header: str) -> Any | None:
-    """The caller's Identity, or None. Fails closed: no login, a bad header or token, or any error from the
-    login slot (logged) means not logged in, never a pass and never a 500."""
-    scheme, _, token = header.partition(" ")
-    if login is None or scheme.lower() != "bearer" or not token.strip():
+def _identity(login: Any, conn: HTTPConnection) -> Any | None:
+    """The caller's Identity, or None. The token is ``auth.bearer``'s: the ``Authorization`` header, else the web
+    app's session cookie under its same-site rule. Fails closed: no login, a bad header or token, or any error from
+    the login slot (logged) means not logged in, never a pass and never a 500."""
+    from rplat.api.auth import bearer
+
+    token = bearer(conn)
+    if login is None or not token:
         return None
     try:
-        return login.verify(token.strip())
+        return login.verify(token)
     except AuthError:
         return None
     except Exception:
@@ -63,7 +66,7 @@ def _identity(login: Any, header: str) -> Any | None:
 
 def require_login(conn: HTTPConnection) -> Any:
     """Dependency for http and websocket routes: the caller's Identity, or 401 (websocket: close 4401)."""
-    ident = _identity(conn.app.state.login, conn.headers.get("authorization", ""))
+    ident = _identity(conn.app.state.login, conn)
     if ident is None:
         if conn.scope["type"] == "websocket":
             raise WebSocketException(code=4401, reason="login required")
@@ -106,13 +109,22 @@ class LoginGate:
         if kind not in ("http", "websocket") or (kind == "http" and scope["path"] in self.public):
             return await self.app(scope, receive, send)
         conn = HTTPConnection(scope)
-        if _identity(scope["app"].state.login, conn.headers.get("authorization", "")) is not None:
+        if _identity(scope["app"].state.login, conn) is not None:
             return await self.app(scope, receive, send)
         if kind == "websocket":
             await receive()  # websocket.connect
             return await send({"type": "websocket.close", "code": 4401, "reason": "login required"})
+        if wants_html(conn):  # a browser: the same 401, as a page with a way to sign in
+            from rplat.api.web import signed_out_page
+
+            return await signed_out_page()(scope, receive, send)
         await JSONResponse({"detail": "login required"}, status_code=401,
                            headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
+
+
+def wants_html(conn: HTTPConnection) -> bool:
+    """A browser asking for a page: ``Accept`` names text/html (an API client sends JSON or */*)."""
+    return "text/html" in conn.headers.get("accept", "")
 
 
 def _public_paths(found: list[tuple[str, Any, bool]]) -> frozenset[str]:
