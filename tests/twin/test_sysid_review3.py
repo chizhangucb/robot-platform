@@ -4,13 +4,14 @@ uncertainty that is never 0, a restart floor no flag switches off, and a precisi
 Each test names the probe it comes from (Codex round 3: check_replay, check_scene, check_zero; live lane 3:
 l3_probes, l3_cli_restarts)."""
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from b08_helpers import good_geom
-from sysid_helpers import MASS, ROLL, make_trials, real, specs, toy
+from sysid_helpers import MASS, ROLL, make_trials, real, resigned, specs, toy
 
 from rplat.adapters.robot import _sim6_trials as live
 from rplat.cli.twin import BASE_SCENE, _check_sysid_evidence
@@ -36,6 +37,13 @@ def calibrated(trial_scene):
     r = fit(trial_scene, sim_config=live.effective_config)
     assert r.usable and r.sim_config is not None, r.blockers
     return r, trial_scene, sysid.apply(trial_scene, r)
+
+
+@pytest.fixture
+def toy_station(monkeypatch):
+    """The fits here are made with the toy; the contact gate runs the saved fit again on the station's simulator
+    (T3, ``SysIdResult.verify``), so the toy stands in for it."""
+    monkeypatch.setattr(live, "simulate", toy)
 
 
 def _twin_dir(tmp_path, r, base):
@@ -80,10 +88,11 @@ def test_relabelled_evidence_after_a_change_to_an_unfitted_value_is_refused(tmp_
         _check_sysid_evidence(t, other, _evidence(r, other))
 
 
+@pytest.mark.usefixtures("toy_station")
 def test_calibration_evidence_on_the_scene_the_fit_made_is_accepted_as_sysid(tmp_path, calibrated):
     r, base, fitted = calibrated
     t = _twin_dir(tmp_path, r, base)
-    assert _check_sysid_evidence(t, fitted, _evidence(r, fitted)) == f"sysid:{r.run_id}"
+    assert _check_sysid_evidence(t, fitted, _evidence(r, fitted)).source == f"sysid:{r.run_id}"
 
 
 def test_calibration_evidence_needs_the_saved_base_scene(tmp_path, calibrated):
@@ -118,7 +127,7 @@ def test_hand_written_evidence_is_judged_as_given_and_says_so(tmp_path, calibrat
     r, base, fitted = calibrated
     t = _twin_dir(tmp_path, r, base)
     assert _check_sysid_evidence(t, fitted, {"predicted": [0.1] * 6, "observed": [0.1] * 6, "tolerance": 0.01}) \
-        == HAND_WRITTEN
+        .source == HAND_WRITTEN
 
 
 def test_check_calibrated_recomputes_everything_from_the_scenes(calibrated):
@@ -133,13 +142,13 @@ def test_check_calibrated_recomputes_everything_from_the_scenes(calibrated):
 def test_a_gate_record_keeps_its_evidence_source(trial_scene):
     st = TwinState()
     st.record(geometry_gate(trial_scene, good_geom(trial_scene, off=0), 0.001), trial_scene.digest())
-    res = contact_gate(trial_scene, [0.1] * 6, [0.1] * 6, 0.01)
-    st.record(res, trial_scene.digest(), "sysid:sysid-0123456789ab")
+    res = replace(contact_gate(trial_scene, [0.1] * 6, [0.1] * 6, 0.01), source="sysid:sysid-0123456789ab")
+    st.record(res, trial_scene.digest())  # T3: the source comes with the result, never beside it
     back = TwinState.from_json(st.to_json())
     assert back.source("geometry") == HAND_WRITTEN and back.source("contact") == "sysid:sysid-0123456789ab"
     for bad in ("sysid:other", "", None, "calibrated"):
         with pytest.raises(GateError, match="evidence source"):
-            st.record(res, trial_scene.digest(), bad)
+            replace(res, source=bad)
     d = json.loads(st.to_json())
     d["results"]["geometry"]["source"] = "sysid:sysid-0123456789ab"  # only contact evidence can come from a fit
     with pytest.raises(GateError, match="evidence source"):
@@ -326,7 +335,7 @@ def test_two_starts_that_finish_but_do_not_agree_give_no_scatter_and_no_usable_f
     assert r.usable and r.scatter_n >= 2
     d = json.loads(r.to_json())
     d["scatter_n"] = 1
-    lone = SysIdResult.from_json(json.dumps(d))
+    lone = resigned(d)
     assert not lone.usable and any("starts reaching the best fit" in b for b in lone.blockers)
 
 
@@ -372,7 +381,7 @@ def test_the_scale_is_part_of_the_run_id(sim6_scene):
 def _with_se(r, i, se):
     d = json.loads(r.to_json())
     d["std_err"][i] = se
-    return SysIdResult.from_json(json.dumps(d))
+    return resigned(d)
 
 
 def test_max_rel_value_err_at_its_edge_and_named_in_the_refusal(sim6_scene):

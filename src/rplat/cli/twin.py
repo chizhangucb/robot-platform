@@ -149,23 +149,27 @@ def _write_atomic(path: Path, text: str) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def _check_sysid_evidence(t: _Twin, scene, ev: dict) -> str:
-    """Where contact evidence comes from, or GateError. Evidence with neither ``scene_digest`` nor ``run_id`` is the
-    caller's own (hand-written predictions and observations): judged as given, as B08 decided, and recorded as
-    ``hand-written`` so status never shows it as calibration. Evidence with exactly one of the two is refused.
+def _check_sysid_evidence(t: _Twin, scene, ev: dict):
+    """The contact gate's result for this evidence, carrying where the evidence came from (``GateResult.source``), or
+    GateError. Evidence with neither ``scene_digest`` nor ``run_id`` is the caller's own (hand-written predictions and
+    observations): judged as given, as B08 decided, and its result says ``hand-written`` so status never shows it as
+    calibration. Evidence with exactly one of the two is refused.
 
     Evidence naming both is checked against what calibrate saved next to the scene, never against its own claims: the
-    saved fit must be the one it names and usable; the current scene must be what that fit made of the saved base scene
-    (the fitted values, their ``identified`` source naming the run, and nothing else changed: recomputed, so a
-    relabelled digest in the evidence buys nothing); the simulator, asked again on the current scene, must run the
-    physics the fit's trials ran; and the numbers and tolerance must be the fit's. Returns ``sysid:<run id>``."""
+    saved fit must be the one it names and usable (its run id hashes its own numbers, so a hand-edited sysid.json is
+    refused on load); the simulator, run again on every trial at the fitted values, must give the fit's stored
+    predictions (``SysIdResult.verify``); the current scene must be what that fit made of the saved base scene (the
+    fitted values, their ``identified`` source naming the run, and nothing else changed: recomputed, so a relabelled
+    digest in the evidence buys nothing); the simulator, asked again on the current scene, must run the physics the
+    fit's trials ran; and the numbers and tolerance must be the fit's. The result is ``sysid.contact_check``'s, made
+    from the saved fit, so its source is ``sysid:<run id>`` of the fit it was checked with and of no other."""
     from rplat.adapters.robot import _sim6_trials as real
-    from rplat.twin import sysid
-    from rplat.twin.gates import HAND_WRITTEN, GateError
+    from rplat.twin import gates, sysid
+    from rplat.twin.gates import GateError
     from rplat.twin.scene import Scene, SceneError
 
     if "scene_digest" not in ev and "run_id" not in ev:
-        return HAND_WRITTEN
+        return gates.contact_gate(scene, ev["predicted"], ev["observed"], ev["tolerance"])
     if not isinstance(ev.get("scene_digest"), str) or not isinstance(ev.get("run_id"), str):
         raise GateError("calibration evidence must name both scene_digest and run_id")
     if ev["scene_digest"] != scene.digest():
@@ -180,14 +184,41 @@ def _check_sysid_evidence(t: _Twin, scene, ev: dict) -> str:
         raise GateError(f"contact evidence is from fit {ev['run_id']}, not the saved fit {saved.run_id}")
     if not saved.usable:
         raise GateError(f"the saved fit {saved.run_id} is not usable: " + "; ".join(saved.blockers))
+    if (list(saved.heldout_predicted), list(saved.heldout_observed), saved.tolerance) != \
+            (ev.get("predicted"), ev.get("observed"), ev.get("tolerance")):
+        raise GateError("contact evidence does not hold the saved fit's held-out numbers and tolerance")
     try:
         sysid.check_calibrated(saved, base, scene, real.effective_config)
     except sysid.SysIdRefused as e:
         raise GateError(f"contact evidence from fit {saved.run_id} does not hold on this scene: {e}") from None
-    if (list(saved.heldout_predicted), list(saved.heldout_observed), saved.tolerance) != \
-            (ev.get("predicted"), ev.get("observed"), ev.get("tolerance")):
-        raise GateError("contact evidence does not hold the saved fit's held-out numbers and tolerance")
-    return f"sysid:{saved.run_id}"
+    try:
+        saved.verify(base, real.simulate)
+    except (sysid.SysIdError, ValueError, RuntimeError, ArithmeticError) as e:
+        raise GateError(f"the saved fit {saved.run_id} does not hold when its trials are run again: {e}") from None
+    try:
+        return sysid.contact_check(saved, base, scene, real.effective_config)
+    except sysid.SysIdRefused as e:
+        raise GateError(f"contact evidence from fit {saved.run_id} does not hold on this scene: {e}") from None
+
+
+def _step_advice(t: _Twin, scene, workspace: str | None) -> str | None:
+    """Why calibrate cannot run this scene's time step and how to set one it can, or None when the step is fine (or
+    not a number: then the trials refuse it by name). sim6's own 2 ms step, which a fresh `twin build` has, is outside
+    the push protocol's range, so an unmeasured twin cannot be calibrated until its step is measured."""
+    from rplat.adapters.robot import _sim6_trials as real
+    from rplat.twin._num import finite
+
+    sv = scene.values.get("physics.timestep_s")
+    dt = finite(sv.value) if sv is not None else None
+    if dt is None or real.MIN_TIMESTEP_S <= dt <= real.MAX_TIMESTEP_S:
+        return None
+    ws = f" --workspace {workspace}" if workspace else ""
+    return (f"cannot calibrate: the twin's time step physics.timestep_s is {dt:g} s ({sv.source.tag}, {sv.source.ref}), "
+            f"and the push trials run between {real.MIN_TIMESTEP_S:g} and {real.MAX_TIMESTEP_S:g} s (the stand-in real "
+            f"station runs at {real.REAL_TIMESTEP_S:g} s). Measure the station's step into the twin, then calibrate "
+            f"again:\n  rplat twin standin {t.name} --out DIR\n  rplat twin measure {t.name} DIR/measurement.json{ws}\n"
+            f'or measure the step alone: write {{"ref": "<where you read it>", "values": {{"physics.timestep_s": '
+            f'{real.REAL_TIMESTEP_S:g}}}}} to FILE and run `rplat twin measure {t.name} FILE{ws}`.')
 
 
 def _status(t: _Twin) -> dict:
@@ -265,27 +296,31 @@ def register(app: typer.Typer) -> None:
         Images are PNGs read at their own bit depth. "required" adds views to the scene's cameras, never removes one.
         """
         from rplat.twin import gates
+        from rplat.twin.scene import scene_lock
 
         t = _Twin(target, workspace)
-        scene, state = t.load()
-        try:
-            state.can_run(name, scene.digest())
-            ev = _evidence(evidence)
-            if name == "geometry":
-                res = gates.geometry_gate(scene, ev["reference"], ev["tolerance"])
-            elif name == "contact":
-                source = _check_sysid_evidence(t, scene, ev)
-                res = gates.contact_gate(scene, ev["predicted"], ev["observed"], ev["tolerance"])
-            else:
-                if not isinstance(ev["views"], dict) or not all(isinstance(p, dict) for p in ev["views"].values()):
-                    raise gates.GateError('image evidence: "views" maps a view name to {"sim": path, "real": path}')
-                pairs = {v: (_load_png(p["sim"]), _load_png(p["real"])) for v, p in ev["views"].items()}
-                res = gates.image_gate(scene, pairs, ev["tolerance"], ev.get("required"))
-            state.record(res, scene.digest(), source if name == "contact" else gates.HAND_WRITTEN)
-        except (gates.GateOrderError, gates.GateError, OSError, KeyError, json.JSONDecodeError, UnicodeDecodeError) as e:
-            typer.echo(f"{type(e).__name__}: {e}" if not isinstance(e, gates.GateOrderError) else str(e), err=True)
-            raise typer.Exit(1) from None
-        state.save(t.state_path)
+        # under the scene lock from reading the scene and the saved fit to writing gates.json: calibrate, measure and
+        # promote cannot change what the result was checked against in between, and two gate runs cannot lose a write
+        with scene_lock(t.scene_path):
+            scene, state = t.load()
+            try:
+                state.can_run(name, scene.digest())
+                ev = _evidence(evidence)
+                if name == "geometry":
+                    res = gates.geometry_gate(scene, ev["reference"], ev["tolerance"])
+                elif name == "contact":
+                    res = _check_sysid_evidence(t, scene, ev)
+                else:
+                    if not isinstance(ev["views"], dict) or not all(isinstance(p, dict) for p in ev["views"].values()):
+                        raise gates.GateError('image evidence: "views" maps a view name to {"sim": path, "real": path}')
+                    pairs = {v: (_load_png(p["sim"]), _load_png(p["real"])) for v, p in ev["views"].items()}
+                    res = gates.image_gate(scene, pairs, ev["tolerance"], ev.get("required"))
+                state.record(res, scene.digest())
+                state.save(t.state_path)
+            except (gates.GateOrderError, gates.GateError, OSError, KeyError, json.JSONDecodeError,
+                    UnicodeDecodeError) as e:
+                typer.echo(f"{type(e).__name__}: {e}" if not isinstance(e, gates.GateOrderError) else str(e), err=True)
+                raise typer.Exit(1) from None
         s = _status(t)
         emit({"gate": res.gate, "passed": res.passed, "metric": res.metric, "value": res.value, "tolerance": res.tolerance,
               "n": res.n, "source": state.source(res.gate), "status": s}, wants_json(ctx, as_json),
@@ -306,13 +341,22 @@ def register(app: typer.Typer) -> None:
         """Fit the twin's ball mass and rolling friction to a real sim whose values the twin is not told, and print how
         far off it still is. Writes the fitted values (source: identified, sysid:<run>) and the result next to the
         scene only when the fit is usable and the held-out residual is within the tolerance; the gates then go stale and
-        the contact evidence is written for `rplat twin gate`. Exit 1 otherwise, with the residual printed anyway."""
+        the contact evidence is written for `rplat twin gate`. Exit 1 otherwise, with the residual printed anyway.
+
+        The twin's time step must be one the push trials run (0.1 to 0.5 ms); a fresh build has sim6's own 2 ms, and
+        calibrate says how to measure the step in. The stand-in real station always runs at -9.81 m/s^2 and 0.5 ms,
+        whatever the twin's scene says, so a twin with a wrong gravity measurement still passes: gravity moves a push
+        about 0.4 mm, inside the residual."""
         from rplat.adapters.robot import _sim6_trials as real
         from rplat.twin import sysid
         from rplat.twin.scene import SceneError
 
         t = _Twin(target, workspace)
         scene, _state = t.load()
+        step = _step_advice(t, scene, workspace)
+        if step:
+            typer.echo(step, err=True)
+            raise typer.Exit(1)
         specs = [sysid.ParamSpec("physics.ball.mass_kg", 0.005, 0.1),
                  sysid.ParamSpec("physics.ball.friction", 0.001, 0.05, index=2)]
         try:

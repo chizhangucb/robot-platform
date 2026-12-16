@@ -6,6 +6,7 @@ import time
 
 import numpy as np
 import pytest
+from sysid_helpers import resigned
 from typer.testing import CliRunner
 
 from rplat.adapters.robot import _sim6_trials as real
@@ -116,8 +117,24 @@ def test_calibrate_on_an_unmeasured_scene_is_refused_by_name_and_writes_nothing(
     wd = _workdir(tmp_path)
     before = (wd / "scene.yaml").read_text()
     r = run("twin", "calibrate", "sim6")
-    assert r.exit_code == 1 and "physics.timestep_s = 0.002" in r.output and "cannot run the scene as given" in r.output
+    assert r.exit_code == 1 and "physics.timestep_s is 0.002 s (default" in r.output, r.output
     assert (wd / "scene.yaml").read_text() == before and not (wd / "sysid.json").exists()
+
+
+def test_calibrate_says_how_to_set_a_time_step_it_can_run_and_the_way_works(tmp_path):
+    """CHI-996: a fresh build has sim6's 2 ms step, which the push protocol cannot run. Calibrate names the range and
+    the commands that measure the step in; following them, the step is the stand-in's 0.5 ms and calibrate runs."""
+    run("twin", "build", "sim6")
+    r = run("twin", "calibrate", "sim6")
+    assert r.exit_code == 1 and "between 0.0001 and 0.0005 s" in r.output, r.output
+    assert "rplat twin standin sim6 --out DIR" in r.output and "rplat twin measure sim6 DIR/measurement.json" in r.output
+    assert '"physics.timestep_s": 0.0005' in r.output
+    step = tmp_path / "step.json"
+    step.write_text(json.dumps({"ref": "stand-in step", "values": {"physics.timestep_s": 0.0005}}))
+    assert run("twin", "measure", "sim6", str(step)).exit_code == 0
+    r = run("twin", "calibrate", "sim6", "--trials", "12", "--restarts", "0")
+    assert "physics.timestep_s" not in r.output.split("trials ran with")[0], r.output  # not refused for its step
+    assert "trials ran with: time step 0.0005 s" in r.output
 
 
 def _measured(tmp_path):
@@ -202,9 +219,21 @@ def l2_template(tmp_path_factory):
         steps["standin"] = run("twin", "standin", "sim6", "--out", str(stand))
         steps["decide_l1"] = run("twin", "decide", "sim6", "contact_outcome")
         steps["measure"] = run("twin", "measure", "sim6", str(stand / "measurement.json"))
+        solves, plain = [], sysid.least_squares
+
+        def counted(fun, x0, *a, **k):  # evaluations per optimizer run: residual calls plus one per parameter per Jacobian
+            r = plain(fun, x0, *a, **k)
+            solves.append(int(r.nfev) + int(r.njev) * len(x0))
+            return r
+
+        sysid.least_squares = counted
         t0 = time.monotonic()
-        steps["calibrate"] = run("--json", "twin", "calibrate", "sim6")
+        try:
+            steps["calibrate"] = run("--json", "twin", "calibrate", "sim6")
+        finally:
+            sysid.least_squares = plain
         steps["calibrate_s"] = time.monotonic() - t0
+        steps["solves"] = solves
         wd = next((root / "home").rglob("scene.yaml")).parent
         steps["contact_first"] = run("twin", "gate", "sim6", "contact", "-e", str(wd / "contact_evidence.json"))
         steps["geometry"] = run("twin", "gate", "sim6", "geometry", "-e", str(stand / "geometry.json"))
@@ -244,6 +273,22 @@ def test_live_proof_build_measure_calibrate_gates_reach_l2_and_allow_an_l2_decis
     scene = Scene.load(next((root / "home").rglob("scene.yaml")))
     assert scene.values[MASS].source.tag == "identified" and scene.values[FRIC].source.tag == "measured"
     assert scene.values[FRIC].element_source(2).tag == "identified"
+
+
+#: the CLI's default fit (seed 1, 24 pushes, 3 restarts) before CHI-996 loosened the stopping setting: about 65
+#: evaluations per start (54, 67, 49, 82 at load 3.8), these values and error bars
+BEFORE_FTOL = {"fitted": (0.034139719344916594, 0.01975258554214612), "std_err": (0.0004991353234541972, 0.0009549825041833127)}
+
+
+def test_calibrate_needs_well_under_65_evaluations_per_start_for_the_same_fit(l2_template):
+    """CHI-996: SciPy's default stopping (ftol 1e-8) crawled along the mass-friction valley for about 65 evaluations a
+    start. With ``sysid.FTOL`` a start takes about 40, and the fit is the same within a quarter of an error bar."""
+    _root, st = l2_template
+    starts = st["solves"][: sysid.RESTARTS + 1]  # one optimizer run per start; any polish runs come after
+    assert len(starts) == sysid.RESTARTS + 1 and sum(starts) / len(starts) <= 48, st["solves"]
+    res = sysid.SysIdResult.from_json(next((l2_template[0] / "home").rglob("sysid.json")).read_text())
+    for x, old, se in zip(res.fitted, BEFORE_FTOL["fitted"], BEFORE_FTOL["std_err"]):
+        assert abs(x - old) <= 0.25 * se, (res.fitted, BEFORE_FTOL)
 
 
 def _l2(tmp_path, l2_template):
@@ -333,6 +378,37 @@ def test_relabelled_contact_evidence_is_refused_through_the_cli(tmp_path, l2_tem
     p.write_text(json.dumps(ev))
     r = run("twin", "gate", "sim6", "contact", "-e", str(p))
     assert r.exit_code == 1 and match in r.output, r.output
+    assert json.loads(run("--json", "twin", "status", "sim6").output)["level"] == "L1"
+
+
+def test_a_hand_edited_sysid_json_gets_no_contact_pass_through_the_cli(tmp_path, l2_template):
+    """CHI-1000: halving the error bars in sysid.json used to load and back a contact pass labelled sysid:...; the run
+    id now hashes them, so the file is refused and the gate fails."""
+    _stand, wd = _l2(tmp_path, l2_template)
+    d = json.loads((wd / "sysid.json").read_text())
+    d["std_err"] = [x / 2 for x in d["std_err"]]
+    (wd / "sysid.json").write_text(json.dumps(d))
+    r = run("twin", "gate", "sim6", "contact", "-e", str(wd / "contact_evidence.json"))
+    assert r.exit_code == 1 and "no usable saved fit" in r.output and "run id" in r.output, r.output
+
+
+def test_a_saved_fit_whose_predictions_the_station_does_not_give_is_refused_through_the_cli(tmp_path, l2_template):
+    """CHI-1000: the gate calls SysIdResult.verify. A sysid.json and evidence edited together, with the run id made
+    again, hold numbers the stand-in station's simulator does not give at the fitted values: refused, never a pass."""
+    stand, wd = _l2(tmp_path, l2_template)
+    d = json.loads((wd / "sysid.json").read_text())
+    old_id = d["run_id"]
+    d["heldout_predicted"] = [x + 0.0003 for x in d["heldout_predicted"]]  # numbers the simulator does not give
+    forged = resigned(d)
+    (wd / "sysid.json").write_text(forged.to_json())
+    scene = wd / "scene.yaml"
+    scene.write_text(scene.read_text().replace(old_id, forged.run_id))  # the scene's refs name the forged run too
+    assert run("twin", "gate", "sim6", "geometry", "-e", str(stand / "geometry.json")).exit_code == 0
+    ev = json.loads((wd / "contact_evidence.json").read_text())
+    ev.update(predicted=list(forged.heldout_predicted), run_id=forged.run_id, scene_digest=Scene.load(scene).digest())
+    (wd / "contact_evidence.json").write_text(json.dumps(ev))
+    r = run("twin", "gate", "sim6", "contact", "-e", str(wd / "contact_evidence.json"))
+    assert r.exit_code == 1 and "does not hold when its trials are run again" in r.output, r.output
     assert json.loads(run("--json", "twin", "status", "sim6").output)["level"] == "L1"
 
 
