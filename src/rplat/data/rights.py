@@ -150,6 +150,17 @@ def clean_license(value: object) -> str | None:
     return None
 
 
+def stated_licence_problem(lic: object) -> str | None:
+    """Why the licence a copy states names no licence (``clean_license``), or None: the one check of a stated
+    licence, whatever wrote it (a raw ``episode_start``, a carried claim, an index row). Every gate that reads a
+    licence asks it: training through ``version_problem``, the export and the grant through ``_rights_problem``.
+    No licence at all (None) is not a stated one: data captured here trains with none, and only the export refuses
+    it. A licence a person decided is always clear (``Index.add_label``), so an unclear one never has a decision."""
+    if lic is None or clean_license(lic) is not None:
+        return None
+    return f"rights are unknown (license is {lic!r})"
+
+
 def restriction_key(value: str) -> str:
     """What a restriction label is matched by (``rights_key``): ``NO_EXPORT``, `` no-export`` and ``NO EXPORT``
     are ``noexport``, ``LICENSE-UNKNOWN`` is ``licenseunknown``."""
@@ -246,7 +257,7 @@ def _rights_problem(e: Episode, fmt: str) -> str | None:
     digit look-alikes and combining marks too); a name in another script is not refused for it, as a licence is."""
     r = e.rights
     lic = r.license
-    if clean_license(lic) is None:
+    if lic is None or stated_licence_problem(lic):
         return f"rights are unknown (license is {lic!r})"
     for name in ("provenance", "owner", "consent"):
         v = getattr(r, name)
@@ -271,9 +282,10 @@ class RightsRead:
     makes one and hands it to every check it runs, so the rights of all its episodes cost one read of the index,
     not several per episode. Never keep one past the call: a decision or a flag written after it is not in it.
 
-    A shared read keeps the index generation it read (``Index.generation``), and a check handed one asks ``stale``
-    before it allows: any rights row written since (any key, any member, any episode) makes a new generation, and
-    the check decides again from a fresh read (CHI-1063 round 1). A refusal stands as read."""
+    A read keeps the index generation it read (``Index.generation``), and every check that can allow asks ``stale``
+    after deciding, shared or fresh (``settled``): any row written since (any key, any member, any episode) makes a
+    new generation, and the check decides again from a fresh read, a bounded number of times, then refuses (CHI-1063
+    rounds 1 and 2). A refusal stands as read."""
 
     def __init__(self, ds: Any):
         self.ds = ds
@@ -295,6 +307,12 @@ class RightsRead:
         """Whether the index changed since this read took its tables (a new generation: some row was written).
         Never stale before it read them."""
         return self._rows is not None and self.ds.index is not None and self._generation() != self._seen
+
+    def pin(self) -> "RightsRead":
+        """Take the tables now, if not yet, so the generation this read is checked against (``stale``) is one from
+        before anything else the caller reads for its decision."""
+        self._table()
+        return self
 
     def _table(self) -> dict[str, dict[str, Any]]:
         if self._rows is None:
@@ -505,10 +523,15 @@ _STALE_COPY = ("; this copy is the one the latest rplat data revise holding the 
 
 
 def version_problem(ds: Any, store: str, e: Episode, read: RightsRead | None = None) -> str | None:
-    """Why this stored copy ``e`` (``store`` is index or meta) must not be used for its licence, or None. A mark on
+    """Why this stored copy ``e`` (``store`` is index or meta) must not be used for its licence, or None. A licence
+    the copy states that names no licence (``stated_licence_problem``: ``N0NE``, ``noné`` in a raw file) refuses
+    first: no decision ever names one. A mark on
     the index copy is cleared by the decision ``Index`` lays over it; on any other copy, by a recorded decision
     naming the copy's licence (``_record_names``), in any spelling of the mark, the copy left as stored."""
     read = read or RightsRead(ds)
+    stated = stated_licence_problem(e.rights.license)  # what the copy states, decided or not (round 2)
+    if stated:
+        return stated
     if store == "index":
         row = read.license_row(e.id)
         decided = (row is not None and clean_license(row.get("value")) is not None and bool(row.get("member_id"))
@@ -559,17 +582,38 @@ def _chain_problem(read: RightsRead, episode_id: str, check: Callable[[str, Epis
     return None
 
 
+#: How many times a check decides again when the index moved on while it read; past this it refuses.
+SETTLE_TRIES = 5
+
+
+def unsettled(episode_id: str) -> str:
+    """The refusal when the rights kept changing while they were read (``settled``)."""
+    return (f"episode {episode_id}: its rights changed while they were read, {SETTLE_TRIES} times running; nothing "
+            "is allowed on rights that do not hold still: try again")
+
+
+def settled(ds: Any, read: RightsRead | None, decide: Callable[[RightsRead], Any], allows: Callable[[Any], bool],
+            refuse: Callable[[], Any]) -> Any:
+    """``decide(read)``, returned only as read at the index generation it was decided at: a refusal stands as read,
+    but an allow is returned only when the generation the read took (``RightsRead.pin``, before anything else the
+    decision reads) is still the current one after deciding (``RightsRead.stale``), fresh reads included. Otherwise
+    it decides again from a fresh read, at most ``SETTLE_TRIES`` times in all, and then ``refuse()`` (round 2)."""
+    read = read or RightsRead(ds)
+    for _ in range(SETTLE_TRIES):
+        got = decide(read.pin())
+        if not allows(got) or not read.stale():
+            return got
+        read = RightsRead(ds)
+    return refuse()
+
+
 def licence_problem(ds: Any, episode_id: str, read: RightsRead | None = None) -> str | None:
     """Why ``episode_id`` must not be used (trained on, read for stats) for its licence now, or None. Every copy of
     it and of every source it derives from, in the index and the meta store: the first problem wins. Read fresh
-    for this call, or through ``read`` when the caller checks several episodes in one call: an allow through a read
-    the index has moved past (``RightsRead.stale``) is decided again from a fresh read."""
-    shared = read is not None
-    read = read or RightsRead(ds)
-    why = _chain_problem(read, episode_id, lambda store, e: version_problem(ds, store, e, read))
-    if why is None and shared and read.stale():
-        return licence_problem(ds, episode_id)
-    return why
+    for this call, or through ``read`` when the caller checks several episodes in one call; an allow stands only
+    at the index generation it was read at (``settled``)."""
+    return settled(ds, read, lambda r: _chain_problem(r, episode_id, lambda store, e: version_problem(ds, store, e, r)),
+                   lambda why: why is None, lambda: unsettled(episode_id))
 
 
 def revision_copies(ds: Any, read: RightsRead | None = None) -> set[str]:
@@ -600,11 +644,8 @@ def export_problem(ds: Any, episode_id: str, fmt: str, held: Collection[str],
     copy of it and of every source it derives from that an export reads, the index copy always and the meta store
     copy when a revision holds it (``held``, from ``revision_copies``). What a grant checks (``Index.decide_export``),
     so a grant never stands where the export would refuse the rights. A grant of many episodes hands one ``read``
-    to every call; an allow through a read the index has moved past is decided again from a fresh read."""
-    shared = read is not None
-    read = read or RightsRead(ds)
-    why = _chain_problem(read, episode_id, lambda store, e: None if store == "meta" and e.id not in held
-                         else copy_export_problem(ds, store, e, fmt, read))
-    if why is None and shared and read.stale():
-        return export_problem(ds, episode_id, fmt, held)
-    return why
+    to every call; an allow stands only at the index generation it was read at (``settled``)."""
+    return settled(ds, read, lambda r: _chain_problem(r, episode_id, lambda store, e: None
+                                                      if store == "meta" and e.id not in held
+                                                      else copy_export_problem(ds, store, e, fmt, r)),
+                   lambda why: why is None, lambda: unsettled(episode_id))

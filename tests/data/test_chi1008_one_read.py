@@ -17,11 +17,19 @@ from export_helpers import allow
 
 from rplat.data import rights as R
 from rplat.data.export.base import export_decision
+from rplat.data import index as I
 from rplat.data.index import Index
 from rplat.data.loader import training_view
 from rplat.data.revision import RevisionRefused, training_licence_problems, use_problem
 
 RIGHTS = str(Path(R.__file__))
+INDEX = str(Path(I.__file__))
+
+
+def _by_rights(stack) -> bool:
+    """Whether a snapshot was asked for by ``rplat.data.rights`` itself: the first frame outside the index module.
+    A rights frame further up (``settled`` wraps the export's own decision) does not make the export's reads its own."""
+    return next((f.filename for f in stack if f.filename != INDEX), None) == RIGHTS
 STEP_NS = 33_333_333
 
 
@@ -47,7 +55,7 @@ def reads(monkeypatch):
 
     def counting(self, *a, **k):
         got["all"] += 1
-        if any(f.filename == RIGHTS for f in inspect.stack(context=0)[1:8]):
+        if _by_rights(inspect.stack(context=0)[1:8]):
             got["rights"] += 1
         return real(self, *a, **k)
 
@@ -127,7 +135,7 @@ def test_an_export_makes_at_most_one_rights_read_per_call(world, monkeypatch, tm
 
     def counting(self, *a, **k):
         stack = inspect.stack(context=0)[1:12]
-        if any(f.filename == RIGHTS for f in stack[:7]):
+        if _by_rights(stack[:7]):
             caller = next(f.function for f in stack if f.filename != RIGHTS)
             made[caller] += 1
         return real_snap(self, *a, **k)

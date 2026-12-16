@@ -163,10 +163,15 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str, read: rights.Rights
     the one training runs too, and the grant runs the same rights checks on the same copies
     (``rplat.data.rights.copy_export_checks``). The rights of the whole chain are read once for the call, or through
     ``read`` when the caller decides many episodes in one pass (``rplat.data.rights.RightsRead``, CHI-1008). An
-    allow through a shared ``read`` the index has moved past (``RightsRead.stale``: any rights row written since) is
-    decided again from a fresh read."""
-    shared = read is not None
-    read = read or rights.RightsRead(ds)
+    allow stands only at the index generation it was read at, fresh reads included (``rplat.data.rights.settled``:
+    any row written meanwhile and it decides again, and refuses if the rights never hold still)."""
+    return rights.settled(ds, read, lambda r: _export_decision(ds, episode_id, fmt, r), lambda d: d["allowed"],
+                          lambda: {"episode_id": episode_id, "format": fmt, "allowed": False,
+                                   "reason": rights.unsettled(episode_id), "chain": []})
+
+
+def _export_decision(ds: Datasets, episode_id: str, fmt: str, read: rights.RightsRead) -> dict[str, Any]:
+    """``export_decision`` read once, through ``read``."""
     chain: list[dict[str, Any]] = []
     reason: str | None = None
     who: str | None = None
@@ -214,8 +219,6 @@ def export_decision(ds: Datasets, episode_id: str, fmt: str, read: rights.Rights
                 who = who or _who(ds, episode_id)
                 reason = f"{who}{where}: {own} in the {store}"
         todo += sorted({e.derived_from for _, e in versions if e.derived_from is not None})
-    if reason is None and shared and read.stale():
-        return export_decision(ds, episode_id, fmt)
     return {"episode_id": episode_id, "format": fmt, "allowed": reason is None, "reason": reason, "chain": chain}
 
 
