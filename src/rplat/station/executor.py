@@ -35,6 +35,9 @@ Predicted futures (ADR 0011): a policy that declares ``predicted_futures`` may r
 with a chunk; the loop records them under the call's id. One that does not declare it and returns them is refused,
 as is a frame for a camera the station does not have.
 
+A policy that can end its own episode's motion (a plan of skills, C06) does so through ``ChunkExecutor.halt``
+(``Halt``): from then on ``pick`` gives no row, no call starts, and the loop holds the command it last applied.
+
 Policy state never crosses an episode: ``reset`` waits until no call is outstanding (tracked per call, so a finished
 call cannot mark a newer one done), calls ``Policy.reset``, drops every chunk, and bumps a generation number so a
 reply from the episode before is thrown away.
@@ -65,6 +68,26 @@ class PolicyError(RuntimeError):
 
 class LoadRefused(ValueError):
     """The policy does not fit this station: its action spec, observation spec or execution settings."""
+
+
+class Halt:
+    """Where a policy's decision to stop the episode's motion meets the loop's writes (C06: a plan of skills).
+
+    ``lock`` is held by the loop from its last look at ``reason`` through System 0's write of a policy row, and by a
+    policy that can halt from the start of any work that may decide to stop (a skill's step) through setting
+    ``reason``. So no row is ever being written while such a decision is being made, and once ``reason`` is set no
+    row is written again this episode: every tick holds the command System 0 last applied, read by the loop itself.
+    A policy that never halts leaves the lock free: the loop takes it uncontended and nothing else changes.
+    Cleared by ``ChunkExecutor.reset``."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.reason: str | None = None
+
+    def set(self, reason: str) -> None:
+        """Halt. The caller holds ``lock`` (so the decision and the halt are one step for the loop)."""
+        if self.reason is None:
+            self.reason = reason
 
 
 # ---------------------------------------------------------------- actions
@@ -271,6 +294,8 @@ class ChunkExecutor:
         self._problems: list[dict[str, Any]] = []  # bookkeeping failures for the loop to record as events
         self._abandoned: list[Call] = []  # calls given up on, for the loop to record before the file seals
         self._closed = False
+        #: a policy's halt (``Halt``): once set, ``pick`` gives no row and no call is started again this episode
+        self.halt = Halt()
         self._jobs: queue.Queue = queue.Queue(maxsize=1)
         self._worker: threading.Thread | None = None
         if threaded:
@@ -448,7 +473,7 @@ class ChunkExecutor:
         """The row for the tick scheduled at ``t_sched_ns`` and woken at ``now_ns``. The row is the one for the
         later of the two (when the command goes out), never the schedule's: a tick that woke late does not run a
         row whose time has passed, nor one past the chunk's end. Raises ``PolicyError`` if the newest call
-        failed."""
+        failed. Once the policy halted (``halt``), no row: the tick holds."""
         t = max(t_sched_ns, now_ns)
         with self._lock:
             ready = [c for c in self._calls if c.response_ns <= now_ns]
@@ -457,6 +482,8 @@ class ChunkExecutor:
         newest = ready[-1]
         if newest.error is not None:
             raise PolicyError(f"policy call {newest.call_id} failed: {newest.error}")
+        if self.halt.reason is not None:
+            return Pick(None, None, None)
         if newest is not self._current:
             self._current, self._ticks_on_current = newest, 0
         call = self._current
@@ -473,7 +500,9 @@ class ChunkExecutor:
 
     def due(self) -> bool:
         """Should the loop start the next call after this tick: none running, and the chunk running now has run its
-        steps (or is stale)."""
+        steps (or is stale). Never once the policy halted."""
+        if self.halt.reason is not None:
+            return False
         with self._lock:
             if self._in_flight is not None:
                 return False
@@ -496,6 +525,8 @@ class ChunkExecutor:
             self._gen += 1
             self._dropped += [c for c in self._calls if not c.recorded]  # forgotten for picking, never for recording
             self._calls, self._current, self._ticks_on_current = [], None, 0
+        with self.halt.lock:  # free: no call runs and the loop is here, not writing
+            self.halt.reason = None
         self.policy.reset()  # only the loop thread starts calls, and it is here: none runs during the reset
 
     def warm_up(self, inp: PolicyInput) -> float:
