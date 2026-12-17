@@ -37,9 +37,12 @@ Fail closed throughout: a missing, unknown, blank or non-finite value is refused
 
 Model text reaches the operator only through ``shown``: quoted, escaped, its blank runs collapsed and cut at
 ``SHOW_LIMIT`` columns. A reason the fence writes quotes at most one excerpt of it. Every other string the operator
-reads goes through ``flat``. So no line of a report holds two blanks in a row after its indent, and a terminal that
-wraps a long line never starts a screen line with a report line's indent. The limit: an excerpt of up to
-``SHOW_LIMIT`` columns can still wrap on a narrow terminal; what wraps sits inside quotes, never at an indent.
+reads goes through ``flat``. Both show a character as itself only when it is a letter, number, punctuation or symbol
+a terminal draws at least one column wide, and escape every other one (``_pieces``), so nothing drawn zero wide can
+sit between two blanks. So no line of a report holds two blanks in a row after its indent, and a terminal that
+wraps a long line never starts a screen line with a report line's indent. The residual: a wrapped screen line can
+begin with at most one blank, never the two-blank report indent; and an excerpt of up to ``SHOW_LIMIT`` columns can
+still wrap on a narrow terminal, but what wraps sits inside quotes, never at an indent.
 """
 from __future__ import annotations
 
@@ -154,23 +157,36 @@ TOOLS: dict[str, Tool] = {t.name: t for t in (
 
 
 _NAMED = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
-#: printable characters a terminal draws blank, besides the space: shown as one space with the blanks around them
+#: letters, numbers, punctuation and symbols a terminal draws blank: shown as one space with the blanks around them
 _BLANK_LOOKING = frozenset("⠀ㅤﾠᅟᅠ")
+
+
+def _drawn_zero_wide(ch: str) -> bool:
+    """Letters a terminal joins to the character before and draws zero columns wide: Hangul medial vowels and final
+    consonants (``U+1160``-``U+11FF``, ``U+D7B0``-``U+D7FF``). NFC has already composed any that make a syllable."""
+    return "ᅠ" <= ch <= "ᇿ" or "ힰ" <= ch <= "퟿"
+
+
 SHOW_LIMIT = 120  # terminal columns of one excerpt of model text
 TOOL_LIMIT = 40  # columns of a tool name the model wrote (every real one is far shorter)
 
 
 def _pieces(text: str, quote: bool) -> list[tuple[str, int]]:
-    """``(what is shown, its columns)`` per run of ``text``: quotes and backslashes escaped when ``quote``, every
-    character that is not printable escaped (``\\n``, ``\\x1b``, ``\\u2028``: shown, never acted on by a
-    terminal), and every run of blanks (spaces, and printable characters a terminal draws blank) one space, so no
-    run of text can pad itself to the edge of a screen line."""
+    """``(what is shown, its columns)`` per run of ``text``, NFC-normalized first. An allow-list: a character is
+    shown as itself only if it is a letter, number, punctuation or symbol (category ``L``, ``N``, ``P``, ``S``) a
+    terminal draws at least one column wide; quotes and backslashes are escaped too when ``quote``. Every other
+    character is escaped as ``\\n``, ``\\xNN``, ``\\uNNNN`` or ``\\UNNNNNNNN`` (a control, a format character such as
+    ``U+034F`` or ``U+200B``, a combining mark left over after NFC, a variation selector, a tag, a line separator):
+    shown, never drawn zero wide and never acted on by a terminal. Every run of blanks (the space, any other space
+    separator, and the letters and symbols a terminal draws blank) is one space. So every character shown takes at
+    least one column, and no run of text can pad itself to the edge of a screen line."""
     import unicodedata
 
     out: list[tuple[str, int]] = []
     blank = False
-    for ch in text:
-        if ch == " " or ch in _BLANK_LOOKING:
+    for ch in unicodedata.normalize("NFC", text):
+        cat = unicodedata.category(ch)
+        if cat == "Zs" or ch in _BLANK_LOOKING:
             if not blank:
                 out.append((" ", 1))
             blank = True
@@ -178,7 +194,7 @@ def _pieces(text: str, quote: bool) -> list[tuple[str, int]]:
         blank = False
         if quote and ch in '"\\':
             out.append(("\\" + ch, 2))
-        elif ch.isprintable():
+        elif cat[0] in "LNPS" and not _drawn_zero_wide(ch):
             out.append((ch, 2 if unicodedata.east_asian_width(ch) in "WF" else 1))
         else:
             o = ord(ch)
@@ -246,7 +262,13 @@ def one_line(text: str) -> tuple[str, int | None]:
     """Prose a model wrote, as one line of printable text: ``(text, None)``, with every tab and space separator (a
     no-break space, a narrow or ideographic space) made a plain space, or ``(text, i)`` when character ``i`` is
     still not printable (a line break, a control, escape or format character). A zero-width joiner between two
-    symbols (an emoji sequence) is kept: it is printable there in practice and joins nothing a terminal acts on."""
+    symbols (an emoji sequence) is kept: it is printable there in practice and joins nothing a terminal acts on.
+
+    This decides only whether a call is refused, and the record keeps the model's words as they passed. It is not
+    the display rule: everything the operator reads goes through ``_pieces`` (and ``--json`` is ASCII-escaped), which
+    escapes the zero-wide characters this lets through (a combining mark, ``U+034F``, a variation selector, the
+    joiner above). Refusing those here as well would refuse emoji and accented or Indic prose and cost the agent turns
+    without making a report any safer."""
     import unicodedata
 
     t = "".join(" " if c == "\t" or unicodedata.category(c) == "Zs" else c for c in text)
@@ -372,7 +394,7 @@ def touches(tool: Any, args: Any) -> list[tuple[str, str]]:
             for i, x in enumerate(v[:256]):
                 walk(x, (*path, str(i)), depth + 1)
         elif isinstance(v, str) and _names_fenced_code(v, files):
-            found.append(("reset_verify_code", f"{at(path)} names fenced code"))
+            found.append(("reset_verify_code", at(path)))  # the reason reads: argument "p" names reset_verify_code
 
     walk(args, (), 0)
     order = {k: i for i, k in enumerate(FENCED)}
