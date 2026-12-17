@@ -304,7 +304,7 @@ def test_an_episode_on_the_main_thread_ends_its_scope_with_nothing_latched(tmp_p
 
 def _pause_trip_after_set(at, go):
     """A tracer that pauses ``StopLatch._trip`` right after it set the latch, before it builds its event."""
-    line = round6._line_of(StopLatch._trip, "if not first:")
+    line = round6._line_of(StopLatch._trip, 'e = {"type": "stop_latch_set"')  # past the claim, which is the set
 
     def trace(frame, event, arg):
         if frame.f_code is not StopLatch._trip.__code__:

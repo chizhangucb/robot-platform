@@ -122,15 +122,29 @@ def test_a_write_after_the_marker_is_refused_and_the_run_and_catch_up_agree(tmp_
             raise OSError("injected disk write error")
         return event(self, typ, *a, **kw)
 
+    stops: list[threading.Thread] = []
+    mark_whole = ControlLoop.mark_whole
+
     def event_then_stop(self, typ, *a, **kw):
         out = loop_event(self, typ, *a, **kw)
         if typ == WHOLE:  # a stop on another thread, right after the marker and before the seal
             th = threading.Thread(target=lambda: self.on_system0_event({"type": "stop_latch_set", "reason": "op"}))
             th.start()
-            th.join(5)
+            stops.append(th)
         return out
 
+    def mark_whole_then_wait(self, *a, **kw):
+        # mark_whole holds the writer's lock through its last check and the marker, so the stop's write waits for
+        # it: joined once it returns (still before the seal), never inside it (a 5 s wait, then a race)
+        try:
+            return mark_whole(self, *a, **kw)
+        finally:
+            for th in stops:
+                th.join(5)
+                assert not th.is_alive()
+
     monkeypatch.setattr(ControlLoop, "_event", event_then_stop)
+    monkeypatch.setattr(ControlLoop, "mark_whole", mark_whole_then_wait)
     monkeypatch.setattr(SessionWriter, "event", failing_event)
     out = collect(p)
     monkeypatch.undo()
