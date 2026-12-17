@@ -1,5 +1,5 @@
 """`rplat agent serve`, `rplat agent key ...`, `rplat agent calls`, `rplat agent compare`: the cell tool server
-(C06, ADR 0020). Added to the `agent` group `rplat.cli.agent` makes, as commands of their own file."""
+(C06, ADR 0021). Added to the `agent` group `rplat.cli.agent` makes, as commands of their own file."""
 from __future__ import annotations
 
 import ipaddress

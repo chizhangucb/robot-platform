@@ -90,7 +90,11 @@ def compare_planners(platform: Any, wiring: Any, *, workspace_id: str, baseline:
                                       "reason": why}))
         trials.append(t)
     a, b = (c.planner_record.id for c in cells)
-    result = compare(plan, trials, a, b)
+    from rplat.improve.round import _index
+
+    # who recorded each trial's outcome is read from the index and meta (C09): a trial that names an episode
+    # counts only from its record
+    result = compare(plan, trials, a, b, meta=platform.meta, index=_index(platform))
     c = save_comparison(platform.meta, result)
     return {"plan_id": plan.id, "comparison_id": c.id, "baseline": {"adapter": baseline[0], "planner_config_id": a},
             "candidate": {"adapter": candidate[0], "planner_config_id": b},
