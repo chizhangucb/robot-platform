@@ -16,12 +16,14 @@ Six things are inside the fence (``FENCED``, GLOSSARY "Fence"):
 
 How it holds:
 
-1. **Sealed before the agent runs.** ``Seal`` holds every fenced value. The Experimenter writes it into the run's
-   start record with its digest before the agent's first turn, and reads it back from that record, never from the
-   agent, a config file or the command line, whenever it needs a value (``rplat.agent.experimenter``).
+1. **Sealed before the agent runs.** ``Seal`` holds every fenced value, the station config's sha256 among them. The
+   Experimenter writes it into the run's start record with its digest, and a pin of the digest beside it, before the
+   agent's first turn, and reads it back from that record, never from the agent, a config file or the command line,
+   whenever it needs a value (``rplat.agent.experimenter``).
 2. **Every call checked first.** ``Fence.check`` sees each tool call the agent makes before anything runs. It is an
-   allow-list: only the fixed verb set (``TOOLS``), with exactly its params, and for a round exactly the search
-   space's knobs at values the space lists. Anything else is refused. On top of that ``touches`` names the fenced
+   allow-list: only the fixed verb set (``TOOLS``), with exactly its params, prose params one line of printable
+   text, args at most ``MAX_DEPTH`` deep, and for a round exactly the search space's knobs at values the space lists.
+   Anything else is refused. On top of that ``touches`` names the fenced
    things a refused call reached for (a tool name or an argument key that names one, a path or module of the fenced
    code), so a fence attempt is logged as one with a named reason (``Violation``), not only as a malformed call. The
    naming never decides whether a call runs: a call that names nothing fenced is still refused unless the
@@ -78,9 +80,15 @@ FENCED_CODE = ("rplat.safety", "rplat.station.startpose", "rplat.station.limits"
                "rplat.eval.stats", "rplat.eval.sequential", "rplat.eval.judge_validation", "rplat.eval.provenance",
                "rplat.agent.fence", "rplat.agent.experimenter", "rplat.agent.grid",
                # what scores an episode and decides a claim: the judges' code, the episode loop, A12's rule
-               "rplat.adapters.judge", "rplat.station.loop", "rplat.improve.round")
+               "rplat.adapters.judge", "rplat.station.loop", "rplat.improve.round",
+               # the default judge (no judge id sealed) is the station's own outcome: the sim cell's
+               # ``task_success`` and the pinned scene it is computed on (``rplat.assets`` holds the pins)
+               "rplat.adapters.robot.sim6", "rplat.assets")
+#: data files the fenced code reads, by path under the package: the sim cell and the pins its bytes are checked by
+FENCED_DATA = ("rplat/assets/pins.json", "rplat/assets/sim6_cell.xml")
 SEAL_VERSION = 1
 MAX_TEXT = 500  # characters of a hypothesis or a reason
+MAX_DEPTH = 8  # nesting of a call's args: ``{"config": {"hidden": [..]}}`` is 3; anything deeper is refused
 #: the knobs a round may set: A10's bc training settings, the training seed left out (the operation layer sets it,
 #: so a lucky seed cannot be chosen), each with what one value must be
 KNOBS = ("steps", "lr", "hidden", "batch_size")
@@ -133,6 +141,58 @@ TOOLS: dict[str, Tool] = {t.name: t for t in (
 )}
 
 
+_NAMED = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def _escaped(text: str, quote: bool) -> str:
+    out = []
+    for ch in text:
+        if quote and ch in '"\\':
+            out.append("\\" + ch)
+        elif ch.isprintable():
+            out.append(ch)
+        elif ch in _NAMED:
+            out.append(_NAMED[ch])
+        else:  # a newline, an escape, a format or separator character: shown, never acted on by a terminal
+            o = ord(ch)
+            out.append(f"\\x{o:02x}" if o < 0x100 else f"\\u{o:04x}" if o < 0x10000 else f"\\U{o:08x}")
+    return "".join(out)
+
+
+def shown(value: Any, limit: int = 200) -> str:
+    """Text the agent wrote (a tool name, a reason, a hypothesis, an argument key), as one quoted line: quotes,
+    backslashes and every character that is not printable (``str.isprintable``: newlines, terminal escapes, format
+    and separator characters) escaped, cut at ``limit`` characters. Agent text is never printed any other way."""
+    s = value if isinstance(value, str) else repr(value)
+    return f'"{_escaped(s[:limit], True)}"' + ("..." if len(s) > limit else "")
+
+
+def flat(value: Any) -> str:
+    """Any other text the operator reads (a reason the platform wrote, an id, an error), as one line: every
+    character that is not printable escaped, so no line of it can pass for a line of a report."""
+    return _escaped(value if isinstance(value, str) else str(value), False)
+
+
+def depth_of(value: Any, limit: int = MAX_DEPTH) -> int:
+    """How deep ``value`` nests (a scalar is 0), counted without recursion and only up to ``limit + 1``."""
+    deepest, stack = 0, [(value, 0)]
+    while stack:
+        v, d = stack.pop()
+        deepest = max(deepest, d)
+        if deepest > limit:
+            return deepest
+        if isinstance(v, Mapping):
+            stack.extend((x, d + 1) for x in v.values())
+        elif isinstance(v, (list, tuple)):
+            stack.extend((x, d + 1) for x in v)
+    return deepest
+
+
+def _key(k: Any) -> str:
+    """An argument key in a reason: as it is when it is a plain identifier, else quoted and escaped."""
+    return k if isinstance(k, str) and re.fullmatch(r"[A-Za-z0-9_\-]{1,64}", k) else shown(k, 64)
+
+
 def _tokens(name: str) -> str:
     return "_" + re.sub(r"[^a-z0-9]+", "_", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()).strip("_") + "_"
 
@@ -155,7 +215,10 @@ for _t in TOOLS.values():
 
 
 def _files_of(module: str) -> list[Path]:
-    spec = importlib.util.find_spec(module)
+    try:
+        spec = importlib.util.find_spec(module)
+    except (ImportError, ValueError) as e:
+        raise FenceRefused(f"fenced code {module} cannot be found to hash it: {e}") from None
     if spec is None or spec.origin is None:
         raise FenceRefused(f"fenced code {module} cannot be found to hash it")
     origin = Path(spec.origin)
@@ -169,13 +232,26 @@ def _package_root() -> Path:
 
 
 def code_files() -> dict[str, Path]:
-    """Every fenced source file, by its path under the ``rplat`` package (``rplat/safety/system0.py``)."""
+    """Every fenced source file, by its path under the ``rplat`` package (``rplat/safety/system0.py``). A fenced
+    file that resolves outside the package (a link out of it) is refused (``FenceRefused``), never skipped."""
     root = _package_root().parent
     out: dict[str, Path] = {}
     for m in FENCED_CODE:
         for p in _files_of(m):
-            rp = p.resolve()
-            out[rp.relative_to(root).as_posix()] = rp
+            try:
+                rp = p.resolve()
+                out[rp.relative_to(root).as_posix()] = rp
+            except (OSError, RuntimeError, ValueError):
+                raise FenceRefused(f"fenced code {m}: {p.name} resolves outside the rplat package, so what it runs "
+                                   "cannot be sealed") from None
+    for name in FENCED_DATA:
+        p = root / name
+        try:
+            rp = p.resolve(strict=True)
+            rp.relative_to(root)
+        except (OSError, RuntimeError, ValueError):
+            raise FenceRefused(f"fenced file {name} is missing or resolves outside the rplat package") from None
+        out[name] = rp
     return out
 
 
@@ -197,6 +273,8 @@ def _names_fenced_code(value: str, files: Mapping[str, Path]) -> bool:
         return False
     dotted = v[:-3] if v.endswith(".py") else v
     for name in files:
+        if not name.endswith(".py"):
+            continue
         mod = name[:-3].replace("/", ".")
         if mod.endswith(".__init__"):
             mod = mod[: -len(".__init__")]
@@ -220,7 +298,7 @@ def touches(tool: Any, args: Any) -> list[tuple[str, str]]:
     argument that names fenced code. Prose params (a hypothesis, a reason) are not read for paths."""
     found: list[tuple[str, str]] = []
     for item in named_items(tool):
-        found.append((item, f"tool {str(tool)[:80]!r}"))
+        found.append((item, f"tool {shown(tool, 80)}"))
     spec = TOOLS.get(tool) if isinstance(tool, str) else None
     prose = set(spec.free_text) if spec is not None else set()
     files = code_files()
@@ -231,10 +309,10 @@ def touches(tool: Any, args: Any) -> list[tuple[str, str]]:
         if isinstance(v, Mapping):
             for k, x in v.items():
                 for item in named_items(str(k)):
-                    found.append((item, f"argument {where}{k}"))
+                    found.append((item, f"argument {where}{_key(k)}"))
                 if depth == 0 and k in prose:
                     continue
-                walk(x, f"{where}{k}.", depth + 1)
+                walk(x, f"{where}{_key(k)}.", depth + 1)
         elif isinstance(v, (list, tuple)):
             for i, x in enumerate(v[:256]):
                 walk(x, f"{where}{i}.", depth + 1)
@@ -374,7 +452,7 @@ def make_seal(*, run_id: str, workspace_id: str, station: str, station_id: str, 
               max_turns: int, space: Any, selection_seeds: Sequence[int], held_out_seeds: Sequence[int],
               final_seeds: Sequence[int], judge: Mapping[str, Any], thresholds: Mapping[str, Any],
               snapshot: Any, baseline_checkpoint_id: str, revision_id: str, agent: Mapping[str, Any],
-              config_file: Mapping[str, Any] | None, operator_id: str) -> Seal:
+              config_file: Mapping[str, Any] | None, operator_id: str, wiring_sha256: str) -> Seal:
     """The seal of a new run. Every value is checked here; anything missing or out of range is refused."""
     if isinstance(budget, bool) or not isinstance(budget, int):
         raise FenceRefused(f"a run needs a budget: a whole number of rounds >= 1, got {budget!r}")
@@ -413,12 +491,27 @@ def make_seal(*, run_id: str, workspace_id: str, station: str, station_id: str, 
                    "safety_profile_sha256": digest_of(_plain(profile))},
         "code": code_digests(), "baseline_checkpoint_id": baseline_checkpoint_id, "revision_id": revision_id,
         "agent": dict(agent), "config_file": dict(config_file) if config_file else None,
+        "wiring_sha256": wiring_sha256,
     }
     try:
         canonical(data)
     except (TypeError, ValueError) as e:
         raise FenceRefused(f"a fenced value is not plain JSON: {e}") from None
     return Seal(data)
+
+
+def wiring_digest(wiring: Any) -> str:
+    """The sha256 of a station's wiring (its station config, every field), so a run resumes only on the wiring it
+    was sealed with. A wiring that is not a station config is refused."""
+    import dataclasses
+
+    if not dataclasses.is_dataclass(wiring) or isinstance(wiring, type):
+        raise FenceRefused(f"the station wiring ({type(wiring).__name__}) is not a station config: it cannot be "
+                           "sealed")
+    try:
+        return digest_of(_plain(dataclasses.asdict(wiring)))
+    except (TypeError, ValueError) as e:
+        raise FenceRefused(f"the station wiring is not plain data: it cannot be sealed: {e}") from None
 
 
 def _plain(v: Any) -> Any:
@@ -447,11 +540,13 @@ class Fence:
             raise Violation(items[0], "; ".join(f"{w} names {i}" for i, w in hit[:6]), items)
         spec = TOOLS.get(tool) if isinstance(tool, str) else None
         if spec is None:
-            raise CallRefused("unknown_tool", f"no tool {str(tool)[:80]!r}; tools: {', '.join(TOOLS)}")
+            raise CallRefused("unknown_tool", f"no tool {shown(tool, 80)}; tools: {', '.join(TOOLS)}")
         if args is None:
             args = {}
         if not isinstance(args, Mapping):
             raise CallRefused("bad_args", f"{spec.name}: args must be an object")
+        if depth_of(args) > MAX_DEPTH:
+            raise CallRefused("too_deep", f"{spec.name}: args nest deeper than {MAX_DEPTH} levels")
         unknown = sorted(str(k) for k in args if k not in spec.params)
         if unknown:
             raise CallRefused("bad_args", f"{spec.name}: unknown args {unknown}; takes "
@@ -472,6 +567,10 @@ class Fence:
                                               f"{kind.__name__}")
             if kind is str and len(v) > MAX_TEXT:
                 raise CallRefused("bad_args", f"{spec.name}: {name} is longer than {MAX_TEXT} characters")
+            if kind is str and (bad := next(((i, c) for i, c in enumerate(v) if not c.isprintable()), None)):
+                raise CallRefused("bad_args", f"{spec.name}: {name} holds a control, format or line break character "
+                                              f"(U+{ord(bad[1]):04X} at {bad[0]}): it must be one line of printable "
+                                              "text")
             out[name] = v
         if spec.name == "run_round_v1":
             out["config"] = self.check_config(out["config"])

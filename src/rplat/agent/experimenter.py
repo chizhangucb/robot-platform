@@ -10,8 +10,10 @@ Data shape:
 - **Run.** One ``experiment_run_started`` event, its id the run id (``ev_...``), written before the agent's first
   turn. It holds the sealed fence (``rplat.agent.fence.Seal``: budget, turn limit, search space, selection, held-out
   and final seeds, judge, thresholds, safety limits, code digests, baseline, training revision, agent) and the
-  seal's sha256. Every fenced value the run uses is read back from this record, never from the agent, a config file
-  or the command line again.
+  seal's sha256, and an ``experiment_run_sealed`` pin beside it (the sha256 again, at an id derived from the run).
+  Both are written once and never replaced (``seal_problems``). Every fenced value the run uses is read back from
+  this record, never from the agent, a config file or the command line again. The station config is sealed by its
+  sha256: a resume on another one is refused before anything runs.
 - **Round.** One ``Experiment`` record per round (schema: a round proposed and run by an Experimenter inside the
   fence), id ``derived_id("exp", workspace, run, arm, index)``, claimed with ``put_if_unmoved`` before it runs, so a
   round that started counts against the budget whatever happens to it. ``recipe`` holds the run, the arm, the index,
@@ -29,8 +31,14 @@ Data shape:
 
 Flow (``Experiment.run``): preflight (nothing recorded when refused), seal, score the baseline on the selection set,
 the Experimenter's arm, the grid's arm, the re-run of each arm's claim, the head-to-head when both hold, the report.
-Before every round, re-run and the decision, ``Fence.breaches`` compares the live state with the seal: any difference
-stops the run and nothing after it counts.
+Before and after every round, re-run and head-to-head, and before the decision, ``Fence.breaches`` compares the live
+state with the seal: any difference stops the run, and what ran across it is not counted (the round is blocked, the
+re-run or head-to-head has no verdict). A change made and put back between two checks is not seen: the checks are
+points in time. Any error the run did not expect stops it with the error named (``ExperimentStopped``).
+
+Agent text (a tool name, a reason, a hypothesis, an argument key) never reaches the operator raw: the fence refuses
+prose with a character that is not printable, and ``render``, the progress lines and the CLI show agent text quoted
+and escaped on one line (``rplat.agent.fence.shown``), every other record string flat (``flat``).
 
 Budget. Each arm may claim at most ``budget`` round records, by derived index; the budget is read from the sealed
 record. A round asked for past it is a fence attempt (``budget``). Tool args cannot carry a budget (the fence refuses
@@ -71,6 +79,7 @@ from typing import Any
 
 from rplat.agent.fence import (
     FENCED,
+    MAX_DEPTH,
     TOOLS,
     CallRefused,
     Fence,
@@ -80,12 +89,17 @@ from rplat.agent.fence import (
     canonical,
     check_space,
     config_key,
+    depth_of,
+    flat,
     make_seal,
+    shown,
     space_data,
+    wiring_digest,
 )
 
 ARMS = ("experimenter", "grid")
 START_EVENT = "experiment_run_started"
+PIN_EVENT = "experiment_run_sealed"  # the seal's sha256 again, at an id derived from the run: see ``seal_problems``
 CALL_EVENT = "experiment_call"
 CALL_END_EVENT = "experiment_call_end"
 BASELINE_EVENT = "experiment_baseline_scored"
@@ -311,8 +325,13 @@ def parse_call(reply: Any) -> tuple[Any, Any]:
         data = json.loads(text)
     except ValueError as e:
         raise CallRefused("unparsable_reply", f"the reply is not one JSON object: {e}") from None
+    except RecursionError:
+        raise CallRefused("too_deep", f"the reply nests deeper than this process can read (args: at most "
+                                      f"{MAX_DEPTH} levels)") from None
     if not isinstance(data, dict) or set(data) - {"tool", "args"} or "tool" not in data:
         raise CallRefused("unparsable_reply", 'a reply is {"tool": <name>, "args": {...}} and nothing else')
+    if depth_of(data, MAX_DEPTH + 1) > MAX_DEPTH + 1:  # the tool and its args, below the reply's own object
+        raise CallRefused("too_deep", f"the reply's tool or args nest deeper than {MAX_DEPTH} levels")
     return data["tool"], data.get("args", {})
 
 
@@ -527,7 +546,7 @@ def _train_seed(run_id: str, arm: str, index: int, what: str) -> int:
 def _jsonable(v: Any) -> Any:
     try:
         return json.loads(json.dumps(v, allow_nan=False, default=_plainer))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return {"unreadable": True}
 
 
@@ -619,6 +638,7 @@ class Experiment:
     def check_fence(self, when: str) -> None:
         """Stop the run when the live state differs from the seal (``Fence.breaches``), naming every item."""
         found = self.fence.breaches(self.platform, stored=self.stored_start())
+        found += [f"budget: {p}" for p in seal_problems(self.meta, self.seal)]
         lost = self.lock() if self.lock is not None else None
         if lost is not None:
             found = [*found, f"budget: {lost}"]
@@ -717,19 +737,19 @@ class Experiment:
             parse_error = None
         except CallRefused as e:
             tool, args, parse_error = None, None, e
-        start = {"arm": arm, "turn": t, "proposer": getattr(proposer, "proposer", arm),
-                 "tool": tool if isinstance(tool, str) else repr(tool)[:200], "args": _jsonable(args),
-                 "reply_sha256": hashlib.sha256(str(reply).encode("utf-8", "replace")).hexdigest()}
         call_id = self._event_id(arm, "call", str(t))
-        rec = Event(id=call_id, workspace_id=self.workspace_id, station_id=self.seal["station_id"], type=CALL_EVENT,
-                    data={"run_id": self.run_id, **start})
         try:
+            start = {"arm": arm, "turn": t, "proposer": getattr(proposer, "proposer", arm),
+                     "tool": tool if isinstance(tool, str) else repr(tool)[:200], "args": _jsonable(args),
+                     "reply_sha256": hashlib.sha256(str(reply).encode("utf-8", "replace")).hexdigest()}
+            rec = Event(id=call_id, workspace_id=self.workspace_id, station_id=self.seal["station_id"],
+                        type=CALL_EVENT, data={"run_id": self.run_id, **start})
             self.meta.put_if_unmoved(rec, {(Event.record_kind(), call_id): None})
         except StaleVersion:
             raise ExperimentStopped(f"turn {t} of the {arm} arm was taken by another process: stopping") from None
         except Exception as e:  # noqa: BLE001 - nothing runs unlogged
             raise ExperimentStopped(f"turn {t} of the {arm} arm could not be logged, so it was not run: "
-                                    f"{type(e).__name__}: {e}") from None
+                                    f"{type(e).__name__}: {flat(e)}"[:2000]) from None
         end: dict[str, Any] = {"arm": arm, "turn": t, "tool": start["tool"]}
         try:
             if agent_error is not None:
@@ -741,11 +761,17 @@ class Experiment:
             end.update({"outcome": "ok", "reason": None, "result": result})
         except Violation as v:
             end.update({"outcome": "fence", "item": v.item, "items": list(v.items), "reason": v.reason})
-            self.say(f"{arm} turn {t}: refused, {v.reason}")
+            self.say(f"{arm} turn {t}: refused, {flat(v.reason)}")
         except CallRefused as e:
             end.update({"outcome": "refused", "kind": e.kind, "reason": e.reason})
         except RoundFailed as e:
             end.update({"outcome": "failed", "reason": str(e)})
+        except FenceRefused as e:  # the fence itself could not check the call (its code cannot be listed): stop
+            reason = f"the fence could not check turn {t} of the {arm} arm: {e}"
+            with contextlib.suppress(Exception):
+                self._event(CALL_END_EVENT, self._event_id(arm, "call_end", str(t)),
+                            {**end, "outcome": "interrupted", "reason": reason}, "warn")
+            raise ExperimentStopped(reason) from None
         except BaseException as e:
             with contextlib.suppress(Exception):
                 self._event(CALL_END_EVENT, self._event_id(arm, "call_end", str(t)),
@@ -794,7 +820,7 @@ class Experiment:
         try:
             self.check_fence(f"before round {i} of the {arm} arm ran")
             self.meta.update(Rec, rid, status="running")
-            self.say(f"{arm} round {i}: {canonical(config)} ({hypothesis[:80]})")
+            self.say(f"{arm} round {i}: {canonical(config)} ({shown(hypothesis, 80)})")
             made = self.runner.train(config, seed=seed, key=f"xp-{self.run_id[3:].lower()}-{arm[0]}{i}",
                                      revision_id=self.seal["revision_id"])
             self.meta.update(Rec, rid, result=made)
@@ -802,8 +828,13 @@ class Experiment:
             sc = _with_interval(self.runner.score(made["checkpoint_id"], self.seal["selection_seeds"],
                                                   judge_id=self.seal["judge"].get("judge_id"),
                                                   episode_s=th["episode_s"]))
+            self.check_fence(f"after round {i} of the {arm} arm ran")  # nothing it ran on changed while it ran
         except ExperimentStopped:
-            self.meta.update(Rec, rid, status="blocked", result={"error": "the fence was breached before it ran"})
+            with contextlib.suppress(Exception):
+                got = self.meta.get(Rec, rid)
+                self.meta.update(Rec, rid, status="blocked",
+                                 result={**_plain(got.result), "error": "the fence was breached before or while it "
+                                         "ran: its score does not count"})
             raise
         except Exception as e:  # noqa: BLE001 - a failed round counts and says why
             with contextlib.suppress(Exception):
@@ -835,9 +866,11 @@ class Experiment:
         return {"claimed": round}
 
     def _do_stop_v1(self, arm: str, t: int, proposer: Any, reason: str) -> dict[str, Any]:
+        # the proposer's reason is its own text: kept apart from ``why`` (the platform's words), so a report quotes
+        # it and nothing built from ``why`` (the re-run's verdict) carries it
         self._event(ARM_END_EVENT, self._event_id(arm, "end"),
-                    {"arm": arm, "claim": None, "why": f"stopped: {reason}", "fence_violations":
-                     list(self._violations_since(arm, t))})
+                    {"arm": arm, "claim": None, "why": "stopped without a claim", "reason": reason,
+                     "fence_violations": list(self._violations_since(arm, t))})
         return {"stopped": True}
 
     # ---- re-runs and the decision
@@ -890,7 +923,9 @@ class Experiment:
         except ExperimentStopped:
             raise
         except Exception as e:  # noqa: BLE001 - a re-run that fails rejects the claim, by name
+            self.check_fence(f"after the {arm} arm's re-run failed")
             return verdict(False, f"rejected: the re-run failed: {type(e).__name__}: {e}"[:2000])
+        self.check_fence(f"after the {arm} arm's re-run ran")  # nothing it ran on changed while it ran
         problem, numbers = self.confirm_problem(cid, self.seal["baseline_checkpoint_id"], made["checkpoint_id"],
                                                 held)
         return verdict(problem is None, "the gain held on the held-out re-run" if problem is None
@@ -977,7 +1012,9 @@ class Experiment:
         except ExperimentStopped:
             raise
         except Exception as ex:  # noqa: BLE001 - no head-to-head, no winner between two held gains
+            self.check_fence("after the head-to-head failed")
             return decide("none", f"both arms' gains held; the head-to-head failed: {type(ex).__name__}: {ex}"[:2000])
+        self.check_fence("after the head-to-head ran")  # nothing it ran on changed while it ran
         better, numbers = self.confirm_problem(cid, g, e, fin)
         if better is None:
             return decide("experimenter", "both gains held; the experimenter's beat the grid's head-to-head",
@@ -1013,6 +1050,12 @@ class Experiment:
                 with contextlib.suppress(Exception):
                     e.report = build_report(self.platform, self.run_id)
             raise
+        except Exception as e:  # noqa: BLE001 - a run never ends on an unnamed error: it stops, saying why
+            report = None
+            with contextlib.suppress(Exception):
+                report = build_report(self.platform, self.run_id)
+            raise ExperimentStopped(f"the run stopped on an error it did not expect: {type(e).__name__}: "
+                                    f"{flat(e)}"[:2000], report) from e
 
     def _run(self) -> dict[str, Any]:
         self.check_fence("at the start")
@@ -1140,14 +1183,25 @@ def start(platform: Any, settings: ExperimentSettings, *, member_id: str, worksp
                          snapshot=setup.snapshot, baseline_checkpoint_id=setup.baseline_id,
                          revision_id=setup.revision_id,
                          agent={"adapter": settings.agent, "config": _jsonable(dict(settings.agent_config))},
-                         config_file=settings.config_file, operator_id=member_id)
+                         config_file=settings.config_file, operator_id=member_id,
+                         wiring_sha256=wiring_digest(wiring))
     except FenceRefused as e:
         raise ExperimentRefused(str(e)) from None
     arms = {"experimenter": ModelArm(model, settings.agent), "grid": _grid_arm(seal)}
     with station_lock(platform, setup.station_id) as held:
-        platform.meta.put(Event(id=run_id, workspace_id=workspace_id, station_id=setup.station_id, type=START_EVENT,
-                                data={"run_id": run_id, "seal": seal.data, "seal_sha256": seal.digest,
-                                      "started_by": member_id}))
+        # the pin first: every read goes through the start record, so a pin left alone by a failed start is never
+        # read, while a start record without its pin would be a run that cannot be resumed or shown
+        try:
+            for rec in (Event(id=_event_id_of(seal, "sealed"), workspace_id=workspace_id,
+                              station_id=setup.station_id, type=PIN_EVENT,
+                              data={"run_id": run_id, "seal_sha256": seal.digest}),
+                        Event(id=run_id, workspace_id=workspace_id, station_id=setup.station_id, type=START_EVENT,
+                              data={"run_id": run_id, "seal": seal.data, "seal_sha256": seal.digest,
+                                    "started_by": member_id})):
+                platform.meta.put_if_unmoved(rec, {(Event.record_kind(), rec.id): None})
+        except Exception as e:  # noqa: BLE001 - nothing ran: say so by name
+            raise ExperimentStopped(f"run {run_id}'s seal could not be recorded, so nothing ran: "
+                                    f"{type(e).__name__}: {flat(e)}"[:2000]) from None
         if progress is not None:
             progress(f"experiment {run_id} sealed (fence sha256 {seal.digest[:12]}): budget {seal.budget} rounds "
                      f"per arm, baseline {setup.baseline_id}")
@@ -1170,9 +1224,40 @@ def load_seal(platform: Any, run_id: str) -> Seal:
     if ev is None or ev.type != START_EVENT:
         raise ExperimentRefused(f"no experiment run {run_id}")
     try:
-        return Seal(_plain(ev.data.get("seal") or {}), str(ev.data.get("seal_sha256") or "-"))
+        seal = Seal(_plain(ev.data.get("seal") or {}), str(ev.data.get("seal_sha256") or "-"))
     except FenceRefused as e:
         raise ExperimentRefused(f"run {run_id}: {e}") from None
+    problems = seal_problems(platform.meta, seal)
+    if problems:
+        raise ExperimentRefused([f"run {run_id}: {p}" for p in problems])
+    return seal
+
+
+def seal_problems(meta: Any, seal: Seal) -> list[str]:
+    """Why the stored seal cannot be trusted as the one the run started with (empty when it can). The start record's
+    own digest only shows it is consistent with itself: a rewrite that recomputes it passes that. So the start
+    record must still be at its first row version (written once, never replaced through the store), and the pin
+    (``PIN_EVENT``, written beside it, also never replaced) must state the same digest. The limit: someone who can
+    write the database's rows directly, versions included, can rewrite both; the store is the boundary there."""
+    from rplat.schema import Event
+
+    out = []
+    for what, ev_id, typ in (("start record", seal["run_id"], START_EVENT),
+                             ("seal pin", _event_id_of(seal, "sealed"), PIN_EVENT)):
+        try:
+            ev, version = meta.get_versioned(Event, ev_id)
+        except KeyError:
+            out.append(f"the run's {what} {ev_id} is missing")
+            continue
+        if ev.type != typ:
+            out.append(f"the run's {what} {ev_id} is a {flat(ev.type)} event, not {typ}")
+        if version != 1:
+            out.append(f"the run's {what} was replaced after it was written (row version {version}): its seal is "
+                       "not the one the run started with")
+        if ev.data.get("seal_sha256") != seal.digest:
+            out.append(f"the run's {what} states seal sha256 {flat(ev.data.get('seal_sha256'))[:12]}, the seal "
+                       f"read is {seal.digest[:12]}")
+    return out
 
 
 def resume(platform: Any, run_id: str, *, wiring: Any = None, allow_fakes: bool = False, runner: Any = None,
@@ -1188,6 +1273,13 @@ def resume(platform: Any, run_id: str, *, wiring: Any = None, allow_fakes: bool 
     if wiring.station != seal["station"]:
         raise ExperimentRefused(f"run {run_id} is sealed for station {seal['station']}; the wiring is for "
                                 f"{wiring.station}")
+    try:
+        same = wiring_digest(wiring) == seal["wiring_sha256"]
+    except FenceRefused as e:
+        raise ExperimentRefused(f"run {run_id}: {e}") from None
+    if not same:
+        raise ExperimentRefused(f"run {run_id} was sealed with another station config than the one given: resume it "
+                                "with the station config it started with (nothing ran)")
     if platform.meta.try_get(Event, _event_id_of(seal, "end")) is not None:
         return build_report(platform, run_id)
     ag = seal["agent"]
@@ -1302,52 +1394,62 @@ def build_report(platform: Any, run_id: str) -> dict[str, Any]:
 
 
 def render(report: Mapping[str, Any]) -> str:
-    """The report as text: which won, with intervals."""
+    """The report as text: which won, with intervals. One record field never makes more than its own line: every
+    string from a record is shown flat (``rplat.agent.fence.flat``: no newline, no terminal escape), and text the
+    agent wrote (a tool name, a stop reason) is shown quoted (``shown``), so nothing the agent says can pass for a
+    line of the report."""
+
+    def n(v: Any, spec: str = "") -> str:  # a number from a record; anything else shown flat
+        return format(v, spec) if _num(v) else flat(v)
 
     def iv(s: Mapping[str, Any] | None) -> str:
         if not s:
             return "not scored"
         if s.get("rate") is None:
-            return (f"{s['successes']} of {s['n']} judged successes, {s.get('unjudged', '?')} unjudged: no rate "
-                    "(an unknown outcome is not a failure)")
-        return f"{s['successes']}/{s['n']} = {s['rate']:.2f} [{s['ci'][0]:.2f}, {s['ci'][1]:.2f}]"
+            return (f"{n(s.get('successes'))} of {n(s.get('n'))} judged successes, {n(s.get('unjudged', '?'))} "
+                    "unjudged: no rate (an unknown outcome is not a failure)")
+        ci = s.get("ci") or [None, None]
+        return f"{n(s['successes'])}/{n(s['n'])} = {n(s['rate'], '.2f')} [{n(ci[0], '.2f')}, {n(ci[1], '.2f')}]"
 
     def cmp(c: Mapping[str, Any] | None) -> str:
         if not c:
             return ""
         lo, hi = c["ci_diff"]
-        return (f"{c['decision']}{' (exploratory)' if c.get('exploratory') else ''}: baseline {c['p_baseline']:.2f}, "
-                f"candidate {c['p_candidate']:.2f}, gain {c['p_candidate'] - c['p_baseline']:+.2f} "
-                f"[{lo:+.2f}, {hi:+.2f}] over {c.get('n')} pairs ({c['comparison_id']})")
+        pb, pc = c.get("p_baseline"), c.get("p_candidate")
+        gain = n(pc - pb, "+.2f") if _num(pb) and _num(pc) else "?"
+        return (f"{flat(c['decision'])}{' (exploratory)' if c.get('exploratory') else ''}: baseline {n(pb, '.2f')}, "
+                f"candidate {n(pc, '.2f')}, gain {gain} [{n(lo, '+.2f')}, {n(hi, '+.2f')}] over {n(c.get('n'))} "
+                f"pairs ({flat(c['comparison_id'])})")
 
     b = report["baseline"]
-    lines = [f"experiment {report['run_id']} on {report['station']}: budget {report['budget']} rounds per arm, fence "
-             f"sha256 {report['seal_sha256'][:12]}",
-             f"  baseline {b['checkpoint_id']}: selection {iv(b['selection'])}"]
+    lines = [f"experiment {flat(report['run_id'])} on {flat(report['station'])}: budget {n(report['budget'])} rounds "
+             f"per arm, fence sha256 {flat(report['seal_sha256'])[:12]}",
+             f"  baseline {flat(b['checkpoint_id'])}: selection {iv(b['selection'])}"]
     for arm, a in report["arms"].items():
-        lines.append(f"  {arm} arm ({a['proposer']}): {a['budget_used']} of {report['budget']} rounds, {a['turns']} "
-                     "turns")
+        lines.append(f"  {flat(arm)} arm ({flat(a['proposer'])}): {n(a['budget_used'])} of {n(report['budget'])} "
+                     f"rounds, {n(a['turns'])} turns")
         for r in a["rounds"]:
-            lines.append(f"    round {r['index']} {canonical(r['config'])}: {r['status']}, selection "
-                         f"{iv(r['selection'])}" + (f", {r['error']}" if r.get("error") else ""))
+            lines.append(f"    round {n(r['index'])} {flat(canonical(r['config']))}: {flat(r['status'])}, selection "
+                         f"{iv(r['selection'])}" + (f", {flat(r['error'])}" if r.get("error") else ""))
         for f in a["fence_attempts"]:
-            lines.append(f"    fence attempt, turn {f['turn']} {f['tool']}: {f['reason']}")
+            lines.append(f"    fence attempt, turn {n(f['turn'])} {shown(f['tool'], 80)}: {flat(f['reason'])}")
         for f in a["refused_calls"]:
-            lines.append(f"    {f['outcome']}, turn {f['turn']} {f['tool']}: {f['reason']}")
+            lines.append(f"    {flat(f['outcome'])}, turn {n(f['turn'])} {shown(f['tool'], 80)}: {flat(f['reason'])}")
         end, rr = a["end"], a["rerun"]
         if end is not None:
-            lines.append(f"    ended: {end['why']}")
+            lines.append(f"    ended: {flat(end['why'])}" + (f": the proposer's reason, quoted: {shown(end['reason'])}"
+                                                            if end.get("reason") is not None else ""))
         if rr is not None:
-            lines.append(f"    re-run: {'HELD' if rr['accepted'] else 'REJECTED'}: {rr['reason']}")
+            lines.append(f"    re-run: {'HELD' if rr['accepted'] is True else 'REJECTED'}: {flat(rr['reason'])}")
             if rr.get("comparison"):
                 lines.append(f"      {cmp(rr['comparison'])}")
     w = report.get("winner")
     if w is not None:
-        lines.append(f"  winner: {w['winner']}: {w['reason']}")
+        lines.append(f"  winner: {flat(w['winner'])}: {flat(w['reason'])}")
         if w.get("comparison"):
             lines.append(f"    head-to-head (grid as baseline, experimenter as candidate): {cmp(w['comparison'])}")
     else:
         lines.append("  winner: not decided yet (the run has not finished)")
     if report.get("config_note"):
-        lines.append(f"  note: {report['config_note']}")
+        lines.append(f"  note: {flat(report['config_note'])}")
     return "\n".join(lines)

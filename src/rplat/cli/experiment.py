@@ -52,21 +52,22 @@ def _finish(js: bool, fn) -> None:
     import time
 
     from rplat.agent.experimenter import ExperimentRefused, ExperimentStopped, render
+    from rplat.agent.fence import flat
 
     t0, l0 = time.perf_counter(), os.getloadavg()
     try:
         report = fn()
     except ExperimentRefused as e:
-        typer.echo(f"refused: {e}", err=True)
+        typer.echo(f"refused: {flat(e)}", err=True)
         raise typer.Exit(2) from None
     except ExperimentStopped as e:
-        typer.echo(f"stopped: {e.reason}", err=True)
+        typer.echo(f"stopped: {flat(e.reason)}", err=True)
         if e.report is not None:
             emit(dict(e.report), js, render(e.report))
         raise typer.Exit(1) from None
     except KeyboardInterrupt as e:
-        typer.echo(f"interrupted: {type(e).__name__}: {e}".rstrip(": ") + "; what ran is recorded: finish it with "
-                   "`rplat experiment resume <run id>`", err=True)
+        typer.echo(f"interrupted: {type(e).__name__}: {flat(e)}".rstrip(": ") + "; what ran is recorded: finish it "
+                   "with `rplat experiment resume <run id>`", err=True)
         raise typer.Exit(stop_signals.exit_code(e)) from None
     wall, l1 = time.perf_counter() - t0, os.getloadavg()
     report["timing"] = {"wall_seconds": round(wall, 1), "load_before": [round(x, 2) for x in l0],
@@ -137,13 +138,14 @@ def register(app: typer.Typer) -> None:
         """Finish a run from where its records stop. Every fenced value, the budget included, is read from the
         sealed start record; nothing on the command line can change it."""
         from rplat.agent.experimenter import ExperimentRefused, load_seal, resume
+        from rplat.agent.fence import flat
 
         js = wants_json(ctx, as_json)
         cfg, platform, wiring = _platform(station_config, "sim6")
         try:
             seal = load_seal(platform, run_id)
         except ExperimentRefused as e:
-            typer.echo(f"refused: {e}", err=True)
+            typer.echo(f"refused: {flat(e)}", err=True)
             raise typer.Exit(2) from None
         if wiring.station != seal["station"]:
             typer.echo(f"refused: run {run_id} is on {seal['station']}, the station config is for {wiring.station}",
@@ -158,6 +160,7 @@ def register(app: typer.Typer) -> None:
                  as_json: bool = JsonOption) -> None:
         """The report of a run as its records say: rounds, fence attempts, re-runs, which won."""
         from rplat.agent.experimenter import ExperimentRefused, build_report, render
+        from rplat.agent.fence import flat
         from rplat.config import Config, ConfigError
         from rplat.platform import Platform
 
@@ -165,6 +168,6 @@ def register(app: typer.Typer) -> None:
             platform = Platform(Config.load())
             report = build_report(platform, run_id)
         except (ConfigError, ExperimentRefused) as e:
-            typer.echo(f"refused: {e}", err=True)
+            typer.echo(f"refused: {flat(e)}", err=True)
             raise typer.Exit(2) from None
         emit(report, wants_json(ctx, as_json), render(report))
