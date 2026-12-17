@@ -77,10 +77,13 @@ class Canned:
         from rplat.adapters.meta.fake import FakeMetaStore
         from rplat.eval.compare import compare, save_comparison
         from rplat.eval.plan import build_plan, freeze
-        from rplat.schema import InitialCondition, Trial, new_id
+        from rplat.schema import InitialCondition, Judge, Trial, new_id
 
         self.meta = meta if meta is not None else FakeMetaStore()
-        self.ws, self.a, self.b, self.judge = ws or new_id("ws"), new_id("ck"), new_id("ck"), new_id("jdg")
+        self.ws, self.a, self.b = ws or new_id("ws"), new_id("ck"), new_id("ck")
+        # a real, stored judge (C09): sim truth is a reference, so its verdicts count as they are
+        self.judge = self.meta.put(Judge(workspace_id=self.ws, name="sim_truth", kind="ground_truth",
+                                         adapter="sim_truth")).id
         ics = [InitialCondition(arm_start={"follower": [0.01 * i] * 6}, seed=i) for i in range(n)]
         self.plan = freeze(self.meta, build_plan(
             workspace_id=self.ws, task_id=new_id("task"), task_version=1, station_id=new_id("sta"),
@@ -89,7 +92,7 @@ class Canned:
             workspace_id=self.ws, plan_id=self.plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
             station_id=s.station_id, initial_condition=s.initial_condition, judge_id=self.judge,
             success=outcome(s.checkpoint_id == self.b, s.pair))) for s in self.plan.trials]
-        self.result = compare(self.plan, self.trials, self.a, self.b)
+        self.result = compare(self.plan, self.trials, self.a, self.b, meta=self.meta)
         self.c = save_comparison(self.meta, self.result)
 
 

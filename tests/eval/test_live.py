@@ -91,7 +91,7 @@ def test_true_difference_is_inside_the_interval(world, seed):
                         initial_conditions=ics(seed), checkpoint_ids=[world.a, world.b], judge_id=world.judge,
                         sequential=False)
     trials = run_plan(world, plan, {world.a: SPEEDS["slow"], world.b: SPEEDS["fast"]})
-    r = compare(plan, trials, world.a, world.b)
+    r = compare(plan, trials, world.a, world.b, meta=world.meta)
     lo, hi = r.comparison.ci_diff
     true_diff = SPEEDS["fast"] - SPEEDS["slow"]
     print(f"seed {seed}: {r.pairs.n} pairs, slow {r.comparison.p_baseline:.2f}, fast {r.comparison.p_candidate:.2f}, "

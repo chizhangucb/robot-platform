@@ -131,6 +131,9 @@ def test_the_compare_screen_pairs_every_stored_trial(site):
     shown = {p[side]["trial_id"] for p in got["pairs"] for side in ("baseline", "candidate") if p.get(side)}
     assert shown == trials and len(got["pairs"]) * 2 == len(trials)
     assert (got["ci_low"], got["ci_high"]) == tuple(cmp_.ci_diff)
+    # its standing now, next to the decision (C09): a real round's trials hold the simulator's own outcome
+    assert got["standing"]["counts"] is True, got["standing"]
+    assert "the simulator's own outcome as the index records it" in got["standing"]["reason"]
     assert 0 <= got["bar"]["low"] <= got["bar"]["point"] <= got["bar"]["low"] + got["bar"]["width"] <= 100
 
 

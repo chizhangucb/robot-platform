@@ -3,6 +3,7 @@ the last good checkpoint through the same verified path, logged as its own step.
 from __future__ import annotations
 
 import pytest
+from _helpers.judge_kit import sim_truth_id
 from a10_kit import WS
 
 from rplat.improve.promote import (CHECK_EVENT, RESTORE_EVENT, RESTORE_REFUSED_EVENT, CheckRefused, PromotionRefused,
@@ -21,7 +22,8 @@ def seeded(baseline_wins: bool):
         return [platform.meta.put(Trial(
             workspace_id=plan.workspace_id, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
             station_id=s.station_id, initial_condition=s.initial_condition,
-            success=True if not baseline_wins else s.checkpoint_id == base)) for s in plan.trials]
+            success=True if not baseline_wins else s.checkpoint_id == base,
+            judge_id=sim_truth_id(platform.meta, plan.workspace_id))) for s in plan.trials]
     return run
 
 

@@ -20,7 +20,7 @@ permissions:
 #   Each first prints the runner's CPU and a calibration (tests/timing_calibration.py) that every loop lateness
 #   test reports against, and last the loop lateness lines it logged.
 # - rest-1 to rest-3: everything else, split by module and by how long each takes (tests/rest_durations.json, CHI-1157),
-#   run with pytest-xdist.
+#   run with pytest-xdist (--dist worksteal: an idle worker takes tests queued on a busy one).
 # Every test has a 1200 s cap (pytest-timeout, pyproject.toml), well above the slowest (the v1 stage test, about
 # 15 min on CI): a hung test is named in the log and its worker ends, instead of the shard running into its job cap.
 # timing-retry runs only when a shard failed: two attempts at once, each on a fresh runner, rerun once the loop and
@@ -79,13 +79,13 @@ jobs:
             args: -m timing --shard 3/3
             timeout: 25
           - shard: rest-1
-            args: -m "not timing" --shard 1/3 -n auto
+            args: -m "not timing" --shard 1/3 -n auto --dist worksteal
             timeout: 25
           - shard: rest-2
-            args: -m "not timing" --shard 2/3 -n auto
+            args: -m "not timing" --shard 2/3 -n auto --dist worksteal
             timeout: 25
           - shard: rest-3
-            args: -m "not timing" --shard 3/3 -n auto
+            args: -m "not timing" --shard 3/3 -n auto --dist worksteal
             timeout: 25
     steps:
       - uses: actions/checkout@v4

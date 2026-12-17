@@ -11,10 +11,18 @@ from rplat.schema import Comparison
 runner = CliRunner()
 
 
+def _reference_judge(meta, world):
+    """The plan's judge as a stored record: sim ground truth, a reference, so it counts without validation (C09)."""
+    from rplat.schema import Judge
+
+    meta.put(Judge(id=world.judge, workspace_id=world.ws, name="sim truth", kind="ground_truth", adapter="sim_truth"))
+
+
 @pytest.fixture
 def home(world, tmp_path, monkeypatch):
     monkeypatch.setenv("RPLAT_HOME", str(tmp_path / "home"))
     meta = Platform().meta
+    _reference_judge(meta, world)
     plan = P.freeze(meta, world.plan(40))
     for t in world.trials(plan, lambda c, p: c == world.b or p % 2 == 0):
         meta.put(t)
@@ -62,6 +70,7 @@ def test_text_output_shows_excluded_pairs_and_the_no_difference_assumption(world
 
     monkeypatch.setenv("RPLAT_HOME", str(tmp_path / "home2"))
     meta = Platform().meta
+    _reference_judge(meta, world)
     plan = P.freeze(meta, world.plan(400))
     for t in world.trials(plan, lambda c, p: p % 4 == 0 if c == world.a else p % 4 == 2):
         meta.put(t.model_copy(update={"exception_ids": (new_id("exc"),)}) if t.index == 0 else t)

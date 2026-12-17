@@ -1,6 +1,8 @@
 """Rule judge: the trivial detector that runs beside any learned judge. Plain rules on a few facts, no model."""
 from __future__ import annotations
 
+from typing import Any
+
 from rplat.slots import Evidence, Judge, Verdict, register
 
 END_REASONS = ("finished", "aborted", "stop_latch")
@@ -15,6 +17,10 @@ class RuleJudge(Judge):
 
     CAPABILITIES = frozenset({"confidence"})
     KIND = "rule"
+
+    def normalized_config(self) -> dict[str, Any]:
+        """Its full parameter set, defaults filled in (``judge_validation.judge_digest``): it takes none."""
+        return {}
 
     def example_evidence(self) -> list[tuple[Evidence, str]]:
         ep = "ep_000000000000000{}"

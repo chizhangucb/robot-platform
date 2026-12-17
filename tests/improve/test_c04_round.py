@@ -157,7 +157,7 @@ def _round(started, tmp_path, name="dagger_weighted"):
     return p, member, baseline, rep
 
 
-def test_the_beside_comparison_is_marked_and_never_backs_a_promotion(started, tmp_path):
+def test_the_beside_comparison_is_marked_and_never_backs_a_promotion(started, tmp_path, monkeypatch):
     """Codex and the live lane: ``rplat promote --comparison <beside>`` wrote a promotion whose replaced checkpoint was
     not the comparison's baseline, and the compare screen showed the beside comparison as made by no round."""
     from types import SimpleNamespace
@@ -185,6 +185,12 @@ def test_the_beside_comparison_is_marked_and_never_backs_a_promotion(started, tm
     d.update(id=new_id("cmp"), plan_id=new_id("tp"))
     loose = meta.put(Comparison.model_validate(d))
     assert beside_mark(meta, loose) is None
+    from rplat.eval import compare as compare_mod
+
+    stands = compare_mod.comparison_standing  # the loose copy has no stored plan; C09 standing is tested in tests/eval
+    monkeypatch.setattr(compare_mod, "comparison_standing", lambda meta, idx, c: {"counts": True, "reason": "",
+                                                                                   "judging": []}
+                        if c.id == loose.id else stands(meta, idx, c))
     with pytest.raises(PromotionRefused, match=f"is against {rep.simpler_checkpoint_id}, but station sim6 runs "
                                                f"{baseline}"):
         promote(p, rep.checkpoint_id, comparison_id=loose.id, **kw)
@@ -218,7 +224,7 @@ def test_a_failed_beside_result_never_stops_the_round(started, tmp_path, monkeyp
 
     monkeypatch.setattr(rnd, "simpler_recipe" if part == "simpler" else "beside_step", boom)
     monkeypatch.setattr(rnd, "promotion_problem", lambda c: None)  # the main comparison would promote
-    monkeypatch.setattr(rnd, "rests_on_every_pair", lambda meta, c: None)
+    monkeypatch.setattr(rnd, "rests_on_every_pair", lambda meta, c, index=None: None)
     p, _, baseline, rep = _round(started, tmp_path)
     assert rep.status == "promoted" and rep.stopped_at is None, rep.reason
     assert f"{part} broke in a test" in rep.beside_error
@@ -306,7 +312,7 @@ def test_a_stop_in_the_beside_step_ends_the_round_with_no_promotion(started, tmp
 
     monkeypatch.setattr(rnd, "beside_step", stop)
     monkeypatch.setattr(rnd, "promotion_problem", lambda c: None)  # the main comparison would promote
-    monkeypatch.setattr(rnd, "rests_on_every_pair", lambda meta, c: None)
+    monkeypatch.setattr(rnd, "rests_on_every_pair", lambda meta, c, index=None: None)
     _, rep = _stopped_round(started, tmp_path)
     assert rep.stopped_at == "compare" and type(err).__name__ in rep.reason and rep.beside_error is None
 
@@ -319,7 +325,7 @@ def test_a_stop_while_the_simpler_rung_trains_ends_the_round(started, tmp_path, 
 
     monkeypatch.setattr(rnd, "simpler_recipe", stop)
     monkeypatch.setattr(rnd, "promotion_problem", lambda c: None)
-    monkeypatch.setattr(rnd, "rests_on_every_pair", lambda meta, c: None)
+    monkeypatch.setattr(rnd, "rests_on_every_pair", lambda meta, c, index=None: None)
     _, rep = _stopped_round(started, tmp_path)
     assert rep.stopped_at == "train" and "Stopped" in rep.reason and rep.beside_error is None
 
@@ -343,7 +349,7 @@ def test_an_unjudged_candidate_trial_in_the_beside_comparison_ends_the_round(sta
 
     monkeypatch.setattr(pm, "run_plan", unjudged)
     monkeypatch.setattr(rnd, "promotion_problem", lambda c: None)
-    monkeypatch.setattr(rnd, "rests_on_every_pair", lambda meta, c: None)
+    monkeypatch.setattr(rnd, "rests_on_every_pair", lambda meta, c, index=None: None)
     p, rep = _stopped_round(started, tmp_path)
     assert rep.stopped_at == "compare" and "TrialUnjudged" in rep.reason and "has no judged outcome" in rep.reason
     assert rep.checkpoint_id in rep.reason and rep.beside_comparison_id is None and rep.beside_error is None
@@ -366,7 +372,7 @@ def test_a_stopped_scripted_session_beside_the_result_ends_the_round(started, tm
 
     monkeypatch.setattr(loop, "run_sim_session", latched)
     monkeypatch.setattr(rnd, "promotion_problem", lambda c: None)
-    monkeypatch.setattr(rnd, "rests_on_every_pair", lambda meta, c: None)
+    monkeypatch.setattr(rnd, "rests_on_every_pair", lambda meta, c, index=None: None)
     _, rep = _stopped_round(started, tmp_path)
     assert rep.stopped_at == "compare" and "ScriptedStopped" in rep.reason and "a person pressed stop" in rep.reason
     assert rep.beside_error is None
