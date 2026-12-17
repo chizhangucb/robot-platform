@@ -6,14 +6,16 @@
   rplat rollout resume ro_...                             finish an interrupted or held rollout (one rolling
                                                           back is only rolled back)
   rplat rollout abort ro_...                              take the checkpoint back off every station it reached
+                                                          (again, for stations a rollback could not bring back)
 
 Who acts is never named on the command line: the signed-in member (``rplat login``), or with nobody signed in on a
 plain local home its local owner, in the local workspace only. Only a person whose roles grant the rollout
 permission may (``rplat.fleet.rollout.PERMISSION``). Each station's regression check follows the ``regression``
 section of the improve settings (``<home>/improve.yaml``), read once at start and kept with the rollout.
 
-Exit codes: 0 done (or, for status, read), 1 held or a station could not be restored, 2 refused before anything
-changed, 3 rolled back (a regression was caught and the checkpoint is off every station it reached).
+Exit codes, the same for start, resume and abort: 0 done (or, for status, read), 1 held or a station could not be
+restored, 2 refused before anything changed, 3 rolled back (a regression was caught, or an abort, and the checkpoint
+is off every station it reached).
 """
 from __future__ import annotations
 
@@ -120,6 +122,9 @@ def _text(rep: Any) -> str:
                          + why)
     lines += [f"  {r}" for r in rep.reasons]
     lines += [f"  NOT RESTORED: {r}" for r in rep.not_restored]
+    if rep.not_restored and rep.status == "rolled_back":
+        lines.append(f"  `rplat rollout abort {rep.rollout_id}` tries those stations again once the cause is fixed; "
+                     "a station a person moved on stays as they left it")
     return "\n".join(lines)
 
 
@@ -209,8 +214,7 @@ def register(app: typer.Typer) -> None:
         except ro.RolloutRefused as e:
             _fail("\n".join(e.reasons))
         emit(rep.to_dict(), wants_json(ctx, as_json), _text(rep))
-        if rep.not_restored:
-            raise typer.Exit(1)
+        _exit(rep)  # what happened, as resume says it: 3 rolled back, 1 a station not brought back
 
     @grp.command("status")
     def status_cmd(ctx: typer.Context, rollout: str = typer.Argument(None, help="Rollout id (ro_...); none: list "

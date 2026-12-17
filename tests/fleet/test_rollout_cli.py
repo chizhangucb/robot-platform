@@ -132,7 +132,7 @@ def test_a_held_rollout_exits_1_resumes_and_aborts(fleet, home, monkeypatch):
     r = cli("rollout", "resume", d["rollout_id"])  # still incomplete: still held
     assert r.exit_code == 1 and "HALTED" in r.plain
     r = cli("rollout", "abort", d["rollout_id"], "--reason", "t-02 cannot be judged")
-    assert r.exit_code == 0, r.plain
+    assert r.exit_code == 3, r.plain  # rolled back, as resume says it
     assert p.meta.get(Rollout, d["rollout_id"]).status == "rolled_back"
     assert {runs(p, n) for n in f.names} == {f.good}
     r = cli("rollout", "resume", d["rollout_id"], "--json")  # finished: reads back, changes nothing

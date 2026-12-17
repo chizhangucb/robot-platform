@@ -18,17 +18,21 @@ Data shape (all in the rollout's workspace):
   stage advanced, ``rolled_back`` when a regression (or an abort) took the checkpoint back off its stations.
 - **Events**, every one naming the rollout. ``rollout_started`` (derived id, written before the record): who started
   it, the checkpoint, the stations by stage, the canary, the regression rule (frozen with the rollout), and what each
-  station ran then. ``rollout_run``: each run, resume or abort, and who. ``rollout_stage_began`` (derived per stage,
-  written before any station of the stage is touched): each station's checkpoint then (what a rollback brings back)
+  station ran then. ``rollout_run``: each run, resume, abort or retry, and who. ``rollout_stage_began`` (derived
+  per stage, written before any station of the stage is touched): each station's checkpoint then (what a rollback
+  brings back)
   and the promotion row a switch by this rollout will be. ``rollout_switch`` (derived per station, row and member,
   written only while that row is still free): the row this rollout is about to write; the row is this rollout's only
   if it is a ``promote`` of the checkpoint approved by a member who claimed it. ``rollout_stage_ended`` (derived per
   stage, written before ``current_stage`` moves): ``advanced`` with each station's promotion, check and comparison
   (the rates, the drop, the rule), or ``regressed`` with the check that found it. ``rollout_held``: why a stage did
   not advance, each station named. ``rollout_rollback_began`` (derived, written before a rollback touches any
-  station): why. ``rollout_ended`` (derived, a chain: a run that finishes a rollback again after a stop writes the
-  next one, superseding the last): the final status, what every station runs, the rollback station by station, and
-  every station the rollback could not bring back to what it ran before (``critical``).
+  station): why. ``rollout_ended`` (derived, a chain: a run that finishes a rollback again after a stop, or tries
+  again the stations it could not bring back, writes the next one, superseding the last): the final status, what
+  every station runs, the rollback station by station, and every station the rollback could not bring back to what
+  it ran before (``critical``). A ``done`` one is written only while every history it was decided on and the
+  rollout record are unmoved; a run that holds after a ``done`` one whose status never landed supersedes it with
+  ``reopened``.
 
 Rules:
 
@@ -43,17 +47,26 @@ Rules:
   its whole run; a second run of the same rollout is refused while it is held, and ``status`` says whether one is.
 - **Fail closed.** A stage advances only when every one of its stations was promoted by this rollout and has a
   decisive passed regression check on that promotion under the rollout's own frozen rule (metric, max_drop, pairs,
-  seed, episode_s) against the baseline a check of that promotion compares with now; a check under any other rule
-  or baseline is never reused, the rollout runs its own. A recorded regression counts whoever found it. An
-  incomplete check, a refused check, an error, a refused promotion or a station that moved on holds the stage
-  (``halted``) with every reason named; it never advances. Before any stage advances, and before ``done``, every
-  station of every stage so far is read back: passed and running the checkpoint, or the rollout holds.
+  seed, episode_s) against the baseline a check of that promotion compares with now, whose comparison counts now
+  (C09 ``comparison_standing``: a judge that stopped counting, or trials that no longer recompute it, and the pass
+  stands in for nothing); a check under any other rule or baseline, or one that no longer counts, is never reused,
+  the rollout runs its own. A recorded regression counts whoever found it. An incomplete check, a refused check, an
+  error, a refused promotion or a station that moved on holds the stage (``halted``) with every reason named; it
+  never advances.
+- **Read back first.** Before any run touches a station it has not touched, before any stage counts and before
+  ``done``, every station of every stage begun so far is read back from its history. A recorded regression of the
+  checkpoint on any of them, whoever found it and whenever (a later check by hand, a run stopped between a verdict
+  and A11's restore, a stage already recorded advanced), begins the rollback. A station of an advanced stage whose
+  pass no longer counts is checked again; anything else not passed and running the checkpoint holds.
 - **Rollback.** A regression at a station is restored by its own check (A11). The rollout then brings every
   station it switched back to the checkpoint it ran when its stage began (``rollout_stage_began``), newest stage
   first: a station whose newest row is this rollout's promotion, or A11's restore of it, gets a ``restore_to`` of
-  that checkpoint over exactly that row; one that already runs it is left alone. A station whose newest row is
-  someone else's, or whose old checkpoint no longer verifies, is named, never skipped, never stacked over. A
-  rollback ends by reconciling every staged station's pointer with its history.
+  that checkpoint over exactly that row; one that already runs it is left alone. A row right after this rollout's
+  promotion is A11's restore only when its comparison ties it to a recorded regression verdict on that promotion
+  and it is no ``restore_to`` of anyone else (``restore_intents``); any other row is a person's choice. A station
+  whose newest row is someone else's, or whose old checkpoint no longer verifies, is named, never skipped, never
+  stacked over. A rollback ends by reconciling every staged station's pointer with its history. A rollout that
+  ended rolled back with stations named not brought back tries those again on ``abort`` or ``advance``.
 - **Interrupted.** Every record a stage depends on is written before the change it describes, so a run stopped at
   any point (Ctrl-C, a crash) is finished by ``advance`` again from the records: a station switched by this rollout
   is found from its claimed row, a recorded verdict is reused, never run twice, and a stage-ended record is applied,
@@ -203,6 +216,8 @@ class _Ctx:
     member_id: str
     rule: Any
     runner: Any = None  # a test's seeded trial runner; None: run_plan through run_sim_session
+    standing: dict[str, str | None] = field(default_factory=dict)  # comparison id -> why it does not count (None:
+    # it counts), read since the last read-back cleared it: every decision reads it afresh
 
     @property
     def meta(self) -> Any:
@@ -452,6 +467,9 @@ class _Station:
     seq: int | None = None  # our promotion's row number
     before: str | None = None  # what the station ran when its stage began: what a rollback brings back
     newest: Any = None  # the station's newest promotion row when this state was read
+    pass_problem: str | None = None  # why a pass of our promotion under the rollout's rule does not count now
+    regression: Any = None  # the newest recorded regression of the checkpoint on this station, whoever found it
+    versions: dict[tuple[str, str], int | None] = field(default_factory=dict)  # the history this was read from
 
     def to_dict(self) -> dict[str, Any]:
         c = self.check.data if self.check is not None else {}
@@ -460,24 +478,60 @@ class _Station:
                 "check_event_id": self.check.id if self.check is not None else None,
                 "comparison_id": c.get("comparison_id"), "baseline_id": c.get("baseline_id"),
                 "p_baseline": c.get("p_baseline"), "p_candidate": c.get("p_candidate"), "drop": c.get("drop"),
-                "max_drop": c.get("max_drop"), "pairs": c.get("pairs"),
+                "max_drop": c.get("max_drop"), "pairs": c.get("pairs"), "pass_problem": self.pass_problem,
+                "regression_check_id": self.regression.id if self.regression is not None else None,
                 "left_by": None if self.after is None else {"promotion_id": self.after.id, "action":
                                                             self.after.action, "checkpoint_id":
                                                             self.after.checkpoint_id}}
 
 
+def _counts(platform: Any, cache: dict[str, str | None]) -> Any:
+    """``counts(check)``: None if the passed ``check``'s comparison stands now (C09 ``comparison_standing``: its
+    plan and trials still recompute it and every judge that scored them counts), else why not. A comparison that is
+    missing, of another workspace, or about other checkpoints than the check names never counts. ``cache`` holds
+    what was read since the caller last cleared it."""
+    from rplat.data.index import Index
+    from rplat.eval.compare import comparison_standing
+    from rplat.schema import Comparison, is_id
+
+    opened: list[Any] = []
+
+    def counts(ev: Any) -> str | None:
+        cid = ev.data.get("comparison_id")
+        if not isinstance(cid, str) or not is_id(cid, "cmp"):
+            return f"check {ev.id} names no comparison"
+        if cid not in cache:
+            c = platform.meta.try_get(Comparison, cid)
+            if c is None or c.workspace_id != ev.workspace_id:
+                cache[cid] = f"its comparison {cid} is not stored in this workspace"
+            elif (c.candidate_id, c.baseline_id) != (ev.data.get("checkpoint_id"), ev.data.get("baseline_id")):
+                cache[cid] = (f"its comparison {cid} is of {c.candidate_id} against {c.baseline_id}, not what the "
+                              "check names")
+            else:
+                if not opened:
+                    opened.append(Index(platform.home / "index"))
+                got = comparison_standing(platform.meta, opened[0], c)
+                cache[cid] = None if got["counts"] else f"its comparison {cid} does not count now: {got['reason']}"
+        why = cache[cid]
+        return None if why is None else f"check {ev.id}: {why}"
+    return counts
+
+
 def _station_state(meta: Any, ws: str, ro_id: str, sid: str, name: str, ck: str, began: Any,
-                   rule: dict[str, Any]) -> _Station:
+                   rule: dict[str, Any], counts: Any) -> _Station:
     from rplat.improve.promote import history
 
     h = history(meta, ws, sid)
-    st = _read_state(h, sid, name, ck, began, _claims(meta, ws, ro_id, sid) if began is not None else [], rule)
-    st.n_rows, st.newest = len(h.rows), h.current
+    st = _read_state(h, sid, name, ck, began, _claims(meta, ws, ro_id, sid) if began is not None else [], rule,
+                     counts)
+    st.n_rows, st.newest, st.versions = len(h.rows), h.current, dict(h.versions)
+    found = h.regressions_of(ck)
+    st.regression = found[-1] if found else None
     return st
 
 
 def _read_state(h: Any, sid: str, name: str, ck: str, began: Any, claims: Sequence[Any],
-                rule: dict[str, Any]) -> _Station:
+                rule: dict[str, Any], counts: Any) -> _Station:
     runs, why = h.runnable(name)
     if began is None:
         return _Station(sid, name, "waiting", runs, why)
@@ -490,17 +544,21 @@ def _read_state(h: Any, sid: str, name: str, ck: str, began: Any, claims: Sequen
         return _Station(sid, name, "moved_on" if moved else "planned", runs, why, before=before)
     decisive = [e for e in h.checks_of(row.id) if e.data.get("regressed") is not None]
     regressed = [e for e in decisive if e.data["regressed"] is True]
-    passed = [e for e in decisive if e.data["regressed"] is False and _same_check(h, slot, e, rule)]
+    same = [e for e in decisive if e.data["regressed"] is False and _same_check(h, slot, e, rule)]
+    stale = {e.id: counts(e) for e in same}  # a pass stands in only while its comparison counts now (C09)
+    passed = [e for e in same if stale[e.id] is None]
+    problem = stale[same[-1].id] if same and not passed else None
     after = h.rows[slot + 1] if slot + 1 < len(h.rows) else None
     common = {"promotion_id": row.id, "seq": slot, "before": before}
     if regressed or ck in h.regressed_checkpoints():
         ev = regressed[-1] if regressed else h.regressions_of(ck)[-1]
         return _Station(sid, name, "regressed", runs, why, check=ev, after=after, **common)
     if after is not None:
-        return _Station(sid, name, "off", runs, why, check=passed[-1] if passed else None, after=after, **common)
+        return _Station(sid, name, "off", runs, why, check=passed[-1] if passed else None, after=after,
+                        pass_problem=problem, **common)
     if passed:
         return _Station(sid, name, "passed", runs, why, check=passed[-1], **common)
-    return _Station(sid, name, "promoted", runs, why, **common)
+    return _Station(sid, name, "promoted", runs, why, pass_problem=problem, **common)
 
 
 # ---------------------------------------------------------------- running it
@@ -535,7 +593,7 @@ def _run_lock(platform: Any, ws: str, ro_id: str, shared: bool = False):
     import time
 
     folder = platform.workdir("rollouts", ws, ro_id)
-    fd = os.open(folder / "run.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(folder / "run.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
     try:
         got = False
         for _ in range(1 if shared else 20):  # a run waits out a status look (2 s at most), never another run
@@ -564,7 +622,8 @@ def _rule(ctx: _Ctx) -> dict[str, Any]:
 
 
 def _state(ctx: _Ctx, sid: str, began: Any) -> _Station:
-    return _station_state(ctx.meta, ctx.ws, ctx.rollout.id, sid, ctx.name(sid), ctx.ck, began, _rule(ctx))
+    return _station_state(ctx.meta, ctx.ws, ctx.rollout.id, sid, ctx.name(sid), ctx.ck, began, _rule(ctx),
+                          _counts(ctx.platform, ctx.standing))
 
 
 def _began(meta: Any, ro_id: str, k: int) -> Any:
@@ -615,13 +674,52 @@ def _claim(ctx: _Ctx, k: int, sid: str, slot: int) -> Any:
 def _hold(ctx: _Ctx, k: int, reasons: list[str], states: list[_Station]) -> list[str]:
     _event(ctx, None, HELD_EVENT, {"stage": k, "reasons": reasons, "by": ctx.member_id,
                                    "stations": [s.to_dict() for s in states]}, severity="warn")
+    chain = _end_ids(ctx.meta, ctx.rollout.id)
+    if chain and chain[-1].data.get("status") == "done":  # a done record whose status never landed: not done now
+        _end(ctx, {"status": "reopened", "stage": k, "by": ctx.member_id, "reasons": list(reasons), "rollback": [],
+                   "not_restored": []}, severity="warn")
     _set(ctx, expect_stage=k, expect_status="in_progress", status="halted")
     return reasons
 
 
+def _regressed_why(s: _Station, ck: str, k: int | None = None) -> str:
+    ev = s.regression if s.regression is not None else s.check
+    return f"{s.name}" + (f" (stage {k})" if k is not None else "") + f": {ck} regressed (check {ev.id})"
+
+
+def _check(ctx: _Ctx, sid: str, began: Any) -> tuple[str, list[str]]:
+    """The rollout's own regression check of its promotion on the station, under its frozen rule, then read back.
+    ``("passed" | "regressed" | "held", reasons)``: a regression recorded before an error still rolls back;
+    anything else that is not a pass read back holds."""
+    from rplat.improve.promote import CheckRefused, PromotionRefused, check_regression
+
+    s = _state(ctx, sid, began)
+    try:
+        res = check_regression(ctx.platform, station=s.name, member_id=ctx.member_id, workspace_id=ctx.ws,
+                               rule=ctx.rule, **_wired(ctx, sid))
+    except (CheckRefused, PromotionRefused) as e:
+        failed = [f"{s.name}: the regression check did not run: {r}" for r in e.reasons]
+    except Exception as e:  # noqa: BLE001 (an error is no verdict of its own: read back what was recorded)
+        failed = [f"{s.name}: the regression check failed: {type(e).__name__}: {' '.join(str(e).split())}"]
+    else:
+        failed = None
+    ctx.standing.clear()  # the verdict is read back afresh
+    s = _state(ctx, sid, began)
+    if s.state == "regressed" or s.regression is not None:
+        return "regressed", [_regressed_why(s, ctx.ck), *(failed if failed is not None else
+                                                           [f"{s.name}: {r}" for r in res.reasons])]
+    if failed is not None:
+        return "held", failed
+    if s.state != "passed" or s.runs != ctx.ck:
+        return "held", [f"{s.name}: the regression check came back {res.status} and the station reads back "
+                        f"{s.state} (runs {s.runs})" + (f", {s.pass_problem}" if s.pass_problem else "")
+                        + ", so the stage does not advance" + (f": {'; '.join(res.reasons)}" if res.reasons else "")]
+    return "passed", []
+
+
 def _run_stage(ctx: _Ctx, k: int) -> tuple[str, list[str], list[_Station]]:
     """Promote then check every station of stage ``k``. ``("advanced" | "regressed" | "held", reasons, states)``."""
-    from rplat.improve.promote import CheckRefused, PointerStale, PromotionRefused, check_regression, promote
+    from rplat.improve.promote import PointerStale, PromotionRefused, promote
 
     stage = list(ctx.rollout.stages[k])
     if _began(ctx.meta, ctx.rollout.id, k) is None:  # not begun: check it first
@@ -642,8 +740,8 @@ def _run_stage(ctx: _Ctx, k: int) -> tuple[str, list[str], list[_Station]]:
 
     for sid in stage:  # promote: what is left to switch
         s = state(sid)
-        if s.state == "regressed":
-            return "regressed", [f"{s.name}: {ctx.ck} regressed (check {s.check.id})"], [state(x) for x in stage]
+        if s.state == "regressed" or s.regression is not None:
+            return "regressed", [_regressed_why(s, ctx.ck)], [state(x) for x in stage]
         if s.state in ("moved_on", "off"):
             return "held", [moved(s)], [state(x) for x in stage]
         if s.state != "planned":
@@ -656,66 +754,98 @@ def _run_stage(ctx: _Ctx, k: int) -> tuple[str, list[str], list[_Station]]:
                     wiring=ctx.wirings[sid], allow_fakes=ctx.allow_fakes,
                     expect_rows=slot)  # exactly the claimed row: never over a switch made since
         except PromotionRefused as e:
-            return "held", [f"{s.name}: not switched to {ctx.ck}: {r}" for r in e.reasons], [state(x) for x in stage]
+            now = state(sid)
+            if now.state not in ("promoted", "passed"):
+                return "held", [f"{s.name}: not switched to {ctx.ck}: {r}" for r in e.reasons], \
+                    [state(x) for x in stage]
+            # status reads the claimed row as this rollout's promotion: say so, so the two never disagree
+            return "held", [f"{s.name}: this rollout's own promotion was refused ({'; '.join(e.reasons)}), but the row "
+                            f"it claimed (row {slot}) holds a promotion of {ctx.ck} by the claiming member, so the "
+                            f"station reads back {now.state}, running {now.runs}, as if this rollout had switched it "
+                            "(the claim and the row are two records); a person looks first, then resumes (which "
+                            "checks it as this rollout's) or aborts"], [state(x) for x in stage]
         except PointerStale as e:  # the row landed; the history is what runs. Hold: a person looks first
             return "held", [f"{s.name}: {e}"], [state(x) for x in stage]
-    for sid in stage:  # check: a recorded verdict under the rollout's rule is reused, never run again
+    for sid in stage:  # check: a recorded verdict under the rollout's rule that counts now is reused, never run again
         s = state(sid)
-        if s.state in ("passed", "regressed"):
-            if s.state == "regressed":
-                return "regressed", [f"{s.name}: {ctx.ck} regressed (check {s.check.id})"], [state(x) for x in stage]
+        if s.state == "regressed" or s.regression is not None:
+            return "regressed", [_regressed_why(s, ctx.ck)], [state(x) for x in stage]
+        if s.state == "passed":
             continue
         if s.state != "promoted":
             return "held", [f"{s.name}: not on {ctx.ck} from this rollout ({s.state}, runs {s.runs})"], \
                 [state(x) for x in stage]
-        try:
-            res = check_regression(ctx.platform, station=s.name, member_id=ctx.member_id, workspace_id=ctx.ws,
-                                   rule=ctx.rule, **_wired(ctx, sid))
-        except (CheckRefused, PromotionRefused) as e:
-            failed = [f"{s.name}: the regression check did not run: {r}" for r in e.reasons]
-        except Exception as e:  # noqa: BLE001 (an error is no verdict of its own: read back what was recorded)
-            failed = [f"{s.name}: the regression check failed: {type(e).__name__}: {' '.join(str(e).split())}"]
-        else:
-            failed = None
-        s = state(sid)
-        if failed is not None:  # a regression it recorded before failing still rolls back; anything else holds
-            if s.state == "regressed":
-                return "regressed", [f"{s.name}: {ctx.ck} regressed (check {s.check.id})", *failed], \
-                    [state(x) for x in stage]
-            return "held", failed, [state(x) for x in stage]
-        if s.state == "regressed":
-            return "regressed", [f"{s.name}: {r}" for r in res.reasons], [state(x) for x in stage]
-        if s.state != "passed":
-            return "held", [f"{s.name}: the regression check came back {res.status} and the station reads back "
-                            f"{s.state} (runs {s.runs}), so the stage does not advance"
-                            + (f": {'; '.join(res.reasons)}" if res.reasons else "")], [state(x) for x in stage]
+        outcome, why = _check(ctx, sid, began)
+        if outcome != "passed":
+            return outcome, why, [state(x) for x in stage]
+    ctx.standing.clear()
     states = [state(x) for x in stage]
     bad = [s for s in states if s.state != "passed" or s.runs != ctx.ck]
     if bad:  # the stage's own result, read back: every station passed and runs the checkpoint, or it holds
-        return "held", [f"{s.name}: {s.state}, runs {s.runs}" for s in bad], states
+        return "held", [f"{s.name}: {s.state}, runs {s.runs}" + (f", {s.pass_problem}" if s.pass_problem else "")
+                        for s in bad], states
     return "advanced", [], states
 
 
-def _off_candidate(ctx: _Ctx, upto: int) -> tuple[list[str], list[_Station]]:
-    """Every station of stages ``0..upto`` read back now: one that is not passed and running the checkpoint is
-    named (the rollout never advances or ends done past it)."""
-    states, bad = [], []
-    for k in range(upto + 1):
-        began = _began(ctx.meta, ctx.rollout.id, k)
-        for sid in ctx.rollout.stages[k]:
-            s = _state(ctx, sid, began)
-            states.append(s)
-            if s.state != "passed" or s.runs != ctx.ck:
-                bad.append(f"{s.name} (stage {k}): {s.state}, runs {s.runs or 'nothing: ' + str(s.runs_problem)}, "
-                           f"not {ctx.ck} with a passed check from this rollout")
-    return bad, states
+def _settle(ctx: _Ctx, upto: int, whole: bool) -> tuple[str, list[str], list[_Station]]:
+    """Every station of every begun stage up to ``upto`` read back, before anything new is touched and before a
+    stage counts or the rollout ends. A recorded regression of the checkpoint on any of them, whoever found it,
+    begins the rollback (``regressed``). Every station of a stage that ended advanced (each before ``upto``, and
+    ``upto`` itself when ``whole``) must be passed and running the checkpoint: one whose pass no longer counts (or
+    never did) and that still runs this rollout's promotion is checked again under the rollout's rule; anything
+    else holds, each station named. ``("ok" | "regressed" | "held", reasons, states)``."""
+    last = upto if whole else upto - 1
+
+    def read() -> list[tuple[int, _Station]]:
+        ctx.standing.clear()  # every comparison read afresh
+        out = []
+        for k in range(upto + 1):
+            began = _began(ctx.meta, ctx.rollout.id, k)
+            if began is not None:
+                out += [(k, _state(ctx, sid, began)) for sid in ctx.rollout.stages[k]]
+        return out
+
+    def regressions(found: list[tuple[int, _Station]]) -> list[str]:
+        return [_regressed_why(s, ctx.ck, k) for k, s in found if s.state == "regressed" or s.regression is not None]
+
+    found = read()
+    if bad := regressions(found):
+        return "regressed", bad, [s for _, s in found]
+    said: dict[str, list[str]] = {}
+    for k, s in found:
+        if k <= last and s.state == "promoted" and s.runs == ctx.ck:  # its pass does not count now: check again
+            outcome, why = _check(ctx, s.sid, _began(ctx.meta, ctx.rollout.id, k))
+            if outcome == "regressed":
+                found = read()
+                return "regressed", regressions(found) or why, [s for _, s in found]
+            said[s.sid] = why
+    found = read()
+    if bad := regressions(found):
+        return "regressed", bad, [s for _, s in found]
+    held = []
+    for k, s in found:
+        if k <= last and (s.state != "passed" or s.runs != ctx.ck):
+            held += [f"{s.name} (stage {k}): {s.state}, runs {s.runs or 'nothing: ' + str(s.runs_problem)}, not "
+                     f"{ctx.ck} with a passed check from this rollout that counts now"
+                     + (f" ({s.pass_problem})" if s.pass_problem else "")] + said.get(s.sid, [])
+    return ("held" if held else "ok"), held, [s for _, s in found]
 
 
-def _restored_by_check(h: Any, s: _Station, ck: str) -> bool:
-    """The newest row is A11's restore of our promotion: the rollback row right after it, replacing ``ck``."""
+def _restored_by_check(ctx: _Ctx, h: Any, s: _Station) -> bool:
+    """The newest row is A11's restore of our promotion: the rollback row right after it, replacing the checkpoint,
+    tied by its comparison to a recorded regression verdict on our promotion (``restored_by``), and no
+    ``restore_to`` of anyone else (a person's restore is their choice, never A11's)."""
+    from rplat.improve.promote import restore_intents, restored_by
+
     row = h.current
-    return row is not None and s.seq is not None and len(h.rows) == s.seq + 2 and row.action == "rollback" and \
-        row.previous_checkpoint_id == ck
+    if row is None or s.seq is None or len(h.rows) != s.seq + 2 or row.action != "rollback" or \
+            row.previous_checkpoint_id != ctx.ck:
+        return False
+    verdict, _ = restored_by(h, row)
+    if verdict is None or verdict.data.get("promotion_id") != s.promotion_id:
+        return False
+    return all((i.data.get("context") or {}).get("rollout_id") == ctx.rollout.id
+               for i in restore_intents(ctx.meta, ctx.ws, row))
 
 
 def _rollback(ctx: _Ctx) -> list[dict[str, Any]]:
@@ -747,10 +877,11 @@ def _rollback(ctx: _Ctx) -> list[dict[str, Any]]:
                 cur = h.current
                 if back is None:
                     row["result"] = "NOT restored: no checkpoint is recorded as what it ran before this rollout"
-                elif not (cur.id == s.promotion_id or _restored_by_check(h, s, ctx.ck)):
+                elif not (cur.id == s.promotion_id or _restored_by_check(ctx, h, s)):
                     row["result"] = (f"NOT restored: moved on since this rollout switched it ({cur.action} {cur.id} "
                                      f"of {cur.checkpoint_id} by {cur.approved_by}, runs "
-                                     f"{s.runs or 'nothing: ' + str(s.runs_problem)}): not this rollout's to undo")
+                                     f"{s.runs or 'nothing: ' + str(s.runs_problem)}): a person's choice, not this "
+                                     "rollout's to undo")
                 else:
                     verdict = s.check if s.state == "regressed" else None
                     why = (f"rollout {ctx.rollout.id} rolled back: {ctx.ck} comes off {s.name}, which ran {back} "
@@ -760,7 +891,8 @@ def _rollback(ctx: _Ctx) -> list[dict[str, Any]]:
                                          workspace_id=ctx.ws, replacing=cur.checkpoint_id, expect_rows=len(h.rows),
                                          reason=why, wiring=ctx.wirings[sid], allow_fakes=ctx.allow_fakes,
                                          comparison_id=verdict.data.get("comparison_id") if verdict else None,
-                                         check_event_id=verdict.id if verdict else None)
+                                         check_event_id=verdict.id if verdict else None,
+                                         context={"rollout_id": ctx.rollout.id, "stage": k})
                         row["result"], row["promotion_id"] = f"restored {back}", rec.id
                     except PointerStale as e:
                         row["result"], row["promotion_id"] = f"restored {back} (pointer stale: {e})", e.record.id
@@ -819,16 +951,28 @@ def _end_ids(meta: Any, ro_id: str) -> list[Any]:
     return out
 
 
-def _end(ctx: _Ctx, data: dict[str, Any], severity: str) -> Any:
+def _end(ctx: _Ctx, data: dict[str, Any], severity: str, pin: dict[tuple[str, str], int | None] | None = None) -> Any:
     """Write the next ``rollout_ended`` of the chain, superseding the last one (a run that finishes again after a
-    stop, never a second record saying something else under the same id)."""
+    stop, never a second record saying something else under the same id). ``pin``: written only while every record
+    named there is still at the version given (the histories a done was decided on, and the rollout); None when
+    any moved (nothing written: decide again)."""
+    from rplat.schema import Event
+    from rplat.store.integrity import StaleVersion
+
     chain = _end_ids(ctx.meta, ctx.rollout.id)
     n = len(chain)
     eid = _eid(ctx.rollout.id, END_EVENT) if n == 0 else _eid(ctx.rollout.id, END_EVENT, str(n))
     states = [_state(ctx, sid, _began(ctx.meta, ctx.rollout.id, k)) for k, g in enumerate(ctx.rollout.stages)
               for sid in g]
-    return _event(ctx, eid, END_EVENT, {**data, "supersedes": chain[-1].id if chain else None,
-                                        "stations": [s.to_dict() for s in states]}, severity=severity)
+    data = {**data, "supersedes": chain[-1].id if chain else None, "stations": [s.to_dict() for s in states]}
+    if pin is None:
+        return _event(ctx, eid, END_EVENT, data, severity=severity)
+    ev = Event(id=eid, workspace_id=ctx.ws, type=END_EVENT, severity=severity,
+               data={"rollout_id": ctx.rollout.id, **data})
+    try:
+        return ctx.meta.put_if_unmoved(ev, {**pin, (Event.record_kind(), eid): None})
+    except StaleVersion:
+        return None
 
 
 def _rollback_reasons(meta: Any, ws: str, ro: Any) -> list[str] | None:
@@ -856,10 +1000,20 @@ def _rollback_reasons(meta: Any, ws: str, ro: Any) -> list[str] | None:
     return None
 
 
+def _left_unrestored(meta: Any, ws: str, ro: Any) -> list[str]:
+    """The stations the newest end record of a rolled-back rollout names as not brought back."""
+    chain = [e for e in _end_ids(meta, ro.id) if e.workspace_id == ws]
+    if ro.status != "rolled_back" or not chain:
+        return []
+    return list(chain[-1].data.get("not_restored") or [])
+
+
 def _end_rolled_back(ctx: _Ctx, reasons: list[str], by: str) -> tuple[list[str], list[str]]:
     """Roll the rollout back and end it ``rolled_back``: the rollback-began record first (before any station is
     touched), every station brought back, every pointer reconciled, the end record, then the status. Run again
-    after a stop, it finishes the same rollback and supersedes the end record. ``(reasons, not restored)``."""
+    after a stop, or after it ended with stations not brought back, it finishes the same rollback (only stations
+    whose newest row is still this rollout's, or A11's restore of it) and supersedes the end record.
+    ``(reasons, not restored)``."""
     k = ctx.rollout.current_stage
     began = _event(ctx, _eid(ctx.rollout.id, ROLLBACK_EVENT), ROLLBACK_EVENT,
                    {"stage": k, "reasons": list(reasons), "by": by}, severity="warn")
@@ -870,17 +1024,28 @@ def _end_rolled_back(ctx: _Ctx, reasons: list[str], by: str) -> tuple[list[str],
     left = _not_restored(ctx, rows)
     _end(ctx, {"status": "rolled_back", "stage": k, "reasons": reasons, "by": by, "rollback": rows,
                "reconciled": fixed, "not_restored": left}, severity="critical" if left else "warn")
-    _set(ctx, expect_stage=k, expect_status=("in_progress", "halted"), status="rolled_back")
+    if ctx.rollout.status != "rolled_back":
+        _set(ctx, expect_stage=k, expect_status=("in_progress", "halted"), status="rolled_back")
     return reasons, left
+
+
+def _retry(ctx: _Ctx, member_id: str, **why: Any) -> tuple[list[str], list[str]]:
+    """A rolled-back rollout whose end record names stations not brought back: try those again."""
+    _event(ctx, None, RUN_EVENT, {"by": member_id, "stage": ctx.rollout.current_stage, "retry": True,
+                                  "status_before": ctx.rollout.status, **why})
+    back = _rollback_reasons(ctx.meta, ctx.ws, ctx.rollout) or ["rolled back"]
+    return _end_rolled_back(ctx, back, member_id)
 
 
 def advance(platform: Any, rollout_id: str, *, workspace_id: str, member_id: str, allow_fakes: bool = False,
             runner: Any = None) -> RolloutReport:
     """Run (or resume) a rollout until it is done, rolled back or held. A rollout whose rollback (or abort) has
-    begun is only rolled back, never advanced. Refused (``RolloutRefused``) when the member may not, the rollout is
-    not in the workspace, or another run holds it. ``runner``: a test's seeded trial runner for every regression
-    check."""
-    from rplat.schema import Event
+    begun is only rolled back, never advanced; one that ended rolled back with stations not brought back tries
+    those again. Before anything new is touched, every station staged so far is read back: a recorded regression
+    on any of them rolls the rollout back, a pass that no longer counts is checked again. Refused
+    (``RolloutRefused``) when the member may not, the rollout is not in the workspace, or another run holds it.
+    ``runner``: a test's seeded trial runner for every regression check."""
+    from rplat.schema import Event, Rollout
 
     check_member(platform.meta, workspace_id, member_id)
     _load(platform, workspace_id, rollout_id)  # a rollout of this workspace, before any lock file is made for it
@@ -889,43 +1054,65 @@ def advance(platform: Any, rollout_id: str, *, workspace_id: str, member_id: str
             raise RolloutRefused(f"rollout {rollout_id} is being run by another process on this host")
         ctx = _context(platform, workspace_id, rollout_id, member_id=member_id, allow_fakes=allow_fakes,
                        runner=runner)
-        if ctx.rollout.status not in UNFINISHED:
-            return status(platform, rollout_id, workspace_id=workspace_id, _locked=True)
-        _event(ctx, None, RUN_EVENT, {"by": member_id, "stage": ctx.rollout.current_stage,
-                                      "status_before": ctx.rollout.status})
         reasons: list[str] = []
         not_restored: list[str] = []
+        if ctx.rollout.status not in UNFINISHED:
+            if _left_unrestored(ctx.meta, workspace_id, ctx.rollout):
+                reasons, not_restored = _retry(ctx, member_id)
+            rep = status(platform, rollout_id, workspace_id=workspace_id, _locked=True)
+            rep.reasons = reasons or rep.reasons
+            rep.not_restored = not_restored if reasons else rep.not_restored
+            return rep
+        _event(ctx, None, RUN_EVENT, {"by": member_id, "stage": ctx.rollout.current_stage,
+                                      "status_before": ctx.rollout.status})
         back = _rollback_reasons(ctx.meta, workspace_id, ctx.rollout)
         if back is not None:  # a rollback has begun: finish it, never advance
             reasons, not_restored = _end_rolled_back(ctx, back, member_id)
         elif ctx.rollout.status != "in_progress":
             _set(ctx, expect_stage=ctx.rollout.current_stage, expect_status=ctx.rollout.status, status="in_progress")
+        tries = 0
         while ctx.rollout.status == "in_progress":
             k = ctx.rollout.current_stage
             ended = ctx.meta.try_get(Event, _eid(rollout_id, ENDED_STAGE_EVENT, str(k)))
+            if ended is not None and ended.data["outcome"] == "regressed":
+                reasons, not_restored = _end_rolled_back(ctx, list(ended.data.get("reasons") or []), member_id)
+                break
+            # every station staged so far, read back before anything new is touched and before the stage counts
+            outcome, why, states = _settle(ctx, k, whole=ended is not None)
+            if outcome == "regressed":
+                reasons, not_restored = _end_rolled_back(ctx, why, member_id)
+                break
+            if outcome == "held":
+                reasons = _hold(ctx, k, [f"stage {k}: not every station so far runs {ctx.ck} with a passed check "
+                                         f"that counts: {x}" for x in why], states)
+                break
             if ended is None:
                 outcome, reasons, states = _run_stage(ctx, k)
                 if outcome == "held":
                     _hold(ctx, k, reasons, states)
                     break
-                ended = _event(ctx, _eid(rollout_id, ENDED_STAGE_EVENT, str(k)), ENDED_STAGE_EVENT, {
+                _event(ctx, _eid(rollout_id, ENDED_STAGE_EVENT, str(k)), ENDED_STAGE_EVENT, {
                     "stage": k, "outcome": outcome, "reasons": reasons, "by": member_id,
                     "stations": [s.to_dict() for s in states]}, severity="warn" if outcome == "regressed" else "info")
+                continue  # read back again, this stage included, before it counts
             reasons = list(ended.data.get("reasons") or [])
-            if ended.data["outcome"] == "regressed":
-                reasons, not_restored = _end_rolled_back(ctx, reasons, member_id)
-                break
-            off, states = _off_candidate(ctx, k)  # every station so far, read back, before moving on or ending
-            if off:
-                reasons = _hold(ctx, k, [f"stage {k} advanced, but not every station so far runs {ctx.ck} with a "
-                                         f"passed check: {x}" for x in off], states)
-                break
-            if k + 1 == len(ctx.rollout.stages):
-                _end(ctx, {"status": "done", "stage": k, "by": member_id, "reasons": [], "rollback": [],
-                           "not_restored": []}, severity="info")
-                _set(ctx, expect_stage=k, expect_status="in_progress", status="done")
-            else:
+            if k + 1 < len(ctx.rollout.stages):
                 _set(ctx, expect_stage=k, expect_status="in_progress", current_stage=k + 1)
+                continue
+            # done only on what was just read back: the end record is pinned to every history it read and the
+            # rollout record, so a switch or verdict landing since makes it decide again
+            pin = {(Rollout.record_kind(), rollout_id): ctx.version}
+            for s in states:
+                pin.update(s.versions)
+            if _end(ctx, {"status": "done", "stage": k, "by": member_id, "reasons": [], "rollback": [],
+                          "not_restored": []}, severity="info", pin=pin) is None:
+                tries += 1
+                if tries >= _TRIES:
+                    reasons = _hold(ctx, k, [f"the stations' histories moved on while done was being recorded, "
+                                             f"every one of {_TRIES} tries"], states)
+                    break
+                continue
+            _set(ctx, expect_stage=k, expect_status="in_progress", status="done")
         rep = status(platform, rollout_id, workspace_id=workspace_id, _locked=True)
         rep.reasons = reasons or rep.reasons
         rep.not_restored = not_restored or rep.not_restored
@@ -936,7 +1123,8 @@ def abort(platform: Any, rollout_id: str, *, workspace_id: str, member_id: str, 
           reason: str = "") -> RolloutReport:
     """End an unfinished rollout by rolling it back: every station it switched is brought back to what it ran
     before, through ``restore_to``, and it is recorded ``rolled_back`` with who aborted it. An abort stopped part
-    way is finished by ``abort`` or ``advance`` again."""
+    way is finished by ``abort`` or ``advance`` again; one that ended with stations not brought back tries those
+    again. Refused for a rollout that is done, or rolled back with every station brought back."""
     check_member(platform.meta, workspace_id, member_id)
     _load(platform, workspace_id, rollout_id)
     with _run_lock(platform, workspace_id, rollout_id) as got:
@@ -944,13 +1132,16 @@ def abort(platform: Any, rollout_id: str, *, workspace_id: str, member_id: str, 
             raise RolloutRefused(f"rollout {rollout_id} is being run by another process on this host")
         ctx = _context(platform, workspace_id, rollout_id, member_id=member_id, allow_fakes=allow_fakes)
         if ctx.rollout.status not in UNFINISHED:
-            raise RolloutRefused(f"rollout {rollout_id} is {ctx.rollout.status}: nothing to abort")
-        _event(ctx, None, RUN_EVENT, {"by": member_id, "stage": ctx.rollout.current_stage, "abort": True,
-                                      "reason": reason, "status_before": ctx.rollout.status})
-        why = [f"aborted by {member_id}" + (f": {reason}" if reason else "")]
-        reasons, left = _end_rolled_back(ctx, why, member_id)
+            if not _left_unrestored(ctx.meta, workspace_id, ctx.rollout):
+                raise RolloutRefused(f"rollout {rollout_id} is {ctx.rollout.status}: nothing to abort")
+            reasons, left = _retry(ctx, member_id, abort=True, reason=reason)
+        else:
+            _event(ctx, None, RUN_EVENT, {"by": member_id, "stage": ctx.rollout.current_stage, "abort": True,
+                                          "reason": reason, "status_before": ctx.rollout.status})
+            why = [f"aborted by {member_id}" + (f": {reason}" if reason else "")]
+            reasons, left = _end_rolled_back(ctx, why, member_id)
         rep = status(platform, rollout_id, workspace_id=workspace_id, _locked=True)
-        rep.reasons, rep.not_restored = reasons, left or rep.not_restored
+        rep.reasons, rep.not_restored = reasons, left
         return rep
 
 
@@ -968,11 +1159,15 @@ def status(platform: Any, rollout_id: str, *, workspace_id: str, _locked: bool =
     ro, _, started = _load(platform, workspace_id, rollout_id)
     names = started.data.get("names") or {}
     rule = _plain(started.data.get("rule") or {})
-    stages = []
+    counts = _counts(platform, {})
+    stages, regressed = [], []
     for k, stage in enumerate(ro.stages):
         began = _began(meta, ro.id, k)
-        stages.append([_station_state(meta, workspace_id, ro.id, sid, names.get(sid, sid), ro.checkpoint_id,
-                                      began, rule).to_dict() | {"stage": k} for sid in stage])
+        got = [_station_state(meta, workspace_id, ro.id, sid, names.get(sid, sid), ro.checkpoint_id, began, rule,
+                              counts) for sid in stage]
+        regressed += [_regressed_why(s, ro.checkpoint_id, k) for s in got
+                      if began is not None and (s.state == "regressed" or s.regression is not None)]
+        stages.append([s.to_dict() | {"stage": k} for s in got])
     chain = _end_ids(meta, ro.id)
     found = [started, *(meta.try_get(Event, _eid(ro.id, t, str(k))) for k in range(len(ro.stages))
                         for t in (BEGAN_EVENT, ENDED_STAGE_EVENT)), meta.try_get(Event, _eid(ro.id, ROLLBACK_EVENT)),
@@ -989,6 +1184,9 @@ def status(platform: Any, rollout_id: str, *, workspace_id: str, _locked: bool =
     elif ro.status == "halted":
         held = [e for e in evs if e.type == HELD_EVENT]
         reasons = list(held[-1].data.get("reasons") or []) if held else []
+    if ro.status in UNFINISHED and back is None and regressed:  # recorded since the last run: the next one rolls back
+        reasons = [f"a regression is recorded on a station this rollout reached: {x}; resume or abort rolls the "
+                   "rollout back" for x in regressed] + reasons
     running = None
     if not _locked:
         with _run_lock(platform, workspace_id, ro.id, shared=True) as free:
