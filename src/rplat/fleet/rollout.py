@@ -779,7 +779,7 @@ def status(platform: Any, rollout_id: str, *, workspace_id: str, _locked: bool =
             running = not free
     return RolloutReport(ro.id, ro.checkpoint_id, ro.status, ro.current_stage, stages, reasons, left, running,
                          {k: started.data.get(k) for k in ("started_by", "template_id", "canary", "rule")}
-                         | {"at": started.created_at.isoformat()},
+                         | {"at": started.created_at.isoformat(), "canary_name": names.get(started.data.get("canary"))},
                          [{"id": e.id, "type": e.type, "severity": e.severity, "at": e.created_at.isoformat(),
                            **{k: e.data[k] for k in ("stage", "outcome", "status", "by", "reasons") if k in e.data}}
                           for e in evs])

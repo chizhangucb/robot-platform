@@ -235,6 +235,35 @@ def test_a_station_whose_restore_is_refused_is_named_never_skipped(fleet):
     assert end.severity == "critical" and list(end.data["not_restored"]) == rep.not_restored
 
 
+def test_a_station_the_rollback_cannot_restore_is_named(fleet, monkeypatch):
+    p, f = fleet
+    from rplat.improve.checkpoint import CheckpointRefused
+
+    sts = stations(p)
+    bad = sts[3]  # stage 3; t-01 to t-03 passed before it
+    inner = seeded(regress={bad.id})
+    real = pm.verify_for_station
+
+    def verify(platform, ck, *, station, **kw):
+        if station.name == "t-02" and ck == f.good and broken["on"]:
+            raise CheckpointRefused(["seeded: the old checkpoint no longer verifies here"])
+        return real(platform, ck, station=station, **kw)
+    broken = {"on": False}
+
+    def run(platform, plan, **kw):
+        if plan.trials[0].station_id == bad.id:
+            broken["on"] = True
+        return inner(platform, plan, **kw)
+    monkeypatch.setattr(pm, "verify_for_station", verify)
+    r, rep = go(p, f, f.good2, runner=run)
+    assert rep.status == "rolled_back" and len(rep.not_restored) == 1
+    assert rep.not_restored[0].startswith(f"t-02: runs {f.good2}; rollback: NOT restored: ")
+    assert "seeded: the old checkpoint no longer verifies here" in rep.not_restored[0]
+    assert runs(p)["t-02"] == f.good2 and runs(p)["t-01"] == f.good == runs(p)["t-03"]
+    end = events(p, r.id, ro.END_EVENT)[0]
+    assert end.severity == "critical"
+
+
 # ---------------------------------------------------------------- interrupted
 
 

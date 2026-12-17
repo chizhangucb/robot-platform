@@ -98,7 +98,7 @@ def _text(rep: Any) -> str:
                                          if rep.status == "in_progress" else "")]
     if rep.started:
         lines.append(f"  started by {rep.started.get('started_by')} at {rep.started.get('at')}, canary "
-                     f"{rep.started.get('canary')}")
+                     f"{rep.started.get('canary_name')} ({rep.started.get('canary')})")
     for k, stage in enumerate(rep.stages):
         lines.append(f"  stage {k + 1}" + (" (canary)" if k == 0 else ""))
         for s in stage:
