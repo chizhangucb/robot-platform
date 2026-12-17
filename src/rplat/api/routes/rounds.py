@@ -27,7 +27,8 @@ def _ids(data: dict[str, Any]) -> list[dict[str, str]]:
     return out
 
 
-def _summary(st: Any, r: Any, stations: dict[str, str]) -> dict[str, Any]:
+def _summary(st: Any, r: Any, stations: dict[str, str], idx: Any) -> dict[str, Any]:
+    from rplat.api.routes.comparisons import _standing
     from rplat.schema import Comparison
 
     c = st.try_get(Comparison, r.comparison_id)
@@ -38,28 +39,31 @@ def _summary(st: Any, r: Any, stations: dict[str, str]) -> dict[str, Any]:
             "comparison": None if c is None else {
                 "id": c.id, "p_baseline": c.p_baseline, "p_candidate": c.p_candidate,
                 "difference": c.p_candidate - c.p_baseline, "ci_low": c.ci_diff[0], "ci_high": c.ci_diff[1],
-                "ci_level": c.ci_level, "decision": c.decision, "exploratory": c.exploratory}}
+                "ci_level": c.ci_level, "decision": c.decision, "exploratory": c.exploratory,
+                "standing": _standing(st, idx, c)}}
 
 
 def round_list(request: Request, p: Principal) -> list[dict[str, Any]]:
+    from rplat.api.routes.comparisons import _index
     from rplat.schema import Round, Station
 
-    st = store(request, p)
+    st, idx = store(request, p), _index(request)
     stations = {s.id: s.name for s in st.find(Station)}
     rows = sorted(st.find(Round), key=lambda r: (r.created_at, r.index), reverse=True)
-    return [_summary(st, r, stations) for r in rows]
+    return [_summary(st, r, stations, idx) for r in rows]
 
 
 def round_view(request: Request, p: Principal, round_id: str) -> dict[str, Any]:
     """One round: its steps in order (done, where it stopped, or not reached) with the ids each made, and every
     number the round's report gives, each with the record it was read from."""
+    from rplat.api.routes.comparisons import _index
     from rplat.improve.round import (STEP_EVENT, STEPS, STOP_EVENT, Number, RoundReport, _numbers_from_records)
     from rplat.schema import Event, Round, Station
 
     st = store(request, p)
     r = get(st, Round, round_id, "rnd")
     stations = {s.id: s.name for s in st.find(Station)}
-    out = _summary(st, r, stations)
+    out = _summary(st, r, stations, _index(request))
     events = sorted((e for e in st.find(Event, type=STEP_EVENT, station_id=r.station_id)
                      if e.data.get("round_id") == r.id), key=lambda e: e.created_at)
     stops = [e for e in st.find(Event, type=STOP_EVENT, station_id=r.station_id) if e.data.get("round_id") == r.id]

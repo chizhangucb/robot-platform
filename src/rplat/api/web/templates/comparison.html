@@ -7,6 +7,7 @@
   <h1>Candidate against baseline {{ m.decision(c.decision, c.exploratory) }}</h1>
   {% if c.beside %}<p class="small">Set beside a round's result (simpler rung {{ c.beside.rung }}): informational, it never decides or backs a promotion.</p>{% endif %}
   <div class="mono muted">{{ c.id }}</div>
+  {% if c.standing.counts %}<p class="small">Standing: counts. {{ c.standing.reason }}</p>{% else %}<p class="small"><strong>Standing: does not count now.</strong> {{ c.standing.reason }}</p>{% endif %}
 </div>
 <div class="row-links">{{ m.lineage(c.id, "Lineage of every number") }}</div>
 </div>

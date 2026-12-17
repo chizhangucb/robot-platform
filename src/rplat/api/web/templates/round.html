@@ -16,7 +16,7 @@
   <div class="stat"><div class="k">Baseline</div><div class="v">{{ r.comparison.p_baseline | pct }}</div><div class="s">success rate</div></div>
   <div class="stat"><div class="k">Candidate</div><div class="v">{{ r.comparison.p_candidate | pct }}</div><div class="s">success rate</div></div>
   <div class="stat"><div class="k">Gain</div><div class="v">{{ r.comparison.difference | signed(2) }}</div><div class="s">{{ r.comparison.ci_level | pct }} interval [{{ r.comparison.ci_low | signed(2) }}, {{ r.comparison.ci_high | signed(2) }}]</div></div>
-  <div class="stat"><div class="k">Decision</div><div class="v" style="font-size:1rem;margin-top:8px">{{ m.decision(r.comparison.decision, r.comparison.exploratory) }}</div><div class="s"><a href="{{ prefix }}/workspaces/{{ ws.id }}/comparisons/{{ r.comparison.id }}">Open the comparison</a></div></div>
+  <div class="stat"><div class="k">Decision</div><div class="v" style="font-size:1rem;margin-top:8px">{{ m.decision(r.comparison.decision, r.comparison.exploratory) }}</div><div class="s">{% if r.comparison.standing.counts %}counts{% else %}<strong>does not count now</strong>: {{ r.comparison.standing.reason }}{% endif %}</div><div class="s"><a href="{{ prefix }}/workspaces/{{ ws.id }}/comparisons/{{ r.comparison.id }}">Open the comparison</a></div></div>
 </div>
 {% endif %}
 

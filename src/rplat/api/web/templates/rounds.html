@@ -19,7 +19,7 @@
         {% if r.comparison %}
         <td class="num">{{ r.comparison.p_baseline | pct }}</td><td class="num">{{ r.comparison.p_candidate | pct }}</td>
         <td>{{ r.comparison.difference | signed }} <span class="muted">[{{ r.comparison.ci_low | signed }}, {{ r.comparison.ci_high | signed }}]</span></td>
-        <td>{{ m.decision(r.comparison.decision, r.comparison.exploratory) }}</td>
+        <td>{{ m.decision(r.comparison.decision, r.comparison.exploratory) }}{% if not r.comparison.standing.counts %} <span class="small"><strong>does not count now</strong>: {{ r.comparison.standing.reason }}</span>{% endif %}</td>
         {% else %}<td class="num muted">-</td><td class="num muted">-</td><td class="muted">-</td><td class="muted">none yet</td>{% endif %}
         <td class="small muted">{{ r.created_at[:16] | replace("T", " ") }}</td>
       </tr>

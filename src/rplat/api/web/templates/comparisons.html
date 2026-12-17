@@ -10,7 +10,7 @@
 <div class="card">
   {% if comparisons %}
   <div class="table"><table>
-    <thead><tr><th>Comparison</th><th>Baseline</th><th>Candidate</th><th class="num">Pairs</th><th class="num">Baseline</th><th class="num">Candidate</th><th>Gain (interval)</th><th>Decision</th></tr></thead>
+    <thead><tr><th>Comparison</th><th>Baseline</th><th>Candidate</th><th class="num">Pairs</th><th class="num">Baseline</th><th class="num">Candidate</th><th>Gain (interval)</th><th>Decision</th><th>Standing</th></tr></thead>
     <tbody>{% for c in comparisons %}
       <tr>
         <td><a href="{{ prefix }}/workspaces/{{ ws.id }}/comparisons/{{ c.id }}" class="rid">{{ c.id | short }}</a></td>
@@ -19,6 +19,7 @@
         <td class="num">{{ c.p_baseline | pct }}</td><td class="num">{{ c.p_candidate | pct }}</td>
         <td>{{ c.difference | signed }} <span class="muted">[{{ c.ci_low | signed }}, {{ c.ci_high | signed }}]</span></td>
         <td>{{ m.decision(c.decision, c.exploratory) }}{% if c.beside %} <span class="muted small">beside a round's result</span>{% endif %}</td>
+        <td class="small">{% if c.standing.counts %}counts{% else %}<strong>does not count</strong>: {{ c.standing.reason }}{% endif %}</td>
       </tr>
     {% endfor %}</tbody>
   </table></div>
