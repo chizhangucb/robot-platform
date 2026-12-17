@@ -13,6 +13,7 @@ flight lock is replaced by one that refuses at once (instead of waiting for good
 for it again, so the old code fails these tests rather than hanging them.
 """
 import os
+import sys
 import signal
 import threading
 import time
@@ -266,3 +267,170 @@ def test_every_lock_on_a_stop_signals_follow_up_path_is_re_entrant(tmp_path):
         assert isinstance(stop_signals._latched._lock, rlock)
     finally:
         w.close()
+
+
+# Round 1 (Codex high): a held stop signal never waits on a device for good; the flight record's busy flag is never
+# left set by an interrupt. Each test failed on b165e01.
+
+
+class NeverReturns(FakeArm):
+    """The ``K``th write never answers: it polls its bus (giving the interpreter back) until ``CAP_S``, a bound on
+    the test only. ``capped``: the write ran to that bound, so nothing cut it short."""
+
+    FAKE = True
+    CAP_S = 10.0
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.writes = 0
+        self.entered = threading.Event()
+        self.capped = False
+
+    def act(self, action: object) -> None:
+        self.writes += 1
+        if self.writes == K:
+            self.entered.set()
+            end = time.monotonic() + self.CAP_S
+            while time.monotonic() < end:
+                time.sleep(0.001)
+            self.capped = True
+        t = self._target(action)
+        self.sent.append(t.copy())
+        self.q = t.copy()
+
+
+def _stuck_rig(tmp_path):
+    from rplat.data.session import SessionMeta
+    from rplat.schema.ids import new_id
+
+    arm = NeverReturns()
+    arm.connect()
+    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
+                       snapshot_id=new_id("snap"), snapshot_digest="0" * 64, mode="sim")
+    path = tmp_path / "s.mcap"
+    w = SessionWriter(path, meta)
+
+    def on_event(e):
+        t = e.get("type", "system0")
+        w.event({"stop_latch_set": "stop_latch"}.get(t, t), {k: v for k, v in e.items() if k not in ("type", "t_ns")})
+
+    s0 = System0(arm, SafetyLimits.from_equipment(arm.equipment(), watchdog_s=2.0, max_step=10.0), on_event=on_event)
+    return s0, arm, w, path
+
+
+def _run_stuck(s0, arm, send):
+    """Command back to back inside ``armed`` while ``send`` (on its own thread) stops the run once the stuck write is
+    on the bus. Returns the interrupt and how long it took to land after the write got stuck."""
+    q = np.asarray(arm.observe().joints, dtype=float)
+    t = threading.Thread(target=send, name="sender", daemon=True)
+    t.start()
+    got = None
+    try:
+        with stop_signals.armed(s0):
+            for _ in range(2 * K):
+                s0.command(q)
+    except KeyboardInterrupt as e:
+        got = e
+    t.join(WAIT_S)
+    return got
+
+
+def _check_stuck_stop(s0, arm, w, path, got, kind):
+    from rplat.data.session import SessionReader
+
+    assert isinstance(got, kind), f"the stop was not delivered: {got!r}"
+    assert not arm.capped, "the interrupt waited for the stuck write instead of cutting it short"
+    assert s0.latched and s0.arm_writes == K and len(arm.sent) == K - 1, "nothing written after the stuck write"
+    stops = [e for e in s0.events if e["type"] == "stop_latch_set"]
+    assert [e["write_in_flight"] for e in stops] == [{"arm_write": K}], "the stuck write is named as in flight"
+    assert not s0.armed and s0.latch._untold_since(0) == []
+    w.close()
+    r = SessionReader(path)
+    assert r.sealed, "the session is sealed"
+    (ev,) = [e for e in r.events() if e.get("type") == "stop_latch"]
+    assert ev["data"]["write_in_flight"] == {"arm_write": K}
+
+
+@pytest.mark.parametrize("signame", ["SIGINT", "SIGTERM"])
+def test_a_write_that_never_returns_is_cut_short_and_the_session_sealed(tmp_path, monkeypatch, signame):
+    """A held stop signal waits for the call it came in, but never for good: a write that never returns is cut short
+    ``CUT_SHORT_S`` after the signal (here 50 ms) and the run ends sealed. The latch is set at once. On b165e01 the
+    interrupt waited for the write, here for ``CAP_S`` (in the field: for good, the session never sealed)."""
+    monkeypatch.setattr(stop_signals, "CUT_SHORT_S", 0.05, raising=False)
+    sig = getattr(signal, signame)
+    old = signal.signal(signal.SIGTERM, stop_signals._raise_terminated)  # as ``as_interrupt``: never the default
+    try:
+        s0, arm, w, path = _stuck_rig(tmp_path)
+
+        def send():
+            assert arm.entered.wait(WAIT_S)
+            os.kill(os.getpid(), sig)
+
+        got = _run_stuck(s0, arm, send)
+    finally:
+        signal.signal(signal.SIGTERM, old)
+    _check_stuck_stop(s0, arm, w, path, got, stop_signals.Terminated if signame == "SIGTERM" else KeyboardInterrupt)
+    assert s0.latch.reason == f"operator stop: {signame}"
+
+
+def test_a_second_stop_signal_cuts_a_held_write_short_at_once(tmp_path, monkeypatch):
+    """A second stop signal while one is held lands at once, however long the bound: an operator who presses Ctrl-C
+    again is never kept waiting. On b165e01 both waited for the stuck write."""
+    monkeypatch.setattr(stop_signals, "CUT_SHORT_S", 3600.0, raising=False)
+    s0, arm, w, path = _stuck_rig(tmp_path)
+
+    def send():
+        assert arm.entered.wait(WAIT_S)
+        os.kill(os.getpid(), signal.SIGINT)
+        end = time.monotonic() + WAIT_S
+        while not stop_signals._st.came and time.monotonic() < end:  # the main thread's handler held the first
+            time.sleep(0.001)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    got = _run_stuck(s0, arm, send)
+    _check_stuck_stop(s0, arm, w, path, got, KeyboardInterrupt)
+
+
+@pytest.mark.parametrize("site", ["gate", "end"])
+def test_an_interrupt_right_after_the_flight_record_is_marked_busy_never_leaves_it_busy(site):
+    """No handler in place (a plain Ctrl-C, nothing held): an interrupt on the line right after ``_flight_busy`` is
+    set (the final gate, or the write's end) must not leave it set, nor the write open, for good. On b165e01 the
+    flag was set before its ``try`` and stayed set: every later stop of that System 0 said undetermined."""
+    arm = FakeArm()
+    arm.connect()
+    s0 = System0(arm, SafetyLimits.from_equipment(arm.equipment(), watchdog_s=2.0, max_step=10.0))
+    s0.start()
+    q = np.asarray(arm.observe().joints, dtype=float)
+    want = 1 if site == "gate" else 2
+    seen = {"busy": False, "starts": 0}
+
+    def local(f, ev, a):
+        if ev == "line":
+            busy = s0._flight_busy
+            if busy and not seen["busy"]:
+                seen["starts"] += 1
+                if seen["starts"] == want:
+                    seen["busy"] = busy
+                    raise KeyboardInterrupt
+            seen["busy"] = busy
+        return local
+
+    def tracer(frame, event, arg):
+        if frame.f_code is System0.command.__code__:
+            frame.f_trace_lines = True
+            return local
+        return None
+
+    old = sys.gettrace()
+    sys.settrace(tracer)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            s0.command(q)
+    finally:
+        sys.settrace(old)
+    assert seen["starts"] == want
+    assert s0._flight_busy is False and s0._open is None
+    s0.hold("a later stop")
+    (e,) = [e for e in s0.events if e["type"] == "stop_latch_set"]
+    assert e["write_in_flight"] is None, "a later stop reads the record: no write in flight"
+    s0.stop()

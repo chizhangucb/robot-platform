@@ -741,9 +741,14 @@ class System0:
         On the main thread with a stop handler in place the call is held (``stop_signals.held``): a stop signal
         during it latches at once, as anywhere, and its follow-ups (the listeners, which read this write's flight
         record) and its interrupt run once the call is done, never inside it, where the handler would wait on the
-        record this thread holds (CHI-1162).
+        record this thread holds (CHI-1162). The arm write and the force read are device calls
+        (``stop_signals.device_call``): one that does not answer is cut short by the interrupt
+        ``stop_signals.CUT_SHORT_S`` after the signal, or at once on a second stop signal, so a stuck bus never
+        keeps a Ctrl-C from ending the run; the write is then listed as in flight at that stop, and the listeners
+        still run only as the call unwinds.
         """
-        with stop_signals.held() if stop_signals.handler_here() else _NOT_HELD, self._lock:
+        hold = stop_signals.handler_here()
+        with stop_signals.held() if hold else _NOT_HELD, self._lock:
             now = self._clock_ns()
             self._write_gate(now)
             cmd = self._as_target(target)
@@ -787,7 +792,8 @@ class System0:
                 raise StopLatched(self.latch.reason)
             if self._force is not None:
                 try:
-                    f = float(self._force())
+                    with stop_signals.device_call() if hold else _NOT_HELD:  # a held stop may cut a stuck read short
+                        f = float(self._force())
                 except Exception as e:  # noqa: BLE001
                     self._hold(f"cannot read force: {type(e).__name__}: {e}")
                     raise StopLatched(self.latch.reason) from e
@@ -801,33 +807,36 @@ class System0:
             if stale:
                 a, clamped = _frozen(prev.copy()), []
             n = self.arm_writes + 1
-            with self._flight_lock:  # the final gate on the latch, and this write marked open, as one step
-                self._flight_busy = True
-                try:
-                    gate = self.latch.trips
-                    passed = gate == self._trips_at_start and not self.latch.is_set  # the count, then the flag
-                    if passed:
-                        self._open = (n, gate)
-                finally:
-                    self._flight_busy = False
-            if not passed:
-                self._refuse()  # a stop since the gate above: nothing goes out, nothing is named
-            try:
+            gate = -1
+            try:  # from the final gate on, however the write ends (an interrupt included) it stops being open
+                with self._flight_lock:  # the final gate on the latch, and this write marked open, as one step
+                    try:
+                        self._flight_busy = True  # inside the try: an interrupt right after it never leaves it set
+                        gate = self.latch.trips
+                        passed = gate == self._trips_at_start and not self.latch.is_set  # the count, then the flag
+                        if passed:
+                            self._open = (n, gate)
+                    finally:
+                        self._flight_busy = False
+                if not passed:
+                    self._refuse()  # a stop since the gate above: nothing goes out, nothing is named
                 self.arm_writes = n  # before the call: a write that raises part way may still have reached the arm
                 try:
-                    self.robot.act(a.copy())  # the robot's own copy: converting it in place changes nothing here
+                    with stop_signals.device_call() if hold else _NOT_HELD:  # a held stop may cut a stuck bus short
+                        self.robot.act(a.copy())  # the robot's own copy: converting it in place changes nothing here
                 except BaseException as e:
                     self._hold(f"write failed: {type(e).__name__}: {e}")
                     raise
             finally:
                 with self._flight_lock:  # a set during the write is listed before the write stops being open
-                    self._flight_busy = True
                     try:
-                        end = self.latch.trips
-                        if end != gate:
-                            self._flown.append((gate, end, n))
-                        self._open = None
+                        self._flight_busy = True
+                        if self._open is not None:  # this write passed its gate
+                            end = self.latch.trips
+                            if end != gate:
+                                self._flown.append((gate, end, n))
                     finally:
+                        self._open = None
                         self._flight_busy = False
             self._prev = a
             # Speed for the next command counts from when this write returned, never earlier: the robot took it
