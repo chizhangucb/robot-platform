@@ -97,7 +97,7 @@ from typing import Any
 import numpy as np
 
 from rplat.data.loader import TrainingView, stated_hz, training_view
-from rplat.data.index import export_row_problem, export_withdrawal_problem
+from rplat.data.index import copy_grant_problem, export_row_problem, export_withdrawal_problem
 from rplat.data import rights
 from rplat.data.revision import (
     Datasets,
@@ -249,6 +249,10 @@ def _export_decision(ds: Datasets, episode_id: str, fmt: str, read: rights.Right
                 reason = f"{who}{where}: {own} in the {store}"
         if reason is None and (loose := export_row_problem(ds.index, ds.meta, cur, fmt, read)):
             reason = f"{who or _who(ds, episode_id)}{where}: {loose}"  # a grant row with no record (R2 round 1)
+        if reason is None and all(store != "index" and e.derived_from is None for store, e in versions) and (
+                loose := copy_grant_problem(ds.meta, cur, fmt)):
+            # a captured episode the index read does not hold: its copy outside it allows only on a record (CHI-1135)
+            reason = f"{who or _who(ds, episode_id)}{where}: {loose}"
         todo += sorted({e.derived_from for _, e in versions if e.derived_from is not None})
     return {"episode_id": episode_id, "format": fmt, "allowed": reason is None, "reason": reason, "chain": chain}
 
