@@ -3,7 +3,8 @@
   rplat rollout start ck_... --template t                 every station of t's fleet; stages 1, 2, 4, ...
   rplat rollout start ck_... -t t --canary t-03 --stages 1,3,6
   rplat rollout status [ro_...]                           one rollout station by station, or every rollout
-  rplat rollout resume ro_...                             finish an interrupted or held rollout
+  rplat rollout resume ro_...                             finish an interrupted or held rollout (one rolling
+                                                          back is only rolled back)
   rplat rollout abort ro_...                              take the checkpoint back off every station it reached
 
 Who acts is never named on the command line: the signed-in member (``rplat login``), or with nobody signed in on a
@@ -91,11 +92,20 @@ def _stages(text: str | None) -> list[int] | None:
 
 
 def _text(rep: Any) -> str:
+    unfinished = rep.status in ("planned", "in_progress", "halted")
+    if rep.running is None or not unfinished:
+        note = ""
+    elif rep.running:
+        note = "  [a run holds it now]"
+    elif rep.rolling_back:  # an abort or rollback stopped part way: it is only ever finished, never advanced
+        note = (f"  [ROLLING BACK, interrupted: no run holds it; `rplat rollout abort {rep.rollout_id}` finishes "
+                "taking the checkpoint back off every station it reached]")
+    elif rep.status == "in_progress":
+        note = "  [no run holds it: interrupted, resume it]"
+    else:
+        note = ""
     lines = [f"rollout {rep.rollout_id} of {rep.checkpoint_id}: {rep.status.upper()} (stage {rep.current_stage + 1} "
-             f"of {len(rep.stages)})" + ("" if rep.running is None else
-                                         "  [a run holds it now]" if rep.running else
-                                         "  [no run holds it: interrupted, resume it]"
-                                         if rep.status == "in_progress" else "")]
+             f"of {len(rep.stages)})" + note]
     if rep.started:
         lines.append(f"  started by {rep.started.get('started_by')} at {rep.started.get('at')}, canary "
                      f"{rep.started.get('canary_name')} ({rep.started.get('canary')})")

@@ -210,8 +210,9 @@ def test_a_regression_at_a_later_stage_takes_the_checkpoint_off_every_station_it
             assert snapshot_of(p)[s.name] == before[s.name]  # stage 4 never changed
         elif s.id == bad.id:
             assert rows[-1].action == "rollback"  # restored by its own check (A11)
-        else:  # passed or not yet checked: the checkpoint it ran before, through promote
-            assert (rows[-1].action, rows[-1].checkpoint_id, rows[-2].checkpoint_id) == ("promote", f.good, f.good2)
+        else:  # passed or not yet checked: the checkpoint it ran before, as a restore of it (it is good again)
+            assert (rows[-1].action, rows[-1].checkpoint_id, rows[-1].previous_checkpoint_id,
+                    rows[-2].checkpoint_id) == ("rollback", f.good, f.good2, f.good2)
     end = events(p, r.id, ro.END_EVENT)[0]
     assert {b["station"] for b in end.data["rollback"]} == reached
     assert end.data["status"] == "rolled_back"
@@ -415,15 +416,15 @@ def test_the_rollback_never_restores_over_a_switch_made_since(fleet, monkeypatch
     """A later stage regresses; t-01 is switched by someone else between the rollback's read and its restore."""
     p, f = fleet
     sts = stations(p)
-    real = pm.promote
+    real = pm.restore_to
     slipped = []
 
-    def promote(platform, ck, *, station, **kw):
+    def restore_to(platform, ck, *, station, **kw):
         if station == "t-01" and ck == f.good and not slipped:  # the rollback's restore of t-01
-            slipped.append(real(platform, f.worse, station=station, member_id=f.alice, workspace_id=WS,
-                                wiring=kw["wiring"], allow_fakes=True))
+            slipped.append(pm.promote(platform, f.worse, station=station, member_id=f.alice, workspace_id=WS,
+                                      wiring=kw["wiring"], allow_fakes=True))
         return real(platform, ck, station=station, **kw)
-    monkeypatch.setattr(pm, "promote", promote)
+    monkeypatch.setattr(pm, "restore_to", restore_to)
     r, rep = go(p, f, f.good2, runner=seeded(regress={sts[3].id}))
     assert rep.status == "rolled_back"
     rows = history(p.meta, WS, sts[0].id).rows

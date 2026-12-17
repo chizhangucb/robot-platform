@@ -52,7 +52,9 @@ Data shape:
   (``station_default`` refuses, so does every session start without an explicit policy) until a person promotes a
   verified checkpoint. The refusal says whether a restore was refused or none is recorded (a run stopped after its
   verdict, or one still restoring), and a restored checkpoint found regressed later is ruled out, never called
-  known good.
+  known good. ``restore_to`` is the same kind of row for a caller that knows what the station ran before (a C02
+  rollout taking its checkpoint back): only over the exact row it read, never to a checkpoint with a recorded
+  regression, logged with the caller's reason.
 - **What runs.** A session started with no explicit policy runs ``start_selection``: the station's promoted
   checkpoint, opened through A10's start verification in ``run_sim_session``, never a fallback.
 - **A run stopped part way** (kill -9 between a row and its pointer or log, or between a verdict and its
@@ -516,6 +518,61 @@ def promote(platform: Any, checkpoint_id: str, *, station: str = "sim6", member_
                    comparison_id=comparison_id, wiring=wiring, allow_fakes=allow_fakes, decide=decide)
 
 
+def restore_to(platform: Any, checkpoint_id: str, *, station: str, member_id: str, workspace_id: str,
+               replacing: str, expect_rows: int, reason: str, wiring: Any = None, allow_fakes: bool = False,
+               comparison_id: str | None = None, check_event_id: str | None = None) -> Any:
+    """Take ``replacing`` off the station and bring back ``checkpoint_id``, recorded as a ``rollback`` row (a restore:
+    the replaced checkpoint is its ``previous_checkpoint_id``, the restored one counts as good) plus its
+    ``promotion_restored`` event naming ``reason``. For a caller that decided what the station ran before it (C02:
+    a rollout taking its checkpoint back). Refused (``PromotionRefused``, nothing recorded) unless the history still
+    has exactly ``expect_rows`` rows, its newest row runs ``replacing``, and ``checkpoint_id`` has no recorded
+    regression on the station and passes its start verification. ``comparison_id`` and ``check_event_id``: the
+    regression verdict the restore follows from, when there is one (``restored_by`` then names it)."""
+    from rplat.schema import is_id
+    from rplat.station.discovery import SimWiring
+
+    bad = [f"{x!r} is not a checkpoint id (ck_...)" for x in (checkpoint_id, replacing) if not is_id(x, "ck")]
+    if not is_id(member_id, "mem"):
+        bad.append(f"member {member_id!r} is not a member id (mem_...)")
+    if bad:
+        raise PromotionRefused(bad)
+    wiring = wiring or SimWiring(station=station)
+    st = _station(platform.meta, wiring.station, workspace_id)
+    reconcile(platform.meta, st, workspace_id)
+
+    def decide(h: History) -> tuple[str, str]:
+        if len(h.rows) != expect_rows or h.current is None:
+            raise PromotionRefused(f"station {st.name}'s promotion history moved on: {len(h.rows)} rows, not the "
+                                   f"{expect_rows} this restore was decided on" + (
+                                       f" (newest: {h.current.action} of {h.current.checkpoint_id})"
+                                       if h.current is not None else ""))
+        if h.current.checkpoint_id != replacing:
+            raise PromotionRefused(f"station {st.name}'s newest row is {h.current.action} {h.current.id} of "
+                                   f"{h.current.checkpoint_id}, not {replacing}: nothing of it to take back")
+        if checkpoint_id == replacing:
+            raise PromotionRefused(f"checkpoint {checkpoint_id} is what station {st.name} runs already")
+        found = h.regressions_of(checkpoint_id)
+        if found:
+            raise PromotionRefused(f"checkpoint {checkpoint_id} has a recorded regression on station {st.name} "
+                                   f"(check {found[-1].id}): it is never restored")
+        return checkpoint_id, replacing
+
+    try:
+        rec = _commit(platform, station=st, workspace_id=workspace_id, action="rollback", member_id=member_id,
+                      comparison_id=comparison_id, wiring=wiring, allow_fakes=allow_fakes, decide=decide)
+    except PointerStale as e:
+        rec, stale = e.record, e
+    else:
+        stale = None
+    _log_restore(platform.meta, workspace_id=workspace_id, station_id=st.id, data={
+        "from_checkpoint_id": replacing, "to_checkpoint_id": rec.checkpoint_id, "baseline_id": None,
+        "regressed_promotion_id": None, "restore_promotion_id": rec.id, "check_event_id": check_event_id,
+        "comparison_id": comparison_id, "reason": reason, "recovered": False})
+    if stale is not None:
+        raise stale
+    return rec
+
+
 def station_default(meta: Any, workspace_id: str, station_id: str) -> str:
     """The checkpoint the station runs by default: its newest promotion row. Refused when nothing was promoted,
     when the newest row's regression check found it regressed and no restore landed (the restore was refused), or
@@ -738,7 +795,7 @@ def _record_check(meta: Any, *, workspace_id: str, station: Any, cur: Any, basel
         "promotion_id": cur.id, "checkpoint_id": cur.checkpoint_id, "baseline_id": baseline,
         "recorded_baseline_id": recorded_baseline if recorded_baseline is not None else baseline,
         "metric": rule.metric, "max_drop": rule.max_drop, "pairs": rule.pairs, "seed": rule.seed,
-        "plan_id": plan_id, "comparison_id": c.id if c else None,
+        "episode_s": rule.episode_s, "plan_id": plan_id, "comparison_id": c.id if c else None,
         "p_baseline": c.p_baseline if c else None, "p_candidate": c.p_candidate if c else None,
         "drop": drop, "regressed": regressed, "reasons": list(reasons), "checked_by": member_id})
 
