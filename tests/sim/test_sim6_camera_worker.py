@@ -495,3 +495,32 @@ def test_a_stopped_worker_ends_when_its_parent_dies():
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+@pytest.mark.parametrize("released", ["while close waits", "after close returned"])
+def test_a_close_that_lands_while_the_thread_starts_the_worker_still_ends_it(cell, spawned, monkeypatch, released):
+    """Check then act, in a fixed order: ``close`` lands while the thread is about to start the process. Released
+    while close still waits, the thread starts it, sees the stop and ends it; released after close returned, the
+    process never starts (start and end are one lock)."""
+    real = simsens._Process.spawn
+    gate = threading.Event()
+
+    def held(self):
+        assert gate.wait(10)
+        return real(self)
+
+    monkeypatch.setattr(simsens._Process, "spawn", held)
+    w = simsens._CameraWorker(cell, "flat", (120, 160), ["overhead", "front", "wrist"], 90, time.monotonic_ns)
+    w.start()
+    assert w._began.wait(5)
+    if released == "while close waits":
+        threading.Timer(0.1, gate.set).start()
+        w.close()
+        assert len(spawned) == 1
+    else:
+        w.close()
+        assert w._thread.is_alive() and spawned == []  # still held: close ended what there was, which is nothing
+        gate.set()
+        w._thread.join(5)
+        assert spawned == []
+    assert _all_ended(spawned) == [] and _courier_threads() == []
