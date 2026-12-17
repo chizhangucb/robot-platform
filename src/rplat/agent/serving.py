@@ -1,4 +1,4 @@
-"""Serving the cell tools over stdio or HTTP so that a stop signal stops the server (ADR 0020).
+"""Serving the cell tools over stdio or HTTP so that a stop signal stops the server (ADR 0021).
 
 A run (``run_task_v1``, ``run_skill_v1``) goes on a worker thread; the main thread runs the server's event loop. A
 stop signal (Ctrl-C, SIGTERM, SIGHUP) works in three steps, each on its own thread:
