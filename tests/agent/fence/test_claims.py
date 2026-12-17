@@ -140,7 +140,7 @@ def test_a_comparison_on_other_seeds_does_not_confirm(platform, member, judge):
     rep, _, _ = start_run(platform, member, judge, runner=Elsewhere(platform, rates={K: 4}, rerun={K: (5, 25)}),
                           budget=6)
     for a in rep["arms"].values():
-        assert not a["rerun"]["accepted"] and "outside the sealed held-out set" in a["rerun"]["reason"]
+        assert not a["rerun"]["accepted"] and "not the sealed set, one pair each" in a["rerun"]["reason"]
 
 
 def test_an_unvalidated_judge_cannot_score_a_run(platform, member):

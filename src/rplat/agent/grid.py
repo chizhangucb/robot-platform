@@ -54,7 +54,8 @@ class GridArm:
                 if config_key(p) not in tried:
                     return json.dumps({"tool": "run_round_v1", "args": {
                         "config": p, "hypothesis": f"grid point {i + 1} of {len(self.planned)}"}})
-        done = [r for r in rounds if r.get("status") == "done" and r.get("selection")]
+        done = [r for r in rounds if r.get("status") == "done" and r.get("selection")
+            and r["selection"].get("rate") is not None]
         best = max(done, key=lambda r: (r["selection"]["rate"], -r["index"]), default=None)
         base = status["baseline"]["rate"]
         if best is not None and base is not None and best["selection"]["rate"] > base:

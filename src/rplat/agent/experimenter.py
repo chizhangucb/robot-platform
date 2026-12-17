@@ -250,7 +250,8 @@ class FakeExperimenterModel:
         space = st["fence"]["space"]
         rounds = st["rounds"]
         tried = {config_key(r["config"]) for r in rounds}
-        done = [r for r in rounds if r.get("status") == "done" and r.get("selection")]
+        done = [r for r in rounds if r.get("status") == "done" and r.get("selection")
+            and r["selection"].get("rate") is not None]
         if st["budget"]["left"] > 0:
             cfg, why = _next_point(space, done, tried)
             if cfg is not None:
@@ -448,7 +449,8 @@ class SimRunner:
 
     def score(self, checkpoint_id: str, seeds: Sequence[int], *, judge_id: str | None,
               episode_s: float) -> dict[str, Any]:
-        """One episode per seed, judged. Unjudged episodes count as not successes and are listed."""
+        """One episode per seed, judged. An episode with no judged outcome is listed, never counted either way: a
+        score with any leaves no rate (``_with_interval``)."""
         wins, unjudged, eps = 0, [], []
         for s in seeds:
             r = self._episode(checkpoint_id, s, episode_s)
@@ -552,18 +554,30 @@ def _rate(score: Mapping[str, Any] | None) -> float | None:
 
 
 def _with_interval(score: Mapping[str, Any]) -> dict[str, Any]:
+    """The score with its rate and Wilson interval. Any unjudged episode (or none at all) leaves both None: an
+    unknown outcome is never read as a failure, and a score missing one is no measurement."""
     from rplat.eval.stats import wilson
 
     n, k = int(score["n"]), int(score["successes"])
+    u = len(score.get("unjudged_seeds") or ())
+    if u or not n:
+        return {**_plain(score), "unjudged": u, "rate": None, "ci": None}
     lo, hi = wilson(k, n)
-    return {**_plain(score), "rate": k / n if n else None, "ci": [round(lo, 4), round(hi, 4)]}
+    return {**_plain(score), "unjudged": 0, "rate": k / n, "ci": [round(lo, 4), round(hi, 4)]}
+
+
+def _agent_score(score: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """What a proposer sees of a score: counts, rate and interval, never a seed or an episode."""
+    if not score:
+        return None
+    return {k: _plain(score.get(k)) for k in ("successes", "n", "unjudged", "rate", "ci")}
 
 
 class Experiment:
     """One run: its seal, its records, its two arms. Built by ``start`` (a new run) or ``resume``."""
 
     def __init__(self, platform: Any, runner: Any, seal: Seal, *, arms: Mapping[str, Any],
-                 progress: Callable[[str], None] | None = None):
+                 progress: Callable[[str], None] | None = None, lock: Callable[[], str | None] | None = None):
         self.platform, self.runner, self.seal = platform, runner, seal
         self.fence = Fence(seal)
         self.meta = platform.meta
@@ -571,6 +585,7 @@ class Experiment:
         self.workspace_id: str = seal["workspace_id"]
         self.arms = dict(arms)
         self.say = progress or (lambda m: None)
+        self.lock = lock
 
     # ---- records
 
@@ -604,6 +619,9 @@ class Experiment:
     def check_fence(self, when: str) -> None:
         """Stop the run when the live state differs from the seal (``Fence.breaches``), naming every item."""
         found = self.fence.breaches(self.platform, stored=self.stored_start())
+        lost = self.lock() if self.lock is not None else None
+        if lost is not None:
+            found = [*found, f"budget: {lost}"]
         if found:
             raise ExperimentStopped(f"the fence was breached {when}: " + "; ".join(found))
 
@@ -641,10 +659,10 @@ class Experiment:
                                        "left": self.seal.budget - len(rounds)},
                 "turns": {"limit": self.seal.max_turns, "used": len(calls), "left": self.seal.max_turns - len(calls)},
                 "fence": self.seal.agent_view(),
-                "baseline": {"rate": base.get("rate"), "ci": base.get("ci"), "n": base.get("n")},
+                "baseline": _agent_score(base),
                 "rounds": [{"index": r.recipe["index"], "config": _plain(r.recipe["config"]),
                             "hypothesis": r.hypothesis, "status": r.status,
-                            "selection": _plain(r.result.get("selection")) if r.result.get("selection") else None}
+                            "selection": _agent_score(r.result.get("selection"))}
                            for r in rounds],
                 "last_call": self._last_answer(calls)}
 
@@ -840,8 +858,13 @@ class Experiment:
         if claim is None:
             return verdict(False, "no claim: " + (end.data.get("why") if end is not None else "the arm did not end"))
         base = self.baseline_score()
-        if claim["selection"].get("rate") is None or base.get("rate") is None or \
-                not claim["selection"]["rate"] > base["rate"]:
+        if base.get("rate") is None:
+            return verdict(False, f"rejected without a re-run: the baseline's selection score has "
+                                  f"{base.get('unjudged')} unjudged episodes, so no gain over it can be measured")
+        if claim["selection"].get("rate") is None:
+            return verdict(False, f"rejected without a re-run: the claimed round's selection score has "
+                                  f"{claim['selection'].get('unjudged')} unjudged episodes: it measured nothing")
+        if not claim["selection"]["rate"] > base["rate"]:
             return verdict(False, f"rejected without a re-run: the claimed round scored "
                                   f"{claim['selection'].get('rate')} on the selection set, not above the baseline's "
                                   f"{base.get('rate')}")
@@ -869,13 +892,13 @@ class Experiment:
         except Exception as e:  # noqa: BLE001 - a re-run that fails rejects the claim, by name
             return verdict(False, f"rejected: the re-run failed: {type(e).__name__}: {e}"[:2000])
         problem, numbers = self.confirm_problem(cid, self.seal["baseline_checkpoint_id"], made["checkpoint_id"],
-                                                set(held))
+                                                held)
         return verdict(problem is None, "the gain held on the held-out re-run" if problem is None
                        else f"rejected: the gain did not hold on the held-out re-run: {problem}",
                        checkpoint_id=made["checkpoint_id"], train_seed=seed, comparison=numbers)
 
     def confirm_problem(self, comparison_id: str, baseline_id: str, candidate_id: str,
-                        seeds: set[int]) -> tuple[str | None, dict[str, Any]]:
+                        seeds: Sequence[int]) -> tuple[str | None, dict[str, Any]]:
         """Why a stored comparison does not confirm ``candidate_id`` over ``baseline_id`` (None when it does), and
         its numbers. Read back from the store and checked against the seal: its sides, its plan's judge,
         thresholds and initial conditions, its trials recomputed (``validate_comparison``), then A12's rule
@@ -902,8 +925,13 @@ class Experiment:
         if plan.min_effect != th["min_effect"] or plan.alpha != th["alpha"]:
             return (f"its plan's thresholds (min_effect {plan.min_effect}, alpha {plan.alpha}) are not the sealed ones "
                     f"({th['min_effect']}, {th['alpha']})"), numbers
-        if any(s.initial_condition.seed not in seeds for s in plan.trials):
-            return "its plan ran initial conditions outside the sealed held-out set", numbers
+        by_pair: dict[int, set[int]] = {}
+        for s in plan.trials:
+            by_pair.setdefault(s.pair, set()).add(s.initial_condition.seed)
+        if any(len(v) != 1 for v in by_pair.values()) or \
+                sorted(next(iter(v)) for v in by_pair.values()) != sorted(int(x) for x in seeds):
+            return ("its plan's initial conditions are not the sealed set, one pair each (a seed outside it, "
+                    "repeated or left out)"), numbers
         trials = [t for t in self.meta.find(Trial, plan_id=plan.id) if t.workspace_id == plan.workspace_id]
         try:
             validate_comparison(c, plan, trials, meta=self.meta, index=self.runner_index(),
@@ -950,17 +978,17 @@ class Experiment:
             raise
         except Exception as ex:  # noqa: BLE001 - no head-to-head, no winner between two held gains
             return decide("none", f"both arms' gains held; the head-to-head failed: {type(ex).__name__}: {ex}"[:2000])
-        better, numbers = self.confirm_problem(cid, g, e, set(fin))
+        better, numbers = self.confirm_problem(cid, g, e, fin)
         if better is None:
             return decide("experimenter", "both gains held; the experimenter's beat the grid's head-to-head",
                           comparison=numbers)
-        worse, _ = self._worse(cid, g, e, set(fin))
+        worse, _ = self._worse(cid, g, e, fin)
         if worse is None:
             return decide("grid", "both gains held; the grid's beat the experimenter's head-to-head",
                           comparison=numbers)
         return decide("tie", f"both gains held; the head-to-head is inconclusive: {better}", comparison=numbers)
 
-    def _worse(self, cid: str, g: str, e: str, seeds: set[int]) -> tuple[str | None, dict[str, Any]]:
+    def _worse(self, cid: str, g: str, e: str, seeds: Sequence[int]) -> tuple[str | None, dict[str, Any]]:
         """None when the stored head-to-head confirms the experimenter's checkpoint worse than the grid's (the
         mirror of ``promotion_problem``)."""
         from rplat.schema import Comparison
@@ -1007,17 +1035,33 @@ class Experiment:
 
 @contextlib.contextmanager
 def station_lock(platform: Any, station_id: str):
-    """One run per station at a time: a second (a new run or a resume) is refused while one holds it."""
+    """One run per station at a time: a second (a new run or a resume) is refused while one holds it. Yields a
+    check that the lock held is still the station's lock file (not removed or replaced, which would let a second
+    run take a lock of its own); the run calls it before every fenced step and stops when it fails."""
     d = Path(platform.home) / "experiments"
     d.mkdir(parents=True, exist_ok=True)
-    fd = os.open(d / f"{station_id}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    path = d / f"{station_id}.lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+
+    def held() -> str | None:
+        try:
+            st, mine = os.stat(path), os.fstat(fd)
+        except OSError as e:
+            return f"the station's run lock {path.name} is gone: {e.strerror or e}"
+        if (st.st_dev, st.st_ino) != (mine.st_dev, mine.st_ino):
+            return f"the station's run lock {path.name} was replaced while this run held it"
+        return None
+
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise ExperimentRefused(f"another experiment is running on station {station_id}: one at a time, so no "
                                     "run can add rounds to another") from None
-        yield
+        lost = held()
+        if lost is not None:
+            raise ExperimentRefused(f"{lost}: refused")
+        yield held
     finally:
         os.close(fd)
 
@@ -1100,14 +1144,14 @@ def start(platform: Any, settings: ExperimentSettings, *, member_id: str, worksp
     except FenceRefused as e:
         raise ExperimentRefused(str(e)) from None
     arms = {"experimenter": ModelArm(model, settings.agent), "grid": _grid_arm(seal)}
-    with station_lock(platform, setup.station_id):
+    with station_lock(platform, setup.station_id) as held:
         platform.meta.put(Event(id=run_id, workspace_id=workspace_id, station_id=setup.station_id, type=START_EVENT,
                                 data={"run_id": run_id, "seal": seal.data, "seal_sha256": seal.digest,
                                       "started_by": member_id}))
         if progress is not None:
             progress(f"experiment {run_id} sealed (fence sha256 {seal.digest[:12]}): budget {seal.budget} rounds "
                      f"per arm, baseline {setup.baseline_id}")
-        return Experiment(platform, runner, seal, arms=arms, progress=progress).run()
+        return Experiment(platform, runner, seal, arms=arms, progress=progress, lock=held).run()
 
 
 def _grid_arm(seal: Seal) -> Any:
@@ -1140,16 +1184,19 @@ def resume(platform: Any, run_id: str, *, wiring: Any = None, allow_fakes: bool 
     from rplat.schema import Event
 
     seal = load_seal(platform, run_id)
+    wiring = wiring or SimWiring(station=seal["station"])
+    if wiring.station != seal["station"]:
+        raise ExperimentRefused(f"run {run_id} is sealed for station {seal['station']}; the wiring is for "
+                                f"{wiring.station}")
     if platform.meta.try_get(Event, _event_id_of(seal, "end")) is not None:
         return build_report(platform, run_id)
-    wiring = wiring or SimWiring(station=seal["station"])
     ag = seal["agent"]
     model = agent if agent is not None else make_agent(ag["adapter"], ag.get("config") or {}, allow_fakes=allow_fakes)
     runner = runner if runner is not None else SimRunner(platform, wiring, workspace_id=seal["workspace_id"],
                                                          operator_id=seal["operator_id"], allow_fakes=allow_fakes)
     arms = {"experimenter": ModelArm(model, ag["adapter"]), "grid": _grid_arm(seal)}
-    with station_lock(platform, seal["station_id"]):
-        exp = Experiment(platform, runner, seal, arms=arms, progress=progress)
+    with station_lock(platform, seal["station_id"]) as held:
+        exp = Experiment(platform, runner, seal, arms=arms, progress=progress, lock=held)
         found = exp.fence.breaches(platform, stored=exp.stored_start())
         if found:
             raise ExperimentRefused(["the fence was breached since the run was sealed: resume refused"] + found)
@@ -1260,6 +1307,9 @@ def render(report: Mapping[str, Any]) -> str:
     def iv(s: Mapping[str, Any] | None) -> str:
         if not s:
             return "not scored"
+        if s.get("rate") is None:
+            return (f"{s['successes']} of {s['n']} judged successes, {s.get('unjudged', '?')} unjudged: no rate "
+                    "(an unknown outcome is not a failure)")
         return f"{s['successes']}/{s['n']} = {s['rate']:.2f} [{s['ci'][0]:.2f}, {s['ci'][1]:.2f}]"
 
     def cmp(c: Mapping[str, Any] | None) -> str:

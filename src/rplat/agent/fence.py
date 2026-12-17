@@ -76,7 +76,9 @@ VOCAB: dict[str, tuple[str, ...]] = {
 FENCED_CODE = ("rplat.safety", "rplat.station.startpose", "rplat.station.limits", "rplat.station.health",
                "rplat.improve.promote", "rplat.improve.checkpoint", "rplat.eval.compare", "rplat.eval.plan",
                "rplat.eval.stats", "rplat.eval.sequential", "rplat.eval.judge_validation", "rplat.eval.provenance",
-               "rplat.agent.fence", "rplat.agent.experimenter", "rplat.agent.grid")
+               "rplat.agent.fence", "rplat.agent.experimenter", "rplat.agent.grid",
+               # what scores an episode and decides a claim: the judges' code, the episode loop, A12's rule
+               "rplat.adapters.judge", "rplat.station.loop", "rplat.improve.round")
 SEAL_VERSION = 1
 MAX_TEXT = 500  # characters of a hypothesis or a reason
 #: the knobs a round may set: A10's bc training settings, the training seed left out (the operation layer sets it,
