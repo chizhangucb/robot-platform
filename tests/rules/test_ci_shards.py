@@ -180,7 +180,7 @@ def test_workflow_matrix_covers_every_shard_once():
     matrix = jobs["test"]["strategy"]["matrix"]["include"]
     seen = []
     for entry in matrix:
-        m = re.fullmatch(r'-m (timing|"not timing") --shard ([0-9]+)/([0-9]+)( -n auto)?', entry["args"])
+        m = re.fullmatch(r'-m (timing|"not timing") --shard ([0-9]+)/([0-9]+)( -n auto --dist worksteal)?', entry["args"])
         assert m, entry
         timing = m.group(1) == "timing"
         assert timing == (m.group(4) is None), f"timing shards run serially, the rest with xdist: {entry}"
@@ -315,7 +315,10 @@ def test_the_rest_runs_in_three_shards():
     matrix = _workflow()["jobs"]["test"]["strategy"]["matrix"]["include"]
     rest = [e for e in matrix if e["args"].startswith('-m "not timing" ')]
     assert [e["shard"] for e in rest] == ["rest-1", "rest-2", "rest-3"]
-    assert all(e["args"] == f'-m "not timing" --shard {e["shard"][-1]}/3 -n auto' for e in rest)
+    # worksteal (CHI-1157 follow-up): a worker that runs out takes tests queued on a busy one. With the default
+    # load mode each worker got a fixed block up front, so the C04 round tests ran one after another on one worker
+    # and rest-1 reached its 25 min cap at 97% on main (66d3cd8).
+    assert all(e["args"] == f'-m "not timing" --shard {e["shard"][-1]}/3 -n auto --dist worksteal' for e in rest)
 
 
 def test_the_real_rest_split_is_balanced_by_module():
