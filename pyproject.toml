@@ -35,6 +35,12 @@ clickhouse = ["clickhouse-connect>=0.8"]
 lerobot = [
     "lerobot[dataset,diffusion,smolvla]>=0.7.1",
 ]
+opcua = [
+    "asyncua>=1.1.5",
+]
+modbus = [
+    "pymodbus>=3.16.3",
+]
 
 [project.scripts]
 rplat = "rplat.cli:main"
@@ -45,6 +51,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "asyncua>=1.1.5",
     "jsonschema>=4.0",
     "moto>=5.2.7",
     "pytest>=9.2.0",
