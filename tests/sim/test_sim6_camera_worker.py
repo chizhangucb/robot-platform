@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 
 import numpy as np
@@ -183,13 +184,14 @@ def test_close_ends_the_worker_even_mid_frame_and_twice_is_fine(cell, worker_sen
 
 def test_a_worker_that_cannot_draw_the_cell_fails_open_and_leaves_no_process(cell, monkeypatch):
     seen = []
-    real = simsens._CameraWorker.__init__
+    real = simsens._Process.spawn
 
-    def spy(self, *a, **kw):
-        real(self, *a, **kw)
-        seen.append(self._proc.pid)
+    def spy(self):
+        started = real(self)
+        seen.append(self.proc.pid)
+        return started
 
-    monkeypatch.setattr(simsens._CameraWorker, "__init__", spy)
+    monkeypatch.setattr(simsens._Process, "spawn", spy)
     s = slots.create("sensors", "sim", robot=cell, renderer="fake", worker=True)  # the fake reads observe(): refused
     with pytest.raises(RuntimeError, match="no frame"):
         s.open()
@@ -199,11 +201,12 @@ def test_a_worker_that_cannot_draw_the_cell_fails_open_and_leaves_no_process(cel
 
 
 def test_the_worker_is_out_of_reach_of_the_terminals_stop_signals(worker_sensors):
-    """A Ctrl-C at the terminal goes to the whole foreground process group: the worker is in a session of its own,
-    so only its parent ends it."""
+    """A Ctrl-C at the terminal goes to the whole foreground process group: the worker is in a group of its own, so
+    only its parent ends it. It stays in its parent's session, so its group is orphaned when its parent dies (the
+    kernel then wakes a stopped worker: see the stopped-parent-death test)."""
     pid = _pid(worker_sensors)
-    assert os.getsid(pid) == pid != os.getsid(0)
-    assert os.getpgid(pid) != os.getpgid(0)
+    assert os.getpgid(pid) == pid != os.getpgid(0)
+    assert os.getsid(pid) == os.getsid(0)
 
 
 def test_the_worker_ends_when_its_parent_dies(tmp_path):
@@ -287,3 +290,208 @@ def test_the_worker_ends_itself_once_its_parent_is_gone_even_with_its_pipe_open(
             proc.kill()
         for fd in (c_in, p_out, p_in, c_out):
             os.close(fd)
+
+
+# ---------------------------------------------------------------- round 1: no worker outlives its owner, ever
+
+class _Spawned(subprocess.Popen):
+    """Every camera worker process started while it is in place (``subprocess.Popen`` is replaced by it)."""
+
+    seen: list[subprocess.Popen] = []
+
+    def __init__(self, args, *a, **kw):
+        super().__init__(args, *a, **kw)
+        if "rplat.adapters.sensors._sim_worker" in list(args):
+            _Spawned.seen.append(self)
+
+
+@pytest.fixture
+def spawned(monkeypatch):
+    _Spawned.seen = []
+    monkeypatch.setattr(subprocess, "Popen", _Spawned)
+    yield _Spawned.seen
+    for p in _Spawned.seen:
+        if p.poll() is None:
+            p.kill()
+            p.wait(5)
+
+
+def _all_ended(procs, seconds: float = 3.0) -> list[int]:
+    """The pids among ``procs`` still running after ``seconds`` (a stopped one counts as running)."""
+    left = []
+    for p in procs:
+        try:
+            p.wait(seconds)
+        except subprocess.TimeoutExpired:
+            left.append(p.pid)
+    return left
+
+
+def _courier_threads(seconds: float = 3.0) -> list[str]:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        alive = [t.name for t in threading.enumerate() if t.name == "sim-cameras"]
+        if not alive:
+            return []
+        time.sleep(0.02)
+    return alive
+
+
+def _interrupt_at_line(k: int, files: set[str]):
+    """A trace function that raises ``KeyboardInterrupt`` at the ``k``-th line run on this thread in ``files``, as a
+    Ctrl-C landing there would; and a counter of the lines seen. A line counts at its first run in a frame only: a
+    ``with`` line runs again as its block exits, past where an exception still exits the block (a signal's handler
+    never runs there, so an interrupt there is not a Ctrl-C's)."""
+    seen = [0]
+    lines: set[tuple[int, int]] = set()
+
+    def local(frame, event, arg):
+        if event == "line" and (id(frame), frame.f_lineno) not in lines:
+            lines.add((id(frame), frame.f_lineno))
+            seen[0] += 1
+            if seen[0] == k:
+                raise KeyboardInterrupt(f"injected at line {k} ({frame.f_code.co_name}:{frame.f_lineno})")
+        return local
+
+    def call(frame, event, arg):
+        return local if frame.f_code.co_filename in files else None
+
+    return call, seen
+
+
+def test_a_ctrl_c_at_any_line_of_open_leaves_no_worker_running(cell, spawned):
+    """Round 1 (Codex): a Ctrl-C right after the worker started, before the sensors held it, left it running past
+    close and collection. Here the interrupt lands at every line of ``open`` in turn, the worker's start included,
+    until one ``open`` runs to its end: after each, ``close`` and no worker process or thread is left."""
+    import gc
+    import weakref
+
+    files = {simsens.__file__, weakref.__file__}
+    k = 0
+    while True:
+        k += 1
+        assert k < 400, "open never ran to its end"
+        s = slots.create("sensors", "sim", robot=cell, worker=True)
+        tracer, seen = _interrupt_at_line(k, files)
+        before = sys.gettrace()
+        sys.settrace(tracer)
+        try:
+            s.open()
+            interrupted = False
+        except KeyboardInterrupt:
+            interrupted = True
+        finally:
+            sys.settrace(before)
+        if interrupted:
+            with pytest.raises(RuntimeError, match="not open"):
+                s.read()
+        s.close()
+        del s
+        gc.collect()
+        assert _all_ended(spawned) == [], f"a worker outlived an interrupt at line {k}"
+        assert _courier_threads() == [], f"a courier thread outlived an interrupt at line {k}"
+        if not interrupted:
+            break
+    assert k > 10 and len(spawned) >= 2  # the interrupts landed before and after the worker started
+
+
+@pytest.mark.parametrize("where", ["after the thread started", "inside Thread.start"])
+def test_a_real_ctrl_c_as_the_worker_starts_leaves_no_worker(cell, spawned, monkeypatch, where):
+    """The Codex repro: a real SIGINT to this process the moment the worker's thread starts (and one landing inside
+    ``Thread.start``, once the thread runs but before ``start`` returns). ``open`` raises it; no worker is left."""
+    import gc
+    import threading as th
+
+    old = signal.signal(signal.SIGINT, signal.default_int_handler)
+    if where == "after the thread started":
+        real = th.Thread.start
+
+        def start(self):
+            real(self)
+            if self.name == "sim-cameras":
+                os.kill(os.getpid(), signal.SIGINT)
+
+        monkeypatch.setattr(th.Thread, "start", start)
+    else:
+        real_new = getattr(th, "_start_new_thread", None)
+        if real_new is None:
+            pytest.skip("this Python starts threads another way")
+
+        def start_new(*a):
+            got = real_new(*a)
+            if any(t.name == "sim-cameras" for t in th._limbo.values()):
+                raise KeyboardInterrupt("injected inside Thread.start")
+            return got
+
+        monkeypatch.setattr(th, "_start_new_thread", start_new)
+    try:
+        s = slots.create("sensors", "sim", robot=cell, worker=True)
+        with pytest.raises(KeyboardInterrupt):
+            s.open()
+            time.sleep(1.0)  # the signal's handler runs at the next bytecode; this only bounds a miss
+    finally:
+        signal.signal(signal.SIGINT, old)
+    s.close()
+    del s
+    gc.collect()
+    assert len(spawned) <= 1
+    assert _all_ended(spawned) == []
+    assert _courier_threads() == []
+
+
+def test_a_thread_or_a_process_that_cannot_start_fails_open_and_leaves_nothing(cell, spawned, monkeypatch):
+    import threading as th
+
+    def no_thread(self):
+        raise RuntimeError("can't start new thread")
+
+    s = slots.create("sensors", "sim", robot=cell, worker=True)
+    with monkeypatch.context() as m:
+        m.setattr(th.Thread, "start", no_thread)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            s.open()
+    assert spawned == [] and _courier_threads() == []
+
+    def no_process(self, *a, **kw):
+        raise OSError(24, "Too many open files")
+
+    fds = len(os.listdir("/dev/fd"))
+    monkeypatch.setattr(_Spawned, "__init__", no_process)
+    s = slots.create("sensors", "sim", robot=cell, worker=True)
+    with pytest.raises(RuntimeError, match="Too many open files"):
+        s.open()
+    assert _courier_threads() == []
+    assert len(os.listdir("/dev/fd")) <= fds  # its four pipe ends closed
+
+
+def test_a_stopped_worker_ends_when_its_parent_dies():
+    """Round 1 (live lane): a worker stopped (SIGSTOP) when its parent was killed never ran its parent watch again.
+    Its group is orphaned when the parent dies, and the kernel wakes a stopped one (SIGHUP, ignored, then SIGCONT);
+    on Linux the kernel kills it outright. The parent here is a session leader, so no reaper shares its session."""
+    script = textwrap.dedent("""
+        import time
+        from rplat import slots
+        s = slots.create("sensors", "sim", worker=True)
+        s.open()
+        print(s._worker._proc.pid, flush=True)
+        time.sleep(60)
+    """)
+    parent = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True,
+                              start_new_session=True)
+    pid = None
+    try:
+        pid = int(parent.stdout.readline())
+        os.kill(pid, signal.SIGSTOP)
+        time.sleep(0.1)
+        assert _alive_any(pid)
+        parent.kill()
+        parent.wait(5)
+        assert _gone_any(pid, 3.0), "a stopped worker outlived its parent"
+    finally:
+        parent.kill()
+        parent.wait(5)
+        if pid is not None:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass

@@ -19,8 +19,8 @@ collection is one: the control loop freezes the heap for each episode, so one in
 started inside a scope inherit the blocked signals, and the threads rplat starts block them on themselves
 (``off_this_thread``), so the kernel hands a signal straight to the stop thread. A process started inside a scope
 inherits the blocked signals too. The one process on the station path, sim6's camera worker
-(``rplat.adapters.sensors.sim``), starts in a session of its own with its signal mask cleared and the terminal's stop
-signals ignored: its parent ends it, and nothing it does is on the stop path.
+(``rplat.adapters.sensors.sim``), starts in a process group of its own with its signal mask cleared and the stop and
+terminal signals ignored: its parent ends it, and nothing it does is on the stop path.
 
 Two scopes put the handler in place, both on the main thread only (elsewhere both change nothing). Code off the
 main thread cannot put it in place: it asks ``stop_path()`` whether a main thread scope has, with the stop thread

@@ -40,13 +40,15 @@ def _stations():
 def workers(monkeypatch):
     """Every camera worker process started in the test, by pid."""
     pids = []
-    real = simsens._CameraWorker.__init__
+    real = simsens._Process.spawn
 
-    def spy(self, *a, **kw):
-        real(self, *a, **kw)
-        pids.append(self._proc)
+    def spy(self):
+        started = real(self)
+        if started:
+            pids.append(self.proc)
+        return started
 
-    monkeypatch.setattr(simsens._CameraWorker, "__init__", spy)
+    monkeypatch.setattr(simsens._Process, "spawn", spy)
     yield pids
     for p in pids:
         if p.poll() is None:
@@ -262,3 +264,34 @@ def test_a_stop_during_the_end_of_episode_frame_wait_ends_that_wait_at_once():
     assert L.ControlLoop._fresh_frame(stub) is False
     assert time.monotonic() - t < 0.05 + 5 * L.FRESH_FRAME_STEP_S + 0.05 < L.FRESH_FRAME_WAIT_S
     assert asked and max(asked) <= L.FRESH_FRAME_STEP_S
+
+
+@pytest.mark.parametrize("command", ["collect", "run"])
+def test_a_camera_that_fails_mid_run_is_one_named_line_at_the_command_not_a_traceback(tmp_path, monkeypatch, command):
+    """Round 1: a camera worker that died printed a full traceback through ``rplat collect``. Now the loop names a
+    failed sensor read (``SensorsFailed``) and the command says it in one line, with the session's state."""
+    from typer.testing import CliRunner
+
+    from rplat.cli import build_app
+
+    monkeypatch.setenv("RPLAT_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("RPLAT_ALLOW_FAKES", "1")
+    n = [0]
+    real = simsens.SimSensors.read
+
+    def read(self):
+        n[0] += 1
+        if n[0] > 30:
+            raise RuntimeError("sim cameras: the camera worker exited with status -9")
+        return real(self)
+
+    monkeypatch.setattr(simsens.SimSensors, "read", read)
+    args = (["collect", "--station", "sim6", "--teleop", "scripted_expert"] if command == "collect"
+            else ["run", "--station", "sim6", "--policy", "scripted"])
+    r = CliRunner().invoke(build_app(), [*args, "-n", "1", "--episode-s", "2", "--sim-time"])
+    assert r.exit_code == 1, r.output
+    assert not isinstance(r.exception, RuntimeError), r.exception
+    assert "Traceback" not in r.output
+    line = next(x for x in r.output.splitlines() if "sensors failed" in x)
+    assert line == "stopped, the station's sensors failed: sim cameras: the camera worker exited with status -9"
+    assert "sealed" in r.output

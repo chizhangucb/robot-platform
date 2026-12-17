@@ -390,6 +390,12 @@ def _percentiles(xs: list[int]) -> dict[str, float]:
 # ---------------------------------------------------------------- the loop
 
 
+class SensorsFailed(RuntimeError):
+    """A sensor read failed in an episode (a camera gone; the sim camera worker dead or hung, CHI-1155), by the
+    sensors' own message. The episode ends as any failure in it does (System 0 stops it, the session is sealed), and
+    a command says so in one line, never a traceback."""
+
+
 class RecordingFailed(RuntimeError):
     """A write to the session file failed. The episode ends (held, like any fault) and nothing more is written."""
 
@@ -701,7 +707,10 @@ class ControlLoop:
         self._q_t = t
         images: dict[str, Sample] = {}
         if self.sensors is not None and self.cameras:
-            got = self.sensors.read()
+            try:
+                got = self.sensors.read()
+            except Exception as e:  # noqa: BLE001 (named for the command; the message is the sensors')
+                raise SensorsFailed(str(e) or type(e).__name__) from e
             from rplat.data.session import camera_topic
             for role, (key, _) in self.cameras.items():
                 s = got[key]

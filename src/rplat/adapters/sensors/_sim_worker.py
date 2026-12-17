@@ -1,9 +1,11 @@
 """The sim camera worker process: draws and JPEG encodes a sim6 cell's cameras off the control loop's thread.
 
 Run by ``SimSensors`` (``worker=True``) as ``python -m rplat.adapters.sensors._sim_worker <in fd> <out fd> <parent
-pid>``, in a session of its own, so a Ctrl-C at the terminal or a closed terminal never reaches it: its parent ends it,
-and it ends itself within ``PARENT_CHECK_S`` of its parent's death, even in the middle of a drawing. Its two
-pipes carry pickled messages (``multiprocessing.connection``):
+pid>``, in a process group of its own in its parent's session, with every stop and terminal signal ignored, so a
+Ctrl-C at the terminal or a closed terminal never ends it: its parent ends it, and it ends itself within
+``PARENT_CHECK_S`` of its parent's death, even in the middle of a drawing, and even if it was stopped then (its
+orphaned group gets SIGCONT from the kernel; on Linux the kernel kills it, ``PR_SET_PDEATHSIG``). Its two pipes carry
+pickled messages (``multiprocessing.connection``):
 
 - in: ``("init", cell class, its model, renderer name, (rows, cols), [sim camera per role], jpeg quality)`` once,
   then ``("frame", n, scene state)`` one at a time (the parent sends the next only after this one's answer), then
@@ -24,8 +26,10 @@ from typing import Any
 
 
 def _quiet_signals() -> None:
-    """The parent decides when this process ends: stop signals sent to a whole process group are not ours."""
-    for name in ("SIGINT", "SIGHUP", "SIGQUIT"):
+    """The parent decides when this process ends: stop signals sent to a whole process group are not ours, and the
+    terminal's job control never stops us (a write to the terminal from a background group would, under ``stty
+    tostop``)."""
+    for name in ("SIGINT", "SIGHUP", "SIGQUIT", "SIGTSTP", "SIGTTIN", "SIGTTOU"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), signal.SIG_IGN)
     signal.pthread_sigmask(signal.SIG_SETMASK, [])  # a parent's blocked stop signals do not carry over
@@ -34,6 +38,19 @@ def _quiet_signals() -> None:
 #: how often the worker checks that its parent is still there (a drawing that never returns cannot read the
 #: end of its pipe, so the pipe alone is not enough)
 PARENT_CHECK_S = 0.5
+
+
+def _die_with_parent() -> None:
+    """On Linux, have the kernel kill this process when the thread that started it ends (it ends the worker when it
+    ends, so the two coincide), even a stopped one. Elsewhere, and if it fails, the watch below does it."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        import ctypes
+
+        ctypes.CDLL(None, use_errno=True).prctl(1, int(signal.SIGKILL), 0, 0, 0)  # PR_SET_PDEATHSIG
+    except Exception:  # noqa: BLE001 (the parent watch still ends it)
+        pass
 
 
 def _watch_parent(parent: int) -> None:
@@ -105,6 +122,7 @@ def main(argv: list[str]) -> int:
     import os
 
     _quiet_signals()
+    _die_with_parent()
     _watch_parent(int(argv[2]) if len(argv) > 2 else os.getppid())
     rx, tx = Connection(int(argv[0]), writable=False), Connection(int(argv[1]), readable=False)
     try:

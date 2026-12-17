@@ -8,7 +8,9 @@ Six checks read the raw file and name what is wrong with it:
   delivers (a dead camera, the thing a commit's ``late_streams`` only hints at, ADR 0007), or delivers nothing in an
   episode, fails here too, with or without a nominal rate. When the station's own ``control_loop`` event says its loop
   skipped ticks in that episode (the host fell behind the rate, CHI-1019), the finding says so: the data really is
-  short, so it still fails, but the cause is named as the station's and not a sensor's.
+  short, so it still fails, but the cause is named as the station's and not a sensor's. When the ticks the loop did
+  run would have met the rate, the stream fell behind on its own (a camera on its own clock, CHI-1155), and the
+  finding says that instead.
 - ``repeated_frames``: a camera hands over the same bytes, or a joint stream the same reading, ``max_repeat_run``
   times in a row while the arm moves (a frozen driver). A still scene draws identical frames, so a repeat during a
   hold or between episodes is not a fault. See ``_Motion`` for what says the arm moves.
@@ -345,11 +347,18 @@ def _loop_skips(events: Sequence[Mapping[str, Any]]) -> dict[str, tuple[int, int
     return out
 
 
-def _behind(loops: Mapping[str, tuple[int, int, float | None]], ep: str | None) -> str:
-    """The note a ``stream_rate`` finding carries when the station's loop fell behind in that episode."""
+def _behind(loops: Mapping[str, tuple[int, int, float | None]], ep: str | None, need: float | None = None) -> str:
+    """The note a ``stream_rate`` finding carries when the station's loop fell behind in that episode. ``need``: the
+    samples the stream needed; when the ticks the loop did run would have met it, the skipped ticks are not why the
+    stream is short (the stream fell behind on its own, as a camera on its own clock does when it cannot keep up),
+    and the note says that instead."""
     if ep is None or ep not in loops:
         return ""
     ticks, skipped, hz = loops[ep]
+    if need is not None and ticks >= need:
+        return (f"; the station's control loop ran {ticks} of {ticks + skipped} ticks in this episode, enough for the "
+                "rate, so the stream itself fell behind (it delivered fewer samples than the loop's ticks), not the "
+                "loop")
     rate = f" {hz:g} Hz" if hz else ""
     return (f"; the station's control loop skipped {skipped} of {ticks + skipped} ticks in this episode (the host "
             f"did not keep up with its{rate} rate), so the samples are missing, not late")
@@ -399,8 +408,9 @@ def _stream_rate(state, episodes, cfg: GateConfig,
             elif span * hz < 1:
                 continue
             elif got < cfg.min_rate_ratio * span * hz:
+                need = cfg.min_rate_ratio * span * hz
                 findings.append(Finding("", f"delivered {got / span:.1f} Hz of nominal {hz:g} Hz "
-                                        f"({got} samples in {span:.2f} s){_behind(loops or {}, ep)}", name, ep))
+                                        f"({got} samples in {span:.2f} s){_behind(loops or {}, ep, need)}", name, ep))
                 continue
             edges = [lo, *times[i:j], hi]
             silent, at = max((b - a, a) for a, b in itertools.pairwise(edges))

@@ -19,8 +19,14 @@ the time it was read, and ``latest_frame`` names the sim time it shows; reading 
 sample, capture time included, so the loop records it once (``rplat.station.loop``). The worker JPEG encodes too
 (``encoded``). A worker that died or has not answered for ``WORKER_STALL_S`` fails the next read, by name. ``open``
 starts it and waits for its first frame (at most ``WORKER_READY_S``), so no read ever waits; ``close`` ends it,
-killing it if it does not end within ``WORKER_EXIT_S``. It runs in a session of its own: stop signals sent to the
-terminal's process group never reach it, and it ends when its parent closes its pipe or dies.
+killing it if it does not end within ``WORKER_EXIT_S``. Whatever ends ``open`` early (a failure, a Ctrl-C at any
+point) ends the worker too.
+
+It runs in a process group of its own, in this process's session: a Ctrl-C at the terminal goes to the terminal's
+foreground group and never reaches it. It ends when its parent closes its pipe or dies, even stopped (SIGSTOP): when
+its parent dies its group is orphaned, and the kernel sends a group that has a stopped process SIGHUP and SIGCONT
+(POSIX); it ignores the SIGHUP, and SIGCONT lets it see its parent is gone. On Linux the kernel also kills it when the
+thread that started it ends (``PR_SET_PDEATHSIG``).
 """
 from __future__ import annotations
 
@@ -74,33 +80,96 @@ class Frame:
     draw_s: float  # what drawing and encoding took in the worker
 
 
-def _reap(proc: subprocess.Popen, conns: list[Any]) -> None:
-    """End the worker process and close its pipes; kill it if it does not end in ``WORKER_EXIT_S``. Never raises."""
-    for c in conns:
-        try:
-            c.close()  # its input ends: the worker reads end of file and exits
-        except OSError:
-            pass
-    try:
-        proc.wait(WORKER_EXIT_S)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        try:
-            proc.wait(WORKER_EXIT_S)
-        except subprocess.TimeoutExpired:
-            pass
+class _Process:
+    """The worker process and this side's ends of its pipes. Started once (``spawn``, by the worker's thread) and
+    ended once (``end``), by whoever comes first: that thread when it is done, ``close``, or the interpreter's exit.
+    Holds nothing of the worker object, so ending it never keeps that alive."""
+
+    def __init__(self) -> None:
+        self.proc: subprocess.Popen | None = None
+        self.conns: tuple[Any, Any] | None = None  # (to the worker, from the worker)
+        self._lock = threading.Lock()
+        self._ended = False
+
+    def spawn(self) -> bool:
+        """Start the worker process, in a process group of its own in this session (see the module docstring). False
+        if it was ended first: then it never starts."""
+        from multiprocessing.connection import Connection
+
+        with self._lock:
+            if self._ended:
+                return False
+            c_in, p_out = os.pipe()  # parent to worker
+            try:
+                p_in, c_out = os.pipe()  # worker to parent
+            except BaseException:
+                os.close(c_in)
+                os.close(p_out)
+                raise
+            try:
+                self.proc = subprocess.Popen(
+                    [sys.executable, "-P", "-m", "rplat.adapters.sensors._sim_worker", str(c_in), str(c_out),
+                     str(os.getpid())],
+                    pass_fds=(c_in, c_out), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, process_group=0)
+            except BaseException:
+                os.close(p_out)
+                os.close(p_in)
+                raise
+            finally:
+                os.close(c_in)
+                os.close(c_out)
+            self.conns = (Connection(p_out, readable=False), Connection(p_in, writable=False))
+            return True
+
+    def kill(self) -> None:
+        """Kill the process now (a stopped one too), if it runs. Never raises."""
+        p = self.proc
+        if p is not None and p.poll() is None:
+            try:
+                p.kill()
+            except OSError:
+                pass
+
+    def end(self, kill: bool = False) -> None:
+        """Close the pipes (the worker reads end of file and exits), wait for it ``WORKER_EXIT_S``, then kill it;
+        with ``kill``, kill it at once. A process not yet started never starts. Idempotent, never raises."""
+        with self._lock:
+            if self._ended:
+                return
+            self._ended = True
+            if kill:
+                self.kill()
+            for c in self.conns or ():
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            p = self.proc
+            if p is None:
+                return
+            try:
+                p.wait(WORKER_EXIT_S)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                try:
+                    p.wait(WORKER_EXIT_S)
+                except subprocess.TimeoutExpired:
+                    pass
 
 
 class _CameraWorker:
     """The worker process and the thread (``sim-cameras``) that talks to it. The caller's thread only hands over a
     scene state (``post``) and reads ``latest``; the thread sends the newest state not yet sent, one at a time, and
     puts each answer in ``latest``. States posted while one is drawn are replaced by the newest: the worker draws the
-    present, never a backlog."""
+    present, never a backlog.
+
+    Who ends the process. The thread starts it and ends it when the thread is done, whatever ends the thread (a
+    failure, ``close``). Python runs signal handlers on the main thread only, so no Ctrl-C lands between the process
+    starting and the thread holding it. Building this object starts nothing: its owner holds it first, then calls
+    ``start``, so from the moment a process can exist the owner's ``close`` ends it, wherever an interrupt lands."""
 
     def __init__(self, cell: Sim6Arm, renderer: str, size: tuple[int, int], sources: list[str], quality: int,
                  now_ns: Callable[[], int]):
-        from multiprocessing.connection import Connection
-
         self._now_ns = now_ns
         self._quality = quality
         self._cv = threading.Condition()
@@ -108,29 +177,29 @@ class _CameraWorker:
         self._n = 0
         self._sent_at: float | None = None  # time.monotonic() when the frame in flight was asked for
         self._stopping = False
+        self._launched = False
+        self._began = threading.Event()  # the thread runs (so it can be joined)
         self.ready = threading.Event()
         self.failure: str | None = None
         self.latest: Frame | None = None
         self.previous: Frame | None = None
-        c_in, p_out = os.pipe()  # parent to worker
-        p_in, c_out = os.pipe()  # worker to parent
-        try:
-            self._proc = subprocess.Popen(
-                [sys.executable, "-P", "-m", "rplat.adapters.sensors._sim_worker", str(c_in), str(c_out),
-                 str(os.getpid())],
-                pass_fds=(c_in, c_out), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                start_new_session=True)
-        except BaseException:
-            for fd in (c_in, p_out, p_in, c_out):
-                os.close(fd)
-            raise
-        os.close(c_in)
-        os.close(c_out)
-        self._tx = Connection(p_out, readable=False)
-        self._rx = Connection(p_in, writable=False)
-        self._reaper = weakref.finalize(self, _reap, self._proc, [self._tx, self._rx])
-        init = ("init", type(cell), cell.model, renderer, size, list(sources), quality)
-        self._thread = threading.Thread(target=self._run, args=(init,), name="sim-cameras", daemon=True)
+        self._p = _Process()
+        self._tx: Any = None
+        self._rx: Any = None
+        self._init = ("init", type(cell), cell.model, renderer, size, list(sources), quality)
+        self._thread = threading.Thread(target=self._run, name="sim-cameras", daemon=True)
+        # the thread keeps this object alive while it runs: this ends what is left at the interpreter's exit
+        weakref.finalize(self, self._p.end, True)
+
+    @property
+    def _proc(self) -> subprocess.Popen | None:
+        """The worker process, once the thread has started it."""
+        return self._p.proc
+
+    def start(self) -> None:
+        """Start the thread, which starts the worker process. Only once this object has an owner whose ``close`` is
+        sure to run: from here on a process may exist."""
+        self._launched = True
         self._thread.start()
 
     # ---------------------------------------------------------------- the caller's side: never waits on the worker
@@ -165,15 +234,18 @@ class _CameraWorker:
                 and self.failure is None
 
     def close(self) -> None:
-        """Stop the thread, end the worker (killed past ``WORKER_EXIT_S``) and close its pipes. Idempotent."""
+        """Stop the thread, end the worker (killed past ``WORKER_EXIT_S``, at once if it never got ready) and close
+        its pipes. Idempotent. Its first step alone is enough: a thread that sees it ends the worker itself, so a
+        close cut short (a second Ctrl-C) still ends it."""
+        self._stopping = True
         with self._cv:
-            self._stopping = True
             self._cv.notify_all()
-        self._thread.join(0.5)
-        if self._thread.is_alive():  # stuck in a write the worker does not read: killing it frees the write
-            self._proc.kill()
-            self._thread.join(WORKER_EXIT_S)
-        self._reaper()
+        if self._launched and self._began.wait(WORKER_EXIT_S):  # a start cut short may still have started it
+            self._thread.join(0.5)
+            if self._thread.is_alive():  # stuck in a write the worker does not read: killing it frees the write
+                self._p.kill()
+                self._thread.join(WORKER_EXIT_S)
+        self._p.end(kill=not self.ready.is_set() or self.failure is not None)
 
     # ---------------------------------------------------------------- the thread
 
@@ -190,29 +262,38 @@ class _CameraWorker:
         while not self._stopping:
             if self._rx.poll(0.05):
                 return self._rx.recv()
-            code = self._proc.poll()
+            code = self._p.proc.poll()
             if code is not None:
                 raise RuntimeError(f"the camera worker exited with status {code}")
             if end is not None and time.monotonic() > end:
                 raise TimeoutError(f"the camera worker did not start within {timeout_s:g} s")
         return None
 
-    def _run(self, init: tuple[Any, ...]) -> None:
+    def _run(self) -> None:
         stop_signals.off_this_thread()  # the stop thread takes stop signals, never this one
+        self._began.set()
+        ok = False  # the worker answered as it should up to the end: it may end on its own
         try:
-            self._tx.send(init)
+            if self._stopping or not self._p.spawn():
+                return
+            self._tx, self._rx = self._p.conns
+            if self._stopping:
+                return
+            self._tx.send(self._init)
             got = self._recv(WORKER_READY_S)
             if got is None:
                 return
             if got != ("ready",):
                 raise RuntimeError(f"the camera worker did not start: {got[1] if got[0] == 'error' else got!r}")
             while True:
+                ok = True
                 with self._cv:
                     self._cv.wait_for(lambda: self._pending is not None or self._stopping)
                     if self._stopping:
                         return
                     n, capture_ns, state = self._pending
                     self._pending, self._sent_at = None, time.monotonic()
+                ok = False
                 self._tx.send(("frame", n, state))
                 got = self._recv(None)
                 if got is None:
@@ -230,10 +311,11 @@ class _CameraWorker:
                 self.ready.set()
         except BaseException as e:  # noqa: BLE001 (a thread's failure is the next read's, by name)
             why = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-            code = self._proc.poll()
-            if code is None and isinstance(e, (EOFError, OSError)):  # its pipe closed: it is exiting, or gone
+            proc = self._p.proc
+            code = None if proc is None else proc.poll()
+            if proc is not None and code is None and isinstance(e, (EOFError, OSError)):  # its pipe closed: exiting
                 try:
-                    code = self._proc.wait(WORKER_EXIT_S)
+                    code = proc.wait(WORKER_EXIT_S)
                 except subprocess.TimeoutExpired:
                     pass
             if code is not None and "exited" not in why:  # a pipe that broke because the worker is gone
@@ -241,6 +323,7 @@ class _CameraWorker:
             self._fail(why)
         finally:
             self.ready.set()
+            self._p.end(kill=not ok)  # whatever ended this thread ends the worker: none outlives it
 
 
 @register("sensors", "sim")
@@ -311,43 +394,50 @@ class SimSensors(Sensors):
         if self._worker_on:
             try:
                 self._start_worker()
-            except BaseException:
-                if self._owns_robot:
-                    self._robot.disconnect()
+            except BaseException:  # Ctrl-C included, wherever it lands: no worker is left running
+                try:
+                    self._end_worker()
+                finally:
+                    if self._owns_robot:
+                        self._robot.disconnect()
                 raise
         self._open = True
 
     def _start_worker(self) -> None:
-        """Start the camera worker and wait for its first frame, of the cell as it is now: a read never waits."""
+        """Start the camera worker and wait for its first frame, of the cell as it is now: a read never waits.
+
+        The sensors hold the worker before it starts anything (``_CameraWorker.start``): an interrupt at any point
+        after leaves it to ``open``'s cleanup, ``close`` or collection, each of which ends it."""
         clock = self._clock  # not a bound method: the worker's thread must not keep these sensors alive
 
         def now_ns() -> int:
             return int(clock() * 1e9)
 
         w = _CameraWorker(self._robot, self._renderer_name, (self._rows, self._cols), list(self._bound.values()),
-                          self._quality, now_ns)
-        try:
-            n = w.post(self._now_ns(), self._robot.scene_state())
-            if not w.ready.wait(WORKER_READY_S) or not w.wait_for(n, WORKER_READY_S):
-                raise RuntimeError(f"sim cameras: the camera worker gave no frame within {WORKER_READY_S:g} s"
-                                   + (f": {w.failure}" if w.failure else ""))
-        except BaseException:
-            w.close()
-            raise
+                          self._quality, now_ns)  # no process, no thread yet
         self._worker = w
         # the worker's thread keeps the worker itself alive, so its own finalizer would wait for the interpreter's
         # exit: sensors dropped without close end their worker when they are collected
         self._ender = weakref.finalize(self, w.close)
+        w.start()
+        n = w.post(self._now_ns(), self._robot.scene_state())
+        if not w.ready.wait(WORKER_READY_S) or not w.wait_for(n, WORKER_READY_S):
+            raise RuntimeError(f"sim cameras: the camera worker gave no frame within {WORKER_READY_S:g} s"
+                               + (f": {w.failure}" if w.failure else ""))
+
+    def _end_worker(self) -> None:
+        """End the camera worker, if there is one: once, here or at collection, never twice."""
+        w, self._worker = self._worker, None
+        ender, self._ender = self._ender, None
+        if ender is not None:
+            ender()
+        elif w is not None:
+            w.close()
 
     def close(self) -> None:
         self._open = False
-        w, self._worker = self._worker, None
-        ender, self._ender = self._ender, None
         try:
-            if ender is not None:
-                ender()  # closes the worker once, here or at collection, never twice
-            elif w is not None:
-                w.close()
+            self._end_worker()
         finally:
             if self._owns_robot:
                 self._robot.disconnect()
