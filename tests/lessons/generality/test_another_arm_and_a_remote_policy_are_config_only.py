@@ -26,6 +26,7 @@ from rplat.station.loop import run_sim_session
 
 SRC = Path(rplat.__file__).resolve().parent
 SECOND = {"sim7", "http", "fake_remote"}  # the second arm and the second policy runtime, by name
+HTTP_OK = {"agent/serving.py", "cli/agent_serve.py"}
 MODULES = {"rplat.adapters.robot.sim7", "rplat.adapters.policy.http", "rplat.adapters.policy.fake_remote"}
 local = pytest.mark.enable_socket, pytest.mark.allow_hosts(["127.0.0.1"])
 
@@ -43,7 +44,9 @@ def test_no_platform_code_names_the_second_arm_or_policy_runtime():
         for n in ast.walk(tree):
             if isinstance(n, ast.Constant) and n.value in SECOND - {"http"}:
                 found.append(f"{rel}:{n.lineno} {n.value!r}")
-            if isinstance(n, ast.Constant) and n.value == "http" and not rel.startswith("api/"):  # ASGI scope type
+            # "http" that is not the policy runtime: an ASGI scope type (api/, the agent server's request count) or
+            # the agent server's MCP transport name (C06)
+            if isinstance(n, ast.Constant) and n.value == "http" and not rel.startswith("api/") and rel not in HTTP_OK:
                 found.append(f"{rel}:{n.lineno} {n.value!r}")
             if isinstance(n, ast.ImportFrom) and (n.module or "") in MODULES:
                 found.append(f"{rel}:{n.lineno} imports {n.module}")

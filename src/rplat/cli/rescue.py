@@ -145,7 +145,7 @@ def register(app: typer.Typer) -> None:
         from rplat.rescue.takeover import TakeoverSettings
         from rplat.station.discovery import load_wiring, require_allowed
         from rplat.station.executor import LoadRefused
-        from rplat.station.loop import SessionInterrupted, StationBlocked
+        from rplat.station.loop import SensorsFailed, SessionInterrupted, StationBlocked, with_notes
         from rplat.station.snapshot import LOCAL_WORKSPACE_ID
 
         if console and (nobody or sim_time):
@@ -177,6 +177,9 @@ def register(app: typer.Typer) -> None:
             raise typer.Exit(130) from None
         except StationBlocked as e:
             typer.echo(f"station check did not pass, nothing moved:\n{e}", err=True)
+            raise typer.Exit(1) from None
+        except SensorsFailed as e:
+            typer.echo(f"stopped, the station's sensors failed: {with_notes(e)}", err=True)
             raise typer.Exit(1) from None
         except (LoadRefused, ConfigError, ValueError) as e:
             typer.echo(str(e), err=True)

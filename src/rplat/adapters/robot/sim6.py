@@ -60,6 +60,14 @@ MAX_SPEED_SANITY = 200.0  # rad/s or m/s: faster than this anywhere is a diverge
 #: its motion gate, so the next episode of a session starts (CHI-983); commands are still clipped to the limits
 JOINT_LIMIT_SLACK = 0.01
 
+#: what a drawing of the cell reads (``Sim6Arm.scene_state``): every pose MuJoCo computes for the cell's bodies,
+#: geoms, sites, cameras and lights, and the joint positions
+SCENE_DATA = ("qpos", "xpos", "xquat", "xmat", "xipos", "ximat", "geom_xpos", "geom_xmat", "site_xpos", "site_xmat",
+              "cam_xpos", "cam_xmat", "light_xpos", "light_xdir")
+#: the model values a drawing reads that a scene may change at run time (the tray's place on a reset, a ball's size)
+SCENE_MODEL = ("body_pos", "body_quat", "geom_pos", "geom_quat", "geom_size", "geom_rbound", "geom_rgba", "mat_rgba",
+               "cam_pos", "cam_quat", "cam_fovy", "light_pos", "light_dir")
+
 #: The scripted baseline for ball into tray: lower a closed gripper behind the ball, sweep it round the base so the
 #: ball rolls ahead of it over the tray's low wall (the jaw tip passes above the wall), lift, go home. Found by inverse
 #: kinematics on the nominal ball spot; it succeeds for balls near that spot and misses the rest (about 5 in 10
@@ -345,6 +353,47 @@ class Sim6Arm(Robot):
                 "ball_speed": self.ball_speed(), "settled_s": self._settled_s, "sim_time": float(d.time)}
 
     # ------------------------------------------------------------ what a renderer needs (no vendor type leaves here)
+
+    def scene_state(self) -> dict[str, Any]:
+        """Everything a drawing of the cell reads, as plain copies taken now (microseconds): the poses MuJoCo last
+        computed (``SCENE_DATA``), the model values a scene may change (``SCENE_MODEL``) and the sim time. A copy
+        made by ``drawing`` and given it with ``show`` draws exactly what a renderer would draw from this cell now,
+        byte for byte, while this cell moves on (the camera worker, ``rplat.adapters.sensors.sim``)."""
+        d, m = self.data, self.model
+        out: dict[str, Any] = {f"data.{n}": getattr(d, n).copy() for n in SCENE_DATA}
+        out.update({f"model.{n}": getattr(m, n).copy() for n in SCENE_MODEL})
+        out["time"] = float(d.time)
+        return out
+
+    @classmethod
+    def drawing(cls, model: Any) -> "Sim6Arm":
+        """A copy of a cell for drawing only: ``model`` (a copy of a live cell's, same class) with data of its own,
+        set by ``show``. It never moves: ``act`` and ``observe`` raise (``fault``), and nothing on it is a device."""
+        import mujoco
+        import numpy as np
+
+        self = cls.__new__(cls)
+        self._np, self._mj = np, mujoco
+        self.model, self.data = model, mujoco.MjData(model)
+        self._cam_id = {n: model.camera(n).id for n in CAMERAS}
+        self.connected = False
+        self.fault = "a drawing copy of a cell: it never moves"
+        return self
+
+    def show(self, state: Mapping[str, Any]) -> None:
+        """Put a ``scene_state`` of the live cell into this drawing copy. A state that does not fit (a key missing,
+        a shape that differs) raises before anything is drawn from it."""
+        want = {f"data.{n}" for n in SCENE_DATA} | {f"model.{n}" for n in SCENE_MODEL} | {"time"}
+        if set(state) != want:
+            raise ValueError(f"a scene state has keys {sorted(want)}, got {sorted(state)}")
+        targets = [(getattr(self.data if k.startswith("data.") else self.model, k.split(".", 1)[1]), state[k])
+                   for k in sorted(want - {"time"})]
+        for dst, src in targets:
+            if self._np.shape(src) != dst.shape:
+                raise ValueError(f"a scene state does not fit this cell: {dst.shape} against {self._np.shape(src)}")
+        for dst, src in targets:
+            dst[...] = src
+        self.data.time = float(state["time"])
 
     def camera_names(self) -> tuple[str, ...]:
         return CAMERAS
