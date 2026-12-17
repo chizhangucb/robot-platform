@@ -9,14 +9,16 @@ job points ``RPLAT_TIMING_CALIBRATION`` at the file. Off CI, or with no file, th
 The numbers, none of which runs the control loop (a slower loop must never read as a slower runner):
 
 - ``py_ms``: a fixed pure Python workload, median of 7. The interpreter's speed on this CPU.
-- ``tick_ms``: what a 50 Hz sim6 tick asks of the machine besides the loop itself, the same way the loop does it:
-  read the arm, render the three cameras, JPEG encode each. p50 and p90 of 60.
+- ``tick_ms``: what a 50 Hz sim6 tick asks of the machine besides the loop itself: read the arm, render the three
+  cameras, JPEG encode each, all on one thread. p50 and p90 of 60. Since CHI-1155 a real-time session draws the
+  cameras in a worker process, off the loop's thread, so this is the machine's speed, not the loop's tick.
 - ``wake_ms``: how late a thread that sleeps until a 50 Hz deadline (sleep, then spin the last 2 ms) wakes, with no
   work at all, over 3 s. The runner's own noise (its daemons), not ours.
 
-The runner is ``slow`` when the cell's own tick work leaves the loop no room: ``tick_ms`` p50 over ``SLOW_TICK_MS``.
-On such a runner the loop cannot hold 50 Hz with sim6's three cameras however healthy it is. ``check_lateness``
-then still fails, and says so with the numbers; CI reruns it once on a fresh runner (``tests/fresh_retry.py``). The
+The runner is ``slow`` when the cell's own tick work would leave the loop no room: ``tick_ms`` p50 over
+``SLOW_TICK_MS``. Before CHI-1155 the loop drew the cameras itself and could not hold 50 Hz on such a runner however
+healthy it was; now the camera worker does, and the loop is expected to hold its limit there too. ``check_lateness``
+fails either way and says so with the numbers; CI reruns it once on a fresh runner (``tests/fresh_retry.py``). The
 limit and the slack never move with the calibration.
 """
 
@@ -95,7 +97,7 @@ def _tick_ms(n: int = 60) -> list[float]:
 
     from rplat.station.discovery import SimStation, SimWiring
 
-    sim = SimStation(SimWiring(control_hz=50.0), allow_fakes=True).open()
+    sim = SimStation(SimWiring(control_hz=50.0), allow_fakes=True, camera_worker=False).open()  # drawn here
     try:
         out = []
         for i in range(n + 5):
@@ -203,9 +205,10 @@ def check_lateness(what: str, p99_ms: float, limit_ms: float, detail: Any = None
     if ok:
         return
     if cal["class"] == "slow":
-        why = (f"this runner is below the calibrated floor: sim6's own tick work takes {cal['tick_ms']['p50']} ms "
-               f"of the {PERIOD_MS:g} ms period (slow at {SLOW_TICK_MS:g} ms or more), so the loop cannot hold "
-               "50 Hz here however healthy it is. On CI the fresh-runner retry reruns this test once")
+        why = (f"this runner is below the calibrated floor: drawing sim6's cameras takes {cal['tick_ms']['p50']} ms "
+               f"of the {PERIOD_MS:g} ms period (slow at {SLOW_TICK_MS:g} ms or more). The camera worker draws them "
+               "off the loop's thread (CHI-1155), so the loop should hold its limit even here: a 2 vCPU runner this "
+               "slow leaves the loop and the worker one CPU each. On CI the fresh-runner retry reruns this test once")
     elif cal["class"] == "normal":
         why = "this runner calibrated normal, so the lateness is the loop's, not the runner's"
     else:

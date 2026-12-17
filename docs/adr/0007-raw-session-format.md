@@ -45,6 +45,7 @@ Wire types differ: MCAP `log_time` and `publish_time` are uint64 ns, ROS header 
 - A policy output's offset times `dt` gives the time each row is for. Its `log_time` is the response time, so playback never shows a chunk before it existed.
 - Write time never touches ordering. It lives in `WriteTimes` records, one per chunk, listing topic index, `log_time`, `sequence` and write time for every other message in that chunk. `WriteTimes` records do not get write times themselves; their stamp is the time the chunk closed.
 - Messages can reach the file a little out of `log_time` order (a camera that lags). MCAP readers sort by `log_time`, so playback is in capture order.
+- A camera on its own clock can hand the loop the same frame on two ticks: a real camera slower than the loop, or a simulated station on real time, whose cameras a worker process draws off the loop's thread (CHI-1155). That frame is recorded once, under its own capture time: for the sim worker, the station time its scene state was taken, never the tick that read it. A frame captured before one already recorded on its stream is refused (the episode ends held), so a camera stream's capture times strictly increase. A station on sim time draws its cameras on the loop's thread, one frame per read, the same every run.
 
 ## Commit, crash and recovery
 
