@@ -88,8 +88,19 @@ def test_a_success_over_a_refusal_record_is_refused(meta):
     plan, a, b = planner_plan(meta)
     trials = all_refused(meta, plan)
     forged = [t.model_copy(update={"success": True}) if t.index == 0 else t for t in trials]
-    with pytest.raises(ResultError, match="it says success, and a planner's refusal is a failure"):
+    with pytest.raises(ResultError, match="its planner's refusal is recorded"):
         compare(plan, forged, a, b, meta=meta, index=None)
+    assert "it says success" in refusal_problem(meta, forged[0])  # the record's own check says so too
+
+
+def test_a_recorded_refusal_is_never_left_out_by_unjudging_it(meta):
+    """Dropping a refused trial (success reset to None) would leave its pair out and favour the planner that
+    refused: a recorded refusal binds its trial."""
+    plan, a, b = planner_plan(meta)
+    trials = all_refused(meta, plan)
+    dropped = [t.model_copy(update={"success": None}) if t.index == 0 else t for t in trials]
+    with pytest.raises(ResultError, match="its planner's refusal is recorded"):
+        compare(plan, dropped, a, b, meta=meta, index=None)
 
 
 def test_a_refusal_record_counts_only_for_its_own_trial_and_planner(meta):

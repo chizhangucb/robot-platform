@@ -109,8 +109,30 @@ def test_a_refused_plan_counts_from_its_refusal_record(platform):
     assert comparison_standing(platform.meta, idx, c)["counts"]
     a, b = out["baseline"]["planner_config_id"], out["candidate"]["planner_config_id"]
     forged = [t.model_copy(update={"success": True}) if t.id == refused.id else t for t in trials]
-    with pytest.raises(ResultError, match="it says success, and a planner's refusal is a failure"):
+    with pytest.raises(ResultError, match="its planner's refusal is recorded"):
         compare(plan, forged, a, b, meta=platform.meta, index=idx)
+
+
+def test_a_recorded_refusal_cannot_be_pointed_at_another_episode_or_a_judge(platform):
+    """Grok self-check probe: a refused trial re-pointed at the candidate's successful episode (or a reference judge)
+    and saying success counted p_baseline 1.0. A recorded refusal binds its trial."""
+    from rplat.data.index import Index
+    from rplat.eval.compare import ResultError, compare
+    from rplat.schema import Judge, Trial, TrialPlan
+
+    out = json.loads(run("agent", "compare", "--station", "sim6", "--baseline", "none", "--candidate", "rule",
+                         "--pairs", "1", "--episode-s", "10", "--json").output)
+    plan = platform.meta.get(TrialPlan, out["plan_id"])
+    a, b = out["baseline"]["planner_config_id"], out["candidate"]["planner_config_id"]
+    trials = {t.planner_config_id: t for t in platform.meta.find(Trial, plan_id=plan.id)}
+    idx = Index(platform.home / "index")
+    ref = platform.meta.put(Judge(workspace_id=plan.workspace_id, name="sim_truth", kind="ground_truth",
+                                  adapter="sim_truth"))
+    for change in ({"success": True, "episode_id": trials[b].episode_id}, {"success": True, "judge_id": ref.id},
+                   {"success": None}):
+        moved = trials[a].model_copy(update=change)
+        with pytest.raises(ResultError, match="its planner's refusal is recorded"):
+            compare(plan, [moved, trials[b]], a, b, meta=platform.meta, index=idx)
 
 
 def _compare_with(platform, monkeypatch, plan_error):

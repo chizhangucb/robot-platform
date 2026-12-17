@@ -94,9 +94,15 @@ def check_judges(plan: TrialPlan, trials: Sequence[Trial], meta, index) -> tuple
     plan's, must count for the trials it scored by its standing read from ``meta`` and ``index``, else
     ``ResultError`` naming the judge and why. Returns (standings, lines saying who scored)."""
     from rplat.eval.judge_validation import standing
-    from rplat.eval.provenance import outcome_sources, refusal_problem
+    from rplat.eval.provenance import outcome_sources, refusal_problem, refusal_recorded
     from rplat.schema import Judge
 
+    for t in trials:  # a recorded refusal binds its trial: a failure, no episode, no judge, never left out
+        if meta is not None and t.planner_config_id is not None and refusal_recorded(meta, t) and \
+                (t.success is not False or t.episode_id is not None or t.judge_id is not None):
+            raise ResultError(f"trial {t.index}: its planner's refusal is recorded (a failure with no episode and no "
+                              f"judge), and the trial says success {t.success}, episode {t.episode_id}, judge "
+                              f"{t.judge_id}: a refused trial counts only as its record says")
     judged = [t for t in trials if t.success is not None]
     linked = [t for t in judged if t.episode_id is not None]
     if linked and index is None:

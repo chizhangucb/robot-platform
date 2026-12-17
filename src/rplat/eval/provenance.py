@@ -23,8 +23,9 @@ A trial with no episode has no outcome in the index. One kind of it has a record
 no plan the cell would run (C06). That trial failed the task, and the cell records the refusal before it stores the
 trial (``record_refusal``): a ``planner_refusal`` event in the meta store whose id is derived from the plan and the
 trial index, naming the trial, the planner config and the outcome ``failure``. ``refusal_problem`` reads it back for
-one trial. A refusal is only ever a failure: a trial that says success, or one with no such record, is refused
-(ADR 0021).
+one trial. A refusal is only ever a failure: a trial that says success, or one with no such record, is refused, and a
+recorded refusal binds its trial (``refusal_recorded``): pointed since at an episode or a judge, or left unjudged, it
+is refused, never counted another way or left out (ADR 0021).
 """
 from __future__ import annotations
 
@@ -33,7 +34,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 __all__ = ["Source", "outcome_sources", "VERDICT_EVENT", "verdict_event_id", "REFUSAL_EVENT", "refusal_event_id",
-           "planner_trial_id", "record_refusal", "refusal_problem"]
+           "planner_trial_id", "record_refusal", "refusal_problem", "refusal_recorded"]
 
 VERDICT_EVENT = "judge_verdict"
 REFUSAL_EVENT = "planner_refusal"
@@ -101,6 +102,15 @@ def record_refusal(meta: Any, plan: Any, spec: Any, reason: str) -> Any:
                data={"plan_id": plan.id, "index": spec.index, "trial_id": planner_trial_id(plan.id, spec.index),
                      "planner_config_id": spec.planner_config_id, "outcome": "failure", "reason": reason})
     return meta.put_if_unmoved(ev, {("event", ev.id): None})
+
+
+def refusal_recorded(meta: Any, trial: Any) -> bool:
+    """Whether a planner refusal is recorded at ``trial``'s plan and index. A recorded refusal binds the trial: it is
+    a failure with no episode and no judge, whatever the trial says since (``rplat.eval.compare.check_judges``)."""
+    from rplat.schema import Event
+
+    ev = meta.try_get(Event, refusal_event_id(trial.plan_id, trial.index))
+    return ev is not None and ev.type == REFUSAL_EVENT
 
 
 def refusal_problem(meta: Any, trial: Any) -> str | None:
