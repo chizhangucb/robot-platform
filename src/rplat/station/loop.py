@@ -2049,6 +2049,28 @@ def host_policy(wiring: Any, policy: Any, checkpoint: Any, *, rate_hz: float, al
                     rate_hz=rate_hz, allow_fakes=allow_fakes)
 
 
+def stop_problems(station_ids: Any) -> list[str]:
+    """Why a run may not start on its own station now, or [] when it may: a stop latch of one of ``station_ids``
+    (the station's record ids in this process) is set, and only a person clears it. It reads the station's own
+    latch (``rplat.safety.station_latch``) and nothing else: no latch, of this station or any other, is cleared or
+    forgotten, and spent start tokens are not touched (CHI-1178). Ids that are not a list of non-blank strings are
+    refused by name."""
+    from rplat.safety import station_latch
+
+    if isinstance(station_ids, (str, bytes)) or not isinstance(station_ids, (list, tuple)):
+        return [f"the run's station ids must be a list of ids, got {type(station_ids).__name__}"]
+    out = []
+    for sid in station_ids:
+        if not isinstance(sid, str) or not sid.strip():
+            out.append(f"the run's station id {sid!r} is not an id: its stop latch cannot be checked")
+            continue
+        latch = station_latch(sid)
+        if latch.is_set:
+            out.append(f"station {sid}: the stop latch is set ({latch.reason}); a person clears it before anything "
+                       "runs there")
+    return out
+
+
 def own_store(meta: Any, station_id: str) -> None:
     """Name ``meta``'s database as the store of this station's spent start tokens (System 0 checks it on a real
     device)."""

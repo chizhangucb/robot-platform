@@ -8,8 +8,10 @@ cases, so two runs of it are comparable, and its digest says which suite a resul
 One run of a suite on one checkpoint:
 
 1. **Refused before anything runs** (``RegressionRefused``, nothing recorded) when the suite does not check, the
-   checkpoint is not stored in the workspace, or a case seed is also the seed of an episode the checkpoint was trained
-   on (a case must never repeat a training placement).
+   checkpoint is not stored in the workspace, the station's stop latch is set (a person clears it; the check never
+   clears, forgets or resets a latch or a spent start token, the station's own or another's: CHI-1178), or a case
+   seed is also the seed of an episode the checkpoint was trained on (a case must never repeat a training placement).
+   A stop or hold during the trials stays set after them.
 2. **A frozen plan.** A ``TrialPlan`` with the one checkpoint and one trial per case, on the station's current
    snapshot's start pose, written before any trial runs.
 3. **Trials.** Every case runs through A11's ``run_plan``: one episode per session through ``run_sim_session`` (the
@@ -225,7 +227,6 @@ def run_suite(platform: Any, suite: RegressionSuite, *, station: Any, checkpoint
     with no verdict recorded: the frozen plan and the trials that ran are kept, and nothing claims a pass."""
     from rplat.improve.promote import run_plan
     from rplat.improve.round import trained_seeds
-    from rplat.safety import reset_stations
     from rplat.schema import Checkpoint, Event, InitialCondition, Task, TrialPlan
     from rplat.station import snapshot as snap
 
@@ -238,6 +239,11 @@ def run_suite(platform: Any, suite: RegressionSuite, *, station: Any, checkpoint
         raise RegressionRefused(f"checkpoint {checkpoint_id} is not stored in workspace {workspace_id}")
     if station.workspace_id != workspace_id:
         raise RegressionRefused(f"station {station.id} is not in workspace {workspace_id}")
+    from rplat.station.loop import stop_problems
+
+    latched = stop_problems([station.id])
+    if latched:  # a person clears a stop; a regression check never does, nor any other station's (CHI-1178)
+        raise RegressionRefused(latched)
     task = meta.get(Task, ck.task_id)
     shot = snap.current_snapshot(meta, station)
     if shot is None:
@@ -257,14 +263,11 @@ def run_suite(platform: Any, suite: RegressionSuite, *, station: Any, checkpoint
                                   checkpoint_ids=(checkpoint_id,), trials=trials, sequential=False))
     extra: list[str] = []
     got: list[Any] = []
-    reset_stations()
-    try:
+    try:  # a stop or hold during the trials stays set after them: a person clears it (CHI-1178)
         got = run_plan(platform, plan, wiring=wiring, workspace_id=workspace_id, allow_fakes=allow_fakes,
                        episode_s=float(suite.episode_s))
     except Exception as e:  # noqa: BLE001 (recorded as an incomplete verdict, never a pass)
         extra.append(f"the run stopped: {type(e).__name__}: {' '.join(str(e).split())}")
-    finally:
-        reset_stations()
     stored = _trials_of(meta, plan.id)
     if sorted(t.index for t in got) != sorted(t.index for t in stored) and not extra:
         extra.append(f"the trial runner returned trials {sorted(t.index for t in got)}, the store holds "
