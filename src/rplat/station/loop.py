@@ -113,6 +113,7 @@ THAW_WAIT_S = 30.0
 #: after an episode ends, how long the loop waits for cameras on their own clock to finish a frame captured after
 #: the end, so the writer can commit at once (it commits anyway after ``rplat.data.session.COMMIT_WAIT_S``, 0.5 s)
 FRESH_FRAME_WAIT_S = 0.4
+FRESH_FRAME_STEP_S = 0.01  # and checks the stop latch this often meanwhile
 
 
 class _FastSwitch:
@@ -1126,8 +1127,7 @@ class ControlLoop:
                 # cameras on their own clock (the sim camera worker) give their newest finished frame, which may
                 # predate the end: wait, here and never in a tick, for the frame of the state just read, then record
                 # it. Not after a stop: a stop never waits for a camera; the commit then lists it in late_streams
-                if getattr(self.sensors, "worker", False) is True and not self.s0.latched \
-                        and self.sensors.wait_for_frame(FRESH_FRAME_WAIT_S) is True:
+                if getattr(self.sensors, "worker", False) is True and self._fresh_frame():
                     self._read()
             except Exception:  # noqa: BLE001 (the writer commits after its wait anyway)
                 pass
@@ -1141,6 +1141,19 @@ class ControlLoop:
             "lateness_ms": result.lateness_ms, "episode_id": result.episode_id,
             "system0_ms": _percentiles(list(self._s0_cost)), "sent_late": self._sent_late}, episode_id=None)
         self._step += 1
+
+    def _fresh_frame(self) -> bool:
+        """Wait for the camera worker's frame of the state just read, at most ``FRESH_FRAME_WAIT_S``, in short steps:
+        a stop latched before or during the wait ends it at once (a stop never waits for a camera). True when the
+        frame is back."""
+        end = time.monotonic() + FRESH_FRAME_WAIT_S
+        while not self.s0.latched:
+            left = end - time.monotonic()
+            if left <= 0:
+                return False
+            if self.sensors.wait_for_frame(min(FRESH_FRAME_STEP_S, left)) is True:
+                return not self.s0.latched
+        return False
 
     def _flush_calls(self, *, wait: bool = True, reason: str = "replied after its episode") -> None:
         """Record every reply not yet recorded (chunk and futures), and mark each as not executed

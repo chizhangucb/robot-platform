@@ -254,3 +254,36 @@ def test_worker_mode_is_asked_for_by_name_only():
         slots.create("sensors", "sim", jpeg_quality=0)
     s = slots.create("sensors", "sim")
     assert s.worker is False and s.latest_frame is None and s.wait_for_frame(0.1) is False
+
+
+def test_sensors_dropped_without_close_end_their_worker():
+    """The worker's thread keeps the worker object alive, so the sensors themselves end it when they are collected."""
+    import gc
+
+    s = slots.create("sensors", "sim", worker=True)
+    s.open()
+    pid = _pid(s)
+    del s
+    gc.collect()
+    assert _gone_within(pid, 3 * simsens.WORKER_EXIT_S + 1.0)
+
+
+def test_the_worker_ends_itself_once_its_parent_is_gone_even_with_its_pipe_open():
+    """A drawing that never returns never reads the end of its pipe: the worker also watches its parent. Here its
+    pipes stay open and the parent it is told of is not its parent (as when its parent died and it was adopted)."""
+    from rplat.adapters.sensors import _sim_worker
+
+    c_in, p_out = os.pipe()
+    p_in, c_out = os.pipe()
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    proc = subprocess.Popen([sys.executable, "-P", "-m", "rplat.adapters.sensors._sim_worker", str(c_in), str(c_out),
+                             str(gone.pid)], pass_fds=(c_in, c_out), start_new_session=True)
+    try:
+        proc.wait(_sim_worker.PARENT_CHECK_S * 4 + 5.0)  # started, saw its parent is not the one named, ended
+        assert proc.returncode == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        for fd in (c_in, p_out, p_in, c_out):
+            os.close(fd)

@@ -1,7 +1,8 @@
 """The sim camera worker process: draws and JPEG encodes a sim6 cell's cameras off the control loop's thread.
 
-Run by ``SimSensors`` (``worker=True``) as ``python -m rplat.adapters.sensors._sim_worker <in fd> <out fd>``, in a
-session of its own, so a Ctrl-C at the terminal or a closed terminal never reaches it: its parent ends it. Its two
+Run by ``SimSensors`` (``worker=True``) as ``python -m rplat.adapters.sensors._sim_worker <in fd> <out fd> <parent
+pid>``, in a session of its own, so a Ctrl-C at the terminal or a closed terminal never reaches it: its parent ends it,
+and it ends itself within ``PARENT_CHECK_S`` of its parent's death, even in the middle of a drawing. Its two
 pipes carry pickled messages (``multiprocessing.connection``):
 
 - in: ``("init", cell class, its model, renderer name, (rows, cols), [sim camera per role], jpeg quality)`` once,
@@ -28,6 +29,24 @@ def _quiet_signals() -> None:
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), signal.SIG_IGN)
     signal.pthread_sigmask(signal.SIG_SETMASK, [])  # a parent's blocked stop signals do not carry over
+
+
+#: how often the worker checks that its parent is still there (a drawing that never returns cannot read the
+#: end of its pipe, so the pipe alone is not enough)
+PARENT_CHECK_S = 0.5
+
+
+def _watch_parent(parent: int) -> None:
+    """End this process the moment its parent is gone, whatever its main thread is doing."""
+    import os
+    import threading
+
+    def watch() -> None:
+        while os.getppid() == parent:
+            time.sleep(PARENT_CHECK_S)
+        os._exit(0)
+
+    threading.Thread(target=watch, name="parent-watch", daemon=True).start()
 
 
 def _jpeg(img: Any, quality: int) -> bytes:
@@ -83,7 +102,10 @@ def serve(rx: Any, tx: Any) -> int:
 def main(argv: list[str]) -> int:
     from multiprocessing.connection import Connection
 
+    import os
+
     _quiet_signals()
+    _watch_parent(int(argv[2]) if len(argv) > 2 else os.getppid())
     rx, tx = Connection(int(argv[0]), writable=False), Connection(int(argv[1]), readable=False)
     try:
         return serve(rx, tx)

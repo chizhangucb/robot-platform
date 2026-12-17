@@ -116,7 +116,8 @@ class _CameraWorker:
         p_in, c_out = os.pipe()  # worker to parent
         try:
             self._proc = subprocess.Popen(
-                [sys.executable, "-P", "-m", "rplat.adapters.sensors._sim_worker", str(c_in), str(c_out)],
+                [sys.executable, "-P", "-m", "rplat.adapters.sensors._sim_worker", str(c_in), str(c_out),
+                 str(os.getpid())],
                 pass_fds=(c_in, c_out), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 start_new_session=True)
         except BaseException:
@@ -268,6 +269,7 @@ class SimSensors(Sensors):
         self._worker_on = worker
         self._quality = jpeg_quality
         self._worker: _CameraWorker | None = None
+        self._ender: Any = None
         self._renderer_name = renderer
         self._owns_robot = robot is None
         self._robot = Sim6Arm(clock=clock) if robot is None else robot
@@ -317,8 +319,13 @@ class SimSensors(Sensors):
 
     def _start_worker(self) -> None:
         """Start the camera worker and wait for its first frame, of the cell as it is now: a read never waits."""
+        clock = self._clock  # not a bound method: the worker's thread must not keep these sensors alive
+
+        def now_ns() -> int:
+            return int(clock() * 1e9)
+
         w = _CameraWorker(self._robot, self._renderer_name, (self._rows, self._cols), list(self._bound.values()),
-                          self._quality, self._now_ns)
+                          self._quality, now_ns)
         try:
             n = w.post(self._now_ns(), self._robot.scene_state())
             if not w.ready.wait(WORKER_READY_S) or not w.wait_for(n, WORKER_READY_S):
@@ -328,12 +335,18 @@ class SimSensors(Sensors):
             w.close()
             raise
         self._worker = w
+        # the worker's thread keeps the worker itself alive, so its own finalizer would wait for the interpreter's
+        # exit: sensors dropped without close end their worker when they are collected
+        self._ender = weakref.finalize(self, w.close)
 
     def close(self) -> None:
         self._open = False
         w, self._worker = self._worker, None
+        ender, self._ender = self._ender, None
         try:
-            if w is not None:
+            if ender is not None:
+                ender()  # closes the worker once, here or at collection, never twice
+            elif w is not None:
                 w.close()
         finally:
             if self._owns_robot:

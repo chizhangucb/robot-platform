@@ -238,3 +238,27 @@ def test_a_hung_camera_worker_ends_the_episode_held_by_name_and_the_run_still_en
     assert len(sessions) == 1 and SessionReader(sessions[0]).sealed
     ends = [e["data"]["reason"] for e in SessionReader(sessions[0]).events() if e["type"] == "episode_end"]
     assert ends == ["aborted"]
+
+
+def test_a_stop_during_the_end_of_episode_frame_wait_ends_that_wait_at_once():
+    """The episode's end waits for the worker's frame of that moment in short steps: a stop that lands meanwhile ends
+    the wait within a step, never after ``FRESH_FRAME_WAIT_S``."""
+    import threading
+    from types import SimpleNamespace
+
+    from rplat.station import loop as L
+
+    s0 = SimpleNamespace(latched=False)
+    asked = []
+
+    def wait_for_frame(timeout_s):  # a worker that never finishes the frame
+        asked.append(timeout_s)
+        time.sleep(timeout_s)
+        return False
+
+    stub = SimpleNamespace(s0=s0, sensors=SimpleNamespace(worker=True, wait_for_frame=wait_for_frame))
+    threading.Timer(0.05, lambda: setattr(s0, "latched", True)).start()
+    t = time.monotonic()
+    assert L.ControlLoop._fresh_frame(stub) is False
+    assert time.monotonic() - t < 0.05 + 5 * L.FRESH_FRAME_STEP_S + 0.05 < L.FRESH_FRAME_WAIT_S
+    assert asked and max(asked) <= L.FRESH_FRAME_STEP_S
