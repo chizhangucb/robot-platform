@@ -609,7 +609,8 @@ class Fence:
         hit = touches(tool, args)
         if hit:  # one excerpt of model text per reason: the first place, then the other items by name
             items = list(dict.fromkeys(i for i, _ in hit))
-            more = f" (and {len(hit) - 1} more, naming {', '.join(items)})" if len(hit) > 1 else ""
+            more = (f" (and {len(hit) - 1} more place{'s' if len(hit) > 2 else ''}; the call names "
+                    f"{', '.join(items)})" if len(hit) > 1 else "")
             raise Violation(items[0], f"{hit[0][1]} names {hit[0][0]}{more}", items)
         spec = TOOLS.get(tool) if isinstance(tool, str) else None
         if spec is None:
