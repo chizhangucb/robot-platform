@@ -6,7 +6,8 @@ from rplat.safety.conformance import fake_write_output
 from rplat.slots import SignalSpec, Unsupported
 from rplat.slots.ops import SIGNAL_TYPES
 
-pytestmark = slot_targets("line_io")
+# the test-server adapters (modbus_testserver, opcua_testserver) talk TCP to a server they start on 127.0.0.1 only
+pytestmark = [slot_targets("line_io"), pytest.mark.enable_socket, pytest.mark.allow_hosts(["127.0.0.1"])]
 
 SAMPLE = {"bool": True, "int": 3, "float": 1.5}
 WRONG = {"bool": "yes", "int": "3", "float": "1.5"}
