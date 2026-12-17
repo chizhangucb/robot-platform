@@ -347,18 +347,18 @@ class System0:
         """A stop signal (Ctrl-C, SIGTERM): set the latch now, from the stop thread or the main thread's handler,
         whatever the control thread is doing. Only the flag: the listeners (the session file's ``stop_latch`` event)
         are told once the write it came in is done."""
-        return self.latch._trip(f"operator stop: {name}", "signal")
+        return self.latch._trip(f"operator stop: {name}", "signal").tell
 
     def _scope_ended(self, gen: int) -> Callable[[], None] | None:
         """The stop scope numbered ``gen`` is ending: if this System 0 armed under it and is armed, set the latch now,
         as a stop signal would (only the flag; the listeners are told after). Plain reads, no lock, no I/O."""
         if self._armed and self.stop_scope == gen:
             return self.latch._trip("the stop scope this System 0 armed under ended while it was armed: no stop "
-                                    "signal could reach it", "stop_scope")
+                                    "signal could reach it", "stop_scope").tell
         return None
 
     def _set_latch(self, reason: str) -> None:
-        tell = self.latch._trip(reason, "system0")
+        tell = self.latch._trip(reason, "system0").tell
         if tell is not None:
             tell()
 
@@ -555,16 +555,17 @@ class System0:
         lock stays busy (a write or a start stuck in bus I/O, or commands still coming), the watchdog is stopped
         lock free and the lock holder ends the start itself when it next checks the latch.
 
-        It ends only a start from before its own set: if a person cleared the latch and started again while this
-        hold's listeners ran (a slow session file write), that new start is not this hold's to end."""
-        tell, mine = None, None
+        It ends only a start from before the set it belongs to (``StopLatch._trip``): if a person cleared the latch
+        and started again while this hold's listeners ran (a slow session file write), or while it was still on its
+        way to the latch (it joins the set that person cleared), that new start is not this hold's to end."""
+        mine = None
         try:  # an interrupt as the latch is set still ends the start below
-            tell = self.latch._trip(reason, "system0")
-            mine = self.latch.trips  # the count this hold's set left: a start at or past it came after the stop
-            if tell is not None:
-                tell()
+            trip = self.latch._trip(reason, "system0")
+            mine = trip.number  # the set it belongs to (made or joined): a start at or past it came after that set
+            if trip.tell is not None:
+                trip.tell()
         finally:
-            if mine is None:
+            if mine is None:  # interrupted before the latch said which set: the latest, which is at or past this hold's
                 mine = self.latch.trips
             if self._lock.acquire(timeout=max(self.limits.watchdog_s / 4, 0.01)):
                 try:
@@ -580,9 +581,8 @@ class System0:
     def _hold(self, reason: str) -> None:
         """``hold`` for a caller that holds the lock: the latch, the listeners, then the end of the start, which
         runs even if a listener raised (an interrupt while the event is written), so the start never stays armed."""
-        tell = None
         try:
-            tell = self.latch._trip(reason, "system0")
+            tell = self.latch._trip(reason, "system0").tell
             if tell is not None:
                 tell()
         finally:
