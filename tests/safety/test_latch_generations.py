@@ -11,8 +11,13 @@ person's clear and a new start between the first racer's end and the second's. A
 
 - no command reaches the arm while the latch is set;
 - a recording is never marked whole while a set of the latch since it began has no ``stop_latch`` event in it;
-- a new run is ended only by a set of the latch that is still in place, with its hold recorded.
+- a new run is ended only by a set of the latch that is still in place, with its hold recorded;
+- once every set is told nothing stale is owed: a file that holds every stop event is marked whole.
+
+The same for a person's clear paused at each of its lines while another stop sets the latch, and for a hold that gave
+up on the command lock while a person clears and starts again (the live review lane's notes, round 2).
 """
+import inspect
 import itertools
 import sys
 import threading
@@ -110,9 +115,10 @@ class Racer:
         assert not self.thread.is_alive()
 
 
-def race(early_line, late_line):
+def race(early_line, late_line, clear=True):
     """``early`` and ``late`` both hold, each paused at its line; ``early`` is let go to its end; a person clears the
-    latch, a new recording and a new run begin and command; then ``late`` is let go. Returns what was seen."""
+    latch (unless not ``clear``), a new recording and a new run begin and command; then ``late`` is let go. Returns
+    what was seen."""
     arm = FakeArm()
     arm.connect()
     s0 = System0(arm, SafetyLimits.from_equipment(arm.equipment(), watchdog_s=2.0, max_step=10.0))
@@ -151,21 +157,24 @@ def race(early_line, late_line):
     early.finish()
     command()
     clears = 0
-    if s0.latched:
+    if clear and s0.latched:
         s0.clear_latch(PERSON)
         clears = 1
     second = Recording(s0, file)
-    s0.start()
+    started_again = not s0.latched
+    if started_again:
+        s0.start()
     holds_at_start = len(s0.holds)
     command()
-    both = ((first, lambda: clears + s0.latched), (second, lambda: int(s0.latched)))
+    # sets since each began: with no clear the one set came before the second recording began
+    both = ((first, lambda: clears + s0.latched), (second, lambda: int(s0.latched) if clears else 0))
     late.release()
     if late.heard.is_set():  # its event is on its way: neither recording may be whole without it
         check(*both)
     late.finish()
     command()
     check(*both)
-    seen.update(armed=s0.armed, latched=s0.latched, new_run_holds=len(s0.holds) - holds_at_start,
+    seen.update(started_again=started_again, armed=s0.armed, latched=s0.latched, new_run_holds=len(s0.holds) - holds_at_start,
                 second_stop_events=second.stop_events(), untold=s0.latch._untold_since(0))
     s0.hold("end of test")
     return seen
@@ -179,18 +188,24 @@ def _short_wait(monkeypatch):
     monkeypatch.setattr(loop_mod, "STOP_EVENT_WAIT_S", 0.002)  # a set still untold here is untold for good
 
 
+@pytest.mark.parametrize("clear", [True, False], ids=["clear", "no_clear"])
 @pytest.mark.parametrize(("early_line", "late_line"), PAIRS)
-def test_a_set_from_before_a_clear_never_changes_the_latch_after_it(early_line, late_line):
-    seen = race(early_line, late_line)
+def test_a_set_from_before_a_clear_never_changes_the_latch_after_it(early_line, late_line, clear):
+    """With no clear between them: two stops at once (the live lane's note, a stale owed entry made a file that
+    holds its stop event wait the full second and say it is not whole)."""
+    seen = race(early_line, late_line, clear)
     assert seen["wrote_while_set"] == [], seen  # no command reaches the arm while the latch is set
     for whole, sets, events in seen["checks"]:  # never whole while a set since it began has no event in it
         assert not whole or events >= sets, seen
-    if not seen["armed"]:  # the new run was ended: only by a set still in place, recorded as a hold
+    if not seen["started_again"]:
+        assert seen["latched"] and not seen["armed"], seen
+    elif not seen["armed"]:  # the new run was ended: only by a set still in place, recorded as a hold
         assert seen["latched"] and seen["new_run_holds"] >= 1, seen
         assert seen["second_stop_events"] >= 1 or not seen["checks"][-1][0], seen
     else:
         assert not seen["latched"], seen
     assert seen["untold"] == [], seen  # every set made was told
+    assert all(whole for whole, _, _ in seen["checks"][-2:]), seen  # and nothing stale is owed: both files whole
 
 
 def test_a_handler_that_sets_the_latch_inside_a_set_on_its_own_thread_makes_one_set():
@@ -222,3 +237,105 @@ def test_a_handler_that_sets_the_latch_inside_a_set_on_its_own_thread_makes_one_
         sets = [e for e in file if e["type"] == "stop_latch_set"]
         assert s0.latched and not s0.armed and len(sets) == 1 and len(s0.holds) == 1, (line, sets, s0.holds)
         assert s0.latch._untold_since(0) == [] and s0.latch.trips == 1, line
+
+
+def _lines(fn):
+    code = fn.__code__
+    return sorted({ln for _, _, ln in code.co_lines() if ln is not None and ln > code.co_firstlineno})
+
+
+@pytest.mark.parametrize("line", _lines(StopLatch.clear))
+def test_a_clear_paused_at_any_line_never_hides_a_set(line):
+    """A person's clear is paused at ``line`` while a monitor sets the latch: before the clear's store it joins the
+    set being cleared, after it it makes a new one. Either way every set has its one event and nothing is owed
+    (the live lane saw 8 in 20000 hot runs leave a set with no event and nothing owed, on 1c7c65f and main)."""
+    latch = StopLatch()
+    events: list = []
+    latch.subscribe(lambda e: events.append(e["type"]))
+    latch.set("first", "test")
+    code = StopLatch.clear.__code__
+    at, go = threading.Event(), threading.Event()
+
+    def tracer(frame, event, arg):
+        if frame.f_code is not code:
+            return tracer if event == "call" and frame.f_code.co_name == "clear" else None
+        if event == "line" and frame.f_lineno == line and not at.is_set():
+            at.set()
+            assert go.wait(WAIT_S)
+        return tracer
+
+    def person():
+        sys.settrace(tracer)
+        try:
+            latch.clear(PERSON)
+        finally:
+            sys.settrace(None)
+
+    t = threading.Thread(target=person, daemon=True)
+    t.start()
+    while not (at.is_set() or not t.is_alive()):
+        at.wait(0.001)
+    latch.set("monitor", "test")
+    go.set()
+    t.join(WAIT_S)
+    assert not t.is_alive()
+    assert events.count("stop_latch_set") == latch.trips, (line, events, latch.trips)
+    assert events.count("stop_latch_cleared") == latch.trips - latch.is_set, (line, events)
+    assert latch._untold_since(0) == [], line
+
+
+def _hold_lines_after_the_lock():
+    src, first = inspect.getsourcelines(System0.hold)
+    ask = first + next(i for i, s in enumerate(src) if "self._lock.acquire" in s)
+    return [ln for ln in _lines(System0.hold) if ln > ask]
+
+
+@pytest.mark.parametrize("line", _hold_lines_after_the_lock())
+def test_a_hold_that_gave_up_on_the_lock_never_stops_a_new_runs_watchdog(line):
+    """A hold gives up on the busy lock and is paused at ``line``; its run ends at the lock holder's next check, a
+    person clears and starts again, then it goes on. The new run is not its run: its watchdog keeps running, no hold
+    is recorded for it, and it commands on. On 1c7c65f the hold had read the old run's count before the new start
+    and stopped the new run's watchdog (the live lane's note: the next command held with "watchdog is not running")."""
+    arm = FakeArm()
+    arm.connect()
+    s0 = System0(arm, SafetyLimits.from_equipment(arm.equipment(), watchdog_s=2.0, max_step=10.0))
+    s0.start()
+    s0.command(np.zeros(6))
+    code = System0.hold.__code__
+    at, go, done = threading.Event(), threading.Event(), threading.Event()
+
+    def tracer(frame, event, arg):
+        if frame.f_code is not code:
+            return tracer if event == "call" and frame.f_code.co_name == "hold" else None
+        if event == "line" and frame.f_lineno == line and not at.is_set():
+            at.set()
+            assert go.wait(WAIT_S)
+        return tracer
+
+    def monitor():
+        sys.settrace(tracer)
+        try:
+            s0.hold("monitor")
+        finally:
+            sys.settrace(None)
+            done.set()
+
+    t = threading.Thread(target=monitor, daemon=True)
+    with s0._lock:  # busy past a quarter of the watchdog time: the hold gives up on it
+        t.start()
+        while not (at.is_set() or done.is_set()):
+            at.wait(0.001)
+    if not at.is_set():
+        t.join(WAIT_S)
+        pytest.skip(f"line {line} does not run for a hold that gave up on the lock")
+    with pytest.raises(StopLatched):
+        s0.command(np.zeros(6))  # the lock holder's next check ends the first run
+    s0.clear_latch(PERSON)
+    s0.start()
+    holds = len(s0.holds)
+    go.set()
+    t.join(WAIT_S)
+    assert not t.is_alive()
+    assert s0.armed and s0._watchdog.alive and len(s0.holds) == holds, (line, s0.armed, s0._watchdog.alive)
+    s0.command(np.zeros(6))  # the new run goes on
+    s0.hold("end of test")

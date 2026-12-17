@@ -65,6 +65,12 @@ class Watchdog:
         thread only ever sees its own stop event, so a new ``arm`` never revives an old thread."""
         self._stop.set()
 
+    def stopper(self) -> Callable[[], None]:
+        """The call that stops the run armed now, and only that one: a later ``arm`` makes a new stop event this
+        never sets. For a caller deciding without System 0's lock whether to stop the watchdog (a timed-out hold):
+        take it before reading which run is armed, so a run armed after the read is never stopped by it."""
+        return self._stop.set
+
     def _run(self, stop: threading.Event) -> None:
         from rplat import stop_signals
 

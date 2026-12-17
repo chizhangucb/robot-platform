@@ -136,7 +136,7 @@ class StopLatch:
         """The sets numbered after ``trips`` whose listeners are not told yet (sorted): a set whose follow-up has not
         run yet, or never will (an interrupt as its event was built). A recording that began at ``trips`` is not
         whole while any is listed. Reads only (the count, then each number): safe from any thread."""
-        return [n for n in range(trips + 1, len(self._sets) + 1) if n not in self._told]
+        return [n for n in range(max(trips, 0) + 1, len(self._sets) + 1) if n not in self._told]  # sets are 1 up
 
     def clear(self, by: Identity) -> None:
         """A person clears the latch. Motion still needs a new start through the motion gate afterwards."""

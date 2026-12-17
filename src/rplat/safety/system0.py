@@ -573,10 +573,12 @@ class System0:
                         self._end_start(reason)
                 finally:
                     self._lock.release()
-            elif self._trips_at_start < mine:
-                self._watchdog.disarm()
-                if self._armed:
-                    self._record_hold(reason)
+            else:  # without the lock: a person may clear and start again meanwhile, and that run is not this hold's
+                stop_watchdog = self._watchdog.stopper()  # first: a start after this arms a watchdog it never stops
+                if self._trips_at_start < mine:  # start sets its count before it arms its watchdog
+                    stop_watchdog()
+                    if self._armed and self._trips_at_start < mine:  # a run armed since reads a count past mine
+                        self._record_hold(reason)
 
     def _hold(self, reason: str) -> None:
         """``hold`` for a caller that holds the lock: the latch, the listeners, then the end of the start, which
