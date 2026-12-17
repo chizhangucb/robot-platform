@@ -448,10 +448,12 @@ def _commit(platform: Any, *, station: Any, workspace_id: str, action: str, memb
 
 
 def promote(platform: Any, checkpoint_id: str, *, station: str = "sim6", member_id: str, workspace_id: str,
-            comparison_id: str | None = None, wiring: Any = None, allow_fakes: bool = False) -> Any:
+            comparison_id: str | None = None, wiring: Any = None, allow_fakes: bool = False,
+            expect_rows: int | None = None) -> Any:
     """Make ``checkpoint_id`` the station's default, recorded as a ``promote`` row. Refused (``PromotionRefused``,
     nothing recorded) unless it passes A10's start verification here, is in this workspace, and is not already the
-    station's default. A ``comparison_id`` must be about this checkpoint, must not be a result set beside a round's
+    station's default. ``expect_rows``: refused unless the station's promotion history still has exactly that many
+    rows at the commit, so a caller that decided on what it read never stacks on a switch made since (C02). A ``comparison_id`` must be about this checkpoint, must not be a result set beside a round's
     (C04 ``beside_mark``: it never backs a promotion), must stand now (``comparison_standing``: it recomputes, and
     every judge that scored it counts), and its baseline must be the checkpoint this promotion replaces (what the
     station runs now), checked at the write."""
@@ -488,6 +490,12 @@ def promote(platform: Any, checkpoint_id: str, *, station: str = "sim6", member_
     reconcile(platform.meta, st, workspace_id)  # log a restore a stopped run left unlogged before stacking on it
 
     def decide(h: History) -> tuple[str, str | None]:
+        if expect_rows is not None and len(h.rows) != expect_rows:
+            raise PromotionRefused(f"station {st.name}'s promotion history moved on: {len(h.rows)} rows, not the "
+                                   f"{expect_rows} this promotion was decided on (newest: {h.rows[-1].action} of "
+                                   f"{h.rows[-1].checkpoint_id})" if h.rows else
+                                   f"station {st.name}'s promotion history is not the {expect_rows} rows this "
+                                   "promotion was decided on")
         found = h.regressions_of(checkpoint_id)  # first: a regressed current default is not "already the default"
         if found:
             raise PromotionRefused(f"checkpoint {checkpoint_id} has a recorded regression on station {st.name} "

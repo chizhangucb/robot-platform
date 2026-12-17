@@ -420,6 +420,7 @@ class _Station:
     promotion_id: str | None = None
     check: Any = None  # the decisive regression_check event on our promotion
     after: Any = None  # the row after ours, when the station left our promotion
+    n_rows: int = 0  # how many promotion rows the history had when this state was read
 
     def to_dict(self) -> dict[str, Any]:
         c = self.check.data if self.check is not None else {}
@@ -438,6 +439,12 @@ def _station_state(meta: Any, ws: str, sid: str, name: str, ck: str, began: Any)
     from rplat.improve.promote import history
 
     h = history(meta, ws, sid)
+    st = _read_state(h, sid, name, ck, began)
+    st.n_rows = len(h.rows)
+    return st
+
+
+def _read_state(h: Any, sid: str, name: str, ck: str, began: Any) -> _Station:
     runs, why = h.runnable(name)
     if began is None:
         return _Station(sid, name, "waiting", runs, why)
@@ -574,7 +581,8 @@ def _run_stage(ctx: _Ctx, k: int) -> tuple[str, list[str], list[_Station]]:
             continue
         try:
             promote(ctx.platform, ctx.ck, station=s.name, member_id=ctx.member_id, workspace_id=ctx.ws,
-                    wiring=ctx.wirings[sid], allow_fakes=ctx.allow_fakes)
+                    wiring=ctx.wirings[sid], allow_fakes=ctx.allow_fakes,
+                    expect_rows=began.data["stations"][sid]["next_seq"])  # never over a switch made since
         except PromotionRefused as e:
             return "held", [f"{s.name}: not switched to {ctx.ck}: {r}" for r in e.reasons], [state(x) for x in stage]
         except PointerStale as e:  # the row landed; the history is what runs. Hold: a person looks first
@@ -592,12 +600,17 @@ def _run_stage(ctx: _Ctx, k: int) -> tuple[str, list[str], list[_Station]]:
             res = check_regression(ctx.platform, station=s.name, member_id=ctx.member_id, workspace_id=ctx.ws,
                                    rule=ctx.rule, **_wired(ctx, sid))
         except (CheckRefused, PromotionRefused) as e:
-            return "held", [f"{s.name}: the regression check did not run: {r}" for r in e.reasons], \
-                [state(x) for x in stage]
-        except Exception as e:  # noqa: BLE001 (an error is no verdict: the stage holds, named, never advances)
-            return "held", [f"{s.name}: the regression check failed: {type(e).__name__}: {' '.join(str(e).split())}"], \
-                [state(x) for x in stage]
+            failed = [f"{s.name}: the regression check did not run: {r}" for r in e.reasons]
+        except Exception as e:  # noqa: BLE001 (an error is no verdict of its own: read back what was recorded)
+            failed = [f"{s.name}: the regression check failed: {type(e).__name__}: {' '.join(str(e).split())}"]
+        else:
+            failed = None
         s = state(sid)
+        if failed is not None:  # a regression it recorded before failing still rolls back; anything else holds
+            if s.state == "regressed":
+                return "regressed", [f"{s.name}: {ctx.ck} regressed (check {s.check.id})", *failed], \
+                    [state(x) for x in stage]
+            return "held", failed, [state(x) for x in stage]
         if s.state == "regressed":
             return "regressed", [f"{s.name}: {r}" for r in res.reasons], [state(x) for x in stage]
         if s.state != "passed":
@@ -611,11 +624,16 @@ def _run_stage(ctx: _Ctx, k: int) -> tuple[str, list[str], list[_Station]]:
 
 
 def _rollback(ctx: _Ctx, upto: int) -> list[dict[str, Any]]:
-    """Take ``ctx.ck`` off every station this rollout switched in stages ``0..upto``, newest stage first: a station
-    still on its promotion from this rollout gets the checkpoint it ran before the stage, through ``promote``.
-    Returns what happened at each station of a begun stage."""
-    from rplat.improve.promote import PointerStale, PromotionRefused, promote
+    """Take ``ctx.ck`` off every station this rollout switched in stages ``0..upto``, newest stage first, read from
+    each station's history: a station whose newest row is still this rollout's promotion gets back the checkpoint
+    it ran before the stage, through ``promote``, only over that row; one whose regression is recorded but whose
+    restore never landed (a run stopped between them) is restored by A11's ``check_regression`` on the stored
+    verdict, which runs no trials. Returns what happened at each station of a begun stage."""
+    from rplat.improve.promote import CheckRefused, PointerStale, PromotionRefused, check_regression, promote
     from rplat.schema import Event
+
+    def no_trials(*a: Any, **k: Any) -> Any:
+        raise RuntimeError("a rollback never runs trials: the verdict it restores on is already recorded")
 
     done = []
     for k in range(upto, -1, -1):
@@ -630,12 +648,27 @@ def _rollback(ctx: _Ctx, upto: int) -> list[dict[str, Any]]:
                 row["result"] = "never switched"
             elif s.state == "moved_on":
                 row["result"] = f"moved on outside this rollout, runs {s.runs}"
-            elif s.runs != ctx.ck:
-                row["result"] = f"off {ctx.ck}: runs {s.runs}" if s.runs else f"runs nothing: {s.runs_problem}"
+            elif s.after is not None:  # a row after ours: A11's restore, or a switch made since; not ours to undo
+                row["result"] = f"off {ctx.ck}: {s.after.action} {s.after.id} of {s.after.checkpoint_id}, runs " + \
+                    (s.runs or f"nothing: {s.runs_problem}")
+            elif s.state == "regressed":
+                try:
+                    res = check_regression(ctx.platform, station=s.name, member_id=ctx.member_id,
+                                           workspace_id=ctx.ws, rule=ctx.rule, wiring=ctx.wirings[sid],
+                                           allow_fakes=ctx.allow_fakes, runner=no_trials)
+                    after = _station_state(ctx.meta, ctx.ws, sid, ctx.name(sid), ctx.ck, began)
+                    row["result"] = (f"restored {after.runs} on the recorded verdict {res.event.id}"
+                                     if after.after is not None and after.runs not in (None, ctx.ck) else
+                                     f"NOT restored on the recorded verdict: {'; '.join(res.reasons)}")
+                except (CheckRefused, PromotionRefused) as e:
+                    row["result"] = f"NOT restored: {e}"
+                except Exception as e:  # noqa: BLE001 (named, never skipped: the station is listed not restored)
+                    row["result"] = f"NOT restored: {type(e).__name__}: {' '.join(str(e).split())}"
             else:
                 try:
                     rec = promote(ctx.platform, back, station=s.name, member_id=ctx.member_id, workspace_id=ctx.ws,
-                                  wiring=ctx.wirings[sid], allow_fakes=ctx.allow_fakes)
+                                  wiring=ctx.wirings[sid], allow_fakes=ctx.allow_fakes,
+                                  expect_rows=s.n_rows)  # only over our promotion, still the newest row
                     row["result"], row["promotion_id"] = f"restored {back}", rec.id
                 except PointerStale as e:
                     row["result"], row["promotion_id"] = f"restored {back} (pointer stale: {e})", e.record.id

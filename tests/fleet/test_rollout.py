@@ -349,6 +349,91 @@ def test_a_second_run_of_the_same_rollout_is_refused_while_one_holds_it(fleet):
     assert ro.status(p, r.id, workspace_id=WS).running is False
 
 
+def test_a_regression_recorded_before_the_check_errors_still_rolls_the_fleet_back(fleet, monkeypatch):
+    """check_regression records the verdict and restores, then fails: the recorded verdict decides, not the error."""
+    p, f = fleet
+    bad = stations(p)[1]  # stage 2: t-01 passed, t-03 promoted before t-02's check
+    real = pm._log_restore
+
+    def log_then_fail(*a, **k):
+        real(*a, **k)
+        raise RuntimeError("seeded: failed after the restore was logged")
+    monkeypatch.setattr(pm, "_log_restore", log_then_fail)
+    r, rep = go(p, f, f.good2, runner=seeded(regress={bad.id}))
+    assert rep.status == "rolled_back" and rep.not_restored == [], (rep.status, rep.reasons)
+    assert any("seeded: failed after the restore was logged" in x for x in rep.reasons)
+    assert set(runs(p).values()) == {f.good}
+    assert {p.meta.get(Station, s.id).live_checkpoint_id for s in stations(p)} == {f.good}
+
+
+def test_a_restore_stopped_after_its_verdict_is_finished_on_resume(fleet, monkeypatch):
+    p, f = fleet
+    bad = stations(p)[1]
+    real = pm._restore
+
+    def die(*a, **k):
+        raise SystemExit("seeded: stopped after the verdict, before the restore row")
+    monkeypatch.setattr(pm, "_restore", die)
+    r = ro.start(p, f.good2, workspace_id=WS, member_id=f.alice, template=template(p, f), rule=RULE,
+                 allow_fakes=True)
+    with pytest.raises(SystemExit):
+        ro.advance(p, r.id, workspace_id=WS, member_id=f.alice, allow_fakes=True, runner=seeded(regress={bad.id}))
+    monkeypatch.setattr(pm, "_restore", real)
+    h = history(p.meta, WS, bad.id)
+    assert h.rows[-1].checkpoint_id == f.good2 and runs(p)[bad.name] is None  # verdict recorded, no restore
+    calls = []
+    rep = ro.advance(p, r.id, workspace_id=WS, member_id=f.alice, allow_fakes=True, runner=seeded(calls=calls))
+    assert rep.status == "rolled_back" and rep.not_restored == [], (rep.reasons, rep.not_restored)
+    assert calls == []  # restored on the stored verdict: no trial ran again
+    assert [(x.action, x.checkpoint_id) for x in history(p.meta, WS, bad.id).rows[-2:]] == \
+        [("promote", f.good2), ("rollback", f.good)]
+    assert set(runs(p).values()) == {f.good}
+    assert {p.meta.get(Station, s.id).live_checkpoint_id for s in stations(p)} == {f.good}
+
+
+def test_a_station_switched_after_the_stage_read_it_is_never_overwritten(fleet, monkeypatch):
+    """Someone promotes t-02 between the rollout's read and its switch: the switch is refused at the commit."""
+    p, f = fleet
+    real = pm.promote
+    slipped = []
+
+    def promote(platform, ck, *, station, **kw):
+        if station == "t-02" and ck == f.good2 and not slipped:
+            slipped.append(real(platform, f.worse, station=station, member_id=f.alice, workspace_id=WS,
+                                wiring=kw["wiring"], allow_fakes=True))
+        return real(platform, ck, station=station, **kw)
+    monkeypatch.setattr(pm, "promote", promote)
+    r, rep = go(p, f, f.good2, runner=seeded())
+    assert rep.status == "halted" and rep.current_stage == 1
+    assert any(x.startswith("t-02: not switched to") and "history moved on" in x for x in rep.reasons), rep.reasons
+    rows = history(p.meta, WS, stations(p)[1].id).rows
+    assert rows[-1].id == slipped[0].id and runs(p)["t-02"] == f.worse  # never stacked over
+    assert rep.stages[1][0]["state"] == "moved_on"
+
+
+def test_the_rollback_never_restores_over_a_switch_made_since(fleet, monkeypatch):
+    """A later stage regresses; t-01 is switched by someone else between the rollback's read and its restore."""
+    p, f = fleet
+    sts = stations(p)
+    real = pm.promote
+    slipped = []
+
+    def promote(platform, ck, *, station, **kw):
+        if station == "t-01" and ck == f.good and not slipped:  # the rollback's restore of t-01
+            slipped.append(real(platform, f.worse, station=station, member_id=f.alice, workspace_id=WS,
+                                wiring=kw["wiring"], allow_fakes=True))
+        return real(platform, ck, station=station, **kw)
+    monkeypatch.setattr(pm, "promote", promote)
+    r, rep = go(p, f, f.good2, runner=seeded(regress={sts[3].id}))
+    assert rep.status == "rolled_back"
+    rows = history(p.meta, WS, sts[0].id).rows
+    assert rows[-1].id == slipped[0].id and runs(p)["t-01"] == f.worse  # the rollback did not stack over it
+    end = events(p, r.id, ro.END_EVENT)[0]
+    t01 = next(x for x in end.data["rollback"] if x["station"] == "t-01")
+    assert t01["result"].startswith("NOT restored:") and "history moved on" in t01["result"]
+    assert runs(p)["t-02"] == f.good == runs(p)["t-03"]
+
+
 # ---------------------------------------------------------------- rights and workspace
 
 
