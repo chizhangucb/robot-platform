@@ -19,7 +19,8 @@ One episode, all on one tick schedule (tick ``k`` is due at ``t0 + k * period``)
    start pose is checked again on a fresh reading right before the first policy command: an arm pushed off it while
    the call ran blocks the episode.
 5. ``episode_start``, then policy ticks: the executor picks each tick's row (``late`` and ``stale`` flags, see
-   ``rplat.station.executor``), System 0 checks and writes it, and the loop records the commanded action, the
+   ``rplat.station.executor``), System 0 checks and writes it (under the policy's halt lock, from the last look at
+   the halt through the write: a policy that halted gets a hold instead), and the loop records the commanded action, the
    applied action and the control step with its control source and chunk provenance. After the command it reads
    the arm and the cameras, records them, and starts the next policy call when one is due. A camera on its own
    clock (a real one; a simulated station on real time, whose cameras a worker process draws, CHI-1155) hands over
@@ -58,7 +59,10 @@ first: the stop handler is in place for the whole episode (``rplat.stop_signals.
 arms until after it disarms, and sets the latch as its first step, with no I/O and no lock, from a stop thread that
 never waits for this one (a chunk write, a lock wait). Only then does anything else run (the interrupt, a failure
 record). The stop event names the arm write in flight at the latch, if any, with its control step (ADR 0007).
-Only the main thread can put the handler in place: an episode off it arms only while a main thread scope has
+The stop event is recorded before the episode ends and before the file is marked whole,
+on whatever thread runs the episode: a stop thread's latch leaves telling the listeners to the main thread, which a
+server may keep idle in its event loop, so an episode off it records the event itself. A file whose latch was set
+while the loop ran is never marked whole without that event. Only the main thread can put the handler in place: an episode off it arms only while a main thread scope has
 (``stop_signals.stop_path``), else it refuses (``NoStopPath``) before System 0 starts, and holds before its first
 write if System 0 armed with no handler in place (the scope ended between the check and the start). That scope
 cannot end under it: its end latches every System 0 armed under it before the handler goes back.
@@ -531,10 +535,17 @@ class ControlLoop:
                  placement: Callable[[], Mapping[str, Any]] | None = None,
                  tick_guard: Callable[[int], None] | None = None,
                  judge: Callable[[], tuple[bool, Mapping[str, Any]]] | None = None,
+                 planner_config_id: str | None = None,
                  on_armed: Callable[[], None] | None = None, on_finished: Callable[[], None] | None = None,
                  arm_guard: Callable[[], contextlib.AbstractContextManager[Any]] | None = None):
-        if control_source not in ("policy", "human"):
-            raise ValueError(f"control_source is policy or human, got {control_source!r}")
+        if control_source not in ("policy", "human", "planner"):
+            raise ValueError(f"control_source is policy, human or planner, got {control_source!r}")
+        if (control_source == "planner") != (planner_config_id is not None) or (
+                planner_config_id is not None and record_checkpoint):
+            raise ValueError("a planner runs the episode exactly when a planner config is given, and then no "
+                             "checkpoint is recorded (ADR 0011: an episode names at most one)")
+        #: the planner config that runs the episode (C06): recorded in ``planner_load`` and ``episode_start``
+        self.planner_config_id = planner_config_id
         #: who the episode's rows come from: ``human`` when the "policy" is a teleop driver (``rplat.station.collect``)
         self.control_source = control_source
         #: False for a source that is not a trained or scripted policy: no checkpoint id in the episode, the chunks or
@@ -629,6 +640,12 @@ class ControlLoop:
         #: System 0 events the loop could not record as they were (a write in flight System 0 could not decide, an
         #: exception recording one): ``mark_whole`` names them as a problem, never marks the file whole
         self._event_problems: list[str] = []
+        #: the latest episode this loop began (its id once the episode opened in the file), whatever ended it
+        self.last_episode: EpisodeResult | None = None
+        #: System 0 event types recorded in this file, and whether its latch was set before this loop began: a latch
+        #: set while this loop ran must have its ``stop_latch`` event in the file before it may say it is whole
+        self._s0_recorded: set[str] = set()
+        self._latched_before = bool(getattr(getattr(system0, "latch", None), "is_set", False))
 
     @staticmethod
     def _verify(policy: Any, ex: Any) -> None:
@@ -643,6 +660,13 @@ class ControlLoop:
                             "call runs: it needs steps_per_call + 1 rows")
         if problems:
             raise LoadRefused("; ".join(problems))
+
+    def applied(self) -> dict[str, float] | None:
+        """The last command System 0 let through, by joint name (``joint_order``), or None before the first. Read
+        from any thread: one reference read of an array the control thread replaces whole, never changes in place.
+        A plan driver holds here when its plan ends (C06): never at a row it proposed that never ran."""
+        a = self._applied
+        return None if a is None else {n: float(x) for n, x in zip(self.order, a)}
 
     # ------------------------------------------------------------ time and records
 
@@ -671,8 +695,34 @@ class ControlLoop:
             t = e.get("t_ns")
             name = {"stop_latch_set": "stop_latch"}.get(e.get("type", ""), e.get("type", "system0"))
             self.w.event(name, d, t_ns=(t + self.clock.offset_ns) if isinstance(t, int) else self._now())
+            self._s0_recorded.add(str(e.get("type")))
         except Exception as err:  # noqa: BLE001 (a closed file must not turn a stop into a crash; listed instead)
             self._event_problems.append(f"{e.get('type')}: not recorded: {type(err).__name__}: {err}")
+
+    def _tell_stop(self) -> None:
+        """System 0's ``stop_latch`` event into the file now, on this thread, if its latch is set and no one has
+        recorded the event yet. A stop signal sets the latch from the stop thread and leaves telling the listeners
+        to the main thread; an episode off it (an agent's run on a server's worker thread) cannot wait for that
+        thread, which may be idle in an event loop or under another library's handlers: the stop would land after
+        the file was sealed. Run before the episode ends and before the file is marked whole. Never raises."""
+        latch = getattr(self.s0, "latch", None)
+        tell = getattr(latch, "_tell_now", None)
+        if tell is None or not getattr(latch, "is_set", False):
+            return
+        try:
+            tell()
+        except Exception as err:  # noqa: BLE001 (listed: the file is then never marked whole)
+            self._event_problems.append(f"stop_latch_set: not recorded: {type(err).__name__}: {err}")
+
+    def _stop_unrecorded(self) -> str | None:
+        """Why the file lacks the stop event of a latch set while this loop ran, or None. Checked only where System
+        0's events reach this loop (it recorded the motion start)."""
+        latch = getattr(self.s0, "latch", None)
+        if latch is None or self._latched_before or not getattr(latch, "is_set", False):
+            return None
+        if "motion_started" not in self._s0_recorded or "stop_latch_set" in self._s0_recorded:
+            return None
+        return f"the stop latch was set ({latch.reason}) but its stop_latch event is not in the file"
 
     def setup(self) -> None:
         """Streams, the clock offset and the policy load. Warm-up runs before every episode (``run_episode``)."""
@@ -685,6 +735,15 @@ class ControlLoop:
         self._event("clock_sync", {"offset_ns": self.clock.offset_ns})
         ex = self.checkpoint.execution
         spec = self.policy.action_spec()
+        if self.planner_config_id is not None:
+            self._event("planner_load", {"planner_config_id": self.planner_config_id,
+                                         "planner_adapter": self.checkpoint.policy_adapter,
+                                         "action_spec": spec.canonical_json(), "action_spec_sha256": spec.sha256(),
+                                         "inference_config": {"steps_per_call": ex.steps_per_call,
+                                                              "horizon": ex.horizon, "dt": ex.dt,
+                                                              "rate_hz": self.settings.rate_hz}})
+            self._set_up = True
+            return
         if not self.record_checkpoint:
             self._event("teleop_load", {"adapter": self.checkpoint.policy_adapter, "action_spec": spec.canonical_json(),
                                         "action_spec_sha256": spec.sha256(),
@@ -858,6 +917,28 @@ class ControlLoop:
             self._record_step(t_issue, commanded, (step.applied, t_applied), source, call_id, offset, flags)
         return t_issue
 
+    def _send(self, pick: Any) -> int:
+        """One policy tick: the picked row through ``_tick``, under the policy's halt lock (``executor.halt``) from
+        the last look at the halt through System 0's write. A policy that halted while this row was being picked
+        (a skill of a plan failed) gets a hold instead: the command System 0 last applied, as this thread holds it.
+        The lock is waited for no longer than the row's own deadline less System 0's margin (a skill still deciding
+        past that): then the tick holds, flagged ``stale``, as for any row whose time passed before it went out.
+        A hold (no row) needs no lock: it moves nothing."""
+        kw: dict[str, Any] = {"source": self.control_source, "call_id": pick.call_id, "offset": pick.offset}
+        if pick.target is None:
+            return self._tick(None, flags=pick.flags, **kw)
+        halt = self.executor.halt
+        with stop_signals.held():  # taken means released: a stop's interrupt waits for the release
+            wait_ns = 0 if pick.deadline_ns is None else pick.deadline_ns - self._margin_ns - self._now()
+            if not halt.lock.acquire(timeout=max(0.0, wait_ns / 1e9)):
+                return self._tick(None, flags=tuple(f for f in pick.flags if f != "late") + ("stale",), **kw)
+            try:
+                if halt.reason is not None:
+                    return self._tick(None, source=self.control_source)
+                return self._tick(pick.target, flags=pick.flags, deadline_ns=pick.deadline_ns, **kw)
+            finally:
+                halt.lock.release()
+
     def system0_margin_ns(self) -> int:
         """How long ``System0.command`` takes from the call to the end of the write: the 95th percentile of the
         last 100 ticks (the median while there are fewer than 20). A single slow call does not hold every row after
@@ -945,6 +1026,7 @@ class ControlLoop:
         index = self._episodes
         self._episodes += 1
         result = EpisodeResult(None, index, "aborted")
+        self.last_episode = result  # named by a caller whose run a stop or a fault ended (no result returned)
         self._flush_calls()  # replies of the episode before: recorded before the reset drops them
         try:
             if st.warm_up:
@@ -1038,6 +1120,7 @@ class ControlLoop:
                                              t_ns=now + clock.offset_ns, task_id=task_id, task_version=task_version,
                                              trial_plan_id=trial_plan_id, trial_index=trial_index,
                                              checkpoint_id=self.checkpoint.id if self.record_checkpoint else None,
+                                             planner_config_id=self.planner_config_id,
                                              initial_condition=recorded_ic)
                         episode_open = True
                 if episode_open:
@@ -1046,9 +1129,7 @@ class ControlLoop:
                         c = pick.stale_call
                         self._event("chunk_stale", {"policy_call_id": c.call_id, "offset": pick.offset,
                                                     "horizon": c.chunk.horizon}, episode_id=result.episode_id)
-                    t_issue = self._tick(pick.target, source=self.control_source, call_id=pick.call_id,
-                                         offset=pick.offset,
-                                         flags=pick.flags, deadline_ns=pick.deadline_ns)
+                    t_issue = self._send(pick)
                     for f in self._last_flags:
                         result.flags[f] = result.flags.get(f, 0) + 1
                     n_policy += 1
@@ -1096,6 +1177,7 @@ class ControlLoop:
                 self.s0.hold(f"abnormal exit: {type(e).__name__}: {e}")
             raise
         finally:
+            self._tell_stop()  # the stop event before the episode ends, whichever thread runs it (off main: here)
             try:
                 self.s0.stop()  # nothing to do when it never armed
             finally:
@@ -1242,6 +1324,10 @@ class ControlLoop:
         if gap is not None:  # applied means recorded, or the file says so: a named problem, never whole
             self.w.problem("applied_unrecorded", gap)
             return False
+        self._tell_stop()  # a latch set after the episode ended: its event lands now, before the marker
+        lost = self._stop_unrecorded()
+        if lost is not None:
+            self._event_problems.append(lost)
         if self._event_problems:  # a System 0 event the file does not hold as it was: named, never whole
             self.w.problem("stop_event", "; ".join(self._event_problems))
             return False
@@ -1942,11 +2028,12 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
                     horizon: int | None = None, auto_home: bool = True, sim_time: bool = False, threaded: bool = True,
                     sim_latency_s: float | Callable[[int], float] = 0.0, allow_fakes: bool = False,
                     on_episode: Callable[[EpisodeResult], None] | None = None,
-                    checkpoint_id: str | None = None, line_cycle: Any = None,
+                    checkpoint_id: str | None = None, station_dir: Any = None, line_cycle: Any = None,
                     index_wait_s: float | None = None) -> SessionResult:
     """Check the station, then run ``episodes`` episodes of a policy on a simulated station into one session file,
     index it and store its records. A station never enrolled is enrolled first (nominal wiring), which only a
-    simulated station allows.
+    simulated station allows. ``station_dir``: the folder of its calibration file and sim device (default
+    ``work/stations/<name>``; a fleet station's is keyed by workspace and station id, ``rplat.fleet.template``).
 
     What runs: ``checkpoint_id`` if given; else the scripted baseline if ``policy_name`` is ``"scripted"``; else
     (no policy given at all) the station's promoted checkpoint (``rplat.improve.promote.start_selection``), refused
@@ -2000,7 +2087,7 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
         selected_by = "promotion"
     station = snap.ensure_station(meta, wiring.station, workspace_id, Index(platform.home / "index").locked())
     own_store(meta, station.id)
-    folder = platform.workdir("stations", wiring.station)
+    folder = platform.workdir("stations", wiring.station) if station_dir is None else Path(station_dir)
     files = cal.CalibrationFile(folder / "calibration", station.id, workspace_id)
     device = cal.SimCalibrationDevice(folder / "device")
     enrolled = snap.enroll_on_first_use(meta, blob, station, wiring, files, device, allow_fakes,

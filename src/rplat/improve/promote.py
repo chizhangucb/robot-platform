@@ -452,8 +452,9 @@ def promote(platform: Any, checkpoint_id: str, *, station: str = "sim6", member_
     """Make ``checkpoint_id`` the station's default, recorded as a ``promote`` row. Refused (``PromotionRefused``,
     nothing recorded) unless it passes A10's start verification here, is in this workspace, and is not already the
     station's default. A ``comparison_id`` must be about this checkpoint, must not be a result set beside a round's
-    (C04 ``beside_mark``: it never backs a promotion), and its baseline must be the checkpoint this promotion
-    replaces (what the station runs now), checked at the write."""
+    (C04 ``beside_mark``: it never backs a promotion), must stand now (``comparison_standing``: it recomputes, and
+    every judge that scored it counts), and its baseline must be the checkpoint this promotion replaces (what the
+    station runs now), checked at the write."""
     from rplat.improve.round import beside_mark
     from rplat.schema import Comparison, is_id
     from rplat.station.discovery import SimWiring
@@ -473,6 +474,13 @@ def promote(platform: Any, checkpoint_id: str, *, station: str = "sim6", member_
         elif (mark := beside_mark(platform.meta, c)) is not None:
             bad.append(f"comparison {comparison_id} is the simpler rung set beside round {mark.data.get('round_id')}'s "
                        "result: it never decides or backs a promotion")
+        else:  # a promotion that names a comparison rests on it: only on one that stands now (C09)
+            from rplat.data.index import Index
+            from rplat.eval.compare import comparison_standing
+
+            got = comparison_standing(platform.meta, Index(Path(platform.home) / "index"), c)
+            if not got["counts"]:
+                bad.append(f"comparison {comparison_id} does not count now: {got['reason']}")
     if bad:
         raise PromotionRefused(bad)
     wiring = wiring or SimWiring(station=station)
@@ -818,7 +826,12 @@ def check_regression(platform: Any, *, station: str = "sim6", member_id: str, wo
                                    checkpoint_ids=[baseline, cur.checkpoint_id], sequential=False))
     trials = (runner or run_plan)(platform, plan, wiring=wiring, workspace_id=workspace_id, allow_fakes=allow_fakes,
                                   episode_s=rule.episode_s)
-    r = compare(plan, trials, baseline, cur.checkpoint_id)
+    from rplat.data.index import Index
+
+    # who recorded each trial's outcome is read from the index (C09): trials that name episodes ran into this
+    # platform's index (opened only then: opening makes its folder)
+    idx = Index(Path(platform.home) / "index") if any(t.episode_id for t in trials) else None
+    r = compare(plan, trials, baseline, cur.checkpoint_id, meta=meta, index=idx)
     c = save_comparison(meta, r)
     if r.pairs_pending or r.pairs.n + r.pairs_excluded != r.pairs_planned or r.pairs.n == 0:
         return verdict(None, [f"{r.pairs.n} of {r.pairs_planned} pairs judged ({r.pairs_pending} pending, "

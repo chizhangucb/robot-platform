@@ -539,6 +539,6 @@ def test_every_station_path_that_builds_system0_names_its_rig():
                 (named if calls(fn, "grant_sim_slack") else no_rig).append(where)
     assert sorted(no_rig) == ["safety/proof.py:fake_station"]
     assert "adapters/data_source/sim_generator.py:_system0" in named
-    assert sorted(named) == ["adapters/data_source/sim_generator.py:_system0", "rescue/escalation.py:run_rescue_session",
-                             "rescue/takeover.py:run_takeover_session", "station/collect.py:collect_sim_session",
-                             "station/loop.py:run_sim_session"]
+    assert sorted(named) == ["adapters/data_source/sim_generator.py:_system0", "agent/cell.py:run_plan_session",
+                             "rescue/escalation.py:run_rescue_session", "rescue/takeover.py:run_takeover_session",
+                             "station/collect.py:collect_sim_session", "station/loop.py:run_sim_session"]

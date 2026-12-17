@@ -59,3 +59,25 @@ One run per server: start the wrapped server, run
 `uv run rplat run --station sim6 --policy scripted --config <station.yaml>` for one episode (any policy whose
 identity the server states), and paste the `policy_selected` facts (identity, p50 and p99 of the probe) and the
 episode result into the PR that turns it on.
+
+## VLM judge (C09)
+
+The `vlm` judge (`src/rplat/adapters/judge/vlm.py`) asks a hosted vision-language model through OpenRouter's chat
+completions endpoint. It is proven only through `fake_vlm`, which runs the same prompt and reply parsing over an
+in-memory stand-in. No request has been sent to a real model.
+
+**Needs:** an OpenRouter key with a spend limit (Chi), and Chi's pick of model (the default, `google/gemini-2.5-flash`,
+is a placeholder). Until then `rplat doctor` lists `judge:vlm` as unavailable with `missing env OPENROUTER_API_KEY`
+and its conformance test skips with that reason.
+
+**Switch:** `OPENROUTER_API_KEY` in the environment, and a judge record naming the model:
+`Judge(kind="model", adapter="vlm", config={"model": "<model id>"})`.
+
+**Also needed for a useful run:** judge evidence read from recorded sessions carries no camera frames yet, so
+`rplat judge validate vlm` on recorded sessions reports every episode unknown (not validated). Reading the last
+camera frame of each episode into the evidence is a follow-up.
+
+### Proof to run when the key exists
+
+`rplat judge validate <vlm judge id> --against human --session <a session with camera streams and person labels>`.
+Pass: agreement reported with its interval. Its cost is one model call per episode.

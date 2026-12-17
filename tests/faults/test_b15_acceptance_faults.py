@@ -327,7 +327,8 @@ def _sign_off(w, monkeypatch, during):
 
     from rplat.eval import regression as rg
 
-    monkeypatch.setattr("rplat.improve.round.rests_on_every_pair", lambda meta, c: None)
+    monkeypatch.setattr("rplat.improve.round.rests_on_every_pair", lambda meta, c, index: None)
+    monkeypatch.setattr("rplat.improve.round._index", lambda platform: None)  # a fake store: no index to open
     monkeypatch.setattr("rplat.improve.promote.verify_for_station", lambda *a, **k: None)
     monkeypatch.setattr(acc, "twin_section", lambda *a, **k: (None, []))
     monkeypatch.setattr(acc, "trace", lambda meta, ws, nums: (list(nums), {n.source_id: [] for n in nums}, []))

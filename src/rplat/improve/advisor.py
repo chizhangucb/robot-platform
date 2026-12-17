@@ -13,7 +13,8 @@ Verdicts:
   higher rung is built yet.
 
 Guards, each refusing with its reason (``AdviceRefused``): a comparison whose numbers do not recompute from its plan
-and trials (A08 ``validate_comparison`` with the settings it was saved with), an unknown decision word, a comparison
+and trials (A08 ``validate_comparison`` with the settings it was saved with), or that rests on a judge that does not
+count now (C09: not validated, or changed since; read from ``meta`` and ``index``), an unknown decision word, a comparison
 made across a changed station snapshot, a rung that is not built, a target outside (0, 1].
 """
 from __future__ import annotations
@@ -47,9 +48,13 @@ class Advice:
 
 
 def advise(comparison: Any, *, rung_of_candidate: Any, plan: Any = None, trials: Any = None,
-           settings: dict[str, Any] | None = None, target: float | None = None) -> Advice:
-    """Recommend continue, climb or stop for ``comparison``. With ``plan`` and ``trials`` the comparison is first
-    recomputed from them and refused if it does not match (pass ``settings`` from ``settings_of``)."""
+           settings: dict[str, Any] | None = None, target: float | None = None, meta: Any = None,
+           index: Any = None) -> Advice:
+    """Recommend continue, climb or stop for ``comparison``. It is first recomputed from its plan and trials and
+    refused if it does not match (pass ``settings`` from ``settings_of``), or if a judge that scored them does not
+    count now (its standing is read from ``meta`` and ``index``). With no ``plan`` they are the comparison's own,
+    read from ``meta`` with the settings it was saved with; with neither, it is refused: a decision is never
+    advised on without its judges' standing (C09 round 2)."""
     from rplat.eval.compare import ResultError, validate_comparison
     from rplat.schema.vocab import COMPARISON_DECISIONS
 
@@ -65,13 +70,18 @@ def advise(comparison: Any, *, rung_of_candidate: Any, plan: Any = None, trials:
         raise AdviceRefused(f"comparison {getattr(c, 'id', '?')}: unknown decision {getattr(c, 'decision', None)!r}")
     if not c.snapshot_digest_ok:
         raise AdviceRefused(f"comparison {c.id} ran across a changed station snapshot: no verdict on it")
-    if plan is not None:
-        try:
-            validate_comparison(c, plan, trials, **(settings or {}))
-        except (ResultError, ValueError) as e:
-            raise AdviceRefused(f"comparison {c.id} does not check out against its plan and trials: {e}") from None
-    elif trials is not None:
-        raise AdviceRefused("trials were given without their plan: nothing to check them against")
+    if plan is None:
+        if trials is not None:
+            raise AdviceRefused("trials were given without their plan: nothing to check them against")
+        if meta is None:
+            raise AdviceRefused(f"comparison {c.id}: no plan was given and no store to read its own from: the "
+                                "standing of the judges it rests on cannot be checked")
+        plan, trials, saved = _stored(meta, c)
+        settings = saved if settings is None else settings
+    try:
+        validate_comparison(c, plan, trials, **(settings or {}), meta=meta, index=index)
+    except (ResultError, ValueError) as e:
+        raise AdviceRefused(f"comparison {c.id} does not check out against its plan and trials: {e}") from None
     nums = {"p_baseline": c.p_baseline, "p_candidate": c.p_candidate, "ci_diff": list(c.ci_diff),
             "decision": c.decision, "exploratory": c.exploratory, "pairs": c.n_candidate, "target": target}
     up = next_rung(r)
@@ -93,17 +103,25 @@ def advise(comparison: Any, *, rung_of_candidate: Any, plan: Any = None, trials:
     return Advice("climb", (f"{stalled}: climb to rung {up.number} ({up.name})",), c.id, r.number, up.number, nums)
 
 
-def advise_stored(meta: Any, comparison_id: str, *, rung_of_candidate: Any, target: float | None = None) -> Advice:
-    """``advise`` on a stored comparison, checked against its stored plan and trials."""
-    from rplat.eval.compare import settings_of
-    from rplat.schema import Comparison, Trial, TrialPlan
+def advise_stored(meta: Any, comparison_id: str, *, rung_of_candidate: Any, target: float | None = None,
+                  index: Any = None) -> Advice:
+    """``advise`` on a stored comparison, checked against its stored plan and trials, and the standing now of every
+    judge that scored them (``index`` shows their sessions; without it a validated judge's trials are refused)."""
+    from rplat.schema import Comparison
 
     c = meta.try_get(Comparison, comparison_id)
     if c is None:
         raise AdviceRefused(f"no comparison {comparison_id}")
+    return advise(c, rung_of_candidate=rung_of_candidate, target=target, meta=meta, index=index)
+
+
+def _stored(meta: Any, c: Any) -> tuple[Any, list[Any], dict[str, Any]]:
+    """The comparison's own stored plan, its trials and the settings it was saved with."""
+    from rplat.eval.compare import settings_of
+    from rplat.schema import Trial, TrialPlan
+
     plan = meta.try_get(TrialPlan, c.plan_id)
     if plan is None or plan.workspace_id != c.workspace_id:
         raise AdviceRefused(f"comparison {c.id}: its plan {c.plan_id} is not stored")
     trials = [t for t in meta.find(Trial, plan_id=plan.id) if t.workspace_id == c.workspace_id]
-    return advise(c, rung_of_candidate=rung_of_candidate, plan=plan, trials=trials,
-                  settings=settings_of(meta, c.id), target=target)
+    return plan, trials, settings_of(meta, c.id)

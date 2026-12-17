@@ -193,13 +193,18 @@ def test_the_queue_refuses_a_base_rung_with_no_base_at_preflight(trained):
 # ---------------------------------------------------------------- promotion evidence
 
 
-def test_a_promotion_refuses_a_comparison_whose_baseline_is_not_what_it_replaces(pair):
+def test_a_promotion_refuses_a_comparison_whose_baseline_is_not_what_it_replaces(pair, monkeypatch):
     """Loose on main: ``promote`` checked only the comparison's candidate, so a comparison against any baseline backed
     a promotion over the station's default. Its baseline must be the checkpoint the promotion replaces."""
     from a10_kit import WS
 
+    from rplat.eval import compare as compare_mod
     from rplat.improve.promote import PromotionRefused, promote
     from rplat.schema import Comparison, Promotion, new_id
+
+    # these hand-made comparisons have no stored plan; whether one stands (C09) is tested in tests/eval
+    monkeypatch.setattr(compare_mod, "comparison_standing", lambda meta, idx, c: {"counts": True, "reason": "",
+                                                                                   "judging": []})
 
     p, pr = pair
     kw = dict(member_id=pr.member, workspace_id=WS, allow_fakes=True)

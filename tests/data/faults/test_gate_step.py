@@ -47,9 +47,15 @@ def test_an_excepted_session_goes_on_and_is_listed(tmp_path):
 # ---- an exception excludes the trials it covered from clean comparisons
 
 class World:
-    def __init__(self):
-        self.ws, self.task, self.station = new_id("ws"), new_id("task"), new_id("sta")
-        self.judge, self.a, self.b = new_id("jdg"), new_id("ck"), new_id("ck")
+    def __init__(self, ws=None):
+        from rplat.adapters.meta.fake import FakeMetaStore
+        from rplat.schema import Judge
+
+        self.ws, self.task, self.station = ws or new_id("ws"), new_id("task"), new_id("sta")
+        self.meta = FakeMetaStore()  # a real, stored judge: sim truth is a reference, its verdicts count as they are
+        self.judge = self.meta.put(Judge(workspace_id=self.ws, name="sim_truth", kind="ground_truth",
+                                         adapter="sim_truth")).id
+        self.a, self.b = new_id("ck"), new_id("ck")
 
     def plan(self, n):
         ics = [InitialCondition(arm_start={"follower": [0.01 * i] * 6}, seed=i) for i in range(n)]
@@ -67,18 +73,26 @@ def exc_for(report, check, **scope):
 
 
 def test_a_gate_exception_leaves_its_trials_out_of_a_clean_comparison(tmp_path):
+    from rplat.data.index import Index
+    from rplat.eval.judge_validation import record_verdict
+    from rplat.schema import Judge
+
     path, (e1, e2) = build(tmp_path / "bad.mcap", "stale_camera")
     bad = gate_session(path)
-    w = World()
+    w = World(bad.workspace_id)
     plan = w.plan(10)
     trials = w.trials(plan, {0: e1, 1: e2})  # trials 0 and 1 are pair 0
-    clean = compare(plan, trials, w.a, w.b)
+    idx = Index(tmp_path / "index")  # who recorded a linked trial's outcome is read from the index (C09)
+    idx.ingest(path)
+    for t in trials[:2]:
+        record_verdict(w.meta, idx, w.meta.get(Judge, w.judge), t.episode_id, "success" if t.success else "failure")
+    clean = compare(plan, trials, w.a, w.b, meta=w.meta, index=idx)
     assert clean.pairs.n == 10 and clean.pairs_excluded == 0
     exc = exc_for(bad, "frame_age", session_id=bad.session_id)
     report = gate_session(path, exceptions=[exc])
     linked = trials_with_exceptions(trials, [exc], {bad.session_id: report}, {e1: bad.session_id, e2: bad.session_id})
     assert [t.index for t in linked if t.exception_ids] == [0, 1] and linked[0].exception_ids == (exc.id,)
-    r = compare(plan, linked, w.a, w.b)
+    r = compare(plan, linked, w.a, w.b, meta=w.meta, index=idx)
     assert r.pairs.n == 9 and r.pairs_excluded == 1
     assert set(r.comparison.excluded_trial_ids) == {linked[0].id, linked[1].id}
 
