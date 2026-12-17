@@ -650,10 +650,11 @@ def _start_pose(snapshot: Any, role: str) -> list[float]:
 
 
 def run_plan(platform: Any, plan: Any, *, wiring: Any, workspace_id: str, allow_fakes: bool,
-             episode_s: float) -> list[Any]:
+             episode_s: float, station_dir: Any = None) -> list[Any]:
     """Run every trial of ``plan`` in its order on the simulated station, one episode per session, through
     ``run_sim_session`` (health check, start checks, System 0), and store a ``Trial`` per run. A trial whose episode
-    did not start from the plan's initial condition, or ended with no outcome, is stored unjudged."""
+    did not start from the plan's initial condition, or ended with no outcome, is stored unjudged. ``station_dir``:
+    the station's folder, as ``run_sim_session`` takes it (a fleet station's, C02)."""
     from rplat.schema import Episode, Trial
     from rplat.station.loop import run_sim_session
 
@@ -661,7 +662,7 @@ def run_plan(platform: Any, plan: Any, *, wiring: Any, workspace_id: str, allow_
     for spec in sorted(plan.trials, key=lambda s: s.index):
         r = run_sim_session(platform, wiring, episodes=1, workspace_id=workspace_id, checkpoint_id=spec.checkpoint_id,
                             seed=spec.initial_condition.seed, episode_s=episode_s, sim_time=True, threaded=False,
-                            allow_fakes=allow_fakes)
+                            allow_fakes=allow_fakes, station_dir=station_dir)
         res = r.episodes[0] if r.episodes else None
         ep = platform.meta.try_get(Episode, res.episode_id) if res is not None and res.episode_id else None
         success = None
