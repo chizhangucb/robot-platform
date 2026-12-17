@@ -4,9 +4,59 @@ on:
   pull_request:
     types: [opened, edited, synchronize, reopened, labeled, unlabeled]
 
+concurrency:
+  group: pr-ticket-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   pr-ticket:
-    uses: chizhangucb/agent-kit/.github/workflows/pr-ticket.yml@main
+    # Inlined from agent-kit's reusable workflow: a public repo cannot call a private repo's workflow.
+    # The name keeps the required check name the reusable call produced.
+    name: pr-ticket / pr-ticket
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the PR names a ticket
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BRANCH: ${{ github.event.pull_request.head.ref }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+        run: |
+          cat > "$RUNNER_TEMP/check_pr_ticket.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          """Fail a PR that names no ticket. Usage: check_pr_ticket.py TITLE BRANCH LABELS AUTHOR [AUTHOR_TYPE]
+          LABELS is a JSON list of label names."""
+          import json
+          import re
+          import sys
+
+          TICKET = re.compile(r"CHI-\d+", re.I)
+
+
+          def check(title, branch, labels, author, author_type=""):
+              try:
+                  names = json.loads(labels or "[]")
+              except ValueError:
+                  names = []
+              if "no-ticket" in [n.lower() for n in names if isinstance(n, str)]:
+                  return True
+              if author_type == "Bot" or author.endswith("[bot]"):
+                  return True
+              return bool(TICKET.search(title) or TICKET.search(branch))
+
+
+          def main(argv):
+              if check(*argv[1:6]):
+                  return 0
+              print("put the ticket id (CHI-123) in the title, or add the label no-ticket")
+              return 1
+
+
+          if __name__ == "__main__":
+              sys.exit(main(sys.argv))
+          PYEOF
+          python3 "$RUNNER_TEMP/check_pr_ticket.py" "$PR_TITLE" "$PR_BRANCH" "$PR_LABELS" "$PR_AUTHOR" "$PR_AUTHOR_TYPE"
