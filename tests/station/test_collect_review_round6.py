@@ -601,15 +601,16 @@ def test_a_stop_with_no_write_in_flight_says_so(tmp_path, term_noted):
 
 
 def test_two_threads_setting_the_latch_at_once_tell_the_listeners_once():
-    """A deterministic interleaving: the stop thread is paused right after it claimed the set, before it named a
-    reason or counted a trip; the control thread sets the latch meanwhile. Both return with it set, the second
-    with a reason, and one event goes out."""
+    """A deterministic interleaving: the stop thread is paused right after it claimed the set (the claim is the set),
+    before it built its event; the control thread sets the latch meanwhile. Both return with it set, with the first
+    one's reason, the set is counted once (CHI-1130 round 2: a second count was a second set no one told), and one
+    event goes out."""
     latch = StopLatch()
     events = []
     latch.subscribe(lambda e: events.append(e))
     paused, go = threading.Event(), threading.Event()
     code = StopLatch._trip.__code__
-    claim = _line_of(StopLatch._trip, "first = claims[0] is me")
+    claim = _line_of(StopLatch._trip, "if self._sets.setdefault(n, me) is not me")
     out = {}
 
     def trace(frame, event, arg):
@@ -617,7 +618,7 @@ def test_two_threads_setting_the_latch_at_once_tell_the_listeners_once():
             return None
 
         def line(frame, event, arg):
-            if event == "line" and frame.f_lineno == claim + 1:
+            if event == "line" and frame.f_lineno == claim + 2:  # past the claim and the loser's return
                 paused.set()
                 go.wait(5)
             return line
@@ -625,19 +626,19 @@ def test_two_threads_setting_the_latch_at_once_tell_the_listeners_once():
 
     def first():
         sys.settrace(trace)
-        out["tell"] = latch._trip("operator stop: SIGINT", "signal", detail=lambda: {"write_in_flight": None})
+        out["tell"] = latch._trip("operator stop: SIGINT", "signal", detail=lambda: {"write_in_flight": None}).tell
         sys.settrace(None)
 
     th = threading.Thread(target=first)
     th.start()
     assert paused.wait(5)
     latch.set("watchdog: no command")  # the second setter
-    assert latch.is_set and latch.trips == 1 and latch.reason
+    assert latch.is_set and latch.trips == 1 and latch.reason == "operator stop: SIGINT"
     assert events == []  # the first one tells
     go.set()
     th.join(5)
     out["tell"]()
-    assert latch.trips == 2  # both counted: System 0 compares trips for change only
+    assert latch.trips == 1  # one set, counted once
     assert [e["reason"] for e in events] == ["operator stop: SIGINT"]
     assert events[0]["write_in_flight"] is None
 

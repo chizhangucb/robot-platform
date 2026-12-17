@@ -52,6 +52,10 @@ STOP_BUDGET = {
     ("conformance/policy/test_remote_policy_review_round1.py",
      "test_the_largest_reply_a_client_accepts_parses_well_inside_a_stop"): "a reply parse holds the GIL a stop waits on",
     ("rescue/test_monitor_perf.py", "test_monitor_cost_per_tick_is_under_a_millisecond"): "monitor cost per control tick",
+    ("safety/test_hold_stop_latency_perf.py",
+     "test_a_stop_latches_within_its_budget_while_commands_come_back_to_back"): "a hold latches within the 10 ms",
+    ("safety/test_hold_stop_latency_perf.py",
+     "test_a_caller_that_keeps_commanding_after_the_stop_gets_nothing_to_the_arm"): "a hold latches within the 10 ms",
 }
 
 
