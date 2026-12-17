@@ -84,7 +84,7 @@ class TokenLedger:
         return len(self._used)
 
     def clear(self) -> None:
-        """Tests only: forget every spent token and any binding."""
+        """Tests only: forget every spent token and any binding. Never from code under ``src/`` (``tests/rules``)."""
         with self._lock:
             self._used.clear()
             self._durable = None

@@ -245,6 +245,67 @@ def fake_writes_findings(root: Path) -> list[str]:
     return found
 
 
+# Resets of process wide safety state that exist for tests only (CHI-1178): ``reset_stations`` forgets every
+# station's stop latch and every spent start token, ``TokenLedger.clear`` every spent token, and ``_PARTS`` is the
+# station registry itself. In a process that hosts a station they hand out a clear latch for a station a person
+# stopped and let a spent start token start motion again, so code under src/ never reaches them. The module that
+# defines them and the package that re-exports ``reset_stations`` for tests are the only places they are named.
+TEST_ONLY_RESETS = frozenset({"reset_stations", "_PARTS"})
+TEST_ONLY_RESET_HOME: dict[str, str] = {
+    "src/rplat/safety/stations.py": "defines reset_stations and the station registry",
+    "src/rplat/safety/__init__.py": "re-exports reset_stations for tests",
+}
+# What holds spent start tokens: the process ledger, its class and the name System 0 keeps it under
+TOKEN_LEDGERS = frozenset({"SPENT", "TokenLedger", "ledger"})
+
+
+def _is_ledger(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Name) and node.id in TOKEN_LEDGERS
+            or isinstance(node, ast.Attribute) and node.attr in TOKEN_LEDGERS)
+
+
+def _ledger_name(node: ast.AST) -> str:
+    return node.id if isinstance(node, ast.Name) else node.attr  # type: ignore[attr-defined]
+
+
+def safety_reset_uses(source: str) -> list[tuple[int, str]]:
+    """(line, name) for every reference to a tests-only safety reset: ``reset_stations`` or the registry ``_PARTS``
+    (called or not, imported, looked up by string, a bare name after an import) and ``clear`` on a spent token
+    ledger (``SPENT.clear()``, ``self.ledger.clear``, ``getattr(SPENT, "clear")``, ``TokenLedger.clear(x)``)."""
+    found = list(motor_write_calls(source, TEST_ONLY_RESETS))
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Name) and node.id in TEST_ONLY_RESETS:
+            found.append((node.lineno, node.id))
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            found += [(node.lineno, a.name.rsplit(".", 1)[-1]) for a in node.names
+                      if a.name.rsplit(".", 1)[-1] in TEST_ONLY_RESETS]
+        elif isinstance(node, ast.Attribute) and node.attr == "clear" and _is_ledger(node.value):
+            found.append((node.lineno, f"{_ledger_name(node.value)}.clear"))
+        elif isinstance(node, ast.Call):
+            f = node.func
+            called = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+            if (called in NAME_LOOKUPS and len(node.args) >= 2 and _is_ledger(node.args[0])
+                    and isinstance(node.args[1], ast.Constant) and node.args[1].value == "clear"):
+                found.append((node.lineno, f"{_ledger_name(node.args[0])}.clear"))
+    return sorted(set(found))
+
+
+def safety_reset_findings(root: Path, home: dict[str, str] | None = None) -> list[str]:
+    home = TEST_ONLY_RESET_HOME if home is None else home
+    found = []
+    for path in tracked_files(root):
+        r = rel(root, path)
+        if path.suffix != ".py" or not r.startswith("src/") or r in home:
+            continue
+        text = read_text(path)
+        if text is None:
+            continue
+        for line, name in safety_reset_uses(text):
+            found.append(f"rule test-only-reset: {r}:{line} uses {name}, a safety reset for tests only; a run reads "
+                         "its own station's latch and refuses while it is set (rplat.station.loop.stop_problems)")
+    return found
+
+
 def secret_findings(root: Path) -> list[str]:
     found = []
     for path in tracked_files(root):

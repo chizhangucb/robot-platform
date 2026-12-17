@@ -354,3 +354,69 @@ def test_motor_write_through_a_helper_module_is_caught(repo):
     assert [f.split(":")[1].strip() for f in found] == [
         "src/rplat/station/alias.py", "src/rplat/station/derived.py", "src/rplat/station/entry.py",
         "src/rplat/station/helper.py"]
+
+
+# ---- tests-only safety resets (CHI-1178) ----
+
+
+def test_repo_src_never_calls_a_tests_only_safety_reset():
+    assert r.safety_reset_findings(ROOT) == []
+
+
+def test_every_safety_reset_home_is_used():
+    for path, why in r.TEST_ONLY_RESET_HOME.items():
+        assert why and r.safety_reset_uses((ROOT / path).read_text()), f"{path} no longer needs its exemption"
+
+
+def test_a_production_round_calling_reset_stations_fails_and_names_it(repo):
+    """Main before CHI-1178: a round and a regression check reset every station in the process."""
+    src(repo, "improve/round.py", "def collect_step(p):\n    from rplat.safety import reset_stations\n\n"
+                                  "    reset_stations()\n")
+    src(repo, "eval/regression.py", "import rplat.safety\n\ndef run():\n    rplat.safety.reset_stations()\n")
+    add(repo, "tests/improve/conftest.py", "from rplat.safety import reset_stations\nreset_stations()\n")
+    found = r.safety_reset_findings(repo, {})
+    assert [f.split(" uses ")[0] for f in found] == [
+        "rule test-only-reset: src/rplat/eval/regression.py:4",
+        "rule test-only-reset: src/rplat/improve/round.py:2",
+        "rule test-only-reset: src/rplat/improve/round.py:4",
+    ]
+    assert all("reset_stations, a safety reset for tests only" in f for f in found)
+
+
+@pytest.mark.parametrize("code", [
+    "from rplat.safety import reset_stations",
+    "from rplat.safety.stations import reset_stations as tidy",
+    "from rplat import safety\nsafety.reset_stations()",
+    "import rplat.safety.stations as st\nst.reset_stations()",
+    "f = rplat.safety.reset_stations\nf()",
+    "getattr(safety, 'reset_stations')()",
+    "operator.methodcaller('reset_stations')(safety)",
+    "vars(safety)['reset_stations']()",
+    "atexit.register(safety.reset_stations)",
+    "from rplat.safety.stations import _PARTS",
+    "stations._PARTS.clear()",
+    "from rplat.safety import SPENT\nSPENT.clear()",
+    "rplat.safety.tokens.SPENT.clear()",
+    "self.ledger.clear()",
+    "getattr(SPENT, 'clear')()",
+    "TokenLedger.clear(SPENT)",
+])
+def test_the_safety_reset_rule_catches_every_reference(code):
+    assert r.safety_reset_uses(code + "\n"), code
+
+
+@pytest.mark.parametrize("code", [
+    "from rplat.safety import SPENT, forget_station, station_latch\nstation_latch(s).is_set\nforget_station(s)",
+    "seen.clear()\nself._cache.clear()\nevents.clear()",
+    "SPENT.consume(t, e, n)\nSPENT.own_store(s, d)",
+    "x = 'reset_stations is for tests'",
+    "def reset_stations_of_mine():\n    pass",
+])
+def test_the_safety_reset_rule_leaves_other_code_alone(code):
+    assert r.safety_reset_uses(code + "\n") == [], code
+
+
+def test_the_safety_reset_rule_scans_only_src(repo):
+    add(repo, "tests/safety/conftest.py", "from rplat.safety import reset_stations\nreset_stations()\n")
+    add(repo, "scripts/x.py", "from rplat.safety import SPENT\nSPENT.clear()\n")
+    assert r.safety_reset_findings(repo, {}) == []
