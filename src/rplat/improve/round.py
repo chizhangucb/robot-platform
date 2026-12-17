@@ -100,16 +100,40 @@ class ScriptedStopped(RuntimeError):
     ends, as at any other step."""
 
 
+class StationLatched(RuntimeError):
+    """A step was refused before it ran: the stop latch of the round's own station is set. Only a person clears it;
+    no step clears, forgets or resets a latch or a spent start token, the station's own or another's (CHI-1178). The
+    round ends, the beside step included."""
+
+
+def station_ids(meta: Any, workspace_id: str, name: str) -> list[str]:
+    """The record ids of the stations named ``name`` in ``workspace_id``: whose stop latches a run there reads."""
+    from rplat.schema import Station
+
+    return [x.id for x in meta.find(Station, name=name) if x.workspace_id == workspace_id]
+
+
+def refuse_if_latched(ids: Sequence[str], what: str) -> None:
+    """Raise ``StationLatched`` naming each set stop latch of the run's own station ``ids`` (``stop_problems``), before
+    ``what`` runs. Reads those latches only."""
+    from rplat.station.loop import stop_problems
+
+    bad = stop_problems(list(ids))
+    if bad:
+        raise StationLatched(f"{what} refused: " + "; ".join(bad))
+
+
 def ends_the_round(e: BaseException) -> bool:
     """True when ``e``, or any exception it was raised from or while handling, always ends a round, wherever it is
     raised, the beside step included: the stop latch and System 0's refusals (``Stopped``, ``NoStopPath``,
-    ``StationBlocked``, ``StartPoseBlocked``, ``SafetyError``), a trial with no judged outcome and a stopped scripted
-    session. Only other failures of the beside step are recorded as ``beside_error``."""
+    ``StationBlocked``, ``StartPoseBlocked``, ``SafetyError``, ``StationLatched``), a trial with no judged outcome and a
+    stopped scripted session. Only other failures of the beside step are recorded as ``beside_error``."""
     from rplat.safety import SafetyError
     from rplat.station.loop import NoStopPath, StationBlocked, Stopped
     from rplat.station.startpose import StartPoseBlocked
 
-    fatal = (SafetyError, Stopped, NoStopPath, StationBlocked, StartPoseBlocked, TrialUnjudged, ScriptedStopped)
+    fatal = (SafetyError, Stopped, NoStopPath, StationBlocked, StartPoseBlocked, TrialUnjudged, ScriptedStopped,
+             StationLatched)
     seen: set[int] = set()
     todo: list[BaseException | None] = [e]
     while todo:
@@ -331,11 +355,11 @@ def device_kwargs(teleop: str, wiring: Any) -> dict[str, Any] | None:
 
 def collect_step(platform: Any, wiring: Any, *, teleop: str, episodes: int, workspace_id: str, seed: int,
                  episode_s: float, allow_fakes: bool, tags: Sequence[str] = ()) -> Any:
-    """A07's collect, hands free, in sim time. Refused or stopped runs raise ``RuntimeError`` naming why."""
-    from rplat.safety import reset_stations
+    """A07's collect, hands free, in sim time. Refused or stopped runs raise ``RuntimeError`` naming why: a set stop
+    latch of the station (``StationLatched``) before anything runs."""
     from rplat.station.collect import collect_sim_session
 
-    reset_stations()
+    refuse_if_latched(station_ids(platform.meta, workspace_id, wiring.station), "collection")
     r = collect_sim_session(platform, wiring, teleop=teleop, episodes=episodes, workspace_id=workspace_id, seed=seed,
                             episode_s=episode_s, sim_time=True, threaded=False, allow_fakes=allow_fakes,
                             device_kwargs=device_kwargs(teleop, wiring), tags=tuple(tags))
@@ -437,17 +461,18 @@ def compare_step(platform: Any, wiring: Any, *, station: Any, baseline_id: str, 
     After each pair the comparison is made again over every trial run so far, and the round stops at its first
     decision (a sequential plan's boundary, or the last pair): the decision and the interval always come from the
     same pairs, all of them that ran, so the stored comparison is what its stored trials give. Refused before
-    anything runs when a trial seed is a contender's training seed; saves nothing (raises) when a trial has no judged
+    anything runs when the station's stop latch is set (``StationLatched``) or a trial seed is a contender's training
+    seed; saves nothing (raises) when a trial has no judged
     outcome."""
     from types import SimpleNamespace
 
     from rplat.eval.compare import compare, save_comparison
     from rplat.eval.plan import build_plan, freeze, pairs_of
     from rplat.improve.promote import run_plan
-    from rplat.safety import reset_stations
     from rplat.schema import Checkpoint, InitialCondition, Task
     from rplat.station import snapshot as snap
 
+    refuse_if_latched([station.id], "the comparison")  # before the plan is frozen: nothing recorded
     meta = platform.meta
     task = meta.get(Task, meta.get(Checkpoint, candidate_id).task_id)
     expected = snap.current_snapshot(meta, station)
@@ -463,7 +488,6 @@ def compare_step(platform: Any, wiring: Any, *, station: Any, baseline_id: str, 
                                    checkpoint_ids=[baseline_id, candidate_id], min_effect=min_effect))
     if on_plan is not None:
         on_plan(plan)
-    reset_stations()
     trials: list[Any] = []
     result = None
     planned = pairs_of(plan)
@@ -563,11 +587,10 @@ def beside_step(platform: Any, wiring: Any, *, station: Any, candidate_id: str, 
     candidate (``compare_step``), its plan marked as beside round ``round_id`` (``mark_beside``) before any trial
     runs. Returns ``(scripted session, plan, result, stored comparison)``. Every scripted episode must have started
     from its planned seed and been judged, or the step fails."""
-    from rplat.safety import reset_stations
     from rplat.schema import Episode
     from rplat.station.loop import run_sim_session
 
-    reset_stations()
+    refuse_if_latched([station.id], "the beside step")
     ses = run_sim_session(platform, wiring, episodes=pairs, workspace_id=workspace_id, policy_name="scripted",
                           seed=seed, episode_s=episode_s, sim_time=True, threaded=False, allow_fakes=allow_fakes)
     if ses.stopped:
@@ -798,7 +821,7 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
     """Run one round on ``settings.station``: baseline, collect, gate, revise, train, compare, advise, promote.
 
     Raises ``RoundRefused`` before anything is recorded (bad settings, no promoted baseline, a baseline that does
-    not pass its start verification here), ``RoundStopped`` when a step fails part way (the round is recorded as
+    not pass its start verification here, the station's stop latch set), ``RoundStopped`` when a step fails part way (the round is recorded as
     stopped, or as promoted when its promotion had landed), and re-raises an interrupt (Ctrl-C) after recording the
     round's end the same way, with the report on it as ``round_report``. ``report.recorded`` is False when that
     record could not be written. Otherwise returns the report, ``promoted`` or ``not_promoted``."""
@@ -835,6 +858,11 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
     except CheckpointRefused as e:
         raise RoundRefused([f"the baseline {baseline_id} does not pass its start verification here: {r}"
                             for r in e.reasons]) from None
+    from rplat.station.loop import stop_problems
+
+    latched = stop_problems([station.id])
+    if latched:  # a person clears a stop; a round never does (CHI-1178)
+        raise RoundRefused(latched)
     task_id = meta.get(Checkpoint, baseline_id).task_id
     run: _Run | None = None
     try:
@@ -1110,7 +1138,7 @@ def start_station(platform: Any, *, member_id: str, workspace_id: str, recipe: A
                   wiring: Any = None, allow_fakes: bool = False, progress: Any = None) -> StartReport:
     """Give a station with nothing promoted its first default: collect, revise, train ``recipe``, measure it here
     and promote it as the station's starting point (a promotion with no baseline). Refused (``RoundRefused``) when
-    the station already has a promotion: a station that has one improves by rounds."""
+    the station already has a promotion (a station that has one improves by rounds) or its stop latch is set."""
     from rplat.improve.promote import history
     from rplat.schema import Checkpoint, DatasetRevision, Station, is_id
     from rplat.station.discovery import SimWiring
@@ -1122,6 +1150,11 @@ def start_station(platform: Any, *, member_id: str, workspace_id: str, recipe: A
     for st in (x for x in meta.find(Station, name=station) if x.workspace_id == workspace_id):
         if history(meta, workspace_id, st.id).rows:
             raise RoundRefused(f"station {station} already has a promotion history: run a round instead")
+    from rplat.station.loop import stop_problems
+
+    latched = stop_problems(station_ids(meta, workspace_id, station))
+    if latched:  # a person clears a stop; nothing here does (CHI-1178)
+        raise RoundRefused(latched)
     timings: list[dict[str, Any]] = []
 
     def timed(step: str, fn: Any) -> Any:

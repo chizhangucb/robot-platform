@@ -3,7 +3,9 @@
 Entries are never dropped on their own: a stop button or monitor may hold a station's latch with no System 0
 alive, and a new latch for the same station would leave that button wired to nothing. A process serves a handful
 of stations, so the registry stays small. ``forget_station`` drops one deliberately; ``reset_stations`` clears all
-of them for tests (``tests/safety/conftest.py``).
+of them for tests (``tests/safety/conftest.py``) and only for tests: code under ``src/`` never calls it
+(``tests/rules``, rule test-only-reset, CHI-1178). A run that needs its station clear reads that station's latch
+and refuses while it is set (``rplat.station.loop.stop_problems``).
 
 Spent start tokens are not kept here: they live in ``rplat.safety.tokens.SPENT`` for the whole process until
 each expires, so forgetting a station and connecting it again cannot replay a token.
@@ -55,7 +57,9 @@ def forget_station(station_id: str) -> None:
 
 def reset_stations() -> None:
     """Tests only: forget every station, set latches and spent tokens included, so one test's stop cannot leak
-    into the next."""
+    into the next. Never from code under ``src/`` (``tests/rules``): in a process that hosts a station it would hand
+    out a fresh, clear latch for a station a person stopped, leave its stop button wired to nothing and let a spent
+    start token start motion again."""
     with _LOCK:
         _PARTS.clear()
         SPENT.clear()
