@@ -104,7 +104,7 @@ def register(app: typer.Typer) -> None:
         from rplat.station.buffer import BufferBusy, Outbox, outbox_path
         from rplat.station.discovery import load_wiring, require_allowed
         from rplat.station.executor import LoadRefused
-        from rplat.station.loop import SessionInterrupted, StationBlocked, run_sim_session
+        from rplat.station.loop import SensorsFailed, SessionInterrupted, StationBlocked, run_sim_session, with_notes
         from rplat.station.snapshot import LOCAL_WORKSPACE_ID
 
         if station not in STATIONS:
@@ -154,6 +154,9 @@ def register(app: typer.Typer) -> None:
                 raise typer.Exit(stop_signals.exit_code(e)) from None
             if isinstance(e, StationBlocked):
                 typer.echo(f"station check did not pass, nothing moved:\n{e}", err=True)
+                raise typer.Exit(1) from None
+            if isinstance(e, SensorsFailed):
+                typer.echo(f"stopped, the station's sensors failed: {with_notes(e)}", err=True)
                 raise typer.Exit(1) from None
             if isinstance(e, (LoadRefused, ConfigError, ValueError)):
                 typer.echo(str(e), err=True)

@@ -216,3 +216,20 @@ def test_a_loop_that_skipped_a_few_ticks_but_kept_the_rate_still_passes(tmp_path
     path, _ = record_loop(tmp_path / "few.mcap", keep=keep, control_loop={"ticks": 162, "skipped": 18})
     r = gate_session(path)
     assert r.passed and r.clean, r.render()
+
+
+def test_a_camera_that_fell_behind_while_the_loop_skipped_a_few_ticks_is_named_not_the_loop(tmp_path):
+    """CHI-1155 round 1: under load the loop skipped a few ticks (it still kept 90% of its rate) and the camera worker
+    fell behind on its own (60% of the rate). The camera's finding said the loop's skipped ticks were why; the loop's
+    ticks alone met the rate, so the finding names the camera."""
+    n = 180
+    keep = lambda k: k % 10 != 0  # noqa: E731
+    path, ep = record_loop(tmp_path / "cam-behind.mcap", keep=keep, cam_keep=every_other_of_five,
+                           control_loop={"ticks": 162, "skipped": 18})
+    r = gate_session(path)
+    fs = rate_findings(r)
+    assert [f.stream for f in fs] == ["/camera/cam/image/compressed"], r.render()
+    msg = fs[0].message
+    assert "Hz of nominal 60 Hz" in msg
+    assert f"ran 162 of {n} ticks in this episode, enough for the rate, so the stream itself fell behind" in msg
+    assert "skipped 18" not in msg and "did not keep up" not in msg

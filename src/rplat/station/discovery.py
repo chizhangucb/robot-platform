@@ -160,9 +160,15 @@ def check_policy_runtime(d: Any, what: str = "policy") -> dict[str, Any]:
 
 class SimStation:
     """The live devices of a simulated station: the configured arm of the ball into tray cell (``wiring.robot``)
-    and its three cameras. Open it, read, close it."""
+    and its three cameras. Open it, read, close it.
 
-    def __init__(self, wiring: SimWiring, allow_fakes: bool, clock: Callable[[], float] = time.monotonic):
+    ``camera_worker``: draw the cameras in a worker process on their own clock, so the control loop's tick never
+    draws them (``rplat.adapters.sensors.sim``, CHI-1155). A session on real time sets it (``rplat run``, ``rplat
+    collect``, takeover and escalation runs: ``clock.real``). A session on sim time leaves it off, as does everything
+    else (checks, enrolment, tests): there each read draws the cell as it is, the same every run."""
+
+    def __init__(self, wiring: SimWiring, allow_fakes: bool, clock: Callable[[], float] = time.monotonic,
+                 camera_worker: bool = False):
         from rplat import slots
 
         require_allowed("robot", wiring.robot, allow_fakes)
@@ -171,7 +177,8 @@ class SimStation:
         if getattr(self.robot, "home_pose", None) is None:
             raise ConfigError(f"robot {wiring.robot!r} is not an arm of the simulated cell (it states no home pose)")
         self.sensors = slots.create("sensors", "sim", robot=self.robot, renderer=wiring.renderer, size=wiring.size,
-                                    cameras=dict(wiring.cameras), rate_hz=wiring.control_hz, clock=clock)
+                                    cameras=dict(wiring.cameras), rate_hz=wiring.control_hz, clock=clock,
+                                    worker=camera_worker)
 
     def open(self) -> "SimStation":
         """Connect the arm, then open the cameras. One that fails (Ctrl-C included, a connect that failed part way
