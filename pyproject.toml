@@ -49,6 +49,7 @@ dev = [
     "moto>=5.2.7",
     "pytest>=9.2.0",
     "pytest-socket>=0.8.1",
+    "pytest-timeout>=2.3",
     "pytest-xdist>=3.9.0",
     "ruff>=0.17.7",
 ]
@@ -56,6 +57,12 @@ dev = [
 [tool.pytest.ini_options]
 addopts = "--disable-socket --allow-unix-socket"
 testpaths = ["tests"]
+# A hung test is named and ended instead of running its CI shard into the 25 min job cap (CHI-1157). Well above the
+# slowest test (the v1 stage test, about 15 min on CI). The thread method sends no signal, so the stop handler that
+# System 0's tests exercise never sees one; it dumps every thread's stack and ends the process (an xdist worker is
+# reported as crashed on that test and replaced).
+timeout = 1200
+timeout_method = "thread"
 
 [tool.ruff]
 line-length = 120
