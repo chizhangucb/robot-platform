@@ -57,7 +57,8 @@ Rules:
   ``done``, every station of every stage begun so far is read back from its history. A recorded regression of the
   checkpoint on any of them, whoever found it and whenever (a later check by hand, a run stopped between a verdict
   and A11's restore, a stage already recorded advanced), begins the rollback. A station of an advanced stage whose
-  pass no longer counts is checked again; anything else not passed and running the checkpoint holds.
+  pass no longer counts is checked again; anything else not passed and running the checkpoint holds. The ``done``
+  write reads every pass afresh once more right before it, and one that stopped counting sends it back to that check.
 - **Rollback.** A regression at a station is restored by its own check (A11). The rollout then brings every
   station it switched back to the checkpoint it ran when its stage began (``rollout_stage_began``), newest stage
   first: a station whose newest row is this rollout's promotion, or A11's restore of it, gets a ``restore_to`` of
@@ -955,15 +956,21 @@ def _end(ctx: _Ctx, data: dict[str, Any], severity: str, pin: dict[tuple[str, st
     """Write the next ``rollout_ended`` of the chain, superseding the last one (a run that finishes again after a
     stop, never a second record saying something else under the same id). ``pin``: written only while every record
     named there is still at the version given (the histories a done was decided on, and the rollout); None when
-    any moved (nothing written: decide again)."""
+    any moved (nothing written: decide again). A pinned write also reads every pass afresh right before it (never
+    ``ctx.standing`` as cached): a station not passed and running the checkpoint with a pass that counts now means
+    None too, so the caller's read-back checks it again (C09 ``comparison_standing`` is not pinned by versions)."""
     from rplat.schema import Event
     from rplat.store.integrity import StaleVersion
 
     chain = _end_ids(ctx.meta, ctx.rollout.id)
     n = len(chain)
     eid = _eid(ctx.rollout.id, END_EVENT) if n == 0 else _eid(ctx.rollout.id, END_EVENT, str(n))
+    if pin is not None:
+        ctx.standing.clear()  # every pass the done relies on, read afresh now
     states = [_state(ctx, sid, _began(ctx.meta, ctx.rollout.id, k)) for k, g in enumerate(ctx.rollout.stages)
               for sid in g]
+    if pin is not None and any(s.state != "passed" or s.runs != ctx.ck for s in states):
+        return None
     data = {**data, "supersedes": chain[-1].id if chain else None, "stations": [s.to_dict() for s in states]}
     if pin is None:
         return _event(ctx, eid, END_EVENT, data, severity=severity)
@@ -1108,8 +1115,8 @@ def advance(platform: Any, rollout_id: str, *, workspace_id: str, member_id: str
                           "not_restored": []}, severity="info", pin=pin) is None:
                 tries += 1
                 if tries >= _TRIES:
-                    reasons = _hold(ctx, k, [f"the stations' histories moved on while done was being recorded, "
-                                             f"every one of {_TRIES} tries"], states)
+                    reasons = _hold(ctx, k, [f"the stations' histories moved on, or a pass stopped counting, while "
+                                             f"done was being recorded, every one of {_TRIES} tries"], states)
                     break
                 continue
             _set(ctx, expect_stage=k, expect_status="in_progress", status="done")

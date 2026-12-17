@@ -319,3 +319,27 @@ def test_a_hold_when_the_claimed_row_was_filled_by_someone_else_says_what_status
     st = ro.status(p, r.id, workspace_id=WS)
     assert rep.status == "halted" and st.stages[0][0]["state"] == "promoted"
     assert any("reads back promoted" in x for x in st.reasons), st.reasons
+
+
+def test_done_reads_every_pass_afresh_right_before_it_is_written(fleet, monkeypatch):
+    """C02 final fix: a pass that stops counting after the last read-back (its judge no longer a reference) never
+    ends the rollout done; the done write reads it afresh, and the read-back checks the station again."""
+    p, f = fleet
+    canary = stations(p)[0]
+    r = begin(p, f, stations=[canary.name])
+    real, lapsed = ro._end, []
+
+    def end(ctx, data, *a, **kw):
+        if data.get("status") == "done" and not lapsed:  # inside the done window: after the read-back
+            lapsed.append(next(t.judge_id for t in p.meta.find(Trial) if t.station_id == canary.id))
+            unvalidate(p, lapsed[0])
+        return real(ctx, data, *a, **kw)
+    monkeypatch.setattr(ro, "_end", end)
+    calls = []
+    rep = run(p, f, r, seeded(calls=calls))
+    assert rep.status == "done" and calls == [canary.id, canary.id]  # checked again once the pass lapsed
+    (done,) = [e for e in events(p, r.id, ro.END_EVENT) if e.data["status"] == "done"]
+    (st,) = done.data["stations"]
+    checks = history(p.meta, WS, canary.id).checks
+    assert st["state"] == "passed" and st["pass_problem"] is None and st["check_event_id"] == checks[-1].id
+    assert len(checks) == 2 and p.meta.get(Event, st["check_event_id"]).data["comparison_id"] != checks[0].data["comparison_id"]
