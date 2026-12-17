@@ -327,6 +327,7 @@ def test_a_hold_that_gave_up_on_the_lock_never_stops_a_new_runs_watchdog(line):
             at.wait(0.001)
     if not at.is_set():
         t.join(WAIT_S)
+        s0.stop()  # nothing left armed: an armed System 0 keeps the heap frozen for later tests (run_if_none_armed)
         pytest.skip(f"line {line} does not run for a hold that gave up on the lock")
     with pytest.raises(StopLatched):
         s0.command(np.zeros(6))  # the lock holder's next check ends the first run
@@ -339,3 +340,15 @@ def test_a_hold_that_gave_up_on_the_lock_never_stops_a_new_runs_watchdog(line):
     assert s0.armed and s0._watchdog.alive and len(s0.holds) == holds, (line, s0.armed, s0._watchdog.alive)
     s0.command(np.zeros(6))  # the new run goes on
     s0.hold("end of test")
+
+
+@pytest.fixture(autouse=True)
+def _nothing_left_armed():
+    """Every test here leaves no System 0 it made armed: one left armed keeps a later episode from thawing the heap."""
+    from rplat.safety import system0
+
+    before = set(system0._ALL.copy())
+    yield
+    made = [ref() for k, ref in system0._ALL.copy().items() if k not in before]
+    armed = [s for s in made if s is not None and s.armed]
+    assert armed == [], f"{len(armed)} System 0 left armed"

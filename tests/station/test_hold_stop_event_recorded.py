@@ -221,4 +221,5 @@ def test_a_hold_from_before_a_clear_never_leaves_a_whole_file_without_its_stop_e
         deliver.set()
         for t in late:
             t.join(WAIT_S)
+        r.s0.stop()  # the new run is still armed: nothing left armed for later tests (run_if_none_armed)
         _done(r)

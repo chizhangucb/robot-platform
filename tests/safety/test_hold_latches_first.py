@@ -630,3 +630,17 @@ def test_a_slow_hold_that_gives_up_on_the_lock_never_stops_a_new_starts_watchdog
         assert not h.is_alive()
     assert s0.armed and s0._watchdog.alive and len(s0.holds) == 1
     s0.command(np.zeros(6))
+
+
+@pytest.fixture(autouse=True)
+def _nothing_left_armed():
+    """A test here may end with its System 0 armed (a new run left going on purpose): stop it, since one left armed
+    keeps a later episode in this process from thawing the heap (``run_if_none_armed``)."""
+    from rplat.safety import system0
+
+    before = set(system0._ALL.copy())
+    yield
+    for k, ref in system0._ALL.copy().items():
+        s = ref()
+        if k not in before and s is not None and s.armed:
+            s.stop()
