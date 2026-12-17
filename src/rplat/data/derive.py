@@ -219,7 +219,9 @@ def _bind_keys(ds: Datasets, built: Any, key: str) -> None:
 
 def _resolve_sources(ds: Datasets, sources: Sequence[str]) -> list[Episode]:
     """Index the raw files named (a path is ingested; an id must already be in the index) and return their
-    captured episodes, in session then episode order."""
+    captured episodes, in session then episode order. Each is the copy ``Datasets.captured`` reads, with only the
+    allowed exports the export counts: every copy a step derives from it (``derived_episode`` keeps its source's
+    allowed exports) and ``store_dependent`` writes is held to the same rule as the meta store's own copy (CHI-1135)."""
     from rplat.data.session import SessionReader
 
     ids: list[str] = []
@@ -246,7 +248,10 @@ def _resolve_sources(ds: Datasets, sources: Sequence[str]) -> list[Episode]:
             ids.append(s)
     ds.refresh()
     seen = list(dict.fromkeys(ids))
-    return [e for sid in seen for e in sorted(ds.index.episodes(sid), key=lambda e: e.index)]
+    by_session: dict[str, list[Episode]] = {}
+    for e in ds.captured().values():  # one read of the index, the grants counted
+        by_session.setdefault(e.session_id, []).append(e)
+    return [e for sid in seen for e in sorted(by_session.get(sid, ()), key=lambda e: e.index)]
 
 
 def revise(ds: Datasets, recipe: RevisionRecipe, *, member_id: str | None = None) -> Revised:

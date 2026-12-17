@@ -1376,6 +1376,10 @@ def export_withdrawal_problem(index: Any, meta: Any, episode_id: str, fmt: str, 
     if fmt in _withdrawn_formats(rows):
         return f"its {fmt} export was withdrawn in the index (rplat data allow-export --withdraw)"
     gone = [r for r in recs if r["key"] == EXPORT_WITHDRAWN]
+    if not any(r["key"] in ("allowed_export", EXPORT_WITHDRAWN) for r in rows):
+        # no export row in the index read (it does not hold the episode, or no decision reached it): the records
+        # alone decide, so a grant recorded after a withdrawal stands, as ``copy_grant_problem`` reads (CHI-1135)
+        gone = recs
     if fmt in _withdrawn_formats(sorted([*rows, *gone], key=lambda r: r["time_ns"])):
         return (f"its {fmt} export was withdrawn, as the meta store records (rplat data allow-export --withdraw), "
                 "whatever the index read says")
@@ -1392,6 +1396,27 @@ def export_row_problem(index: Any, meta: Any, episode_id: str, fmt: str, read: A
         rows = [r for r in index.rows("label") if r["episode_id"] == episode_id] if index is not None else []
     recs, bad = recorded_export_decisions(meta, episode_id)
     return None if bad else unbacked_grant_problem(rows, recs, fmt)  # a bad record refuses by its own check
+
+
+def copy_grant_problem(meta: Any, episode_id: str, fmt: str) -> str | None:
+    """Why a copy of captured episode ``episode_id`` outside the index may not allow ``fmt`` on its own, or None
+    (CHI-1135). The export asks it when the index it reads does not hold the episode, so only the meta store's copy
+    speaks for it: that copy lists the formats allowed when the latest revise holding the episode ran, and a revise
+    before R2 copied grant rows with no record behind them (a pre-R2 ``add_label``, a hand edit). So the copy allows
+    ``fmt`` only when the latest ``export_decided`` record for the episode and format in this meta store is a grant.
+    None recorded, or a withdrawal last, refuses. A record that does not check out refuses by its own check
+    (``export_withdrawal_problem``)."""
+    recs, bad = recorded_export_decisions(meta, episode_id)
+    if bad:
+        return None
+    mine = sorted((r for r in recs if r["value"] == fmt), key=lambda r: (r["time_ns"], r["key"] == EXPORT_WITHDRAWN))
+    if mine and mine[-1]["key"] == "allowed_export":
+        return None
+    head = (f"its latest recorded {fmt} decision is a withdrawal" if mine
+            else f"no export_decided record in this meta store allows its {fmt} export")
+    return (f"the index read does not hold it, and {head}: a copy outside the index allows a format only on a "
+            "recorded grant (a copy written before R2 can list a grant nobody recorded); a workspace admin decides "
+            "again with rplat data allow-export against the home's own index, or export with --index pointing at it")
 
 
 def counted_export_rows(rows: Sequence[Mapping[str, Any]], recs: Sequence[Mapping[str, Any]],
