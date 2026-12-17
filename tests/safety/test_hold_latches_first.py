@@ -16,6 +16,7 @@ import pytest
 from rplat import slots
 from rplat.adapters.robot.fake import FakeArm
 from rplat.safety import NotStarted, SafetyLimits, StopLatched, System0
+from rplat.safety.latch import StopLatch
 from rplat.slots import Identity
 
 PERSON = Identity(kind="person", subject="usr_test")
@@ -367,3 +368,265 @@ def test_an_interrupt_as_the_latch_is_set_still_ends_the_start():
             else:
                 s0.hold("monitor")
         assert s0.latched and not s0.armed and len(s0.holds) == 1 and not s0._watchdog.alive, under_lock
+
+
+# ---------------------------------------------------------------- round 1: no gate passes while the latch is set or being set
+
+
+class TorqueArm(CountingArm):
+    """``has`` can run a callback (a stop landing as start asks the arm what it can do)."""
+
+    FAKE = True
+
+    def __init__(self):
+        super().__init__()
+        self.on_has = None
+
+    def has(self, capability):
+        if self.on_has is not None and capability == "torque_control":
+            fn, self.on_has = self.on_has, None
+            fn()
+        return super().has(capability)
+
+
+def rig_with_line():
+    plc = CountingPLC()
+    plc.connect()
+    arm = TorqueArm()
+    arm.connect()
+    s0 = System0(arm, SafetyLimits.from_equipment(arm.equipment(), watchdog_s=2.0, max_step=10.0), line=plc)
+    return s0, arm, plc
+
+
+def every_write(s0):
+    """Try start (if not armed) and one of each write: what went through, by name."""
+    out = []
+    if not s0.armed:
+        try:
+            s0.start()
+            out.append("start")
+        except (StopLatched, NotStarted, Exception):  # noqa: BLE001 (a refusal is what is checked)
+            pass
+    for name, call in (("command", lambda: s0.command(np.zeros(6))), ("scene_reset", s0.scene_reset),
+                       ("line_output", lambda: s0.line_output("done", True))):
+        try:
+            call()
+            out.append(name)
+        except (StopLatched, NotStarted):
+            pass
+    return out
+
+
+def _lines(fn):
+    code = fn.__code__
+    return sorted({ln for _, _, ln in code.co_lines() if ln is not None and ln > code.co_firstlineno})
+
+
+def _acquire_line():
+    src, first = inspect.getsourcelines(System0.hold)
+    return first + next(i for i, line in enumerate(src) if "self._lock.acquire" in line)
+
+
+def _interleave(line):
+    """Pause a hold on another thread at ``line`` of ``StopLatch._trip`` (before the line runs), then at the line of
+    ``hold`` that asks for the command lock (the latch set, the listeners told). At each pause this thread tries a
+    start and every write. Returns (latch set at the first pause, what went through there, what went through at the
+    second, final state) or None if the hold never ran ``line``."""
+    s0, arm, plc = rig_with_line()
+    trip_code, hold_code, acquire = StopLatch._trip.__code__, System0.hold.__code__, _acquire_line()
+    at = {"trip": threading.Event(), "lock": threading.Event()}
+    go = {"trip": threading.Event(), "lock": threading.Event()}
+    done = threading.Event()
+
+    def tracer(frame, event, arg):
+        code = frame.f_code
+        if code is not trip_code and code is not hold_code:
+            return tracer if event == "call" and code.co_name in ("_trip", "hold") else None
+        if event == "line":
+            key = "trip" if code is trip_code and frame.f_lineno == line else (
+                "lock" if code is hold_code and frame.f_lineno == acquire else None)
+            if key is not None and not at[key].is_set():
+                at[key].set()
+                go[key].wait(WAIT_S)
+        return tracer
+
+    def holder():
+        sys.settrace(tracer)
+        try:
+            s0.hold("monitor")
+        finally:
+            sys.settrace(None)
+            done.set()
+
+    h = threading.Thread(target=holder, name="holder")
+    h.start()
+    while not (at["trip"].is_set() or at["lock"].is_set() or done.is_set()):
+        at["trip"].wait(0.01)
+    if not at["trip"].is_set():  # this line never runs on the way a first hold takes
+        go["lock"].set()
+        h.join(WAIT_S)
+        return None
+    set_at_pause = s0.latch.is_set
+    first = every_write(s0)
+    torque_at_pause = list(arm.torque_writes)
+    go["trip"].set()
+    assert at["lock"].wait(WAIT_S)
+    assert s0.latched
+    second = every_write(s0)
+    go["lock"].set()
+    h.join(WAIT_S)
+    assert not h.is_alive()
+    return set_at_pause, first, torque_at_pause, second, (s0.armed, s0.latched, len(s0.holds))
+
+
+@pytest.mark.parametrize("line", _lines(StopLatch._trip))
+def test_no_start_or_write_passes_while_a_hold_sets_the_latch(line):
+    """Forced interleaving at every line of the latch's set (fix 1, Grok high). A start and a write that run while the
+    hold is paused there: with the latch not set yet they go through (they came first); with it set nothing does. Once
+    the latch is set, nothing goes through, whatever the start saw. On 646200b the set counted the trip, then raised
+    the flag: a start in between armed under the new count, and every write after the latch passed its gate."""
+    got = _interleave(line)
+    if got is None:
+        pytest.skip(f"line {line} does not run for a first hold")
+    set_at_pause, first, torque_at_pause, second, (armed, latched, holds) = got
+    if set_at_pause:
+        assert first == [] and torque_at_pause == [], (line, first)
+    assert second == [], (line, second)  # the latch is set: no start, no write, of any kind
+    assert latched and not armed and holds <= 1, (line, armed, holds)
+
+
+def test_no_write_passes_while_a_hold_and_a_start_race_with_no_tracer():
+    """The same race, run hot: a hold and a start with commands, every scene reset and line write, at a tiny switch
+    interval. Once the hold has returned, nothing goes through and nothing is armed. A guard: it passes on 646200b too
+    (the gap is a few bytecodes wide), the forced interleaving above is the test that fails there."""
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        for trial in range(300):
+            s0, arm, plc = rig_with_line()
+            go = threading.Event()
+            h = threading.Thread(target=lambda: (go.wait(WAIT_S), s0.hold("monitor")))
+            b = threading.Thread(target=lambda: (go.wait(WAIT_S), every_write(s0)))
+            h.start()
+            b.start()
+            go.set()
+            h.join(WAIT_S)
+            b.join(WAIT_S)
+            assert s0.latched
+            after = every_write(s0)
+            assert after == [] and not s0.armed, (trial, after)
+    finally:
+        sys.setswitchinterval(old)
+
+
+def test_every_gate_refuses_while_the_latch_reads_set_whatever_its_count(monkeypatch):
+    """Every gate reads the flag, not only the count: a latch that reads set with the count a start saw (on 646200b
+    the flag-up count-old moment had no such reader) refuses a start, an arm write, a scene reset and a line write."""
+    s0, arm, plc = rig_with_line()
+    s0.start()
+    s0.command(np.zeros(6))
+    sent, resets, writes = len(arm.sent), arm.resets, plc.writes
+    monkeypatch.setattr(StopLatch, "is_set", property(lambda self: True))
+    assert s0.latch.trips == s0._trips_at_start
+    assert every_write(s0) == []
+    assert (len(arm.sent), arm.resets, plc.writes) == (sent, resets, writes)
+    assert not s0.armed
+
+
+def test_a_stop_as_start_asks_the_arm_for_torque_control_turns_no_torque_on():
+    """``robot.has`` runs before start's last latch check (Codex note): a stop landing there refuses the start and
+    no torque write goes out. On 646200b ``has`` ran after the check and torque came on with the latch set."""
+    s0, arm, _ = rig_with_line()
+    arm.on_has = lambda: s0.hold("stop during the capability check")
+    with pytest.raises(StopLatched):
+        s0.start()
+    assert arm.torque_writes == [] and not s0.armed and s0.latched
+
+
+def test_a_hold_from_a_handler_inside_a_timed_out_holds_record_does_not_deadlock():
+    """A hold that gave up on the lock records the stop; a custom handler (a signal on this thread) holds again as it
+    reads the clock inside that record. The record lock is re-entrant and the outer record keeps the stop: one record,
+    no wait. On 646200b the nested hold waited on the record lock its own thread held, for good."""
+    s0 = build(FakeArm())
+    s0.start()
+    real = s0._clock_ns
+    nested = []
+
+    def clock():
+        s0._clock_ns = real
+        nested.append("in")
+        s0.hold("nested hold, as from a signal handler")
+        nested.append("out")
+        return real()
+
+    out = {}
+
+    def run():
+        with s0._lock:  # the lock holder holds: the inner hold() cannot get the lock, gives up and records
+            s0._clock_ns = clock
+            s0.hold("hold inside the command lock")
+        out["done"] = True
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(WAIT_S)
+    assert out.get("done"), "the nested hold deadlocked on the record lock"
+    assert nested == ["in", "out"] and s0.latched and len(s0.holds) == 1, (nested, s0.holds)
+
+
+def test_a_slow_hold_never_ends_a_start_made_after_a_person_cleared_its_latch():
+    """A hold's listener is slow (the session file write); meanwhile a person clears the latch and starts again. The
+    stale hold then finds the lock and must leave the new run alone: it ends only a start from before its own set.
+    On 646200b it ended the new run with no latch, no hold record and no ``motion_stopped`` (live review lane)."""
+    s0 = build(FakeArm())
+    s0.start()
+    s0.command(np.zeros(6))
+    in_listener, release = threading.Event(), threading.Event()
+
+    def slow(e):
+        if e["type"] == "stop_latch_set":
+            in_listener.set()
+            release.wait(WAIT_S)
+
+    s0._user_event = slow
+    h = threading.Thread(target=s0.hold, args=("monitor",), name="holder")
+    h.start()
+    assert in_listener.wait(WAIT_S)
+    with pytest.raises(StopLatched):
+        s0.command(np.zeros(6))  # the stop ends the first run here
+    s0._user_event = lambda e: None
+    s0.clear_latch(PERSON)
+    s0.start()
+    release.set()
+    h.join(WAIT_S)
+    assert not h.is_alive()
+    assert s0.armed and not s0.latched and s0._watchdog.alive and len(s0.holds) == 1
+    s0.command(np.zeros(6))  # the new run goes on
+
+
+def test_a_slow_hold_that_gives_up_on_the_lock_never_stops_a_new_starts_watchdog():
+    """The same, with the lock busy when the stale hold asks for it: it leaves the new run's watchdog running."""
+    s0 = build(FakeArm())
+    s0.start()
+    in_listener, release = threading.Event(), threading.Event()
+
+    def slow(e):
+        if e["type"] == "stop_latch_set":
+            in_listener.set()
+            release.wait(WAIT_S)
+
+    s0._user_event = slow
+    h = threading.Thread(target=s0.hold, args=("monitor",), name="holder")
+    h.start()
+    assert in_listener.wait(WAIT_S)
+    with pytest.raises(StopLatched):
+        s0.command(np.zeros(6))
+    s0._user_event = lambda e: None
+    s0.clear_latch(PERSON)
+    s0.start()
+    with s0._lock:  # busy past a quarter of the watchdog time: the stale hold gives up on it
+        release.set()
+        h.join(WAIT_S)
+        assert not h.is_alive()
+    assert s0.armed and s0._watchdog.alive and len(s0.holds) == 1
+    s0.command(np.zeros(6))

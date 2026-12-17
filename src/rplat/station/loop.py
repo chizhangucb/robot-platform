@@ -106,6 +106,9 @@ MAX_SPIN_NS = 15_000_000  # and at most this long, however late the OS wakes us
 #: running ones to end first, at most ``THAW_WAIT_S``
 MAX_FROZEN_EPISODES = 8
 THAW_WAIT_S = 30.0
+#: how long ``mark_whole`` waits for a stop event still on its way (a hold latches first and records its event just
+#: after, from its own thread): the file is never marked whole while the latch owes it one (CHI-1130)
+STOP_EVENT_WAIT_S = 1.0
 
 
 class _FastSwitch:
@@ -596,6 +599,9 @@ class ControlLoop:
         #: System 0 events the loop could not record as they were (a write in flight System 0 could not decide, an
         #: exception recording one): ``mark_whole`` names them as a problem, never marks the file whole
         self._event_problems: list[str] = []
+        #: the stop latch's count as this loop began: every set after it owes this file its ``stop_latch`` event
+        #: (``StopLatch._untold_since``), and ``mark_whole`` waits for it or names it
+        self._latch_base: int | None = getattr(getattr(system0, "latch", None), "trips", None)
 
     @staticmethod
     def _verify(policy: Any, ex: Any) -> None:
@@ -1167,10 +1173,38 @@ class ControlLoop:
         if gap is not None:  # applied means recorded, or the file says so: a named problem, never whole
             self.w.problem("applied_unrecorded", gap)
             return False
+        untold = self._untold_stops(STOP_EVENT_WAIT_S)  # first: the event it waits for may add a problem below
+        if untold:
+            self.w.problem("stop_event", untold)
+            return False
         if self._event_problems:  # a System 0 event the file does not hold as it was: named, never whole
             self.w.problem("stop_event", "; ".join(self._event_problems))
             return False
-        return self._event(WHOLE, {"episodes": self._episodes}) and self.w.failure is None
+        with self.w._lock:  # the last check and the marker as one step: a stop event waits for this lock to write
+            untold = self._untold_stops(0.0)
+            if untold:  # a set since the wait: its event would come after the marker, so the file is not whole
+                self.w.problem("stop_event", untold)
+                return False
+            return self._event(WHOLE, {"episodes": self._episodes}) and self.w.failure is None
+
+    def _untold_stops(self, wait_s: float) -> str | None:
+        """Why the file may not hold every stop event this loop owes, or None. A stop latch set since this loop began
+        whose listeners are not told yet (a hold latches before it records its event, from its own thread) is waited
+        for, at most ``wait_s``; one never told (an interrupt as its event was built) is named. A System 0 whose latch
+        cannot say is named too."""
+        untold_since = getattr(getattr(self.s0, "latch", None), "_untold_since", None)
+        base = self._latch_base
+        if not callable(untold_since) or not isinstance(base, int) or isinstance(base, bool):
+            return "System 0's stop latch cannot say whether every stop event reached the file"
+        deadline = time.monotonic() + wait_s
+        while True:
+            left = untold_since(base)
+            if not left:
+                return None
+            if time.monotonic() >= deadline:
+                return (f"stop latch set {left} has no stop_latch event in the file "
+                        f"{'yet' if not wait_s else f'after {wait_s} s'}: its listeners were never told")
+            time.sleep(0.001)
 
     def unrecorded_writes(self) -> str | None:
         """Why the file does not hold one applied action for every arm write System 0 made since this loop began, or
