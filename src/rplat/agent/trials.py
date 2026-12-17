@@ -5,7 +5,10 @@ trial plan over the two configs (``rplat.eval.plan``), runs every trial in its o
 (``rplat.agent.cell.run_plan_session``), stores a ``Trial`` per run, and compares them (``rplat.eval.compare``).
 
 How a trial is judged. A planner that gives no plan, or one the cell refuses (``PlanRefused``), failed the task:
-``success`` False, the reason in a ``planner_trial`` event. Anything else that stops a trial before or while it runs
+``success`` False, the reason in a ``planner_trial`` event. Such a trial has no episode, so its outcome is recorded
+first as a ``planner_refusal`` event tied to the trial (``rplat.eval.provenance.record_refusal``): the comparison
+counts it from that record, never from the trial's word (C09, ADR 0021). A refusal that cannot be recorded leaves the
+trial unjudged. Anything else that stops a trial before or while it runs
 (the station, the recording, a planner that raised for another reason, such as a network error) says nothing about
 the planner: the trial stays unjudged (``success`` None), and its pair is left out of the comparison. A run is judged
 only when its episode started from the plan's initial condition, the session ended normally and the station gave an
@@ -23,6 +26,7 @@ def compare_planners(platform: Any, wiring: Any, *, workspace_id: str, baseline:
     from rplat.agent.cell import DEFAULT_EPISODE_S, Cell, PlanRefused, ensure_enrolled
     from rplat.eval.compare import compare, save_comparison
     from rplat.eval.plan import build_plan, freeze
+    from rplat.eval.provenance import planner_trial_id, record_refusal
     from rplat.improve.promote import _start_pose
     from rplat.schema import Episode, Event, InitialCondition, Trial
 
@@ -50,7 +54,13 @@ def compare_planners(platform: Any, wiring: Any, *, workspace_id: str, baseline:
         try:
             planned = cell.plan(instruction)
         except PlanRefused as e:
-            success, why = False, f"the planner gave no plan the cell would run: {e}"
+            why = f"the planner gave no plan the cell would run: {e}"
+            try:  # the record comes first: a refusal counts only from it
+                record_refusal(platform.meta, plan, spec, why)
+            except Exception as e2:  # noqa: BLE001 - no record, no verdict: unjudged
+                why = f"{why}; and its refusal could not be recorded: {type(e2).__name__}: {e2}"
+            else:
+                success = False
         except Exception as e:  # noqa: BLE001 - says nothing about the planner: unjudged
             why = f"planning failed: {type(e).__name__}: {e}"
         if why is None:
@@ -80,7 +90,8 @@ def compare_planners(platform: Any, wiring: Any, *, workspace_id: str, baseline:
                     why = (f"not judged: stopped {run.session.stopped!r}, outcome "
                            f"{res.outcome if res else None!r}, initial condition as planned "
                            f"{ep is not None and ep.initial_condition == spec.initial_condition}")
-        t = platform.meta.put(Trial(workspace_id=workspace_id, plan_id=plan.id, index=spec.index,
+        t = platform.meta.put(Trial(id=planner_trial_id(plan.id, spec.index), workspace_id=workspace_id,
+                                    plan_id=plan.id, index=spec.index,
                                     planner_config_id=spec.planner_config_id, station_id=spec.station_id,
                                     episode_id=episode_id, initial_condition=spec.initial_condition, success=success))
         platform.meta.put(Event(workspace_id=workspace_id, station_id=station.id, type="planner_trial",
@@ -93,7 +104,7 @@ def compare_planners(platform: Any, wiring: Any, *, workspace_id: str, baseline:
     from rplat.improve.round import _index
 
     # who recorded each trial's outcome is read from the index and meta (C09): a trial that names an episode
-    # counts only from its record
+    # counts only from its record, a refused plan only from its refusal record
     result = compare(plan, trials, a, b, meta=platform.meta, index=_index(platform))
     c = save_comparison(platform.meta, result)
     return {"plan_id": plan.id, "comparison_id": c.id, "baseline": {"adapter": baseline[0], "planner_config_id": a},

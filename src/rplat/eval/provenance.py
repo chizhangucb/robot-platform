@@ -18,6 +18,13 @@ from what the trial says (``rplat.eval.compare.check_judges``). Data shape: one 
   its label, written by the station after indexing, is then the only record).
 - ``none``: refused, with ``problem`` naming why (not in the index, no recorded outcome, an ambiguous record, an
   unnamed label that contradicts the file).
+
+A trial with no episode has no outcome in the index. One kind of it has a record all the same: a planner that gave
+no plan the cell would run (C06). That trial failed the task, and the cell records the refusal before it stores the
+trial (``record_refusal``): a ``planner_refusal`` event in the meta store whose id is derived from the plan and the
+trial index, naming the trial, the planner config and the outcome ``failure``. ``refusal_problem`` reads it back for
+one trial. A refusal is only ever a failure: a trial that says success, or one with no such record, is refused
+(ADR 0021).
 """
 from __future__ import annotations
 
@@ -25,9 +32,11 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
-__all__ = ["Source", "outcome_sources", "VERDICT_EVENT", "verdict_event_id"]
+__all__ = ["Source", "outcome_sources", "VERDICT_EVENT", "verdict_event_id", "REFUSAL_EVENT", "refusal_event_id",
+           "planner_trial_id", "record_refusal", "refusal_problem"]
 
 VERDICT_EVENT = "judge_verdict"
+REFUSAL_EVENT = "planner_refusal"
 OUTCOMES = ("success", "failure")
 
 
@@ -59,6 +68,62 @@ def verdict_event_id(episode_id: str, outcome: str, judge_id: str, time_ns: int)
     from rplat.schema.ids import derived_id
 
     return derived_id("ev", VERDICT_EVENT, episode_id, outcome, judge_id, str(time_ns))
+
+
+def planner_trial_id(plan_id: str, index: int) -> str:
+    """The id of the trial at ``index`` of plan ``plan_id``, derived, so its refusal record can name it before it is
+    stored."""
+    from rplat.schema.ids import derived_id
+
+    return derived_id("tr", plan_id, str(index))
+
+
+def refusal_event_id(plan_id: str, index: int) -> str:
+    """The id of the meta store's record of a planner refusing trial ``index`` of plan ``plan_id``: one per planned
+    trial, found from the trial alone."""
+    from rplat.schema.ids import derived_id
+
+    return derived_id("ev", REFUSAL_EVENT, plan_id, str(index))
+
+
+def record_refusal(meta: Any, plan: Any, spec: Any, reason: str) -> Any:
+    """Record that the planner of planned trial ``spec`` of ``plan`` gave no plan the cell would run: a failure of
+    that trial, before its ``Trial`` is stored. Written once (a second record for the same trial is refused,
+    ``StaleVersion``). Refused (``ValueError``) for a trial that runs no planner config or a blank reason."""
+    from rplat.schema import Event
+
+    if spec.planner_config_id is None:
+        raise ValueError(f"trial {spec.index} of plan {plan.id} runs no planner config: only a planner refuses a plan")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("a planner refusal needs its reason")
+    ev = Event(id=refusal_event_id(plan.id, spec.index), workspace_id=plan.workspace_id, type=REFUSAL_EVENT,
+               station_id=spec.station_id, severity="warn",
+               data={"plan_id": plan.id, "index": spec.index, "trial_id": planner_trial_id(plan.id, spec.index),
+                     "planner_config_id": spec.planner_config_id, "outcome": "failure", "reason": reason})
+    return meta.put_if_unmoved(ev, {("event", ev.id): None})
+
+
+def refusal_problem(meta: Any, trial: Any) -> str | None:
+    """Why judged ``trial`` (no episode, no judge) is not a recorded planner refusal (None when it is: a failure,
+    from the cell's record)."""
+    from rplat.schema import Event
+
+    if meta is None:
+        return "no meta store was given to read a planner refusal record"
+    if trial.planner_config_id is None:
+        return "it runs no planner config, and only a planner's refusal is recorded without an episode"
+    ev = meta.try_get(Event, refusal_event_id(trial.plan_id, trial.index))
+    d = ev.data if ev is not None and isinstance(ev.data, Mapping) else None
+    if ev is None or ev.type != REFUSAL_EVENT or d is None:
+        return "no planner refusal is recorded for it"
+    if ev.workspace_id != trial.workspace_id or d.get("plan_id") != trial.plan_id or type(d.get("index")) is not int \
+            or d.get("index") != trial.index \
+            or d.get("trial_id") != trial.id or d.get("planner_config_id") != trial.planner_config_id \
+            or d.get("outcome") != "failure":
+        return f"the planner refusal record {ev.id} is not of this trial and planner config"
+    if trial.success is not False:
+        return "it says success, and a planner's refusal is a failure"
+    return None
 
 
 def _file_outcomes(rows: Iterable[Mapping[str, Any]], want: set[str]) -> dict[str, list[Any]]:

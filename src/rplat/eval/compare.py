@@ -5,8 +5,8 @@ against the plan's spec (same plan, same contender, station and initial conditio
 and refuses a result that breaks it. A judge's verdicts count only after validation (C09): every judge that scored a
 trial must count for those trials (``judge_validation.standing``, read from ``meta`` and ``index``), or the result
 is refused naming it. Who scored a trial is read from the record of its outcome (``check_judges``,
-``rplat.eval.provenance``), not from what the trial says. The simulator's own recorded outcome counts as it is; the
-result says so. ``validate_comparison`` checks a stored comparison the same way:
+``rplat.eval.provenance``), not from what the trial says. The simulator's own recorded outcome counts as it is, and
+so does a planner refusal the cell recorded (a failure, ADR 0021); the result says so. ``validate_comparison`` checks a stored comparison the same way:
 its sides against its plan, its judge's standing, and its numbers against the trials.
 """
 from __future__ import annotations
@@ -87,12 +87,14 @@ def check_judges(plan: TrialPlan, trials: Sequence[Trial], meta, index) -> tuple
     - the simulator's own record counts as it is, or through a ground truth judge the trial names;
     - anything else (not in the index, no recorded outcome, an ambiguous or unbacked record) is refused, by name.
 
-    A judged trial that names no episode has no record to read: one that names a judge stands on that judge (only a
-    reference counts without an episode, ``standing``); one that names no judge is refused. Every judge found, and the
+    A judged trial that names no episode has no outcome in the index: one that names a judge stands on that judge
+    (only a reference counts without an episode, ``standing``); one that names no judge counts only as a failure the
+    cell recorded when the planner refused to plan (``provenance.refusal_problem``, ADR 0021), and is refused
+    otherwise. Every judge found, and the
     plan's, must count for the trials it scored by its standing read from ``meta`` and ``index``, else
     ``ResultError`` naming the judge and why. Returns (standings, lines saying who scored)."""
     from rplat.eval.judge_validation import standing
-    from rplat.eval.provenance import outcome_sources
+    from rplat.eval.provenance import outcome_sources, refusal_problem
     from rplat.schema import Judge
 
     judged = [t for t in trials if t.success is not None]
@@ -111,12 +113,18 @@ def check_judges(plan: TrialPlan, trials: Sequence[Trial], meta, index) -> tuple
 
     by_judge: dict[str, list[Trial]] = {plan.judge_id: []} if plan.judge_id is not None else {}
     own: list[int] = []
+    refused: list[int] = []
     for t in judged:
         said = "success" if t.success else "failure"
         if t.episode_id is None:
             if t.judge_id is None:
-                raise ResultError(f"trial {t.index} names no judge and no episode: its outcome has no record, and "
-                                  "only the simulator's own recorded outcome counts without a judge")
+                why = refusal_problem(meta, t)
+                if why is not None:
+                    raise ResultError(f"trial {t.index} names no judge and no episode: its outcome has no record "
+                                      f"({why}), and without a judge only the simulator's own recorded outcome or "
+                                      "a recorded planner refusal counts")
+                refused.append(t.index)
+                continue
             by_judge.setdefault(t.judge_id, []).append(t)
             continue
         src = sources[t.episode_id]
@@ -163,6 +171,9 @@ def check_judges(plan: TrialPlan, trials: Sequence[Trial], meta, index) -> tuple
     if own:
         lines.append(f"{len(own)} judged trial(s) name no judge: the simulator's own outcome as the index records it, "
                      "counted as it is")
+    if refused:
+        lines.append(f"{len(refused)} trial(s) failed because the planner gave no plan the cell would run: a failure, "
+                     "from the cell's recorded refusal")
     return tuple(out), tuple(lines)
 
 
