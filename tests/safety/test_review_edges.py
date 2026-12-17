@@ -219,7 +219,13 @@ def test_unexpected_watchdog_thread_exit_disables_every_write(env, method):
     def exiting_clock():
         raise SystemExit
     s0._watchdog._clock_ns = exiting_clock
-    s0.start()
+    try:
+        s0.start()
+    except StopLatched:
+        # the failed watchdog holds at once; a hold no longer waits for start's lock (CHI-1130), so it may land
+        # before start's last latch check, which then cancels the start: nothing armed, the stop latched and
+        # recorded once
+        assert not s0.armed and s0.latched and len(s0.holds) == 1, s0.holds
     s0._watchdog._thread.join(1)
     assert not s0._watchdog.alive
     calls = {"command": lambda: s0.command(np.zeros(6)),
