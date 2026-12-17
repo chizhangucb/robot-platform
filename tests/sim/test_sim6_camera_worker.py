@@ -15,6 +15,7 @@ import time
 
 import numpy as np
 import pytest
+from _helpers.interrupts import interrupt_at_line
 
 from rplat import slots
 from rplat.adapters.robot.sim6 import HOME, Sim6Arm
@@ -337,28 +338,6 @@ def _courier_threads(seconds: float = 3.0) -> list[str]:
     return alive
 
 
-def _interrupt_at_line(k: int, files: set[str]):
-    """A trace function that raises ``KeyboardInterrupt`` at the ``k``-th line run on this thread in ``files``, as a
-    Ctrl-C landing there would; and a counter of the lines seen. A line counts at its first run in a frame only: a
-    ``with`` line runs again as its block exits, past where an exception still exits the block (a signal's handler
-    never runs there, so an interrupt there is not a Ctrl-C's)."""
-    seen = [0]
-    lines: set[tuple[int, int]] = set()
-
-    def local(frame, event, arg):
-        if event == "line" and (id(frame), frame.f_lineno) not in lines:
-            lines.add((id(frame), frame.f_lineno))
-            seen[0] += 1
-            if seen[0] == k:
-                raise KeyboardInterrupt(f"injected at line {k} ({frame.f_code.co_name}:{frame.f_lineno})")
-        return local
-
-    def call(frame, event, arg):
-        return local if frame.f_code.co_filename in files else None
-
-    return call, seen
-
-
 def test_a_ctrl_c_at_any_line_of_open_leaves_no_worker_running(cell, spawned):
     """Round 1 (Codex): a Ctrl-C right after the worker started, before the sensors held it, left it running past
     close and collection. Here the interrupt lands at every line of ``open`` in turn, the worker's start included,
@@ -372,7 +351,7 @@ def test_a_ctrl_c_at_any_line_of_open_leaves_no_worker_running(cell, spawned):
         k += 1
         assert k < 400, "open never ran to its end"
         s = slots.create("sensors", "sim", robot=cell, worker=True)
-        tracer, seen = _interrupt_at_line(k, files)
+        tracer, seen = interrupt_at_line(k, files)
         before = sys.gettrace()
         sys.settrace(tracer)
         try:
@@ -524,3 +503,121 @@ def test_a_close_that_lands_while_the_thread_starts_the_worker_still_ends_it(cel
         w._thread.join(5)
         assert spawned == []
     assert _all_ended(spawned) == [] and _courier_threads() == []
+
+
+def _close_interrupted_at(s, k: int, files: set[str]) -> bool:
+    """``s.close()`` with a Ctrl-C at the ``k``-th line it runs on this thread in ``files``: True if it landed."""
+    tracer, _ = interrupt_at_line(k, files)
+    before = sys.gettrace()
+    sys.settrace(tracer)
+    try:
+        s.close()
+        return False
+    except KeyboardInterrupt:
+        return True
+    finally:
+        sys.settrace(before)
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")  # one lands in a finalizer
+@pytest.mark.parametrize("then", ["dropped unclosed", "closed again", "stopped, dropped unclosed"])
+def test_a_ctrl_c_at_any_line_of_close_still_ends_the_worker(cell, spawned, monkeypatch, then):
+    """Round 2 (Codex): ``close`` let go of the worker and its finalizer before the worker's thread was told to stop,
+    so a Ctrl-C at the first line of the worker's ``close`` left it running past every later close and collection.
+    Here the interrupt lands at every line of ``close`` in turn (the sensors', the worker's, the end of its process
+    and the finalizer's), until one ``close`` runs to its end. After each, the sensors are dropped unclosed or closed
+    again, and within 1.5 s no worker process or thread is left. A stopped worker (SIGSTOP) takes ``close`` down the
+    path that kills it."""
+    import gc
+    import weakref
+
+    if then.startswith("stopped"):  # past close's 0.5 s join, so close kills it, yet short enough for ~30 runs
+        monkeypatch.setattr(simsens, "WORKER_EXIT_S", 0.6)
+    files = {simsens.__file__, weakref.__file__}
+    k = 0
+    while True:
+        k += 1
+        assert k < 400, "close never ran to its end"
+        s = slots.create("sensors", "sim", robot=cell, worker=True)
+        s.open()
+        mine = spawned[-1:]
+        if then.startswith("stopped"):
+            os.kill(mine[0].pid, signal.SIGSTOP)
+        interrupted = _close_interrupted_at(s, k, files)
+        t = time.monotonic()
+        if then == "closed again":
+            s.close()
+        del s
+        gc.collect()
+        assert _all_ended(mine, 1.5) == [], f"a worker outlived a Ctrl-C at line {k} of close"
+        assert _courier_threads(1.5) == [], f"a courier thread outlived a Ctrl-C at line {k} of close"
+        assert time.monotonic() - t < 4.0  # no close hangs: a stopped worker waits its WORKER_EXIT_S, then is killed
+        if not interrupted:
+            break
+    assert k > 20  # every line of the sensors' close, the worker's close and the end of its process
+
+
+def test_a_ctrl_c_that_cuts_short_the_finalizers_close_still_ends_the_worker(cell, spawned, monkeypatch):
+    """The last owner gone: sensors dropped unclosed whose finalizer is cut short by a Ctrl-C (Python reports it
+    and goes on, the finalizer spent). The worker's thread sees its sensors are gone and ends the worker itself."""
+    import gc
+
+    real = simsens._CameraWorker.close
+    cut = []
+
+    def close(self):
+        if not cut:
+            cut.append(self)
+            raise KeyboardInterrupt("injected at the first line of the finalizer's close")
+        return real(self)
+
+    monkeypatch.setattr(simsens._CameraWorker, "close", close)
+    s = slots.create("sensors", "sim", robot=cell, worker=True)
+    s.open()
+    mine = spawned[-1:]
+    seen = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda u: seen.append(u.exc_type))
+    del s
+    gc.collect()
+    assert cut and seen == [KeyboardInterrupt]
+    del cut[:]
+    assert _all_ended(mine, 1.5) == [], "a worker outlived sensors whose finalizer was cut short"
+    assert _courier_threads(1.5) == []
+
+
+@pytest.mark.parametrize("how", ["closed", "killed at once", "stopped, so killed past its wait"])
+def test_a_ctrl_c_at_any_line_of_the_end_of_the_process_leaves_it_to_the_next_end(spawned, monkeypatch, how):
+    """The end of the worker process on its own: a Ctrl-C at every line of ``_Process.end`` in turn never marks it
+    done while the process runs, and the next end (the worker's thread, ``close`` or the interpreter's exit)
+    finishes it: the process is gone, its pipes closed, and no process starts after."""
+    monkeypatch.setattr(simsens, "WORKER_EXIT_S", 0.2)
+    k = 0
+    while True:
+        k += 1
+        assert k < 200, "end never ran to its end"
+        p = simsens._Process()
+        assert p.spawn()
+        fds = [c.fileno() for c in p.conns]
+        if how.startswith("stopped"):
+            os.kill(p.proc.pid, signal.SIGSTOP)
+        tracer, _ = interrupt_at_line(k, {simsens.__file__})
+        before = sys.gettrace()
+        sys.settrace(tracer)
+        try:
+            p.end(kill=how == "killed at once")
+            interrupted = False
+        except KeyboardInterrupt:
+            interrupted = True
+        finally:
+            sys.settrace(before)
+        if interrupted:
+            p.end()
+        assert _all_ended([p.proc], 0.5) == [], f"the process outlived a Ctrl-C at line {k} of its end"
+        assert all(c.closed for c in p.conns)
+        assert not p.spawn()  # ended: no process starts from here on
+        for fd in fds:
+            with pytest.raises(OSError):
+                os.fstat(fd)
+        if not interrupted:
+            break
+    assert k > 8

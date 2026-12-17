@@ -8,9 +8,11 @@ run.
 """
 import os
 import signal
+import subprocess
 import time
 
 import pytest
+from _helpers.interrupts import interrupt_at_line
 from loop_kit import ROLE, rig
 
 from rplat import slots
@@ -295,3 +297,65 @@ def test_a_camera_that_fails_mid_run_is_one_named_line_at_the_command_not_a_trac
     line = next(x for x in r.output.splitlines() if "sensors failed" in x)
     assert line == "stopped, the station's sensors failed: sim cameras: the camera worker exited with status -9"
     assert "sealed" in r.output
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")  # one lands in a finalizer
+def test_a_ctrl_c_at_any_line_of_the_stations_close_in_a_session_leaves_no_worker_and_no_hang(tmp_path, workers,
+                                                                                             monkeypatch):
+    """Round 2 (Codex): a Ctrl-C at the first line of the camera worker's close, as the session closed its station,
+    left the worker running after the session, a collection and 1.5 s. Here it lands at every line of the station's
+    close in turn (the station's, the sensors', the worker's, the end of its process), until one session closes it
+    whole: each session ends (raising the interrupt) within its bound, its file sealed and indexed, and within 1.5 s
+    of a collection the worker is gone."""
+    import gc
+    import sys
+    import weakref
+
+    from rplat.data.index import Index
+
+    files = {simsens.__file__, weakref.__file__, discovery.__file__}
+    real = discovery.SimStation.close
+    at = [0]
+    landed = []
+
+    def close(self):
+        if getattr(self.sensors, "_worker", None) is None:  # no worker (the station's checks): closed as it is
+            return real(self)
+        tracer, _ = interrupt_at_line(at[0], files)
+        before = sys.gettrace()
+        sys.settrace(tracer)
+        try:
+            return real(self)
+        except KeyboardInterrupt:
+            landed.append(at[0])
+            raise
+        finally:
+            sys.settrace(before)
+
+    monkeypatch.setattr(discovery.SimStation, "close", close)
+    k = 0
+    while True:
+        k += 1
+        assert k < 400, "the station's close never ran to its end"
+        at[0] = k
+        home = tmp_path / f"k{k}"
+        t = time.monotonic()
+        try:
+            run_sim_session(Platform.ephemeral(home), SimWiring(control_hz=50.0), workspace_id=snap.LOCAL_WORKSPACE_ID,
+                            allow_fakes=True, episodes=1, episode_s=0.1, policy_name="scripted")
+        except KeyboardInterrupt:
+            assert landed[-1:] == [k]
+        took = time.monotonic() - t
+        gc.collect()
+        assert len(workers) == k
+        try:
+            workers[-1].wait(1.5)
+        except subprocess.TimeoutExpired:
+            pytest.fail(f"a worker outlived its session after a Ctrl-C at line {k} of the station's close")
+        assert took < 15, f"the session took {took:.1f} s after a Ctrl-C at line {k} of the station's close"
+        sessions = list((home / "sessions").glob("*.mcap"))
+        assert len(sessions) == 1 and SessionReader(sessions[0]).sealed
+        assert len(Index(home / "index").rows("session")) == 1
+        if landed[-1:] != [k]:
+            break
+    assert k > 25  # every line of the station's close, the sensors', the worker's and the end of its process

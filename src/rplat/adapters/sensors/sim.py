@@ -20,7 +20,9 @@ sample, capture time included, so the loop records it once (``rplat.station.loop
 (``encoded``). A worker that died or has not answered for ``WORKER_STALL_S`` fails the next read, by name. ``open``
 starts it and waits for its first frame (at most ``WORKER_READY_S``), so no read ever waits; ``close`` ends it,
 killing it if it does not end within ``WORKER_EXIT_S``. Whatever ends ``open`` early (a failure, a Ctrl-C at any
-point) ends the worker too.
+point) ends the worker too. The sensors let go of the worker only once it is gone: a ``close`` cut short anywhere (a
+Ctrl-C) leaves them holding it, so the next ``close``, their collection or the interpreter's exit ends it, and the
+worker's thread ends it itself once the sensors are collected, even if their finalizer was cut short.
 
 It runs in a process group of its own, in this process's session: a Ctrl-C at the terminal goes to the terminal's
 foreground group and never reaches it. It ends when its parent closes its pipe or dies, even stopped (SIGSTOP): when
@@ -53,6 +55,8 @@ WORKER_READY_S = 30.0
 WORKER_STALL_S = 2.0
 #: how long ``close`` gives the worker to end before it is killed
 WORKER_EXIT_S = 1.0
+#: how often the worker's thread, idle, checks its sensors still exist (it ends the worker once they are gone)
+OWNER_POLL_S = 0.2
 
 
 def _png(img: Any) -> bytes:
@@ -82,14 +86,16 @@ class Frame:
 
 class _Process:
     """The worker process and this side's ends of its pipes. Started once (``spawn``, by the worker's thread) and
-    ended once (``end``), by whoever comes first: that thread when it is done, ``close``, or the interpreter's exit.
+    ended (``end``) by whoever comes first: that thread when it is done, ``close``, or the interpreter's exit. An end
+    cut short (a Ctrl-C) is finished by the next one: only an end that saw the process gone marks it ``done``.
     Holds nothing of the worker object, so ending it never keeps that alive."""
 
     def __init__(self) -> None:
         self.proc: subprocess.Popen | None = None
         self.conns: tuple[Any, Any] | None = None  # (to the worker, from the worker)
         self._lock = threading.Lock()
-        self._ended = False
+        self._ending = False  # an end began: the process never starts from here on
+        self.done = False  # the process has exited (or never started) and the pipes are closed
 
     def spawn(self) -> bool:
         """Start the worker process, in a process group of its own in this session (see the module docstring). False
@@ -97,7 +103,7 @@ class _Process:
         from multiprocessing.connection import Connection
 
         with self._lock:
-            if self._ended:
+            if self._ending:
                 return False
             c_in, p_out = os.pipe()  # parent to worker
             try:
@@ -132,11 +138,13 @@ class _Process:
 
     def end(self, kill: bool = False) -> None:
         """Close the pipes (the worker reads end of file and exits), wait for it ``WORKER_EXIT_S``, then kill it;
-        with ``kill``, kill it at once. A process not yet started never starts. Idempotent, never raises."""
+        with ``kill``, kill it at once. A process not yet started never starts. Every step is safe to run again, so
+        an end cut short anywhere (a Ctrl-C) leaves the rest to the next end: the worker's thread, ``close`` or the
+        interpreter's exit. Raises nothing but an interrupt."""
         with self._lock:
-            if self._ended:
+            self._ending = True
+            if self.done:
                 return
-            self._ended = True
             if kill:
                 self.kill()
             for c in self.conns or ():
@@ -145,16 +153,16 @@ class _Process:
                 except OSError:
                     pass
             p = self.proc
-            if p is None:
-                return
-            try:
-                p.wait(WORKER_EXIT_S)
-            except subprocess.TimeoutExpired:
-                p.kill()
+            if p is not None:
                 try:
                     p.wait(WORKER_EXIT_S)
                 except subprocess.TimeoutExpired:
-                    pass
+                    p.kill()
+                    try:
+                        p.wait(WORKER_EXIT_S)
+                    except subprocess.TimeoutExpired:
+                        return  # not gone yet: not done, the next end tries again
+            self.done = True
 
 
 class _CameraWorker:
@@ -166,11 +174,14 @@ class _CameraWorker:
     Who ends the process. The thread starts it and ends it when the thread is done, whatever ends the thread (a
     failure, ``close``). Python runs signal handlers on the main thread only, so no Ctrl-C lands between the process
     starting and the thread holding it. Building this object starts nothing: its owner holds it first, then calls
-    ``start``, so from the moment a process can exist the owner's ``close`` ends it, wherever an interrupt lands."""
+    ``start``, so from the moment a process can exist the owner's ``close`` ends it, wherever an interrupt lands.
+    The owner lets go of it only once ``close`` returned with the process gone (``ended``). The thread also ends it
+    once ``owner`` (held weakly) is gone: the last owner's finalizer cut short (a Ctrl-C) still ends it."""
 
     def __init__(self, cell: Sim6Arm, renderer: str, size: tuple[int, int], sources: list[str], quality: int,
-                 now_ns: Callable[[], int]):
+                 now_ns: Callable[[], int], owner: Any = None):
         self._now_ns = now_ns
+        self._owner = None if owner is None else weakref.ref(owner)
         self._quality = quality
         self._cv = threading.Condition()
         self._pending: tuple[int, int, dict[str, Any]] | None = None
@@ -195,6 +206,15 @@ class _CameraWorker:
     def _proc(self) -> subprocess.Popen | None:
         """The worker process, once the thread has started it."""
         return self._p.proc
+
+    @property
+    def ended(self) -> bool:
+        """True once the worker process is gone (or never started) and it never starts again."""
+        return self._p.done
+
+    def _stop_asked(self) -> bool:
+        """``close`` was called, or the owner is gone."""
+        return self._stopping or (self._owner is not None and self._owner() is None)
 
     def start(self) -> None:
         """Start the thread, which starts the worker process. Only once this object has an owner whose ``close`` is
@@ -235,8 +255,9 @@ class _CameraWorker:
 
     def close(self) -> None:
         """Stop the thread, end the worker (killed past ``WORKER_EXIT_S``, at once if it never got ready) and close
-        its pipes. Idempotent. Its first step alone is enough: a thread that sees it ends the worker itself, so a
-        close cut short (a second Ctrl-C) still ends it."""
+        its pipes. Idempotent, and safe to run again after a close cut short. Its first step alone is enough: a
+        thread that sees it ends the worker itself. A close cut short before it leaves the owner holding this object
+        (``SimSensors``), so the owner's next close, its collection or the interpreter's exit ends the worker."""
         self._stopping = True
         with self._cv:
             self._cv.notify_all()
@@ -259,7 +280,7 @@ class _CameraWorker:
     def _recv(self, timeout_s: float | None) -> Any:
         """The worker's next message, or None once stopping. Raises if it exits or ``timeout_s`` passes."""
         end = None if timeout_s is None else time.monotonic() + timeout_s
-        while not self._stopping:
+        while not self._stop_asked():
             if self._rx.poll(0.05):
                 return self._rx.recv()
             code = self._p.proc.poll()
@@ -288,8 +309,9 @@ class _CameraWorker:
             while True:
                 ok = True
                 with self._cv:
-                    self._cv.wait_for(lambda: self._pending is not None or self._stopping)
-                    if self._stopping:
+                    while self._pending is None and not self._stop_asked():
+                        self._cv.wait(OWNER_POLL_S)  # close notifies at once; a gone owner is seen within this
+                    if self._stop_asked():
                         return
                     n, capture_ns, state = self._pending
                     self._pending, self._sent_at = None, time.monotonic()
@@ -389,6 +411,7 @@ class SimSensors(Sensors):
     def open(self) -> None:
         if self._open:
             return
+        self._end_worker()  # one a close cut short left: ended before another starts
         if self._owns_robot:
             self._robot.connect()
         if self._worker_on:
@@ -414,7 +437,7 @@ class SimSensors(Sensors):
             return int(clock() * 1e9)
 
         w = _CameraWorker(self._robot, self._renderer_name, (self._rows, self._cols), list(self._bound.values()),
-                          self._quality, now_ns)  # no process, no thread yet
+                          self._quality, now_ns, owner=self)  # no process, no thread yet
         self._worker = w
         # the worker's thread keeps the worker itself alive, so its own finalizer would wait for the interpreter's
         # exit: sensors dropped without close end their worker when they are collected
@@ -426,13 +449,20 @@ class SimSensors(Sensors):
                                + (f": {w.failure}" if w.failure else ""))
 
     def _end_worker(self) -> None:
-        """End the camera worker, if there is one: once, here or at collection, never twice."""
-        w, self._worker = self._worker, None
-        ender, self._ender = self._ender, None
+        """End the camera worker, if there is one. The sensors let go of it, and of the finalizer that ends it at
+        their collection, only once its close returned with the process gone: a close cut short anywhere (a Ctrl-C)
+        leaves both in place, for the next close, the collection or the interpreter's exit to finish."""
+        w = self._worker
+        if w is None:
+            return
+        w.close()
+        if not w.ended:
+            return
+        ender = self._ender
         if ender is not None:
-            ender()
-        elif w is not None:
-            w.close()
+            ender.detach()
+        self._ender = None
+        self._worker = None
 
     def close(self) -> None:
         self._open = False
