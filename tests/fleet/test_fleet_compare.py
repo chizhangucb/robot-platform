@@ -329,18 +329,31 @@ def _shapes():
     return seen
 
 
-def _expected(sizes, bad):
-    """``(station flags, site flags, diagnosis)`` the rule asks for, at enough trials."""
+def _expected(sizes, bad, target=None):
+    """``(station flags, site flags, diagnosis)`` the rule asks for, at enough trials (a target, if given, between
+    the bad stations' rate and the good ones')."""
     n = sum(sizes)
     if not bad or len(bad) == n:
         return {}, {}, "consistent"
-    if n == 2:  # two stations that differ: the comparison cannot say which
+    if n == 2:  # the whole fleet is two stations that differ: the comparison cannot say which
         return {0: "differs", 1: "differs"}, {}, "station"
     ranges = _site_ranges(sizes)
     whole = [s for s, rg in enumerate(ranges) if all(i in bad for i in rg)] if len(sizes) > 1 else []
     stations = {i: "worse" for i in bad if not any(i in ranges[s] for s in whole)}
+    if len(_two_left(sizes, bad)) == 2 and target is None:
+        stations = {}  # round 3: two left once the bad sites are set aside are never told apart by their difference
     sites = {s: "worse" for s in whole}
     return stations, sites, ("site+station" if stations and sites else "station" if stations else "site")
+
+
+def _two_left(sizes, bad):
+    """The stations left once every wholly bad site is set aside, in a fleet of several sites and more than two
+    stations (otherwise every station)."""
+    ranges = _site_ranges(sizes)
+    if len(sizes) < 2 or sum(sizes) < 3 or len(bad) == sum(sizes):
+        return list(range(sum(sizes)))
+    whole = [rg for rg in ranges if all(i in bad for i in rg)]
+    return [i for i in range(sum(sizes)) if not any(i in rg for rg in whole)]
 
 
 def _label(shape):
@@ -367,7 +380,8 @@ def test_a_single_station_fleet_is_refused():
 
 
 @pytest.mark.parametrize("shape", [((2, 3), {2, 3, 4}), ((3, 2), {0, 1, 2}), ((4,), {0, 1}),
-                                   ((2, 2, 2), {0, 1, 2, 3}), ((2, 1), {2}), ((2, 2), {0, 1})], ids=_label)
+                                   ((2, 2, 2), {0, 1, 2, 3}), ((2, 1), {2}), ((2, 2), {0, 1}), ((3,), {0, 1}),
+                                   ((2, 2), {0, 1, 2}), ((1, 3, 1), {1, 2, 3, 4})], ids=_label)
 def test_noisy_fleets_never_flag_good_stations_or_a_bad_site_as_stations(shape):
     # random outcomes, good stations at 0.55, bad ones at 0.15, 20 trials: on 96b452a these flagged a good station
     # (or the stations of a bad site) in 18 to 84 of every 100 runs; what is left is the stated false-flag rate
@@ -424,3 +438,98 @@ def test_a_bad_site_and_a_bad_station_elsewhere_are_both_said():
 def test_a_site_problem_stands_with_trials_pending():
     r = Fleet(n=5, sites=2, trials=100).compare(lambda i, p: None if (i == 0 and p == 0) else i < 2)
     assert r.diagnosis == "site" and r.flagged == [] and r.fleet.pending == 1
+
+
+# ---------------------------------------------------------------- round 3: two stations left once others are set aside
+#
+# ``differs`` is only for a fleet of two stations. Two stations left because others were set aside (a site problem,
+# stations found worse, off the template, no judged trial) are never told apart by their own difference: with a
+# target, the one shown below it while the other is not is worse; without one, neither is flagged.
+
+
+def test_a_good_station_left_with_one_other_is_never_flagged():
+    # round 3 (Codex): t-01 at 0, t-02 at 0.15 (site-1), t-03 at 0.55 alone at site-2. Once t-01 was found worse,
+    # t-02 and t-03 were both flagged "differs", the good t-03 with them.
+    r = Fleet(sizes=(2, 1), trials=100).compare(lambda i, p: (p * 37 + 3 * i) % 100 < (0, 15, 55)[i])
+    assert r.flagged == ["t-01"] and r.diagnosis == "station"
+    assert r.stations[2].flag is None and r.stations[1].flag is None
+    assert any("t-02 and t-03 differ" in x and "t-01 (worse) set aside" in x and "cannot say which" in x
+               for x in r.reasons)
+    assert "inconclusive" in r.stations[2].notes[-1]
+
+
+def test_two_stations_left_beside_a_bad_site_are_judged_by_the_target_only():
+    # round 3 (live lane): site-1 is all bad, t-03 is bad too, t-04 is good. Both were "differs", diagnosis
+    # site+station, and the same with a target of 0.5 that t-04 meets.
+    f = Fleet(sizes=(2, 2), trials=100)
+    outcome = lambda i, p: False if i < 3 else shifted(i, p)  # noqa: E731
+    r = f.compare(outcome)
+    assert r.flagged == [] and r.diagnosis == "site" and [s.flag for s in r.sites] == ["worse", None]
+    assert any("t-03 and t-04 differ" in x and "site site-1 (a site problem) set aside" in x and "inconclusive" in x
+               and "give a target" in x for x in r.reasons)
+    r = f.compare(outcome, target=0.5)
+    assert r.flagged == ["t-03"] and r.stations[2].flag == "worse" and r.diagnosis == "site+station"
+    assert any(x.startswith("t-03 is below the target 0.500 and t-04 is not") for x in r.reasons)
+    # a target both are below says nothing about which is off: the policy may be
+    r = f.compare(outcome, target=0.9)
+    assert r.flagged == [] and r.diagnosis == "site"
+    assert any("does not tell them apart either" in x for x in r.reasons)
+    # one site of two and one alone that is bad: the two left at site-1 differ, neither is flagged
+    r = Fleet(sizes=(2, 1), trials=100).compare(lambda i, p: False if i in (0, 2) else shifted(i, p))
+    assert r.flagged == [] and r.diagnosis == "site" and [s.flag for s in r.sites] == [None, "worse"]
+
+
+def test_two_stations_left_beside_an_off_template_one_are_not_told_apart():
+    f = Fleet(sizes=(3,), trials=100)
+    r = f.compare(lambda i, p: False if i == 1 else shifted(i, p),
+                  mismatches={f.stations[0].id: ["control rate 50 Hz, the template's is 30 Hz"]})
+    assert r.flagged == ["t-01"] and r.stations[1].flag is None and r.stations[2].flag is None
+    assert r.diagnosis == "station"  # the mismatch, never a difference of the two left
+    assert any("t-02 and t-03 differ" in x and "t-01 (off the template) set aside" in x for x in r.reasons)
+    # a station with no judged trial is set aside too: nothing is flagged, the run is incomplete
+    r = f.compare(lambda i, p: "skip" if i == 0 else (False if i == 1 else shifted(i, p)))
+    assert r.flagged == [] and r.diagnosis == "incomplete"
+    assert any("t-01 (no judged trial) set aside" in x for x in r.reasons)
+    # three stations left beside a bad site: a bad one among them is still found
+    r = Fleet(sizes=(1, 1, 2), trials=100).compare(lambda i, p: False if i in (0, 2) else shifted(i, p))
+    assert r.flagged == ["t-03"] and r.diagnosis == "site+station"
+
+
+def _two_left_shapes():
+    """Every fleet of 2 or 3 sites of 1 to 4 stations, by the count of bad stations at each site, where two stations
+    are left once the wholly bad sites are set aside: 124 shapes, the 56 that flagged a good station among them."""
+    import itertools
+
+    out = []
+    for k in (2, 3):
+        for sizes in itertools.product(range(1, 5), repeat=k):
+            ranges = _site_ranges(sizes)
+            for counts in itertools.product(*[range(z + 1) for z in sizes]):
+                bad = {i for rg, c in zip(ranges, counts) for i in list(rg)[:c]}
+                if sum(sizes) > 2 and len(bad) < sum(sizes) and len(_two_left(sizes, bad)) == 2:
+                    out.append((sizes, bad))
+    return out
+
+
+def test_the_two_left_sweep_holds_every_shape_that_flagged_a_good_station():
+    shapes = _two_left_shapes()
+    assert len(shapes) == 124
+    assert sum(sum(i in bad for i in _two_left(sizes, bad)) == 1 for sizes, bad in shapes) == 56
+    for shape in [((2, 2), {0, 1, 2}), ((2, 1), {0, 2}), ((1, 2), {0, 1}), ((4, 4, 2), {*range(9)})]:
+        assert shape in shapes
+
+
+@pytest.mark.parametrize("shape", _two_left_shapes(), ids=_label)
+def test_two_stations_left_once_bad_sites_are_set_aside_never_flag_a_good_one(shape):
+    sizes, bad = shape
+    f = Fleet(sizes=sizes, trials=100)
+    left = _two_left(sizes, bad)
+    for target in (None, 0.5):
+        want_st, want_si, want_diag = _expected(sizes, bad, target)
+        r = f.compare(lambda i, p: False if i in bad else shifted(i, p), target=target)
+        got_st = {i: s.flag for i, s in enumerate(r.stations) if s.flag}
+        got_si = {i: s.flag for i, s in enumerate(r.sites) if s.flag}
+        assert got_st == want_st and got_si == want_si and r.diagnosis == want_diag, (target, r.text())
+        assert all(r.stations[i].flag is None for i in left if i not in bad)
+        if sum(i in bad for i in left) == 1 and target is None:
+            assert any("cannot say which is off" in x and "set aside" in x for x in r.reasons), r.text()

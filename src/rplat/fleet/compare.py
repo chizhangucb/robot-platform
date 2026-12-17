@@ -24,8 +24,11 @@ never flagged, and a problem of a whole site is the site's, not its stations'. S
 - Only worse is a flag. A station or site with a higher rate than the rest is noted, never flagged: the rest may
   hold worse stations these trials could not single out. Stations that differ only upward make the result
   ``inconclusive``.
-- Two left. A station whose rest holds one station is not told apart from it: if they differ, both are flagged
-  ``differs`` and the reason says the comparison cannot say which.
+- Two stations. When the whole fleet is two stations, they are not told apart: if they differ, both are flagged
+  ``differs`` and the reason says the comparison cannot say which. When two are left only because others were set
+  aside (a site problem, stations found worse, off the template or with no judged trial), their difference is never
+  put on either (C01 round 3): with a target, the one shown below it while the other is not is worse; otherwise
+  neither is flagged, their result is inconclusive and the reason names what was set aside.
 - Whole site, again. A site whose every station was found worse is a site problem too, not each station's.
 - Sites in the table. A site problem keeps the comparison it was found by. Every other site is compared with the
   other sites that are not site problems, its worse and off-template stations left out. A site left with no
@@ -38,8 +41,9 @@ What it says:
 - ``site``: a site stands out (worse) and no station does.
 - ``site+station``: both: a site problem, and a station elsewhere that stands out on its own.
 - ``incomplete``: nothing stands out and some trials have no judged outcome, so nothing more is claimed.
-- ``inconclusive``: nothing stands out, but a station or site is better than the rest, or some interval does not
-  rule out a difference of ``min_effect``: neither ``consistent`` nor ``policy`` is claimed.
+- ``inconclusive``: nothing stands out, but two stations left once others were set aside differ, a station or site
+  is better than the rest, or some interval does not rule out a difference of ``min_effect``: neither
+  ``consistent`` nor ``policy`` is claimed.
 - ``policy``: nothing stands out, every interval rules out ``min_effect``, and the fleet's interval lies below the
   target asked for: the rate is the policy's.
 - ``consistent``: nothing stands out and every interval rules out ``min_effect`` (no target, or the fleet is not
@@ -610,7 +614,19 @@ def compare_fleet(plan: TrialPlan, trials: Sequence[Trial], stations: Sequence[S
         ways = {t.direction for t in (st, ft, *checks) if t is not None}
         if len(ways) != 1 or None in ways:
             return st, ft, tuple(checks), None  # flagged only when every comparison made says the same
-        return st, ft, tuple(checks), ways.pop() if len(ref) >= MIN_REST else "differs"
+        if len(ref) >= MIN_REST:
+            return st, ft, tuple(checks), ways.pop()
+        if len(order) == 2:  # the whole fleet is two stations: they differ, and nothing can say which is off
+            return st, ft, tuple(checks), "differs"
+        # two left because others were set aside: their difference is symmetric and never put on either of them.
+        # Only a target can tell them apart: the one shown below it, when the other is not, is the worse one.
+        return st, ft, tuple(checks), "worse" if ways == {"worse"} and below_target(ft) else None
+
+    def below_target(t: Test) -> bool:
+        """The station of ``t`` is shown below the target and its one-station rest is not (station level)."""
+        if target is None or not t.n or not t.rest_n:
+            return False
+        return wilson(t.k, t.n, s_level)[1] < target <= wilson(t.rest_k, t.rest_n, s_level)[1]
 
     # Worse stations are found step by step: each step compares every station not yet found with a rest that holds
     # none of those found, until no new one is. A worse station keeps the comparison it was found by.
@@ -629,8 +645,25 @@ def compare_fleet(plan: TrialPlan, trials: Sequence[Trial], stations: Sequence[S
             whole[site] = None
     as_site = set(bad_sites) | set(whole)
 
+    def two_left(st: Test | None, ft: Test | None) -> bool:
+        """Judged against one station only, in a fleet of more than two: the others were set aside."""
+        return st is None and ft is not None and len(order) > 2 and len(ft.rest) == 1
+
+    id_of = {name_of[sid]: sid for sid in order}
+
+    def set_aside(keep: Sequence[str]) -> str:
+        """What was left out of the comparison of the stations ``keep``, and why."""
+        said = [f"site {site_name[s]} (a site problem)" for s in site_ids if s in as_site]
+        for sid in order:
+            if sid not in keep and site_of[sid] not in as_site:
+                why = ("off the template" if sid in mismatches else "no judged trial" if not counts[sid][1]
+                       else "worse" if sid in worse else "set aside")
+                said.append(f"{name_of[sid]} ({why})")
+        return ", ".join(said)
+
     out_rows: list[Row] = []
     higher: list[str] = []  # stations and sites with a higher rate than the rest: they differ, but nothing is off
+    split: list[str] = []  # the two stations left once others were set aside differ: nothing says which is off
     clean = [o for o in pool if o not in worse]
     for sid in order:
         k, n, pend = counts[sid]
@@ -649,7 +682,13 @@ def compare_fleet(plan: TrialPlan, trials: Sequence[Trial], stations: Sequence[S
             st, ft, checks, flag = worse[sid]
         elif sid in now:
             st, ft, checks, flag = now[sid]
-            if flag == "better":  # a flag says something is off; a higher rate says only that the stations differ
+            if two_left(st, ft):
+                other = id_of[ft.rest[0]]
+                notes = (*notes, f"compared only with {ft.rest[0]}, the one station left with "
+                                 f"{set_aside((sid, other))} set aside: inconclusive, never flagged")
+                if ft.direction is not None and other not in split:
+                    split.append(sid)
+            elif flag == "better":  # a flag says something is off; a higher rate says only that the stations differ
                 flag, notes = None, (*notes, f"better than the rest of the {'site' if st else 'fleet'}: not flagged, "
                                              "a station is flagged only when it is worse")
                 higher.append(f"{name_of[sid]} is better than the rest of the {'site' if st else 'fleet'}: "
@@ -695,7 +734,8 @@ def compare_fleet(plan: TrialPlan, trials: Sequence[Trial], stations: Sequence[S
         if n_sites > 1 and rest and len(mine) + len(rest) <= MIN_REST:  # two stations: their own comparison says it
             pairwise.add(site)
             site_rows.append(Row(site, name, k, n, pend, wilson(k, n, level), None, None,
-                                 ("two stations in all: compared as stations, not as sites",)))
+                                 ("two stations in all: compared as stations, not as sites" if len(order) == 2 else
+                                  "two stations left to compare: compared as stations, not as sites",)))
             continue
         if n_sites > 1 and not rest and as_site:
             site_rows.append(Row(site, name, k, n, pend, wilson(k, n, level), None, None,
@@ -719,6 +759,7 @@ def compare_fleet(plan: TrialPlan, trials: Sequence[Trial], stations: Sequence[S
         site_rows.append(Row(site, name, k, n, pend, wilson(k, n, level), None, flag, notes, t, None, tuple(checks)))
     k, n, pend = _counts([x for sid in order for x in res[sid]])
     fleet = Row(None, "fleet", k, n, pend, wilson(k, n, level))
+    by_id = {r.id: r for r in out_rows}
 
     for r in out_rows:
         if r.flag == "mismatch":
@@ -726,12 +767,29 @@ def compare_fleet(plan: TrialPlan, trials: Sequence[Trial], stations: Sequence[S
         elif r.flag == "differs":
             reasons.append(f"{r.name} and {r.fleet_test.rest[0]} differ ({_said(r.fleet_test)}); with only two "
                            "stations to compare, the comparison cannot say which one is off")
+        elif r.flag == "worse" and two_left(r.site_test, r.fleet_test):
+            t, other = r.fleet_test, id_of[r.fleet_test.rest[0]]
+            lo, hi = wilson(t.k, t.n, s_level)
+            rlo, rhi = wilson(t.rest_k, t.rest_n, s_level)
+            reasons.append(f"{r.name} is below the target {target:.3f} and {t.rest[0]} is not ({t.k}/{t.n} "
+                           f"[{lo:.3f}, {hi:.3f}] against {t.rest_k}/{t.rest_n} [{rlo:.3f}, {rhi:.3f}] at "
+                           f"{s_level:.2%}), and worse than it: {_said(t)}; they are the only two stations left with "
+                           f"{set_aside((r.id, other))} set aside, so the target, not their difference, says which "
+                           "is off")
         elif r.flag:
             t = r.test
             said = f"{r.name} is {r.flag} than the rest of {'its site' if t.vs == 'site' else 'the fleet'}: {_said(t)}"
             if r.site_test is not None and r.fleet_test is not None:
                 said += f"; and than the rest of the fleet: {_said(r.fleet_test)}"
             reasons.append(said)
+    for sid in split:
+        t = by_id[sid].fleet_test
+        said = (f"{name_of[sid]} and {t.rest[0]} differ ({_said(t)}), but they are the only two stations left with "
+                f"{set_aside((sid, id_of[t.rest[0]]))} set aside: compared only with each other, the comparison "
+                "cannot say which is off, so neither is flagged and their result is inconclusive")
+        reasons.append(said + ("; give a target to judge each against it" if target is None else
+                               f"; the target {target:.3f} does not tell them apart either (that needs one of them "
+                               "shown below it and the other not)"))
     for site, t in bad_sites.items():
         names = ", ".join(name_of[s] for s in at(site, comparable))
         said = f"site {site_name[site]} is worse than the rest of the fleet: {_said(t)}; "
@@ -791,6 +849,8 @@ def compare_fleet(plan: TrialPlan, trials: Sequence[Trial], stations: Sequence[S
         diagnosis = "site"
     elif pend:
         diagnosis = "incomplete"
+    elif split:
+        diagnosis = "inconclusive"
     elif higher:
         diagnosis = "inconclusive"
         reasons.append("the stations differ, but none is shown worse than the rest: a higher rate is not flagged, "
