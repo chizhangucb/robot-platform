@@ -20,9 +20,11 @@ sample, capture time included, so the loop records it once (``rplat.station.loop
 (``encoded``). A worker that died or has not answered for ``WORKER_STALL_S`` fails the next read, by name. ``open``
 starts it and waits for its first frame (at most ``WORKER_READY_S``), so no read ever waits; ``close`` ends it,
 killing it if it does not end within ``WORKER_EXIT_S``. Whatever ends ``open`` early (a failure, a Ctrl-C at any
-point) ends the worker too. The sensors let go of the worker only once it is gone: a ``close`` cut short anywhere (a
-Ctrl-C) leaves them holding it, so the next ``close``, their collection or the interpreter's exit ends it, and the
-worker's thread ends it itself once the sensors are collected, even if their finalizer was cut short.
+point) ends the worker too. ``close`` first asks the worker's thread to stop (one store), and the thread then ends
+the worker itself within ``OWNER_POLL_S`` plus its exit, wherever a Ctrl-C cuts that close short. The sensors let go
+of the worker only once it is gone: a ``close`` cut short anywhere leaves them holding it, so the next ``close``, their
+collection or the interpreter's exit ends it too, and the worker's thread ends it once the sensors are collected,
+even if their finalizer was cut short.
 
 It runs in a process group of its own, in this process's session: a Ctrl-C at the terminal goes to the terminal's
 foreground group and never reaches it. It ends when its parent closes its pipe or dies, even stopped (SIGSTOP): when
@@ -55,7 +57,8 @@ WORKER_READY_S = 30.0
 WORKER_STALL_S = 2.0
 #: how long ``close`` gives the worker to end before it is killed
 WORKER_EXIT_S = 1.0
-#: how often the worker's thread, idle, checks its sensors still exist (it ends the worker once they are gone)
+#: how often the worker's thread, idle, checks for a stop no one woke it for, and that its sensors still exist (it
+#: ends the worker on either)
 OWNER_POLL_S = 0.2
 
 
@@ -212,6 +215,11 @@ class _CameraWorker:
         """True once the worker process is gone (or never started) and it never starts again."""
         return self._p.done
 
+    def stop(self) -> None:
+        """Ask the thread to end the worker. One store, no lock: nothing can cut it in half, and the thread sees it
+        within ``OWNER_POLL_S`` (``close`` also wakes it at once)."""
+        self._stopping = True
+
     def _stop_asked(self) -> bool:
         """``close`` was called, or the owner is gone."""
         return self._stopping or (self._owner is not None and self._owner() is None)
@@ -255,10 +263,11 @@ class _CameraWorker:
 
     def close(self) -> None:
         """Stop the thread, end the worker (killed past ``WORKER_EXIT_S``, at once if it never got ready) and close
-        its pipes. Idempotent, and safe to run again after a close cut short. Its first step alone is enough: a
-        thread that sees it ends the worker itself. A close cut short before it leaves the owner holding this object
-        (``SimSensors``), so the owner's next close, its collection or the interpreter's exit ends the worker."""
-        self._stopping = True
+        its pipes. Idempotent, and safe to run again after a close cut short. Its first step (``stop``) alone is
+        enough: the thread sees it within ``OWNER_POLL_S`` even unwoken and ends the worker itself. A close cut short
+        before it leaves the owner holding this object (``SimSensors``), so the owner's next close, its collection or
+        the interpreter's exit ends the worker."""
+        self.stop()
         with self._cv:
             self._cv.notify_all()
         if self._launched and self._began.wait(WORKER_EXIT_S):  # a start cut short may still have started it
@@ -310,7 +319,8 @@ class _CameraWorker:
                 ok = True
                 with self._cv:
                     while self._pending is None and not self._stop_asked():
-                        self._cv.wait(OWNER_POLL_S)  # close notifies at once; a gone owner is seen within this
+                        self._cv.wait(OWNER_POLL_S)  # close wakes it at once; a stop asked unwoken (a close cut
+                        # short before its wake) or a gone owner is seen within this
                     if self._stop_asked():
                         return
                     n, capture_ns, state = self._pending
@@ -465,6 +475,8 @@ class SimSensors(Sensors):
         self._worker = None
 
     def close(self) -> None:
+        if self._worker is not None:
+            self._worker.stop()  # first: whatever cuts this close short from here, the worker's thread ends it
         self._open = False
         try:
             self._end_worker()

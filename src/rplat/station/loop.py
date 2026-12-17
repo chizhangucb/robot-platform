@@ -735,7 +735,7 @@ class ControlLoop:
                 seq = -1
                 last = self._cam_last.get(role)
                 if last is not None and tc < last[0]:
-                    raise RuntimeError(f"camera {role}: a frame captured at {tc} came after one captured at {last[0]}")
+                    raise SensorsFailed(f"camera {role}: a frame captured at {tc} came after one captured at {last[0]}")
                 if last is not None and tc == last[0]:
                     seq = last[1]  # the frame already recorded (a camera on its own clock, CHI-1155): never twice
                 elif record:

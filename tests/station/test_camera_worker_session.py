@@ -26,7 +26,7 @@ from rplat.schema import InitialCondition
 from rplat.station import discovery
 from rplat.station import snapshot as snap
 from rplat.station.discovery import SimWiring
-from rplat.station.loop import Stopped, run_sim_session
+from rplat.station.loop import SensorsFailed, Stopped, run_sim_session
 
 CAMS = ("cam_overhead", "cam_front", "cam_wrist")
 
@@ -159,7 +159,7 @@ def test_a_frame_read_again_is_recorded_once_under_its_own_capture_time(tmp_path
 def test_a_frame_from_before_one_already_recorded_ends_the_episode_held(tmp_path):
     r = rig(tmp_path, sensors=True, episode_s=0.4)
     r.loop.sensors = _OwnClock(r.loop.sensors, back_in_time_at=9)
-    with pytest.raises(RuntimeError, match="came after one captured"):
+    with pytest.raises(SensorsFailed, match="came after one captured"):  # one named line at a command
         r.loop.run_episode(InitialCondition(seed=0, arm_start={ROLE: list(HOME)}))
     assert r.s0.latched  # held: an abnormal exit
 

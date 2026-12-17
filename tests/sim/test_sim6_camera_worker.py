@@ -526,7 +526,10 @@ def test_a_ctrl_c_at_any_line_of_close_still_ends_the_worker(cell, spawned, monk
     so a Ctrl-C at the first line of the worker's ``close`` left it running past every later close and collection.
     Here the interrupt lands at every line of ``close`` in turn (the sensors', the worker's, the end of its process
     and the finalizer's), until one ``close`` runs to its end. After each, the sensors are dropped unclosed or closed
-    again, and within 1.5 s no worker process or thread is left. A stopped worker (SIGSTOP) takes ``close`` down the
+    again, and within 1.5 s no worker process or thread is left. Before closing again (the sensors still held, this
+    process alive): once close asked the worker to stop (its first statement), the worker is gone within 1.5 s with
+    no further call (live lane: a Ctrl-C between the stop flag and the wake left an idle thread waiting forever);
+    before that, the sensors still hold it and its finalizer. A stopped worker (SIGSTOP) takes ``close`` down the
     path that kills it."""
     import gc
     import weakref
@@ -546,6 +549,13 @@ def test_a_ctrl_c_at_any_line_of_close_still_ends_the_worker(cell, spawned, monk
         interrupted = _close_interrupted_at(s, k, files)
         t = time.monotonic()
         if then == "closed again":
+            w = s._worker
+            if w is None or w._stopping:
+                assert _all_ended(mine, 1.5) == [], f"a worker outlived a stop asked at line {k} of close"
+                assert _courier_threads(1.5) == []
+            else:
+                assert s._ender is not None and s._ender.alive, f"close let go of a running worker at line {k}"
+            t = time.monotonic()
             s.close()
         del s
         gc.collect()
