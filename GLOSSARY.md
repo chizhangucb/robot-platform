@@ -156,6 +156,10 @@ _Avoid_: Agent config, planner checkpoint
 A reusable motion a planner can call, scripted or learned.
 _Avoid_: Tool, primitive, action
 
+**Cell tool server**:
+The fixed, versioned tools an agent may call at one cell, each needing a level: R0 observe, R1 plan, R2 act (ADR 0020). Every call is logged.
+_Avoid_: Agent API, robot API
+
 **Checkpoint**:
 One trained policy, stored with its execution settings.
 _Avoid_: Weights, model file

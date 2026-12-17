@@ -50,15 +50,20 @@ class Recording:
     def __init__(self, s0, file):
         self.s0, self.file, self.start = s0, file, len(file)
         self.base = s0.latch.trips
+        self.latched_before = s0.latch.is_set
 
     def whole(self):
         problems, marked = [], []
         s0 = self.s0
         ns = SimpleNamespace(_closed_with=SimpleNamespace(record_failure=None), _writes_base=s0.arm_writes,
-                             _applied_recorded=0, _event_problems=[], _latch_base=self.base, _episodes=1, s0=s0)
+                             _applied_recorded=0, _event_problems=[], _latch_base=self.base, _episodes=1, s0=s0,
+                             _latched_before=self.latched_before,
+                             _s0_recorded={e["type"] for e in self.file[self.start:]})
         ns.w = SimpleNamespace(failure=None, _lock=threading.RLock(), problem=lambda *a: problems.append(a))
         ns.unrecorded_writes = lambda: ControlLoop.unrecorded_writes(ns)
         ns._untold_stops = lambda wait_s: ControlLoop._untold_stops(ns, wait_s)
+        ns._tell_stop = lambda wait=False: ControlLoop._tell_stop(ns, wait)
+        ns._stop_unrecorded = lambda: ControlLoop._stop_unrecorded(ns)
         ns._event = lambda *a, **k: marked.append(a[0]) or True
         whole = ControlLoop.mark_whole(ns)
         assert whole or any(p[0] == "stop_event" for p in problems), problems

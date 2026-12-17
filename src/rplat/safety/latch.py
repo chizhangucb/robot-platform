@@ -64,6 +64,9 @@ class StopLatch:
         self._sets: dict[int, _Set] = {}
         self._cleared_at = 0  # ``trips`` when last cleared: set while ``trips`` is past it; the next set's number is one more
         self._told: set[int] = set()  # the sets whose event went to every listener (each added by its own set's tell)
+        #: each set's teller (``_Tell``) by number, until it has told: ``_tell_now`` runs the latest one's here. Keyed
+        #: by set, so a teller stored late never stands in for a newer set's
+        self._tells: dict[int, _Tell] = {}
 
     def __getattr__(self, name: str) -> Any:
         """``trips`` (every set so far, cleared or not: a gate that read it sees a set since, even if cleared again)
@@ -126,11 +129,22 @@ class StopLatch:
             except Exception as err:  # noqa: BLE001 (a stop never fails because its detail did)
                 self.listener_errors.append(f"latch detail: {type(err).__name__}: {err}")
 
-        def tell() -> None:
+        def told() -> None:
             self._emit(e)
             self._told.add(n)  # only once every listener returned: an interrupt in one leaves it owed
+            self._tells.pop(n, None)
 
+        tell = self._tells[n] = _Tell(told)
         return Trip(n, tell)
+
+    def _tell_now(self) -> None:
+        """Tell the listeners of the latest set now, on this thread, if no one has started to. For code that must find
+        the ``stop_latch_set`` event recorded before it goes on (a session about to be sealed, on a thread no stop
+        signal's follow-ups reach). Never waits for another thread that is telling them: a caller that needs the
+        event waits for it, bounded, through ``_untold_since``. Never raises."""
+        tell = self._tells.get(len(self._sets))
+        if tell is not None:
+            tell()
 
     def _untold_since(self, trips: int) -> list[int]:
         """The sets numbered after ``trips`` whose listeners are not told yet (sorted): a set whose follow-up has not
@@ -149,3 +163,27 @@ class StopLatch:
             self._cleared_at = n  # the clear: one store (``is_set``); the next set is numbered n + 1
         self._emit({"type": "stop_latch_cleared", "reason": self._sets[n].reason, "by": by.subject,
                     "t_ns": self._clock_ns()})
+
+
+class _Tell:
+    """Tells the listeners of one set, once, whichever thread runs it first: the stop signal's follow-ups on the
+    main thread, the thread that set it (a hold), or the thread that ends the session (``StopLatch._tell_now``). A
+    caller that finds another thread telling returns at once (a listener may be slow: a caller that needs the event
+    waits for it, bounded, through ``StopLatch._untold_since``). Re-entrant: a listener that runs it again on the same
+    thread returns at once. If telling raises (an interrupt in a listener) it is not run again: the set stays owed."""
+
+    def __init__(self, told: Callable[[], None]):
+        self._told = told
+        self._lock = threading.RLock()
+        self.started = False
+
+    def __call__(self) -> None:
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            if self.started:
+                return
+            self.started = True
+            self._told()
+        finally:
+            self._lock.release()
