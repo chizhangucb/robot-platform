@@ -58,6 +58,9 @@ MAX_POSE_AGE_S = 0.25
 
 #: the most joint limit slack a simulated arm may state (``JOINT_LIMIT_SLACK``, joint units); more is refused
 MAX_SIM_LIMIT_SLACK = 0.02
+#: how long a stop event's listener waits for another thread's arm write to finish with its flight record (held for a
+#: few lines, never across I/O): past it the event says undetermined, never a guess, and the listener never hangs
+FLIGHT_WAIT_S = 2.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +103,7 @@ _ALL: dict[int, weakref.ref[System0]] = {}
 _SERIAL = itertools.count(1)
 #: held to arm a System 0, and by ``run_if_none_armed`` for its whole call: no System 0 arms while that runs
 _ARMING = threading.Lock()
+_NOT_HELD = contextlib.nullcontext()  # ``command`` off the main thread or with no stop handler in place
 
 
 def run_if_none_armed(fn: Callable[[], None]) -> bool:
@@ -298,8 +302,13 @@ class System0:
         # The write in flight, decided by the write itself (ADR 0007). ``_open``: (number, trips it passed its final
         # gate at) from that gate until ``robot.act`` returns or raises. ``_flown``: (gate trips, end trips, number)
         # of each write the latch was set during, listed as it ends, before ``_open`` is cleared. Both change and
-        # are read only under ``_flight_lock``, never held across I/O and never taken on the latch path
-        self._flight_lock = threading.Lock()
+        # are read only under ``_flight_lock``, never held across I/O and never taken on the latch path. A stop
+        # signal's listeners read it from the main thread's handler, so it is re-entrant and a reader waits for it
+        # at most ``FLIGHT_WAIT_S`` (CHI-1162): a handler that ran inside a holder on its own thread never waits on
+        # itself. ``_flight_busy``: a write is changing the record (its gate decision or its end), set and cleared
+        # under the lock; a reader that finds it set holds the lock on that same thread and cannot decide yet
+        self._flight_lock = threading.RLock()
+        self._flight_busy = False
         self._open: tuple[int, int] | None = None
         self._flown: deque[tuple[int, int, int]] = deque(maxlen=16)
         for k, ref in _ALL.copy().items():  # drop the dead by key: one made meanwhile on another thread stays
@@ -331,16 +340,30 @@ class System0:
     def _flight_at(self, trip: Any) -> dict[str, int] | None:
         """The arm write of this System 0 in flight when the latch was set with trip number ``trip``: one that passed
         its final gate before that set (at fewer trips) and had not returned by then. The write's own record, under
-        its lock: open, or listed as it ended with a set during it."""
+        its lock: open, or listed as it ended with a set during it.
+
+        Never waits on itself or for long (CHI-1162): the lock is re-entrant, so a stop signal's handler that runs
+        this inside a reader on the same thread reads the record as it is (a reader changes nothing); one that runs
+        it inside a write's change to the record on the same thread cannot know yet whether that write goes out,
+        and raises (the event then says undetermined, never a guess); another thread's write is waited for at most
+        ``FLIGHT_WAIT_S``. ``command`` holds stop signals on the main thread, so its handler's listeners run after
+        the call, never inside it."""
         if not isinstance(trip, int) or isinstance(trip, bool):
             raise ValueError(f"the stop event carries no trip number ({trip!r})")
-        with self._flight_lock:
+        if not self._flight_lock.acquire(timeout=FLIGHT_WAIT_S):
+            raise TimeoutError(f"an arm write kept its flight record locked for over {FLIGHT_WAIT_S} s")
+        try:
+            if self._flight_busy:  # held by this very thread, mid change: a handler ran inside the write gate
+                raise RuntimeError("the stop came in while this thread was deciding an arm write: whether it went "
+                                   "out is not known yet")
             o = self._open
             if o is not None and o[1] < trip:
                 return {"arm_write": o[0]}
             for gate, end, n in reversed(self._flown):
                 if gate < trip <= end:
                     return {"arm_write": n}
+        finally:
+            self._flight_lock.release()
         return None
 
     def _stop_signal(self, name: str) -> Callable[[], None] | None:
@@ -714,8 +737,13 @@ class System0:
         shape, non-numbers, NaN or infinity, a failing forward kinematics or force read, a force over the limit
         or a failed write holds and raises. The robot gets its own copy, System 0 keeps a read-only one, and the
         returned ``Step`` holds the caller's own copies.
+
+        On the main thread with a stop handler in place the call is held (``stop_signals.held``): a stop signal
+        during it latches at once, as anywhere, and its follow-ups (the listeners, which read this write's flight
+        record) and its interrupt run once the call is done, never inside it, where the handler would wait on the
+        record this thread holds (CHI-1162).
         """
-        with self._lock:
+        with stop_signals.held() if stop_signals.handler_here() else _NOT_HELD, self._lock:
             now = self._clock_ns()
             self._write_gate(now)
             cmd = self._as_target(target)
@@ -774,10 +802,14 @@ class System0:
                 a, clamped = _frozen(prev.copy()), []
             n = self.arm_writes + 1
             with self._flight_lock:  # the final gate on the latch, and this write marked open, as one step
-                gate = self.latch.trips
-                passed = gate == self._trips_at_start and not self.latch.is_set  # the count, then the flag
-                if passed:
-                    self._open = (n, gate)
+                self._flight_busy = True
+                try:
+                    gate = self.latch.trips
+                    passed = gate == self._trips_at_start and not self.latch.is_set  # the count, then the flag
+                    if passed:
+                        self._open = (n, gate)
+                finally:
+                    self._flight_busy = False
             if not passed:
                 self._refuse()  # a stop since the gate above: nothing goes out, nothing is named
             try:
@@ -789,10 +821,14 @@ class System0:
                     raise
             finally:
                 with self._flight_lock:  # a set during the write is listed before the write stops being open
-                    end = self.latch.trips
-                    if end != gate:
-                        self._flown.append((gate, end, n))
-                    self._open = None
+                    self._flight_busy = True
+                    try:
+                        end = self.latch.trips
+                        if end != gate:
+                            self._flown.append((gate, end, n))
+                        self._open = None
+                    finally:
+                        self._flight_busy = False
             self._prev = a
             # Speed for the next command counts from when this write returned, never earlier: the robot took it
             # somewhere inside the call, so the real gap between two receipts is never shorter than the next dt.

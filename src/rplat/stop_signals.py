@@ -564,6 +564,13 @@ class held:
         return False
 
 
+def handler_here() -> bool:
+    """True when a ``held`` block here would hold a stop signal: this is the main thread and the handler is in place
+    (off it a ``held`` block changes nothing; with no handler in place one would put it in place for the block).
+    Plain reads."""
+    return _st.installed and _main()
+
+
 def whole(fn: Callable[..., Any]) -> Callable[..., Any]:
     """Run each call of ``fn`` to its end while a stop handler is in place on the main thread (``held``): a stop
     signal latches at once and its interrupt lands after the call returns, never inside it. For a store call whose
@@ -572,7 +579,7 @@ def whole(fn: Callable[..., Any]) -> Callable[..., Any]:
 
     @functools.wraps(fn)
     def run(*args: Any, **kwargs: Any) -> Any:
-        if _st.installed and _main():
+        if handler_here():
             with held():
                 return fn(*args, **kwargs)
         return fn(*args, **kwargs)
