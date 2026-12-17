@@ -18,6 +18,7 @@ ROUNDS = 5
 
 
 def p95(xs: list[float]) -> float:
+    assert xs and not any(x != x for x in xs), "call timings must be numbers"  # fail closed
     s = sorted(xs)
     return s[int(len(s) * 0.95)]
 
@@ -55,6 +56,8 @@ def round_p95s(server, key: str, *, rounds: int = ROUNDS, calls: int = CALLS, wa
 
 def check(rounds_ms: list[float], limit_ms: float = LIMIT_MS) -> None:
     """Fail unless the best round p95 is under the limit; the message lists every round."""
+    assert rounds_ms, "no round was measured, so the gate has nothing to pass"
+    assert not any(x != x for x in rounds_ms), f"a round p95 is NaN, so the measurement is not trusted: {rounds_ms}"
     best = min(rounds_ms)
     assert best < limit_ms, (f"tool call p95 over {limit_ms} ms in every one of {len(rounds_ms)} rounds of "
                              f"{CALLS} calls: best {best:.2f} ms, rounds {[round(x, 2) for x in rounds_ms]}")

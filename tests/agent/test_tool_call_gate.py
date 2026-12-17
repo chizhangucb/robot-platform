@@ -26,8 +26,16 @@ def test_one_noisy_round_does_not_fail_the_gate_but_a_slow_best_round_does():
     gate.check([43.0, 9.0, 31.0])
     with pytest.raises(AssertionError):
         gate.check([43.0, 25.0, 31.0])
-    with pytest.raises(AssertionError):  # fail closed: a NaN round is never the best
-        gate.check([float("nan")])
+
+@pytest.mark.parametrize("rounds", [[], [float("nan")], [43.0, float("nan"), 9.0], [float("nan"), 9.0]])
+def test_the_gate_fails_closed_on_nothing_or_nan(rounds):
+    with pytest.raises(AssertionError, match="no round|NaN"):
+        gate.check(rounds)
+
+
+def test_a_nan_timing_is_refused_not_ranked():
+    with pytest.raises(AssertionError, match="numbers"):
+        gate.p95([float("nan")] * 95 + [5.0] * 5)
 
 
 def test_the_gate_stops_at_the_first_clean_round(server, issue):
