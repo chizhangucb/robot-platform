@@ -9,6 +9,8 @@ One episode, all on one tick schedule (tick ``k`` is due at ``t0 + k * period``)
 1. Warm the policy up (one call on a real observation, thrown away), then reset it and its observation history
    (``ChunkExecutor.reset``): nothing carries over. Motion is stopped while this runs.
 2. ``System0.start`` (a real arm needs a start token), then ``scene_reset`` to the initial condition on a sim.
+   The ``arm_guard``, if given, is entered around the start alone, after the token (a station on a line reads its
+   changeover gate there under the index lock, ``rplat.fleet.line``).
 3. Auto-home: ticks that move the arm to the start pose from the snapshot's safety profile (control source
    ``scripted_skill``), no joint faster than System 0's speed limit (``StartPose.path``), then hold there until the
    start-pose gate passes. Off the start pose with auto-home off, or still off after it, the episode does not start
@@ -25,6 +27,9 @@ One episode, all on one tick schedule (tick ``k`` is due at ``t0 + k * period``)
 
 Guards sit right before what they guard, with nothing slow between:
 
+- ``arm_guard`` (a line station's changeover gate, read under the index lock that every changeover write takes),
+  after the warm-up and the start token, in one critical section with ``System0.start``, whose torque on is the
+  first write;
 - the first call's timeout, before the reply can open the episode;
 - the start-pose gate, on a fresh reading, before the episode opens and again before its first policy row goes out
   (an opening tick that holds does not count);
@@ -514,7 +519,9 @@ class ControlLoop:
                  record_checkpoint: bool = True,
                  placement: Callable[[], Mapping[str, Any]] | None = None,
                  tick_guard: Callable[[int], None] | None = None,
-                 judge: Callable[[], tuple[bool, Mapping[str, Any]]] | None = None):
+                 judge: Callable[[], tuple[bool, Mapping[str, Any]]] | None = None,
+                 on_armed: Callable[[], None] | None = None, on_finished: Callable[[], None] | None = None,
+                 arm_guard: Callable[[], contextlib.AbstractContextManager[Any]] | None = None):
         if control_source not in ("policy", "human"):
             raise ValueError(f"control_source is policy or human, got {control_source!r}")
         #: who the episode's rows come from: ``human`` when the "policy" is a teleop driver (``rplat.station.collect``)
@@ -532,6 +539,16 @@ class ControlLoop:
         #: recorded as ``outcome_evidence`` in the ``episode_end`` event, so the label can be checked from the file.
         #: None keeps A06's way (``robot.task_success()`` after the end, nothing more recorded)
         self._judge = judge
+        #: called once System 0 has armed for an episode, before the scene reset, and right after the last policy tick
+        #: of an episode that ran to its end, still armed: a station on a line clears and raises its done output there
+        #: (``rplat.fleet.line``), since System 0 writes line outputs only while armed. Whatever they raise ends the
+        #: episode held, as any other failure
+        self._on_armed, self._on_finished = on_armed, on_finished
+        #: entered once per episode around ``System0.start`` alone (after the warm-up and the start token; the start's
+        #: torque on is the first write): a station on a line takes the index lock and reads its changeover gate
+        #: again on entry, so no changeover is written between that read and the arm (``rplat.fleet.line``). What
+        #: its entry raises (``GateRefused``) refuses the episode before anything arms: nothing held, nothing written
+        self._arm_guard = arm_guard
         self.robot, self.s0, self.policy = robot, system0, policy
         self.w = _GuardedWriter(writer, lambda: self._now())
         self.settings, self.clock, self.sensors = settings, clock, sensors
@@ -920,21 +937,27 @@ class ControlLoop:
         started = False
         self._stop_path()  # nothing armed yet: a refusal here holds nothing
         try:  # before start: whatever fails once it armed (a stop landing as it returns too), the finally stops motion
-            runs = getattr(self.s0, "_run", None)  # System 0's start count: moves only once a start is past its gate
-            try:
-                self.s0.start(self._token_for(index))  # a start that fails raises as before: nothing armed, no hold
-            except BaseException:
-                # refused at its gate (latched, a spent token, a bad pose before torque) or interrupted before it, the
-                # count is as it was: nothing touched. Past the gate (torque on, then a failure or a Ctrl-C) System 0
-                # ended the start, which moves the count: a motion attempt, its file kept. Unknown count: kept
-                if not isinstance(runs, int) or getattr(self.s0, "_run", None) != runs:
-                    self._s0_moved = True
-                raise
-            started = True
+            token = self._token_for(index)
+            # the guard's check (a line's changeover gate) and the start as one critical section: nothing between
+            with self._arm_guard() if self._arm_guard is not None else contextlib.nullcontext():
+                runs = getattr(self.s0, "_run", None)  # System 0's start count: moves only once a start is past its gate
+                try:
+                    self.s0.start(token)  # a start that fails raises as before: nothing armed, no hold
+                except BaseException:
+                    # refused at its gate (latched, a spent token, a bad pose before torque) or interrupted before it,
+                    # the count is as it was: nothing touched. Past the gate (torque on, then a failure or a Ctrl-C)
+                    # System 0 ended the start, which moves the count: a motion attempt, its file kept. Unknown
+                    # count: kept. A refusal by the guard itself never reaches here: nothing touched
+                    if not isinstance(runs, int) or getattr(self.s0, "_run", None) != runs:
+                        self._s0_moved = True
+                    raise
+                started = True
             if self._off_main and getattr(self.s0, "stop_scope", None) is None:
                 # armed with no handler in place (the main thread's scope ended after the check above): held below,
                 # before the first write. Armed under one, that scope's end latches it (``stop_signals``)
                 raise NoStopPath("episode off the main thread: System 0 armed with no stop handler in place")
+            if self._on_armed is not None:
+                self._on_armed()
             recorded_ic = self._ic(initial_condition)
             if initial_condition is not None and self.robot.has("reset_scene"):
                 with stop_signals.held():  # the reset and its record as one
@@ -1032,6 +1055,8 @@ class ControlLoop:
                 late = clock.mono_ns() - (t0 + k * period)
                 if late >= period:
                     k += late // period  # skip the ticks already missed; the step index skips with them
+            if self._on_finished is not None:
+                self._on_finished()  # still armed: the last tick went out, nothing more is sent this episode
             result.end_reason = "finished"
         except StartPoseBlocked:
             raise  # not a fault: motion stops normally, the latch stays clear
@@ -1490,13 +1515,14 @@ def _drop_session(loop: Any, writer: Any, path: Any, release: Sequence[tuple[str
     return Ended(got[0], False, False, problems, interrupt, None, dropped=True)
 
 
-def index_session(platform: Any, path: Any) -> Any:
+def index_session(platform: Any, path: Any, *, lock_timeout_s: float | None = None) -> Any:
     """Index one sealed session file and store its session and episode records. Safe to run again on a file a
     Ctrl-C left half indexed: the index rows are replaced with the same rows, and only records the meta store does
-    not hold yet are put. Returns what ``ingest`` built."""
+    not hold yet are put. Returns what ``ingest`` built. ``lock_timeout_s``: the most it waits for the index lock
+    (``IndexBusy`` past it, nothing indexed); None: as long as it takes."""
     from rplat.data.index import Index
 
-    built = Index(platform.home / "index").ingest(path, meta=platform.meta)
+    built = Index(platform.home / "index", lock_timeout_s=lock_timeout_s).ingest(path, meta=platform.meta)
     for rec in (built.session, *built.episodes):
         if platform.meta.try_get(type(rec), rec.id) is None:
             platform.meta.put(rec)
@@ -1721,14 +1747,18 @@ def fully_indexed(platform: Any, path: Any) -> bool:
 
 
 def finish_run(platform: Any, out: Any, ended: Ended, interrupt: BaseException | None,
-               after_index: Callable[[Any], None]) -> None:
+               after_index: Callable[[Any], None], *, index_wait_s: float | None = None) -> None:
     """The end of a recorded run once ``end_session`` returned, the same on every path (Ctrl-C included): say what
     happened and what state the file is in (``file_state_of``), and for a sealed, whole file put it in the blob store
     (``store_session``), index it, then ``after_index(built)`` (outcomes, labels, the coverage map). The put comes
     first, so a file indexed by its run is in the blob store or names why not (``out.blob_problem``); a Ctrl-C during
     the put leaves it sealed and not yet indexed, and the next catch-up puts and indexes it. Whatever interrupted the
     run, or any step here, is raised once all of it is done (``raise_interrupt``); an exception here is raised as
-    itself when nothing interrupted the run."""
+    itself when nothing interrupted the run. ``index_wait_s``: the most the indexing waits for the index lock
+    (``IndexBusy`` past it: the file stays sealed, not indexed, for the next catch-up, and ``stopped`` says why);
+    None: as long as it takes."""
+    from rplat.data.index import IndexBusy
+
     try:
         interrupt = interrupt or ended.interrupt
         closed = ended.closed
@@ -1746,7 +1776,9 @@ def finish_run(platform: Any, out: Any, ended: Ended, interrupt: BaseException |
                 out.blob_key = f"sessions/{Path(out.path).name}"  # stored: said even if the indexing is cut short
             else:
                 out.blob_problem = stored[1]
-            built = index_session(platform, out.path)
+            # the deadline only when one is set: the call is otherwise exactly as before
+            built = (index_session(platform, out.path) if index_wait_s is None else
+                     index_session(platform, out.path, lock_timeout_s=index_wait_s))
             out.file_state = FILE_INDEXED
             out.blob_problem = not_stored(stored, built)
             out.blob_key = f"sessions/{Path(out.path).name}" if out.blob_problem is None else None
@@ -1755,6 +1787,8 @@ def finish_run(platform: Any, out: Any, ended: Ended, interrupt: BaseException |
     except BaseException as e:
         if isinstance(e, Exception) and interrupt is None:
             raise
+        if isinstance(e, IndexBusy):  # a stopped run did not wait for the lock: said, never silent
+            out.stopped = f"{out.stopped + '; ' if out.stopped else ''}{e}"
         if ended.indexable and out.file_state != FILE_INDEXED and fully_indexed(platform, out.path):
             out.file_state = FILE_INDEXED  # cut short after the index committed: it is indexed, the catch-up labels it
         if not isinstance(e, Exception) and out.stopped is None:
@@ -1892,7 +1926,8 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
                     horizon: int | None = None, auto_home: bool = True, sim_time: bool = False, threaded: bool = True,
                     sim_latency_s: float | Callable[[int], float] = 0.0, allow_fakes: bool = False,
                     on_episode: Callable[[EpisodeResult], None] | None = None,
-                    checkpoint_id: str | None = None) -> SessionResult:
+                    checkpoint_id: str | None = None, line_cycle: Any = None,
+                    index_wait_s: float | None = None) -> SessionResult:
     """Check the station, then run ``episodes`` episodes of a policy on a simulated station into one session file,
     index it and store its records. A station never enrolled is enrolled first (nominal wiring), which only a
     simulated station allows.
@@ -1905,7 +1940,19 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
     ``steps_per_call`` or ``horizon`` given that differs is refused, never overridden. ``policy_name``, if given
     with a checkpoint, must be its adapter. The result names the checkpoint, ``selected_by`` ("explicit" or
     "promotion") and the promotion row, and a ``policy_selected`` event records the same before anything moves.
-    The scripted baseline runs 5 steps per call of 10-row chunks unless told otherwise."""
+    The scripted baseline runs 5 steps per call of 10-row chunks unless told otherwise.
+
+    ``line_cycle`` (C03, ``rplat.fleet.line.LineCycle``): a station that waits for the line. Its ``line`` is given to
+    System 0 (the only writer of line outputs); ``bind(s0, task_id)`` runs once System 0 and the task are known;
+    ``wait(index)`` runs before each episode and returns False to end the session there (no cycle start, a blocked
+    changeover); ``arming()`` is entered around each episode's ``System0.start`` (the changeover gate again, under
+    the index lock: what it raises refuses the episode, nothing armed); ``armed()`` and ``finished()`` run inside
+    each episode while System 0 is armed.
+
+    ``index_wait_s``: after a stop signal (or any interrupt), index the session waiting at most this long for the
+    index lock, so a stopped run ends even while another process holds it; past it the file stays sealed, not
+    indexed (``FILE_NOT_INDEXED``: the next run's catch-up indexes it) and ``stopped`` says why. None: wait as long
+    as it takes, as before."""
     from rplat.data.index import Index
     from rplat.data.session import SessionMeta, SessionWriter
     from rplat.safety import System0
@@ -2022,13 +2069,19 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
         holder: dict[str, ControlLoop] = {}
         kw: dict[str, Any] = {} if clock.real else {"clock_ns": clock.mono_ns}
         s0 = System0(robot, limits, station_id=station.id, workspace_id=workspace_id, session_id=session_id,
+                     line=line_cycle.line if line_cycle is not None else None,
                      on_event=lambda e: holder["loop"].on_system0_event(e) if "loop" in holder else None, **kw)
         grant_sim_slack(s0, (sensors,))  # every other device on the station: the sim slack needs them all fake
         settings = LoopSettings(rate_hz=rate, steps_per_call=steps_per_call, episode_s=episode_s, auto_home=auto_home)
         loop = ControlLoop(robot=robot, system0=s0, policy=policy, writer=writer, profile=expected.safety_profile,
                            settings=settings, clock=clock, checkpoint=ck, sensors=sensors, instruction=task.instruction,
-                           threaded=threaded, sim_latency_s=sim_latency_s, judge=run_judge(robot))
+                           threaded=threaded, sim_latency_s=sim_latency_s, judge=run_judge(robot),
+                           on_armed=line_cycle.armed if line_cycle is not None else None,
+                           on_finished=line_cycle.finished if line_cycle is not None else None,
+                           arm_guard=line_cycle.arming if line_cycle is not None else None)
         holder["loop"] = loop
+        if line_cycle is not None:
+            line_cycle.bind(s0, task.id)
         start = [x for r, x in zip(limits.joint_order, loop.start_pose.pose) if r.startswith(f"{role}/")]
     except BaseException:
         abandon_setup(writer, sim, [("closing the policy server failed", close_hosted)], loop=loop)
@@ -2041,6 +2094,8 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
             "runs": dict(hosted.facts) if hosted is not None else {"adapter": "in_process"}}))  # before anything moves
         loop.setup()
         for i in range(episodes):
+            if line_cycle is not None and not line_cycle.wait(i):
+                break  # the line gave no cycle start, or the station may not run it: its reason is on line_cycle
             ic = InitialCondition(seed=seed + i, arm_start={role: start})
             res = loop.run_episode(ic, source="sim", task_id=task.id, task_version=task.version)
             out.episodes.append(res)
@@ -2054,9 +2109,11 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
     finally:
         ended = end_session(loop, writer, path, [("closing the policy server failed", close_hosted),
                                                  ("closing the simulator failed", sim.close)], drop_if_nothing_ran=True)
+    # stopped (a stop signal, any interrupt): wait at most ``index_wait_s`` for the index lock (``finish_run``)
+    wait = index_wait_s if (interrupt or ended.interrupt) is not None else None
 
     def outcomes(built: Any) -> None:
-        idx = Index(platform.home / "index")
+        idx = Index(platform.home / "index", lock_timeout_s=wait)
         with idx.locked():  # one check and write: an outcome a catch-up already restored is never added twice
             decided = {r["episode_id"] for r in idx.rows("label") if r["key"] == "outcome"}
             for res in out.episodes:
@@ -2064,7 +2121,7 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
                     idx.set_outcome(res.episode_id, res.outcome)
         out.jitter = jitter(path)
 
-    finish_run(platform, out, ended, interrupt, outcomes)
+    finish_run(platform, out, ended, interrupt, outcomes, index_wait_s=wait)
     return out
 
 

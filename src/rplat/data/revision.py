@@ -1036,7 +1036,9 @@ def export_permissions(ds: Datasets, rev: DatasetRevision) -> list[dict[str, Any
 
     A row the index has is ``recorded`` ``index`` when the store holds its record; a row with none says what the
     export makes of it (``counted_export_rows``): a member's grant with no record allows nothing, a pre-R2 grant
-    with no member counts only while no decision is recorded (R2 round 1). With no index, only the records."""
+    with no member counts only while no decision is recorded (R2 round 1). With no index, only the records. A grant
+    record for an episode the index read does not hold says that it allows a copy outside the index that lists the
+    format, while it is the latest decision (``index.copy_grant_problem``, CHI-1135)."""
     from rplat.data.index import EXPORT_WITHDRAWN, recorded_export_decisions
 
     roots: list[str] = []
@@ -1064,15 +1066,24 @@ def export_permissions(ds: Datasets, rev: DatasetRevision) -> list[dict[str, Any
 
     rows = [{**r, "recorded": where(r)} for r in ds.index.export_history(roots)] if ds.index is not None else []
     have = {(r["episode_id"], r["format"], r["action"], r["member_id"], r["time_ns"]) for r in rows}
+    held = ds.captured()
     for eid in roots:
         recs, bad = found[eid]
+        last = {}  # format -> its latest record, a withdrawal winning a tie (``copy_grant_problem``)
+        for r in sorted(recs, key=lambda r: (r["time_ns"], r["key"] == EXPORT_WITHDRAWN)):
+            last[r["value"]] = r
         for r in recs:
+            # the index read does not hold the episode: its copy outside the index allows on the latest record
+            loose = ("meta store only, allows nothing" if eid in held else
+                     "meta store only, the index read does not hold the episode: allows a copy listing the format, "
+                     "the latest decision" if last[r["value"]] is r else
+                     "meta store only, the index read does not hold the episode: outranked by a later record")
             action = "withdrawn" if r["key"] == EXPORT_WITHDRAWN else "allowed"
             if (eid, r["value"], action, r["member_id"], r["time_ns"]) in have:
                 continue
             rows.append({"episode_id": eid, "format": r["value"], "action": action, "member_id": r["member_id"],
                          "time_ns": r["time_ns"], "recorded": "meta store only" if action == "withdrawn"
-                         else "meta store only, allows nothing"})
+                         else loose})
         rows += [{"episode_id": eid, "format": None, "action": "unclear", "member_id": None, "time_ns": None,
                   "recorded": f"record {b} does not check out: every format refused"} for b in bad]
     return sorted(rows, key=lambda r: (r["time_ns"] is None, r["time_ns"] or 0))
