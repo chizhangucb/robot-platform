@@ -29,24 +29,23 @@ def test_bad_shard_is_refused_with_a_reason(value):
 
 @pytest.mark.parametrize("n", [1, 2, 3, 4])
 def test_every_module_lands_in_exactly_one_shard(n):
-    for m in MODULES:
-        k = ci_shards.shard_of(m, n)
-        assert 1 <= k <= n
-        assert [j for j in range(1, n + 1) if ci_shards.shard_of(m, n) == j] == [k]
+    ids = [ci_shards.module_id(m) for m in MODULES]
+    d = ci_shards.load_durations(ci_shards.REST_DURATIONS, modules=True)
+    a = ci_shards.pack(ids, n, d, default=ci_shards.REST_DEFAULT_S)
+    assert set(a) == set(ids) and all(1 <= k <= n for k in a.values())
+    assert a == ci_shards.pack(list(reversed(ids)), n, d, default=ci_shards.REST_DEFAULT_S)
 
 
-def test_shard_does_not_depend_on_the_checkout_path():
-    """Same module, same shard on a laptop and on the runner: the hash takes the path inside tests/ only."""
-    m = TESTS / "store" / "test_quota.py"
-    import zlib
-    assert ci_shards.shard_of(m, 2) == zlib.crc32(b"store/test_quota.py") % 2 + 1
+def test_module_id_does_not_depend_on_the_checkout_path():
+    """Same module, same id on a laptop and on the runner: it takes the path inside tests/ only."""
+    assert ci_shards.module_id(TESTS / "store" / "test_quota.py") == "tests/store/test_quota.py"
 
 
 def test_module_outside_tests_is_refused(tmp_path):
     p = tmp_path / "test_x.py"
     p.write_text("def test_x(): pass\n")
     with pytest.raises(pytest.UsageError, match="outside"):
-        ci_shards.shard_of(p, 2)
+        ci_shards.module_id(p)
     with pytest.raises(pytest.UsageError, match="outside"):
         ci_shards.is_timing_module(p)
 
@@ -198,7 +197,7 @@ def test_workflow_matrix_covers_every_shard_once():
     # the test job's cap comes per shard: 25 min each, now that each timing shard holds about 10.5 min (CHI-1003)
     assert jobs["test"]["timeout-minutes"] == "${{ matrix.timeout }}"
     assert {e["shard"]: e["timeout"] for e in matrix} == {"timing-1": 25, "timing-2": 25, "timing-3": 25,
-                                                          "rest-1": 25, "rest-2": 25}
+                                                          "rest-1": 25, "rest-2": 25, "rest-3": 25}
 
 
 def _workflow():
@@ -304,6 +303,77 @@ def test_the_split_of_the_real_durations_is_balanced():
     load = [sum(t for k, t in d.items() if a[k] == j) for j in (1, 2, 3)]
     assert max(load) <= 1.05 * min(load), load
     assert max(load) < 0.4 * sum(load), load
+
+
+def _rest_shards() -> int:
+    matrix = _workflow()["jobs"]["test"]["strategy"]["matrix"]["include"]
+    return len([e for e in matrix if e["args"].startswith('-m "not timing" ')])
+
+
+def test_the_rest_runs_in_three_shards():
+    """CHI-1157: two rest shards ran past their 25 min cap once the C04 rounds joined the v1 stage test."""
+    matrix = _workflow()["jobs"]["test"]["strategy"]["matrix"]["include"]
+    rest = [e for e in matrix if e["args"].startswith('-m "not timing" ')]
+    assert [e["shard"] for e in rest] == ["rest-1", "rest-2", "rest-3"]
+    assert all(e["args"] == f'-m "not timing" --shard {e["shard"][-1]}/3 -n auto' for e in rest)
+
+
+def test_the_real_rest_split_is_balanced_by_module():
+    """CHI-1157: collected for real, as CI splits it. Every not-timing module lands whole in one shard, and by the
+    recorded durations no shard holds much more than another. A hash of the path put the v1 stage test (15 min on
+    CI) and the C04 rounds in one shard of two, which ran past its 25 min cap."""
+    n = _rest_shards()
+    d = ci_shards.load_durations(ci_shards.REST_DURATIONS, modules=True)
+    got: dict[int, set[str]] = {}
+    for k in range(1, n + 1):
+        r = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "-m",
+                            "not timing", "--shard", f"{k}/{n}"], cwd=TESTS.parent, capture_output=True, text=True,
+                           timeout=300)
+        assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+        got[k] = {ln.split("::", 1)[0] for ln in r.stdout.splitlines() if "::" in ln}
+    every = set().union(*got.values())
+    assert sum(len(v) for v in got.values()) == len(every), "a module was split across shards"
+    assert set(d) <= every
+    load = [sum(d.get(m, ci_shards.REST_DEFAULT_S) for m in got[k]) for k in range(1, n + 1)]
+    assert max(load) <= 1.1 * min(load), load
+    longest = sorted(d, key=lambda m: -d[m])[:n]
+    assert len({k for k in got for m in longest if m in got[k]}) == n, "two of the longest modules share a shard"
+
+
+def test_the_rest_durations_file_names_plain_modules_that_exist():
+    """A module renamed or gone: refresh the file (``python tests/ci_shards.py rest-durations junit-rest-*.xml``)."""
+    for mod in ci_shards.load_durations(ci_shards.REST_DURATIONS, modules=True):
+        path = TESTS.parent / mod
+        assert path.is_file() and not ci_shards.is_timing_module(path), mod
+
+
+@pytest.mark.parametrize("text,match", [
+    (None, "unreadable"),
+    ("{}", "non-empty mapping"),
+    ('{"tests/a.py::t": 3}', "bad entry"),  # a node id, not a module
+    ('{"a/test_x.py": 3}', "bad entry"),  # not under tests/
+    ('{"tests/a": 3}', "bad entry"),
+    ('{"tests/a.py": 0}', "bad entry"),
+    ('{"tests/a.py": NaN}', "bad entry"),
+    ('{"tests/a.py": false}', "bad entry"),
+])
+def test_bad_rest_durations_are_refused(tmp_path, text, match):
+    p = tmp_path / "d.json"
+    if text is not None:
+        p.write_text(text)
+    with pytest.raises(pytest.UsageError, match=f"rest durations.*{match}"):
+        ci_shards.load_durations(p, modules=True)
+
+
+def test_rest_durations_come_from_junit_by_module(tmp_path):
+    j = tmp_path / "j.xml"
+    j.write_text('<testsuites><testsuite tests="4">'
+                 '<testcase classname="tests.e2e.test_v1" name="test_a" time="931.3"/>'
+                 '<testcase classname="tests.e2e.test_v1" name="test_b" time="32.1"/>'
+                 '<testcase classname="tests.store.test_quota" name="test_fast" time="0.2"/>'
+                 '<testcase classname="tests.rules.test_ci_shards" name="test_c" time="9.9"/>'
+                 '</testsuite></testsuites>')
+    assert ci_shards.module_durations_from_junit([j]) == {"tests/e2e/test_v1.py": 963}
 
 
 def test_the_durations_file_names_timing_modules_that_exist():
