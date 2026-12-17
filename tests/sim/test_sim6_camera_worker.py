@@ -79,29 +79,53 @@ def _move(cell, k: int) -> None:
 
 def test_a_frame_is_the_state_taken_at_its_capture_time_drawn_byte_for_byte(cell, worker_sensors):
     """Each frame carries the capture time and sim time of the scene state it was drawn from, never the time it was
-    read, and its pictures equal what the caller's thread draws from that same state."""
+    read, and its pictures equal what the caller's thread draws from that same state.
+
+    Frames land on the worker's clock, so what one read returned is never compared with a later look at
+    ``latest_frame`` (a newer frame may have replaced it): every check is against what the same read returned, or
+    against the post it was drawn from."""
     draw = slots.create("renderer", "flat")
-    taken = {}
+    w = worker_sensors._worker
+    taken: dict[int, tuple[dict, int]] = {}  # frame number -> (scene state, capture time) as posted
+    opening = w.latest.capture_ns  # the frame ``open`` drew before any read
+    real_post = w.post
+
+    def post(capture_ns, state):
+        n = real_post(capture_ns, state)
+        taken[n] = (state, capture_ns)
+        return n
+
+    w.post = post
     for k in range(40):
         _move(cell, k)
         got = worker_sensors.read()
-        taken[worker_sensors._worker.posted] = (cell.scene_state(), worker_sensors._now_ns())
-        f = worker_sensors.latest_frame
-        assert [got[f"cam_{r}"].capture_time_ns for r in ROLES] == [f.capture_ns] * 3
-        assert all(got[f"cam_{r}"].receive_time_ns >= f.capture_ns for r in ROLES)
+        samples = [got[f"cam_{r}"] for r in ROLES]
+        assert len({s.capture_time_ns for s in samples}) == 1 and len({s.receive_time_ns for s in samples}) == 1
+        assert all(s.receive_time_ns >= s.capture_time_ns for s in samples)
+        # the capture time is one a state was posted with, and no later than this read's own
+        assert samples[0].capture_time_ns in {opening, *(t for _, t in taken.values())}
+        assert samples[0].capture_time_ns <= got["follower/joint_states"].capture_time_ns
         time.sleep(0.005)
     assert worker_sensors.wait_for_frame(5.0)
-    f = worker_sensors.latest_frame
-    state, _ = taken[f.n]
+    f = worker_sensors.latest_frame  # read once: every check below is of this one frame
+    state, capture_ns = taken[f.n]
+    assert f.capture_ns == capture_ns
     assert f.sim_time == state["time"] == float(cell.data.time)
     copy = Sim6Arm.drawing(cell.model)
     copy.show(state)
     for i, role in enumerate(ROLES):
         want = draw.render(copy, role, 160, 120)
         assert np.array_equal(f.images[i], want), role
-    # and a frame read later keeps its own capture time: the reads after it are not its capture
-    assert f.capture_ns < worker_sensors._now_ns()
-    assert worker_sensors.read()["cam_front"].capture_time_ns == f.capture_ns
+    # and a frame read later keeps its own capture time: the reads after it are not its capture. With the worker
+    # stopped, no newer frame can land between the read and this look
+    os.kill(_pid(worker_sensors), signal.SIGSTOP)
+    try:
+        assert f.capture_ns < worker_sensors._now_ns()
+        again = worker_sensors.read()
+        assert again["cam_front"].capture_time_ns == f.capture_ns
+        assert again["follower/joint_states"].capture_time_ns > f.capture_ns
+    finally:
+        os.kill(_pid(worker_sensors), signal.SIGCONT)
 
 
 def test_a_drawing_copy_matches_the_live_cell_and_refuses_a_state_that_does_not_fit(cell):
