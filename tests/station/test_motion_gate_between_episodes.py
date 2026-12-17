@@ -519,7 +519,9 @@ def test_collect_with_a_real_teleop_device_on_a_sim_arm_gives_no_slack(tmp_path)
 
 def test_every_station_path_that_builds_system0_names_its_rig():
     """Every function in the package that builds a ``System0`` also calls ``grant_sim_slack`` with its rig, except
-    the fakes-only tools that start once from the home pose and never take the slack."""
+    the fakes-only System 0 proof, which starts once from the home pose and never takes the slack. The sim generator
+    builds its System 0 in ``_system0`` and grants it the all-fake slack (no rig): it arms per episode, so the motion
+    gate runs each episode, as on every all-fake station path (S1)."""
     import ast
     from pathlib import Path
 
@@ -535,8 +537,8 @@ def test_every_station_path_that_builds_system0_names_its_rig():
             if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and calls(fn, "System0"):
                 where = f"{f.relative_to(root).as_posix()}:{fn.name}"
                 (named if calls(fn, "grant_sim_slack") else no_rig).append(where)
-    assert sorted(no_rig) == ["adapters/data_source/sim_generator.py:_asset_robot",
-                              "adapters/data_source/sim_generator.py:_open", "safety/proof.py:fake_station"]
-    assert sorted(named) == ["agent/cell.py:run_plan_session",
+    assert sorted(no_rig) == ["safety/proof.py:fake_station"]
+    assert "adapters/data_source/sim_generator.py:_system0" in named
+    assert sorted(named) == ["adapters/data_source/sim_generator.py:_system0", "agent/cell.py:run_plan_session",
                              "rescue/escalation.py:run_rescue_session", "rescue/takeover.py:run_takeover_session",
                              "station/collect.py:collect_sim_session", "station/loop.py:run_sim_session"]

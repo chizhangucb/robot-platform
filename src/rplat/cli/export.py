@@ -62,7 +62,10 @@ def register(app: typer.Typer) -> None:
                                "next export or retention apply retries).")
         def cmd(ctx: typer.Context, revision: str = typer.Argument(..., help="A dataset revision id (ds_...)."),
                 out: Path = typer.Option(..., "--out", help="A new or empty directory."),
-                fps: int | None = typer.Option(None, "--fps", help="Export rate (default: the recorded rate)."),
+                fps: int | None = typer.Option(None, "--fps", help="Export rate (default: the rate the episodes "
+                                               "state, exactly). A rate given here also takes episodes stated within "
+                                               "0.2 percent of it (29.97 Hz at --fps 30), each recorded with its "
+                                               "stated rate."),
                 as_json: bool = JsonOption, index: Path | None = IndexOpt, raw_dir: Path | None = RawOpt) -> None:
             _export(ctx, fmt, revision, out, fps, as_json, index, raw_dir)
 

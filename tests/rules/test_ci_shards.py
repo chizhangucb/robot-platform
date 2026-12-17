@@ -103,6 +103,16 @@ def test_count_ok(tmp_path):
     assert sc.check(tmp_path, 4).startswith("ok: shards ran 3294 tests")
 
 
+def test_count_ignores_what_else_a_shard_uploads(tmp_path):
+    """A timing shard's artifact also holds its exit code, calibration and perf log; only the junit counts."""
+    write_results(tmp_path, shards={"timing-1": 3000, "rest-1": 294})
+    for f in ("exit-timing-1.txt", "calibration-timing-1.json", "perf-timing-1.log"):
+        (tmp_path / "junit-timing-1" / f).write_text("1\n")
+    (tmp_path / "timing-retry").mkdir()
+    (tmp_path / "timing-retry" / "junit-fresh-retry.xml").write_text('<testsuite tests="7"/>')
+    assert sc.check(tmp_path, 2).startswith("ok: shards ran 3294 tests")
+
+
 def test_count_accepts_collect_line_with_warnings(tmp_path):
     write_results(tmp_path, collected="3 tests collected, 1 warning in 2.00s", shards={"a": 1, "b": 2})
     assert sc.check(tmp_path).startswith("ok")
@@ -185,6 +195,152 @@ def test_workflow_matrix_covers_every_shard_once():
     assert count_step == f"python3 tests/rules/shard_count.py results {len(matrix)}"
     assert jobs["ci"]["name"] == "ci" and set(jobs["ci"]["needs"]) == set(jobs) - {"ci"}
     assert all(j["timeout-minutes"] == 25 for name, j in jobs.items() if name != "test")
-    # the test job's cap comes per shard: 25 min, except timing-1 at 35 (it runs 16 to 22 min alone, CHI-1093)
+    # the test job's cap comes per shard: 25 min each, now that each timing shard holds about 10.5 min (CHI-1003)
     assert jobs["test"]["timeout-minutes"] == "${{ matrix.timeout }}"
-    assert {e["shard"]: e["timeout"] for e in matrix} == {"timing-1": 35, "timing-2": 25, "rest-1": 25, "rest-2": 25}
+    assert {e["shard"]: e["timeout"] for e in matrix} == {"timing-1": 25, "timing-2": 25, "timing-3": 25,
+                                                          "rest-1": 25, "rest-2": 25}
+
+
+def _workflow():
+    import yaml
+    return yaml.safe_load((TESTS.parent / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+
+
+def test_timing_tests_run_in_three_shards():
+    """CHI-1003: three timing shards, so no one of them is the long pole."""
+    matrix = _workflow()["jobs"]["test"]["strategy"]["matrix"]["include"]
+    assert sorted(e["shard"] for e in matrix if e["args"].startswith("-m timing ")) == ["timing-1", "timing-2",
+                                                                                         "timing-3"]
+    assert all(e["args"].endswith(f"--shard {e['shard'][-1]}/3") for e in matrix if e["shard"].startswith("timing"))
+
+
+def test_every_timing_job_prints_its_runner_and_keeps_its_exit_code():
+    """CHI-1021: the CPU and the calibration go in every timing job's log before its tests, and the exit code and
+    calibration go up with its junit, for the fresh-runner retry to read."""
+    jobs = _workflow()["jobs"]
+    steps = jobs["test"]["steps"]
+    names = [s.get("name") for s in steps]
+    cal = steps[names.index("Runner calibration")]
+    assert cal["if"] == "startsWith(matrix.shard, 'timing-')"
+    assert "lscpu" in cal["run"] and "tests/timing_calibration.py --out" in cal["run"]
+    assert "RPLAT_TIMING_CALIBRATION=" in cal["run"] and "RPLAT_PERF_LOG=" in cal["run"]
+    assert names.index("Runner calibration") < names.index("Tests")
+    run = steps[names.index("Tests")]["run"]
+    assert "set +e" in run and 'echo "$code $GITHUB_RUN_ATTEMPT" > exit-${{ matrix.shard }}.txt' in run and run.rstrip().endswith(
+        'exit "$code"')
+    assert steps[-1]["with"]["overwrite"] is True  # a rerun of failed jobs replaces the earlier attempt's results
+    up = steps[-1]["with"]["path"].splitlines()
+    assert up == ["junit-${{ matrix.shard }}.xml", "exit-${{ matrix.shard }}.txt",
+                  "calibration-${{ matrix.shard }}.json", "perf-${{ matrix.shard }}.log"]
+
+
+def test_the_fresh_runner_retry_job_names_every_shard_and_ci_accepts_it_only_after_a_shard_failed():
+    jobs = _workflow()["jobs"]
+    retry = jobs["timing-retry"]
+    assert retry["needs"] == ["test"] and retry["if"] == "${{ always() && needs.test.result == 'failure' }}"
+    attempts = retry["strategy"]["matrix"]["attempt"]
+    assert attempts == [1, 2] and retry["strategy"]["fail-fast"] is False
+    shards = [e["shard"] for e in jobs["test"]["strategy"]["matrix"]["include"]]
+    run = next(s["run"] for s in retry["steps"] if s.get("name", "").startswith("Rerun the failed timing tests"))
+    assert run.split() == ["uv", "run", "python", "tests/fresh_retry.py", "run", "results", *shards]
+    up = retry["steps"][-1]["with"]
+    assert up["overwrite"] is True
+    assert up["name"] == "timing-retry-${{ matrix.attempt }}" and up["path"].splitlines()[0] == "verdict.json"
+    steps = jobs["ci"]["steps"]
+    gate = next(s["run"] for s in steps if s.get("name", "").startswith("Lint, every shard"))
+    # every result of the matrix and the retry is named; nothing but success, or a judged failure, gets through
+    assert 'case "${{ needs.test.result }}" in' in gate and "success) ;;" in gate
+    assert 'case "${{ needs.timing-retry.result }}" in' in gate and "success | failure) ;;" in gate
+    assert gate.count("exit 1 ;;") == 2
+    assert f"python3 tests/fresh_retry.py judge results {len(attempts)} {' '.join(shards)} ;;" in gate
+    # the verdicts are on disk before the gate reads them
+    names = [s.get("uses") or s.get("name") for s in steps]
+    assert names.index("actions/download-artifact@v4") < names.index(next(n for n in names if n.startswith("Lint")))
+    # the retry's own report is not a shard: the count check reads junit-*/junit-*.xml only
+    assert not up["name"].startswith("junit-")
+
+
+# ---- timing tests split by how long they take (CHI-1003) ----
+
+
+def test_pack_is_a_partition_the_same_every_time():
+    ids = [f"tests/x/test_m.py::test_{i}" for i in range(50)]
+    d = {ids[0]: 400.0, ids[1]: 250.0, ids[2]: 230.0, ids[3]: 5.0}
+    a = ci_shards.pack(ids, 3, d)
+    assert a == ci_shards.pack(list(reversed(ids)), 3, d) and set(a) == set(ids)
+    assert all(1 <= k <= 3 for k in a.values())
+    assert len({a[ids[0]], a[ids[1]], a[ids[2]]}) == 3  # the three longest never share a shard
+
+
+def test_pinned_tests_all_go_to_the_first_shard_and_the_rest_fill_around_them():
+    ids = [f"tests/x/test_m.py::test_{i}" for i in range(30)]
+    d = {i: 10.0 for i in ids}
+    pinned = set(ids[:4])
+    a = ci_shards.pack(ids, 3, d, pinned)
+    assert {a[i] for i in pinned} == {1}
+    load = [sum(d[i] for i in ids if a[i] == k) for k in (1, 2, 3)]
+    assert load == [100.0, 100.0, 100.0]
+    assert ci_shards.pack(ids, 3, d, pinned | {"tests/x/test_m.py::not_collected"}) == a
+
+
+def test_every_loop_and_stop_budget_test_lands_in_timing_1():
+    """One runner's class decides every budget test (CHI-1021): collected for real, with the real marks."""
+    mods = ["tests/station/test_agent_perf.py", "tests/rescue/test_takeover_perf.py", "tests/rescue/test_monitor_perf.py",
+            "tests/station/test_collect_perf.py", "tests/station/test_station_jitter_perf.py", "tests/store/test_quota.py"]
+    got = {}
+    for k in (1, 2, 3):
+        r = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "-m",
+                            "timing", "--shard", f"{k}/3", *mods], cwd=TESTS.parent, capture_output=True, text=True,
+                           timeout=300)
+        got[k] = [ln for ln in r.stdout.splitlines() if "::" in ln]
+    budget = [n for k in got for n in got[k] if "quota" not in n]
+    assert len(budget) == 6 and set(budget) <= set(got[1]), got
+    assert sum(len(v) for v in got.values()) == len(set().union(*map(set, got.values())))
+
+
+def test_the_split_of_the_real_durations_is_balanced():
+    d = ci_shards.load_durations()
+    a = ci_shards.pack(list(d), 3, d)
+    load = [sum(t for k, t in d.items() if a[k] == j) for j in (1, 2, 3)]
+    assert max(load) <= 1.05 * min(load), load
+    assert max(load) < 0.4 * sum(load), load
+
+
+def test_the_durations_file_names_timing_modules_that_exist():
+    """A module renamed or gone: refresh the file (``python tests/ci_shards.py durations junit-timing-*.xml``)."""
+    for nid in ci_shards.load_durations():
+        mod = TESTS.parent / nid.split("::")[0]
+        assert mod.is_file() and ci_shards.is_timing_module(mod), nid
+
+
+@pytest.mark.parametrize("text,match", [
+    (None, "unreadable"),
+    ("not json", "unreadable"),
+    ("{}", "non-empty mapping"),
+    ("[]", "non-empty mapping"),
+    ('{"tests/a.py::t": -1}', "bad entry"),
+    ('{"tests/a.py::t": 0}', "bad entry"),
+    ('{"tests/a.py::t": NaN}', "bad entry"),
+    ('{"tests/a.py::t": Infinity}', "bad entry"),
+    ('{"tests/a.py::t": true}', "bad entry"),
+    ('{"tests/a.py::t": "3"}', "bad entry"),
+    ('{"tests/a.py": 3}', "bad entry"),
+])
+def test_bad_durations_are_refused(tmp_path, text, match):
+    p = tmp_path / "d.json"
+    if text is not None:
+        p.write_text(text)
+    with pytest.raises(pytest.UsageError, match=match):
+        ci_shards.load_durations(p)
+
+
+def test_durations_come_from_junit_by_node_id(tmp_path):
+    j = tmp_path / "j.xml"
+    j.write_text('<testsuites><testsuite tests="3">'
+                 '<testcase classname="tests.station.test_agent_perf" name="test_the_sync_worker_adds_no_loop_lateness"'
+                 ' time="15.64"/><testcase classname="tests.station.test_collect_perf" '
+                 'name="test_loop_jitter_at_50_hz_on_sim6_with_teleop_in_the_loop[sim_leader]" time="6.0"/>'
+                 '<testcase classname="tests.store.test_quota" name="test_fast" time="0.2"/></testsuite></testsuites>')
+    assert ci_shards.durations_from_junit([j]) == {
+        "tests/station/test_agent_perf.py::test_the_sync_worker_adds_no_loop_lateness": 15.6,
+        "tests/station/test_collect_perf.py::test_loop_jitter_at_50_hz_on_sim6_with_teleop_in_the_loop[sim_leader]": 6.0}

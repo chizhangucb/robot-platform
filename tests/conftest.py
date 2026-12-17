@@ -3,8 +3,17 @@ import sys
 import pytest
 import ci_shards
 import perf_retry
-from ci_shards import pytest_addoption, pytest_collection_modifyitems  # noqa: F401  (CI split)
-from perf_retry import pytest_runtest_makereport, pytest_terminal_summary  # noqa: F401  (CI retry, CHI-1093)
+from ci_shards import pytest_collection_modifyitems  # noqa: F401  (CI split)
+from perf_retry import (  # noqa: F401  (CI retry, CHI-1093; fresh-runner retry, CHI-1021)
+    pytest_collection_finish,
+    pytest_runtest_makereport,
+    pytest_terminal_summary,
+)
+
+
+def pytest_addoption(parser):
+    ci_shards.pytest_addoption(parser)
+    perf_retry.pytest_addoption(parser)
 
 
 def pytest_configure(config):
