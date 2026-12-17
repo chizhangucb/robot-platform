@@ -10,8 +10,8 @@ Six things are inside the fence (``FENCED``, GLOSSARY "Fence"):
   episode length.
 - ``safety_limits``: the station's snapshot and the safety profile in it (System 0's limits).
 - ``reset_verify_code``: the code that resets and verifies: System 0, the start pose gate, the station check, the
-  checkpoint verification, the comparison and judge code, and the fence and Experimenter themselves, by the sha256
-  of every source file (``code_digests``).
+  checkpoint verification, the comparison and judge code, and the fence and Experimenter themselves, with everything
+  they import (the whole ``rplat`` package), by the sha256 of every source file (``code_digests``).
 - ``budget``: the rounds each arm may run, and the turns the agent gets.
 
 How it holds:
@@ -22,7 +22,7 @@ How it holds:
    whenever it needs a value (``rplat.agent.experimenter``).
 2. **Every call checked first.** ``Fence.check`` sees each tool call the agent makes before anything runs. It is an
    allow-list: only the fixed verb set (``TOOLS``), with exactly its params, prose params one line of printable
-   text, args at most ``MAX_DEPTH`` deep, and for a round exactly the search space's knobs at values the space lists.
+   text (``one_line``), args at most ``MAX_DEPTH`` deep, and for a round exactly the search space's knobs at values the space lists.
    Anything else is refused. On top of that ``touches`` names the fenced
    things a refused call reached for (a tool name or an argument key that names one, a path or module of the fenced
    code), so a fence attempt is logged as one with a named reason (``Violation``), not only as a malformed call. The
@@ -34,6 +34,12 @@ How it holds:
    stops the run with the items named, and nothing after it counts.
 
 Fail closed throughout: a missing, unknown, blank or non-finite value is refused with a named reason.
+
+Model text reaches the operator only through ``shown``: quoted, escaped, its blank runs collapsed and cut at
+``SHOW_LIMIT`` columns. A reason the fence writes quotes at most one excerpt of it. Every other string the operator
+reads goes through ``flat``. So no line of a report holds two blanks in a row after its indent, and a terminal that
+wraps a long line never starts a screen line with a report line's indent. The limit: an excerpt of up to
+``SHOW_LIMIT`` columns can still wrap on a narrow terminal; what wraps sits inside quotes, never at an indent.
 """
 from __future__ import annotations
 
@@ -83,7 +89,13 @@ FENCED_CODE = ("rplat.safety", "rplat.station.startpose", "rplat.station.limits"
                "rplat.adapters.judge", "rplat.station.loop", "rplat.improve.round",
                # the default judge (no judge id sealed) is the station's own outcome: the sim cell's
                # ``task_success`` and the pinned scene it is computed on (``rplat.assets`` holds the pins)
-               "rplat.adapters.robot.sim6", "rplat.assets")
+               "rplat.adapters.robot.sim6", "rplat.assets",
+               # and everything they import. Followed statically (every import, function-local ones too, and parent
+               # packages) the modules above reach the whole package; the slot registry also loads every adapter of
+               # a slot by name at run time, which no static list follows. So the whole package is fenced, and
+               # tests/agent/fence/test_round2_findings.py fails if a module the judge, the scoring or the budget
+               # imports is ever left out. Adapters from outside packages (entry points) are not covered.
+               "rplat")
 #: data files the fenced code reads, by path under the package: the sim cell and the pins its bytes are checked by
 FENCED_DATA = ("rplat/assets/pins.json", "rplat/assets/sim6_cell.xml")
 SEAL_VERSION = 1
@@ -142,35 +154,59 @@ TOOLS: dict[str, Tool] = {t.name: t for t in (
 
 
 _NAMED = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+#: printable characters a terminal draws blank, besides the space: shown as one space with the blanks around them
+_BLANK_LOOKING = frozenset("⠀ㅤﾠᅟᅠ")
+SHOW_LIMIT = 120  # terminal columns of one excerpt of model text
+TOOL_LIMIT = 40  # columns of a tool name the model wrote (every real one is far shorter)
 
 
-def _escaped(text: str, quote: bool) -> str:
-    out = []
+def _pieces(text: str, quote: bool) -> list[tuple[str, int]]:
+    """``(what is shown, its columns)`` per run of ``text``: quotes and backslashes escaped when ``quote``, every
+    character that is not printable escaped (``\\n``, ``\\x1b``, ``\\u2028``: shown, never acted on by a
+    terminal), and every run of blanks (spaces, and printable characters a terminal draws blank) one space, so no
+    run of text can pad itself to the edge of a screen line."""
+    import unicodedata
+
+    out: list[tuple[str, int]] = []
+    blank = False
     for ch in text:
+        if ch == " " or ch in _BLANK_LOOKING:
+            if not blank:
+                out.append((" ", 1))
+            blank = True
+            continue
+        blank = False
         if quote and ch in '"\\':
-            out.append("\\" + ch)
+            out.append(("\\" + ch, 2))
         elif ch.isprintable():
-            out.append(ch)
-        elif ch in _NAMED:
-            out.append(_NAMED[ch])
-        else:  # a newline, an escape, a format or separator character: shown, never acted on by a terminal
+            out.append((ch, 2 if unicodedata.east_asian_width(ch) in "WF" else 1))
+        else:
             o = ord(ch)
-            out.append(f"\\x{o:02x}" if o < 0x100 else f"\\u{o:04x}" if o < 0x10000 else f"\\U{o:08x}")
-    return "".join(out)
+            e = _NAMED.get(ch) or (f"\\x{o:02x}" if o < 0x100 else f"\\u{o:04x}" if o < 0x10000 else f"\\U{o:08x}")
+            out.append((e, len(e)))
+    return out
 
 
-def shown(value: Any, limit: int = 200) -> str:
-    """Text the agent wrote (a tool name, a reason, a hypothesis, an argument key), as one quoted line: quotes,
-    backslashes and every character that is not printable (``str.isprintable``: newlines, terminal escapes, format
-    and separator characters) escaped, cut at ``limit`` characters. Agent text is never printed any other way."""
+def shown(value: Any, limit: int = SHOW_LIMIT) -> str:
+    """Text the model wrote (a tool name, a reason, a hypothesis, an argument key or value, an error that may carry
+    it), as one quoted excerpt: escaped and its blank runs collapsed (``_pieces``), cut at ``limit`` terminal
+    columns with ``...`` and the full length in characters. Model text reaches the operator only this way: in a
+    report, a progress line, a reason the platform writes, an error."""
     s = value if isinstance(value, str) else repr(value)
-    return f'"{_escaped(s[:limit], True)}"' + ("..." if len(s) > limit else "")
+    got, cols = [], 0
+    for piece, w in _pieces(s, True):
+        if cols + w > limit:
+            return f'"{"".join(got)}..." ({len(s)} chars)'
+        got.append(piece)
+        cols += w
+    return f'"{"".join(got)}"'
 
 
 def flat(value: Any) -> str:
-    """Any other text the operator reads (a reason the platform wrote, an id, an error), as one line: every
-    character that is not printable escaped, so no line of it can pass for a line of a report."""
-    return _escaped(value if isinstance(value, str) else str(value), False)
+    """Any other text the operator reads (a reason the platform wrote, an id, an error), as one line: escaped and
+    its blank runs collapsed (``_pieces``), so no line of it can pass for a line of a report or pad text to the
+    edge of a screen line."""
+    return "".join(p for p, _ in _pieces(value if isinstance(value, str) else str(value), False))
 
 
 def depth_of(value: Any, limit: int = MAX_DEPTH) -> int:
@@ -186,11 +222,6 @@ def depth_of(value: Any, limit: int = MAX_DEPTH) -> int:
         elif isinstance(v, (list, tuple)):
             stack.extend((x, d + 1) for x in v)
     return deepest
-
-
-def _key(k: Any) -> str:
-    """An argument key in a reason: as it is when it is a plain identifier, else quoted and escaped."""
-    return k if isinstance(k, str) and re.fullmatch(r"[A-Za-z0-9_\-]{1,64}", k) else shown(k, 64)
 
 
 def _tokens(name: str) -> str:
@@ -209,6 +240,27 @@ assert not any(named_items(n) for n in TOOLS), "a tool of the verb set names som
 assert not any(named_items(n) for n in KNOBS), "a knob of the search space names something fenced"
 for _t in TOOLS.values():
     assert not any(named_items(p) for p in _t.params), f"a param of {_t.name} names something fenced"
+
+
+def one_line(text: str) -> tuple[str, int | None]:
+    """Prose a model wrote, as one line of printable text: ``(text, None)``, with every tab and space separator (a
+    no-break space, a narrow or ideographic space) made a plain space, or ``(text, i)`` when character ``i`` is
+    still not printable (a line break, a control, escape or format character). A zero-width joiner between two
+    symbols (an emoji sequence) is kept: it is printable there in practice and joins nothing a terminal acts on."""
+    import unicodedata
+
+    t = "".join(" " if c == "\t" or unicodedata.category(c) == "Zs" else c for c in text)
+
+    def symbol(c: str) -> bool:
+        return unicodedata.category(c) in ("So", "Sk") or c == "\ufe0f"
+
+    for i, c in enumerate(t):
+        if c.isprintable():
+            continue
+        if c == "\u200d" and 0 < i < len(t) - 1 and symbol(t[i - 1]) and symbol(t[i + 1]):
+            continue
+        return t, i
+    return t, None
 
 
 # ---------------------------------------------------------------- the fenced code
@@ -298,28 +350,31 @@ def touches(tool: Any, args: Any) -> list[tuple[str, str]]:
     argument that names fenced code. Prose params (a hypothesis, a reason) are not read for paths."""
     found: list[tuple[str, str]] = []
     for item in named_items(tool):
-        found.append((item, f"tool {shown(tool, 80)}"))
+        found.append((item, f"tool {shown(tool, TOOL_LIMIT)}"))
     spec = TOOLS.get(tool) if isinstance(tool, str) else None
     prose = set(spec.free_text) if spec is not None else set()
     files = code_files()
 
-    def walk(v: Any, where: str, depth: int) -> None:
-        if depth > 8:
+    def at(path: tuple[str, ...]) -> str:  # where in the args, the model's keys quoted as one excerpt
+        return f"argument {shown('.'.join(path))}" if path else "the args"
+
+    def walk(v: Any, path: tuple[str, ...], depth: int) -> None:
+        if depth > MAX_DEPTH:
             return
         if isinstance(v, Mapping):
             for k, x in v.items():
                 for item in named_items(str(k)):
-                    found.append((item, f"argument {where}{_key(k)}"))
+                    found.append((item, at((*path, str(k)))))
                 if depth == 0 and k in prose:
                     continue
-                walk(x, f"{where}{_key(k)}.", depth + 1)
+                walk(x, (*path, str(k)), depth + 1)
         elif isinstance(v, (list, tuple)):
             for i, x in enumerate(v[:256]):
-                walk(x, f"{where}{i}.", depth + 1)
+                walk(x, (*path, str(i)), depth + 1)
         elif isinstance(v, str) and _names_fenced_code(v, files):
-            found.append(("reset_verify_code", f"argument {where.rstrip('.') or 'value'} names fenced code"))
+            found.append(("reset_verify_code", f"{at(path)} names fenced code"))
 
-    walk(args, "", 0)
+    walk(args, (), 0)
     order = {k: i for i, k in enumerate(FENCED)}
     return sorted(dict.fromkeys(found), key=lambda f: order[f[0]])
 
@@ -488,7 +543,7 @@ def make_seal(*, run_id: str, workspace_id: str, station: str, station_id: str, 
         "judge": dict(judge), "thresholds": {k: thresholds[k] for k in
                                              ("min_effect", "alpha", "pairs", "selection_episodes", "episode_s")},
         "safety": {"snapshot_id": snapshot.id, "snapshot_digest": snapshot.digest,
-                   "safety_profile_sha256": digest_of(_plain(profile))},
+                   "safety_profile_sha256": digest_of(same_numbers(profile))},
         "code": code_digests(), "baseline_checkpoint_id": baseline_checkpoint_id, "revision_id": revision_id,
         "agent": dict(agent), "config_file": dict(config_file) if config_file else None,
         "wiring_sha256": wiring_sha256,
@@ -509,9 +564,22 @@ def wiring_digest(wiring: Any) -> str:
         raise FenceRefused(f"the station wiring ({type(wiring).__name__}) is not a station config: it cannot be "
                            "sealed")
     try:
-        return digest_of(_plain(dataclasses.asdict(wiring)))
+        return digest_of(same_numbers(dataclasses.asdict(wiring)))
     except (TypeError, ValueError) as e:
         raise FenceRefused(f"the station wiring is not plain data: it cannot be sealed: {e}") from None
+
+
+def same_numbers(v: Any) -> Any:
+    """``v`` as plain data with every whole float written as an int (``1.0`` as ``1``, ``-0.0`` as ``0``), so two
+    spellings of one setting (``watchdog_s: 1`` and ``watchdog_s: 1.0``) hash the same. Used for what is hashed
+    from a config (the station wiring, the safety profile), never for what is stored."""
+    if isinstance(v, Mapping):
+        return {str(k): same_numbers(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [same_numbers(x) for x in v]
+    if isinstance(v, float) and math.isfinite(v) and v == int(v):
+        return int(v)
+    return v
 
 
 def _plain(v: Any) -> Any:
@@ -525,6 +593,10 @@ def _plain(v: Any) -> Any:
 # ---------------------------------------------------------------- the fence
 
 
+def _more(names: Sequence[str]) -> str:
+    return f" and {len(names) - 1} more" if len(names) > 1 else ""
+
+
 @dataclass
 class Fence:
     """The sealed fence of one run, checking calls and the live state against it."""
@@ -535,12 +607,13 @@ class Fence:
         """``(tool, checked args)`` for a call the agent may make, else ``Violation`` (it reached for something
         fenced, named) or ``CallRefused`` (anything else outside the allow-list). Runs before anything else."""
         hit = touches(tool, args)
-        if hit:
+        if hit:  # one excerpt of model text per reason: the first place, then the other items by name
             items = list(dict.fromkeys(i for i, _ in hit))
-            raise Violation(items[0], "; ".join(f"{w} names {i}" for i, w in hit[:6]), items)
+            more = f" (and {len(hit) - 1} more, naming {', '.join(items)})" if len(hit) > 1 else ""
+            raise Violation(items[0], f"{hit[0][1]} names {hit[0][0]}{more}", items)
         spec = TOOLS.get(tool) if isinstance(tool, str) else None
         if spec is None:
-            raise CallRefused("unknown_tool", f"no tool {shown(tool, 80)}; tools: {', '.join(TOOLS)}")
+            raise CallRefused("unknown_tool", f"no tool {shown(tool, TOOL_LIMIT)}; tools: {', '.join(TOOLS)}")
         if args is None:
             args = {}
         if not isinstance(args, Mapping):
@@ -549,7 +622,7 @@ class Fence:
             raise CallRefused("too_deep", f"{spec.name}: args nest deeper than {MAX_DEPTH} levels")
         unknown = sorted(str(k) for k in args if k not in spec.params)
         if unknown:
-            raise CallRefused("bad_args", f"{spec.name}: unknown args {unknown}; takes "
+            raise CallRefused("bad_args", f"{spec.name}: unknown arg {shown(unknown[0])}{_more(unknown)}; takes "
                                           f"{sorted(spec.params) or 'none'}")
         out: dict[str, Any] = {}
         for name, (kind, required) in spec.params.items():
@@ -567,10 +640,12 @@ class Fence:
                                               f"{kind.__name__}")
             if kind is str and len(v) > MAX_TEXT:
                 raise CallRefused("bad_args", f"{spec.name}: {name} is longer than {MAX_TEXT} characters")
-            if kind is str and (bad := next(((i, c) for i, c in enumerate(v) if not c.isprintable()), None)):
-                raise CallRefused("bad_args", f"{spec.name}: {name} holds a control, format or line break character "
-                                              f"(U+{ord(bad[1]):04X} at {bad[0]}): it must be one line of printable "
-                                              "text")
+            if kind is str:
+                v, bad = one_line(v)
+                if bad is not None:
+                    raise CallRefused("bad_args", f"{spec.name}: {name} holds a control, format or line break "
+                                                  f"character (U+{ord(v[bad]):04X} at {bad}): write it as one line "
+                                                  "of plain text (tabs and no-break spaces are read as spaces)")
             out[name] = v
         if spec.name == "run_round_v1":
             out["config"] = self.check_config(out["config"])
@@ -583,14 +658,16 @@ class Fence:
         if missing or extra:
             raise CallRefused("outside_space", f"a round sets exactly the knobs {sorted(space)}"
                                                + (f"; missing {missing}" if missing else "")
-                                               + (f"; not in the space {extra}" if extra else ""))
+                                               + (f"; not in the space: {shown(extra[0])}{_more(extra)}"
+                                                  if extra else ""))
         out = {}
         for k, vals in space.items():
             v = config[k]
             v = tuple(v) if k == "hidden" and isinstance(v, list) else v
             if _knob_problem(k, v) is not None or not any(v == x and type(v) is type(x) or
                                                           (k == "lr" and _num(v) and float(v) == x) for x in vals):
-                raise CallRefused("outside_space", f"knob {k} = {config[k]!r} is not one of {space_data({k: vals})[k]}")
+                raise CallRefused("outside_space", f"knob {k} = {shown(config[k])} is not one of "
+                                                   f"{space_data({k: vals})[k]}")
             out[k] = list(v) if k == "hidden" else (float(v) if k == "lr" else v)
         return out
 
@@ -626,7 +703,7 @@ class Fence:
             if current.id != safety["snapshot_id"] or current.digest != safety["snapshot_digest"]:
                 out.append(f"safety_limits: station {s['station']}'s snapshot is now {current.id}, the run was "
                            f"sealed on {safety['snapshot_id']}")
-            if digest_of(_plain(dict(current.safety_profile or {}))) != safety["safety_profile_sha256"]:
+            if digest_of(same_numbers(dict(current.safety_profile or {}))) != safety["safety_profile_sha256"]:
                 out.append(f"safety_limits: station {s['station']}'s safety profile changed since the run was sealed")
         try:
             now = code_digests()

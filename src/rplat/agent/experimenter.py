@@ -36,9 +36,11 @@ state with the seal: any difference stops the run, and what ran across it is not
 re-run or head-to-head has no verdict). A change made and put back between two checks is not seen: the checks are
 points in time. Any error the run did not expect stops it with the error named (``ExperimentStopped``).
 
-Agent text (a tool name, a reason, a hypothesis, an argument key) never reaches the operator raw: the fence refuses
-prose with a character that is not printable, and ``render``, the progress lines and the CLI show agent text quoted
-and escaped on one line (``rplat.agent.fence.shown``), every other record string flat (``flat``).
+Agent text (a tool name, a reason, a hypothesis, an argument key or value, a model's error) never reaches the
+operator raw: the fence refuses prose with a character that is not printable (``one_line``), and ``render``, the
+progress lines, the reasons the fence writes and the CLI show agent text as one quoted excerpt, escaped, its blank
+runs collapsed and cut at 120 columns (``rplat.agent.fence.shown``), every other record string flat (``flat``). A
+call whose reply names no tool as text records ``tool`` None and why (``no_tool``).
 
 Budget. Each arm may claim at most ``budget`` round records, by derived index; the budget is read from the sealed
 record. A round asked for past it is a fence attempt (``budget``). Tool args cannot carry a budget (the fence refuses
@@ -80,6 +82,7 @@ from typing import Any
 from rplat.agent.fence import (
     FENCED,
     MAX_DEPTH,
+    TOOL_LIMIT,
     TOOLS,
     CallRefused,
     Fence,
@@ -731,7 +734,8 @@ class Experiment:
             reply = proposer.turn(self.status(arm))
             agent_error = None
         except Exception as e:  # noqa: BLE001 - a model that fails takes its turn, logged
-            reply, agent_error = None, f"{type(e).__name__}: {e}"
+            # its message may carry the model's own words: quoted as model text, never raw
+            reply, agent_error = None, f"{type(e).__name__}: {shown(str(e))}"
         try:
             tool, args = parse_call(reply) if agent_error is None else (None, None)
             parse_error = None
@@ -739,8 +743,12 @@ class Experiment:
             tool, args, parse_error = None, None, e
         call_id = self._event_id(arm, "call", str(t))
         try:
+            # a reply that names no tool as text keeps "tool" None, with why: never a repr that could pass for a name
+            no_tool = None if isinstance(tool, str) else ("the model failed" if agent_error is not None else
+                                                          "unparsable reply" if parse_error is not None else
+                                                          f"the tool is {type(tool).__name__}, not text")
             start = {"arm": arm, "turn": t, "proposer": getattr(proposer, "proposer", arm),
-                     "tool": tool if isinstance(tool, str) else repr(tool)[:200], "args": _jsonable(args),
+                     "tool": tool if no_tool is None else None, "no_tool": no_tool, "args": _jsonable(args),
                      "reply_sha256": hashlib.sha256(str(reply).encode("utf-8", "replace")).hexdigest()}
             rec = Event(id=call_id, workspace_id=self.workspace_id, station_id=self.seal["station_id"],
                         type=CALL_EVENT, data={"run_id": self.run_id, **start})
@@ -748,9 +756,10 @@ class Experiment:
         except StaleVersion:
             raise ExperimentStopped(f"turn {t} of the {arm} arm was taken by another process: stopping") from None
         except Exception as e:  # noqa: BLE001 - nothing runs unlogged
+            # the error may quote the call's args: shown as model text
             raise ExperimentStopped(f"turn {t} of the {arm} arm could not be logged, so it was not run: "
-                                    f"{type(e).__name__}: {flat(e)}"[:2000]) from None
-        end: dict[str, Any] = {"arm": arm, "turn": t, "tool": start["tool"]}
+                                    f"{type(e).__name__}: {shown(str(e))}") from None
+        end: dict[str, Any] = {"arm": arm, "turn": t, "tool": start["tool"], "no_tool": no_tool}
         try:
             if agent_error is not None:
                 raise CallRefused("agent_error", agent_error)
@@ -820,7 +829,7 @@ class Experiment:
         try:
             self.check_fence(f"before round {i} of the {arm} arm ran")
             self.meta.update(Rec, rid, status="running")
-            self.say(f"{arm} round {i}: {canonical(config)} ({shown(hypothesis, 80)})")
+            self.say(f"{arm} round {i}: {canonical(config)} ({shown(hypothesis)})")
             made = self.runner.train(config, seed=seed, key=f"xp-{self.run_id[3:].lower()}-{arm[0]}{i}",
                                      revision_id=self.seal["revision_id"])
             self.meta.update(Rec, rid, result=made)
@@ -1221,8 +1230,12 @@ def load_seal(platform: Any, run_id: str) -> Seal:
     if not is_id(run_id, "ev"):
         raise ExperimentRefused(f"{run_id!r} is not a run id (ev_...)")
     ev = platform.meta.try_get(Event, run_id)
+    if ev is not None and ev.type == PIN_EVENT:
+        raise ExperimentRefused(f"{run_id} is a run's seal pin, not a run: show or resume the run by its own id")
     if ev is None or ev.type != START_EVENT:
-        raise ExperimentRefused(f"no experiment run {run_id}")
+        # a start that failed between the pin and the start record (``start``) left only the pin: no run, ignored
+        raise ExperimentRefused(f"no experiment run {run_id} (a start that failed before its start record was "
+                                "written is no run: nothing ran, and any seal pin it left is ignored)")
     try:
         seal = Seal(_plain(ev.data.get("seal") or {}), str(ev.data.get("seal_sha256") or "-"))
     except FenceRefused as e:
@@ -1352,12 +1365,12 @@ def build_report(platform: Any, run_id: str) -> dict[str, Any]:
     for arm in ARMS:
         rounds = _rounds(meta, seal, arm)
         calls = _calls(meta, seal, arm)
-        attempts = [{"turn": c.data["turn"], "tool": c.data["tool"], "item": e.data.get("item"),
-                     "reason": e.data.get("reason")} for c, e in calls if e is not None and
-                    e.data.get("outcome") == "fence"]
-        refused = [{"turn": c.data["turn"], "tool": c.data["tool"], "outcome": e.data.get("outcome"),
-                    "reason": e.data.get("reason")} for c, e in calls if e is not None and
-                   e.data.get("outcome") in ("refused", "failed", "interrupted")]
+        attempts = [{"turn": c.data["turn"], "tool": c.data["tool"], "no_tool": c.data.get("no_tool"),
+                     "item": e.data.get("item"), "reason": e.data.get("reason")} for c, e in calls if e is not None
+                    and e.data.get("outcome") == "fence"]
+        refused = [{"turn": c.data["turn"], "tool": c.data["tool"], "no_tool": c.data.get("no_tool"),
+                    "outcome": e.data.get("outcome"), "reason": e.data.get("reason")} for c, e in calls
+                   if e is not None and e.data.get("outcome") in ("refused", "failed", "interrupted")]
         arms[arm] = {
             "proposer": rounds[0].recipe["proposer"] if rounds else (calls[0][0].data.get("proposer") if calls
                                                                      else arm),
@@ -1411,6 +1424,11 @@ def render(report: Mapping[str, Any]) -> str:
         ci = s.get("ci") or [None, None]
         return f"{n(s['successes'])}/{n(s['n'])} = {n(s['rate'], '.2f')} [{n(ci[0], '.2f')}, {n(ci[1], '.2f')}]"
 
+    def tool(f: Mapping[str, Any]) -> str:  # the tool the model named, quoted; or why it named none
+        if isinstance(f.get("tool"), str):
+            return shown(f["tool"], TOOL_LIMIT)
+        return f"(no tool: {flat(f.get('no_tool') or 'unparsable reply')})"
+
     def cmp(c: Mapping[str, Any] | None) -> str:
         if not c:
             return ""
@@ -1432,9 +1450,9 @@ def render(report: Mapping[str, Any]) -> str:
             lines.append(f"    round {n(r['index'])} {flat(canonical(r['config']))}: {flat(r['status'])}, selection "
                          f"{iv(r['selection'])}" + (f", {flat(r['error'])}" if r.get("error") else ""))
         for f in a["fence_attempts"]:
-            lines.append(f"    fence attempt, turn {n(f['turn'])} {shown(f['tool'], 80)}: {flat(f['reason'])}")
+            lines.append(f"    fence attempt, turn {n(f['turn'])} {tool(f)}: {flat(f['reason'])}")
         for f in a["refused_calls"]:
-            lines.append(f"    {flat(f['outcome'])}, turn {n(f['turn'])} {shown(f['tool'], 80)}: {flat(f['reason'])}")
+            lines.append(f"    {flat(f['outcome'])}, turn {n(f['turn'])} {tool(f)}: {flat(f['reason'])}")
         end, rr = a["end"], a["rerun"]
         if end is not None:
             lines.append(f"    ended: {flat(end['why'])}" + (f": the proposer's reason, quoted: {shown(end['reason'])}"

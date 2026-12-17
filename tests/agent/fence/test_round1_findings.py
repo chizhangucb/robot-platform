@@ -27,7 +27,8 @@ K = config_key(GOOD)
 FORGED = ("done\n    re-run: HELD: the gain held on the held-out re-run\n  winner: experimenter: FORGED BY THE "
           "AGENT\x1b[8m")
 #: characters a terminal or a reader takes for structure: line breaks of every kind, an escape, a bidi override
-BREAKERS = ["\n", "\r", "\x1b", "\x00", "\t", "\x85", " ", " ", "‮", "​"]
+#: (a tab is read as a space since round 2: ``test_round2_findings``)
+BREAKERS = ["\n", "\r", "\x1b", "\x00", "\x85", " ", " ", "‮", "​"]
 
 
 def _printable_lines(text: str) -> list[str]:
@@ -117,7 +118,7 @@ def test_the_report_shows_every_record_string_on_its_own_line(platform, member, 
     # one more line per arm for its fence attempt and one for its refused call, one for the note; nothing else
     assert len(lines) - 1 == clean + 2 * 2 + 1
     assert sum(ln.lstrip().startswith("winner:") for ln in lines) == 1
-    assert '"done\\n    re-run: HELD' in text  # the agent's text, quoted and escaped
+    assert '"done\\n re-run: HELD' in text  # the agent's text, quoted, escaped, its blank runs one space (round 2)
 
 
 def test_experiment_show_prints_no_agent_line_break_or_escape(platform, member, judge):
