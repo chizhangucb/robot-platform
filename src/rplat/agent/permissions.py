@@ -1,4 +1,4 @@
-"""Permission levels for agents at a cell, and the cell's agent keys (ADR 0020).
+"""Permission levels for agents at a cell, and the cell's agent keys (ADR 0021).
 
 Three levels, each including the ones below it:
 

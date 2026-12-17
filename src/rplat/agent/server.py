@@ -1,4 +1,4 @@
-"""The cell tool server: a fixed, versioned verb set for agents, on its own logged channel (ADR 0020).
+"""The cell tool server: a fixed, versioned verb set for agents, on its own logged channel (ADR 0021).
 
 Agents reach a cell only through these tools, never through the station's own commands. Each tool has a versioned
 name (``run_task_v1``); a name the server does not serve, an older or newer version included, is refused naming the

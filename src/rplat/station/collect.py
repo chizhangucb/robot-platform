@@ -418,7 +418,7 @@ def collect_sim_session(platform: Any, wiring: Any, *, teleop: Any, episodes: in
     rate = float(expected.control_hz)
     sim, device, writer, loop = None, None, None, None
     try:  # whatever fails while building (Ctrl-C included) leaves no live sim, no connected device, no session file
-        sim = SimStation(wiring, allow_fakes, clock=clock.seconds).open()
+        sim = SimStation(wiring, allow_fakes, clock=clock.seconds, camera_worker=clock.real).open()
         robot, sensors = sim.robot, sim.sensors
         limits = limits_from_profile(expected.safety_profile, robot.equipment())
         task = ensure_task(meta, workspace_id, Index(platform.home / "index").locked())

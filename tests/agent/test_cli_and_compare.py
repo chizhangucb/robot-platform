@@ -84,3 +84,95 @@ def test_switching_planner_is_a_config_and_a_comparison(platform):
     assert trials[out["baseline"]["planner_config_id"]].episode_id is None
     assert platform.meta.get(Comparison, out["comparison_id"])
     assert platform.meta.get(PlannerConfig, out["candidate"]["planner_config_id"]).adapter == "rule"
+
+
+def test_a_refused_plan_counts_from_its_refusal_record(platform):
+    """CHI-1176: the none planner's plan is refused, so its trial has no episode; the comparison counts it as a
+    failure from the cell's planner_refusal record (ADR 0021), and the stored comparison stands on it."""
+    from rplat.data.index import Index
+    from rplat.eval.compare import ResultError, comparison_standing, compare
+    from rplat.eval.provenance import REFUSAL_EVENT, refusal_event_id
+    from rplat.schema import Comparison, Event, Trial, TrialPlan
+
+    r = run("agent", "compare", "--station", "sim6", "--baseline", "none", "--candidate", "rule", "--pairs", "1",
+            "--episode-s", "10", "--json")
+    assert r.exit_code == 0, r.output
+    out = json.loads(r.output)
+    plan = platform.meta.get(TrialPlan, out["plan_id"])
+    trials = sorted(platform.meta.find(Trial, plan_id=plan.id), key=lambda t: t.index)
+    refused = next(t for t in trials if t.planner_config_id == out["baseline"]["planner_config_id"])
+    ev = platform.meta.get(Event, refusal_event_id(plan.id, refused.index))
+    assert ev.type == REFUSAL_EVENT and ev.data["trial_id"] == refused.id and ev.data["outcome"] == "failure"
+    assert refused.success is False and refused.episode_id is None and refused.judge_id is None
+    idx = Index(platform.home / "index")
+    c = platform.meta.get(Comparison, out["comparison_id"])
+    assert comparison_standing(platform.meta, idx, c)["counts"]
+    a, b = out["baseline"]["planner_config_id"], out["candidate"]["planner_config_id"]
+    forged = [t.model_copy(update={"success": True}) if t.id == refused.id else t for t in trials]
+    with pytest.raises(ResultError, match="its planner's refusal is recorded"):
+        compare(plan, forged, a, b, meta=platform.meta, index=idx)
+
+
+def test_a_recorded_refusal_cannot_be_pointed_at_another_episode_or_a_judge(platform):
+    """Grok self-check probe: a refused trial re-pointed at the candidate's successful episode (or a reference judge)
+    and saying success counted p_baseline 1.0. A recorded refusal binds its trial."""
+    from rplat.data.index import Index
+    from rplat.eval.compare import ResultError, compare
+    from rplat.schema import Judge, Trial, TrialPlan
+
+    out = json.loads(run("agent", "compare", "--station", "sim6", "--baseline", "none", "--candidate", "rule",
+                         "--pairs", "1", "--episode-s", "10", "--json").output)
+    plan = platform.meta.get(TrialPlan, out["plan_id"])
+    a, b = out["baseline"]["planner_config_id"], out["candidate"]["planner_config_id"]
+    trials = {t.planner_config_id: t for t in platform.meta.find(Trial, plan_id=plan.id)}
+    idx = Index(platform.home / "index")
+    ref = platform.meta.put(Judge(workspace_id=plan.workspace_id, name="sim_truth", kind="ground_truth",
+                                  adapter="sim_truth"))
+    for change in ({"success": True, "episode_id": trials[b].episode_id}, {"success": True, "judge_id": ref.id},
+                   {"success": None}):
+        moved = trials[a].model_copy(update=change)
+        with pytest.raises(ResultError, match="its planner's refusal is recorded"):
+            compare(plan, [moved, trials[b]], a, b, meta=platform.meta, index=idx)
+
+
+def _compare_with(platform, monkeypatch, plan_error):
+    """compare_planners on sim6 where the baseline's planner raises ``plan_error``."""
+    from rplat.agent import cell as cell_mod
+    from rplat.agent.trials import compare_planners
+    from rplat.station.discovery import SimWiring
+    from rplat.station.snapshot import LOCAL_WORKSPACE_ID
+
+    real = cell_mod.Cell.plan
+
+    def plan(self, instruction):
+        if self.planner_name == "none":
+            raise plan_error
+        return real(self, instruction)
+
+    monkeypatch.setattr(cell_mod.Cell, "plan", plan)
+    return compare_planners(platform, SimWiring(), workspace_id=LOCAL_WORKSPACE_ID, baseline=("none", None),
+                            candidate=("rule", None), instruction="sweep the ball into the tray, then retract",
+                            pairs=1, allow_fakes=True, episode_s=10.0)
+
+
+def test_a_planning_error_that_is_not_a_refusal_stays_unjudged(platform, monkeypatch):
+    from rplat.schema import Event
+
+    out = _compare_with(platform, monkeypatch, RuntimeError("network down"))
+    base = next(t for t in out["trials"] if t["planner_config_id"] == out["baseline"]["planner_config_id"])
+    assert base["success"] is None and out["pairs_judged"] == 0
+    assert not platform.meta.find(Event, type="planner_refusal")
+
+
+def test_a_refusal_that_cannot_be_recorded_stays_unjudged(platform, monkeypatch):
+    """No record, no verdict: a failed record write leaves the trial unjudged, never a failure on its word."""
+    from rplat.agent.cell import PlanRefused
+    from rplat.eval import provenance
+
+    def broken(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(provenance, "record_refusal", broken)
+    out = _compare_with(platform, monkeypatch, PlanRefused("no plan"))
+    base = next(t for t in out["trials"] if t["planner_config_id"] == out["baseline"]["planner_config_id"])
+    assert base["success"] is None and out["pairs_judged"] == 0
