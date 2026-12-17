@@ -17,3 +17,6 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("RPLAT_HOME", str(h))
     monkeypatch.setenv("RPLAT_ALLOW_FAKES", "1")
     return h
+
+
+from rollout_kit import fleet, fleet_golden  # noqa: E402,F401  (C02: ten stations with checkpoints, per test)
