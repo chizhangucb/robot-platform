@@ -545,7 +545,7 @@ def test_the_comparison_stops_at_its_first_decision_so_it_rests_on_every_pair_ru
     assert len(k.ran) == len(trials) == 2 * c.n_candidate < 60
     assert c.decision == "candidate_better" and c.ci_diff[0] > 0
     validate_comparison(c, k.meta.get(TrialPlan, c.plan_id), trials, **settings_of(k.meta, c.id), meta=k.meta)
-    assert k.rnd.rests_on_every_pair(k.meta, c) is None and report.status == "promoted"
+    assert k.rnd.rests_on_every_pair(k.meta, c, None) is None and report.status == "promoted"
 
 
 def test_promote_over_refuses_a_decision_that_rests_on_only_the_first_pairs(monkeypatch):
@@ -577,7 +577,7 @@ def test_promote_over_refuses_a_decision_that_rests_on_only_the_first_pairs(monk
                      comparison_id=c.id, wiring=SimpleNamespace(role="follower", station="sim6"), allow_fakes=True)
     from rplat.improve.round import rests_on_every_pair
 
-    assert "rests on the first" in (rests_on_every_pair(meta, c) or "")
+    assert "rests on the first" in (rests_on_every_pair(meta, c, None) or "")
     assert station_default(meta, ws, st.id) == base.id and len(history(meta, ws, st.id).rows) == 1
 
 

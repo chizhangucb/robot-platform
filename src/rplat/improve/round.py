@@ -970,13 +970,13 @@ def run_round(platform: Any, *, member_id: str, workspace_id: str, settings: Rou
         raise
 
 
-def rests_on_every_pair(meta: Any, c: Any, index: Any = None) -> str | None:
+def rests_on_every_pair(meta: Any, c: Any, index: Any) -> str | None:
     """Why the stored comparison's decision does not rest on every pair its plan's stored trials judged (None when
     it does): the comparison is made again from its stored plan and trials with the settings it was saved with
     (A08 ``validate_comparison``) and must match, every judge that scored them must count now (C09, read from
-    ``meta`` and ``index``), and a sequential decision must have used every judged pair. A08
-    keeps a sequential test's first boundary while its interval covers every pair, so trials run past the boundary
-    could leave a decision the interval contradicts."""
+    ``meta`` and ``index``, which every caller passes: None refuses trials that name episodes), and a sequential
+    decision must have used every judged pair. A08 keeps a sequential test's first boundary while its interval covers
+    every pair, so trials run past the boundary could leave a decision the interval contradicts."""
     from rplat.eval.compare import compare, settings_of, validate_comparison
     from rplat.schema import Trial, TrialPlan
 

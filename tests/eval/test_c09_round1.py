@@ -164,7 +164,7 @@ def test_paths_with_no_store_or_index_refuse_a_validated_judge(plat, idx):
         validate_comparison(c, plan, trials, **settings_of(plat.meta, c.id))
     with pytest.raises(ResultError, match="no meta store"):
         validate_comparison(c, plan, trials, **settings_of(plat.meta, c.id), index=idx)
-    assert "no index" in (rests_on_every_pair(plat.meta, c) or "")
+    assert "no index" in (rests_on_every_pair(plat.meta, c, None) or "")
 
 
 # ---------------------------------------------------------------- 2. the reference decides from its own truth

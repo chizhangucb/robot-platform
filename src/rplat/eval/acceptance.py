@@ -376,7 +376,7 @@ def _gather(platform: Any, box: list, *, station: str, workspace_id: str, wiring
     from rplat.eval.regression import RegressionRefused, check_recorded, run_suite
     from rplat.improve.checkpoint import CheckpointRefused
     from rplat.improve.promote import PromotionRefused, history, reconcile, verify_for_station
-    from rplat.improve.round import checkpoint_numbers, promotion_problem, rests_on_every_pair
+    from rplat.improve.round import _index, checkpoint_numbers, promotion_problem, rests_on_every_pair
     from rplat.schema import Checkpoint, Comparison, DatasetRevision
     from rplat.station import snapshot as snap
 
@@ -455,7 +455,7 @@ def _gather(platform: Any, box: list, *, station: str, workspace_id: str, wiring
             done("confirmed", False, f"its promotion {row.id} names comparison {row.comparison_id}, which is not stored")
         else:
             numbers.extend(comparison_numbers(c))
-            bad = promotion_problem(c) or rests_on_every_pair(meta, c)
+            bad = promotion_problem(c) or rests_on_every_pair(meta, c, _index(platform))
             if bad is None and c.candidate_id != ck_id:
                 bad = f"comparison {c.id} compares {c.candidate_id}, not {ck_id}"
             done("confirmed", bad is None, bad or f"{c.id}: {c.decision}, {c.ci_level:.0%} interval "
