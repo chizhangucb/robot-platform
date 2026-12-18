@@ -7,19 +7,21 @@ in another workspace never shares it (CHI-1147). Fleet stations keep their own f
 Folders made before were keyed by station name only, ``work/stations/<name>``, one folder for every workspace.
 Opening a ``Platform`` moves each of them to its owners. A folder's owners are every workspace and station whose
 approved calibration it holds, and every station of that name made before this home was first opened by this code
-(``work/.stations.first-open`` holds the time). So a folder that appears later (a process on the old code, a restored
-backup) gives a station made since nothing unless it holds that station's approved calibration. Each owner gets its
-own folder with its approved calibration and a copy of the device as it last was, so it reads what it read before. A
-folder that already exists is never overwritten. The old calibration and device are then kept, untouched, under
-``work/stations-by-name/<name>`` (``/`` in a name written ``%2F``); nothing reads them again.
+(``.stations.first-open`` in the home holds the time). So a folder that appears later (a process on the old code, a
+restored backup) gives a station made since nothing unless it holds that station's approved calibration. Each owner
+gets its own folder with its approved calibration and a copy of the device as it last was, so it reads what it read
+before. A folder that already exists is never overwritten. The old calibration and device are then kept, untouched,
+under ``work/stations-by-name/<name>`` (``/`` written ``%2F``, a long name cut and hashed, the whole name in
+``.name``); nothing reads them again.
 """
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import os
 import shutil
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,7 @@ ROOT = "stations"
 KEPT = "stations-by-name"
 PARTS = ("calibration", "device")
 FIRST_OPEN = f".{ROOT}.first-open"
+KEPT_MAX = 200  # bytes of a kept folder's name, room left for a .<n> under the usual 255
 
 
 def station_folder(platform: Any, workspace_id: str, station_id: str) -> Path:
@@ -64,20 +67,40 @@ def _name_keyed(root: Path) -> list[str]:
     return [r.as_posix() for r in sorted(found, key=lambda r: (-len(r.parts), r.as_posix()))]
 
 
-def _first_open(work: Path) -> datetime:
-    """When this home was first opened by this code: the first open records it."""
-    f = work / FIRST_OPEN
+def _first_open(home: Path) -> datetime:
+    """When this home was first opened by this code: the first open records it, beside ``work`` so a restore of
+    ``work`` keeps it. A record that cannot be read counts as the earliest time: no station owns a folder by name
+    alone, the side that never hands one workspace's device to another."""
+    f = home / FIRST_OPEN
     if not f.exists():
-        work.mkdir(parents=True, exist_ok=True)
-        tmp = work / f"{FIRST_OPEN}.{os.getpid()}.{threading.get_ident()}"
-        tmp.write_text(now().isoformat())
+        tmp = home / f"{FIRST_OPEN}.{os.getpid()}.{threading.get_ident()}"
         try:
-            os.link(tmp, f)  # whole, and only the first caller's
-        except FileExistsError:
-            pass
+            home.mkdir(parents=True, exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as out:
+                out.write(now().isoformat())
+                out.flush()
+                os.fsync(out.fileno())
+            try:
+                os.link(tmp, f)  # whole, and only the first caller's
+            except FileExistsError:
+                pass
+        except OSError:  # a home that cannot be written: nothing can appear in it later either
+            return now()
         finally:
-            tmp.unlink()
-    return datetime.fromisoformat(f.read_text())
+            tmp.unlink(missing_ok=True)
+    try:
+        return datetime.fromisoformat(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _kept_name(name: str) -> str:
+    """``name`` as one folder name: ``/`` written ``%2F``, and one too long for a file name cut, with a hash."""
+    flat = name.replace("%", "%25").replace("/", "%2F")
+    if len(flat.encode()) <= KEPT_MAX:
+        return flat
+    head = flat.encode()[:KEPT_MAX - 17].decode(errors="ignore")
+    return f"{head}~{hashlib.sha256(name.encode()).hexdigest()[:16]}"
 
 
 def _owners(meta: Any, old: Path, name: str, before: datetime) -> list[tuple[str, str]]:
@@ -99,7 +122,7 @@ def move_name_keyed(home: str | Path, meta: Any) -> list[str]:
     under a lock, and a folder moved already is gone. Returns the names moved."""
     work = Path(home) / "work"
     root = work / ROOT
-    before = _first_open(work)
+    before = _first_open(Path(home))
     if not root.is_dir() or not _name_keyed(root):
         return []
     fd = os.open(work / f".{ROOT}.lock", os.O_RDWR | os.O_CREAT, 0o600)
@@ -123,13 +146,14 @@ def move_name_keyed(home: str | Path, meta: Any) -> list[str]:
                     shutil.copytree(old / "device", stage / "device")
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(stage, dest)  # whole or not at all; an empty dest (made, never written) is replaced
-            flat = name.replace("%", "%25").replace("/", "%2F")  # never inside another name's kept folder
+            flat = _kept_name(name)  # one folder per name, never inside another name's
             kept = work / KEPT / flat
             n = 1
             while kept.exists():
                 n += 1
                 kept = work / KEPT / f"{flat}.{n}"
             kept.mkdir(parents=True)
+            (kept / ".name").write_text(name, encoding="utf-8")  # the whole name, for whoever recovers it
             for p in PARTS:
                 if (old / p).is_dir():
                     os.replace(old / p, kept / p)

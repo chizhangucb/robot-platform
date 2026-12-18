@@ -34,7 +34,9 @@ def _ctx(ws):
 
 def _as_the_old_code_left_it(home):
     """Stations made so far count as made before the upgrade: the old code never recorded a first open."""
-    (home / "work" / ".stations.first-open").unlink()
+    from rplat.station.folder import FIRST_OPEN
+
+    (home / FIRST_OPEN).unlink()
 
 
 def test_calibration_written_in_one_workspace_is_not_seen_from_another(home):
@@ -164,7 +166,7 @@ def test_a_name_inside_another_name_moves_in_the_same_pass(home):
     assert not (root / "cell").exists()
     assert sorted(p.name for p in (home / "work" / "stations-by-name").iterdir()) == [
         "cell", "cell%2F01", "cell%2Fdevice"]  # each name's own folder, none inside another's
-    assert sorted(p.name for p in (home / "work" / "stations-by-name" / "cell").iterdir()) == ["calibration"]
+    assert sorted(p.name for p in (home / "work" / "stations-by-name" / "cell").iterdir()) == [".name", "calibration"]
 
 
 def test_a_folder_that_appears_after_the_first_open_gives_stations_made_since_nothing(home):
@@ -243,3 +245,42 @@ def test_no_station_folder_is_keyed_by_name_alone():
              for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1)
              if re.search(r"""workdir\(\s*["']stations["']""", line)]
     assert found == []
+
+
+def test_a_long_nested_name_is_kept_under_a_folder_name_the_disk_takes(home):
+    from rplat.station.folder import move_name_keyed
+
+    platform = Platform(Config.load())
+    name = "a" * 130 + "/" + "b" * 130  # each part a valid folder name, the two together too long for one
+    ws, sta = new_id("ws"), new_id("sta")
+    cal.CalibrationFile(home / "work" / "stations" / name / "calibration", sta, ws).write("follower", "s", {"g": 1})
+    assert move_name_keyed(home, platform.meta) == [name]
+    assert move_name_keyed(home, platform.meta) == []
+    assert Platform(Config.load())  # opens again
+    (kept,) = (home / "work" / "stations-by-name").iterdir()
+    assert len(kept.name.encode()) <= 200 and (kept / ".name").read_text() == name
+    mine = home / "work" / "stations" / ws / sta / "calibration"
+    assert cal.CalibrationFile(mine, sta, ws).read("follower", "s") == {"g": 1}
+
+
+def test_a_first_open_record_that_cannot_be_read_gives_no_station_a_folder_by_name_alone(home):
+    from rplat.station.folder import FIRST_OPEN
+
+    a = _ctx(new_id("ws"))
+    (home / FIRST_OPEN).write_text("")  # a write cut short, a bad edit
+    old = home / "work" / "stations" / "sim6"
+    cal.SimCalibrationDevice(old / "device").write_calibration("follower", MARKER)
+    cal.CalibrationFile(old / "calibration", a.station.id, a.workspace).write("follower", "s", {"g": 1})
+    b = _ctx(new_id("ws"))  # opens
+    assert b.device.read_calibration("follower") == cal.SIM6_NOMINAL
+    assert _ctx(a.workspace).files.read("follower", "s") == {"g": 1}  # owners by approved calibration still move
+
+
+def test_restoring_the_work_folder_keeps_the_first_open(home):
+    _ctx(new_id("ws"))
+    since = _ctx(new_id("ws"))
+    import shutil
+
+    shutil.rmtree(home / "work")  # a backup of work from before the upgrade comes back
+    cal.SimCalibrationDevice(home / "work" / "stations" / "sim6" / "device").write_calibration("follower", MARKER)
+    assert _ctx(since.workspace).device.read_calibration("follower") == cal.SIM6_NOMINAL
