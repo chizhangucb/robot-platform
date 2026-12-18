@@ -1,5 +1,6 @@
 """The v2 fault-injection pass (plan C13) holds together: every seeded fault in ``fault_table.py`` names a check that
-exists and tests that exist, and docs/status.md shows the same table, findings included."""
+exists and tests that exist, has a mutation (``mutations.py``) that removes exactly its checks, and docs/status.md
+shows the same table, findings included."""
 from __future__ import annotations
 
 import importlib
@@ -12,6 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fault_table import FAULTS, FINDINGS, ROOT, ids  # noqa: E402
+from mutations import MUTATIONS, edits  # noqa: E402
 
 STATUS = ROOT / "docs" / "status.md"
 
@@ -35,7 +37,8 @@ def markdown() -> str:
     lines = ["| Area | Seeded fault | Caught by | Tests |", "| --- | --- | --- | --- |"]
     for f in FAULTS:
         tests = "<br>".join(f"`{t}`" for t in f.tests)
-        lines.append(f"| {f.area} | {f.fault} | `{f.check}` | {tests} |")
+        caught = "<br>and ".join(f"`{c}`" for c in (f.check, *f.also))
+        lines.append(f"| {f.area} | {f.fault} | {caught} | {tests} |")
     lines += ["", "| Area | Fault no check catches | What happens | Shown by |", "| --- | --- | --- | --- |"]
     for x in FINDINGS:
         lines.append(f"| {x.area} | {x.fault} | {x.what_happens} | `{x.evidence}` |")
@@ -49,7 +52,7 @@ def test_every_fault_is_named_once_with_a_check_and_tests():
         assert all(t.startswith("tests/") and "::" in t for t in f.tests), f
 
 
-@pytest.mark.parametrize("check", sorted({f.check for f in FAULTS}))
+@pytest.mark.parametrize("check", sorted({c for f in FAULTS for c in (f.check, *f.also)}))
 def test_every_check_exists(check):
     assert resolve(check) is not None
 
@@ -72,3 +75,47 @@ def test_the_status_doc_shows_this_table_and_every_finding():
 
 if __name__ == "__main__":
     print(markdown())
+
+
+def test_every_fault_has_a_mutation_and_no_mutation_is_left_over():
+    assert sorted(MUTATIONS) == sorted(f.fault for f in FAULTS)
+
+
+@pytest.mark.parametrize("fault", FAULTS, ids=lambda f: f.fault)
+def test_each_mutation_removes_its_rows_checks_and_nothing_else(fault):
+    """Each edit's text is found once in its file, inside the source of one of the row's checks, and every check of
+    the row is edited: the sweep (``uv run python tests/faults/mutations.py run``) then shows the row's tests fail
+    with exactly those checks gone. A check renamed, moved or rewritten fails here until its mutation follows it."""
+    got = edits(fault)
+    assert {e.check for e in got} == {fault.check, *fault.also}
+
+
+@pytest.mark.parametrize("bad,why", [
+    ({"check": "rplat.safety.system0.System0.command", "edit": ("        out += self._read_pose()[1]\n", "")},
+     "in 0 of its checks"),
+    ({"check": "rplat.safety.system0.System0.gate_problems", "edit": ("x" * 40, "")}, "in 0 of its checks"),
+    ({"check": "rplat.safety.system0.System0.gate_problems", "edit": ("out", "")}, "in 0 of its checks"),
+    ({"check": "rplat.safety.system0.System0.gate_problems", "edit": ("        out += self._read_pose()[1]\n",
+                                                                         "        out += self._read_pose()[1]\n")},
+     "changes nothing"),
+])
+def test_a_mutation_outside_its_check_is_refused(monkeypatch, bad, why):
+    import mutations
+    from fault_table import Fault
+
+    f = Fault("safety", "probe", bad["check"], ("tests/x.py::t",))
+    monkeypatch.setitem(mutations.MUTATIONS, "probe", (bad["edit"],))
+    with pytest.raises(ValueError, match=why):
+        mutations.edits(f)
+
+
+def test_a_row_whose_also_check_is_left_whole_is_refused(monkeypatch):
+    import mutations
+    from fault_table import Fault
+
+    f = Fault("safety", "probe", "rplat.safety.system0.System0.gate_problems", ("tests/x.py::t",),
+              also=("rplat.safety.system0.System0.start",))
+    monkeypatch.setitem(mutations.MUTATIONS, "probe", (("        if real and token is None:\n            out.append(",
+                                                         "        if False:\n            out.append("),))
+    with pytest.raises(ValueError, match="no edit removes rplat.safety.system0.System0.start"):
+        mutations.edits(f)

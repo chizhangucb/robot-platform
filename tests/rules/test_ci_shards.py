@@ -487,10 +487,10 @@ def test_the_nightly_workflow_runs_every_slow_test_and_checks_the_count():
     wf = yaml.safe_load((TESTS.parent / ".github" / "workflows" / "nightly.yml").read_text(encoding="utf-8"))
     on = wf[True]  # YAML reads the key `on` as true
     assert on["schedule"] and "workflow_dispatch" in on
-    paths = on["pull_request"]["paths"]
-    for guarded in ("src/rplat/station/**", "src/rplat/safety/**", "src/rplat/stop_signals.py", "tests/ci_shards.py",
-                    ".github/workflows/nightly.yml"):
-        assert guarded in paths, guarded
+    # every change to code, tests, recipes, dependencies or workflows (round 1 of C13: a narrower list let changes
+    # to the MCAP writer, the slow tests' own files and most of src merge without the slow tests)
+    assert on["pull_request"] == {"paths": ["src/**", "tests/**", "recipes/**", "pyproject.toml", "uv.lock",
+                                            ".python-version", ".github/workflows/**"]}
     matrix = wf["jobs"]["slow"]["strategy"]["matrix"]["include"]
     assert [(e["shard"], e["args"]) for e in matrix] == [
         ("timing-1", '-m "timing and slow" --shard 1/2'), ("timing-2", '-m "timing and slow" --shard 2/2'),
@@ -502,3 +502,127 @@ def test_the_nightly_workflow_runs_every_slow_test_and_checks_the_count():
     assert 'test "${{ needs.slow.result }}" = success' in run
     assert 'uv run pytest --collect-only -q -m slow | tail -n 1' in run
     assert run.rstrip().endswith(f"python3 tests/rules/shard_count.py results {len(matrix)}")
+
+
+@pytest.mark.parametrize("path", [
+    "src/rplat/adapters/mcap_io.py", "src/rplat/adapters/robot/so101.py", "src/rplat/data/revision.py",
+    "src/rplat/eval/compare.py", "src/rplat/store/sync.py", "src/rplat/twin/fidelity.py", "src/rplat/cli/twin.py",
+    "src/rplat/cli/round.py", "src/rplat/cli/accept.py", "src/rplat/api/routes/rescue.py", "src/rplat/assets/x.xml",
+    "src/rplat/schema/__init__.py", "src/rplat/slots/x.py", "src/rplat/platform.py", "src/rplat/config.py",
+    "recipes/distill.yaml", "pyproject.toml", "uv.lock", "tests/station/test_collect_review_round4.py",
+    "tests/station/test_collect_review_round5.py", "tests/station/test_collect_cli.py",
+    "tests/improve/test_c04_round.py", "tests/web/test_rescue_live.py", "tests/web/web_kit.py", "tests/conftest.py",
+    "tests/perf_retry.py", ".github/workflows/ci.yml",
+])
+def test_a_change_the_slow_tests_guard_runs_them_on_the_pr(path):
+    """Every path round 1 of C13 found missing from the nightly trigger now runs it."""
+    import fnmatch
+
+    import yaml
+
+    wf = yaml.safe_load((TESTS.parent / ".github" / "workflows" / "nightly.yml").read_text(encoding="utf-8"))
+    # GitHub's paths filter: `**` matches any depth, `*` none of `/`; fnmatch's `*` crosses `/`, which these
+    # patterns (all `dir/**` or a file name) do not depend on
+    assert any(fnmatch.fnmatch(path, p) for p in wf[True]["pull_request"]["paths"]), path
+
+
+# ---- the stop and Ctrl-C sweeps gate `ci` (C13 round 1) ----
+
+
+def test_every_sweep_is_a_slow_test_and_the_ci_sweeps_job_runs_exactly_them():
+    import sweep_scope
+
+    slow = set(_collect("-m", "slow"))
+    assert set(sweep_scope.SWEEPS) <= slow
+    jobs = _workflow()["jobs"]
+    sweeps = jobs["sweeps"]
+    assert [e["test"] for e in sweeps["strategy"]["matrix"]["include"]] == list(sweep_scope.SWEEPS)
+    assert sweeps["needs"] == ["sweep-scope"] and sweeps["if"] == "${{ needs.sweep-scope.outputs.run == 'true' }}"
+    assert sweeps["timeout-minutes"] == 25 and sweeps["strategy"]["fail-fast"] is False
+    run = next(s["run"] for s in sweeps["steps"] if s.get("name") == "Sweep")
+    assert run == 'uv run pytest -rs --junitxml=sweep.xml "${{ matrix.test }}"'
+
+
+def test_the_sweep_scope_job_diffs_against_the_base_with_no_third_party_action():
+    scope = _workflow()["jobs"]["sweep-scope"]
+    assert scope["outputs"] == {"run": "${{ steps.scope.outputs.run }}"}
+    uses = [s["uses"] for s in scope["steps"] if "uses" in s]
+    assert uses == ["actions/checkout@v4"] and scope["steps"][0]["with"]["fetch-depth"] == 0
+    run = scope["steps"][-1]["run"]
+    assert "python3 tests/sweep_scope.py" in run and "github.event.pull_request.base.sha" in run
+    assert run.rstrip().endswith('| tee -a "$GITHUB_OUTPUT"')
+
+
+def test_ci_needs_the_sweeps_and_fails_unless_they_passed_or_nothing_they_guard_changed():
+    ci = _workflow()["jobs"]["ci"]
+    assert {"sweep-scope", "sweeps"} <= set(ci["needs"])
+    run = next(s["run"] for s in ci["steps"] if s.get("name", "").startswith("The stop and Ctrl-C sweeps"))
+    assert 'test "${{ needs.sweep-scope.result }}" = success' in run
+    assert "true/success | false/skipped) ;;" in run and "exit 1" in run
+
+
+def _git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _repo_with(tmp_path, monkeypatch, *paths):
+    import sweep_scope
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "ci@example.invalid")
+    _git(repo, "config", "user.name", "ci")
+    (repo / "README.md").write_text("x\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    for p in paths:
+        f = repo / p
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("changed\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "change")
+    monkeypatch.setattr(sweep_scope, "ROOT", repo)
+    return base, _git(repo, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("path", ["src/rplat/station/loop.py", "src/rplat/safety/system0.py",
+                                  "src/rplat/stop_signals.py", "src/rplat/data/session.py",
+                                  "src/rplat/adapters/mcap_io.py", "pyproject.toml", "uv.lock",
+                                  "tests/station/test_collect_review_round4.py",
+                                  "tests/station/test_collect_review_round5.py", "tests/station/collect_kit.py",
+                                  "tests/conftest.py", "tests/sweep_scope.py", ".github/workflows/ci.yml"])
+def test_a_change_to_what_the_sweeps_guard_runs_them(tmp_path, monkeypatch, path):
+    import sweep_scope
+
+    base, head = _repo_with(tmp_path, monkeypatch, "docs/x.md", path)
+    run, why = sweep_scope.decide(base, head)
+    assert run is True and path in why
+
+
+@pytest.mark.parametrize("path", ["docs/status.md", "src/rplat/fleet/rollout.py", "src/rplat/data/sessions.py",
+                                  "src/rplat/stationery.py", "tests/station2/x.py", "tests/faults/fault_table.py"])
+def test_a_change_outside_what_the_sweeps_guard_skips_them(tmp_path, monkeypatch, path):
+    import sweep_scope
+
+    base, head = _repo_with(tmp_path, monkeypatch, path)
+    assert sweep_scope.decide(base, head) == (False, "none of 1 changed path(s) is watched: the sweeps are skipped")
+
+
+@pytest.mark.parametrize("base", ["", "0000000000000000000000000000000000000000", "deadbeef" * 5])
+def test_a_base_that_cannot_be_diffed_runs_the_sweeps(tmp_path, monkeypatch, base):
+    import sweep_scope
+
+    _, head = _repo_with(tmp_path, monkeypatch, "docs/x.md")
+    run, why = sweep_scope.decide(base, head)
+    assert run is True and why.endswith("running the sweeps")
+
+
+def test_the_scope_prints_one_github_output_line(tmp_path, monkeypatch, capsys):
+    import sweep_scope
+
+    base, head = _repo_with(tmp_path, monkeypatch, "docs/x.md")
+    assert sweep_scope.main([base, head]) == 0
+    assert capsys.readouterr().out == "run=false\n"
+    assert sweep_scope.main([base]) == 2

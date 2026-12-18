@@ -3,10 +3,11 @@ through the ``rplat`` commands (in process) on one fresh home:
 
 - ten stations across two sites from one template: ``rplat fleet template`` and ``rplat fleet create -n 10
   --sites 2``, each station checked against the template, then ``rplat fleet run`` over all ten with a seeded bad
-  station that the cross-station comparison flags;
+  station that the cross-station comparison flags, and one station seeded off its template that the check names;
 - a canary rollout: a good checkpoint reaches all ten stations on real regression checks (paired trials through
   System 0 on each station), then a checkpoint with a seeded regression at the canary is rolled back: only the
-  canary ever ran it, it is restored, and the other nine never changed;
+  canary ever ran it, it is restored, and the other nine never changed; and a regression past the canary is rolled
+  back by the rollout itself, which brings the canary back;
 - line signals: ``rplat line run`` on the fake PLC answers each cycle start with one episode of the rolled out
   checkpoint and raises done, every signal logged with its time;
 - exports: the recorded sessions are licensed and allowed to export through ``rplat data``, revised, exported with
@@ -91,7 +92,7 @@ def station(p, name):
 
 def test_ten_stations_across_two_sites_from_one_template_and_a_seeded_bad_station_stands_out(tmp_path):
     from rplat.platform import Platform
-    from rplat.schema import Site, Station, Template, new_id
+    from rplat.schema import Site, Station, StationSnapshot, Template, new_id
 
     made = make_fleet()
     assert len(made["stations"]) == N and len(made["sites"]) == SITES
@@ -123,6 +124,20 @@ def test_ten_stations_across_two_sites_from_one_template_and_a_seeded_bad_statio
     other = new_id("ws")
     assert "no trial plan" in rplat("fleet", "compare", d["plan_id"], "--workspace", other, code=1).text
     rplat("fleet", "show", "-t", "t", "--workspace", other, code=2)
+
+    # one station seeded off its template (re-enrolled at another control rate): the check against the template
+    # names it and what differs, and only it
+    st = station(p, "t-04")
+    snap = p.meta.get(StationSnapshot, st.current_snapshot_id)
+    off = p.meta.put(StationSnapshot(workspace_id=WS, station_id=st.id, version=snap.version + 1,
+                                     devices=snap.devices, calibrations=snap.calibrations,
+                                     safety_profile=dict(snap.safety_profile), control_hz=snap.control_hz / 2))
+    p.meta.update(Station, st.id, current_snapshot_id=off.id)
+    rows = {r["station"]: r for r in rplat("fleet", "show", "-t", "t", "--json", code=1).json()["stations"]}
+    assert not rows["t-04"]["matches"] and rows["t-04"]["snapshot_id"] == off.id
+    assert rows["t-04"]["differences"] == [f"control rate {snap.control_hz / 2:g} Hz, the template's is "
+                                           f"{snap.control_hz:g} Hz"]
+    assert all(r["matches"] and r["differences"] == [] for n, r in rows.items() if n != "t-04")
 
 
 # ---------------------------------------------------------------- the trained home the next tests share
@@ -243,6 +258,56 @@ def test_a_good_checkpoint_reaches_all_ten_then_a_seeded_regression_at_the_canar
     # a regressed checkpoint is refused there from now on
     again = rplat("rollout", "start", cks["worse"], "-t", "t", code=2)
     assert "has a recorded regression there" in again.text
+
+
+def test_a_regression_past_the_canary_rolls_back_every_station_the_rollout_switched(stage, monkeypatch):
+    """The canary passes and stage 2 regresses at its first station. That station's own check (A11) restores it; the
+    canary, which passed and runs the new checkpoint, is brought back by the rollout's own rollback, never by a
+    check. So this fails if the rollout's rollback is gone, where a regression at the canary alone would not."""
+    from rollout_kit import seeded
+
+    from rplat.improve import promote as pm
+    from rplat.improve.promote import history, restore_intents
+    from rplat.schema import Event, Rollout
+
+    p, f = stage
+    cks, names = f["checkpoints"], f["stations"]
+    (p.home / "improve.yaml").write_text("regression: {metric: success_rate, max_drop: 0.1, pairs: 1, "
+                                         "episode_s: 1.0}\n")
+    ids = {n: station(p, n).id for n in names}
+    before = {n: [x.id for x in history(p.meta, WS, ids[n]).rows] for n in names}
+    assert {history(p.meta, WS, ids[n]).runnable(n)[0] for n in names} == {cks["good"]}
+    calls: list[str] = []
+    monkeypatch.setattr(pm, "run_plan", lambda platform, plan, **kw: seeded(regress={ids[names[1]]}, calls=calls)(
+        platform, plan))
+
+    bad = rplat("rollout", "start", cks["worse"], "-t", "t", "--json", code=3).json()
+    assert bad["status"] == "rolled_back" and bad["not_restored"] == [], bad
+    canary, second = bad["stages"][0][0], bad["stages"][1][0]
+    # the canary passed its check, then the rollback took the checkpoint off it ("off": a row after the promotion)
+    assert canary["station"] == names[0] and canary["state"] == "off"
+    assert p.meta.get(Event, canary["check_event_id"]).data["regressed"] is False
+    assert second["station"] == names[1] and second["state"] == "regressed"
+    assert calls[:2] == [ids[names[0]], ids[names[1]]]  # the canary was checked first and passed
+    assert all(s["state"] not in ("passed", "regressed") for st in bad["stages"][2:] for s in st)
+
+    # every station runs what it ran before; the nine past stage 2 never changed
+    assert {n: history(p.meta, WS, ids[n]).runnable(n)[0] for n in names} == {n: cks["good"] for n in names}
+    switched = {names[0], names[1]} | {s["station"] for s in bad["stages"][1] if s["state"] not in ("planned",
+                                                                                                     "waiting")}
+    assert all([x.id for x in history(p.meta, WS, ids[n]).rows] == before[n] for n in names if n not in switched)
+
+    # the canary's way back is the rollout's own restore (a restore_to tied to this rollout), not a check's
+    h = history(p.meta, WS, ids[names[0]])
+    assert [(x.action, x.checkpoint_id) for x in h.rows[-2:]] == [("promote", cks["worse"]), ("rollback", cks["good"])]
+    intents = restore_intents(p.meta, WS, h.rows[-1])
+    assert [i.data["context"]["rollout_id"] for i in intents] == [bad["rollout_id"]]
+    # the regressed station's way back is its own check's restore, named by the rollout as already done
+    h2 = history(p.meta, WS, ids[names[1]])
+    assert [(x.action, x.checkpoint_id) for x in h2.rows[-2:]] == [("promote", cks["worse"]),
+                                                                   ("rollback", cks["good"])]
+    assert restore_intents(p.meta, WS, h2.rows[-1]) == []
+    assert p.meta.get(Rollout, bad["rollout_id"]).status == "rolled_back"
 
 
 # ---------------------------------------------------------------- line signals through the fake PLC
@@ -379,7 +444,8 @@ SPOILS = [
 
 def test_every_feature_row_names_collected_tests_or_says_not_proven():
     """docs/status.md has a row for every plan section, and every test id it names is collected (a renamed or
-    deleted test fails here); a row with no test says not proven."""
+    deleted test fails here); a row with no test says not proven; and a test is tagged ``(nightly)`` right after it
+    exactly when it is marked ``slow`` (CI runs it nightly, not per pull request)."""
     import subprocess
 
     root = HERE.parents[1]
@@ -389,16 +455,26 @@ def test_every_feature_row_names_collected_tests_or_says_not_proven():
     table = text.split("## Features", 1)[1].split("\n## ", 1)[0]
     rows = {m.group(1): m.group(0) for m in re.finditer(r"^\| ([FABC][0-9]{2}) \|.*$", table, flags=re.M)}
     assert sorted(rows) == sorted(sections), set(rows) ^ set(sections)
-    ids = []
+    ids, tagged = [], set()
     for pr, row in rows.items():
         cells = [c.strip() for c in row.strip("|").split("|")]
         assert len(cells) == 4 and cells[3], row
         found = re.findall(r"`(tests/[^`]+::[^`]+)`", cells[2])
         assert found or cells[2].startswith("not proven"), row
         ids += found
-    r = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *ids],
-                       cwd=root, capture_output=True, text=True, timeout=600)
-    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
-    got = {line.strip() for line in r.stdout.splitlines() if "::" in line}
-    missing = [t for t in ids if t not in got and not any(g.startswith(t + "[") for g in got)]
-    assert not missing, missing
+        tagged |= set(re.findall(r"`(tests/[^`]+::[^`]+)` \(nightly\)", cells[2]))
+        assert cells[2].count("(nightly)") == len(re.findall(r"` \(nightly\)", cells[2])), \
+            f"{pr}: (nightly) must follow the test it tags: {row}"
+
+    def collect(*args):
+        r = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *args,
+                            *ids], cwd=root, capture_output=True, text=True, timeout=600)
+        assert r.returncode in (0, 5), r.stdout[-3000:] + r.stderr[-3000:]  # 5: -m slow selected none
+        got = {line.strip() for line in r.stdout.splitlines() if "::" in line}
+        return {t for t in ids if t in got or any(g.startswith(t + "[") for g in got)}
+
+    missing = set(ids) - collect()
+    assert not missing, sorted(missing)
+    slow = collect("-m", "slow")
+    assert tagged == slow, f"tagged (nightly) but not slow: {sorted(tagged - slow)}; " \
+                           f"slow but not tagged: {sorted(slow - tagged)}"

@@ -2,29 +2,28 @@ name: Nightly
 
 # The tests marked `slow` (the list `SLOW` in tests/ci_shards.py: the v0 and v1 stage tests, the C04 rounds and the
 # exhaustive stop and Ctrl-C sweeps of the station), which the per-PR suite (ci.yml) leaves out so it stays under the
-# plan's 10 min (C13). They run every night on main, by hand (workflow_dispatch), and on any pull request that touches
-# the code they guard or this split, so a change to the station, System 0, rescue, improvement rounds or the demo is
-# never merged on the fast suite alone. Each group is split in two by tests/ci_shards.py, as ci.yml splits its own.
+# plan's 10 min (C13). They run every night on main, by hand (workflow_dispatch), and on any pull request that changes
+# code, tests, recipes, dependencies or workflows, so no change they guard is merged on the fast suite alone. The stop
+# and Ctrl-C sweeps among them also gate the required `ci` check (ci.yml, tests/sweep_scope.py). Each group is split
+# in two by tests/ci_shards.py, as ci.yml splits its own.
 # Locally: `uv run pytest -m slow` runs them alone; a plain `uv run pytest` runs everything.
 
 on:
   schedule:
     - cron: "17 9 * * *"
   workflow_dispatch:
+  # Any change to code, tests, recipes, dependencies or workflows runs them: a slow test guards more than its own
+  # folder (the Ctrl-C sweep watches the MCAP writer, the stage tests run nearly every module), so a narrower list
+  # let changes they guard merge without them. Only a docs-only change skips them.
   pull_request:
     paths:
-      - "src/rplat/station/**"
-      - "src/rplat/safety/**"
-      - "src/rplat/stop_signals.py"
-      - "src/rplat/data/session.py"
-      - "src/rplat/rescue/**"
-      - "src/rplat/improve/**"
-      - "src/rplat/adapters/trainer/**"
-      - "src/rplat/cli/demo.py"
-      - "src/rplat/cli/collect.py"
-      - "tests/e2e/**"
-      - "tests/ci_shards.py"
-      - ".github/workflows/nightly.yml"
+      - "src/**"
+      - "tests/**"
+      - "recipes/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".python-version"
+      - ".github/workflows/**"
 
 concurrency:
   group: nightly-${{ github.event.pull_request.number || github.ref }}
