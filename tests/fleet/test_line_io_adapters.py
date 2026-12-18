@@ -100,6 +100,20 @@ def test_test_servers_bind_inside_the_given_range(monkeypatch):
 # ---------------------------------------------------------------- the real adapter's code on the wire
 
 
+@pytest.fixture(autouse=True)
+def _nothing_left_armed():
+    """``s0_with`` starts System 0 and a test ends with it armed: stop it, since one left armed makes every later
+    ``run_if_none_armed`` in this process (an episode's heap thaw, an agent motion's dry run) refuse."""
+    from rplat.safety import system0
+
+    before = set(system0._ALL.copy())
+    yield
+    for k, ref in system0._ALL.copy().items():
+        s = ref()
+        if k not in before and s is not None and s.armed:
+            s.stop()
+
+
 def s0_with(line):
     """System 0 on a fake arm with this line attached, started: the one way to write a line output."""
     robot = slots.create("robot", "fake")

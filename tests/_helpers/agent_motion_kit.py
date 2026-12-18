@@ -189,11 +189,19 @@ def snapshot_without_calibration(platform):
 
 @pytest.fixture(autouse=True)
 def clean_stations():
-    """No station latch or ledger carried in from another test, and none left behind."""
+    """No station latch or ledger carried in from another test, and none left behind; no System 0 this test armed
+    left armed."""
     from rplat import stop_signals
     from rplat.safety import reset_stations
 
+    from rplat.safety import system0
+
+    before = set(system0._ALL.copy())
     reset_stations()
     yield
+    for k, ref in system0._ALL.copy().items():  # nothing this test armed is left armed (run_if_none_armed)
+        s = ref()
+        if k not in before and s is not None and s.armed:
+            s.stop()
     reset_stations()
     stop_signals.errors.clear()
