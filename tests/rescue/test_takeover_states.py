@@ -460,7 +460,9 @@ def _let_go_as(r, act):
 
 def test_a_stop_before_a_let_go_reading_is_recorded_stopped_with_the_torque_it_had(tmp_path, monkeypatch):
     """The stop lands while the let-go reading is out: the handback's torque on is refused at System 0's gate
-    (``StopLatched``, nothing written), so the take ends in ``_fault``, stopped, and the leader is as it was."""
+    (``StopLatched``, nothing written), so the take ends in ``_fault``, stopped, and the record names the torque the
+    leader really has. Whether torque should come back on here is CHI-1279 box 1, open for Chi: this test pins only
+    that the record is true."""
     r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
     seen = watch_torque(r, monkeypatch)
     picked = []
@@ -479,21 +481,24 @@ def test_a_stop_before_a_let_go_reading_is_recorded_stopped_with_the_torque_it_h
         r.run()
     assert [type(e) for e in picked] == [StopLatched]  # the tick itself raised the stop
     assert seen["writes"] == [True, False, True]  # the handback's torque on, refused; no fourth write at the fault
-    assert seen["at"][-1] == ("stopped", "off", False)  # the record says what the leader is, not unknown
-    assert r.machine._torque is False and r.device.torque is False
+    to, logged, real = seen["at"][-1]
+    assert to == "stopped" and logged == word(real)  # the record says what the leader is, not unknown
+    assert r.machine._torque is real
 
 
 def test_a_torque_write_refused_because_motion_stopped_keeps_the_torque_it_had(tmp_path, monkeypatch):
     """Motion stopped (no latch) while the let-go reading is out: the handback's torque on is refused at System 0's
-    gate (``NotStarted``, nothing written). The record says the leader is off, as it is, not unknown."""
+    gate (``NotStarted``, nothing written). The record names the torque the leader really has, not unknown
+    (whether it should come back on is CHI-1279 box 1, open for Chi)."""
     r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
     seen = watch_torque(r, monkeypatch)
     _let_go_as(r, r.s0.stop)
     with pytest.raises(NotStarted):
         r.run()
-    assert seen["writes"][:3] == [True, False, True]
-    assert seen["at"][-1] == ("faulted", "off", False)
-    assert r.machine._torque is False and r.device.torque is False and r.s0.latched
+    assert seen["writes"] == [True, False, True]  # refused at the gate; no second try at the fault (not started)
+    to, logged, real = seen["at"][-1]
+    assert to == "faulted" and logged == word(real)  # the record says what the leader is, not unknown
+    assert r.machine._torque is real and r.s0.latched
 
 
 def _fault_after_release_with_torque_raising(r, error):
@@ -583,6 +588,29 @@ def test_a_torque_write_that_fails_records_the_torque_unknown(tmp_path, monkeypa
     fault = [e["data"] for e in events(r.read(), "takeover_transition") if e["data"]["to"] == "faulted"]
     assert [f["leader_torque"] for f in fault] == ["unknown"]
     assert r.machine._torque is None
+
+
+def test_a_torque_write_that_fails_at_the_takeover_start_faults_before_sync_and_ends_the_take(tmp_path):
+    """Torque goes on before the sync record, so a write that fails there faults from the state the take was asked
+    in: the machine never got to sync. The take still ends in the file."""
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
+    real = getattr(r.device, TORQUE)
+    calls = []
+
+    def torque(on):
+        calls.append(on)
+        if len(calls) == 1:
+            raise OSError("leader bus gone")
+        return real(on)
+
+    setattr(r.device, TORQUE, torque)
+    with pytest.raises(OSError):
+        r.run()
+    assert calls == [True] and r.s0.latched
+    rd = r.read()
+    moves = [(d["from"], d["to"], d["leader_torque"]) for d in (e["data"] for e in events(rd, "takeover_transition"))]
+    assert moves == [("autonomous", "faulted", "unknown")]
+    assert len(events(rd, "takeover_start")) == len(events(rd, "takeover_end")) == 1 and not r.machine.unended
 
 
 def test_an_episode_that_ends_while_the_person_drives_records_the_torque_it_left(tmp_path, monkeypatch):

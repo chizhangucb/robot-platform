@@ -430,9 +430,11 @@ class Takeover:
         self._take = self._takes
         self.unended.add(self._take)  # before its start is written: a failed write still leaves it listed
         self._emit("takeover_start", {"arm": self.arm}, t)
+        writes = self.settings.leader_drive and self._torque is not True
         self._hold_leader(t, check_bound=False)  # before the sync record, so it names the torque written
         self._go(SYNC, t, "takeover asked", leader_drive=self.settings.leader_drive)
-        self._after_io(t)  # the torque write, against sync's bound
+        if writes:
+            self._after_io(t)  # the torque write, against sync's bound
 
     def _hold_leader(self, t: int, *, check_bound: bool = True) -> None:
         """Leader drive on and its torque not known on: torque on, through System 0 (the leader holds where it is).
@@ -662,11 +664,11 @@ class Takeover:
     def _hold_leader_at_fault(self, e: BaseException, t: int) -> None:
         """Released (torque off or unknown) and the take ends on ``e``: nothing reads the leader from here, and the
         person may let it go, so torque goes on before the hold, while System 0 still takes a leader write. Not for
-        a stop (``StopLatched``) or an interrupt: those hold at once, and a latched System 0 refuses the write anyway.
-        A torque write that fails here, or an interrupt that lands in it, holds the station itself (System 0, whose
+        a stop (``StopLatched``) or an interrupt: those hold at once, and a latched System 0 refuses the write anyway;
+        nor when System 0 is latched or not started, since it refuses the write at its gate. A torque write that fails here, or an interrupt that lands in it, holds the station itself (System 0, whose
         latch then names the torque write) and is recorded as unknown; ``e`` is still what is raised."""
         if (not self.settings.leader_drive or self._torque is True or not isinstance(e, Exception)
-                or isinstance(e, StopLatched) or self._s0.latched):
+                or isinstance(e, StopLatched) or self._s0.latched or not self._s0.armed):
             return
         try:
             self._hold_leader(t, check_bound=False)
