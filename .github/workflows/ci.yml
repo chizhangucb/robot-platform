@@ -16,8 +16,9 @@ permissions:
 
 # Lint runs once. Tests run as a matrix of shards (see tests/ci_shards.py). Tests marked `slow` (the list `SLOW` in
 # tests/ci_shards.py: the stage tests, the C04 rounds and a few exhaustive stop and Ctrl-C sweeps) are not run here,
-# so a PR's suite stays under the plan's 10 min (C13); .github/workflows/nightly.yml runs them every night, and on a
-# PR that changes code or tests. The stop and Ctrl-C sweeps among them also gate `ci` here (the sweeps job below).
+# so a PR's suite stays under the plan's 10 min (C13); .github/workflows/nightly.yml runs them every night on main, by
+# hand, and on any PR that changes code, tests, recipes, dependencies or workflows (only a docs-only change skips
+# them). The stop and Ctrl-C sweeps among them also gate `ci` here (the sweeps job below).
 # - timing-1 to timing-5: every test marked `timing` and not `slow` (tests/station plus any module that reads a
 #   clock for a figure), split by test and by how long each takes, run serially, so no other test shares their
 #   runner's CPU.
@@ -226,11 +227,12 @@ jobs:
 
   # The station's stop and Ctrl-C sweeps (tests/sweep_scope.py SWEEPS) are slow, so the shards above leave them out.
   # They gate `ci` on any change to what they watch or guard (tests/sweep_scope.py WATCHED: the station, System 0, the
-  # stop signals, the session writer, the MCAP writer, the dependencies, the sweeps and their helpers): sweep-scope
-  # reads the changed paths with `git diff --name-only` against the base, and sweeps runs them, one runner each, in
-  # parallel with the shards. About 7 min each (the longest about 6.6 min of test), so a run that triggers them adds
-  # no wall time past the slowest shard plus about a minute, and three runners. A change outside WATCHED skips them;
-  # a base that cannot be diffed runs them.
+  # stop signals, the session writer and its message codecs, the MCAP writer, the indexer, the dependencies, the
+  # sweeps and their helpers): sweep-scope reads the changed paths with `git diff --name-only --no-renames -z` against
+  # the base (a rename counts as both its paths), and sweeps runs them, one runner each, in parallel with the shards.
+  # About 7 min each (the longest about 6.6 min of test), so a run that triggers them adds no wall time past the
+  # slowest shard plus about a minute, and three runners. A change outside WATCHED skips them; a base that cannot be
+  # diffed runs them.
   sweep-scope:
     name: sweep scope
     runs-on: ubuntu-latest

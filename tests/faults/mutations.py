@@ -3,8 +3,10 @@
 ``fault_table.py`` names, for every seeded fault, the check meant to catch it. A test that still passes with that
 check gone proves nothing about it: another check caught the fault, or none did. Here every row has a mutation, the
 smallest edit that removes its check (and its ``also`` checks, when the fault is caught twice over): each edit's text
-is found once in its file, inside the source of one of the row's checks. ``test_v2_fault_pass.py`` holds that for
-every row on every pull request (cheap: no test runs). The sweep itself runs the row's tests against the mutated code:
+is found once in its file, inside the source of one of the row's checks, and changes that check's code, not only a
+comment, whitespace, a docstring or dead code (``changes_code``); the mutant compiles. ``test_v2_fault_pass.py``
+holds that for every row on every pull request (cheap: no test runs). The sweep itself runs the row's tests against
+the mutated code:
 
     uv run python tests/faults/mutations.py run [fault ...]
 
@@ -14,6 +16,7 @@ output): nightly runs them. The file is put back after each row, Ctrl-C included
 """
 from __future__ import annotations
 
+import ast
 import inspect
 import json
 import os
@@ -32,7 +35,8 @@ from fault_table import FAULTS, ROOT, Fault  # noqa: E402
 
 GATE_RETURN = 'return _named("{0}", findings)'
 
-#: fault -> edits ``(old, new)``. Each ``old`` occurs once in its file, inside the source of one of the row's checks.
+#: fault -> edits ``(old, new)``. Each ``old`` occurs once in its file, inside the source of one of the row's checks,
+#: and each ``new`` changes that check's code.
 MUTATIONS: dict[str, tuple[tuple[str, str], ...]] = {
     # A02 gate
     "camera registered, never delivers": ((GATE_RETURN.format("stream_rate"), 'return _named("stream_rate", [])'),),
@@ -306,7 +310,92 @@ def edits(f: Fault) -> list[Edit]:
             compile(text, str(path), "exec")
         except SyntaxError as err:
             raise ValueError(f"{f.fault}: the mutated {path.name} does not compile: {err}") from None
+    for e in out:  # an edit that changes no code (a comment, whitespace, a docstring, dead code) removes nothing
+        if not changes_code(e):
+            raise ValueError(f"{f.fault}: edit {e.old[:60]!r} changes no code in {e.check} (its syntax tree is the "
+                             "same once comments, whitespace, docstrings and dead code are set aside)")
     return out
+
+
+class _NoDeadCode(ast.NodeTransformer):
+    """Sets aside what cannot run or does nothing, in every statement list: a bare constant (a docstring included),
+    ``pass``, the body of an ``if`` on a false constant (its ``else`` stays), and whatever follows a ``return``,
+    ``raise``, ``continue`` or ``break``. Cheap and partial: dead code that needs data flow to see (an assignment
+    nothing reads, a branch no input reaches) is not found."""
+
+    def generic_visit(self, node: ast.AST) -> ast.AST:
+        super().generic_visit(node)
+        for name in ("body", "orelse", "finalbody"):
+            stmts = getattr(node, name, None)
+            if isinstance(stmts, list) and stmts and isinstance(stmts[0], ast.stmt):
+                setattr(node, name, _live(stmts))
+        return node
+
+
+def _live(stmts: list[ast.stmt]) -> list[ast.stmt]:
+    out: list[ast.stmt] = []
+    for s in stmts:
+        if isinstance(s, ast.Pass) or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)):
+            continue
+        if isinstance(s, ast.If) and isinstance(s.test, ast.Constant) and not s.test.value:
+            out += s.orelse
+            continue
+        out.append(s)
+        if isinstance(s, (ast.Return, ast.Raise, ast.Continue, ast.Break)):
+            break
+    return out or [ast.Pass()]
+
+
+def _defs(tree: ast.AST) -> dict[str, list[ast.AST]]:
+    """Every function and class in ``tree`` by its ``__qualname__``, in source order."""
+    out: dict[str, list[ast.AST]] = {}
+
+    def walk(node: ast.AST, prefix: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                q = prefix + child.name
+                out.setdefault(q, []).append(child)
+                walk(child, q + ("." if isinstance(child, ast.ClassDef) else ".<locals>."))
+            else:
+                walk(child, prefix)
+
+    walk(tree, "")
+    return out
+
+
+def _check_tree(text: str, qualname: str | None, nth: int) -> str | None:
+    """The check's syntax tree in ``text`` with dead code set aside, dumped (no line numbers); None if not found."""
+    tree = ast.parse(text)
+    if qualname is None:
+        node: ast.AST = tree
+    else:
+        found = _defs(tree).get(qualname, [])
+        if nth >= len(found):
+            return None
+        node = found[nth]
+    return ast.dump(_NoDeadCode().visit(node))
+
+
+def changes_code(e: Edit) -> bool:
+    """Whether ``e`` alone changes the code of its check: the check's syntax tree, with comments, whitespace,
+    docstrings and dead code (``_NoDeadCode``) set aside, differs from the original's. Fails closed: a check that
+    cannot be found in the original or the mutant counts as unchanged."""
+    obj = inspect.unwrap(resolve(e.check))
+    text = e.path.read_text(encoding="utf-8")
+    if inspect.ismodule(obj):
+        qualname, nth = None, 0
+    else:
+        qualname = getattr(obj, "__qualname__", None)
+        start = span(e.check)[1]
+        found = _defs(ast.parse(text)).get(qualname or "", [])
+        at = [i for i, n in enumerate(found)
+              if min([n.lineno, *(d.lineno for d in getattr(n, "decorator_list", []))]) == start]
+        if not qualname or len(at) != 1:
+            return False
+        nth = at[0]
+    before = _check_tree(text, qualname, nth)
+    after = _check_tree(text.replace(e.old, e.new, 1), qualname, nth)
+    return before is not None and after is not None and before != after
 
 
 def _slow(ids: list[str]) -> set[str]:

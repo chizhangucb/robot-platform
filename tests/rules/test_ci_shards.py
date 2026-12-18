@@ -610,6 +610,89 @@ def test_a_change_outside_what_the_sweeps_guard_skips_them(tmp_path, monkeypatch
     assert sweep_scope.decide(base, head) == (False, "none of 1 changed path(s) is watched: the sweeps are skipped")
 
 
+def _repo_moving(tmp_path, monkeypatch, src, dst, *, copy=False, config=()):
+    """A repo whose base holds ``src`` (60 lines) and whose head renames it to ``dst`` (or, with ``copy``, adds
+    ``dst`` as a copy of it), with one line changed so the move is not exact. ``config`` is set on the repo first
+    (``diff.renames=copies`` turns on copy detection for a plain ``git diff``)."""
+    import sweep_scope
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "ci@example.invalid")
+    _git(repo, "config", "user.name", "ci")
+    for kv in config:
+        _git(repo, "config", *kv.split("=", 1))
+    body = "".join(f"line {i}\n" for i in range(60))
+    (repo / src).parent.mkdir(parents=True, exist_ok=True)
+    (repo / src).write_text(body)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / dst).parent.mkdir(parents=True, exist_ok=True)
+    (repo / dst).write_text(body + "one more\n")
+    if not copy:
+        (repo / src).unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "move")
+    monkeypatch.setattr(sweep_scope, "ROOT", repo)
+    return base, _git(repo, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("config", [(), ("diff.renames=true",), ("diff.renames=copies",)])
+@pytest.mark.parametrize("src,dst", [
+    ("src/rplat/station/loop.py", "docs/loop.py"),  # out of what they guard (round 2: run=false before)
+    ("docs/loop.py", "src/rplat/station/loop2.py"),  # into it
+    ("src/rplat/data/index.py", "src/rplat/data/index_old.py"),  # out, by a file name only
+])
+def test_a_rename_counts_both_its_paths(tmp_path, monkeypatch, src, dst, config):
+    import sweep_scope
+
+    base, head = _repo_moving(tmp_path, monkeypatch, src, dst, config=config)
+    assert _git(tmp_path / "repo", "diff", "--name-status", "-M", f"{base}...{head}").startswith("R")  # a rename
+    assert sorted(sweep_scope.changed(base, head)) == sorted([src, dst])
+    assert sweep_scope.decide(base, head)[0] is True
+
+
+@pytest.mark.parametrize("config", [(), ("diff.renames=copies",)])
+def test_a_copy_into_what_the_sweeps_guard_runs_them_and_a_copy_out_of_it_does_not(tmp_path, monkeypatch, config):
+    """A copy leaves its source as it was: only the new path changed, so it runs them only when that path is
+    watched."""
+    import sweep_scope
+
+    base, head = _repo_moving(tmp_path / "in", monkeypatch, "docs/loop.py", "src/rplat/station/loop2.py",
+                              copy=True, config=config)
+    assert sweep_scope.decide(base, head)[0] is True
+    base, head = _repo_moving(tmp_path / "out", monkeypatch, "src/rplat/station/loop.py", "docs/loop.py",
+                              copy=True, config=config)
+    assert sweep_scope.changed(base, head) == ["docs/loop.py"]
+    assert sweep_scope.decide(base, head)[0] is False
+
+
+def test_a_watched_path_git_would_quote_is_seen(tmp_path, monkeypatch):
+    """``git diff --name-only`` quotes a path with a non-ASCII byte (core.quotePath), which no watched prefix
+    matches; the scope reads raw paths (``-z``)."""
+    import sweep_scope
+
+    base, head = _repo_with(tmp_path, monkeypatch, "src/rplat/station/été.py")
+    assert sweep_scope.changed(base, head) == ["src/rplat/station/été.py"]
+    assert sweep_scope.decide(base, head)[0] is True
+
+
+@pytest.mark.parametrize("path", ["src/rplat/data/index.py", "src/rplat/data/msgs.py", "src/rplat/data/cdr.py",
+                                  "src/rplat/adapters/teleop/_path.py", "tests/perf_retry.py", ".python-version"])
+def test_what_round_2_added_to_the_watch_runs_the_sweeps(tmp_path, monkeypatch, path):
+    """The indexer decides what the Ctrl-C sweep checks (``Index.rows`` after ``index_pending``); msgs and cdr
+    encode every record the session writer appends and decode what the sweep reads back; ``_path`` is the sim
+    leader's own trajectory; ``perf_retry`` holds the conftest hooks that may rerun a failed test and rewrite its
+    outcome; ``.python-version`` is what they run on."""
+    import sweep_scope
+
+    base, head = _repo_with(tmp_path, monkeypatch, path)
+    run, why = sweep_scope.decide(base, head)
+    assert run is True and path in why
+
+
 @pytest.mark.parametrize("base", ["", "0000000000000000000000000000000000000000", "deadbeef" * 5])
 def test_a_base_that_cannot_be_diffed_runs_the_sweeps(tmp_path, monkeypatch, base):
     import sweep_scope

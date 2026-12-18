@@ -37,12 +37,21 @@ WATCHED = (
     "src/rplat/stop_signals.py",
     "src/rplat/data/session.py",
     "src/rplat/adapters/mcap_io.py",
-    # the sim arm and leader they drive
+    # the indexer: the Ctrl-C sweep checks what ``Index.rows("session")`` lists after ``index_pending``, so the indexer
+    # decides what it checks (round 2)
+    "src/rplat/data/index.py",
+    # the message codecs: they encode every record the session writer appends and decode what the sweeps read back
+    # to find missing data (round 2)
+    "src/rplat/data/msgs.py",
+    "src/rplat/data/cdr.py",
+    # the sim arm and leader they drive (the leader's trajectory is in _path)
     "src/rplat/adapters/robot/sim6.py",
     "src/rplat/adapters/teleop/sim_leader.py",
+    "src/rplat/adapters/teleop/_path.py",
     # what they run on
     "pyproject.toml",
     "uv.lock",
+    ".python-version",
     # the sweeps, their helpers and fixtures
     "tests/station/test_collect_review_round4.py",
     "tests/station/test_collect_review_round5.py",
@@ -52,6 +61,7 @@ WATCHED = (
     "tests/_helpers/station_world.py",
     "tests/conftest.py",
     "tests/ci_shards.py",
+    "tests/perf_retry.py",  # tests/conftest.py's hooks: a retry may rerun a failed test and rewrite its outcome
     "tests/timing_calibration.py",
     # this gate
     "tests/sweep_scope.py",
@@ -64,17 +74,26 @@ def watched(path: str) -> bool:
 
 
 def changed(base: str, head: str) -> list[str] | str:
-    """The paths changed from the merge base of ``base`` and ``head`` to ``head``, or why they cannot be known."""
+    """The paths changed from the merge base of ``base`` and ``head`` to ``head``, or why they cannot be known.
+
+    A rename counts as both its paths (``--no-renames``: a deletion and an addition, whatever ``diff.renames`` says):
+    with rename detection git lists only the new path, so a watched file moved out of the watch was missed (round 2).
+    A copy leaves its source as it was, so only the new path is listed. Paths are read raw (``-z``): git quotes a
+    path with a non-ASCII byte (``core.quotePath``), which no watched prefix would match."""
     if not base.strip("0") or not head.strip("0"):
         return f"no base to compare against ({base or 'empty'}..{head or 'empty'})"
     try:
-        r = subprocess.run(["git", "diff", "--name-only", f"{base}...{head}"], cwd=ROOT, capture_output=True,
-                           text=True, timeout=120)
+        r = subprocess.run(["git", "diff", "--name-only", "--no-renames", "-z", f"{base}...{head}"], cwd=ROOT,
+                           capture_output=True, timeout=120)
     except (OSError, subprocess.SubprocessError) as e:
         return f"git diff failed: {e}"
     if r.returncode != 0:
-        return f"git diff {base}...{head} failed: {r.stderr.strip()[-500:]}"
-    return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+        return f"git diff {base}...{head} failed: {r.stderr.decode(errors='replace').strip()[-500:]}"
+    try:
+        out = r.stdout.decode()
+    except UnicodeDecodeError as e:
+        return f"git diff {base}...{head} listed a path that is not UTF-8: {e}"
+    return [p for p in out.split("\0") if p]
 
 
 def decide(base: str, head: str) -> tuple[bool, str]:

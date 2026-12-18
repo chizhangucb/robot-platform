@@ -83,8 +83,9 @@ def test_every_fault_has_a_mutation_and_no_mutation_is_left_over():
 
 @pytest.mark.parametrize("fault", FAULTS, ids=lambda f: f.fault)
 def test_each_mutation_removes_its_rows_checks_and_nothing_else(fault):
-    """Each edit's text is found once in its file, inside the source of one of the row's checks, and every check of
-    the row is edited: the sweep (``uv run python tests/faults/mutations.py run``) then shows the row's tests fail
+    """Each edit's text is found once in its file, inside the source of one of the row's checks, and changes that
+    check's code (round 2: not only a comment, whitespace, a docstring or dead code), and every check of the row is
+    edited: the sweep (``uv run python tests/faults/mutations.py run``) then shows the row's tests fail
     with exactly those checks gone. A check renamed, moved or rewritten fails here until its mutation follows it."""
     got = edits(fault)
     assert {e.check for e in got} == {fault.check, *fault.also}
@@ -131,3 +132,52 @@ def test_a_mutation_that_does_not_compile_is_refused(monkeypatch):
                                                          "        if real and token is None\n            out.append("),))
     with pytest.raises(ValueError, match="does not compile"):
         mutations.edits(f)
+
+
+JOINT_CLIP = "            a = np.minimum(np.maximum(a, lo), hi)  # final clip"
+
+
+@pytest.mark.parametrize("edit", [
+    (JOINT_CLIP, JOINT_CLIP + "ping"),  # comment only (round 2's repro: `# final clip` to `# final clipping`)
+    (JOINT_CLIP, "            a = np.minimum( np.maximum(a,lo),  hi)  # final clip"),  # whitespace only
+], ids=["comment", "whitespace"])
+def test_a_mutation_that_changes_no_code_is_refused(monkeypatch, edit):
+    """Every edit must change its check's code: an edit that leaves the check's syntax tree as it was is refused,
+    even when another edit of the row changes it."""
+    import mutations
+
+    f = next(x for x in FAULTS if x.fault == "command outside joint limits")
+    first, second = mutations.MUTATIONS[f.fault]
+    assert second[0] == JOINT_CLIP
+    monkeypatch.setitem(mutations.MUTATIONS, f.fault, (first, edit))
+    with pytest.raises(ValueError, match="changes no code in rplat.safety.system0.System0.command"):
+        mutations.edits(f)
+
+
+GATE_END = "                                  workspace_id=self.workspace_id, session_id=self.session_id)\n        return out\n"
+ARMED = '            out.append("motion is already started")\n'
+
+
+@pytest.mark.parametrize("edit", [
+    ('        """Every reason motion cannot start now;', '        """Each reason motion cannot start now;'),
+    (ARMED, ARMED + '            "a bare string does nothing"\n'),
+    (ARMED, ARMED + "            if False:\n                out = []\n"),
+    (GATE_END, GATE_END + "        out = []\n"),
+], ids=["docstring", "bare-string", "if-false", "after-return"])
+def test_a_mutation_of_a_docstring_or_of_dead_code_is_refused(monkeypatch, edit):
+    import mutations
+    from fault_table import Fault
+
+    f = Fault("safety", "probe", "rplat.safety.system0.System0.gate_problems", ("tests/x.py::t",))
+    monkeypatch.setitem(mutations.MUTATIONS, "probe", (edit,))
+    with pytest.raises(ValueError, match="changes no code in rplat.safety.system0.System0.gate_problems"):
+        mutations.edits(f)
+
+
+def test_a_mutation_that_changes_code_next_to_a_comment_is_kept(monkeypatch):
+    import mutations
+    from fault_table import Fault
+
+    f = Fault("safety", "probe", "rplat.safety.system0.System0.gate_problems", ("tests/x.py::t",))
+    monkeypatch.setitem(mutations.MUTATIONS, "probe", ((ARMED, "            pass  # was: motion is already started\n"),))
+    assert [e.check for e in mutations.edits(f)] == [f.check]
