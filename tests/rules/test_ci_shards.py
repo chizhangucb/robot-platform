@@ -197,7 +197,7 @@ def test_workflow_matrix_covers_every_shard_once():
     assert all(j["timeout-minutes"] == 25 for name, j in jobs.items() if name != "test")
     # the test job's cap comes per shard: 25 min each, now that each timing shard holds about 10.5 min (CHI-1003)
     assert jobs["test"]["timeout-minutes"] == "${{ matrix.timeout }}"
-    assert {e["shard"]: e["timeout"] for e in matrix} == {"timing-1": 25, "timing-2": 25, "timing-3": 25,
+    assert {e["shard"]: e["timeout"] for e in matrix} == {**{f"timing-{k}": 25 for k in range(1, 6)},
                                                           "rest-1": 25, "rest-2": 25, "rest-3": 25}
 
 
@@ -206,12 +206,13 @@ def _workflow():
     return yaml.safe_load((TESTS.parent / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
 
 
-def test_timing_tests_run_in_three_shards():
-    """CHI-1003: three timing shards, so no one of them is the long pole."""
+def test_timing_tests_run_in_five_shards():
+    """CHI-1003: timing shards enough that no one of them is the long pole; five keep each under the plan's 10 min
+    per job (C13: three held 10 to 12 min of tests each)."""
     matrix = _workflow()["jobs"]["test"]["strategy"]["matrix"]["include"]
     assert sorted(e["shard"] for e in matrix if e["args"].startswith('-m "timing and not slow" ')) == [
-        "timing-1", "timing-2", "timing-3"]
-    assert all(e["args"].endswith(f"--shard {e['shard'][-1]}/3") for e in matrix if e["shard"].startswith("timing"))
+        f"timing-{k}" for k in range(1, 6)]
+    assert all(e["args"].endswith(f"--shard {e['shard'][-1]}/5") for e in matrix if e["shard"].startswith("timing"))
 
 
 def test_every_timing_job_prints_its_runner_and_keeps_its_exit_code():
@@ -326,9 +327,10 @@ def test_the_rest_runs_in_three_shards():
 def test_the_real_rest_split_is_balanced_by_module():
     """CHI-1157: collected for real, as CI splits it. Every not-timing module lands whole in one shard, and by the
     recorded durations no shard holds much more than another. A hash of the path put the v1 stage test (15 min on
-    CI) and the C04 rounds in one shard of two, which ran past its 25 min cap."""
+    CI) and the C04 rounds in one shard of two, which ran past its 25 min cap. A module whose long tests are slow
+    (C13) weighs only its quick tests here: counted whole, it left one PR shard 2 min and the others 7."""
     n = _rest_shards()
-    d = ci_shards.load_durations(ci_shards.REST_DURATIONS, modules=True)
+    d = ci_shards.rest_durations(slow=False)
     got: dict[int, set[str]] = {}
     for k in range(1, n + 1):
         r = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "-m",
@@ -339,6 +341,7 @@ def test_the_real_rest_split_is_balanced_by_module():
     every = set().union(*got.values())
     assert sum(len(v) for v in got.values()) == len(every), "a module was split across shards"
     assert set(d) - {m for m in ci_shards.SLOW if "::" not in m} <= every  # a module all slow runs nightly
+    assert all(d[m] == ci_shards.REST_DEFAULT_S for m in ci_shards.SLOW_FIXTURES if m in d)
     load = [sum(d.get(m, ci_shards.REST_DEFAULT_S) for m in got[k]) for k in range(1, n + 1)]
     assert max(load) <= 1.1 * min(load), load
     longest = sorted(set(d) & every, key=lambda m: -d[m])[:n]

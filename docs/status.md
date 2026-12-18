@@ -13,7 +13,7 @@ uv run pytest
 Offline, on one machine, with no keys: the whole suite, every test named below included. That is the sim proof of
 the build. CI runs the same suite in two halves (`tests/ci_shards.py`):
 
-- every pull request: `-m "not slow"`, in six shards (`.github/workflows/ci.yml`), under the plan's 10 min;
+- every pull request: `-m "not slow"`, in eight shards (five timing, three rest; `.github/workflows/ci.yml`), under the plan's 10 min;
 - every night, by hand, and on a pull request that touches the code they guard: `-m slow`
   (`.github/workflows/nightly.yml`). The `slow` marker is set from one list, `SLOW` and `SLOW_FIXTURES` in
   `tests/ci_shards.py`: the v0 and v1 stage tests, the C04 rounds and the exhaustive stop and Ctrl-C sweeps of the

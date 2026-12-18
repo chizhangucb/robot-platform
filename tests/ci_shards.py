@@ -150,6 +150,13 @@ def pytest_configure(config):
     config._rplat_shard = None if value is None else parse_shard(value)
 
 
+def rest_durations(*, slow: bool) -> dict[str, float]:
+    """The rest durations for one group: a module's time on CI is its slow tests' time when it has them, so for the
+    tests that are not slow a ``SLOW_FIXTURES`` module counts as a module with a few quick tests."""
+    d = load_durations(REST_DURATIONS, modules=True)
+    return d if slow else {m: (REST_DEFAULT_S if m in SLOW_FIXTURES else s) for m, s in d.items()}
+
+
 def is_slow(nodeid: str, fixtures: tuple[str, ...] = ()) -> bool:
     """Whether a test (its node id ``tests/...::name[params]`` and the fixtures it uses) is one ``SLOW`` or
     ``SLOW_FIXTURES`` names."""
@@ -190,8 +197,7 @@ def pytest_collection_modifyitems(config, items):
         mods = {(Path(i.fspath), group): module_id(Path(i.fspath)) for i in items
                 if not cache[Path(i.fspath)] and (i.nodeid in slow) == group}
         rest.update(mods)
-        packed_mods = pack(list(mods.values()), n, load_durations(REST_DURATIONS, modules=True),
-                           default=REST_DEFAULT_S)
+        packed_mods = pack(list(mods.values()), n, rest_durations(slow=group), default=REST_DEFAULT_S)
         by_module.update({f"{group}:{m}": v for m, v in packed_mods.items()})
     keep, drop = [], []
     for item in items:
