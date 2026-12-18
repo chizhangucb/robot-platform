@@ -32,9 +32,6 @@ class Platform:
         from rplat.store.spent import bind_spent_tokens
 
         bind_spent_tokens(self.meta)  # spent start tokens survive a restart (ADR 0005)
-        from rplat.station.folder import move_name_keyed
-
-        move_name_keyed(c.home, self.meta)  # station folders keyed by name move once, before any station is made
         # every blob store sits behind the storage cap, whichever adapter or caller supplied it
         from rplat.store.quota import DEFAULT_CAP_BYTES, QuotaBlobStore, wrap
 
@@ -42,6 +39,9 @@ class Platform:
         cap = c.cap_bytes if c.cap_bytes is not None else (DEFAULT_CAP_BYTES if raw.REMOTE else None)
         self.blob = wrap(raw, self.meta, cap=cap, warn_fraction=c.warn_fraction, emit=self._storage_event)
         self.metrics = built["metrics"]
+        from rplat.station.folder import move_name_keyed
+
+        move_name_keyed(c.home, self.meta)  # station folders keyed by name move, last: a refused open moves nothing
 
     def _storage_event(self, type: str, severity: str, data: dict[str, Any]) -> None:
         from rplat.store.quota import SYSTEM_WORKSPACE_ID

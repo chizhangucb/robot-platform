@@ -5,25 +5,30 @@ in another workspace never shares it (CHI-1147). Fleet stations keep their own f
 (``rplat.fleet.template.station_dir``).
 
 Folders made before were keyed by station name only, ``work/stations/<name>``, one folder for every workspace.
-Opening a ``Platform`` moves each of them once, before any station can be made, so only stations that existed before
-the upgrade own them. A folder's owners are every station of that name and every workspace and station whose approved
-calibration it holds. Each owner gets its own folder with its approved calibration and a copy of the device as it last
-was, so it reads what it read before. A folder that already exists is never overwritten. The old calibration and device
-are then kept, untouched, under ``work/stations-by-name/<name>``; nothing reads them again.
+Opening a ``Platform`` moves each of them to its owners. A folder's owners are every workspace and station whose
+approved calibration it holds, and every station of that name made before this home was first opened by this code
+(``work/.stations.first-open`` holds the time). So a folder that appears later (a process on the old code, a restored
+backup) gives a station made since nothing unless it holds that station's approved calibration. Each owner gets its
+own folder with its approved calibration and a copy of the device as it last was, so it reads what it read before. A
+folder that already exists is never overwritten. The old calibration and device are then kept, untouched, under
+``work/stations-by-name/<name>`` (``/`` in a name written ``%2F``); nothing reads them again.
 """
 from __future__ import annotations
 
 import fcntl
 import os
 import shutil
+import threading
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from rplat.schema import Station, is_id
+from rplat.schema import Station, is_id, now
 
 ROOT = "stations"
 KEPT = "stations-by-name"
 PARTS = ("calibration", "device")
+FIRST_OPEN = f".{ROOT}.first-open"
 
 
 def station_folder(platform: Any, workspace_id: str, station_id: str) -> Path:
@@ -35,7 +40,8 @@ def station_folder(platform: Any, workspace_id: str, station_id: str) -> Path:
 
 def _dirs(d: Path) -> list[Path]:
     try:
-        return [c for c in d.iterdir() if c.is_dir() and not c.is_symlink()]
+        with os.scandir(d) as it:
+            return [Path(e.path) for e in it if e.is_dir(follow_symlinks=False)]
     except FileNotFoundError:  # moved by another process meanwhile
         return []
 
@@ -58,12 +64,32 @@ def _name_keyed(root: Path) -> list[str]:
     return [r.as_posix() for r in sorted(found, key=lambda r: (-len(r.parts), r.as_posix()))]
 
 
-def _owners(meta: Any, old: Path, name: str) -> list[tuple[str, str]]:
-    """(workspace id, station id) of every station named ``name`` and of every approved calibration ``old`` holds."""
+def _first_open(work: Path) -> datetime:
+    """When this home was first opened by this code: the first open records it."""
+    f = work / FIRST_OPEN
+    if not f.exists():
+        work.mkdir(parents=True, exist_ok=True)
+        tmp = work / f"{FIRST_OPEN}.{os.getpid()}.{threading.get_ident()}"
+        tmp.write_text(now().isoformat())
+        try:
+            os.link(tmp, f)  # whole, and only the first caller's
+        except FileExistsError:
+            pass
+        finally:
+            tmp.unlink()
+    return datetime.fromisoformat(f.read_text())
+
+
+def _owners(meta: Any, old: Path, name: str, before: datetime) -> list[tuple[str, str]]:
+    """(workspace id, station id) of every approved calibration ``old`` holds and of every station named ``name`` made
+    before ``before``, in any workspace."""
+    from rplat.store.scope import ScopedStore
+
     cal = old / "calibration"
     held = [(ws.name, sta.name) for ws in sorted(_dirs(cal)) if is_id(ws.name, "ws")
             for sta in sorted(_dirs(ws)) if is_id(sta.name, "sta")]
-    named = [(s.workspace_id, s.id) for s in getattr(meta, "store", meta).find(Station, name=name)]
+    store = meta.store if isinstance(meta, ScopedStore) else meta  # owners in every workspace, not one
+    named = [(s.workspace_id, s.id) for s in store.find(Station, name=name) if s.created_at < before]
     return sorted(set(held) | set(named))
 
 
@@ -73,6 +99,7 @@ def move_name_keyed(home: str | Path, meta: Any) -> list[str]:
     under a lock, and a folder moved already is gone. Returns the names moved."""
     work = Path(home) / "work"
     root = work / ROOT
+    before = _first_open(work)
     if not root.is_dir() or not _name_keyed(root):
         return []
     fd = os.open(work / f".{ROOT}.lock", os.O_RDWR | os.O_CREAT, 0o600)
@@ -83,7 +110,7 @@ def move_name_keyed(home: str | Path, meta: Any) -> list[str]:
             old = root / name
             if not any((old / p).is_dir() for p in PARTS):
                 continue  # what looked like its device was a deeper station's folder, moved just now
-            for ws, sta in _owners(meta, old, name):
+            for ws, sta in _owners(meta, old, name, before):
                 dest = root / ws / sta
                 if dest.is_dir() and any(dest.iterdir()):
                     continue  # it has a folder of its own already: never overwritten
@@ -96,11 +123,12 @@ def move_name_keyed(home: str | Path, meta: Any) -> list[str]:
                     shutil.copytree(old / "device", stage / "device")
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(stage, dest)  # whole or not at all; an empty dest (made, never written) is replaced
-            kept = work / KEPT / name
+            flat = name.replace("%", "%25").replace("/", "%2F")  # never inside another name's kept folder
+            kept = work / KEPT / flat
             n = 1
             while kept.exists():
                 n += 1
-                kept = work / KEPT / f"{name}.{n}"
+                kept = work / KEPT / f"{flat}.{n}"
             kept.mkdir(parents=True)
             for p in PARTS:
                 if (old / p).is_dir():
