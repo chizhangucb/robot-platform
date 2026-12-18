@@ -83,3 +83,34 @@ def round_outcome(st: Any, r: Any) -> str:
     if r.state == "stopped":
         return "stopped"
     return f"at {r.state}"
+
+
+#: what a read raises when a stored record has the wrong shape for it (a key missing, a value of another type)
+UNREADABLE = (KeyError, TypeError, ValueError, AttributeError, IndexError)
+
+
+def unreadable(e: BaseException) -> str:
+    """Why a record's read broke, for a list row or a page: refused with what broke (file names only)."""
+    return f"its records do not read ({type(e).__name__}: {file_names_only(str(e))})"
+
+
+def file_names_only(text: Any) -> Any:
+    """``text`` with every absolute path cut to its file name: a reason the server wrote for itself (a settings
+    file, a document it could not write) names the file, never where the server keeps it. Not a string: as is."""
+    import re
+
+    if not isinstance(text, str):
+        return text
+    return re.sub(r"(?<![^\s'\"(=\[])(?:/[^\s:'\"/,;()]+)+/([^\s:'\"/,;()]+)", r"\1", text)
+
+
+def scrub(value: Any) -> Any:
+    """``value`` (a record's data, a list of reasons) with ``file_names_only`` applied to every string in it, keys
+    left as they are. For platform-written reasons and records only: a stream topic or a page link is a path too."""
+    if isinstance(value, str):
+        return file_names_only(value)
+    if isinstance(value, dict):
+        return {k: scrub(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub(v) for v in value]
+    return value

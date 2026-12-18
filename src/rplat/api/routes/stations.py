@@ -14,6 +14,14 @@ from rplat.api.routes._common import answer, frame, get, round_outcome, store
 
 router = APIRouter()
 
+CLI = {  # command -> the page that shows what it does or records (tests/web/test_cli_routes.py)
+    "login": "/web",
+    "station enroll": "/web/workspaces/{workspace_id}/stations/{station_id}",
+    "station snapshot": "/web/workspaces/{workspace_id}/stations/{station_id}",
+    "promote": "/web/workspaces/{workspace_id}/stations/{station_id}",
+    "promotion history": "/web/workspaces/{workspace_id}/stations/{station_id}",
+}
+
 
 # ---------------------------------------------------------------- reads (one per screen, shared by API and page)
 

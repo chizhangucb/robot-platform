@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}{{ t.name | user }}{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/define">Define</a> / {{ t.key | user }}</div>
+  <h1>{{ t.name | user }} <span class="pill">v{{ t.version }}</span></h1>
+  <div class="mono muted small">{{ t.id }}</div>
+</div>{{ m.lineage(t.id) }}</div>
+<div class="card">
+  <dl class="kv">
+    <dt>Instruction</dt><dd>{{ t.instruction | note if t.instruction else "none" }}</dd>
+    <dt>Success when</dt><dd>{{ t.success_criteria | note }}</dd>
+    <dt>Judge</dt><dd>{% if not t.judge_id %}<span class="muted">the station's own outcome</span>{% else %}{{ m.rid(t.judge_id) }} {% if t.judge.counts %}<span class="pill good">counts</span>{% else %}<span class="pill bad">does not count</span>{% endif %} <span class="small muted">{{ t.judge.why }}</span>{% endif %}</dd>
+    {% if t.takt_s is not none %}<dt>Takt</dt><dd>{{ t.takt_s | val }} s</dd>{% endif %}
+    {% if t.variations %}<dt>Variations</dt><dd>{{ t.variations | map("user") | join(", ") }}</dd>{% endif %}
+    <dt>Versions</dt><dd>{% for v in t.versions %}{% if v.id == t.id %}<strong>v{{ v.version }}</strong>{% else %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/tasks/{{ v.id }}">v{{ v.version }}</a>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}</dd>
+  </dl>
+</div>
+<div class="card">
+  <h2>Dataset revisions</h2>
+  {% if t.revisions %}
+  <div class="table"><table>
+    <thead><tr><th>Revision</th><th>Name</th><th class="num">Episodes</th><th>Splits</th><th>From</th><th>When</th></tr></thead>
+    <tbody>{% for r in t.revisions %}
+      <tr><td>{{ m.rid(r.id, "datasets") }}</td><td>{{ r.name | user }}</td><td class="num">{{ r.episodes }}</td>
+        <td class="small">{% for k, n in r.splits.items() %}{{ k | user }} {{ n }}{% if not loop.last %}, {% endif %}{% endfor %}</td>
+        <td>{{ m.rid(r.parent_id) if r.parent_id else "" }}</td><td class="small">{{ r.created_at | when }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No dataset revision of this version.</p>{% endif %}
+</div>
+<div class="card">
+  <h2>Checkpoints</h2>
+  {% if t.checkpoints %}
+  <div class="table"><table>
+    <thead><tr><th>Checkpoint</th><th>Policy</th><th>Revision</th><th>Recipe</th><th>When</th></tr></thead>
+    <tbody>{% for c in t.checkpoints %}
+      <tr><td>{{ m.rid(c.id, "checkpoints") }}</td><td>{{ c.policy_adapter }}</td><td>{{ m.rid(c.dataset_revision_id) }}</td><td>{{ m.rid(c.recipe_id) }}</td><td class="small">{{ c.created_at | when }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No checkpoint for this version.</p>{% endif %}
+</div>
+<div class="grid two">
+<div class="card">
+  <h2>Rounds</h2>
+  {% if t.rounds %}<ul class="tree">{% for r in t.rounds %}<li><span class="kind">{{ r.station | user }}</span><a href="{{ prefix }}/workspaces/{{ ws.id }}/rounds/{{ r.id }}">round {{ r.index }}</a><span class="via">{{ r.state }}{% if r.decision %}, {{ r.decision }}{% endif %}</span></li>{% endfor %}</ul>
+  {% else %}<p class="empty">No rounds.</p>{% endif %}
+</div>
+<div class="card">
+  <h2>Experiment rounds</h2>
+  {% if t.experiments %}<ul class="tree">{% for e in t.experiments %}<li><span class="kind">{{ e.arm }} {{ e.index }}</span>{% if e.run_id %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/experiments/{{ e.run_id }}" class="rid">{{ e.run_id | short }}</a>{% endif %}<span class="via">{{ e.status }}</span></li>{% endfor %}</ul>
+  {% else %}<p class="empty">No experiment rounds.</p>{% endif %}
+</div>
+</div>
+{% endblock %}

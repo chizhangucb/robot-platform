@@ -18,6 +18,11 @@ from rplat.api.routes._common import answer, frame, get, store
 
 router = APIRouter()
 
+CLI = {  # command -> the page that shows what it does or records (tests/web/test_cli_routes.py)
+    "eval compare": "/web/workspaces/{workspace_id}/comparisons/{comparison_id}",
+    "agent compare": "/web/workspaces/{workspace_id}/comparisons/{comparison_id}",
+}
+
 
 def _pos(v: float) -> float:
     """Where a difference in success rate (-1 to +1) sits on a bar 0 to 100 wide, clipped to the bar."""

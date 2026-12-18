@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Fleet run{% endblock %}
+{% macro iv(ci) -%}{% if ci %}[{{ ci[0] | signed }}, {{ ci[1] | signed }}]{% endif %}{%- endmacro %}
+{% macro row(r, kind) -%}
+<tr>
+  <td>{% if kind == "station" and r.id %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ r.id }}">{{ r.name | user }}</a>{% else %}{{ r.name | user }}{% endif %}</td>
+  {% if kind == "station" %}<td>{{ r.site | user }}</td>{% endif %}
+  <td class="num">{{ r.successes }}/{{ r.judged }}{% if r.pending %} <span class="muted">+{{ r.pending }} unjudged</span>{% endif %}</td>
+  <td class="num">{{ r.rate | pct }} <span class="muted small">[{{ r.ci[0] | pct }}, {{ r.ci[1] | pct }}]</span></td>
+  <td class="num">{% if r.diff_vs_rest is not none %}{{ r.diff_vs_rest | signed }} <span class="muted small">{{ iv(r.diff_ci) }} vs {{ r.rest_is }}</span>{% endif %}</td>
+  <td>{% if r.flag %}<span class="pill bad">{{ r.flag }}</span>{% endif %}{% if r.notes %}<div class="small muted">{{ r.notes | join("; ") }}</div>{% endif %}</td>
+</tr>
+{%- endmacro %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/fleet">Fleet</a> / run</div>
+  <h1>Fleet run <span class="mono small">{{ view.plan_id }}</span></h1>
+</div>{% if "data:read" in can %}{{ m.lineage(view.plan_id) }}{% endif %}</div>
+{% if view.refused %}
+<div class="note bad">This run's comparison does not read, so no number is shown: {{ view.refused }}</div>
+{% endif %}
+{% set c = view.comparison %}
+{% if c %}
+<div class="card">
+  <dl class="kv">
+    <dt>Checkpoint</dt><dd>{{ m.rid(c.checkpoint_id) }}</dd>
+    <dt>Diagnosis</dt><dd><strong>{{ c.diagnosis }}</strong>{% if c.exploratory %} <span class="pill warn">exploratory</span>{% endif %}</dd>
+    <dt>Intervals</dt><dd>{{ c.level | pct }}; a station stands out at {{ "%.2f" | format(c.station_level * 100) }}%, a site at {{ "%.2f" | format(c.site_level * 100) }}%</dd>
+    {% if c.target is not none %}<dt>Target</dt><dd>{{ c.target | pct }}</dd>{% endif %}
+    {% if c.flagged %}<dt>Flagged</dt><dd>{{ c.flagged | map("user") | join(", ") }}</dd>{% endif %}
+    {% for name, s in c.injected.items() %}<dt>Injected fault</dt><dd>{{ name | user }}: policy replies {{ s | num(3) }} s late</dd>{% endfor %}
+  </dl>
+  {% if c.reasons %}<ul class="small">{% for r in c.reasons %}<li>{{ r }}</li>{% endfor %}</ul>{% endif %}
+  {% if c.exploratory_reasons %}<div class="note warn">Exploratory: {{ c.exploratory_reasons | join("; ") }}</div>{% endif %}
+</div>
+<div class="card">
+  <h2>Stations</h2>
+  <div class="table"><table>
+    <thead><tr><th>Station</th><th>Site</th><th class="num">Success</th><th class="num">Rate</th><th class="num">Difference</th><th>Flag</th></tr></thead>
+    <tbody>{% for r in c.stations %}{{ row(r, "station") }}{% endfor %}</tbody>
+  </table></div>
+</div>
+<div class="card">
+  <h2>Sites and fleet</h2>
+  <div class="table"><table>
+    <thead><tr><th>Site</th><th class="num">Success</th><th class="num">Rate</th><th class="num">Difference</th><th>Flag</th></tr></thead>
+    <tbody>{% for r in c.sites %}{{ row(r, "site") }}{% endfor %}{{ row(c.fleet, "fleet") }}</tbody>
+  </table></div>
+</div>
+{% endif %}
+{% if view.run %}
+<div class="card">
+  <h2>How it ran</h2>
+  <p class="muted small">Ended {{ view.run.at | when }}{% if view.run.seconds is not none %}, {{ view.run.seconds | num(1) }} s{% endif %}.</p>
+  <div class="table"><table>
+    <thead><tr><th>Station</th><th class="num">Seconds</th><th>Session</th><th>Result</th></tr></thead>
+    <tbody>{% for s in view.run.stations %}
+      <tr><td>{{ s.name | user }}</td><td class="num">{{ s.seconds | num(1) }}</td><td>{{ m.rid(s.session_id) }}</td>
+        <td class="wrap">{% if s.error %}<span class="pill bad">error</span> {{ s.error }}{% elif s.stopped %}<span class="pill warn">stopped</span> {{ s.stopped }}{% else %}<span class="pill good">finished</span>{% endif %}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+</div>
+{% else %}
+<div class="card"><p class="empty">This run has not recorded its end.</p></div>
+{% endif %}
+{% endblock %}

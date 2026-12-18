@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Agent calls{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs">{{ ws.name | user }}</div>
+  <h1>Agent calls</h1>
+  <p class="muted">Every call an agent made to a cell's tool server, and its answer. What an agent wrote (the tool it named, its arguments) is shown quoted and cut short, never as part of the page.</p>
+</div></div>
+{% include "experiments/_nav.html" %}
+<div class="card">
+  {% if view.calls %}
+  {% if view.total > view.calls | length %}<p class="muted small">The newest {{ view.calls | length }} of {{ view.total }}.</p>{% endif %}
+  <div class="table"><table>
+    <thead><tr><th>When</th><th>Call</th><th>Tool</th><th>Key</th><th>Level</th><th>Outcome</th><th class="num">ms</th><th>Arguments</th></tr></thead>
+    <tbody>{% for c in view.calls %}
+      <tr><td class="small">{{ c.at | when }}</td><td class="mono small">{{ c.call_id }}</td>
+        <td class="mono small">{{ c.tool | model(40) }}</td>
+        <td class="mono small">{{ c.key_id or ("unknown key " ~ (c.key_fingerprint or "")) }}</td><td>{{ c.level or "" }}</td>
+        <td class="wrap">{% if c.outcome is none %}<span class="pill warn">no answer recorded</span>{% else %}<span class="pill {{ 'good' if c.outcome == 'ok' else 'bad' }}">{{ c.outcome }}</span>{% endif %}
+          {% if c.reason %}<div class="small">{{ c.reason | model }}</div>{% endif %}
+          {% if c.session_id %}<div class="small">session {{ m.rid(c.session_id) }}</div>{% endif %}</td>
+        <td class="num">{{ c.duration_ms | num(1) }}</td>
+        <td class="mono small wrap">{{ c.args | model }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}
+  <p class="empty">No agent calls in this workspace. <span class="mono">rplat agent serve</span> serves a cell's tools to agents.</p>
+  {% endif %}
+</div>
+{% endblock %}

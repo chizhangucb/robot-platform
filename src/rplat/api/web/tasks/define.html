@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Define{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs">{{ ws.name | user }}</div>
+  <h1>Define</h1>
+  <p class="muted">What the workspace defined before anything runs: tasks and their success rules, the judges that decide outcomes, the recipes and the ladder of methods a round climbs.</p>
+</div></div>
+<div class="card">
+  <h2>Tasks</h2>
+  {% if view.tasks %}
+  <div class="table"><table>
+    <thead><tr><th>Task</th><th>Version</th><th>Success when</th><th>Judge</th><th class="num">Takt</th><th>Versions</th></tr></thead>
+    <tbody>{% for t in view.tasks %}
+      <tr><td><a href="{{ prefix }}/workspaces/{{ ws.id }}/tasks/{{ t.latest.id }}">{{ t.name | user }}</a><div class="mono muted small">{{ t.key | user }}</div></td>
+        <td>v{{ t.latest.version }}</td><td class="wrap small">{{ t.latest.success_criteria | note }}</td>
+        <td>{% if t.latest.judge_id %}{{ m.rid(t.latest.judge_id) }}{% else %}<span class="muted small">the station's own outcome</span>{% endif %}</td>
+        <td class="num">{{ t.latest.takt_s | val if t.latest.takt_s is not none else "" }}</td>
+        <td class="small">{% for v in t.versions %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/tasks/{{ v.id }}">v{{ v.version }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No tasks yet. A task is stored when a station first collects or runs for it.</p>{% endif %}
+</div>
+<div class="card">
+  <h2>Judges</h2>
+  {% if view.judges %}
+  <div class="table"><table>
+    <thead><tr><th>Judge</th><th>Kind</th><th>Adapter</th><th>Counts</th><th class="num">Agreement</th></tr></thead>
+    <tbody>{% for j in view.judges %}
+      <tr><td>{{ j.name | user }}<div class="mono muted small">{{ j.id }}</div></td><td>{{ j.kind | replace("_", " ") }}</td><td>{{ j.adapter | user }}</td>
+        <td class="wrap">{% if j.counts %}<span class="pill good">counts</span>{% else %}<span class="pill bad">does not count</span>{% endif %}<div class="small muted">{{ j.why }}</div></td>
+        <td class="num">{% if j.agreement is not none %}{{ j.agreement | pct }}{% if j.interval %} <span class="muted small">[{{ j.interval[0] | pct }}, {{ j.interval[1] | pct }}]</span>{% endif %}{% endif %}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No judges. Outcomes come from each station's own record until one is validated (<span class="mono">rplat judge validate</span>).</p>{% endif %}
+</div>
+<div class="grid two">
+<div class="card">
+  <h2>Recipes</h2>
+  {% if view.recipes %}
+  <div class="table"><table>
+    <thead><tr><th>Recipe</th><th>Version</th><th>Rung</th><th>Trainer</th></tr></thead>
+    <tbody>{% for r in view.recipes %}
+      <tr><td>{{ r.name | user }}<div class="mono muted small">{{ r.key | user }}</div></td><td>v{{ r.version }}</td><td>{{ r.rung | user }}</td><td>{{ r.trainer | user }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No stored recipes. <span class="mono">rplat recipe add</span> stores one.</p>{% endif %}
+</div>
+<div class="card">
+  <h2>Ladder</h2>
+  <ol class="steps">{% for r in view.ladder.rungs %}
+    <li><span class="mark done">{{ r.number }}</span><div><strong>{{ r.name | replace("_", " ") }}</strong> <span class="muted small">{{ r.trainer }}, {{ r.policy }} on {{ r.compute }}</span>
+      <div class="small">{{ r.summary }}</div>
+      <div class="small muted">layers up to {{ r.max_hidden }}, steps up to {{ r.max_steps }}, cap {{ r.max_seconds | val }} s</div></div></li>
+  {% endfor %}{% for x in view.ladder.planned %}
+    <li><span class="mark">+</span><div>{{ x.name }} <span class="muted small">planned</span></div></li>
+  {% endfor %}</ol>
+</div>
+</div>
+{% if view.planners %}
+<div class="card">
+  <h2>Planner configs</h2>
+  <div class="table"><table>
+    <thead><tr><th>Config</th><th>Task</th><th>Adapter</th><th>Version</th><th class="num">Skills</th></tr></thead>
+    <tbody>{% for c in view.planners %}
+      <tr><td>{{ m.rid(c.id) }}</td><td>{{ m.rid(c.task_id, "tasks") }}</td><td>{{ c.adapter | user }}</td><td>{{ c.version | user }}</td><td class="num">{{ c.skills | length }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+</div>
+{% endif %}
+{% endblock %}

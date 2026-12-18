@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Dataset revisions{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs">{{ ws.name | user }}</div>
+  <h1>Dataset revisions</h1>
+  <p class="muted">A revision never changes. Each names its episodes, its splits and what it was derived from.</p>
+</div></div>
+{% include "recorded/_nav.html" %}
+<div class="card">
+  {% if view.revisions %}
+  <div class="table"><table>
+    <thead><tr><th>Revision</th><th>Name</th><th>Task</th><th class="num">Episodes</th><th>Splits</th><th>From</th><th>When</th></tr></thead>
+    <tbody>{% for r in view.revisions %}
+      <tr><td>{{ m.rid(r.id, "datasets") }}</td><td>{{ r.name | user }}</td><td>{{ m.rid(r.task_id, "tasks") }}</td><td class="num">{{ r.episodes }}</td>
+        <td class="small">{% for x in r.splits %}{{ x.name | user }} {{ x.episodes }}{% if not loop.last %}, {% endif %}{% endfor %}</td>
+        <td>{{ m.rid(r.parent_id) if r.parent_id else "" }}</td><td class="small">{{ r.created_at | when }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No dataset revisions yet. <span class="mono">rplat data revise</span> makes one.</p>{% endif %}
+</div>
+{% endblock %}
