@@ -434,3 +434,42 @@ def test_an_interrupt_right_after_the_flight_record_is_marked_busy_never_leaves_
     (e,) = [e for e in s0.events if e["type"] == "stop_latch_set"]
     assert e["write_in_flight"] is None, "a later stop reads the record: no write in flight"
     s0.stop()
+
+
+def test_no_stop_signal_code_runs_between_the_write_gate_and_the_bus():
+    """From the final gate on the latch to the bus, a held write runs no more code than before round 1: a stop that
+    latches just as the gate passes finds the write already on its way no more often (the round 5 sweep). The device
+    call is entered before the gate. On 438f894 its entry ran in that window."""
+    arm = FakeArm()
+    arm.connect()
+    s0 = System0(arm, SafetyLimits.from_equipment(arm.equipment(), watchdog_s=2.0, max_step=10.0))
+    q = np.asarray(arm.observe().joints, dtype=float)
+    seen = {"gate": False, "bus": False, "between": []}
+
+    def local(f, ev, a):
+        if ev == "line" and not seen["gate"] and f.f_locals.get("passed") is True:
+            seen["gate"] = True
+        return local
+
+    def tracer(frame, event, arg):
+        code = frame.f_code
+        if code is System0.command.__code__:
+            frame.f_trace_lines = True
+            return local
+        if seen["gate"] and not seen["bus"]:
+            if frame.f_locals.get("self") is arm:  # the first call into the arm after the gate: the write
+                seen["bus"] = True
+            else:
+                seen["between"].append(f"{code.co_filename.rsplit('/', 1)[-1]}:{code.co_name}")
+        return None
+
+    with stop_signals.armed(s0):
+        assert stop_signals.handler_here(), "a held write: the handler is in place"
+        old = sys.gettrace()
+        sys.settrace(tracer)
+        try:
+            s0.command(q)
+        finally:
+            sys.settrace(old)
+    assert seen["gate"] and seen["bus"] and len(arm.sent) == 1
+    assert [c for c in seen["between"] if c.startswith("stop_signals.py")] == []

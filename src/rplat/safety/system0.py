@@ -809,24 +809,29 @@ class System0:
             n = self.arm_writes + 1
             gate = -1
             try:  # from the final gate on, however the write ends (an interrupt included) it stops being open
-                with self._flight_lock:  # the final gate on the latch, and this write marked open, as one step
-                    try:
-                        self._flight_busy = True  # inside the try: an interrupt right after it never leaves it set
-                        gate = self.latch.trips
-                        passed = gate == self._trips_at_start and not self.latch.is_set  # the count, then the flag
-                        if passed:
-                            self._open = (n, gate)
-                    finally:
-                        self._flight_busy = False
+                # A held stop may cut a stuck bus short (``device_call``). Entered before the gate, so from the gate
+                # to the write there is no more code than without it: a stop that latches as the gate passes finds
+                # the write already on its way no more often. A cut before the write starts names it in flight
+                # anyway (it never went out: the safe side), and never lands in ``_refuse``.
+                with stop_signals.device_call() if hold else _NOT_HELD:
+                    with self._flight_lock:  # the final gate on the latch, and this write marked open, as one step
+                        try:
+                            self._flight_busy = True  # inside the try: an interrupt right after it never leaves it set
+                            gate = self.latch.trips
+                            passed = gate == self._trips_at_start and not self.latch.is_set  # the count, then the flag
+                            if passed:
+                                self._open = (n, gate)
+                        finally:
+                            self._flight_busy = False
+                    if passed:
+                        self.arm_writes = n  # before the call: a write that raises part way may still have reached it
+                        try:
+                            self.robot.act(a.copy())  # the robot's own copy: converting it in place changes nothing
+                        except BaseException as e:
+                            self._hold(f"write failed: {type(e).__name__}: {e}")
+                            raise
                 if not passed:
                     self._refuse()  # a stop since the gate above: nothing goes out, nothing is named
-                self.arm_writes = n  # before the call: a write that raises part way may still have reached the arm
-                try:
-                    with stop_signals.device_call() if hold else _NOT_HELD:  # a held stop may cut a stuck bus short
-                        self.robot.act(a.copy())  # the robot's own copy: converting it in place changes nothing here
-                except BaseException as e:
-                    self._hold(f"write failed: {type(e).__name__}: {e}")
-                    raise
             finally:
                 with self._flight_lock:  # a set during the write is listed before the write stops being open
                     try:

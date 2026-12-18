@@ -701,15 +701,13 @@ class device_call:
 
     def __enter__(self) -> device_call:
         self._tok: _IO | None = None
-        if not (_st.blocks and _main()):
-            return self
-        if (_st.came and not (_st.busy or _st.draining)
-                and (_st.urgent or time.monotonic_ns() - _st.held_ns >= CUT_SHORT_S * 1e9)):
-            _cut()  # owed one already: the call never starts
-        tok = _IO()
-        with _cut_lock:
+        if _st.blocks and _main():
+            if (_st.came and not (_st.busy or _st.draining)
+                    and (_st.urgent or time.monotonic_ns() - _st.held_ns >= CUT_SHORT_S * 1e9)):
+                _cut()  # owed one already: the call never starts
+            # no lock to enter (one append): the stop thread sees the call listed or not, and either is safe
+            self._tok = tok = _IO()
             _st.blocks.append(tok)
-        self._tok = tok
         return self
 
     def __exit__(self, *exc: Any) -> bool:
