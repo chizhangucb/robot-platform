@@ -599,6 +599,41 @@ def test_a_cut_python_drops_inside_a_finalizer_is_raised_again(tmp_path, monkeyp
     assert stop_signals._st.out is None and stop_signals._st.came == []
 
 
+def test_a_cut_dropped_while_the_stop_thread_waited_on_nothing_is_still_raised_again(tmp_path, monkeypatch):
+    """The stop thread works out how long to wait while the cut is being raised: the signal is no longer listed
+    (its effect is running) and the cut is not yet owed, so it waits on its pipe with no time limit. The cut is then
+    dropped in a weakref callback. Owing it wakes the stop thread, so it still cuts the write short again. On
+    01f5b8a and 8dc60ba nothing woke it: the write ran on to ``CAP_S`` (seen once on a slow CI runner, made certain
+    here by holding the main thread in that gap until the stop thread has waited)."""
+    monkeypatch.setattr(stop_signals, "CUT_SHORT_S", 0.05, raising=False)
+    monkeypatch.setattr(sys, "unraisablehook", lambda u: None)
+    real = stop_signals._effects
+
+    def effects():
+        r = real()
+        stop_signals._poke()  # the stop thread works its wait out again now: nothing listed, nothing owed
+        time.sleep(0.2)
+        return r
+
+    monkeypatch.setattr(stop_signals, "_effects", effects)
+    runs = _Runs()
+    old = signal.signal(signal.SIGINT, runs)
+    try:
+        arm = DropsTheCut("weakref")
+        s0, w, path = _dropped_rig(tmp_path, arm)
+
+        def send():
+            assert arm.entered.wait(WAIT_S)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        got = _run_stuck(s0, arm, send)
+    finally:
+        signal.signal(signal.SIGINT, old)
+    _check_stuck_stop(s0, arm, w, path, got, KeyboardInterrupt)
+    assert runs.n == 1, "the signal's effect ran once"
+    assert stop_signals._st.out is None and stop_signals._st.came == []
+
+
 class CatchesTheCut(FakeArm):
     """The ``K``th write catches whatever its bus wait raises: it swallows it and returns (``swallow``), or raises
     a bus error from it (``wrap``). ``caught``: the cut landed in its wait."""

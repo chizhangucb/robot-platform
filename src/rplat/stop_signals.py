@@ -540,6 +540,7 @@ def _cut() -> None:
     if tok is not None:  # owed until seen leaving that call (stamped, then one store)
         _st.out_ns = time.monotonic_ns()
         _st.out = (first[0], first[1], tok)
+        _poke()  # the stop thread may have worked its wait out meanwhile (nothing listed, nothing owed: no limit)
     raise first[0]
 
 
