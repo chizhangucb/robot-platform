@@ -473,3 +473,388 @@ def test_no_stop_signal_code_runs_between_the_write_gate_and_the_bus():
             sys.settrace(old)
     assert seen["gate"] and seen["bus"] and len(arm.sent) == 1
     assert [c for c in seen["between"] if c.startswith("stop_signals.py")] == []
+
+
+# Round 2 (Codex high, the live lane): a cut's interrupt is delivered once it is seen leaving the device call, and
+# raised again if it was not; the stop thread's wake never runs a signal's effect a second time. Each test failed on
+# 615d09f.
+
+
+class DropsTheCut(FakeArm):
+    """The ``K``th write: the first cut lands where Python drops it ("Exception ignored"): inside a finalizer
+    (``__del__``), a weakref callback or a gc callback, each spinning until it is cut (or ``CAP_S``). The write then
+    polls its bus until ``CAP_S``. ``capped``: nothing cut it after the drop."""
+
+    FAKE = True
+    CAP_S = 3.0
+
+    def __init__(self, where: str) -> None:
+        super().__init__()
+        self.where = where
+        self.writes = 0
+        self.entered = threading.Event()
+        self.capped = False
+
+    @staticmethod
+    def _spin_until_cut(*_: object) -> None:
+        end = time.monotonic() + DropsTheCut.CAP_S
+        while time.monotonic() < end:  # a cut raised here ends this loop and is dropped by Python
+            time.sleep(0.001)
+
+    def _drop_point(self) -> None:
+        import gc
+        import weakref
+
+        class Finalized:
+            def __del__(self) -> None:
+                DropsTheCut._spin_until_cut()
+
+        class Target:
+            pass
+
+        if self.where == "del":
+            Finalized()  # freed at once: its ``__del__`` runs here
+        elif self.where == "weakref":
+            t = Target()
+            ref = weakref.ref(t, DropsTheCut._spin_until_cut)
+            del t  # the callback runs here
+            assert ref() is None
+        else:
+            gc.callbacks.append(DropsTheCut._spin_until_cut)
+            try:
+                gc.collect()  # the callback runs here
+            finally:
+                gc.callbacks.remove(DropsTheCut._spin_until_cut)
+
+    def act(self, action: object) -> None:
+        self.writes += 1
+        if self.writes == K:
+            self.entered.set()
+            self._drop_point()
+            end = time.monotonic() + self.CAP_S
+            while time.monotonic() < end:
+                time.sleep(0.001)
+            self.capped = True
+        t = self._target(action)
+        self.sent.append(t.copy())
+        self.q = t.copy()
+
+
+def _dropped_rig(tmp_path, arm):
+    from rplat.data.session import SessionMeta
+    from rplat.schema.ids import new_id
+
+    arm.connect()
+    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
+                       snapshot_id=new_id("snap"), snapshot_digest="0" * 64, mode="sim")
+    path = tmp_path / "s.mcap"
+    w = SessionWriter(path, meta)
+
+    def on_event(e):
+        t = e.get("type", "system0")
+        w.event({"stop_latch_set": "stop_latch"}.get(t, t), {k: v for k, v in e.items() if k not in ("type", "t_ns")})
+
+    s0 = System0(arm, SafetyLimits.from_equipment(arm.equipment(), watchdog_s=2.0, max_step=10.0), on_event=on_event)
+    return s0, w, path
+
+
+class _Runs:
+    """A stop signal's previous handler that counts its runs and raises the interrupt, as Python's own does."""
+
+    def __init__(self, exc: type[BaseException] = KeyboardInterrupt) -> None:
+        self.exc = exc
+        self.n = 0
+
+    def __call__(self, signum: int, frame: object) -> None:
+        self.n += 1
+        raise self.exc()
+
+
+@pytest.mark.parametrize("where", ["del", "weakref", "gc"])
+def test_a_cut_python_drops_inside_a_finalizer_is_raised_again(tmp_path, monkeypatch, where):
+    """The cut lands while the write runs a finalizer (``__del__``), a weakref callback or a gc callback: Python
+    reports the interrupt as unraisable and drops it. It is still owed, so it is raised again at the next cut check
+    and the run ends, sealed, the stuck write named in flight; the signal's effect ran once. On 615d09f the drop was
+    the end of it: the write ran on to ``CAP_S`` and returned, and the run carried on latched with no interrupt."""
+    monkeypatch.setattr(stop_signals, "CUT_SHORT_S", 0.05, raising=False)
+    dropped: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda u: dropped.append(type(u.exc_value).__name__))
+    runs = _Runs()
+    old = signal.signal(signal.SIGINT, runs)
+    try:
+        arm = DropsTheCut(where)
+        s0, w, path = _dropped_rig(tmp_path, arm)
+
+        def send():
+            assert arm.entered.wait(WAIT_S)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        got = _run_stuck(s0, arm, send)
+    finally:
+        signal.signal(signal.SIGINT, old)
+    # a gc callback runs twice (its start and stop phases): the raise again can be dropped once more
+    assert dropped and set(dropped) == {"KeyboardInterrupt"}, "the cut landed where Python drops it"
+    _check_stuck_stop(s0, arm, w, path, got, KeyboardInterrupt)
+    assert runs.n == 1, "the signal's effect ran once: the same interrupt was raised again"
+    assert stop_signals._st.out is None and stop_signals._st.came == []
+
+
+class CatchesTheCut(FakeArm):
+    """The ``K``th write catches whatever its bus wait raises: it swallows it and returns (``swallow``), or raises
+    a bus error from it (``wrap``). ``caught``: the cut landed in its wait."""
+
+    FAKE = True
+
+    def __init__(self, how: str) -> None:
+        super().__init__()
+        self.how = how
+        self.writes = 0
+        self.entered = threading.Event()
+        self.caught: list[str] = []
+        self.capped = False
+
+    def act(self, action: object) -> None:
+        self.writes += 1
+        if self.writes == K:
+            self.entered.set()
+            try:
+                end = time.monotonic() + NeverReturns.CAP_S
+                while time.monotonic() < end:
+                    time.sleep(0.001)
+                self.capped = True
+            except BaseException as e:  # noqa: BLE001 (the device code under test catches everything)
+                self.caught.append(type(e).__name__)
+                if self.how == "wrap":
+                    raise OSError("bus error") from e
+                return  # swallowed: the write "returns"
+        t = self._target(action)
+        self.sent.append(t.copy())
+        self.q = t.copy()
+
+
+@pytest.mark.parametrize("how", ["swallow", "wrap"])
+def test_a_cut_the_device_code_catches_is_raised_as_the_call_returns(tmp_path, monkeypatch, how):
+    """The cut lands in a write that catches it: one that swallows it and returns, or raises a bus error from it.
+    The interrupt never left the call, so it leaves with it: the run ends on the interrupt, once. On 615d09f a
+    swallowed cut was lost (the run carried on latched) and a wrapped one ended the run as a bus error."""
+    monkeypatch.setattr(stop_signals, "CUT_SHORT_S", 0.05, raising=False)
+    runs = _Runs()
+    old = signal.signal(signal.SIGINT, runs)
+    try:
+        arm = CatchesTheCut(how)
+        s0, w, path = _dropped_rig(tmp_path, arm)
+
+        def send():
+            assert arm.entered.wait(WAIT_S)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        got = None
+        try:
+            got = _run_stuck(s0, arm, send)
+        except OSError as e:  # 615d09f: the bus error ended the run
+            got = e
+    finally:
+        signal.signal(signal.SIGINT, old)
+    assert arm.caught == ["KeyboardInterrupt"]
+    assert isinstance(got, KeyboardInterrupt), f"the run ended on {got!r}, not the interrupt"
+    assert runs.n == 1 and stop_signals._st.out is None
+    assert s0.latched and not s0.armed and s0.arm_writes == K and len(arm.sent) == K - 1
+    stops = [e for e in s0.events if e["type"] == "stop_latch_set"]
+    assert [e["write_in_flight"] for e in stops] == [{"arm_write": K}]
+    w.close()
+
+
+def test_a_dropped_sigterm_raised_again_is_never_raised_a_third_time_by_its_scope(tmp_path, monkeypatch):
+    """SIGTERM under ``watching`` raises ``Terminated``; dropped in a finalizer, ``watching`` notes it lost and would
+    raise it again at its end. The cut raises it again first, and the run catches it inside the scope: the scope
+    must not raise it once more. On 615d09f it was never raised in the call (the write ran to ``CAP_S``)."""
+    monkeypatch.setattr(stop_signals, "CUT_SHORT_S", 0.05, raising=False)
+    dropped: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda u: dropped.append(type(u.exc_value).__name__))
+    arm = DropsTheCut("del")
+    s0, w, path = _dropped_rig(tmp_path, arm)
+    q = np.asarray(arm.observe().joints, dtype=float)
+
+    def send():
+        assert arm.entered.wait(WAIT_S)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    t = threading.Thread(target=send, daemon=True)
+    t.start()
+    caught, by_scope = [], []
+    try:
+        with stop_signals.watching():  # raises nothing more at its end
+            s0.start()
+            try:
+                for _ in range(2 * K):
+                    s0.command(q)
+            except stop_signals.Terminated as e:
+                caught.append(e.signum)
+                s0.hold("terminated")
+    except stop_signals.Terminated as e:  # 615d09f: only the scope's end raised it
+        by_scope.append(e.signum)
+    t.join(WAIT_S)
+    assert by_scope == [], "the scope's end raised it: the call never delivered it, or the scope raised it twice"
+    assert dropped == ["Terminated"] and caught == [signal.SIGTERM] and not arm.capped
+    assert s0.latched and s0.arm_writes == K
+    w.close()
+
+
+def test_the_stop_threads_wake_never_runs_a_signals_effect_twice(tmp_path, monkeypatch):
+    """The stop thread reads the held signal and wakes the main thread's handler to cut; meanwhile a second stop
+    signal makes the main thread cut at once and the list is empty. The wake's run must list nothing: on 615d09f it
+    listed the signal again and its effect ran a second time at the held block's end. The window (a switch of the
+    interpreter between the read and the wake) is widened here: the wake waits until the main thread has cut."""
+    import types
+
+    monkeypatch.setattr(stop_signals, "CUT_SHORT_S", 0.05, raising=False)
+    real = stop_signals._thread.interrupt_main
+    waking = threading.Event()
+    widened = []
+
+    def late_wake(*a):
+        waking.set()
+        end = time.monotonic() + WAIT_S
+        while stop_signals._st.came and time.monotonic() < end:
+            time.sleep(0.0005)
+        widened.append(not stop_signals._st.came)
+        real(*a)
+
+    monkeypatch.setattr(stop_signals, "_thread", types.SimpleNamespace(interrupt_main=late_wake))
+    runs = _Runs()
+    old = signal.signal(signal.SIGINT, runs)
+    try:
+        s0, arm, w, path = _stuck_rig(tmp_path)
+
+        def send():
+            assert arm.entered.wait(WAIT_S)
+            os.kill(os.getpid(), signal.SIGINT)
+            assert waking.wait(WAIT_S), "the stop thread woke the main thread to cut"
+            os.kill(os.getpid(), signal.SIGINT)  # the second: the main thread cuts at once
+
+        got = _run_stuck(s0, arm, send)
+        late = []
+        end = time.monotonic() + 0.3  # a late interrupt from a second run would land here
+        while time.monotonic() < end:
+            try:
+                time.sleep(0.01)
+            except KeyboardInterrupt:
+                late.append("late")
+    finally:
+        signal.signal(signal.SIGINT, old)
+    assert widened == [True], "the wake came after the main thread had cut"
+    assert runs.n == 1 and late == [], f"the effect ran {runs.n} times"
+    _check_stuck_stop(s0, arm, w, path, got, KeyboardInterrupt)
+
+
+def test_a_wake_that_finds_the_effect_gone_lists_nothing():
+    """The wake's run itself (``asked``): it finds the signal's effect already run (the list empty, nothing owed)
+    and lists nothing, inside a device call or not."""
+    st = stop_signals._st
+    listed, raised = [], []
+    try:
+        with stop_signals.held():
+            with stop_signals.device_call():
+                st.asked = int(signal.SIGINT)
+                stop_signals._handler(signal.SIGINT, sys._getframe())
+                listed = list(st.came)
+    except KeyboardInterrupt:  # 615d09f: listed as a new signal, raised at the held block's end
+        raised.append("KeyboardInterrupt")
+    assert listed == [] and raised == [] and st.asked == 0 and st.cut == []
+
+
+def test_a_second_stop_never_lands_inside_refuse_while_system0s_lock_is_held(monkeypatch):
+    """Round 2 note: a second stop signal could raise inside ``_refuse`` (System 0's lock held) only if ``_refuse``
+    ran inside a device call. It runs after the write's device call has ended: a second signal there latches and its
+    interrupt waits for the held block's end."""
+    arm = FakeArm()
+    arm.connect()
+    s0 = System0(arm, SafetyLimits.from_equipment(arm.equipment(), watchdog_s=2.0, max_step=10.0))
+    q = np.asarray(arm.observe().joints, dtype=float)
+    seen = {"refuse": 0, "raised_in_refuse": [], "innermost": []}
+
+    def busy_set(v):
+        s0.__dict__["_flight_busy"] = v
+        if v and not stop_signals._st.came:  # the final gate: a first stop comes in, held (no cut yet)
+            stop_signals._handler(signal.SIGINT, sys._getframe())
+
+    def tracer(frame, event, arg):
+        if event == "call" and frame.f_code is System0._refuse.__code__:
+            seen["refuse"] += 1
+            b = stop_signals._st.blocks
+            seen["innermost"].append(type(b[-1]).__name__ if b else None)
+            try:
+                stop_signals._handler(signal.SIGINT, frame)  # a second stop signal, inside ``_refuse``
+            except BaseException as e:  # noqa: BLE001
+                seen["raised_in_refuse"].append(type(e).__name__)
+        return None
+
+    monkeypatch.setattr(System0, "_flight_busy", property(lambda self: self.__dict__.get("_flight_busy", False),
+                                                          lambda self, v: busy_set(v)), raising=False)
+    with pytest.raises(KeyboardInterrupt):
+        with stop_signals.armed(s0):
+            old = sys.gettrace()
+            sys.settrace(tracer)
+            try:
+                s0.command(q)
+            finally:
+                sys.settrace(old)
+    assert seen["refuse"] >= 1 and "_IO" not in seen["innermost"], "_refuse runs outside any device call"
+    assert seen["raised_in_refuse"] == [], "the second stop's interrupt never landed inside _refuse"
+    assert len(arm.sent) == 0 and s0.latched
+
+
+class CleansUpAfterTheCut(FakeArm):
+    """The ``K``th write's bus wait is cut; its ``finally`` then cleans up for ``CLEANUP_S`` (several of the stop
+    thread's wakes) while the interrupt is on its way out. ``cleaned``: the cleanup ran to its end."""
+
+    FAKE = True
+    CLEANUP_S = 0.3
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.writes = 0
+        self.entered = threading.Event()
+        self.cleaned = False
+        self.capped = False
+
+    def act(self, action: object) -> None:
+        self.writes += 1
+        if self.writes == K:
+            self.entered.set()
+            try:
+                end = time.monotonic() + NeverReturns.CAP_S
+                while time.monotonic() < end:
+                    time.sleep(0.001)
+                self.capped = True
+            finally:
+                end = time.monotonic() + self.CLEANUP_S
+                while time.monotonic() < end:
+                    time.sleep(0.001)
+                self.cleaned = True
+        t = self._target(action)
+        self.sent.append(t.copy())
+        self.q = t.copy()
+
+
+def test_a_cut_on_its_way_out_is_never_raised_again_into_the_cleanup_it_runs(tmp_path, monkeypatch):
+    """While the cut's interrupt unwinds the write (a ``finally`` that takes longer than the stop thread's retry),
+    it is owed but on its way out: the stop thread's wakes leave it alone, so the cleanup runs to its end and the
+    interrupt leaves once."""
+    monkeypatch.setattr(stop_signals, "CUT_SHORT_S", 0.05, raising=False)
+    runs = _Runs()
+    old = signal.signal(signal.SIGINT, runs)
+    try:
+        arm = CleansUpAfterTheCut()
+        s0, w, path = _dropped_rig(tmp_path, arm)
+
+        def send():
+            assert arm.entered.wait(WAIT_S)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        got = _run_stuck(s0, arm, send)
+    finally:
+        signal.signal(signal.SIGINT, old)
+    assert isinstance(got, KeyboardInterrupt) and arm.cleaned and not arm.capped
+    assert runs.n == 1 and stop_signals._st.out is None
+    w.close()
