@@ -12,7 +12,7 @@ Internal robot deployment platform. Read `PLAN.md` first: it is the build plan a
 
 ### Tickets
 
-All tickets live in Linear (team CHI, project Robot Platform), never in GitHub Issues. Follow the `ticket-flow` skill. See `docs/agents/issue-tracker.md`.
+All tickets live in Linear (team CHI, project Robot Platform). Follow the `ticket-flow` skill. Specs are written with the `plan` skill. See `docs/agents/issue-tracker.md`.
 If you can't load the skill or reach Linear, don't file anywhere else: put the ask in your final report and the launcher files it.
 
 ### Domain docs
