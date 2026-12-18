@@ -40,5 +40,6 @@ def test_with_leader_drive_on_the_leader_is_written_only_through_system_0(tmp_pa
     monkeypatch.setattr(System0, "leader_torque", lambda self, on: (writes.append(on), real_torque(self, on))[1])
     r = rig(tmp_path, leader_drive=True, operator=ScriptedOperator(1.0, 1.0), episode_s=5.0)
     assert r.run()[0].end_reason == "finished"
-    assert writes[0] is True and writes[-1] is False and "sync" in writes
-    assert [w for w in writes if w != "sync"] == [True, False]  # on at the takeover, off at the release
+    assert writes[0] is True and writes[-1] is True and "sync" in writes
+    assert [w for w in writes if w != "sync"] == [True, False, True]  # on at the takeover, off at the release, on at
+    # the handback

@@ -8,8 +8,9 @@ def test_the_match_is_cued_and_the_leader_released_one_second_after(tmp_path):
             on_cue=lambda: cues.append(r.device.torque))
     r.run()
     assert cues == [True]  # cued once, with the leader still held
-    assert r.device.torque is False  # released
     log = {e["to"]: e for e in r.machine.log}
+    assert log["blend_in"]["leader_torque"] == "off"  # released
+    assert r.device.torque is True  # on again at the handback
     gap_s = (log["blend_in"]["t_ns"] - log["cued"]["t_ns"]) / 1e9
     assert 1.0 <= gap_s < 1.0 + 1.5 / RATE, gap_s
     moves = [(e["data"]["from"], e["data"]["to"], e["data"]["why"]) for e in events(r.read(), "takeover_transition")]
