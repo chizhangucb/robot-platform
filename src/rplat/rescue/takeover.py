@@ -16,8 +16,9 @@ state                     frames (phase)         control source     what happens
 ``cued``                  ``pause``              ``scripted_skill`` the match is cued to the person (a
                                                                     ``takeover_transition`` event and ``on_cue``);
                                                                     the follower and the leader hold. After
-                                                                    ``release_s`` (1 s) the leader is released
-                                                                    (torque off). A leader that drifts out of
+                                                                    ``release_s`` (1 s), on a reading that says
+                                                                    the person holds it (``engaged``), the leader
+                                                                    is released (torque off). A leader that drifts out of
                                                                     tolerance goes back to ``sync``, on the same
                                                                     clock. Bound: ``sync_s`` plus ``release_s``
                                                                     from the takeover start (sync and its cue are
@@ -72,8 +73,14 @@ System 0's step limit from the reading before it once the leader is released (``
 ``engaged`` once the person has the arm is a handback. Leader drive on needs System 0 to hold the same leader device
 with ``leader_sync``; a station with more than one arm is refused (takeover is per arm; one arm per station here).
 
-Leader torque goes off only at release. At a timeout, a fault or a cancel it stays on, holding the leader where it
-is: a real leader released with no hand on it falls.
+Leader torque (leader drive on). A real leader whose torque is off with no hand on it falls, so torque is off only
+while the person holds the leader. It goes off only at release, and only on a reading that says the person holds the
+leader (``engaged``): until one comes, ``cued`` holds the leader and waits, on the same bound. It comes back on before
+every way out of the person's hands: into ``handback`` (asked, or the person let go) and into ``wait_policy`` (a
+handback or a let-go in ``blend_in`` cancels), so the leader holds where the person left it. At a timeout, a fault or
+a cancel before release it stays on. A fault, or an episode end, while the person holds it leaves it as it is: System
+0 is held or disarmed by then and takes no leader write. Every ``takeover_transition`` names it (``leader_torque``: on
+or off), as it is when the record is written.
 
 Wiring. ``TakeoverLoop`` is a ``ControlLoop`` that takes a ``Takeover``: it wraps the session writer so each control
 step carries the phase and control source of the tick that wrote it, and the chunk executor so each tick's row comes
@@ -417,6 +424,10 @@ class Takeover:
         self.unended.add(self._take)  # before its start is written: a failed write still leaves it listed
         self._emit("takeover_start", {"arm": self.arm}, t)
         self._go(SYNC, t, "takeover asked", leader_drive=self.settings.leader_drive)
+        self._hold_leader(t)
+
+    def _hold_leader(self, t: int) -> None:
+        """Leader drive on and its torque off: torque on, through System 0 (the leader holds where it is)."""
         if self.settings.leader_drive and not self._torque:
             self._s0.leader_torque(True)
             self._torque = True
@@ -465,6 +476,10 @@ class Takeover:
             self._miss = self._sync_miss(f"{self._name(j)} is {float(err[j]):.4f} off")
             return Pick(None, None, None)
         if (t - self._t_state) / 1e9 < self.settings.release_s:
+            return Pick(None, None, None)
+        if self.settings.leader_drive and not r.engaged:
+            # torque goes off only into a person's hand: hold and wait for one, on the same bound
+            self._miss = "the person never held the leader (no engaged reading), so it was never released"
             return Pick(None, None, None)
         if self.settings.leader_drive and self._torque:
             self._s0.leader_torque(False)
@@ -574,13 +589,22 @@ class Takeover:
         return ""
 
     def _go(self, to: str, t: int, why: str, **extra: Any) -> None:
+        """Enter ``to`` and record it. Into ``handback`` or ``wait_policy`` the person's hands are off the arm from
+        here, and nothing reads the leader: its torque comes back on first (``_hold_leader``), so it never hangs
+        free. A torque write that fails raises in the state it left (``pick`` holds, then records it)."""
+        if to in (HANDBACK, WAIT_POLICY):
+            self._hold_leader(t)
         frm = self.state
         self.state, self._t_state = to, t
         self._limit, self._miss = self._bound_of(to, t), self._first_miss(to)
         if to == WAIT_POLICY:
             self._reset_done = False
-        self._log(to, t, frm=frm, why=why, **extra)
-        self._emit("takeover_transition", {"arm": self.arm, "from": frm, "to": to, "why": why, **extra}, t)
+        self._log(to, t, frm=frm, why=why, leader_torque=self._torque_word(), **extra)
+        self._emit("takeover_transition", {"arm": self.arm, "from": frm, "to": to, "why": why, **extra,
+                                           "leader_torque": self._torque_word()}, t)
+
+    def _torque_word(self) -> str:
+        return "on" if self._torque else "off"
 
     def _log(self, what: str, t: int, **kw: Any) -> None:
         self.log.append({"to": what, "t_ns": t, **kw})
@@ -605,7 +629,7 @@ class Takeover:
             extra = {"why": cause, "error": type(e).__name__}
             self._log(to, t, frm=frm, why=cause)
         data = {"arm": self.arm, "from": e.state if isinstance(e, TakeoverTimeout) else frm, "to": to, **extra,
-                "leader_torque": "on" if self._torque else "off"}
+                "leader_torque": self._torque_word()}
         try:
             self._emit("takeover_transition", data, t)
             self._end_take(t)
@@ -624,7 +648,7 @@ class Takeover:
             why = f"the episode ended ({end_reason}) during the takeover" + (f": {latch}" if latch else "")
             self._log("ended", t, frm=self.state, why=why)
             self._emit("takeover_transition", {"arm": self.arm, "from": self.state, "to": "ended", "why": why,
-                                               "leader_torque": "on" if self._torque else "off"}, t)
+                                               "leader_torque": self._torque_word()}, t)
             self._end_take(t)
         except Exception:  # noqa: BLE001 (the take stays in ``unended``: the file is never marked whole)
             pass

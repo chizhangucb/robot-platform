@@ -6,7 +6,20 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from takeover_kit import FOLLOWER_WP0, ROLE, Hand, Holds, ScriptedOperator, events, rig, runs, states, ticks
+from takeover_kit import (
+    FOLLOWER_WP0,
+    ROLE,
+    Hand,
+    Holds,
+    ScriptedOperator,
+    engaged_when,
+    events,
+    rig,
+    runs,
+    states,
+    ticks,
+    watch_torque,
+)
 
 from rplat.rescue.takeover import (
     STATES,
@@ -14,6 +27,7 @@ from rplat.rescue.takeover import (
     Takeover,
     TakeoverLoop,
     TakeoverSettings,
+    TakeoverTimeout,
 )
 from rplat.station.collect import TeleopRefused
 from rplat.station.executor import ChunkExecutor, LoadRefused
@@ -77,7 +91,7 @@ def test_a_handback_before_the_person_has_the_arm_cancels_the_takeover(tmp_path,
     assert not {"takeover_start", "correcting", "handback"} & {x["phase"] for x in ticks(r.read())}
     why = [e["why"] for e in r.machine.log if e["to"] == "wait_policy"][0]
     assert "cancelled" in why
-    assert r.device.torque is (state != "blend_in")  # held where it is (a real leader let go with no hand falls)
+    assert r.device.torque is True  # held where it is, released or not (a real leader let go with no hand falls)
 
 
 def test_a_leader_held_by_an_episode_that_ended_mid_sync_stays_held_and_the_next_takeover_drives_it(tmp_path):
@@ -89,8 +103,9 @@ def test_a_leader_held_by_an_episode_that_ended_mid_sync_stays_held_and_the_next
     r.machine.operator = ScriptedOperator(0.5, 0.5)
     r.machine.settings = type(r.machine.settings)(leader_drive=True)
     r.run()
-    assert r.device.torque is False  # released at the next takeover's release, as always
+    assert r.device.torque is True  # released at the next takeover's release, on again at its handback
     assert states(r.machine)[-1] == "autonomous" and states(r.machine).count("cued") == 1
+    assert next(e for e in r.machine.log if e["to"] == "blend_in")["leader_torque"] == "off"
 
 
 
@@ -127,6 +142,93 @@ def test_a_person_letting_go_hands_back_and_a_release_during_blend_in_cancels(tm
     assert r2.run()[0].end_reason == "finished"
     s2 = states(r2.machine)
     assert s2[s2.index("blend_in") + 1] == "wait_policy" and "correcting" not in s2
+
+
+# ---------------------------------------------------------------- leader torque: off only in a person's hand
+
+
+def word(on: bool) -> str:
+    return "on" if on else "off"
+
+
+def test_a_leader_with_no_hand_on_it_is_never_released_and_the_cue_times_out_held(tmp_path, monkeypatch):
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=5.0, settings={"sync_s": 2.0})
+    seen = watch_torque(r, monkeypatch)
+    engaged_when(r, lambda m: False)  # nobody takes the leader
+    with pytest.raises(TakeoverTimeout) as e:
+        r.run()
+    assert e.value.state == "cued" and "never held the leader" in str(e.value)
+    assert seen["writes"] == [True]  # on at the takeover, never off
+    assert r.machine._torque is True and r.device.torque is True
+    assert "blend_in" not in states(r.machine)
+    assert seen["at"][-1] == ("timed_out", "on", True)
+    assert all(logged == word(real) for _, logged, real in seen["at"])
+    assert r.s0.latched
+
+
+def test_the_release_waits_for_the_person_to_hold_the_leader(tmp_path, monkeypatch):
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 1.0), episode_s=6.0)
+    seen = watch_torque(r, monkeypatch)
+    late_s = 1.5  # the person takes the leader half a second after the release was due
+    engaged_when(r, lambda m: m.state != "cued" or (m._clock() - m._t_state) / 1e9 >= late_s)
+    assert r.run()[0].end_reason == "finished"
+    log = {e["to"]: e for e in r.machine.log}
+    assert (log["blend_in"]["t_ns"] - log["cued"]["t_ns"]) / 1e9 >= late_s
+    assert seen["writes"][:2] == [True, False]
+    assert ("blend_in", "off", False) in seen["at"]  # released into the person's hand, and the record says so
+    assert all(logged == word(real) for _, logged, real in seen["at"])
+
+
+def _cancel_in_blend_in(r):
+    on_state(r, "blend_in", r.machine.request_handback)
+
+
+def _let_go_in_blend_in(r):
+    engaged_when(r, lambda m: m.state != "blend_in")
+
+
+def _let_go_in_correcting(r):
+    n = {"correcting": 0}
+
+    def holds(m):
+        n["correcting"] += m.state == "correcting"
+        return n["correcting"] < 10
+
+    engaged_when(r, holds)
+
+
+@pytest.mark.parametrize("path,correct_s,out", [
+    ("cancel_in_blend_in", 99.0, "wait_policy"),
+    ("let_go_in_blend_in", 99.0, "wait_policy"),
+    ("let_go_in_correcting", 99.0, "handback"),
+    ("handback_asked", 1.0, "handback"),
+])
+def test_every_way_out_of_the_persons_hands_turns_leader_torque_back_on_first(tmp_path, monkeypatch, path, correct_s,
+                                                                                out):
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, correct_s), episode_s=6.0)
+    seen = watch_torque(r, monkeypatch)
+    {"cancel_in_blend_in": _cancel_in_blend_in, "let_go_in_blend_in": _let_go_in_blend_in,
+     "let_go_in_correcting": _let_go_in_correcting, "handback_asked": lambda r: None}[path](r)
+    assert r.run()[0].end_reason == "finished"
+    s = states(r.machine)
+    assert s[-1] == "autonomous" and s[s.index("blend_in") + 1 + 2 * (out == "handback")] == out
+    assert seen["writes"] == [True, False, True]  # on at the takeover, off at the release, on at the way out
+    moves = [to for to, _, _ in seen["at"]]
+    i = moves.index("blend_in")
+    assert seen["at"][i] == ("blend_in", "off", False)
+    assert seen["at"][moves.index(out, i)] == (out, "on", True)  # on before the machine got there
+    assert all(logged == word(real) for _, logged, real in seen["at"])
+    assert r.machine._torque is True and r.device.torque is True
+
+
+def test_an_episode_that_ends_while_the_person_drives_records_the_torque_it_left(tmp_path, monkeypatch):
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=3.0)
+    seen = watch_torque(r, monkeypatch)
+    assert r.run()[0].end_reason == "finished"
+    assert r.machine.state == "correcting"
+    ended = [d["data"] for d in events(r.read(), "takeover_transition") if d["data"]["to"] == "ended"]
+    assert [d["leader_torque"] for d in ended] == [word(r.device.torque)] == ["off"]  # still in the person's hand
+    assert seen["writes"] == [True, False]
 
 
 def test_a_takeover_asked_while_the_policy_comes_back_starts_again_from_where_the_arm_is(tmp_path):

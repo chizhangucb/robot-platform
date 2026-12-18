@@ -1,7 +1,7 @@
 """Builds a takeover loop on a sim6 arm in sim time, for the takeover tests. Not a test file."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -210,3 +210,30 @@ def worst_step(rows: list[dict], max_step, key: str = "commanded") -> float:
             continue
         worst = max(worst, float((np.abs(np.asarray(b[key]) - np.asarray(a[key])) / lim).max()))
     return worst
+
+
+# ---------------------------------------------------------------- the leader's torque
+
+
+def engaged_when(r: Rig, holds) -> None:
+    """Every leader reading says ``engaged`` is ``holds(machine)``: whether the person holds the leader now."""
+    real = r.device.read
+    r.device.read = lambda: replace(real(), engaged=bool(holds(r.machine)))
+
+
+def watch_torque(r: Rig, monkeypatch) -> dict[str, list]:
+    """Record every leader torque write through System 0 (``writes``: True or False, in order), and for every
+    ``takeover_transition`` as it is written: (to, its ``leader_torque`` field, the leader's real torque then)
+    (``at``)."""
+    seen: dict[str, list] = {"writes": [], "at": []}
+    real = System0.leader_torque
+    monkeypatch.setattr(System0, "leader_torque", lambda self, on: (seen["writes"].append(on), real(self, on))[1])
+    emit = r.machine._emit_raw
+
+    def emit_raw(type_, data, t):
+        if type_ == "takeover_transition":
+            seen["at"].append((data["to"], data.get("leader_torque"), r.device.torque))
+        return emit(type_, data, t)
+
+    r.machine._emit_raw = emit_raw
+    return seen
