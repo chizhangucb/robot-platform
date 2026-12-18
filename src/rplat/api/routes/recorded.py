@@ -22,7 +22,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 
 from rplat.api.auth import Principal, requires
-from rplat.api.routes._common import Missing, answer, frame, get, store
+from rplat.api.routes._common import Missing, answer, file_names_only, frame, get, store
 
 router = APIRouter()
 
@@ -85,11 +85,16 @@ def session_view(request: Request, p: Principal, session_id: str) -> dict[str, A
     s = st.try_get(Station, ses.station_id)
     out["station"] = s.name if s is not None else ses.station_id
     by_id = {e.id: e for e in eps}
+    labels: dict[str, list[dict[str, Any]]] = {}
+    for r in idx.rows("label"):
+        if r["episode_id"] in by_id:
+            labels.setdefault(r["episode_id"], []).append(r)
     for row in out["episodes"]:
         e = by_id[row["episode_id"]]
         row["rights"] = {"provenance": e.rights.provenance, "license": e.rights.license, "owner": e.rights.owner,
                          "restrictions": list(e.rights.restrictions)}
-        row["allowed_exports"] = list(e.allowed_exports)
+        row["allowed_exports"], row["export_problems"] = _counted_exports(
+            request.app.state.platform.meta, e, labels.get(e.id, []))
         row["failure_label"] = e.failure_label
     out["exceptions"] = [{"id": x.id, "check": x.check, "skipped_by": x.skipped_by, "reason": x.reason,
                           "approved_by": x.approved_by, "episode_id": x.episode_id,
@@ -98,6 +103,27 @@ def session_view(request: Request, p: Principal, session_id: str) -> dict[str, A
     out.pop("raw_log_key", None)
     out.pop("recovered_log_key", None)
     return out
+
+
+def _counted_exports(meta: Any, e: Any, rows: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    """The formats the export would count for ``e``, and why any other the index lists is not one: a grant row with
+    no recorded decision behind it (``unbacked_grant_problem``) does not count, and a decision record that does not
+    check out allows nothing (the export refuses on it)."""
+    from rplat.data.index import recorded_export_decisions, unbacked_grant_problem
+
+    if not e.allowed_exports:
+        return [], []
+    recs, bad = recorded_export_decisions(meta, e.id)
+    if bad:
+        return [], [f"export decision record(s) {', '.join(sorted(bad))} do not check out: no export counts"]
+    allowed, problems = [], []
+    for f in e.allowed_exports:
+        why = unbacked_grant_problem(rows, recs, f)
+        if why is None:
+            allowed.append(f)
+        else:
+            problems.append(why)
+    return allowed, problems
 
 
 def _revision(r: Any) -> dict[str, Any]:
@@ -131,7 +157,7 @@ def dataset_view(request: Request, p: Principal, revision_id: str) -> dict[str, 
         out["audit"]["problem"] = None
     except Exception as e:  # noqa: BLE001 (an audit that cannot run is said, never shown as passing)
         out["audit"] = {"ok": False, "problem": f"the audit could not run: {type(e).__name__}: "
-                                                f"{' '.join(str(e).split())}", "findings": [], "exports": []}
+                                                f"{file_names_only(' '.join(str(e).split()))}", "findings": [], "exports": []}
     return out
 
 

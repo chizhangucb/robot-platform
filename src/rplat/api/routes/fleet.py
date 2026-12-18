@@ -25,12 +25,13 @@ Station reads need ``station:read`` (an Operator at a station sees the fleet); a
 from __future__ import annotations
 
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 
 from rplat.api.auth import Principal, requires
-from rplat.api.routes._common import answer, frame, get, store
+from rplat.api.routes._common import answer, file_names_only, frame, get, scrub, store
 
 router = APIRouter()
 
@@ -66,7 +67,7 @@ def _changeover(meta: Any, workspace_id: str, station_id: str) -> dict[str, Any]
     try:
         co = c.current(meta, workspace_id, station_id)
     except c.ChangeoverRefused as e:
-        return {"id": None, "state": None, "to_task_id": None, "blockers": [], "problem": str(e)}
+        return {"id": None, "state": None, "to_task_id": None, "blockers": [], "problem": file_names_only(str(e))}
     if co is None:
         return None
     return {"id": co.id, "state": co.state, "to_task_id": co.to_task_id, "blockers": co.blockers()
@@ -127,8 +128,10 @@ def fleet_view(request: Request, p: Principal) -> dict[str, Any]:
                      "at": e.created_at.isoformat(), "ended": end is not None,
                      "seconds": end.data.get("seconds") if end is not None else None,
                      "stations": len(end.data.get("stations") or []) if end is not None else None,
-                     "errors": sorted(x.get("name") or x.get("station_id") for x in (end.data.get("stations") or [])
-                                      if x.get("error") or x.get("stopped")) if end is not None else []})
+                     "errors": sorted(str(x.get("name") or x.get("station_id")) for x in (end.data.get("stations")
+                                                                                         or [])
+                                      if isinstance(x, Mapping) and (x.get("error") or x.get("stopped")))
+                     if end is not None else []})
     rollouts = [{"id": r.id, "checkpoint_id": r.checkpoint_id, "status": r.status, "current_stage": r.current_stage,
                  "stages": len(r.stages), "stations": len(r.station_ids), "created_at": r.created_at.isoformat()}
                 for r in ro.rollouts(st, p.workspace_id)]
@@ -151,13 +154,13 @@ def run_view(request: Request, p: Principal, plan_id: str) -> dict[str, Any]:
     out: dict[str, Any] = {"plan_id": plan_id, "comparison": None, "refused": None,
                            "run": None if end is None else {
                                "seconds": end.data.get("seconds"), "at": end.created_at.isoformat(),
-                               "stations": [{k: x.get(k) for k in ("station_id", "name", "seconds", "session_id",
+                               "stations": [{k: scrub(x.get(k)) for k in ("station_id", "name", "seconds", "session_id",
                                                                     "error", "stopped")}
-                                            for x in end.data.get("stations") or []]}}
+                                            for x in end.data.get("stations") or [] if isinstance(x, Mapping)]}}
     try:
         out["comparison"] = fc.load_comparison(request.app.state.platform.meta, p.workspace_id, plan_id).to_dict()
     except fc.ResultError as e:
-        out["refused"] = str(e)
+        out["refused"] = file_names_only(str(e))
     return out
 
 
@@ -172,7 +175,7 @@ def rollout_view(request: Request, p: Principal, rollout_id: str) -> dict[str, A
     try:
         rep = ro.status(request.app.state.platform, rollout_id, workspace_id=p.workspace_id).to_dict()
     except ro.RolloutRefused as e:
-        return {"rollout_id": rollout_id, "refused": "; ".join(e.reasons) if getattr(e, "reasons", None) else str(e),
+        return {"rollout_id": rollout_id, "refused": file_names_only("; ".join(e.reasons) if getattr(e, "reasons", None) else str(e)),
                 "report": None}
     for stage in rep["stages"]:
         for row in stage:
@@ -194,7 +197,7 @@ def changeover_view(request: Request, p: Principal, station_id: str) -> dict[str
     try:
         cos = c.history(st, p.workspace_id, s.id)
     except c.ChangeoverRefused as e:
-        return {"station_id": s.id, "station": s.name, "refused": str(e), "changeovers": []}
+        return {"station_id": s.id, "station": s.name, "refused": file_names_only(str(e)), "changeovers": []}
     tasks: dict[str, Any] = {}
 
     def task(tid: str | None) -> dict[str, Any] | None:

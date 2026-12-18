@@ -19,7 +19,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 
 from rplat.api.auth import Principal, requires
-from rplat.api.routes._common import answer, frame, store
+from rplat.api.routes._common import answer, file_names_only, frame, store
 
 router = APIRouter()
 
@@ -54,7 +54,9 @@ def jobs_view(request: Request, p: Principal) -> dict[str, Any]:
     settings = dict(ledger.get("settings") or {})
     for k in ("source", "path"):
         settings.pop(k, None)  # where the server keeps its settings file is not the reader's business
+    settings["problems"] = [file_names_only(x) for x in settings.get("problems") or []]
     ledger["settings"] = settings
+    ledger["problems"] = [file_names_only(x) for x in ledger.get("problems") or []]
     requests = []
     for e in sorted(st.find(Event, type=REQUEST_EVENT), key=lambda e: e.created_at, reverse=True):
         d = e.model_dump(mode="json")["data"]

@@ -26,7 +26,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 
 from rplat.api.auth import Principal, requires
-from rplat.api.routes._common import Missing, Refused, answer, frame, store
+from rplat.api.routes._common import Missing, Refused, answer, file_names_only, frame, store
 
 router = APIRouter()
 
@@ -66,7 +66,7 @@ def experiment_list(request: Request, p: Principal) -> dict[str, Any]:
             r = build_report(platform, ev.id)
         except ExperimentRefused as e:
             runs.append({"run_id": ev.id, "station": None, "started_at": ev.created_at.isoformat(), "budget": None,
-                         "finished": False, "winner": None, "problem": flat(e)})
+                         "finished": False, "winner": None, "problem": file_names_only(flat(e))})
             continue
         w = r.get("winner") or {}
         runs.append({"run_id": ev.id, "station": r["station"], "started_at": r["started_at"], "budget": r["budget"],
@@ -119,7 +119,7 @@ def keys_view(request: Request, p: Principal) -> dict[str, Any]:
     try:
         grants = KeyStore(request.app.state.platform.home).list()
     except KeyRefused as e:
-        return {"keys": [], "problem": str(e)}  # ``detail`` (the store's path) stays in the operator's own CLI
+        return {"keys": [], "problem": file_names_only(str(e))}  # ``detail`` (the store's path) stays in the operator's own CLI
     return {"keys": [g.public() for g in grants if g.workspace_id == p.workspace_id], "problem": None}
 
 

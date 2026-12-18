@@ -436,3 +436,91 @@ def test_a_fleet_run_or_rollout_id_that_is_not_one_is_not_found(screens):
     assert got.status_code == 200 and got.json()["comparison"] is None and "fleet_run" in got.json()["refused"]
     page = c.get(f"/web/workspaces/{WS}/fleet/runs/{plan}", headers=HTML).text
     assert "fleet_run records" in page
+
+
+def test_a_reports_write_error_and_reasons_name_files_never_the_servers_folders(fresh_screens):
+    """A report whose document could not be written keeps the error as the platform wrote it; the page and the API
+    name the file and leave out where the server keeps it, like every other reason they show."""
+    site = fresh_screens
+    x = ids(site)
+    where = f"{site.home}/acceptance/elsewhere/not-for-the-reader"
+    rid, _ = _report(site, x, written=False, write_error=f"PermissionError: [Errno 13] Permission denied: '{where}'",
+                     reasons=[f"document {where} was not written"])
+    c = site.client("eng")
+    got = c.get(f"/workspaces/{WS}/acceptance/{rid}")
+    page = c.get(f"/web/workspaces/{WS}/acceptance/{rid}", headers=HTML).text
+    listed = c.get(f"/workspaces/{WS}/acceptance").text
+    for text in (got.text, page, listed):
+        assert str(site.home) not in text
+    assert "not-for-the-reader" in got.json()["write_error"] and "not-for-the-reader" in page
+
+
+def test_a_spend_section_that_does_not_parse_is_said_and_names_no_folder(fresh_screens):
+    """``rplat ledger`` prints a settings problem (paid jobs are refused on it); the jobs screen says it too, and the
+    API gives it with the settings file named, not located."""
+    site = fresh_screens
+    settings = site.home / "improve.yaml"
+    settings.write_text(settings.read_text() + "spend: [not, a, mapping]\n")
+    c = site.client("eng")
+    got = c.get(f"/workspaces/{WS}/jobs")
+    assert str(site.home) not in got.text
+    problems = got.json()["ledger"]["settings"]["problems"]
+    assert problems and all(p.startswith("improve.yaml: section spend must be a mapping") for p in problems)
+    page = c.get(f"/web/workspaces/{WS}/jobs", headers=HTML).text
+    assert "Settings problem (paid jobs refused)" in page and "spend must be a mapping" in page
+    assert str(site.home) not in page
+
+
+def test_an_export_grant_with_no_recorded_decision_is_not_listed_as_allowed(fresh_screens):
+    """A grant row written past ``rplat data allow-export`` (no decision record behind it) does not count for the
+    export, so the session screen does not list it as allowed; it says why it is not counted."""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "data"))
+    from export_helpers import side_door_grant
+
+    from rplat.data.index import Index
+
+    site = fresh_screens
+    x = ids(site)
+    idx = Index(site.home / "index")
+    ep = next(e for e in idx.episodes(x["session"]) if "rlds" not in e.allowed_exports)
+    side_door_grant(idx, ep.id, "rlds", member_id="mem_0000000000000abc")
+    assert "rlds" in Index(site.home / "index").episode(ep.id).allowed_exports  # the index lists it
+    c = site.client("eng")
+    row = next(r for r in c.get(f"/workspaces/{WS}/sessions/{x['session']}").json()["episodes"]
+               if r["episode_id"] == ep.id)
+    assert "rlds" not in row["allowed_exports"]
+    assert any("no recorded decision allows its rlds export" in p for p in row["export_problems"])
+    page = c.get(f"/web/workspaces/{WS}/sessions/{x['session']}", headers=HTML).text
+    assert "not counted: no recorded decision allows its rlds export" in page
+
+
+def test_a_fleet_run_end_record_with_a_station_entry_that_is_not_one_still_reads(fresh_screens):
+    """A run's end record is data: an entry in its stations list that is not a mapping is skipped on the fleet
+    screen, never a server error."""
+    from rplat.api.routes.fleet import RUN_ENDED
+    from rplat.schema import Event, derived_id
+
+    site = fresh_screens
+    x = ids(site)
+    m = site.plat.meta
+    end = m.get(Event, derived_id("ev", x["plan"], RUN_ENDED))
+    d = end.model_dump(mode="json")
+    m.put(Event.model_validate({**d, "data": {**d["data"], "stations": [*d["data"]["stations"], "not a station"]}}))
+    c = site.client("eng")
+    assert c.get(f"/workspaces/{WS}/fleet").status_code == 200
+    assert c.get(f"/web/workspaces/{WS}/fleet", headers=HTML).status_code == 200
+    run = c.get(f"/workspaces/{WS}/fleet/runs/{x['plan']}")
+    assert run.status_code == 200 and len(run.json()["run"]["stations"]) == len(d["data"]["stations"])
+    assert c.get(f"/web/workspaces/{WS}/fleet/runs/{x['plan']}", headers=HTML).status_code == 200
+
+
+def test_file_names_only_cuts_absolute_paths_and_leaves_everything_else():
+    from rplat.api.routes._common import file_names_only, scrub
+
+    assert file_names_only("denied: '/srv/home/acceptance/x.md'") == "denied: 'x.md'"
+    assert file_names_only("/srv/home/improve.yaml: bad") == "improve.yaml: bad"
+    assert file_names_only("1/2 of a/b/c, ev_x") == "1/2 of a/b/c, ev_x"
+    assert scrub({"a": ["/x/y/z.md"], "n": 3, "/k/e/y": None}) == {"a": ["z.md"], "n": 3, "/k/e/y": None}

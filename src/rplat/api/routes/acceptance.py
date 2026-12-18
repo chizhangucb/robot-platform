@@ -29,7 +29,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query, Request
 
 from rplat.api.auth import Principal, requires
-from rplat.api.routes._common import Missing, answer, frame, get, store
+from rplat.api.routes._common import Missing, answer, file_names_only, frame, get, scrub, store
 
 router = APIRouter()
 
@@ -69,7 +69,7 @@ def acceptance_list(request: Request, p: Principal) -> dict[str, Any]:
         reports.append({"report_id": e.id, "station": d.get("station"), "station_id": e.station_id,
                         "verdict": "accepted" if ok else "not accepted", "accepted": ok,
                         "written": d.get("written") is True, "checkpoint_id": d.get("checkpoint_id"),
-                        "reasons": list(d.get("reasons") or []), "created_at": e.created_at.isoformat()})
+                        "reasons": scrub(list(d.get("reasons") or [])), "created_at": e.created_at.isoformat()})
     newest: dict[str, Any] = {}
     for r in reports:
         newest.setdefault(r["station_id"], r)
@@ -79,7 +79,7 @@ def acceptance_list(request: Request, p: Principal) -> dict[str, Any]:
                 for sid, name in sorted(names.items(), key=lambda x: (x[1], x[0]))]
     checks = [{"id": e.id, "station_id": e.station_id, "station": names.get(e.station_id, e.station_id),
                "checkpoint_id": e.data.get("checkpoint_id"), "regressed": e.data.get("regressed"),
-               "reasons": list(e.data.get("reasons") or []), "comparison_id": e.data.get("comparison_id"),
+               "reasons": scrub(list(e.data.get("reasons") or [])), "comparison_id": e.data.get("comparison_id"),
                "created_at": e.created_at.isoformat()}
               for e in sorted(st.find(Event, type=CHECK_EVENT), key=lambda e: (e.created_at, e.id),
                               reverse=True)[:REPORTS_SHOWN]]
@@ -100,7 +100,7 @@ def report_view(request: Request, p: Principal, report_id: str) -> dict[str, Any
     ev = st.try_get(Event, report_id) if is_id(report_id, "ev") else None
     if ev is None or ev.type != EVENT:
         raise Missing(f"acceptance report {report_id} not found")
-    d = ev.model_dump(mode="json")["data"]
+    d = scrub(ev.model_dump(mode="json")["data"])  # platform-written reasons: file names, never the server's folders
     files = d.pop("files", None) or {}
     doc = _document(request, report_id)
     d.pop("config", None)
@@ -118,14 +118,7 @@ def _document(request: Request, report_id: str) -> dict[str, Any]:
         read_report(request.app.state.platform, report_id)
         return {"verified": True, "problem": None}
     except (ValueError, OSError) as e:
-        return {"verified": False, "problem": _no_path(str(e), None)}
-
-
-def _no_path(text: str, files: Any) -> str:
-    """``read_report``'s reason with the server's folder left out: it names the document by its file name only."""
-    import re
-
-    return re.sub(r"(/[^\s:]+)+/(ev_[0-9a-z]+\.md)", r"\2", text)
+        return {"verified": False, "problem": file_names_only(str(e))}
 
 
 def factory_view(request: Request, p: Principal, sessions: list[str], takt: float | None) -> dict[str, Any]:
@@ -159,7 +152,7 @@ def factory_view(request: Request, p: Principal, sessions: list[str], takt: floa
         try:
             out["metrics"] = from_index(idx, chosen, workspace_id=p.workspace_id, takt_s=takt).to_dict()
         except FactoryRefused as e:
-            out["refused"] = str(e)
+            out["refused"] = file_names_only(str(e))
     return out
 
 
@@ -172,7 +165,7 @@ def twin_view(request: Request, p: Principal, station_id: str) -> dict[str, Any]
 
     s = get(store(request, p), Station, station_id, "sta")
     twin, numbers = twin_section(request.app.state.platform, s, p.workspace_id)
-    return {"station_id": s.id, "station": s.name, "twin": twin, "numbers": [n.to_dict() for n in numbers]}
+    return {"station_id": s.id, "station": s.name, "twin": scrub(twin), "numbers": [n.to_dict() for n in numbers]}
 
 
 # ---------------------------------------------------------------- API

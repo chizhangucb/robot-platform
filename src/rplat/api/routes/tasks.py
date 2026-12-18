@@ -27,7 +27,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query, Request
 
 from rplat.api.auth import Principal, requires
-from rplat.api.routes._common import Refused, answer, frame, get, store
+from rplat.api.routes._common import Refused, answer, file_names_only, frame, get, store
 
 router = APIRouter()
 
@@ -167,7 +167,7 @@ def advice_view(request: Request, p: Principal, comparison_id: str, rung: str | 
         a = advise_stored(st, c.id, rung_of_candidate=rung.strip(), target=target,
                           index=Index(request.app.state.platform.home / "index"))
     except AdviceRefused as e:
-        raise Refused(str(e)) from None
+        raise Refused(file_names_only(str(e))) from None
     out["advice"] = a.to_dict()
     return out
 

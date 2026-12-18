@@ -10,6 +10,7 @@
 {% include "recorded/_nav.html" %}
 {% set l = view.ledger %}
 {% if not l.ok %}<div class="note bad">The ledger does not check out: {{ l.problems | join("; ") }}</div>{% endif %}
+{% for x in l.settings.problems %}<div class="note bad">Settings problem (paid jobs refused): {{ x }}</div>{% endfor %}
 {% if view.alerts %}<div class="note bad">{{ view.alerts | length }} leftover alert(s): a resource was found billing with no running job.</div>{% endif %}
 {% if l.ok %}
 <div class="stats">

@@ -36,7 +36,7 @@
         <td class="num">{{ e.frames }}</td><td class="num">{{ e.duration_s | num(1) }}</td><td class="small">{{ e.end_reason or "" }}</td>
         <td class="small">{{ e.flags | join(", ") }}</td>
         <td class="small">{{ e.rights.provenance }}{% if e.rights.license %}, {{ e.rights.license }}{% endif %}</td>
-        <td class="small">{{ e.allowed_exports | join(", ") or "none" }}</td></tr>
+        <td class="small">{{ e.allowed_exports | join(", ") or "none" }}{% for x in e.export_problems %}<br><span class="muted">not counted: {{ x | flat }}</span>{% endfor %}</td></tr>
     {% endfor %}</tbody>
   </table></div>
   {% else %}<p class="empty">No episodes.</p>{% endif %}
