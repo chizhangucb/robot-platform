@@ -69,21 +69,30 @@ def _timing(t0: float, l0: tuple[float, ...]) -> dict[str, Any]:
 
 
 def _submit_text(r: dict[str, Any]) -> str:
+    from rplat.agent.dryrun import warning
+
     dr, b = r["dry_run"], r["binding"]
     return "\n".join([f"agent motion {r['sha256']}",
                       f"  station {r['station']} ({r['station_id']})  bound to snapshot {b['snapshot_id']}, "
                       f"calibration {b['calibration_digest'][:16]}",
                       f"  dry run passed: {dr['rows']} steps, {dr['seconds']} s on an arm that tracks exactly",
+                      *([f"  {warning(dr)}"] if warning(dr) else []),
                       "  not reviewed: a person runs `rplat motion review <sha256>` before it can run"])
 
 
 def _run_text(r: dict[str, Any]) -> str:
-    lines = [f"agent motion {r['sha256']}  approved by {', '.join(r['approved_by'])}",
+    lines = [f"agent motion {r['sha256']}  approved by {', '.join(r['approved_by']) or 'nobody'} (the final check, "
+             "once System 0 armed)",
              f"  session {r['session_id']} ({r['file_state']})  episode {r['episode_id']}  {r['end_reason']}",
              f"  motion {'ran to its end' if r['completed'] else 'did not finish'}; steps: "
              + "; ".join(f"{s['skill']} {s['state']}" for s in r["steps"])]
     if r.get("stopped"):
         lines.append(f"  stopped: {r['stopped']}")
+    if r.get("clamped_rows"):
+        lines.append(f"  System 0 clamped {r['clamped_rows']} of the motion's rows (the arm lagged its path; the dry "
+                     "run's arm tracks exactly)")
+    if r.get("stopped_by_check"):
+        lines.append(f"  stopped by the check at {r['stopped_by_check']['stage']}: {r['stopped_by_check']['reason']}")
     return "\n".join(lines)
 
 

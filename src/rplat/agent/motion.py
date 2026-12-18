@@ -20,14 +20,23 @@ How it holds:
    snapshot's calibrations and the device's own calibration. Any change voids it; to run again the motion is
    submitted again (new bytes, a new sha256, bound to the calibration now) and a person reviews the new artifact.
 3. **A person reviews it.** The reviewer is a live person member of the workspace whose roles may start motion
-   on that station: ``session:start`` assigned to it, or on a simulated station ``sim:run`` or ``station:assign``. Never an agent: an agent member, a shell holding an agent key (``RPLAT_AGENT_KEY``), or nobody at all is
+   on that station: ``session:start`` assigned to it, or on a simulated station ``sim:run`` or ``station:assign``.
+   Never an agent: an agent member, a shell holding an agent key (``RPLAT_AGENT_KEY``), or nobody at all is
    refused. A run checks every approver again, and any rejection of those bytes refuses it.
 4. **Dry-run first.** ``submit`` dry-runs the motion (``rplat.agent.dryrun``) and stores nothing unless it passes; a
    run dry-runs it again against the station's limits now, before anything moves.
-5. **No new path to the arm.** A run is a plan run on the cell's path: the station check, System 0, the start pose
+5. **Checked last once armed, and while it runs** (``RunChecks``). The reviews of exactly these bytes, the binding
+   and the station's enrolment are read again before the session is made, then once more as the final check, after
+   System 0 has armed and before its first command (the loop's ``on_armed``: on sim time nothing between that check
+   and the command waits), again at the motion's first policy call, and every ``RECHECK_S`` of station time while
+   it runs (the loop's ``tick_guard``). Anything off after arming stops the motion by setting the station's stop
+   latch (the normal stop path: latched, the session sealed and indexed, ADR 0007), with the check's reason; caught
+   by the final check, no command went out and the run is refused. The run record names the approvals the final
+   check accepted.
+6. **No new path to the arm.** A run is a plan run on the cell's path: the station check, System 0, the start pose
    gate, the session file and the index, a stop latching and sealing as in any session (ADR 0007). Agents never
    start real motion (ADR 0005, ADR 0021): a real robot is refused before anything moves, and no start token is made,
-   held or passed here.
+   held or passed here. The station config's robot must be the arm the station is enrolled with.
 
 Records (meta ``Event`` rows, no schema change): ``agent_motion_submitted`` (id derived from workspace and sha256),
 ``agent_motion_reviewed``, ``agent_motion_run`` and ``agent_motion_refused`` (every refusal, with its stage and
@@ -61,6 +70,8 @@ MOTION_SKILL = "agent_motion"
 PLANNER_ADAPTER = "agent_motion"
 PLANNER_VERSION = "agent_motion@1"
 BLOB_PREFIX = "agent_motion"
+#: while a motion runs, its reviews, binding and enrolment are read again at least this often (station time)
+RECHECK_S = 0.25
 EV_SUBMITTED = "agent_motion_submitted"
 EV_REVIEWED = "agent_motion_reviewed"
 EV_RUN = "agent_motion_run"
@@ -395,7 +406,8 @@ def virtual_arm(snap: Any, motion: Mapping[str, Any], episode_s: float) -> Any:
                           max_step=tuple(float(lim.max_step[i]) for i in idx),
                           max_speed=tuple(float(lim.max_speed[i]) for i in idx),
                           start=tuple(float(x) for x in start), dt=1.0 / rate, steps_per_call=STEPS_PER_CALL,
-                          max_rows=max(1, int(episode_s * rate)))
+                          max_rows=max(1, int(episode_s * rate)),
+                          tick_ns=round(1e9 / rate))  # the loop's period (``LoopSettings.period_ns``)
     except ValueError as e:
         raise MotionRefused(f"the station's limits make no arm to dry-run against: {e}") from None
 
@@ -421,9 +433,12 @@ class MotionSkills:
 
     TOL = 0.02
 
-    def __init__(self, motion: Mapping[str, Any], rate_hz: float, sha: str | None = None, max_steps: int = 100_000):
+    def __init__(self, motion: Mapping[str, Any], rate_hz: float, sha: str | None = None, max_steps: int = 100_000,
+                 on_step: Any = None):
         from rplat.agent.cell import HORIZON
 
+        #: called at the start of every step, before the chunk is planned (a run's ``RunChecks.step``)
+        self.on_step = on_step
         self.motion = dict(motion)
         self.arm, self.joints = motion["arm"], tuple(motion["joints"])
         self.dt, self.horizon, self.max_steps = 1.0 / float(rate_hz), HORIZON, max_steps
@@ -474,6 +489,8 @@ class MotionSkills:
 
         if self._run is None:
             raise RuntimeError("no skill is running")
+        if self.on_step is not None:
+            self.on_step()
         check_input(self.observation_spec(MOTION_SKILL), inp)
         q = np.asarray(inp.observations[f"{self.arm}/joint_states"], dtype=float)
         run = self._run
@@ -777,15 +794,114 @@ class MotionRun:
     sha: str
     run: Any  # rplat.agent.cell.PlanRun
     dry_run: Any
-    approved: list[str]
+    approved: list[str]  # the approvals the final check accepted (after System 0 armed, before its first command)
+    stopped_by_check: dict[str, Any] | None = None  # {stage, reason}: a check that stopped the motion
 
     @property
     def completed(self) -> bool:
-        return bool(self.run.completed)
+        return bool(self.run.completed) and self.stopped_by_check is None
+
+    @property
+    def clamped_rows(self) -> int:
+        """Rows of the motion System 0 changed before they went out (the episode's ``clamped`` flags)."""
+        ep = self.run.episode
+        return int((getattr(ep, "flags", None) or {}).get("clamped", 0)) if ep is not None else 0
 
     def to_dict(self) -> dict[str, Any]:
         return {"sha256": self.sha, "approved_by": list(self.approved), "dry_run": self.dry_run.to_dict(),
-                **self.run.to_dict()}
+                **self.run.to_dict(), "stopped_by_check": self.stopped_by_check, "clamped_rows": self.clamped_rows}
+
+
+class RunChecks:
+    """A run's checks once it is past ``ready``: the reviews of exactly these bytes (an approval that still counts and
+    no rejection), the binding (the station by name and id, the calibrations of its current snapshot and of the
+    device, read now) and the station's enrolment (its current snapshot is the one the run's station check passed).
+
+    - ``check()``: all of them, or ``MotionRefused`` naming every fault; returns the review state.
+    - ``armed(snapshot)``: the final check, called by the loop once System 0 has armed and before the scene reset
+      and the first command. Its review state is what the run record names.
+    - ``step()``: at the motion's first policy call after arming, before its first chunk is planned.
+    - ``tick(t_ns)``: on every tick of the open episode; checks every ``every`` ticks (``RECHECK_S`` of station
+      time, 7 ticks at 30 Hz).
+
+    After arming, a check that fails (or cannot run) stops the motion through the normal stop path: the station's
+    stop latch is set with the reason, so System 0 refuses every write after it, the episode ends ``stop_latch`` and
+    the session is sealed (ADR 0007); a person clears the latch. ``stopped`` is ``(stage, reason)`` of the first
+    check that stopped it."""
+
+    def __init__(self, platform: Any, workspace_id: str, station: str, loaded: Loaded, rate_hz: float,
+                 snapshot_id: str):
+        self.platform, self.workspace_id, self.station, self.loaded = platform, workspace_id, station, loaded
+        self.every = max(1, int(RECHECK_S * float(rate_hz)))
+        #: the snapshot ``ready`` dry-ran against (its limits): the run's station check must pass this very one, and
+        #: it must stay the station's current snapshot
+        self.snapshot_id = snapshot_id
+        self.armed_ok = False  # the final check ran (System 0 armed)
+        self.final: dict[str, Any] | None = None  # the review state the final check accepted
+        self.stopped: tuple[str, str] | None = None
+        self.checks = 0
+        self._ticks = 0
+        self._stepped = False
+
+    def check(self) -> dict[str, Any]:
+        self.checks += 1
+        meta = self.platform.meta
+        problems: list[str] = []
+        try:
+            reviews = approved_reviews(self.platform, self.workspace_id, self.loaded)
+        except MotionRefused as e:
+            reviews, problems = None, [str(e)]
+        problems += calibration_problems(self.platform, self.workspace_id, self.station, self.loaded.doc)
+        try:
+            snap = current(meta, find_station(meta, self.workspace_id, self.station))
+        except MotionRefused as e:
+            problems.append(str(e))
+        else:
+            if snap.id != self.snapshot_id:
+                problems.append(f"station {self.station} was enrolled again since the run's checks (snapshot "
+                                f"{self.snapshot_id} dry-run against, {snap.id} now)")
+        if problems:
+            raise MotionRefused("; ".join(dict.fromkeys(problems)))
+        assert reviews is not None
+        return reviews
+
+    def _stop_unless_ok(self, stage: str) -> dict[str, Any] | None:
+        if self.stopped is not None:
+            return None
+        try:
+            return self.check()
+        except Exception as e:  # noqa: BLE001 (a check that cannot run stops the motion: fail closed, named)
+            why = str(e) if isinstance(e, MotionRefused) else f"the check could not run: {type(e).__name__}: {e}"
+            self.stop(stage, why)
+            return None
+
+    def stop(self, stage: str, reason: str) -> None:
+        from rplat.safety import station_latch
+
+        if self.stopped is None:
+            self.stopped = (stage, reason)
+        station_latch(self.loaded.doc["station_id"]).set(
+            f"agent motion check ({stage}): {flat(reason)[:400]}", by="agent_motion")
+
+    def armed(self, snapshot: Any) -> None:
+        self.armed_ok = True
+        checked = getattr(snapshot, "id", None)
+        if checked != self.snapshot_id:
+            self.stop("armed", f"the run's station check passed snapshot {flat(checked)}, not {self.snapshot_id}, "
+                               f"the one the motion was dry-run against: station {self.station} was enrolled again")
+            return
+        self.final = self._stop_unless_ok("armed")
+
+    def step(self) -> None:
+        if not self.armed_ok or self._stepped:
+            return  # before arming (the loop's warm-up call) the final check has not run; after the first, ticks do
+        self._stepped = True
+        self._stop_unless_ok("first_call")
+
+    def tick(self, t_ns: int) -> None:
+        self._ticks += 1
+        if self._ticks % self.every == 0:
+            self._stop_unless_ok("running")
 
 
 def ready(platform: Any, wiring: Any, sha: Any, *, workspace_id: str, episode_s: float,
@@ -820,6 +936,11 @@ def ready(platform: Any, wiring: Any, sha: Any, *, workspace_id: str, episode_s:
     if latched:
         raise MotionRefused(latched[0])
     snap = current(platform.meta, station)
+    dev = arm_device(snap, wiring.role)
+    if dev.adapter != wiring.robot:
+        raise MotionRefused(f"the station config's robot {flat(wiring.robot)!r} is not the arm station "
+                            f"{wiring.station} is enrolled with ({flat(dev.adapter)!r}, snapshot {snap.id}): a run "
+                            "drives only the enrolled arm")
     dr = dry_run_motion(platform, loaded.doc["motion"], snap, episode_s, loaded.sha)
     if not dr.ok:
         raise MotionRefused(f"the dry run failed: {dr.reason}", dry_run=dr)
@@ -827,10 +948,13 @@ def ready(platform: Any, wiring: Any, sha: Any, *, workspace_id: str, episode_s:
 
 
 def run_motion(platform: Any, wiring: Any, sha: Any, *, workspace_id: str, allow_fakes: bool = False,
-               episode_s: float | None = None, seed: int = 0, sim_time: bool = True) -> MotionRun:
+               episode_s: float | None = None, seed: int = 0) -> MotionRun:
     """Run a reviewed artifact on ``wiring``'s station: every check of ``ready``, then the cell's plan path (station
-    check, System 0, one recorded session). The reviews and the binding are checked once more inside the run, after
-    the station check and before the first command. Refusals are recorded and raised as ``MotionRefused``; nothing moved."""
+    check, System 0, one recorded session, on sim time). ``RunChecks`` reads the reviews, the binding and the
+    enrolment again before the session is made, as the final check once System 0 has armed (before its first
+    command), at the first policy call and every ``RECHECK_S`` while the motion runs. Refusals are recorded and raised
+    as ``MotionRefused``; nothing moved. A check that stops a running motion is in the run record
+    (``stopped_by_check``)."""
     from rplat import stop_signals
     from rplat.agent.cell import DEFAULT_EPISODE_S, PlanRefused, ensure_planner_config, run_plan_session
     from rplat.data.index import Index
@@ -853,14 +977,11 @@ def run_motion(platform: Any, wiring: Any, sha: Any, *, workspace_id: str, allow
                              "dry_run": e.dry_run.to_dict() if e.dry_run is not None else None}) from None
     doc = loaded.doc
     rate = float(snap.control_hz)
+    checks = RunChecks(platform, workspace_id, wiring.station, loaded, rate, snap.id)
 
     def make_skills() -> Any:
-        # after the station check and before the first command: the reviews and the binding, read again
-        approved_reviews(platform, workspace_id, loaded)
-        problems = calibration_problems(platform, workspace_id, wiring.station, doc)
-        if problems:
-            raise MotionRefused("; ".join(problems))
-        return MotionSkills(doc["motion"], rate, loaded.sha)
+        checks.check()  # before the session is made: refused here, nothing is made
+        return MotionSkills(doc["motion"], rate, loaded.sha, on_step=checks.step)
 
     lock = Index(platform.home / "index").locked()
     task = L.ensure_task(meta, workspace_id, lock)
@@ -870,13 +991,20 @@ def run_motion(platform: Any, wiring: Any, sha: Any, *, workspace_id: str, allow
     try:
         run = run_plan_session(platform, wiring, plan=[dict(s) for s in PLAN], make_skills=make_skills,
                                planner_config=pc, task=task, workspace_id=workspace_id, seed=seed,
-                               episode_s=episode_s, sim_time=sim_time, allow_fakes=allow_fakes,
-                               instruction=f"agent motion {loaded.sha[:12]}")
+                               episode_s=episode_s, sim_time=True, allow_fakes=allow_fakes,
+                               instruction=f"agent motion {loaded.sha[:12]}", on_armed=checks.armed,
+                               tick_guard=checks.tick)
     except (MotionRefused, Refused, PlanRefused, L.StationBlocked, ValueError) as e:
         reason = str(e) if not isinstance(e, L.StationBlocked) else f"the station check did not pass: {L.with_notes(e)}"
         raise _refuse(platform, workspace_id, "run", MotionRefused(reason), sha=loaded.sha,
                       station_id=doc["station_id"]) from None
-    out = MotionRun(loaded.sha, run, dr, reviews["approved"])
+    stopped = None if checks.stopped is None else {"stage": checks.stopped[0], "reason": checks.stopped[1]}
+    if stopped is not None and stopped["stage"] == "armed":  # the final check: no command went out
+        raise _refuse(platform, workspace_id, "run", MotionRefused(
+            f"{stopped['reason']} (checked once System 0 armed, before its first command; the station's stop latch "
+            "is set and a person clears it)"), sha=loaded.sha, station_id=doc["station_id"],
+            extra={"session_id": run.session.session_id, "check": "armed", "file_state": run.session.file_state})
+    out = MotionRun(loaded.sha, run, dr, list((checks.final or {}).get("approved") or []), stopped)
     meta.put(Event(workspace_id=workspace_id, station_id=doc["station_id"], session_id=run.session.session_id,
                    episode_id=run.episode.episode_id if run.episode else None, type=EV_RUN, data=out.to_dict()))
     return out
@@ -894,9 +1022,13 @@ def render_artifact(shown_: Mapping[str, Any]) -> str:
              f"  speed {m['speed']:g} rad/s, {len(m['waypoints'])} waypoints:"]
     lines += [f"    {i}: [{', '.join(f'{x:.4f}' for x in w)}]" for i, w in enumerate(m["waypoints"])]
     lines.append(f"  note: {shown(m['note']) if m.get('note') is not None else '(none)'}")
+    from rplat.agent.dryrun import warning
+
     dr = shown_.get("dry_run") or {}
     lines.append(f"  dry run at submit: {'passed' if dr.get('ok') else 'not passed'}, {dr.get('rows')} steps, "
                  f"{dr.get('seconds')} s on an arm that tracks exactly")
+    if warning(dr):
+        lines.append(f"  {warning(dr)}")
     lines.append(f"  reviews: approved by {[flat(x) for x in rv['approved']] or 'nobody'}, rejected by "
                  f"{[flat(x) for x in rv['rejected']] or 'nobody'}" + (f"; {flat('; '.join(rv['void']))}"
                                                                          if rv["void"] else ""))

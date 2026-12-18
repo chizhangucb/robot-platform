@@ -157,6 +157,23 @@ def device(platform):
     return SimCalibrationDevice(platform.workdir("stations", "sim6") / "device")
 
 
+def reenrol(platform, wiring, watchdog_s=0.4):
+    """Enrol sim6 again (``--replace``) with its calibration unchanged and another safety setting (``watchdog_s``):
+    a new current snapshot, the same calibration digests. Returns the new snapshot."""
+    from dataclasses import replace
+
+    from rplat.station import calibration as cal
+    from rplat.station import snapshot as snap
+    from rplat.station.discovery import SimStation
+
+    station = snap.ensure_station(platform.meta, "sim6", WS)
+    files = cal.CalibrationFile(platform.workdir("stations", "sim6") / "calibration", station.id, WS)
+    with SimStation(replace(wiring.nominal(), safety={**wiring.safety, "watchdog_s": watchdog_s}), True) as live:
+        snap.enroll(platform.meta, platform.blob, station, live.found(), live.sensors, files, device(platform),
+                    wiring.control_hz, replace=True, safety_profile=live.safety_profile())
+    return snap.current_snapshot(platform.meta, station)
+
+
 def recalibrate(platform, wiring, offset=0.01, enrol=True):
     """Give the sim arm's device a new calibration and, with ``enrol``, enrol it again (``--replace``): the station's
     calibration changes. Returns the new current snapshot (or the old one when not enrolled again)."""

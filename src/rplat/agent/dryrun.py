@@ -21,23 +21,33 @@ What trips it (``Trip``), each with a named reason, while it is armed:
 - ``import``: a module loaded while armed. The wires sit on the classes loaded when the dry run is armed, so a class
   loaded after it would carry none: an ``import`` statement trips at once, and any module new in ``sys.modules`` at
   the end (``importlib.import_module`` raises no audit event of its own) fails the dry run after.
+- ``watcher``: the tripwire check itself failed on an event (an exception while classifying it). A check that cannot
+  say what an event reached never lets it through.
 
 The file, network, bus, process and native wires are a Python audit hook (``sys.addaudithook``), installed once per
 process and inert unless a dry run is armed. A trip is recorded first and then raised into the caller; the dry run
-fails on any recorded trip, so code that catches the exception and carries on still fails.
+fails on any recorded trip, so code that catches the exception and carries on still fails. Python drops a new audit
+hook without a word when a hook already in place refuses it, so every dry run, once armed and before the driver is
+built, raises a private audit event (``PROBE_EVENT``, with a fresh nonce) and fails unless the hook saw it: no
+tripwires, no pass.
 
-Every row is checked as System 0 would check it, against the station's limits for this arm (from its snapshot's
-safety profile): finite, inside the joint limits, and no farther from the last row than ``max_step`` or than
-``max_speed`` allows in one step. A row System 0 would clamp fails the dry run: a motion that only runs clamped is
-not the motion a person reviewed. The motion must also finish (its driver says every step ended ok) within the
-episode's rows.
+Every row is checked with System 0's own arithmetic (``SafetyLimits`` from the station's snapshot, the steps of
+``System0.command``): the row clipped to the joint limits, its move from the last applied row clipped to ``max_step``
+and then to ``max_speed`` times the loop's tick (``round(1e9 / rate)`` ns, the sim clock's step), each compared
+exactly, as System 0 compares, with no tolerance. The virtual arm is moved to the row System 0 would apply, and the
+first row it would change (``joint``, ``step`` or ``speed``) fails the dry run, named by its row, call and joint: a
+motion that only runs clamped is not the motion a person reviewed. The motion must also finish (its driver says every
+step ended ok) within the episode's rows.
 
 Every wire watches the thread the dry run steps the motion on; the process's other threads (a server's, a session
 writer's) go on as before and are never tripped. A motion's code that starts a thread trips (``process``) before the
 thread runs.
 
 Scope, stated so nobody reads more into a pass: the arm here tracks every row exactly; the real arm lags, so a run
-can take longer than the dry run said. Writes through a handle opened before the dry run (a file object, the meta
+can take longer than the dry run said, and a path follower that plans from where the arm reads can ask a little more
+of a row than here. System 0 still clamps every row of the real run; the dry run's verdict is that the motion, run as
+written on an arm that tracks, needs no clamp. How close it comes is ``DryRun.peak``; past ``NEAR_LIMIT`` submit and
+review say so (``warning``), and a run reports the rows System 0 clamped. Writes through a handle opened before the dry run (a file object, the meta
 store's connection) raise no audit event, and work handed to a thread that was already running is not watched; the
 dry run gives the driver neither. The whole dry run holds System 0's arming lock (``run_if_none_armed``): it never
 runs beside armed motion in this process, and nothing in this process arms until it ends.
@@ -52,12 +62,16 @@ import sys
 import tempfile
 import threading
 import types
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-TRIP_KINDS = ("arm_write", "bus", "file", "network", "process", "native", "import")
-EPS = 1e-9
+TRIP_KINDS = ("arm_write", "bus", "file", "network", "process", "native", "import", "watcher")
+#: the private audit event a dry run raises once armed, to prove its hook is in place (a refused hook is silent)
+PROBE_EVENT = "rplat.agent.dryrun.probe"
+#: a passed dry run whose fastest row uses more than this share of System 0's one-step allowance is reported as near
+#: the limit (``DryRun.near_limit``): on sim6, motions over about half the allowance saw a row clamped in a real run
+NEAR_LIMIT = 0.5
 
 #: audit events that reach the network, start a process or thread, or load native code: tripped outright
 NETWORK_EVENTS = frozenset({"urllib.Request", "http.client.connect", "http.client.send", "ftplib.connect",
@@ -103,6 +117,13 @@ class VirtualArm:
     dt: float
     steps_per_call: int
     max_rows: int
+    #: the loop's tick in ns, the time System 0 counts between two rows (the sim clock moves by exactly this). None:
+    #: ``round(dt * 1e9)``
+    tick_ns: int | None = None
+
+    @property
+    def tick(self) -> int:
+        return round(self.dt * 1e9) if self.tick_ns is None else self.tick_ns
 
     def __post_init__(self) -> None:
         n = len(self.names)
@@ -120,7 +141,7 @@ class VirtualArm:
             raise ValueError("the virtual arm's start pose is outside its limits")
         if not (math.isfinite(self.dt) and self.dt > 0):
             raise ValueError("the virtual arm's dt must be a finite number > 0")
-        for what in ("steps_per_call", "max_rows"):
+        for what in ("steps_per_call", "max_rows", "tick"):
             v = getattr(self, what)
             if isinstance(v, bool) or not isinstance(v, int) or v < 1:
                 raise ValueError(f"the virtual arm's {what} must be a whole number >= 1")
@@ -139,6 +160,14 @@ class DryRun:
     finished: bool = False
     end_pose: tuple[float, ...] | None = None
     dt: float | None = None
+    #: the largest share of System 0's allowance for one row (the smaller of ``max_step`` and ``max_speed`` times the
+    #: tick, per joint) that any row used: under 1 for every row that passed. Near 1, a real arm that lags its path can
+    #: see System 0 clamp a row the follower re-plans from where the arm reads (``NEAR_LIMIT``)
+    peak: float = 0.0
+
+    @property
+    def near_limit(self) -> bool:
+        return self.peak > NEAR_LIMIT
 
     @property
     def seconds(self) -> float:
@@ -148,7 +177,19 @@ class DryRun:
     def to_dict(self) -> dict[str, Any]:
         return {"ok": self.ok, "reason": self.reason, "trips": [{"kind": k, "detail": d} for k, d in self.trips],
                 "calls": self.calls, "rows": self.rows, "finished": self.finished, "seconds": round(self.seconds, 4),
-                "end_pose": None if self.end_pose is None else list(self.end_pose)}
+                "end_pose": None if self.end_pose is None else list(self.end_pose), "peak_limit_use": round(self.peak, 4),
+                "near_limit": self.near_limit}
+
+
+def warning(dry_run: Any) -> str | None:
+    """What a person should know before running a motion that passed: rows near System 0's limits. From a
+    ``DryRun`` or its ``to_dict``; None when nothing is near."""
+    d = dry_run.to_dict() if isinstance(dry_run, DryRun) else dry_run
+    if not isinstance(d, Mapping) or not d.get("near_limit"):
+        return None
+    return (f"warning: its fastest row uses {100 * float(d.get('peak_limit_use') or 0):.0f}% of what System 0 lets "
+            "through in one step; on an arm that lags, the follower re-plans from where the arm reads and System 0 "
+            "may clamp a row (the run reports how many)")
 
 
 @dataclass
@@ -159,6 +200,8 @@ class _Armed:
     thread: int = field(default_factory=threading.get_ident)  # the thread the dry run steps the motion on
     trips: list[tuple[str, str]] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
+    nonce: str = field(default_factory=lambda: os.urandom(16).hex())  # what this dry run's probe carries
+    probed: bool = False  # the hook saw this dry run's probe: its tripwires are in place
 
     def trip(self, kind: str, detail: str) -> None:
         with self.lock:
@@ -258,7 +301,13 @@ def _hook(event: str, args: tuple) -> None:
         return  # another thread of this process (a server's, a writer's) is never the dry run's
     _IN_HOOK.on = True  # what the check itself does (realpath) is never checked again
     try:
+        if event == PROBE_EVENT:
+            if args and args[0] == armed.nonce:
+                armed.probed = True
+            return
         found = _classify(event, args, armed.root)
+    except Exception as e:  # noqa: BLE001 (a check that cannot classify an event trips: never let through)
+        found = ("watcher", f"the tripwire check of {flat_path(event)} failed: {type(e).__name__}: {e}"[:300])
     finally:
         _IN_HOOK.on = False
     if found is not None:
@@ -266,6 +315,8 @@ def _hook(event: str, args: tuple) -> None:
 
 
 def _install_hook() -> None:
+    """Add the audit hook once per process. Whether it is really in place is proved per dry run (``PROBE_EVENT``):
+    Python drops a hook silently when a hook already there refuses it."""
     global _HOOKED
     with _HOOK_LOCK:
         if not _HOOKED:
@@ -326,25 +377,68 @@ def _write_boundary(armed: _Armed):
             setattr(cls, name, orig)
 
 
-def _check_row(arm: VirtualArm, row: Sequence[float], pose: Sequence[float], at: int) -> str | None:
-    """Why System 0 would not let ``row`` through unchanged from ``pose``, or None."""
+def system0_applies(arm: VirtualArm, row: Sequence[float], prev: Sequence[float]) -> tuple[Any, tuple[str, ...]]:
+    """``(applied, clamped)``: what ``System0.command`` would write for ``row`` after ``prev`` (the last applied row)
+    with this arm's limits and one loop tick between the two, and which of its clamps changed it (``joint``, ``step``,
+    ``speed``), computed with System 0's own steps, exactly (no tolerance). A workspace limit is not checked here:
+    the cell's System 0 runs with no forward kinematics, so it applies none."""
+    import numpy as np
+
+    lo, hi = np.asarray(arm.lo, dtype=float), np.asarray(arm.hi, dtype=float)
+    ms, msp = np.asarray(arm.max_step, dtype=float), np.asarray(arm.max_speed, dtype=float)
+    cmd, prev_ = np.asarray(row, dtype=float), np.asarray(prev, dtype=float)
+    clamped = []
+    a = np.minimum(np.maximum(cmd, lo), hi)
+    if (a != cmd).any():
+        clamped.append("joint")
+    d = a - prev_
+    dc = np.minimum(np.maximum(d, -ms), ms)
+    if (dc != d).any():
+        clamped.append("step")
+        d = dc
+    dt = arm.tick * 1e-9  # System 0: (now - the last write's return) * 1e-9, one sim tick apart
+    sp = msp * (dt if dt > 0 else 0.0)
+    dc = np.minimum(np.maximum(d, -sp), sp)
+    if (dc != d).any():
+        clamped.append("speed")
+        d = dc
+    if clamped and clamped[-1] != "joint":
+        a = prev_ + d
+    return np.minimum(np.maximum(a, lo), hi), tuple(clamped)
+
+
+def _check_row(arm: VirtualArm, row: Sequence[float], pose: Sequence[float], at: int,
+               call: int | None = None) -> str | None:
+    """Why System 0 would not let ``row`` through unchanged from ``pose``, or None. Names the row, the call that
+    planned it, the first joint changed and by which clamp."""
+    where = f"row {at}" + (f" (call {call})" if call is not None else "")
     if len(row) != len(arm.names):
-        return f"row {at} has {len(row)} values for {len(arm.names)} joints"
-    for j, (x, q) in enumerate(zip(row, pose)):
-        name = arm.names[j]
+        return f"{where} has {len(row)} values for {len(arm.names)} joints"
+    for j, x in enumerate(row):
         if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x):
-            return f"row {at}: {name} is {x!r}, not a finite number"
-        if not arm.lo[j] - EPS <= x <= arm.hi[j] + EPS:
-            return (f"row {at}: {name} at {x:.4f} is outside the station's limits [{arm.lo[j]:.4f}, "
-                    f"{arm.hi[j]:.4f}]: System 0 would clamp it")
-        d = abs(x - q)
-        if d > arm.max_step[j] + EPS:
-            return (f"row {at}: {name} moves {d:.4f} in one step, more than the station's max_step "
-                    f"{arm.max_step[j]:.4f}: System 0 would clamp it")
-        if d / arm.dt > arm.max_speed[j] + EPS:
-            return (f"row {at}: {name} moves at {d / arm.dt:.4f} per second, more than the station's max_speed "
-                    f"{arm.max_speed[j]:.4f}: System 0 would clamp it")
-    return None
+            return f"{where}: {arm.names[j]} is {x!r}, not a finite number"
+    applied, clamped = system0_applies(arm, row, pose)
+    if not clamped:
+        return None
+    j = next(i for i, (x, y) in enumerate(zip(row, applied)) if float(x) != float(y))
+    name, x, q = arm.names[j], float(row[j]), float(pose[j])
+    d = abs(x - q)
+    if clamped[0] == "joint":
+        why = f"{name} at {x:.10g} is outside the station's limits [{arm.lo[j]:.10g}, {arm.hi[j]:.10g}]"
+    elif clamped[0] == "step":
+        why = f"{name} moves {d:.10g} in one step, more than the station's max_step {arm.max_step[j]:.10g}"
+    else:
+        why = (f"{name} moves {d:.10g} in one tick of {arm.tick} ns, more than the station's max_speed "
+               f"{arm.max_speed[j]:.10g} allows ({arm.max_speed[j] * arm.tick * 1e-9:.10g})")
+    return f"{where}: {why}: System 0 would clamp it ({', '.join(clamped)}) to {float(applied[j]):.10g}"
+
+
+def _limit_use(arm: VirtualArm, row: Sequence[float], pose: Sequence[float]) -> float:
+    """The share of System 0's one-step allowance (the smaller of ``max_step`` and ``max_speed`` times the tick) the
+    move from ``pose`` to ``row`` uses, on the joint that uses the most."""
+    dt = arm.tick * 1e-9
+    return max(abs(float(x) - float(q)) / min(ms, sp * dt)
+               for x, q, ms, sp in zip(row, pose, arm.max_step, arm.max_speed))
 
 
 def _step(make_driver: Callable[[], Any], arm: VirtualArm) -> DryRun:
@@ -361,7 +455,7 @@ def _step(make_driver: Callable[[], Any], arm: VirtualArm) -> DryRun:
     names = tuple(driver.action_spec().names)
     if names != arm.names:
         return DryRun(False, f"the motion drives {list(names)}, the station's arm is {list(arm.names)}")
-    pose, calls, rows = list(arm.start), 0, 0
+    pose, calls, rows, peak = list(arm.start), 0, 0, 0.0
     while rows < arm.max_rows:
         chunk = driver.infer(PolicyInput(observations={key: np.asarray(pose, dtype=float)},
                                          time_ns=int(round((rows + 1) * arm.dt * 1e9))))  # the loop's clock
@@ -373,9 +467,10 @@ def _step(make_driver: Callable[[], Any], arm: VirtualArm) -> DryRun:
                           end_pose=tuple(pose), dt=arm.dt)
         for i in range(min(arm.steps_per_call, chunk.horizon)):
             row = tuple(chunk.row(i))
-            why = _check_row(arm, row, pose, rows)
+            why = _check_row(arm, row, pose, rows, calls)
             if why is not None:
-                return DryRun(False, why, calls=calls, rows=rows, end_pose=tuple(pose), dt=arm.dt)
+                return DryRun(False, why, calls=calls, rows=rows, end_pose=tuple(pose), dt=arm.dt, peak=peak)
+            peak = max(peak, _limit_use(arm, row, pose))
             pose, rows = [float(x) for x in row], rows + 1
             if rows >= arm.max_rows:
                 break
@@ -385,8 +480,8 @@ def _step(make_driver: Callable[[], Any], arm: VirtualArm) -> DryRun:
             f"the motion does not reach its last waypoint within the episode ({arm.max_rows} steps, "
             f"{arm.max_rows * arm.dt:.1f} s)")
         return DryRun(False, f"the motion did not finish: {why}", calls=calls, rows=rows, end_pose=tuple(pose),
-                      dt=arm.dt)
-    return DryRun(True, None, calls=calls, rows=rows, finished=True, end_pose=tuple(pose), dt=arm.dt)
+                      dt=arm.dt, peak=peak)
+    return DryRun(True, None, calls=calls, rows=rows, finished=True, end_pose=tuple(pose), dt=arm.dt, peak=peak)
 
 
 def _armed_run(make_driver: Callable[[], Any], arm: VirtualArm, armed: _Armed) -> DryRun:
@@ -404,7 +499,12 @@ def _armed_run(make_driver: Callable[[], Any], arm: VirtualArm, armed: _Armed) -
         loaded = set(sys.modules)
         _ARMED = armed
         try:
-            result = _step(make_driver, arm)
+            sys.audit(PROBE_EVENT, armed.nonce)  # every dry run, before the driver exists: are the wires up?
+            if not armed.probed:
+                failure = ("the tripwires are not in place: the dry run's audit hook did not see its own probe "
+                           "(a hook already in this process may refuse new ones); nothing ran")
+            else:
+                result = _step(make_driver, arm)
         except Trip:
             pass  # recorded already
         except Exception as e:  # noqa: BLE001 (the motion's own failure fails the dry run, by name)
@@ -417,6 +517,9 @@ def _armed_run(make_driver: Callable[[], Any], arm: VirtualArm, armed: _Armed) -
         armed.trips.append(("import", f"module {new[0]} loaded during the dry run"
                                       + (f" (and {len(new) - 1} more)" if len(new) > 1 else "")))
     trips = tuple(armed.trips)
+    if not armed.probed:
+        return DryRun(False, failure or "the tripwires are not in place: the dry run's audit hook did not see its "
+                                        "own probe")
     if trips:
         kind, detail = trips[0]
         more = f" (and {len(trips) - 1} more)" if len(trips) > 1 else ""
