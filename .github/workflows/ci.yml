@@ -14,21 +14,29 @@ concurrency:
 permissions:
   contents: read
 
-# Lint runs once. Tests run as a matrix of shards (see tests/ci_shards.py):
-# - timing-1 to timing-3: every test marked `timing` (tests/station plus any module that reads a clock for
-#   a figure), split by test and by how long each takes, run serially, so no other test shares their runner's CPU.
+# Lint runs once. Tests run as a matrix of shards (see tests/ci_shards.py). Tests marked `slow` (the list `SLOW` in
+# tests/ci_shards.py: the stage tests, the C04 rounds and a few exhaustive stop and Ctrl-C sweeps) are not run here,
+# so a PR's suite stays under the plan's 10 min (C13); .github/workflows/nightly.yml runs them every night on main, by
+# hand, and on any PR that changes code, tests, recipes, dependencies or workflows (only a docs-only change skips
+# them). The stop and Ctrl-C sweeps among them also gate `ci` here (the sweeps job below).
+# - timing-1 to timing-5: every test marked `timing` and not `slow` (tests/station plus any module that reads a
+#   clock for a figure), split by test and by how long each takes, run serially, so no other test shares their
+#   runner's CPU.
 #   Each first prints the runner's CPU and a calibration (tests/timing_calibration.py) that every loop lateness
 #   test reports against, and last the loop lateness lines it logged.
-# - rest-1 to rest-3: everything else, split by module and by how long each takes (tests/rest_durations.json, CHI-1157),
-#   run with pytest-xdist (--dist worksteal: an idle worker takes tests queued on a busy one).
+# - rest-1 to rest-3: everything else not `slow`, split by module and by how long each takes
+#   (tests/rest_durations.json, CHI-1157), run with pytest-xdist (--dist worksteal: an idle worker takes tests
+#   queued on a busy one).
 # Every test has a 1200 s cap (pytest-timeout, pyproject.toml), well above the slowest (the v1 stage test, about
-# 15 min on CI): a hung test is named in the log and its worker ends, instead of the shard running into its job cap.
+# 15 min on CI, nightly): a hung test is named in the log and its worker ends, instead of the shard running into its
+# job cap.
 # timing-retry runs only when a shard failed: two attempts at once, each on a fresh runner, rerun once the loop and
 # stop budget tests a timing shard failed (tests/fresh_retry.py says exactly what it may rescue; anything else
 # stays failed).
 # `ci` is the one check to require: it fails unless lint passed, every shard passed (or failed only those tests
-# and the retry rescued them: one attempt passed, none failed on a runner that did not calibrate slow), and the
-# shards together ran exactly the tests that `pytest --collect-only` finds.
+# and the retry rescued them: one attempt passed, none failed on a runner that did not calibrate slow), the shards
+# together ran exactly the tests that `pytest --collect-only -m "not slow"` finds, and the stop and Ctrl-C sweeps
+# passed whenever the change touched what they guard (sweep-scope, sweeps).
 
 jobs:
   lint:
@@ -53,7 +61,7 @@ jobs:
           ${{ github.event.pull_request.head.sha }}
       - name: Count every collected test
         if: ${{ !cancelled() }}
-        run: uv run pytest --collect-only -q | tail -n 1 | tee collected.txt
+        run: uv run pytest --collect-only -q -m "not slow" | tail -n 1 | tee collected.txt
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
@@ -63,29 +71,35 @@ jobs:
   test:
     name: test (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    # A wall-clock cap per shard, not a test limit. Each timing shard holds about 10.5 min of tests (CHI-1003).
+    # A wall-clock cap per shard, not a test limit. Each timing shard holds about 7 min of tests (C13).
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - shard: timing-1
-            args: -m timing --shard 1/3
+            args: -m "timing and not slow" --shard 1/5
             timeout: 25
           - shard: timing-2
-            args: -m timing --shard 2/3
+            args: -m "timing and not slow" --shard 2/5
             timeout: 25
           - shard: timing-3
-            args: -m timing --shard 3/3
+            args: -m "timing and not slow" --shard 3/5
+            timeout: 25
+          - shard: timing-4
+            args: -m "timing and not slow" --shard 4/5
+            timeout: 25
+          - shard: timing-5
+            args: -m "timing and not slow" --shard 5/5
             timeout: 25
           - shard: rest-1
-            args: -m "not timing" --shard 1/3 -n auto --dist worksteal
+            args: -m "not timing and not slow" --shard 1/3 -n auto --dist worksteal
             timeout: 25
           - shard: rest-2
-            args: -m "not timing" --shard 2/3 -n auto --dist worksteal
+            args: -m "not timing and not slow" --shard 2/3 -n auto --dist worksteal
             timeout: 25
           - shard: rest-3
-            args: -m "not timing" --shard 3/3 -n auto --dist worksteal
+            args: -m "not timing and not slow" --shard 3/3 -n auto --dist worksteal
             timeout: 25
     steps:
       - uses: actions/checkout@v4
@@ -153,7 +167,7 @@ jobs:
           echo "RPLAT_TIMING_CALIBRATION=$PWD/calibration-retry.json" >> "$GITHUB_ENV"
           echo "RPLAT_PERF_LOG=$PWD/perf-retry.log" >> "$GITHUB_ENV"
       - name: Rerun the failed timing tests once, on this runner
-        run: uv run python tests/fresh_retry.py run results timing-1 timing-2 timing-3 rest-1 rest-2 rest-3
+        run: uv run python tests/fresh_retry.py run results timing-1 timing-2 timing-3 timing-4 timing-5 rest-1 rest-2 rest-3
       - name: Loop lateness against this runner's calibration
         if: ${{ !cancelled() }}
         run: cat perf-retry.log 2>/dev/null || echo "no loop lateness test ran here"
@@ -211,10 +225,73 @@ jobs:
           n, k = int(s.get('tests')), int(s.get('skipped'));
           print(f'{n} tests, {k} skipped'); sys.exit(1 if k or not n else 0)"
 
+  # The station's stop and Ctrl-C sweeps (tests/sweep_scope.py SWEEPS) are slow, so the shards above leave them out.
+  # They gate `ci` on any change to what they watch or guard (tests/sweep_scope.py WATCHED: the station, System 0, the
+  # stop signals, the session writer and its message codecs, the MCAP writer, the indexer, the dependencies, the
+  # sweeps and their helpers): sweep-scope reads the changed paths with `git diff --name-only --no-renames -z` against
+  # the base (a rename counts as both its paths), and sweeps runs them, one runner each, in parallel with the shards.
+  # About 7 min each (the longest about 6.6 min of test), so a run that triggers them adds no wall time past the
+  # slowest shard plus about a minute, and three runners. A change outside WATCHED skips them; a base that cannot be
+  # diffed runs them.
+  sweep-scope:
+    name: sweep scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Did this change touch what the sweeps watch or guard
+        id: scope
+        run: >
+          python3 tests/sweep_scope.py
+          "${{ github.event.pull_request.base.sha || github.event.before }}"
+          "${{ github.event.pull_request.head.sha || github.sha }}"
+          | tee -a "$GITHUB_OUTPUT"
+
+  sweeps:
+    name: sweep (${{ matrix.sweep }})
+    needs: [sweep-scope]
+    if: ${{ needs.sweep-scope.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sweep: ctrl-c-write-path
+            test: tests/station/test_collect_review_round4.py::test_a_ctrl_c_at_every_line_of_the_guarded_write_path_never_indexes_a_file_missing_data
+          - sweep: stop-signal-loop-sigint
+            test: tests/station/test_collect_review_round5.py::test_a_stop_signal_at_every_line_of_the_armed_loop_latches_at_once_and_loses_no_applied_tick[SIGINT]
+          - sweep: stop-signal-loop-sigterm
+            test: tests/station/test_collect_review_round5.py::test_a_stop_signal_at_every_line_of_the_armed_loop_latches_at_once_and_loses_no_applied_tick[SIGTERM]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version-file: .python-version
+      - run: uv sync --frozen
+      - name: Runner calibration
+        run: |
+          lscpu | grep -E '^(Model name|Vendor ID|CPU\(s\)|Thread\(s\) per core|CPU max MHz|Hypervisor vendor)' || true
+          uv run python tests/timing_calibration.py --out "$PWD/calibration-sweep.json"
+          echo "RPLAT_TIMING_CALIBRATION=$PWD/calibration-sweep.json" >> "$GITHUB_ENV"
+      - name: Sweep
+        run: uv run pytest -rs --junitxml=sweep.xml "${{ matrix.test }}"
+      - name: It ran exactly one test and passed it
+        run: >
+          python3 -c "import sys, xml.etree.ElementTree as E;
+          s = E.parse('sweep.xml').getroot(); s = s if s.tag == 'testsuite' else s.find('testsuite');
+          n, bad = int(s.get('tests')), sum(int(s.get(k)) for k in ('skipped', 'failures', 'errors'));
+          print(f'{n} tests, {bad} not passed'); sys.exit(0 if n == 1 and not bad else 1)"
+
   ci:
     name: ci
     if: ${{ always() }}
-    needs: [lint, test, timing-retry, postgres]
+    needs: [lint, test, timing-retry, postgres, sweep-scope, sweeps]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -235,9 +312,18 @@ jobs:
                 success | failure) ;;
                 *) echo "timing-retry did not run to the end: ${{ needs.timing-retry.result }}"; exit 1 ;;
               esac
-              python3 tests/fresh_retry.py judge results 2 timing-1 timing-2 timing-3 rest-1 rest-2 rest-3 ;;
+              python3 tests/fresh_retry.py judge results 2 timing-1 timing-2 timing-3 timing-4 timing-5 rest-1 rest-2 rest-3 ;;
             *) echo "the test matrix did not finish: ${{ needs.test.result }}"; exit 1 ;;
           esac
           test "${{ needs.postgres.result }}" = success
+      - name: The stop and Ctrl-C sweeps passed, or nothing they watch or guard changed
+        run: |
+          echo "sweep-scope=${{ needs.sweep-scope.result }} run=${{ needs.sweep-scope.outputs.run }}" \
+            "sweeps=${{ needs.sweeps.result }}"
+          test "${{ needs.sweep-scope.result }}" = success
+          case "${{ needs.sweep-scope.outputs.run }}/${{ needs.sweeps.result }}" in
+            true/success | false/skipped) ;;
+            *) echo "the sweeps had to pass and did not, or ran when nothing they guard changed"; exit 1 ;;
+          esac
       - name: Shards ran every collected test
-        run: python3 tests/rules/shard_count.py results 6
+        run: python3 tests/rules/shard_count.py results 8
