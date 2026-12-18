@@ -230,8 +230,9 @@ class _State:
         #: check if it was dropped (a finalizer, a weakref or gc callback) or caught, or as that call returns
         self.out: tuple[BaseException, int, object] | None = None
         #: when the owed effect was last raised (``time.monotonic_ns``): handled by the device code (``_propagating``)
-        #: it is left alone for ``CLEANUP_S`` from then. 0: a further stop signal came, raise it at the next chance
-        self.out_ns = 0
+        #: it is left alone for ``CLEANUP_S`` from then. None: a further stop signal came, raise it at the next chance
+        #: (never a time: the monotonic clock may read less than ``CLEANUP_S``, as on a machine just booted)
+        self.out_ns: int | None = None
         #: the signals whose effect a cut raised while the held blocks open now were open: the same signal again
         #: (or the stop thread's wake for it) lists nothing until they are done, so its effect never runs twice
         self.cut: list[int] = []
@@ -490,7 +491,7 @@ def _handler(signum: int, frame: Any) -> None:
         if again and not asked:
             # another stop signal: cut at once, and an owed effect is raised again at the next chance, however the
             # device code is handling it (the second Ctrl-C always gets out, as without a scope)
-            _st.urgent, _st.out_ns = True, 0
+            _st.urgent, _st.out_ns = True, None
         _poke()
         if _may_cut(frame):
             _cut()
@@ -545,7 +546,8 @@ def _cut() -> None:
 def _due(e: BaseException) -> bool:
     """Whether the owed effect ``e`` is raised again now: it is not being handled on this thread (dropped, or caught
     and done with), or it has been for ``CLEANUP_S`` since it was last raised, or a further stop signal came."""
-    return not _propagating(e) or time.monotonic_ns() - _st.out_ns >= CLEANUP_S * 1e9
+    at = _st.out_ns
+    return at is None or not _propagating(e) or time.monotonic_ns() - at >= CLEANUP_S * 1e9
 
 
 def _propagating(e: BaseException) -> bool:

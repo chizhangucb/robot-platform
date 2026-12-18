@@ -1019,10 +1019,13 @@ def test_a_cut_the_device_code_keeps_handling_is_raised_again_after_cleanup_s(tm
 def test_every_further_stop_signal_raises_an_owed_cut_at_once(tmp_path, monkeypatch, how, signals):
     """However the device code handles the cut (catching it and retrying, again and again, or a cleanup that never
     ends), every further stop signal raises it at once, as without a scope a second Ctrl-C raises: the last one
-    gets out. ``CLEANUP_S`` is out of reach here. The interrupt reaches the caller once and the effect runs once.
-    On 01f5b8a no further Ctrl-C got out: the write ran on to ``CAP_S``."""
+    gets out. ``CLEANUP_S`` is out of reach here, and past what the monotonic clock reads (a CI machine booted
+    minutes ago reads minutes). The interrupt reaches the caller once and the effect runs once. On 01f5b8a no further
+    Ctrl-C got out: the write ran on to ``CAP_S``. On eca8c7a a further signal marked the owed cut with time 0, which
+    counts as old only once the clock reads past ``CLEANUP_S``: on a just booted CI runner it did not, and none got
+    out."""
     monkeypatch.setattr(stop_signals, "CUT_SHORT_S", 0.05, raising=False)
-    monkeypatch.setattr(stop_signals, "CLEANUP_S", 3600.0, raising=False)
+    monkeypatch.setattr(stop_signals, "CLEANUP_S", time.monotonic() + 3600.0, raising=False)
     runs = _Runs()
     old = signal.signal(signal.SIGINT, runs)
     sent: list[float] = []
