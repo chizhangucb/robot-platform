@@ -1,6 +1,6 @@
 # Issue tracker: Linear
 
-Tickets and specs for this repo live in Linear. GitHub holds code and pull requests only. The rules are in the `ticket-flow` skill; this file holds what is specific to this repo.
+Tickets and specs for this repo live in Linear, through the `ticket-flow` skill. Specs are written with the `plan` skill. The rules are in `ticket-flow`; this file holds what is specific to this repo.
 
 - Workspace `chi-personal-space`, team **Agent fleet** (key `CHI`), project **Robot Platform**: https://linear.app/chi-personal-space/project/robot-platform-0d015404028e
 - Use the Linear tools your session has. A session with no Linear access reports to its launcher, which writes the ticket.
