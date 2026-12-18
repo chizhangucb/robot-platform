@@ -848,6 +848,7 @@ def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: 
     from rplat.station import health
     from rplat.station import snapshot as snap
     from rplat.station.discovery import SimStation, require_allowed
+    from rplat.station.folder import station_folder
     from rplat.station.executor import PolicyError
     from rplat.station.limits import limits_from_profile
     from rplat.station.loop import (
@@ -894,7 +895,7 @@ def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: 
     meta, blob = platform.meta, platform.blob
     station = snap.ensure_station(meta, wiring.station, workspace_id, Index(platform.home / "index").locked())
     own_store(meta, station.id)
-    folder = platform.workdir("stations", wiring.station)
+    folder = station_folder(platform, workspace_id, station.id)
     files = cal.CalibrationFile(folder / "calibration", station.id, workspace_id)
     device_cal = cal.SimCalibrationDevice(folder / "device")
     enrolled = snap.enroll_on_first_use(meta, blob, station, wiring, files, device_cal, allow_fakes,

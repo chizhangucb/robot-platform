@@ -151,10 +151,18 @@ def motion_watch(monkeypatch):
     return seen
 
 
+def folder(platform):
+    """sim6's station folder in WS (``rplat.station.folder``)."""
+    from rplat.station import snapshot as snap
+    from rplat.station.folder import station_folder
+
+    return station_folder(platform, WS, snap.ensure_station(platform.meta, "sim6", WS).id)
+
+
 def device(platform):
     from rplat.station.calibration import SimCalibrationDevice
 
-    return SimCalibrationDevice(platform.workdir("stations", "sim6") / "device")
+    return SimCalibrationDevice(folder(platform) / "device")
 
 
 def reenrol(platform, wiring, watchdog_s=0.4):
@@ -167,7 +175,7 @@ def reenrol(platform, wiring, watchdog_s=0.4):
     from rplat.station.discovery import SimStation
 
     station = snap.ensure_station(platform.meta, "sim6", WS)
-    files = cal.CalibrationFile(platform.workdir("stations", "sim6") / "calibration", station.id, WS)
+    files = cal.CalibrationFile(folder(platform) / "calibration", station.id, WS)
     with SimStation(replace(wiring.nominal(), safety={**wiring.safety, "watchdog_s": watchdog_s}), True) as live:
         snap.enroll(platform.meta, platform.blob, station, live.found(), live.sensors, files, device(platform),
                     wiring.control_hz, replace=True, safety_profile=live.safety_profile())
@@ -185,7 +193,7 @@ def recalibrate(platform, wiring, offset=0.01, enrol=True):
     dev.write_calibration("follower", {"joint_offsets": [offset, 0.0, 0.0, 0.0, 0.0, 0.0], "gripper_scale": 1.0})
     station = snap.ensure_station(platform.meta, "sim6", WS)
     if enrol:
-        files = cal.CalibrationFile(platform.workdir("stations", "sim6") / "calibration", station.id, WS)
+        files = cal.CalibrationFile(folder(platform) / "calibration", station.id, WS)
         with SimStation(wiring.nominal(), True) as live:
             snap.enroll(platform.meta, platform.blob, station, live.found(), live.sensors, files, dev,
                         wiring.control_hz, replace=True, safety_profile=live.safety_profile())

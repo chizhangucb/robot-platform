@@ -32,6 +32,9 @@ class Platform:
         from rplat.store.spent import bind_spent_tokens
 
         bind_spent_tokens(self.meta)  # spent start tokens survive a restart (ADR 0005)
+        from rplat.station.folder import move_name_keyed
+
+        move_name_keyed(c.home, self.meta)  # station folders keyed by name move once, before any station is made
         # every blob store sits behind the storage cap, whichever adapter or caller supplied it
         from rplat.store.quota import DEFAULT_CAP_BYTES, QuotaBlobStore, wrap
 

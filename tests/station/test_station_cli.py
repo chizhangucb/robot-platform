@@ -97,10 +97,11 @@ def test_a_skip_needs_a_reason_and_a_member_and_is_recorded(home):
 
 
 def test_restore_puts_the_file_back_in_one_command(home):
+    from _helpers.station_world import cli_sim6_folder
     from rplat.station.calibration import SimCalibrationDevice
 
     run("station", "enroll", "sim6")
-    SimCalibrationDevice(home / "home" / "work" / "stations" / "sim6" / "device").write_calibration(
+    SimCalibrationDevice(cli_sim6_folder(home / "home") / "device").write_calibration(
         "follower", {"joint_offsets": [0.2] * 6, "gripper_scale": 1.0})
     bad = run("station", "check", "sim6")
     assert bad.exit_code == 1 and "calibration" in bad.output
