@@ -30,9 +30,11 @@ from rplat.rescue.takeover import (
     TakeoverSettings,
     TakeoverTimeout,
 )
+from rplat.safety import NotStarted, StopLatched
 from rplat.station.collect import TeleopRefused
 from rplat.station.executor import ChunkExecutor, LoadRefused
 from rplat.station.loop import Stopped
+from rplat.stop_signals import Terminated
 
 FULL = ["sync", "cued", "blend_in", "takeover_start", "correcting", "handback", "wait_policy", "policy_reset",
         "blend_out", "autonomous"]
@@ -153,11 +155,17 @@ def word(on: bool) -> str:
 
 
 def assert_records_match(seen):
-    """The first takeover's sync record comes before this machine's first torque write: unknown. Every later
-    record says what the leader really was as it was written."""
-    first, *rest = seen["at"]
-    assert first[:2] == ("sync", "unknown")
-    assert [(to, logged) for to, logged, _ in rest] == [(to, word(real)) for to, _, real in rest]
+    """Every record, the first takeover's sync record too, says what the leader really was as it was written."""
+    assert [(to, logged) for to, logged, _ in seen["at"]] == [(to, word(real)) for to, _, real in seen["at"]]
+
+
+def test_the_first_takeovers_sync_record_names_the_torque_written_before_it(tmp_path, monkeypatch):
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 1.0), episode_s=6.0)
+    seen = watch_torque(r, monkeypatch)
+    assert r.machine._torque is None  # a new machine does not know the leader's torque
+    assert r.run()[0].end_reason == "finished"
+    assert seen["at"][0] == ("sync", "on", True)  # torque on first, then the record
+    assert_records_match(seen)
 
 
 def test_a_leader_with_no_hand_on_it_is_never_released_and_the_cue_times_out_held(tmp_path, monkeypatch):
@@ -228,6 +236,39 @@ def test_every_way_out_of_the_persons_hands_turns_leader_torque_back_on_first(tm
     assert seen["at"][moves.index(out, i)] == (out, "on", True)  # on before the machine got there
     assert_records_match(seen)
     assert r.machine._torque is True and r.device.torque is True
+
+
+def _let_go_in_takeover_start(r):
+    engaged_when(r, lambda m: m.state != "takeover_start")
+
+
+def _handback_in_takeover_start(r):
+    real = r.machine._go
+
+    def go(to, t, why, **kw):
+        out = real(to, t, why, **kw)
+        if to == "takeover_start":
+            r.machine.request_handback()  # pending for the next tick, the one takeover_start runs
+        return out
+
+    r.machine._go = go
+
+
+@pytest.mark.parametrize("path,why", [
+    ("let_go", "the person released the leader"),
+    ("handback", "handback asked"),
+])
+def test_a_let_go_or_handback_in_takeover_start_hands_back_with_torque_on_first(tmp_path, monkeypatch, path, why):
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
+    seen = watch_torque(r, monkeypatch)
+    {"let_go": _let_go_in_takeover_start, "handback": _handback_in_takeover_start}[path](r)
+    assert r.run()[0].end_reason == "finished"
+    s = states(r.machine)
+    assert s[s.index("takeover_start") + 1] == "handback" and "correcting" not in s and s[-1] == "autonomous"
+    assert next(e for e in r.machine.log if e["to"] == "handback")["why"] == why
+    assert seen["writes"] == [True, False, True]
+    assert ("handback", "on", True) in seen["at"]
+    assert_records_match(seen)
 
 
 TORQUE = "torque_leader"  # the leader's torque write, named as a string: only System 0 calls it (tests/rules)
@@ -338,7 +379,60 @@ def test_a_fault_after_release_turns_leader_torque_on_before_the_hold(tmp_path, 
     assert r.device.torque is True and r.s0.latched
 
 
-def test_a_stop_after_release_leaves_leader_torque_as_it_is(tmp_path, monkeypatch):
+def _let_go_in_blend_in_jumps(r):
+    real = r.device.read
+    n = {"blend_in": 0}
+
+    def read():
+        out = real()
+        if r.machine.state == "blend_in":
+            n["blend_in"] += 1
+            if n["blend_in"] == 2:  # the person lets go and the reading glitches: 0.5 rad in a tick
+                return replace(out, values=(out.values[0], out.values[1], out.values[2] + 0.5, *out.values[3:]),
+                               engaged=False)
+        return out
+
+    r.device.read = read
+
+
+def _let_go_in_blend_in_reads_late(r):
+    real = r.device.read
+
+    def read():
+        if r.machine.state == "blend_in":
+            r.clock.tick(0.09)  # the let-go read returns past blend_in's bound (0.1 s from entry)
+            return replace(real(), engaged=False)
+        return real()
+
+    r.device.read = read
+
+
+@pytest.mark.parametrize("case,settings,script,error,to", [
+    ("jump", {}, _let_go_in_blend_in_jumps, TeleopRefused, "faulted"),
+    ("late", {"blend_s": 0.05, "settle_s": 0.05}, _let_go_in_blend_in_reads_late, TakeoverTimeout, "timed_out"),
+])
+def test_a_let_go_in_blend_in_that_jumps_or_reads_late_turns_torque_on_before_the_hold(tmp_path, monkeypatch, case,
+                                                                                       settings, script, error, to):
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0, settings=settings)
+    seen = watch_torque(r, monkeypatch)
+    order = []
+    real_hold = r.s0.hold
+    r.s0.hold = lambda why: (order.append(("hold", r.device.torque)), real_hold(why))[1]
+    script(r)
+    with pytest.raises(error) as e:
+        r.run()
+    assert states(r.machine)[-2:] == ["blend_in", to]  # nothing of the let-go reading was taken
+    if error is TakeoverTimeout:
+        assert e.value.state == "blend_in"
+    else:
+        assert e.value.reason == "jump"
+    assert seen["writes"] == [True, False, True]
+    assert order[0] == ("hold", True)  # on before System 0 held
+    assert seen["at"][-1] == (to, "on", True)
+    assert r.device.torque is True and r.s0.latched
+
+
+def test_a_stop_the_loop_sees_after_release_leaves_leader_torque_as_it_is(tmp_path, monkeypatch):
     r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
     seen = watch_torque(r, monkeypatch)
     on_state(r, "correcting", lambda: r.s0.hold("operator stop"))
@@ -346,6 +440,111 @@ def test_a_stop_after_release_leaves_leader_torque_as_it_is(tmp_path, monkeypatc
         r.run()
     assert seen["writes"] == [True, False]  # a stop holds at once: no leader write after it (System 0 refuses one)
     assert seen["at"][-1][1:] == ("off", False)  # the record says what the leader is
+
+
+def _let_go_as(r, act):
+    """In correcting, the fifth reading says the person let go; ``act()`` runs while that reading is out."""
+    real = r.device.read
+    n = {"correcting": 0}
+
+    def read():
+        if r.machine.state == "correcting":
+            n["correcting"] += 1
+            if n["correcting"] == 5:
+                act()
+                return replace(real(), engaged=False)
+        return real()
+
+    r.device.read = read
+
+
+def test_a_stop_before_a_let_go_reading_is_recorded_stopped_with_the_torque_it_had(tmp_path, monkeypatch):
+    """The stop lands while the let-go reading is out: the handback's torque on is refused at System 0's gate
+    (``StopLatched``, nothing written), so the take ends in ``_fault``, stopped, and the leader is as it was."""
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
+    seen = watch_torque(r, monkeypatch)
+    picked = []
+    real_pick = r.machine.pick
+
+    def pick(*a, **kw):
+        try:
+            return real_pick(*a, **kw)
+        except BaseException as e:
+            picked.append(e)
+            raise
+
+    r.machine.pick = pick
+    _let_go_as(r, lambda: r.s0.hold("operator stop"))
+    with pytest.raises((Stopped, StopLatched)):
+        r.run()
+    assert [type(e) for e in picked] == [StopLatched]  # the tick itself raised the stop
+    assert seen["writes"] == [True, False, True]  # the handback's torque on, refused; no fourth write at the fault
+    assert seen["at"][-1] == ("stopped", "off", False)  # the record says what the leader is, not unknown
+    assert r.machine._torque is False and r.device.torque is False
+
+
+def test_a_torque_write_refused_because_motion_stopped_keeps_the_torque_it_had(tmp_path, monkeypatch):
+    """Motion stopped (no latch) while the let-go reading is out: the handback's torque on is refused at System 0's
+    gate (``NotStarted``, nothing written). The record says the leader is off, as it is, not unknown."""
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
+    seen = watch_torque(r, monkeypatch)
+    _let_go_as(r, r.s0.stop)
+    with pytest.raises(NotStarted):
+        r.run()
+    assert seen["writes"][:3] == [True, False, True]
+    assert seen["at"][-1] == ("faulted", "off", False)
+    assert r.machine._torque is False and r.device.torque is False and r.s0.latched
+
+
+def _fault_after_release_with_torque_raising(r, error):
+    """A let-go reading that jumps (``TeleopRefused``) after release; the fault's torque on (the third write)
+    raises ``error``."""
+    real = getattr(r.device, TORQUE)
+    calls = []
+
+    def torque(on):
+        calls.append(on)
+        if len(calls) == 3:
+            raise error
+        return real(on)
+
+    setattr(r.device, TORQUE, torque)
+    _bad_after_release({"values": lambda o: (o.values[0] + 0.5, *o.values[1:])})(r)
+    return calls
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt(), Terminated(15)])
+def test_an_interrupt_in_the_fault_torque_write_still_holds_records_and_ends_the_take(tmp_path, monkeypatch,
+                                                                                    interrupt):
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
+    holds = []
+    real_hold = r.s0.hold
+    r.s0.hold = lambda why: (holds.append(why), real_hold(why))[1]
+    calls = _fault_after_release_with_torque_raising(r, interrupt)
+    with pytest.raises(TeleopRefused):  # the error raised stays the fault
+        r.run()
+    assert calls == [True, False, True]
+    assert any(h.startswith("takeover fault in correcting") for h in holds)  # System 0's hold still ran
+    rd = r.read()
+    fault = [e["data"] for e in events(rd, "takeover_transition") if e["data"]["to"] == "faulted"]
+    assert [(f["error"], f["leader_torque"]) for f in fault] == [("TeleopRefused", "unknown")]
+    assert len(events(rd, "takeover_end")) == 1 and not r.machine.unended
+    assert r.s0.latched
+
+
+def test_a_fault_torque_write_that_fails_latches_on_it_and_raises_the_fault(tmp_path, monkeypatch):
+    """The fault's torque on fails: System 0 holds on that failure first, so its latch names the torque write; the
+    takeover record names the fault, and the fault is what is raised."""
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
+    calls = _fault_after_release_with_torque_raising(r, OSError("leader bus gone mid write"))
+    with pytest.raises(TeleopRefused) as e:
+        r.run()
+    assert e.value.reason == "jump"
+    assert calls == [True, False, True]
+    assert r.s0.latched and r.s0.latch.reason.startswith("leader torque failed: OSError")
+    fault = [x["data"] for x in events(r.read(), "takeover_transition") if x["data"]["to"] == "faulted"]
+    assert [(f["error"], f["leader_torque"]) for f in fault] == [("TeleopRefused", "unknown")]
+    assert r.machine._torque is None
 
 
 def test_a_slow_torque_on_at_the_handback_still_hands_back(tmp_path, monkeypatch):
