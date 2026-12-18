@@ -152,6 +152,14 @@ def word(on: bool) -> str:
     return "on" if on else "off"
 
 
+def assert_records_match(seen):
+    """The first takeover's sync record comes before this machine's first torque write: unknown. Every later
+    record says what the leader really was as it was written."""
+    first, *rest = seen["at"]
+    assert first[:2] == ("sync", "unknown")
+    assert [(to, logged) for to, logged, _ in rest] == [(to, word(real)) for to, _, real in rest]
+
+
 def test_a_leader_with_no_hand_on_it_is_never_released_and_the_cue_times_out_held(tmp_path, monkeypatch):
     r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=5.0, settings={"sync_s": 2.0})
     seen = watch_torque(r, monkeypatch)
@@ -163,7 +171,7 @@ def test_a_leader_with_no_hand_on_it_is_never_released_and_the_cue_times_out_hel
     assert r.machine._torque is True and r.device.torque is True
     assert "blend_in" not in states(r.machine)
     assert seen["at"][-1] == ("timed_out", "on", True)
-    assert all(logged == word(real) for _, logged, real in seen["at"])
+    assert_records_match(seen)
     assert r.s0.latched
 
 
@@ -177,7 +185,7 @@ def test_the_release_waits_for_the_person_to_hold_the_leader(tmp_path, monkeypat
     assert (log["blend_in"]["t_ns"] - log["cued"]["t_ns"]) / 1e9 >= late_s
     assert seen["writes"][:2] == [True, False]
     assert ("blend_in", "off", False) in seen["at"]  # released into the person's hand, and the record says so
-    assert all(logged == word(real) for _, logged, real in seen["at"])
+    assert_records_match(seen)
 
 
 def _cancel_in_blend_in(r):
@@ -218,7 +226,7 @@ def test_every_way_out_of_the_persons_hands_turns_leader_torque_back_on_first(tm
     i = moves.index("blend_in")
     assert seen["at"][i] == ("blend_in", "off", False)
     assert seen["at"][moves.index(out, i)] == (out, "on", True)  # on before the machine got there
-    assert all(logged == word(real) for _, logged, real in seen["at"])
+    assert_records_match(seen)
     assert r.machine._torque is True and r.device.torque is True
 
 
@@ -275,6 +283,69 @@ def test_a_let_go_reading_that_jumps_is_refused_with_torque_on_first(tmp_path, m
     assert seen["writes"] == [True, False, True]
     assert seen["at"][-1] == ("faulted", "on", True)
     assert r.device.torque is True and r.s0.latched
+
+
+def _bad_after_release(over):
+    """In correcting, the fifth reading says the person let go and is refused for ``over`` (a TeleopReading field
+    -> a function of the real reading)."""
+    def script(r):
+        real = r.device.read
+        n = {"correcting": 0}
+
+        def read():
+            out = real()
+            if r.machine.state == "correcting":
+                n["correcting"] += 1
+                if n["correcting"] == 5:
+                    return replace(out, engaged=False, **{k: f(out) for k, f in over.items()})
+            return out
+
+        r.device.read = read
+    return script
+
+
+@pytest.mark.parametrize("case,settings,script,error", [
+    ("tick_overdue_in_correcting", {"correct_s": 0.5}, None, TakeoverTimeout),
+    ("read_overdue_in_blend_in", {"blend_s": 0.05, "settle_s": 0.05}, "stall_blend_in", TakeoverTimeout),
+    ("repeated_time", {}, _bad_after_release({"time_ns": lambda o: 5}), TeleopRefused),
+    ("wrong_shape", {}, _bad_after_release({"values": lambda o: o.values[:5]}), TeleopRefused),
+    ("not_finite", {}, _bad_after_release({"values": lambda o: (math.nan, *o.values[1:])}), TeleopRefused),
+])
+def test_a_fault_after_release_turns_leader_torque_on_before_the_hold(tmp_path, monkeypatch, case, settings, script,
+                                                                      error):
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0, settings=settings)
+    seen = watch_torque(r, monkeypatch)
+    order = []
+    real_hold = r.s0.hold
+    r.s0.hold = lambda why: (order.append(("hold", r.device.torque)), real_hold(why))[1]
+    if script == "stall_blend_in":
+        real = r.device.read
+
+        def read():
+            if r.machine.state == "blend_in":
+                r.clock.tick(0.09)  # the read returns past blend_in's bound (0.1 s from entry)
+            return real()
+
+        r.device.read = read
+    elif script is not None:
+        script(r)
+    with pytest.raises(error):
+        r.run()
+    assert "blend_in" in states(r.machine)  # released first
+    assert seen["writes"] == [True, False, True]
+    assert order[0] == ("hold", True)  # on before System 0 held
+    assert seen["at"][-1][1:] == ("on", True) and seen["at"][-1][0] in ("timed_out", "faulted")
+    assert r.device.torque is True and r.s0.latched
+
+
+def test_a_stop_after_release_leaves_leader_torque_as_it_is(tmp_path, monkeypatch):
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
+    seen = watch_torque(r, monkeypatch)
+    on_state(r, "correcting", lambda: r.s0.hold("operator stop"))
+    with pytest.raises(Stopped):
+        r.run()
+    assert seen["writes"] == [True, False]  # a stop holds at once: no leader write after it (System 0 refuses one)
+    assert seen["at"][-1][1:] == ("off", False)  # the record says what the leader is
 
 
 def test_a_slow_torque_on_at_the_handback_still_hands_back(tmp_path, monkeypatch):
