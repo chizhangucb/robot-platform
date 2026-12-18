@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Acceptance report{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/acceptance">Acceptance</a> / {{ r.station }}</div>
+  <h1>Acceptance report: {{ r.station }}</h1>
+  <div class="mono muted small">{{ r.report_id }}, {{ r.created_at | when }}</div>
+</div>{{ m.lineage(r.report_id) }}</div>
+<div class="note {{ 'good' if r.accepted else 'bad' }}"><strong>{{ r.verdict | upper }}</strong>{% if not r.accepted and r.reasons %}: {{ r.reasons | join("; ") }}{% endif %}</div>
+{% if not r.written %}<div class="note warn">Its document was not written{% if r.write_error %}: {{ r.write_error }}{% endif %}. A report with no document signs nothing off.</div>
+{% elif not r.document.verified %}<div class="note bad">Its document no longer has the bytes recorded for it: {{ r.document.problem }}</div>
+{% else %}<div class="note good">Its document has the bytes recorded for it (sha256 <span class="mono">{{ (r.sha256.md or "")[:12] }}</span>).</div>{% endif %}
+<div class="card">
+  <dl class="kv">
+    <dt>Station</dt><dd>{% if r.station_id %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ r.station_id }}">{{ r.station }}</a>{% else %}{{ r.station }}{% endif %}, snapshot {{ m.rid(r.snapshot_id) }}</dd>
+    <dt>Checkpoint</dt><dd>{{ m.rid(r.checkpoint_id) }}{% if r.promotion_id %}, promotion {{ m.rid(r.promotion_id) }}{% endif %}</dd>
+    <dt>Comparison</dt><dd>{% if r.comparison_id %}{{ m.rid(r.comparison_id, "comparisons") }}{% else %}<span class="muted">none</span>{% endif %}</dd>
+    <dt>Regression suite</dt><dd>{{ m.rid(r.regression_event_id) }}</dd>
+  </dl>
+</div>
+<div class="card">
+  <h2>Checks</h2>
+  <div class="table"><table>
+    <thead><tr><th>Check</th><th>Result</th><th>Detail</th></tr></thead>
+    <tbody>{% for c in r.checks %}
+      <tr><td>{{ c.name | replace("_", " ") }}</td><td>{% if c.ok is sameas true %}<span class="pill good">pass</span>{% else %}<span class="pill bad">fail</span>{% endif %}</td><td class="wrap small">{{ c.detail }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+</div>
+<div class="card">
+  <h2>Numbers</h2>
+  <p class="muted small">Every number is read from the stored record it names; its lineage opens the chain back to snapshot, dataset revision, checkpoint and plan.</p>
+  {% if r.numbers %}
+  <div class="table"><table>
+    <thead><tr><th>Number</th><th class="num">Value</th><th>Record</th><th>Its chain reaches</th></tr></thead>
+    <tbody>{% for n in r.numbers %}
+      <tr><td>{{ n.name }}</td><td class="num">{{ n.value | val }}</td><td>{{ m.rid(n.source_id) }}</td>
+        <td class="small">{{ (r.lineage.get(n.source_id) or []) | sort | join(", ") | replace("_", " ") }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No number traced back to its records.</p>{% endif %}
+</div>
+{% if r.regression %}
+{% set g = r.regression %}
+<div class="card">
+  <h2>Regression suite</h2>
+  <dl class="kv">
+    <dt>Suite</dt><dd>{{ g.suite.name }}: {{ g.planned }} cases from seed {{ g.suite.first_seed }}, {{ g.suite.episode_s | val }} s each, bar {{ g.suite.min_success | val }} on the {{ g.ci_level | pct }} lower bound</dd>
+    <dt>Plan</dt><dd>{{ m.rid(g.plan_id) }}</dd>
+    <dt>Verdict</dt><dd><span class="pill {{ 'good' if g.verdict == 'pass' else 'bad' }}">{{ g.verdict }}</span></dd>
+  </dl>
+  {% if g.reasons %}<ul class="small">{% for x in g.reasons %}<li>{{ x }}</li>{% endfor %}</ul>{% endif %}
+</div>
+{% endif %}
+<div class="card">
+  <h2>Twin</h2>
+  {% if not r.twin %}<p class="muted">This station had no twin.</p>{% else %}
+  <dl class="kv">
+    <dt>Twin</dt><dd>{{ m.rid(r.twin.twin_id) }} level {{ r.twin.level or "none" }}</dd>
+    <dt>Gates passed</dt><dd>{{ (r.twin.gates_passed or []) | join(", ") or "none" }}</dd>
+    {% if r.twin.residual %}<dt>Held-out residual</dt><dd>{{ r.twin.residual.heldout_rms_m | val }} m (tolerance {{ r.twin.residual.tolerance_m | val }} m)</dd>{% endif %}
+  </dl>
+  {% if r.twin.notes %}<ul class="small">{% for x in r.twin.notes %}<li>{{ x }}</li>{% endfor %}</ul>{% endif %}
+  {% endif %}
+  {% if r.station_id %}<p class="small" style="margin-top:8px"><a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ r.station_id }}/twin">The twin now</a></p>{% endif %}
+</div>
+{% endblock %}

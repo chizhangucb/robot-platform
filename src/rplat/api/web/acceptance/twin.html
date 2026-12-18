@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Twin{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/acceptance">Acceptance</a> / <a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ view.station_id }}">{{ view.station }}</a></div>
+  <h1>Twin of {{ view.station }}</h1>
+  <p class="muted">Its level from the scene and the gates it passed, as they are now. The twin informs a decision; it never takes one it is not at the level for.</p>
+</div></div>
+{% set t = view.twin %}
+<div class="card">
+  {% if not t %}<p class="empty">This station has no twin. <span class="mono">rplat twin build</span> writes one.</p>{% else %}
+  <dl class="kv">
+    <dt>Twin</dt><dd>{{ m.rid(t.twin_id) }}</dd>
+    <dt>Level</dt><dd>{% if t.level %}<span class="pill accent">{{ t.level }}</span>{% else %}<span class="muted">none</span>{% endif %}</dd>
+    <dt>Gates passed</dt><dd>{{ (t.gates_passed or []) | join(", ") or "none" }}</dd>
+    {% if t.stale_gates %}<dt>Stale gates</dt><dd>{{ t.stale_gates | join(", ") }}</dd>{% endif %}
+    {% if t.scene_digest %}<dt>Scene</dt><dd class="mono small">{{ t.scene_digest[:12] }}</dd>{% endif %}
+    {% if t.residual %}<dt>Calibration</dt><dd>{{ t.residual.run_id }}: held-out residual {{ t.residual.heldout_rms_m | val }} m, fit {{ t.residual.fit_rms_m | val }} m, tolerance {{ t.residual.tolerance_m | val }} m</dd>{% endif %}
+  </dl>
+  {% if t.notes %}<ul class="small" style="margin-top:10px">{% for x in t.notes %}<li>{{ x }}</li>{% endfor %}</ul>{% endif %}
+  {% endif %}
+</div>
+{% endblock %}

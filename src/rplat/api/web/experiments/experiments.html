@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Experiments{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs">{{ ws.name }}</div>
+  <h1>Experiments</h1>
+  <p class="muted">An Experimenter and a plain grid search, the same budget, inside the fence. A claimed gain counts only after an independent re-run on held-out conditions.</p>
+</div></div>
+{% include "experiments/_nav.html" %}
+<div class="card">
+  {% if view.runs %}
+  <div class="table"><table>
+    <thead><tr><th>Run</th><th>Station</th><th>Started</th><th class="num">Budget</th><th>Rounds used</th><th>State</th><th>Winner</th></tr></thead>
+    <tbody>{% for r in view.runs %}
+      <tr>
+        <td>{{ m.rid(r.run_id, "experiments") }}</td>
+        <td>{{ r.station or "" }}</td>
+        <td class="small">{{ r.started_at | when }}</td>
+        <td class="num">{{ r.budget if r.budget is not none else "" }}</td>
+        <td class="small">{% if r.rounds %}{% for arm, n in r.rounds.items() %}{{ arm }} {{ n }}{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}</td>
+        <td>{% if r.problem %}<span class="pill bad">does not check</span><div class="small">{{ r.problem }}</div>{% elif r.finished %}<span class="pill good">finished</span>{% else %}<span class="pill warn">not finished</span>{% endif %}</td>
+        <td>{% if r.winner %}<span class="pill accent">{{ r.winner }}</span>{% elif r.finished %}<span class="muted">nobody</span>{% else %}<span class="muted">not decided</span>{% endif %}</td>
+      </tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}
+  <p class="empty">No experiment runs yet. <span class="mono">rplat experiment run</span> starts one.</p>
+  {% endif %}
+</div>
+{% endblock %}

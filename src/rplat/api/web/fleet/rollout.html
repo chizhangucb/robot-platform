@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Rollout{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/fleet">Fleet</a> / rollout</div>
+  <h1>Rollout <span class="mono small">{{ view.rollout_id }}</span></h1>
+</div>{{ m.lineage(view.rollout_id) }}</div>
+{% if view.refused %}
+<div class="note bad">This rollout's records do not read, so nothing is shown as fine: {{ view.refused }}</div>
+{% endif %}
+{% set r = view.report %}
+{% if r %}
+<div class="card">
+  <dl class="kv">
+    <dt>Checkpoint</dt><dd>{{ m.rid(r.checkpoint_id) }}</dd>
+    <dt>Status</dt><dd><span class="pill {{ 'good' if r.status == 'done' else 'bad' if r.status in ('rolled_back', 'halted') else 'warn' }}">{{ r.status | replace("_", " ") }}</span>
+      {% if r.get("rolling_back") %}<span class="pill bad">rolling back</span>{% endif %}
+      {% if r.get("running") %}<span class="pill accent">a run holds it now</span>{% endif %}</dd>
+    <dt>Stage</dt><dd>{{ r.current_stage + 1 }} of {{ r.stages | length }}</dd>
+    <dt>Started</dt><dd>{{ r.started.get("at") | when }}{% if r.started.get("canary_name") %}, canary {{ r.started.canary_name }}{% endif %}</dd>
+    {% if r.started.get("rule") %}<dt>Check rule</dt><dd class="small">{% for k, v in r.started.rule.items() %}{{ k }} {{ v }}{% if not loop.last %}, {% endif %}{% endfor %}</dd>{% endif %}
+  </dl>
+  {% if r.reasons %}<div class="note warn" style="margin-top:12px">{% for x in r.reasons %}<div>{{ x }}</div>{% endfor %}</div>{% endif %}
+  {% if r.not_restored %}<div class="note bad">Not brought back: {{ r.not_restored | join(", ") }}</div>{% endif %}
+</div>
+{% for stage in r.stages %}
+<div class="card">
+  <h2>Stage {{ loop.index }}{% if loop.index0 == r.current_stage %} <span class="pill accent">current</span>{% endif %}</h2>
+  <div class="table"><table>
+    <thead><tr><th>Station</th><th>State</th><th>Runs</th><th>Check</th><th class="num">Baseline</th><th class="num">Candidate</th></tr></thead>
+    <tbody>{% for s in stage %}
+      <tr><td><a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ s.station_id }}">{{ s.station }}</a></td>
+        <td><span class="pill {{ 'good' if s.state in ('passed',) else 'bad' if s.state in ('regressed', 'off') else '' }}">{{ s.state | replace("_", " ") }}</span></td>
+        <td class="wrap">{% if s.runs %}{{ m.rid(s.runs) }}{% else %}<span class="muted small">{{ s.get("runs_problem") or "nothing" }}</span>{% endif %}</td>
+        <td class="wrap">{% if s.get("comparison_id") %}{{ m.rid(s.comparison_id, "comparisons") if "data:read" in can else m.rid(s.comparison_id) }}{% endif %}
+          {% if s.get("pass_problem") %}<div class="small muted">{{ s.pass_problem }}</div>{% endif %}</td>
+        <td class="num">{{ s.get("p_baseline") | pct }}</td><td class="num">{{ s.get("p_candidate") | pct }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+</div>
+{% endfor %}
+<div class="card">
+  <h2>Events</h2>
+  <div class="table"><table>
+    <thead><tr><th>When</th><th>Event</th><th>Stage</th><th>Detail</th></tr></thead>
+    <tbody>{% for e in r.events %}
+      <tr><td class="small">{{ e.at | when }}</td><td>{{ e.type | replace("_", " ") }}</td><td>{{ (e.stage + 1) if e.get("stage") is number else "" }}</td>
+        <td class="wrap small">{% for k, v in e | dictsort if k not in ("id", "type", "severity", "at", "stage") %}{{ k | replace("_", " ") }} {{ v | flat }}{% if not loop.last %}; {% endif %}{% endfor %}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+</div>
+{% endif %}
+{% endblock %}

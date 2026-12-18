@@ -1,0 +1,5 @@
+<div class="row-links" style="margin-bottom:16px">
+  <a href="{{ prefix }}/workspaces/{{ ws.id }}/experiments">Experiment runs</a>
+  <a href="{{ prefix }}/workspaces/{{ ws.id }}/agent/calls">Agent calls</a>
+  {% if "member:read" in can %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/agent/keys">Agent keys</a>{% endif %}
+</div>

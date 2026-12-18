@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Checkpoint{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/tasks/{{ ck.task_id }}">Task</a> / checkpoint</div>
+  <h1>Checkpoint <span class="mono small">{{ ck.id }}</span></h1>
+</div>{{ m.lineage(ck.id) }}</div>
+<div class="card">
+  <dl class="kv">
+    <dt>Policy</dt><dd>{{ ck.policy_adapter }}</dd>
+    <dt>Task</dt><dd>{{ m.rid(ck.task_id, "tasks") }}</dd>
+    <dt>Revision</dt><dd>{{ m.rid(ck.dataset_revision_id) }}</dd>
+    <dt>Recipe</dt><dd>{{ m.rid(ck.recipe_id) }}</dd>
+    <dt>Training job</dt><dd>{{ m.rid(ck.training_job_id) }}</dd>
+    <dt>Parent</dt><dd>{% if ck.parent_id %}{{ m.rid(ck.parent_id, "checkpoints") }}{% else %}<span class="muted">none</span>{% endif %}</dd>
+    <dt>Artifact</dt><dd class="mono small">{{ ck.artifact_key or "not uploaded" }}</dd>
+  </dl>
+</div>
+<div class="grid two">
+<div class="card">
+  <h2>Execution settings</h2>
+  <dl class="kv">{% for k, v in ck.execution.items() %}{% if v is not mapping %}<dt>{{ k | replace("_", " ") }}</dt><dd class="mono small">{{ v if v is not none else "none" }}</dd>{% endif %}{% endfor %}</dl>
+</div>
+<div class="card">
+  <h2>Metrics</h2>
+  {% if ck.metrics %}<dl class="kv">{% for k, v in ck.metrics | dictsort %}<dt class="mono small">{{ k }}</dt><dd>{{ v | val }}</dd>{% endfor %}</dl>
+  {% else %}<p class="empty">No metrics. <span class="mono">rplat checkpoint latency</span> measures it on a host.</p>{% endif %}
+</div>
+</div>
+<div class="card">
+  <h2>Where it runs</h2>
+  {% if ck.promotions %}<ul class="tree">{% for x in ck.promotions %}<li><span class="kind">{{ x.action }}</span><a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ x.station_id }}">{{ x.station }}</a>{% if x.comparison_id %}<span class="via">on {{ m.rid(x.comparison_id, "comparisons") }}</span>{% endif %}<span class="via">{{ x.created_at | when }}</span></li>{% endfor %}</ul>
+  {% else %}<p class="empty">Never promoted.</p>{% endif %}
+  {% if ck.rounds %}<p class="small" style="margin-top:8px">Made by {% for r in ck.rounds %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/rounds/{{ r.id }}">round {{ r.index }} on {{ r.station }}</a>{% if not loop.last %}, {% endif %}{% endfor %}.</p>{% endif %}
+</div>
+{% endblock %}

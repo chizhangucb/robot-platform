@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Changeover{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/fleet">Fleet</a> / <a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ view.station_id }}">{{ view.station }}</a></div>
+  <h1>Changeovers of {{ view.station }}</h1>
+  <p class="muted">A station changed over to another task runs no line cycle until every step is done and the changeover is finished.</p>
+</div></div>
+{% if view.refused %}
+<div class="note bad">The changeover record of this station is broken, so nothing may run on it: {{ view.refused }}</div>
+{% endif %}
+{% if not view.refused and not view.changeovers %}
+<div class="card"><p class="empty">This station has had no changeover.</p></div>
+{% endif %}
+{% for c in view.changeovers %}
+<div class="card">
+  <div class="head" style="margin-bottom:8px"><div>
+    <h2 style="margin:0">To {% if c.to_task and c.to_task.name %}{{ c.to_task.name }} v{{ c.to_task.version }}{% else %}{{ c.to_task_id }}{% endif %}</h2>
+    <div class="mono muted small">{{ c.id }}</div>
+  </div><span class="pill {{ 'warn' if c.state == 'open' else 'bad' if c.state == 'cancelled' else 'good' }}">{{ c.state }}</span></div>
+  {% if c.blockers %}<div class="note warn">{{ c.blockers | join("; ") }}</div>{% endif %}
+  <dl class="kv">
+    <dt>From</dt><dd>{% if c.from_task %}{{ c.from_task.name or c.from_task.id }}{% else %}<span class="muted">no task</span>{% endif %}</dd>
+    <dt>Started by</dt><dd class="mono">{{ c.started_by }}</dd>
+    {% if c.ended_by %}<dt>Ended by</dt><dd class="mono">{{ c.ended_by }}</dd>{% endif %}
+  </dl>
+  <div class="table" style="margin-top:10px"><table>
+    <thead><tr><th>Step</th><th>Asks</th><th>State</th></tr></thead>
+    <tbody>{% for s in c.steps %}
+      <tr><td>{{ s.name }}</td><td class="wrap small">{{ s.asks }}</td>
+        <td><span class="pill {{ 'good' if s.state == 'done' else 'bad' if s.state == 'skipped' else '' }}">{{ s.state }}</span></td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% if c.history %}
+  <h2 style="margin-top:14px">What was done</h2>
+  <ul class="tree">{% for h in c.history %}
+    <li><span class="kind">#{{ h.seq }} {{ h.step }}</span><span>{{ h.state }} by <span class="mono">{{ h.by }}</span>{% if h.reason %}: {{ h.reason }}{% endif %}</span>{% if h.exception_id %}<span class="via">exception {{ m.rid(h.exception_id) }}</span>{% endif %}</li>
+  {% endfor %}</ul>
+  {% endif %}
+</div>
+{% endfor %}
+{% endblock %}

@@ -13,6 +13,11 @@ from rplat.api.routes._common import answer, frame, get, round_outcome, store
 
 router = APIRouter()
 
+CLI = {  # command -> the page that shows what it does or records (tests/web/test_cli_routes.py)
+    "round": "/web/workspaces/{workspace_id}/rounds/{round_id}",
+    "demo": "/web/workspaces/{workspace_id}/rounds",
+}
+
 
 def _ids(data: dict[str, Any]) -> list[dict[str, str]]:
     """Every record id a step event names, as ``{"name", "id"}``, in a stable order (lists of ids included)."""

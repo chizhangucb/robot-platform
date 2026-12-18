@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Acceptance{% endblock %}
+{% macro verdict(v) -%}<span class="pill {{ 'good' if v == 'accepted' else 'bad' }}">{{ v }}</span>{%- endmacro %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs">{{ ws.name }}</div>
+  <h1>Acceptance</h1>
+  <p class="muted">A station is accepted only when every check passes and its report's document is in place. Every number in a report names the record it was read from.</p>
+</div></div>
+{% include "acceptance/_nav.html" %}
+<div class="card">
+  <h2>Stations</h2>
+  {% if view.stations %}
+  <div class="table"><table>
+    <thead><tr><th>Station</th><th>Newest report</th><th>Verdict</th><th>When</th><th>Twin</th></tr></thead>
+    <tbody>{% for s in view.stations %}
+      <tr><td><a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ s.id }}">{{ s.name }}</a></td>
+        <td>{% if s.report_id %}{{ m.rid(s.report_id, "acceptance") }}{% else %}<span class="muted">never accepted or refused</span>{% endif %}</td>
+        <td>{% if s.verdict %}{{ verdict(s.verdict) }}{% endif %}</td>
+        <td class="small">{{ s.created_at | when }}</td>
+        <td><a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ s.id }}/twin">Twin</a></td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No stations yet.</p>{% endif %}
+</div>
+<div class="card">
+  <h2>Reports</h2>
+  {% if view.reports %}
+  {% if view.total > view.reports | length %}<p class="muted small">The newest {{ view.reports | length }} of {{ view.total }}.</p>{% endif %}
+  <div class="table"><table>
+    <thead><tr><th>Report</th><th>Station</th><th>Checkpoint</th><th>Verdict</th><th>Why not</th><th>When</th></tr></thead>
+    <tbody>{% for r in view.reports %}
+      <tr><td>{{ m.rid(r.report_id, "acceptance") }}</td><td>{{ r.station }}</td><td>{{ m.rid(r.checkpoint_id) }}</td>
+        <td>{{ verdict(r.verdict) }}{% if not r.written %} <span class="pill warn">not written</span>{% endif %}</td>
+        <td class="wrap small">{{ r.reasons[:2] | join("; ") }}{% if r.reasons | length > 2 %} (+{{ r.reasons | length - 2 }} more){% endif %}</td>
+        <td class="small">{{ r.created_at | when }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No acceptance reports yet. <span class="mono">rplat accept --station NAME --min-success BAR</span> writes one.</p>{% endif %}
+</div>
+<div class="card">
+  <h2>Regression checks</h2>
+  {% if view.checks %}
+  <div class="table"><table>
+    <thead><tr><th>Check</th><th>Station</th><th>Checkpoint</th><th>Result</th><th>Comparison</th><th>When</th></tr></thead>
+    <tbody>{% for c in view.checks %}
+      <tr><td>{{ m.rid(c.id) }}</td><td>{{ c.station }}</td><td>{{ m.rid(c.checkpoint_id) }}</td>
+        <td class="wrap">{% if c.regressed is sameas true %}<span class="pill bad">regressed</span>{% elif c.regressed is sameas false %}<span class="pill good">held</span>{% else %}<span class="pill warn">no verdict</span>{% endif %}
+          {% if c.reasons %}<div class="small">{{ c.reasons | join("; ") }}</div>{% endif %}</td>
+        <td>{% if c.comparison_id %}{{ m.rid(c.comparison_id, "comparisons") }}{% endif %}</td>
+        <td class="small">{{ c.created_at | when }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No regression checks yet. <span class="mono">rplat promotion check</span> runs one.</p>{% endif %}
+</div>
+{% endblock %}
