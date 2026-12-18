@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Members{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs">{{ ws.name | user }}</div>
+  <h1>Members</h1>
+  <p class="muted">People and agents of this workspace. Roles add up; an Operator starts sessions only on the stations listed.</p>
+</div></div>
+<div class="card">
+  {% if view.members %}
+  <div class="table"><table>
+    <thead><tr><th>Member</th><th>Kind</th><th>Roles</th><th>Stations</th></tr></thead>
+    <tbody>{% for r in view.members %}
+      <tr><td>{{ r.display_name | user }}<div class="mono muted small">{{ r.member_id }}</div></td><td>{{ r.kind }}</td>
+        <td>{% for x in r.roles %}<span class="pill">{{ x }}</span> {% endfor %}</td>
+        <td class="small wrap">{% for role, names in r.station_names.items() %}{{ role }}: {{ names | map("user") | join(", ") }}{% if not loop.last %}<br>{% endif %}{% else %}<span class="muted">none</span>{% endfor %}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No members.</p>{% endif %}
+</div>
+{% endblock %}

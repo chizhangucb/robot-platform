@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Fleet{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs">{{ ws.name | user }}</div>
+  <h1>Fleet</h1>
+  <p class="muted">Every station by site, checked against the template it was made from, with what it runs by default and where its changeover stands.</p>
+</div></div>
+<div class="stats">
+  <div class="stat"><div class="k">Stations</div><div class="v">{{ view.stations }}</div></div>
+  <div class="stat"><div class="k">Sites</div><div class="v">{{ view.sites | selectattr("id") | list | length }}</div></div>
+  <div class="stat"><div class="k">Fleet runs</div><div class="v">{{ view.runs | length }}</div></div>
+  <div class="stat"><div class="k">Rollouts</div><div class="v">{{ view.rollouts | length }}</div></div>
+</div>
+<div style="height:16px"></div>
+{% if not view.sites %}
+<div class="card"><p class="empty">No stations yet. <span class="mono">rplat fleet create</span> makes them from a template over sites.</p></div>
+{% endif %}
+{% for site in view.sites %}
+<div class="card">
+  <div class="head" style="margin-bottom:8px"><div>
+    <h2 style="margin:0">{% if site.name %}{{ site.name | user }}{% elif site.id %}<span class="mono">{{ site.id }}</span>{% else %}No site{% endif %}</h2>
+    {% if site.id %}<div class="mono muted small">{{ site.id }}{% if site.timezone %}, {{ site.timezone | user }}{% endif %}</div>{% endif %}
+  </div><span class="pill">{{ site.stations | length }} stations</span></div>
+  {% if site.problem %}<div class="note bad">{{ site.problem }}</div>{% endif %}
+  {% if site.stations %}
+  <div class="table"><table>
+    <thead><tr><th>Station</th><th>Status</th><th>Template</th><th>Runs by default</th><th>Changeover</th></tr></thead>
+    <tbody>{% for s in site.stations %}
+      <tr>
+        <td><a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ s.id }}">{{ s.name | user }}</a></td>
+        <td><span class="pill">{{ s.status }}</span></td>
+        <td class="wrap">{% if s.matches is none %}<span class="muted">no template</span>{% else %}{{ s.template | user if s.template else s.template_id }}
+          {% if s.matches %}<span class="pill good">matches</span>{% else %}<span class="pill bad">differs</span><div class="small">{{ s.differences | join("; ") }}</div>{% endif %}{% endif %}</td>
+        <td class="wrap">{% if s.default.checkpoint_id %}{{ m.rid(s.default.checkpoint_id) }}{% else %}<span class="muted small">{{ s.default.problem or "nothing promoted" }}</span>{% endif %}</td>
+        <td class="wrap"><a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ s.id }}/changeover">{% if s.changeover is none %}<span class="muted">none</span>{% elif s.changeover.problem %}<span class="pill bad">broken record</span>{% else %}<span class="pill {{ 'warn' if s.changeover.state == 'open' else 'bad' if s.changeover.state == 'cancelled' else 'good' }}">{{ s.changeover.state }}</span>{% endif %}</a>
+          {% if s.changeover and s.changeover.blockers %}<div class="small muted">{{ s.changeover.blockers | join("; ") }}</div>{% endif %}
+          {% if s.changeover and s.changeover.problem %}<div class="small">{{ s.changeover.problem }}</div>{% endif %}</td>
+      </tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% endif %}
+</div>
+{% endfor %}
+<div class="grid two">
+<div class="card">
+  <h2>Templates</h2>
+  {% if view.templates %}
+  <div class="table"><table>
+    <thead><tr><th>Template</th><th>Devices</th><th class="num">Hz</th><th class="num">Matching</th></tr></thead>
+    <tbody>{% for t in view.templates %}
+      <tr><td>{{ t.name | user }}<div class="mono muted small">{{ t.id }}</div></td>
+        <td class="small">{% for d in t.devices %}{{ d.role | user }}: {{ d.kind | user }} {{ d.adapter | user }}{% if not loop.last %}<br>{% endif %}{% endfor %}</td>
+        <td class="num">{{ t.control_hz | val }}</td><td class="num">{{ t.matching }} / {{ t.stations }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No templates. <span class="mono">rplat fleet template</span> makes one.</p>{% endif %}
+</div>
+<div class="card">
+  <h2>Rollouts</h2>
+  {% if view.rollouts %}
+  <div class="table"><table>
+    <thead><tr><th>Rollout</th><th>Checkpoint</th><th>Status</th><th class="num">Stage</th><th class="num">Stations</th></tr></thead>
+    <tbody>{% for r in view.rollouts %}
+      <tr><td>{{ m.rid(r.id, "rollouts") }}</td><td>{{ m.rid(r.checkpoint_id) }}</td>
+        <td class="wrap">{% if r.refused %}<span class="pill bad">refused</span><div class="small">{{ r.refused }}</div>{% else %}<span class="pill {{ 'good' if r.status == 'done' else 'bad' if r.status in ('rolled_back', 'halted') else 'warn' }}">{{ r.status | replace("_", " ") }}</span>{% endif %}</td>
+        <td class="num">{% if r.current_stage is not none %}{{ r.current_stage + 1 }} / {{ r.stages }}{% endif %}</td><td class="num">{{ r.stations }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No rollouts. <span class="mono">rplat rollout start</span> records one.</p>{% endif %}
+</div>
+</div>
+<div class="card">
+  <h2>Fleet runs</h2>
+  {% if view.runs %}
+  <div class="table"><table>
+    <thead><tr><th>Run (plan)</th><th>Template</th><th>Checkpoint</th><th class="num">Trials each</th><th class="num">Stations</th><th>When</th><th>State</th></tr></thead>
+    <tbody>{% for r in view.runs %}
+      <tr><td>{% if "data:read" in can %}{{ m.rid(r.plan_id, "fleet/runs") }}{% else %}<span class="rid" title="{{ r.plan_id }}">{{ r.plan_id | short }}</span>{% endif %}</td>
+        <td>{{ r.template | user if r.template else r.template_id }}</td><td>{{ m.rid(r.checkpoint_id) }}</td>
+        <td class="num">{{ r.trials }}</td><td class="num">{{ r.stations if r.stations is not none else "" }}</td>
+        <td class="small">{{ r.at | when }}</td>
+        <td class="wrap">{% if r.refused %}<span class="pill bad">refused</span><div class="small">{{ r.refused }}</div>{% elif not r.ended %}<span class="pill warn">not ended</span>{% elif r.errors %}<span class="pill bad">{{ r.errors | length }} did not finish</span>{% else %}<span class="pill good">ended</span> <span class="muted small">{{ r.seconds | num(1) }} s</span>{% endif %}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No fleet runs. <span class="mono">rplat fleet run</span> runs the same trials on every station.</p>{% endif %}
+</div>
+{% endblock %}

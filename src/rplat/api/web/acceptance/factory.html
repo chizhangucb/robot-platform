@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Factory metrics{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs">{{ ws.name | user }}</div>
+  <h1>Factory metrics</h1>
+  <p class="muted">Cycle time, throughput and interventions per hour over the sessions you choose, as <span class="mono">rplat factory</span> measures them.</p>
+</div></div>
+{% include "acceptance/_nav.html" %}
+{% set f = view.metrics %}
+{% if view.refused %}<div class="note bad">No metrics: {{ view.refused }}</div>{% endif %}
+{% if f %}
+{% if not f.complete %}<div class="note warn">Incomplete: {{ f.reasons | join("; ") }}</div>{% elif f.reasons %}<div class="note warn">{{ f.reasons | join("; ") }}</div>{% endif %}
+<div class="stats">
+  <div class="stat"><div class="k">Cycle time</div><div class="v">{% if f.cycle_time_s %}{{ f.cycle_time_s.p50 | num(2) }} s{% else %}n/a{% endif %}</div><div class="s">{% if f.cycle_time_s %}median; 90th pct {{ f.cycle_time_s.p90 | num(2) }} s{% else %}no successful timed cycle{% endif %}</div></div>
+  <div class="stat"><div class="k">Throughput</div><div class="v">{{ f.throughput_per_h | num(1) if f.throughput_per_h is not none else "n/a" }}</div><div class="s">successes per hour</div></div>
+  <div class="stat"><div class="k">Interventions</div><div class="v">{{ f.interventions }}</div><div class="s">{{ f.interventions_per_h | num(1) if f.interventions_per_h is not none else "n/a" }} per hour{% if f.between %}, {{ f.between }} between episodes{% endif %}</div></div>
+  <div class="stat"><div class="k">Episodes</div><div class="v">{{ f.episodes }}</div><div class="s">{{ f.successes }} success, {{ f.failures }} failure, {{ f.unknown }} unknown</div></div>
+</div>
+<div class="card" style="margin-top:16px">
+  <dl class="kv">
+    <dt>Hours measured</dt><dd>{{ f.hours | num(3) }} h over {{ f.sessions | length }} session(s)</dd>
+    {% if f.takt_s is not none %}<dt>Takt</dt><dd>{{ f.takt_s | val }} s: {{ f.over_takt }} successful cycles slower</dd>{% endif %}
+    {% if f.untimed %}<dt>Untimed</dt><dd class="small">{{ f.untimed | join(", ") }}</dd>{% endif %}
+  </dl>
+</div>
+{% endif %}
+<div class="card">
+  <h2>Sessions</h2>
+  {% if view.sessions %}
+  <form method="get" action="{{ prefix }}/workspaces/{{ ws.id }}/factory">
+    <div class="table"><table>
+      <thead><tr><th></th><th>Session</th><th>Station</th><th>Mode</th><th>Started</th></tr></thead>
+      <tbody>{% for s in view.sessions %}
+        <tr><td><input type="checkbox" name="session" value="{{ s.id }}" id="s-{{ s.id }}" style="width:auto" {% if s.chosen %}checked{% endif %}></td>
+          <td><label for="s-{{ s.id }}" class="mono" style="margin:0;color:inherit">{{ s.id | short }}</label></td>
+          <td>{{ s.station | user }}</td><td>{{ s.mode }}</td><td class="small">{{ s.started_at_ns | when }}</td></tr>
+      {% endfor %}</tbody>
+    </table></div>
+    <div class="inline" style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-top:12px">
+      <div class="field"><label for="takt">Takt (seconds, optional)</label><input id="takt" name="takt" inputmode="decimal" value="{{ view.takt_s if view.takt_s is not none else '' }}"></div>
+      <button class="primary" type="submit">Measure</button>
+    </div>
+  </form>
+  {% else %}<p class="empty">No sessions in this workspace yet.</p>{% endif %}
+</div>
+{% endblock %}

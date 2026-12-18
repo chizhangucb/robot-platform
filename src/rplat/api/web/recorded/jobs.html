@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Jobs and spend{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs">{{ ws.name | user }}</div>
+  <h1>Jobs and spend</h1>
+  <p class="muted">Training jobs, compute runs with their cost so far, and spend against the cap, as recorded. What a provider says is running right now is asked from the command line (<span class="mono">rplat jobs list</span>).</p>
+</div></div>
+{% include "recorded/_nav.html" %}
+{% set l = view.ledger %}
+{% if not l.ok %}<div class="note bad">The ledger does not check out: {{ l.problems | join("; ") }}</div>{% endif %}
+{% for x in l.settings.problems %}<div class="note bad">Settings problem (paid jobs refused): {{ x }}</div>{% endfor %}
+{% if view.alerts %}<div class="note bad">{{ view.alerts | length }} leftover alert(s): a resource was found billing with no running job.</div>{% endif %}
+{% if l.ok %}
+<div class="stats">
+  <div class="stat"><div class="k">Committed</div><div class="v">{{ l.committed }}</div><div class="s">{{ l.settings.currency or "USD" }}</div></div>
+  <div class="stat"><div class="k">Actuals</div><div class="v">{{ l.actuals }}</div></div>
+  <div class="stat"><div class="k">Outstanding</div><div class="v">{{ l.outstanding }}</div></div>
+  <div class="stat"><div class="k">Remaining</div><div class="v">{{ l.remaining if l.remaining is not none else "no cap" }}</div></div>
+</div>
+<div style="height:16px"></div>
+{% endif %}
+<div class="card">
+  <h2>Training jobs</h2>
+  {% if view.training_jobs %}
+  <div class="table"><table>
+    <thead><tr><th>Job</th><th>Task</th><th>Trainer</th><th>Status</th><th>Revision</th><th>Checkpoint</th><th>When</th></tr></thead>
+    <tbody>{% for j in view.training_jobs %}
+      <tr><td>{{ m.rid(j.id) }}</td><td>{{ m.rid(j.task_id, "tasks") }}</td><td>{{ j.trainer | user }}{% if j.compute %} <span class="muted small">on {{ j.compute | user }}</span>{% endif %}</td>
+        <td><span class="pill {{ 'good' if j.status == 'succeeded' else 'bad' if j.status in ('failed', 'diverged', 'cancelled') else 'warn' }}">{{ j.status }}</span></td>
+        <td>{{ m.rid(j.dataset_revision_id, "datasets") }}</td><td>{% if j.output_checkpoint_id %}{{ m.rid(j.output_checkpoint_id, "checkpoints") }}{% else %}<span class="muted">none</span>{% endif %}</td>
+        <td class="small">{{ j.created_at | when }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No training jobs yet.</p>{% endif %}
+</div>
+<div class="card">
+  <h2>Compute runs</h2>
+  {% if view.runs %}
+  <div class="table"><table>
+    <thead><tr><th>Run</th><th>Name</th><th>Target</th><th>State</th><th class="num">Spent</th><th class="num">Outstanding</th><th>Attempts</th></tr></thead>
+    <tbody>{% for r in view.runs %}
+      <tr><td class="mono small">{{ r.run_id }}</td><td>{{ r.name | user }}</td><td>{{ r.target | user }}/{{ r.adapter | user }}</td><td><span class="pill">{{ r.state }}</span></td>
+        <td class="num">{{ r.spent }}</td><td class="num">{{ r.outstanding }}</td>
+        <td class="wrap small">{% for a in r.attempts %}#{{ a.attempt }} {{ a.state }}{% if a.leftover %} <span class="pill bad">leftover</span>{% endif %}{% if a.unmirrored %} <span class="pill bad">checkpoints lost</span>{% endif %}{% if not loop.last %}; {% endif %}{% endfor %}
+          {% for x in r.problems %}<div class="small">journal problem: {{ x }}</div>{% endfor %}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No compute runs. <span class="mono">rplat jobs run</span> starts one.</p>{% endif %}
+</div>
+<div class="grid two">
+<div class="card">
+  <h2>Spend approval requests</h2>
+  {% if view.requests %}<ul class="tree">{% for q in view.requests %}<li><span class="kind">{{ q.amount }} {{ q.currency }}</span><span>{{ q.provider | user }}: {{ q.resource | user }}</span><span class="via">{% if q.approvals %}<span class="pill good">approved</span>{% else %}<span class="pill warn">waiting</span>{% endif %} {{ q.at | when }}</span></li>{% endfor %}</ul>
+  {% else %}<p class="empty">No spend needed a yes.</p>{% endif %}
+</div>
+<div class="card">
+  <h2>Ledger</h2>
+  {% if l.rows %}<div class="table"><table>
+    <thead><tr><th>#</th><th>Kind</th><th class="num">Amount</th><th>Provider</th><th>Resource</th></tr></thead>
+    <tbody>{% for r in l.rows %}<tr><td>{{ r.seq }}</td><td>{{ r.kind }}</td><td class="num">{{ r.amount }} {{ r.currency }}</td><td>{{ r.provider | user }}</td><td class="small">{{ r.resource | user }}</td></tr>{% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">Nothing spent or estimated yet.</p>{% endif %}
+</div>
+</div>
+{% endblock %}
