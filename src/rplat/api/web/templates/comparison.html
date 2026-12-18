@@ -9,7 +9,7 @@
   <div class="mono muted">{{ c.id }}</div>
   {% if c.standing.counts %}<p class="small">Standing: counts. {{ c.standing.reason }}</p>{% else %}<p class="small"><strong>Standing: does not count now.</strong> {{ c.standing.reason }}</p>{% endif %}
 </div>
-<div class="row-links">{{ m.lineage(c.id, "Lineage of every number") }}</div>
+<div class="row-links">{{ m.lineage(c.id, "Lineage of every number") }} <a href="{{ prefix }}/workspaces/{{ ws.id }}/comparisons/{{ c.id }}/advice">Advice: continue, climb or stop</a></div>
 </div>
 
 <div class="grid two">

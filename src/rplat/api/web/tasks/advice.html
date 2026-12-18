@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Advice{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/comparisons/{{ a.comparison_id }}">Comparison</a> / advice</div>
+  <h1>Continue, climb or stop</h1>
+  <p class="muted">A recommendation from this stored comparison, checked against its plan, its trials and every judge that scored them. Nothing is started.</p>
+</div></div>
+<div class="card">
+  <form method="get" action="{{ prefix }}/workspaces/{{ ws.id }}/comparisons/{{ a.comparison_id }}/advice" class="inline">
+    <div class="field"><label for="rung">Rung the candidate was trained on</label>
+      <select id="rung" name="rung">{% for r in a.rungs %}<option value="{{ r }}"{% if r == a.rung %} selected{% endif %}>{{ r | replace("_", " ") }}</option>{% endfor %}</select></div>
+    <div class="field"><label for="target">Good enough success rate (optional)</label>
+      <input id="target" name="target" inputmode="decimal" value="{{ a.target if a.target is not none else '' }}" placeholder="0.9"></div>
+    <button type="submit" class="primary">Advise</button>
+  </form>
+</div>
+{% if a.advice %}{% set v = a.advice %}
+<div class="card">
+  <h2><span class="pill {{ 'good' if v.verdict == 'stop' else 'warn' }}">{{ v.verdict }}</span> on rung {{ v.rung | replace("_", " ") }}{% if v.next_rung %}, next {{ v.next_rung | replace("_", " ") }}{% endif %}</h2>
+  <ul class="tree">{% for r in v.reasons %}<li><span>{{ r }}</span></li>{% endfor %}</ul>
+  {% if v.numbers %}<dl class="kv" style="margin-top:8px">{% for k, x in v.numbers | dictsort %}<dt class="mono small">{{ k }}</dt><dd>{% if x is number and x is not boolean %}{{ x | val }}{% elif x is none %}none{% else %}{{ x | flat }}{% endif %}</dd>{% endfor %}</dl>{% endif %}
+  <p class="small muted">A recommendation only: nothing was started.</p>
+</div>
+{% endif %}
+{% endblock %}

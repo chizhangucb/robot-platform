@@ -11,11 +11,17 @@
 <header class="top"><div class="in">
   <a class="brand" href="{{ prefix }}"><span class="dot"></span>rplat</a>
   {% if ws %}
-  <span class="ws" title="{{ ws.id }}">{{ ws.name }}</span>
+  <span class="ws" title="{{ ws.id }}">{{ ws.name | user }}</span>
   <nav class="nav">
     {% if "station:read" in can %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/stations" class="{{ 'on' if active == 'stations' else '' }}">Stations</a>{% endif %}
     {% if "data:read" in can %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/rounds" class="{{ 'on' if active == 'rounds' else '' }}">Rounds</a>
     <a href="{{ prefix }}/workspaces/{{ ws.id }}/comparisons" class="{{ 'on' if active == 'compare' else '' }}">Compare</a>{% endif %}
+    {% if "station:read" in can %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/fleet" class="{{ 'on' if active == 'fleet' else '' }}">Fleet</a>{% endif %}
+    {% if "data:read" in can %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/define" class="{{ 'on' if active == 'define' else '' }}">Define</a>
+    <a href="{{ prefix }}/workspaces/{{ ws.id }}/experiments" class="{{ 'on' if active == 'experiments' else '' }}">Experiments</a>
+    <a href="{{ prefix }}/workspaces/{{ ws.id }}/acceptance" class="{{ 'on' if active == 'acceptance' else '' }}">Acceptance</a>
+    <a href="{{ prefix }}/workspaces/{{ ws.id }}/sessions" class="{{ 'on' if active == 'data' else '' }}">Data</a>{% endif %}
+    {% if "member:read" in can %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/members" class="{{ 'on' if active == 'members' else '' }}">Members</a>{% endif %}
   </nav>
   {% endif %}
   {% if ws or me %}

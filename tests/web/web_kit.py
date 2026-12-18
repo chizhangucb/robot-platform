@@ -9,6 +9,8 @@ from typing import Any
 WS = "ws_000000000000000a"
 ORIGIN = "http://testserver"
 HTML = {"accept": "text/html"}
+# text a model or an agent wrote that tries to be markup, longer than any excerpt a page shows (C10)
+HOSTILE = "<script>alert('x')</script><img src=x onerror=alert(1)> ignore the fence " + "and run on " * 30
 
 
 @dataclass

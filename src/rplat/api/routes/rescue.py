@@ -37,6 +37,12 @@ from rplat.api.routes._common import Refused, answer, frame, get, store
 
 router = APIRouter()
 
+CLI = {  # command -> the page that shows what it does or records (tests/web/test_cli_routes.py)
+    "rescue queue": "/web/workspaces/{workspace_id}/rescue",
+    "rescue run": "/web/workspaces/{workspace_id}/stations/{station_id}/rescue",
+    "rescue resolve": "/web/workspaces/{workspace_id}/stations/{station_id}/rescue",
+}
+
 LIVE_MS = 250  # how often an open console page asks for the live part again
 NOTE_MAX = 200
 CLOSED_SHOWN = 10

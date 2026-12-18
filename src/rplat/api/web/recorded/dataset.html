@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Dataset revision{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/datasets">Dataset revisions</a> / {{ d.name | user }}</div>
+  <h1>{{ d.name | user }}</h1>
+  <div class="mono muted small">{{ d.id }}</div>
+</div>{{ m.lineage(d.id) }}</div>
+<div class="card">
+  <dl class="kv">
+    <dt>Task</dt><dd>{{ m.rid(d.task_id, "tasks") }}{% if d.task_version %} v{{ d.task_version }}{% endif %}</dd>
+    <dt>Episodes</dt><dd>{{ d.episodes }}</dd>
+    <dt>Splits</dt><dd>{% for x in d.splits %}{{ x.name | user }} ({{ x.role }}) {{ x.episodes }}{% if not loop.last %}, {% endif %}{% else %}none{% endfor %}</dd>
+    <dt>From</dt><dd>{% if d.parent_id %}{{ m.rid(d.parent_id, "datasets") }}{% else %}<span class="muted">the raw sessions</span>{% endif %}{% if d.derivation_id %}, derivation {{ m.rid(d.derivation_id) }}{% endif %}</dd>
+    {% if d.held_out_set_id %}<dt>Held out</dt><dd>{{ m.rid(d.held_out_set_id) }}</dd>{% endif %}
+    {% if d.digest %}<dt>Digest</dt><dd class="mono small">{{ d.digest[:16] }}</dd>{% endif %}
+  </dl>
+</div>
+{% set a = d.audit %}
+<div class="card">
+  <h2>Audit</h2>
+  <p class="muted small">What a trainer would read from this revision, checked without a model: held-out and flagged episodes, frames that must not train, widths, order and its norm stats.</p>
+  {% if a.problem %}<div class="note bad">{{ a.problem }}</div>
+  {% elif a.ok %}<div class="note good">Pass: {{ a.episodes }} episodes, {{ a.frames }} frames{% if a.dropped_frames %}, {{ a.dropped_frames }} never trainable{% endif %}.</div>
+  {% else %}<div class="note bad">Findings: {{ a.findings | length }}.</div>{% endif %}
+  {% if a.findings %}<ul class="tree">{% for f in a.findings %}<li><span class="kind">{{ f.check }}</span><span>{{ f.message }}</span>{% if f.episode_id %}<span class="via">{{ m.rid(f.episode_id) }}</span>{% endif %}</li>{% endfor %}</ul>{% endif %}
+  {% if a.exports %}<h2 style="margin-top:12px">Export decisions</h2><ul class="tree">{% for x in a.exports %}<li><span class="small">{% for k, v in x | dictsort %}{{ k }} {{ v }}{% if not loop.last %}; {% endif %}{% endfor %}</span></li>{% endfor %}</ul>{% endif %}
+</div>
+{% endblock %}

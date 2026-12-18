@@ -12,6 +12,11 @@ from rplat.api.routes._common import Missing, answer, frame, store
 
 router = APIRouter()
 
+CLI = {  # command -> the page that shows what it does or records (tests/web/test_cli_routes.py)
+    "lineage": "/web/workspaces/{workspace_id}/lineage/{record_id}",
+    "data lineage": "/web/workspaces/{workspace_id}/lineage/{record_id}",
+}
+
 #: record kinds that have a screen of their own: kind -> path under the workspace
 SCREENS = {"round": "rounds", "comparison": "comparisons", "station": "stations"}
 

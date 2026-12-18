@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Session{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/sessions">Sessions</a> / {{ s.station | user }}</div>
+  <h1>Session <span class="mono small">{{ s.session_id }}</span></h1>
+</div>{{ m.lineage(s.session_id) }}</div>
+<div class="card">
+  <dl class="kv">
+    <dt>Station</dt><dd><a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ s.station_id }}">{{ s.station | user }}</a>, snapshot {{ m.rid(s.snapshot_id) }}</dd>
+    <dt>Mode</dt><dd>{{ s.mode }}</dd>
+    <dt>Recorded</dt><dd>{{ s.started_at_ns | when }}{% if s.duration_s is not none %}, {{ s.duration_s | num(1) }} s{% endif %}</dd>
+    <dt>Sealed</dt><dd>{% if s.sealed is sameas false %}<span class="pill bad">unsealed</span>{% elif s.sealed %}yes{% else %}<span class="pill warn">not said</span>{% endif %}</dd>
+    <dt>Format</dt><dd class="mono small">{{ s.format_version }}</dd>
+  </dl>
+</div>
+<div class="card">
+  <h2>Streams</h2>
+  <div class="table"><table>
+    <thead><tr><th>Topic</th><th>Kind</th><th class="num">Messages</th><th class="num">Rate</th><th class="num">Nominal</th></tr></thead>
+    <tbody>{% for x in s.streams %}
+      <tr><td class="mono small">{{ x.topic }}</td><td>{{ x.kind }}</td><td class="num">{{ x.messages }}</td>
+        <td class="num">{{ x.rate_hz | num(1) }}</td><td class="num">{{ x.nominal_hz | num(1) }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+</div>
+<div class="card">
+  <h2>Episodes</h2>
+  {% if s.episodes %}
+  <div class="table"><table>
+    <thead><tr><th>#</th><th>Episode</th><th>Outcome</th><th class="num">Frames</th><th class="num">Seconds</th><th>Ended</th><th>Flags</th><th>Rights</th><th>Exports</th></tr></thead>
+    <tbody>{% for e in s.episodes %}
+      <tr><td>{{ e.index }}</td><td>{{ m.rid(e.episode_id) }}</td>
+        <td><span class="pill {{ 'good' if e.outcome == 'success' else 'bad' if e.outcome == 'failure' else 'warn' }}">{{ e.outcome }}</span>{% if e.failure_label %} <span class="small muted">{{ e.failure_label | user }}</span>{% endif %}</td>
+        <td class="num">{{ e.frames }}</td><td class="num">{{ e.duration_s | num(1) }}</td><td class="small">{{ e.end_reason or "" }}</td>
+        <td class="small">{{ e.flags | join(", ") }}</td>
+        <td class="small">{{ e.rights.provenance }}{% if e.rights.license %}, {{ e.rights.license }}{% endif %}</td>
+        <td class="small">{{ e.allowed_exports | join(", ") or "none" }}{% for x in e.export_problems %}<br><span class="muted">not counted: {{ x | flat }}</span>{% endfor %}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No episodes.</p>{% endif %}
+</div>
+<div class="card">
+  <h2>Gate exceptions</h2>
+  {% if s.exceptions %}<ul class="tree">{% for x in s.exceptions %}<li><span class="kind">{{ x.check }}</span><span>{{ x.reason | note }}</span><span class="via">by <span class="mono">{{ x.skipped_by }}</span>{% if x.episode_id %}, episode {{ m.rid(x.episode_id) }}{% else %}, whole session{% endif %}</span></li>{% endfor %}</ul>
+  {% else %}<p class="empty">No gate check was skipped for this session.</p>{% endif %}
+</div>
+{% endblock %}

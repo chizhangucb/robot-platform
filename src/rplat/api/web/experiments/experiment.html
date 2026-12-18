@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% import "_m.html" as m with context %}
+{% block title %}Experiment{% endblock %}
+{% macro score(s) -%}
+{% if not s %}<span class="muted">not scored</span>{% elif s.rate is none %}{{ s.successes }} of {{ s.n }} judged, {{ s.unjudged }} unjudged: <span class="muted">no rate</span>{% else %}{{ s.successes }}/{{ s.n }} = {{ s.rate | num(2) }} <span class="muted">[{{ s.ci[0] | num(2) }}, {{ s.ci[1] | num(2) }}]</span>{% endif %}
+{%- endmacro %}
+{% macro cmp(c) -%}
+{% if c %}{{ m.decision(c.decision, c.get("exploratory")) }} baseline {{ c.get("p_baseline") | num(2) }}, candidate {{ c.get("p_candidate") | num(2) }} <span class="muted">[{{ c.ci_diff[0] | signed(2) }}, {{ c.ci_diff[1] | signed(2) }}] over {{ c.get("n") }} pairs</span> {{ m.rid(c.comparison_id, "comparisons") }}{% endif %}
+{%- endmacro %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/experiments">Experiments</a> / run</div>
+  <h1>Experiment <span class="mono small">{{ run_id }}</span></h1>
+</div>{{ m.lineage(run_id) }}</div>
+{% if refused %}
+<div class="note bad">This run's records do not check, so nothing of it is shown: {{ refused }}</div>
+{% endif %}
+{% if r %}
+<div class="card">
+  <dl class="kv">
+    <dt>Station</dt><dd>{{ r.station | user }}</dd>
+    <dt>Started</dt><dd>{{ r.started_at | when }}</dd>
+    <dt>Budget</dt><dd>{{ r.budget }} rounds per arm, {{ r.max_turns }} turns</dd>
+    <dt>Fence</dt><dd><span class="mono" title="{{ r.seal_sha256 }}">{{ r.seal_sha256[:12] }}</span> <span class="muted small">{{ r.fence["items"] | join(", ") | replace("_", " ") }}</span></dd>
+    <dt>Held out</dt><dd>{{ r.fence.held_out.pairs }} pairs <span class="mono muted small">{{ r.fence.held_out.sha256[:12] }}</span></dd>
+    <dt>Baseline</dt><dd>{{ m.rid(r.baseline.checkpoint_id) }} selection {{ score(r.baseline.selection) }}</dd>
+    <dt>Winner</dt><dd>{% if r.winner %}<strong>{{ r.winner.winner | flat }}</strong>: {{ r.winner.reason | flat }}{% if r.winner.get("comparison") %}<div class="small">head to head (grid as baseline, experimenter as candidate): {{ cmp(r.winner.comparison) }}</div>{% endif %}{% elif r.finished %}nobody{% else %}<span class="pill warn">not decided yet</span>{% endif %}</dd>
+  </dl>
+  {% if r.config_note %}<div class="note warn" style="margin-top:12px">{{ r.config_note | flat }}</div>{% endif %}
+</div>
+{% for arm, a in r.arms.items() %}
+<div class="card">
+  <div class="head" style="margin-bottom:8px"><div>
+    <h2 style="margin:0">{{ arm }} arm</h2>
+    <div class="muted small">proposer {{ a.proposer | model }}; {{ a.budget_used }} of {{ r.budget }} rounds, {{ a.turns }} turns</div>
+  </div>{% if a.rerun %}<span class="pill {{ 'good' if a.rerun.accepted is sameas true else 'bad' }}">re-run {{ 'held' if a.rerun.accepted is sameas true else 'rejected' }}</span>{% endif %}</div>
+  {% if a.rounds %}
+  <div class="table"><table>
+    <thead><tr><th>Round</th><th>Config</th><th>Hypothesis</th><th>Status</th><th>Selection</th><th>Checkpoint</th></tr></thead>
+    <tbody>{% for x in a.rounds %}
+      <tr><td>{{ x.index }}</td><td class="mono small">{{ x.config | flat }}</td><td class="wrap small">{{ x.hypothesis | model }}</td>
+        <td><span class="pill {{ 'good' if x.status == 'done' else 'bad' if x.status == 'blocked' else '' }}">{{ x.status }}</span>{% if x.get("error") %}<div class="small">{{ x.error | flat }}</div>{% endif %}</td>
+        <td class="small">{{ score(x.selection) }}</td><td>{{ m.rid(x.checkpoint_id) }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">No rounds.</p>{% endif %}
+  {% if a.fence_attempts %}
+  <h2 style="margin-top:12px">Fence attempts</h2>
+  <ul class="tree">{% for f in a.fence_attempts %}<li><span class="kind">turn {{ f.turn }}</span><span class="mono small">{% if f.tool is string %}{{ f.tool | model(40) }}{% else %}(no tool: {{ (f.get("no_tool") or "unparsable reply") | flat }}){% endif %}</span><span class="small">{{ f.get("item", "") | flat }}: {{ f.reason | flat }}</span></li>{% endfor %}</ul>
+  {% endif %}
+  {% if a.refused_calls %}
+  <h2 style="margin-top:12px">Refused calls</h2>
+  <ul class="tree">{% for f in a.refused_calls %}<li><span class="kind">turn {{ f.turn }} {{ f.outcome }}</span><span class="mono small">{% if f.tool is string %}{{ f.tool | model(40) }}{% else %}(no tool: {{ (f.get("no_tool") or "unparsable reply") | flat }}){% endif %}</span><span class="small">{{ f.reason | flat }}</span></li>{% endfor %}</ul>
+  {% endif %}
+  {% if a.end %}<p class="small" style="margin-top:10px">Ended: {{ a.end.why | flat }}{% if a.end.get("reason") is not none %}: the proposer's reason, quoted: {{ a.end.reason | model }}{% endif %}</p>{% endif %}
+  {% if a.rerun %}<p class="small">Re-run: {{ a.rerun.reason | flat }}{% if a.rerun.get("comparison") %}<br>{{ cmp(a.rerun.comparison) }}{% endif %}</p>{% endif %}
+</div>
+{% endfor %}
+{% endif %}
+{% endblock %}

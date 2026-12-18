@@ -31,6 +31,10 @@ from rplat.slots.base import AuthError, LoginUnavailable
 
 PUBLIC = True
 router = APIRouter()
+
+CLI = {  # command -> the page that does the same (tests/web/test_cli_routes.py)
+    "logout": "/web/logout",
+}
 log = logging.getLogger("rplat.api.web")
 
 #: the longest field each form takes. Checked in the handler, never by request validation, whose 422 would echo the
