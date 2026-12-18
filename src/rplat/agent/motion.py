@@ -20,8 +20,7 @@ How it holds:
    snapshot's calibrations and the device's own calibration. Any change voids it; to run again the motion is
    submitted again (new bytes, a new sha256, bound to the calibration now) and a person reviews the new artifact.
 3. **A person reviews it.** The reviewer is a live person member of the workspace whose roles may start motion
-   there (``session:start``, or ``sim:run`` on a simulated station; on a real station ``session:start`` assigned to
-   it). Never an agent: an agent member, a shell holding an agent key (``RPLAT_AGENT_KEY``), or nobody at all is
+   on that station: ``session:start`` assigned to it, or on a simulated station ``sim:run`` or ``station:assign``. Never an agent: an agent member, a shell holding an agent key (``RPLAT_AGENT_KEY``), or nobody at all is
    refused. A run checks every approver again, and any rejection of those bytes refuses it.
 4. **Dry-run first.** ``submit`` dry-runs the motion (``rplat.agent.dryrun``) and stores nothing unless it passes; a
    run dry-runs it again against the station's limits now, before anything moves.
@@ -67,7 +66,9 @@ EV_REVIEWED = "agent_motion_reviewed"
 EV_RUN = "agent_motion_run"
 EV_REFUSED = "agent_motion_refused"
 DECISIONS = ("approved", "rejected")
-REVIEW_PERMISSIONS_SIM = ("session:start", "sim:run")
+#: on a simulated station, besides session:start on that very station: running sims, or assigning stations (an
+#: admin, who may give itself session:start there; refusing it buys nothing)
+REVIEW_SIM_PERMISSIONS = ("sim:run", "station:assign")
 AGENT_KEY_ENV = "RPLAT_AGENT_KEY"
 SOURCE_KEYS = frozenset({"format", "version", "station", "arm", "joints", "units", "speed", "waypoints", "note"})
 ARTIFACT_KEYS = frozenset({"format", "version", "workspace_id", "station", "station_id", "binding", "author",
@@ -596,11 +597,13 @@ def reviewer_problems(meta: Any, workspace_id: str, member_id: Any, *, doc: Mapp
     key_id = doc["author"]["key_id"]
     if isinstance(p.subject, str) and key_id in p.subject.split(":"):
         return [f"member {member_id} holds the author's key {key_id}: an author never reviews its own motion"]
+    starts_here = p.can("session:start") and doc["station_id"] in p.start_stations
     if simulated:
-        if not any(p.can(x) for x in REVIEW_PERMISSIONS_SIM):
+        if not (starts_here or any(p.can(x) for x in REVIEW_SIM_PERMISSIONS)):
             return [f"member {member_id} holds {list(p.roles) or 'no role'}; reviewing motion for a simulated "
-                    f"station needs {' or '.join(REVIEW_PERMISSIONS_SIM)}"]
-    elif not (p.can("session:start") and doc["station_id"] in p.start_stations):
+                    f"station needs session:start on station {doc['station_id']}, or "
+                    f"{' or '.join(REVIEW_SIM_PERMISSIONS)}"]
+    elif not starts_here:
         return [f"member {member_id} may not start sessions on station {doc['station_id']}: reviewing motion for a "
                 "real station needs session:start there"]
     return []
@@ -756,6 +759,19 @@ def review(platform: Any, sha: Any, *, member_id: Any, workspace_id: str, approv
             "reviews": review_state(platform, workspace_id, loaded)}
 
 
+def approved_reviews(platform: Any, workspace_id: str, loaded: Loaded) -> dict[str, Any]:
+    """``review_state`` of exactly these bytes when a qualifying person approved them and nobody rejected them, else
+    ``MotionRefused``."""
+    reviews = review_state(platform, workspace_id, loaded)
+    if reviews["rejected"]:
+        raise MotionRefused(f"agent motion {loaded.sha[:12]} was rejected by {reviews['rejected']}: it does not run")
+    if not reviews["ok"]:
+        extra = f" ({'; '.join(reviews['void'])})" if reviews["void"] else ""
+        raise MotionRefused(f"agent motion {loaded.sha[:12]} is not reviewed: a person must review exactly these "
+                            f"bytes before they run{extra}")
+    return reviews
+
+
 @dataclass
 class MotionRun:
     sha: str
@@ -792,13 +808,7 @@ def ready(platform: Any, wiring: Any, sha: Any, *, workspace_id: str, episode_s:
     if not slots.is_fake(robot_cls):
         raise MotionRefused(f"robot {wiring.robot!r} is real: agent motion never starts real motion here (ADR 0005)")
     loaded = load(platform, workspace_id, sha)
-    reviews = review_state(platform, workspace_id, loaded)
-    if reviews["rejected"]:
-        raise MotionRefused(f"agent motion {loaded.sha[:12]} was rejected by {reviews['rejected']}: it does not run")
-    if not reviews["ok"]:
-        extra = f" ({'; '.join(reviews['void'])})" if reviews["void"] else ""
-        raise MotionRefused(f"agent motion {loaded.sha[:12]} is not reviewed: a person must review exactly these "
-                            f"bytes before they run{extra}")
+    reviews = approved_reviews(platform, workspace_id, loaded)
     why = calibration_problems(platform, workspace_id, wiring.station, loaded.doc)
     if why:
         raise MotionRefused("; ".join(why))
@@ -819,8 +829,8 @@ def ready(platform: Any, wiring: Any, sha: Any, *, workspace_id: str, episode_s:
 def run_motion(platform: Any, wiring: Any, sha: Any, *, workspace_id: str, allow_fakes: bool = False,
                episode_s: float | None = None, seed: int = 0, sim_time: bool = True) -> MotionRun:
     """Run a reviewed artifact on ``wiring``'s station: every check of ``ready``, then the cell's plan path (station
-    check, System 0, one recorded session). The binding is checked once more inside the run, after the station check
-    and before the first command. Refusals are recorded and raised as ``MotionRefused``; nothing moved."""
+    check, System 0, one recorded session). The reviews and the binding are checked once more inside the run, after
+    the station check and before the first command. Refusals are recorded and raised as ``MotionRefused``; nothing moved."""
     from rplat import stop_signals
     from rplat.agent.cell import DEFAULT_EPISODE_S, PlanRefused, ensure_planner_config, run_plan_session
     from rplat.data.index import Index
@@ -845,7 +855,9 @@ def run_motion(platform: Any, wiring: Any, sha: Any, *, workspace_id: str, allow
     rate = float(snap.control_hz)
 
     def make_skills() -> Any:
-        problems = calibration_problems(platform, workspace_id, wiring.station, doc)  # after the station check
+        # after the station check and before the first command: the reviews and the binding, read again
+        approved_reviews(platform, workspace_id, loaded)
+        problems = calibration_problems(platform, workspace_id, wiring.station, doc)
         if problems:
             raise MotionRefused("; ".join(problems))
         return MotionSkills(doc["motion"], rate, loaded.sha)

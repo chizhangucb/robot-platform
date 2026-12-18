@@ -28,10 +28,10 @@ def _arm(**over):
 
 
 class Driver:
-    """A stand-in motion driver: holds the start pose, does ``act`` on its first call, finishes after ``calls``."""
+    """A stand-in motion driver: holds the start pose, does ``reach`` on its first call, finishes after ``calls``."""
 
-    def __init__(self, act=None, rows=None, calls=2, finish=True):
-        self.act, self.rows, self.calls, self.finish = act, rows, calls, finish
+    def __init__(self, reach=None, rows=None, calls=2, finish=True):
+        self.reach, self.rows, self.calls, self.finish = reach, rows, calls, finish
         self.n = 0
         self.halt = SimpleNamespace(reason=None)
         self.finished = False
@@ -44,18 +44,18 @@ class Driver:
 
     def infer(self, inp):
         self.n += 1
-        if self.n == 1 and self.act is not None:
-            self.act()
+        if self.n == 1 and self.reach is not None:
+            self.reach()
         if self.n > self.calls and self.finish:
             self.halt.reason, self.finished = "every step ended ok", True
         rows = self.rows or [list(inp.observations["follower"])] * 5
         return SimpleNamespace(names=NAMES, horizon=len(rows), row=lambda i: rows[i])
 
 
-def _swallowed(act):
+def _swallowed(reach):
     def go():
         try:
-            act()
+            reach()
         except D.Trip:
             pass  # the motion's code catches the trip and carries on
     return go
@@ -74,21 +74,42 @@ def _command():
     System0.command(object.__new__(System0), None)
 
 
-@pytest.mark.parametrize("act, kind, detail", [
+def _wired():
+    """Every (class, method, kind) the dry run must wire on a robot, teleop and line class this test loads: each
+    method the slot marks as a motor write, and ``connect``, read from the marks (never named here)."""
+    from rplat import slots
+    from rplat.slots.base import motor_write_methods
+
+    out = []
+    for cls in (Sim6Arm, FakeTeleop, FakePLC):
+        slot = next(s for s in D.WIRED_SLOTS if issubclass(cls, slots.INTERFACES[s]))
+        for name in (*motor_write_methods(slots.INTERFACES[slot]), "connect"):
+            owner = next(k for k in cls.__mro__ if name in vars(k))
+            out.append((cls, name, D.WIRED_SLOTS[slot], f"{owner.__name__}.{name}"))
+    return out
+
+
+def _call(cls, name):
+    return lambda: getattr(cls, name)(object.__new__(cls))  # the wire trips before anything of the method runs
+
+
+@pytest.mark.parametrize("reach, kind, detail", [
     (_sys0, "arm_write", "System0.__init__"),
     (_command, "arm_write", "System0.command"),
     (lambda: System0.start(object.__new__(System0)), "arm_write", "System0.start"),
-    (lambda: Sim6Arm.act(object.__new__(Sim6Arm), None), "arm_write", "Sim6Arm.act"),
-    (lambda: Sim6Arm.connect(object.__new__(Sim6Arm)), "arm_write", "Sim6Arm.connect"),
-    (lambda: Sim6Arm.set_torque(object.__new__(Sim6Arm), True), "arm_write", "Robot.set_torque"),  # inherited: the interface is wired too
-    (lambda: FakeTeleop.sync_to(object.__new__(FakeTeleop), None), "arm_write", "FakeTeleop.sync_to"),
-    (lambda: FakePLC.write_output(object.__new__(FakePLC), "x", True), "bus", "FakePLC.write_output"),
+    *[(_call(cls, name), kind, detail) for cls, name, kind, detail in _wired()],
 ])
-def test_the_write_boundary_trips(act, kind, detail):
-    for a in (act, _swallowed(act)):
+def test_the_write_boundary_trips(reach, kind, detail):
+    for a in (reach, _swallowed(reach)):
         r = D.dry_run(lambda: Driver(a), _arm())
         assert not r.ok and r.trips and r.trips[0] == (kind, detail)
         assert r.reason.startswith(f"tripped: {kind}: ")
+
+
+def test_the_marked_writes_are_all_covered():
+    assert {(c.__name__, n) for c, n, _, _ in _wired()} >= {(c.__name__, "connect") for c in (Sim6Arm, FakeTeleop,
+                                                                                            FakePLC)}
+    assert len(_wired()) >= 9  # robot: 3 marks, teleop: 2, line: 1, and connect on each
 
 
 def test_a_file_written_outside_the_dry_run_trips_and_is_never_written(tmp_path):
@@ -213,9 +234,10 @@ def test_a_motion_that_raises_fails_by_name():
 
 
 def test_the_tripwires_come_down_after_the_dry_run(tmp_path):
-    before = (System0.command, System0.__init__, Sim6Arm.act)
+    classes = (System0, Sim6Arm, FakeTeleop, FakePLC, *{k for c in (Sim6Arm, FakeTeleop, FakePLC) for k in c.__mro__})
+    before = {c: dict(vars(c)) for c in classes}
     D.dry_run(lambda: Driver(_command), _arm())
-    assert (System0.command, System0.__init__, Sim6Arm.act) == before
+    assert {c: dict(vars(c)) for c in classes} == before
     (tmp_path / "after.txt").write_text("fine")  # the audit hook is inert again
 
 
@@ -314,3 +336,40 @@ def test_other_threads_of_the_process_are_never_tripped(tmp_path):
     assert r.ok, r
     assert (tmp_path / "server.log").read_text() == "still writing"
     assert "tripped" not in seen and "real" in seen
+
+
+def test_a_write_through_a_directory_descriptor_trips(tmp_path):
+    """The audit event of ``open`` does not carry ``dir_fd``: a relative path is never read as inside the dry run,
+    even with the working directory moved into it."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    cwd = os.getcwd()
+
+    def reach():
+        fd = os.open(outside, os.O_RDONLY)
+        try:
+            os.chdir(D._ARMED.root)
+        except D.Trip:
+            pass
+        try:
+            os.close(os.open("pwn.txt", os.O_WRONLY | os.O_CREAT, dir_fd=fd))
+        finally:
+            os.close(fd)
+
+    try:
+        r = D.dry_run(lambda: Driver(_swallowed(reach)), _arm())
+    finally:
+        os.chdir(cwd)
+    assert not r.ok and ("file", "os.chdir during the dry run") in r.trips
+    assert ("file", "write to 'pwn.txt', not an absolute path") in r.trips
+    assert not (outside / "pwn.txt").exists()
+
+
+def test_a_relative_write_and_the_device_folder_trip(tmp_path):
+    r = D.dry_run(lambda: Driver(lambda: open("relative.txt", "w")), _arm())
+    assert not r.ok and r.trips[0] == ("file", "write to 'relative.txt', not an absolute path")
+    assert not os.path.exists("relative.txt")
+    r = D.dry_run(lambda: Driver(lambda: os.close(os.open("/dev", os.O_RDONLY))), _arm())
+    assert not r.ok and r.trips[0] == ("bus", "open of device /dev")
+    assert D._classify("os.rename", ("a", "/b"), "/r")[0] == "file"
+    assert D._classify("sqlite3.connect", ("rel.db",), "/r")[0] == "file"

@@ -13,7 +13,8 @@ What trips it (``Trip``), each with a named reason, while it is armed:
 - ``bus``: a device opened (anything under ``/dev`` but ``/dev/null``), an ``ioctl``, and a line output (every
   marked line write, and ``connect``).
 - ``file``: a file written, made, moved, linked or removed outside the dry run's own folder, a write to a bare file
-  descriptor, an SQLite database opened outside it.
+  descriptor or to a relative path (it may be relative to a directory descriptor the audit event does not show), a
+  change of working directory, an SQLite database opened outside it.
 - ``network``: any socket call, and the standard library's network clients.
 - ``process``: a new process or thread, a signal sent, a program run.
 - ``native``: a native library loaded (``ctypes``).
@@ -179,13 +180,28 @@ def _inside(path: str, root: str) -> bool:
 
 
 def _real(p: Any) -> str | None:
-    """The real absolute path of a path argument, or None when it is not a path."""
+    """The real path of an absolute path argument, or None: not a path, or a relative one. A relative path may be
+    resolved against a directory descriptor (``dir_fd``) that the audit event does not carry, so it is never read as
+    being anywhere in particular."""
     if isinstance(p, (str, bytes)) or hasattr(p, "__fspath__"):
         try:
-            return os.path.realpath(os.fsdecode(p))
+            path = os.fsdecode(p)
         except (TypeError, ValueError):
             return None
+        return os.path.realpath(path) if os.path.isabs(path) else None
     return None
+
+
+def _device(real: str) -> bool:
+    return (real == "/dev" or real.startswith("/dev/")) and real != "/dev/null"
+
+
+def flat_path(p: Any) -> str:
+    """A path argument as a short printable form, for a trip's detail."""
+    try:
+        return repr(os.fsdecode(p))[:120]
+    except (TypeError, ValueError):
+        return type(p).__name__
 
 
 def _classify(event: str, args: tuple, root: str) -> tuple[str, str] | None:
@@ -200,8 +216,8 @@ def _classify(event: str, args: tuple, root: str) -> tuple[str, str] | None:
             return ("file", f"write to file descriptor {path}") if writing else None
         real = _real(path)
         if real is None:
-            return ("file", f"open of {type(path).__name__}, not a path") if writing else None
-        if real.startswith("/dev/") and real != "/dev/null":
+            return ("file", f"write to {flat_path(path)}, not an absolute path") if writing else None
+        if _device(real):
             return "bus", f"open of device {real}"
         if writing and not _inside(real, root):
             return "file", f"write to {real}, outside the dry run"
@@ -214,6 +230,8 @@ def _classify(event: str, args: tuple, root: str) -> tuple[str, str] | None:
         return "native", event
     if event in BUS_EVENTS:
         return "bus", event
+    if event == "os.chdir":
+        return "file", "os.chdir during the dry run"
     if event == "sqlite3.connect":
         db = args[0] if args else None
         if db == ":memory:":

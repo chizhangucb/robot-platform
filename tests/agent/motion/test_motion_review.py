@@ -10,14 +10,28 @@ from rplat.agent import motion as M
 from rplat.station.snapshot import LOCAL_WORKSPACE_ID as WS
 
 
-def _member(platform, owner, kind="person", roles=("engineer",), subject=None, name="someone"):
+def _member(platform, owner, kind="person", roles=("engineer",), subject=None, name="someone", stations=()):
     from rplat.schema import Member, Role
 
     m = platform.meta.put(Member(workspace_id=WS, kind=kind, display_name=name,
                                  login_subject=subject or f"fake:{name}"))  # a login subject: a live member
     for r in roles:
-        platform.meta.put(Role(workspace_id=WS, member_id=m.id, name=r, granted_by=owner))
+        platform.meta.put(Role(workspace_id=WS, member_id=m.id, name=r, granted_by=owner, station_ids=tuple(stations)))
     return m.id
+
+
+def test_an_operator_reviews_only_for_a_station_it_may_start(platform, submit, owner, enrolled):
+    """session:start counts on the station it is assigned to, never on another one or on none."""
+    from rplat.schema import Station
+
+    sha = submit()
+    other = platform.meta.put(Station(workspace_id=WS, name="bench-1")).id
+    for name, stations in (("op-none", ()), ("op-other", (other,))):
+        op = _member(platform, owner, roles=("operator",), name=name, stations=stations)
+        with pytest.raises(M.MotionRefused, match="needs session:start on station .*, or sim:run or station:assign"):
+            _reviewed_by(platform, sha, op)
+    here = _member(platform, owner, roles=("operator",), name="op-here", stations=(enrolled.station.id,))
+    assert _reviewed_by(platform, sha, here)["reviews"]["ok"]
 
 
 def _reviewed_by(platform, sha, member_id, env=NO_AGENT):
@@ -63,7 +77,7 @@ def test_the_member_behind_the_authors_key_cannot_review(platform, submit, owner
 def test_a_member_whose_roles_may_not_run_motion_cannot_review(platform, submit, owner):
     sha = submit()
     viewer = _member(platform, owner, roles=(), name="viewer")
-    with pytest.raises(M.MotionRefused, match="needs session:start or sim:run"):
+    with pytest.raises(M.MotionRefused, match="needs session:start on station .*, or sim:run or station:assign"):
         _reviewed_by(platform, sha, viewer)
     engineer = _member(platform, owner, roles=("engineer",), name="engineer")
     assert _reviewed_by(platform, sha, engineer)["reviews"]["ok"]
@@ -109,3 +123,21 @@ def test_a_review_of_bytes_that_changed_is_refused_and_records_nothing_approved(
 def test_a_review_of_an_artifact_never_submitted_is_refused(platform, enrolled, owner):
     with pytest.raises(M.MotionRefused, match="no agent motion"):
         _reviewed_by(platform, "0" * 64, owner)
+
+
+def test_a_rejection_after_the_checks_and_before_the_first_command_refuses(platform, approved, run, owner,
+                                                                          monkeypatch, motion_watch):
+    """Deterministic interleaving: a person rejects the bytes between ``ready`` and the run; the reviews read again
+    as the skills are made refuse it before System 0 starts."""
+    from rplat.agent import cell
+
+    real = cell.run_plan_session
+
+    def rejected_then_run(*a, **k):
+        M.review(platform, approved, member_id=owner, workspace_id=WS, approve=False, env=NO_AGENT)
+        return real(*a, **k)
+
+    monkeypatch.setattr(cell, "run_plan_session", rejected_then_run)
+    with pytest.raises(M.MotionRefused, match="was rejected by"):
+        run(approved)
+    assert motion_watch.starts == 0 and motion_watch.writes == 0
