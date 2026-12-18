@@ -32,7 +32,7 @@ def client(parts):
 
 def test_health_is_200_without_login(client):
     r = client.get("/health")
-    assert r.status_code == 200 and r.json() == {"status": "ok"}
+    assert r.status_code == 200 and r.json()["status"] == "ok"  # and the build it runs: test_health_build.py
 
 
 @pytest.mark.parametrize("path", ["/", "/anything", "/api/v1/stations", "/docs", "/openapi.json"])

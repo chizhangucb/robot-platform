@@ -14,7 +14,8 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-COLLECTED = re.compile(r"^([0-9]+) tests? collected\b")
+#: ``N tests collected`` or, with a ``-m`` selection, ``N/M tests collected (K deselected)``: N is what runs
+COLLECTED = re.compile(r"^([0-9]+)(?:/[0-9]+)? tests? collected\b")
 
 
 class CountRefused(Exception):
