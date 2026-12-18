@@ -2,6 +2,7 @@
 wiring refusals and the episode boundary. The lesson tests (``tests/lessons/takeover``) cover the main path, the
 timeouts and the no-jump bound."""
 import math
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -219,6 +220,99 @@ def test_every_way_out_of_the_persons_hands_turns_leader_torque_back_on_first(tm
     assert seen["at"][moves.index(out, i)] == (out, "on", True)  # on before the machine got there
     assert all(logged == word(real) for _, logged, real in seen["at"])
     assert r.machine._torque is True and r.device.torque is True
+
+
+TORQUE = "torque_leader"  # the leader's torque write, named as a string: only System 0 calls it (tests/rules)
+
+
+def _now_ns(r):
+    return r.clock.mono_ns() + r.clock.offset_ns
+
+
+def test_a_let_go_read_that_returns_past_the_bound_turns_torque_on_before_the_timeout(tmp_path, monkeypatch):
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0, settings={"correct_s": 0.5})
+    seen = watch_torque(r, monkeypatch)
+    real = r.device.read
+    late = []
+
+    def read():
+        m = r.machine
+        if m.state == "correcting" and (_now_ns(r) - m._t_state) / 1e9 >= 0.45 and not late:
+            r.clock.tick(0.1)  # the read that says the person let go returns past the bound
+            late.append(1)
+        out = real()
+        return replace(out, engaged=not late)
+
+    r.device.read = read
+    with pytest.raises(TakeoverTimeout) as e:
+        r.run()
+    assert late and e.value.state == "correcting"
+    assert seen["writes"] == [True, False, True]
+    assert seen["at"][-1] == ("timed_out", "on", True)
+    assert r.device.torque is True and r.s0.latched
+
+
+def test_a_let_go_reading_that_jumps_is_refused_with_torque_on_first(tmp_path, monkeypatch):
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
+    seen = watch_torque(r, monkeypatch)
+    real = r.device.read
+    n = {"correcting": 0}
+
+    def read():
+        out = real()
+        if r.machine.state == "correcting":
+            n["correcting"] += 1
+            if n["correcting"] == 5:  # the person lets go and the reading glitches: 0.5 rad in a tick
+                vals = list(out.values)
+                vals[2] += 0.5
+                return replace(out, values=tuple(vals), engaged=False)
+        return out
+
+    r.device.read = read
+    with pytest.raises(TeleopRefused) as e:
+        r.run()
+    assert e.value.reason == "jump"
+    assert seen["writes"] == [True, False, True]
+    assert seen["at"][-1] == ("faulted", "on", True)
+    assert r.device.torque is True and r.s0.latched
+
+
+def test_a_slow_torque_on_at_the_handback_still_hands_back(tmp_path, monkeypatch):
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 1.0), episode_s=6.0, settings={"correct_s": 1.05})
+    real = getattr(r.device, TORQUE)
+    calls = []
+
+    def torque(on):
+        calls.append(on)
+        out = real(on)
+        if len(calls) == 3:
+            r.clock.tick(0.1)  # the handback's torque on returns past correcting's bound: nothing of it is taken
+        return out
+
+    setattr(r.device, TORQUE, torque)
+    assert r.run()[0].end_reason == "finished"
+    assert calls == [True, False, True] and states(r.machine)[-1] == "autonomous"
+    assert "timed_out" not in states(r.machine) and r.device.torque is True
+
+
+def test_a_torque_write_that_fails_records_the_torque_unknown(tmp_path, monkeypatch):
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 1.0), episode_s=6.0)
+    real = getattr(r.device, TORQUE)
+    calls = []
+
+    def torque(on):
+        calls.append(on)
+        if len(calls) == 3:  # the handback's torque on fails part way: some servos may be on
+            raise OSError("leader bus gone mid write")
+        return real(on)
+
+    setattr(r.device, TORQUE, torque)
+    with pytest.raises(OSError):
+        r.run()
+    assert calls == [True, False, True] and r.s0.latched
+    fault = [e["data"] for e in events(r.read(), "takeover_transition") if e["data"]["to"] == "faulted"]
+    assert [f["leader_torque"] for f in fault] == ["unknown"]
+    assert r.machine._torque is None
 
 
 def test_an_episode_that_ends_while_the_person_drives_records_the_torque_it_left(tmp_path, monkeypatch):

@@ -77,10 +77,12 @@ Leader torque (leader drive on). A real leader whose torque is off with no hand 
 while the person holds the leader. It goes off only at release, and only on a reading that says the person holds the
 leader (``engaged``): until one comes, ``cued`` holds the leader and waits, on the same bound. It comes back on before
 every way out of the person's hands: into ``handback`` (asked, or the person let go) and into ``wait_policy`` (a
-handback or a let-go in ``blend_in`` cancels), so the leader holds where the person left it. At a timeout, a fault or
-a cancel before release it stays on. A fault, or an episode end, while the person holds it leaves it as it is: System
-0 is held or disarmed by then and takes no leader write. Every ``takeover_transition`` names it (``leader_torque``: on
-or off), as it is when the record is written.
+handback or a let-go in ``blend_in`` cancels), so the leader holds where the person left it. A let-go reading turns
+it on before anything can end the take: before the state's bound is checked again, and before a let-go reading that
+jumps is refused. At a timeout, a fault or a cancel before release it stays on. A fault, or an episode end, while the
+person holds it leaves it as it is: System 0 is held or disarmed by then and takes no leader write. Every
+``takeover_transition`` names it (``leader_torque``: on, off, or unknown after a torque write that failed), as it is
+when the record is written.
 
 Wiring. ``TakeoverLoop`` is a ``ControlLoop`` that takes a ``Takeover``: it wraps the session writer so each control
 step carries the phase and control source of the tick that wrote it, and the chunk executor so each tick's row comes
@@ -292,7 +294,7 @@ class Takeover:
         self._blend: Blend | None = None
         self._last: _Reading | None = None
         self._last_tick_ns = 0
-        self._torque = False
+        self._torque: bool | None = False  # the leader's torque as last written; None: unknown (a write failed)
         self._reset_done = False
 
     def episode_reset(self) -> None:
@@ -369,7 +371,11 @@ class Takeover:
                 continue
             if st in _PERSON_DRIVES:
                 r = self._read(t, check_jump=True)
-                self._after_io(t)
+                late = self._overdue(t)  # the bound as the read returned
+                if not r.engaged:  # no hand on the leader: torque on before the bound can end the take
+                    self._hold_leader(t, check_bound=False)
+                if late is not None:
+                    raise late
                 if not r.engaged:
                     self._go(WAIT_POLICY if st == BLEND_IN else HANDBACK, t, "the person released the leader")
                     continue
@@ -426,12 +432,20 @@ class Takeover:
         self._go(SYNC, t, "takeover asked", leader_drive=self.settings.leader_drive)
         self._hold_leader(t)
 
-    def _hold_leader(self, t: int) -> None:
-        """Leader drive on and its torque off: torque on, through System 0 (the leader holds where it is)."""
-        if self.settings.leader_drive and not self._torque:
-            self._s0.leader_torque(True)
-            self._torque = True
-            self._after_io(t)
+    def _hold_leader(self, t: int, *, check_bound: bool = True) -> None:
+        """Leader drive on and its torque not known on: torque on, through System 0 (the leader holds where it is).
+        Then the state's bound (``_after_io``), unless ``check_bound`` is False."""
+        if self.settings.leader_drive and self._torque is not True:
+            self._set_torque(True)
+            if check_bound:
+                self._after_io(t)
+
+    def _set_torque(self, on: bool) -> None:
+        """One leader torque write through System 0. Unknown (None) while it is out: a write that fails part way
+        (some servos written) leaves it unknown, and the record says so."""
+        self._torque = None
+        self._s0.leader_torque(on)
+        self._torque = on
 
     def _clear_take_keep_torque(self) -> None:
         torque = self._torque
@@ -481,9 +495,8 @@ class Takeover:
             # torque goes off only into a person's hand: hold and wait for one, on the same bound
             self._miss = "the person never held the leader (no engaged reading), so it was never released"
             return Pick(None, None, None)
-        if self.settings.leader_drive and self._torque:
-            self._s0.leader_torque(False)
-            self._torque = False
+        if self.settings.leader_drive and self._torque is not False:
+            self._set_torque(False)
             self._after_io(t)  # released, but nothing blends to it past the bound
         self._blend = Blend(prev, t, self.settings.blend_s, self.cap, self._lo, self._hi)
         self._go(BLEND_IN, t, "released")
@@ -524,6 +537,8 @@ class Takeover:
             off = np.abs(v - self._last.values) - self._max_step[self._idx] * ticks
             if (off > 1e-9).any():
                 j = int(np.argmax(off))
+                if not engaged:  # refused, but it says no hand is on the leader: torque on first
+                    self._hold_leader(t, check_bound=False)
                 raise TeleopRefused("jump", f"{self._name(j)} moves {abs(v[j] - self._last.values[j]):.4f} from the "
                                     f"last leader reading (bound {self._max_step[self._idx][j] * ticks:.4f}: System 0's "
                                     "max step per tick)")
@@ -536,13 +551,20 @@ class Takeover:
         """After a leader read or write in a state, and before anything it returned is acted on: the state's bound
         again, on a fresh clock (the tick's ``t`` was read before the I/O). Past it: ``TakeoverTimeout`` (``pick``
         holds, then records it); no match, no release, no follower move from it."""
+        late = self._overdue(t)
+        if late is not None:
+            raise late
+
+    def _overdue(self, t: int) -> TakeoverTimeout | None:
+        """The timeout ``_after_io`` raises if the state's bound has passed now, else None."""
         if self._limit is None:
-            return
+            return None
         since, limit_s = self._limit
         now = max(int(self._clock()), t)
         over = now - since - limit_s * 1e9
-        if over > 0:
-            self._timeout(self.state, limit_s, now, f"{self._miss} (a leader read or write in {self.state} returned "
+        if over <= 0:
+            return None
+        return TakeoverTimeout(self.state, limit_s, f"{self._miss} (a leader read or write in {self.state} returned "
                                                     f"{over / 1e9:.3f} s past the bound; nothing it returned was taken)")
 
     def _name(self, j: int) -> str:
@@ -591,9 +613,10 @@ class Takeover:
     def _go(self, to: str, t: int, why: str, **extra: Any) -> None:
         """Enter ``to`` and record it. Into ``handback`` or ``wait_policy`` the person's hands are off the arm from
         here, and nothing reads the leader: its torque comes back on first (``_hold_leader``), so it never hangs
-        free. A torque write that fails raises in the state it left (``pick`` holds, then records it)."""
+        free. Nothing it returns is taken, so a slow write is not held against the bound of the state it leaves. A
+        torque write that fails raises in that state (``pick`` holds, then records it)."""
         if to in (HANDBACK, WAIT_POLICY):
-            self._hold_leader(t)
+            self._hold_leader(t, check_bound=False)  # nothing it returns is taken: no bound check after it
         frm = self.state
         self.state, self._t_state = to, t
         self._limit, self._miss = self._bound_of(to, t), self._first_miss(to)
@@ -604,7 +627,7 @@ class Takeover:
                                            "leader_torque": self._torque_word()}, t)
 
     def _torque_word(self) -> str:
-        return "on" if self._torque else "off"
+        return "unknown" if self._torque is None else "on" if self._torque else "off"
 
     def _log(self, what: str, t: int, **kw: Any) -> None:
         self.log.append({"to": what, "t_ns": t, **kw})
