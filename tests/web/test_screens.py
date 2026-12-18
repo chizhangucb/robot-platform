@@ -14,6 +14,8 @@ from test_pages import crawl
 from web_kit import HTML, WS, build_site
 
 OTHER = "ws_0000000000000ffb"  # a workspace none of the test people belong to
+# the route modules of the C10 screens, and the agent motion screen (C08) built the same way
+C10_MODULES = ("experiments", "acceptance", "fleet", "tasks", "recorded", "jobs", "team", "motion")
 
 
 # ---------------------------------------------------------------- what the store holds
@@ -36,6 +38,10 @@ def ids(site):
 
     sessions = [s.id for s in Index(site.home / "index").sessions() if s.workspace_id == WS]
     fleet_plans = {e.data["plan_id"] for e in mine(Event, type="fleet_run")}
+    from rplat.agent.motion import EV_REVIEWED, EV_SUBMITTED
+
+    reviewed = {e.data["sha256"] for e in mine(Event, type=EV_REVIEWED)}
+    motions = sorted(e.data["sha256"] for e in mine(Event, type=EV_SUBMITTED))
     return {
         "stations": stations, "sim6": stations["sim6"], "cell01": stations["sim cell-01"],
         "task": mine(Task)[0].id, "template": mine(Template)[0].id, "rollout": mine(Rollout)[0].id,
@@ -43,6 +49,7 @@ def ids(site):
         "run": mine(Event, type=START_EVENT)[0].id, "report": mine(Event, type=REPORT)[0].id,
         "checkpoint": mine(Checkpoint)[0].id, "revision": mine(DatasetRevision)[0].id,
         "comparison": mine(Comparison)[0].id, "session": sessions[0],
+        "motion": next(m for m in motions if m in reviewed), "motion2": next(m for m in motions if m not in reviewed),
     }
 
 
@@ -62,6 +69,9 @@ def screens_of(x) -> dict[str, list[str]]:
         f"/workspaces/{WS}/experiments/{x['run']}": [x["run"], "grid arm", "experimenter arm", "re-run"],
         f"/workspaces/{WS}/agent/calls": ["cell_status_v1", "plan_task_v1", "refused"],
         f"/workspaces/{WS}/agent/keys": ["screens test", "R1"],
+        f"/workspaces/{WS}/agent/motion": [x["motion"][:12], x["motion2"][:12], "approved", "not reviewed"],
+        f"/workspaces/{WS}/agent/motion/{x['motion']}": [x["motion"], "approved", "pan out and back", "Waypoints"],
+        f"/workspaces/{WS}/agent/motion/{x['motion2']}": [x["motion2"], "not reviewed", "Waypoints"],
         f"/workspaces/{WS}/acceptance": [x["report"][:9], "not accepted", *cells],
         f"/workspaces/{WS}/acceptance/{x['report']}": [x["report"], "regression suite", "NOT ACCEPTED"],
         f"/workspaces/{WS}/factory?session={x['session']}": ["Throughput", "Interventions"],
@@ -152,7 +162,8 @@ def test_model_text_reaches_a_page_quoted_escaped_and_cut_short(screens):
     longer than a line. On the page each is one quoted excerpt, cut at the fence's limit, and never markup."""
     c = screens.client("eng")
     x = ids(screens)
-    for path in (f"/web/workspaces/{WS}/experiments/{x['run']}", f"/web/workspaces/{WS}/agent/calls"):
+    for path in (f"/web/workspaces/{WS}/experiments/{x['run']}", f"/web/workspaces/{WS}/agent/calls",
+                 f"/web/workspaces/{WS}/agent/motion/{x['motion2']}"):
         text = c.get(path, headers=HTML).text
         assert "<script>" not in text and "<img src=x" not in text, path
         assert "&lt;script&gt;" in text, path
@@ -173,6 +184,7 @@ def _plant_other_workspace(site):
     """A copy of each kind of record the new screens read, in a workspace nobody here belongs to. A reference the
     store checks points at the other workspace's copy when there is one, else at an id no record has."""
     from rplat.agent.experimenter import START_EVENT
+    from rplat.agent.motion import EV_SUBMITTED
     from rplat.agent.server import CHANNEL_EVENT
     from rplat.eval.acceptance import EVENT as REPORT
     from rplat.schema import (Checkpoint, DatasetRevision, Event, Judge, Recipe, Rollout, Site, Station, Task,
@@ -185,7 +197,8 @@ def _plant_other_workspace(site):
                             (Task, "task", {}), (Recipe, "rcp", {}), (DatasetRevision, "ds", {}),
                             (TrainingJob, "job", {}), (Checkpoint, "ck", {}), (TrialPlan, "tp", {}),
                             (Rollout, "ro", {}), (Event, "ev", {"type": START_EVENT}), (Event, "ev", {"type": REPORT}),
-                            (Event, "ev", {"type": CHANNEL_EVENT}), (Event, "ev", {"type": "fleet_run"})):
+                            (Event, "ev", {"type": CHANNEL_EVENT}), (Event, "ev", {"type": "fleet_run"}),
+                            (Event, "ev", {"type": EV_SUBMITTED})):
         src = next(r for r in m.find(cls, **kw) if r.workspace_id == WS)
         d = {**src.model_dump(), "id": new_id(prefix), "workspace_id": OTHER}
 
@@ -259,7 +272,7 @@ def new_routes(app) -> list[tuple[str, list[str]]]:
     """Every GET route the C10 modules add: (path, permissions)."""
     from rplat.api import auth
 
-    mods = ("experiments", "acceptance", "fleet", "tasks", "recorded", "jobs", "team")
+    mods = C10_MODULES
     out = []
     for path, route, perms in auth.walk_routes(app.routes):
         mod = getattr(getattr(route, "endpoint", None), "__module__", "")
@@ -271,7 +284,8 @@ def new_routes(app) -> list[tuple[str, list[str]]]:
 def _filled(path: str, x: dict) -> str:
     fill = {"workspace_id": WS, "station_id": x["sim6"], "plan_id": x["plan"], "rollout_id": x["rollout"],
             "run_id": x["run"], "report_id": x["report"], "task_id": x["task"], "checkpoint_id": x["checkpoint"],
-            "comparison_id": x["comparison"], "session_id": x["session"], "revision_id": x["revision"]}
+            "comparison_id": x["comparison"], "session_id": x["session"], "revision_id": x["revision"],
+            "sha": x["motion"]}
     return re.sub(r"\{(\w+)\}", lambda m: fill[m.group(1)], path)
 
 
@@ -629,7 +643,6 @@ def test_a_record_that_breaks_its_read_another_way_is_listed_refused_and_the_lis
 # ---------------------------------------------------------------- round 1: no page or answer says where the server keeps files
 
 
-C10_MODULES = ("experiments", "acceptance", "fleet", "tasks", "recorded", "jobs", "team")
 
 
 def _new_screen(app, path: str) -> bool:
@@ -817,3 +830,85 @@ def test_user_text_escapes_what_is_not_drawn_and_cuts_with_the_full_length():
 
     assert _finalize(Markup("<a>\u200b</a>")) == Markup("<a>\u200b</a>")  # a macro's markup: as it is
     assert _finalize("x\u200b") == "x\\u200b" and _finalize(None) is None and _finalize(2) == 2
+
+
+# ---------------------------------------------------------------- agent motion (C08): checked reads, one workspace
+
+
+def _motion_elsewhere(site, x) -> str:
+    """The approved motion's artifact copied into the other workspace as a real one there (its bytes, its blob, its
+    submit record), readable through the checked read in that workspace. Returns its sha256."""
+    from rplat.agent import motion as M
+    from rplat.schema import Event, Station
+
+    plat = site.plat
+    there = plat.meta.put(Station(workspace_id=OTHER, name="sim6"))
+    doc = {**M.show(plat, x["motion"], workspace_id=WS)["artifact"], "workspace_id": OTHER, "station_id": there.id}
+    data = M.artifact_bytes(doc)
+    sha = M.sha256_hex(data)
+    plat.blob.put(M.blob_key(OTHER, sha), data)
+    plat.meta.put(Event(id=M.submitted_id(OTHER, sha), workspace_id=OTHER, station_id=doc["station_id"],
+                        type=M.EV_SUBMITTED, data={"sha256": sha, "blob_key": M.blob_key(OTHER, sha)}))
+    assert M.show(plat, sha, workspace_id=OTHER)["sha256"] == sha  # a real artifact, in its own workspace
+    return sha
+
+
+def test_another_workspaces_agent_motion_is_not_found_and_never_listed(fresh_screens):
+    site = fresh_screens
+    x = ids(site)
+    theirs = _motion_elsewhere(site, x)
+    c = site.client("eng")
+    for p in (f"/workspaces/{WS}/agent/motion/{theirs}", f"/web/workspaces/{WS}/agent/motion/{theirs}",
+              f"/workspaces/{WS}/agent/motion/{'0' * 64}", f"/workspaces/{WS}/agent/motion/not-a-sha256",
+              f"/web/workspaces/{WS}/agent/motion/{x['motion'].upper()}"):
+        got = c.get(p, headers=HTML if p.startswith("/web") else {})
+        assert got.status_code == 404, (p, got.status_code)
+    for p in (f"/workspaces/{WS}/agent/motion", f"/web/workspaces/{WS}/agent/motion"):
+        text = c.get(p, headers=HTML if p.startswith("/web") else {}).text
+        assert theirs not in text and theirs[:12] not in text and x["motion"][:12] in text, p
+    assert c.get(f"/workspaces/{WS}/agent/motion/{x['motion']}").status_code == 200
+
+
+def test_an_agent_motion_whose_bytes_changed_is_refused_never_shown_approved(fresh_screens):
+    """One byte of the approved artifact changed in the blob store: its page and answer are refused (409) with why,
+    and its row says refused with nothing from its bytes. Nothing on either page says approved."""
+    from pathlib import Path
+
+    from rplat.agent.motion import blob_key
+
+    site = fresh_screens
+    x = ids(site)
+    c = site.client("eng")
+    assert c.get(f"/workspaces/{WS}/agent/motion/{x['motion']}").json()["reviews"]["ok"] is True
+    p = Path(site.plat.blob.path(blob_key(WS, x["motion"])))
+    b = bytearray(p.read_bytes())
+    i = b.index(b'"speed": 0.5') + len(b'"speed": 0.')
+    b[i] = ord("6")
+    p.write_bytes(bytes(b))
+    got = c.get(f"/workspaces/{WS}/agent/motion/{x['motion']}")
+    assert got.status_code == 409 and "changed after it was submitted" in got.json()["detail"]
+    page = c.get(f"/web/workspaces/{WS}/agent/motion/{x['motion']}", headers=HTML)
+    assert page.status_code == 409 and "is refused" in page.text and "changed after it was submitted" in page.text
+    assert "pill good" not in page.text and "Waypoints" not in page.text
+    rows = {r["sha256"]: r for r in c.get(f"/workspaces/{WS}/agent/motion").json()["motions"]}
+    assert "changed after it was submitted" in rows[x["motion"]]["problem"] and "review" not in rows[x["motion"]]
+    assert rows[x["motion2"]]["problem"] is None and rows[x["motion2"]]["review"] == "not reviewed"
+    listed = c.get(f"/web/workspaces/{WS}/agent/motion", headers=HTML).text
+    assert listed.count('pill bad">refused') == 1 and 'pill good">approved' not in listed
+
+
+def test_an_agent_motion_whose_read_breaks_another_way_is_listed_refused_and_the_list_still_reads(screens,
+                                                                                                   monkeypatch):
+    import rplat.agent.motion as M
+
+    def broken(*a, **k):
+        raise KeyError("binding")
+
+    monkeypatch.setattr(M, "show", broken)
+    x = ids(screens)
+    c = screens.client("eng")
+    rows = c.get(f"/workspaces/{WS}/agent/motion").json()["motions"]
+    assert len(rows) == 2 and all(r["problem"] == "its records do not read (KeyError: 'binding')" for r in rows)
+    got = c.get(f"/web/workspaces/{WS}/agent/motion/{x['motion']}", headers=HTML)
+    assert got.status_code == 409 and "pill good" not in got.text
+    assert 'pill good">approved' not in c.get(f"/web/workspaces/{WS}/agent/motion", headers=HTML).text
