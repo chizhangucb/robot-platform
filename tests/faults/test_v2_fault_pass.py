@@ -119,3 +119,15 @@ def test_a_row_whose_also_check_is_left_whole_is_refused(monkeypatch):
                                                          "        if False:\n            out.append("),))
     with pytest.raises(ValueError, match="no edit removes rplat.safety.system0.System0.start"):
         mutations.edits(f)
+
+
+def test_a_mutation_that_does_not_compile_is_refused(monkeypatch):
+    """Tests failing on a syntax error would count as a check proven; the mutant must compile."""
+    import mutations
+    from fault_table import Fault
+
+    f = Fault("safety", "probe", "rplat.safety.system0.System0.gate_problems", ("tests/x.py::t",))
+    monkeypatch.setitem(mutations.MUTATIONS, "probe", (("        if real and token is None:\n            out.append(",
+                                                         "        if real and token is None\n            out.append("),))
+    with pytest.raises(ValueError, match="does not compile"):
+        mutations.edits(f)

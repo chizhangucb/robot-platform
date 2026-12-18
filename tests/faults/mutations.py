@@ -297,6 +297,15 @@ def edits(f: Fault) -> list[Edit]:
     for c in spans:  # every named check is removed: a check left whole would still catch it
         if not any(e.check == c for e in out):
             raise ValueError(f"{f.fault}: no edit removes {c}")
+    for path in {e.path for e in out}:  # a mutant that does not compile fails every test and proves nothing
+        text = path.read_text(encoding="utf-8")
+        for e in out:
+            if e.path == path:
+                text = text.replace(e.old, e.new, 1)
+        try:
+            compile(text, str(path), "exec")
+        except SyntaxError as err:
+            raise ValueError(f"{f.fault}: the mutated {path.name} does not compile: {err}") from None
     return out
 
 
