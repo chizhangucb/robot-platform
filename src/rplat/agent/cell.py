@@ -329,11 +329,12 @@ def ensure_enrolled(platform: Any, wiring: Any, workspace_id: str, allow_fakes: 
     from rplat.station import loop as L
     from rplat.station import snapshot as snap
     from rplat.station.discovery import SimStation
+    from rplat.station.folder import station_folder
 
     meta = platform.meta
     station = snap.ensure_station(meta, wiring.station, workspace_id, Index(platform.home / "index").locked())
     L.own_store(meta, station.id)
-    folder = platform.workdir("stations", wiring.station)
+    folder = station_folder(platform, workspace_id, station.id)
     files = cal.CalibrationFile(folder / "calibration", station.id, workspace_id)
     device = cal.SimCalibrationDevice(folder / "device")
     enrolled = False

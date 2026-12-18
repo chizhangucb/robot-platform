@@ -2091,7 +2091,8 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
     """Check the station, then run ``episodes`` episodes of a policy on a simulated station into one session file,
     index it and store its records. A station never enrolled is enrolled first (nominal wiring), which only a
     simulated station allows. ``station_dir``: the folder of its calibration file and sim device (default
-    ``work/stations/<name>``; a fleet station's is keyed by workspace and station id, ``rplat.fleet.template``).
+    ``rplat.station.folder.station_folder``, keyed by workspace and station id; a fleet station's is
+    ``rplat.fleet.template.station_dir``).
 
     What runs: ``checkpoint_id`` if given; else the scripted baseline if ``policy_name`` is ``"scripted"``; else
     (no policy given at all) the station's promoted checkpoint (``rplat.improve.promote.start_selection``), refused
@@ -2123,6 +2124,7 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
     from rplat.station import health
     from rplat.station import snapshot as snap
     from rplat.station.discovery import SimStation, require_allowed
+    from rplat.station.folder import station_folder
     from rplat.station.limits import limits_from_profile
 
     if isinstance(episodes, bool) or not isinstance(episodes, int) or episodes < 1:
@@ -2145,7 +2147,7 @@ def run_sim_session(platform: Any, wiring: Any, *, episodes: int, workspace_id: 
         selected_by = "promotion"
     station = snap.ensure_station(meta, wiring.station, workspace_id, Index(platform.home / "index").locked())
     own_store(meta, station.id)
-    folder = platform.workdir("stations", wiring.station) if station_dir is None else Path(station_dir)
+    folder = station_folder(platform, workspace_id, station.id) if station_dir is None else Path(station_dir)
     files = cal.CalibrationFile(folder / "calibration", station.id, workspace_id)
     device = cal.SimCalibrationDevice(folder / "device")
     enrolled = snap.enroll_on_first_use(meta, blob, station, wiring, files, device, allow_fakes,

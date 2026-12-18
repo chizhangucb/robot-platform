@@ -327,6 +327,7 @@ def calibration_problems(platform: Any, workspace_id: str, station_name: str, do
     names (by name and id), its current snapshot's calibrations must be the bound ones, and so must the device's own
     calibration (read now)."""
     from rplat.station import calibration as cal
+    from rplat.station.folder import station_folder
 
     meta = platform.meta
     if doc["station"] != station_name:
@@ -347,7 +348,7 @@ def calibration_problems(platform: Any, workspace_id: str, station_name: str, do
         out.append(f"the station's calibration changed since the motion was bound (roles {roles}, snapshot "
                    f"{bound['snapshot_id']} then, {snap.id} now): the binding is void; submit the motion again to "
                    "bind it to the calibration now, and have a person review the new artifact")
-    device = cal.SimCalibrationDevice(platform.workdir("stations", station_name) / "device")
+    device = cal.SimCalibrationDevice(station_folder(platform, workspace_id, station.id) / "device")
     for role, digest in sorted(bound["calibrations"].items()):
         try:
             live = cal.values_digest(device.read_calibration(role))
