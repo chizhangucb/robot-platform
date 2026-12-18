@@ -87,13 +87,13 @@ def test_the_move_never_overwrites_a_folder_of_its_own_and_keeps_the_old_one(hom
     newer = {"joint_offsets": [0.0] * 6, "gripper_scale": 1.0}
     cal.SimCalibrationDevice(root / ws / sta / "device").write_calibration("follower", newer)
 
-    assert move_name_keyed(platform) == ["sim6"]
+    assert move_name_keyed(home, platform.meta) == ["sim6"]
     assert cal.SimCalibrationDevice(root / ws / sta / "device").read_calibration("follower") == newer
     assert not (root / ws / sta / "calibration").exists()
     kept = home / "work" / "stations-by-name" / "sim6"
     assert cal.SimCalibrationDevice(kept / "device").read_calibration("follower") == MARKER
     assert cal.CalibrationFile(kept / "calibration", sta, ws).read("follower", "s") == {"joint_offsets": [0.5] * 6}
-    assert move_name_keyed(platform) == []  # once
+    assert move_name_keyed(home, platform.meta) == []  # once
     assert [p.name for p in root.iterdir()] == [ws]
 
 
@@ -106,7 +106,18 @@ def test_a_station_with_only_a_device_keeps_it(home):
     assert _ctx(new_id("ws")).device.read_calibration("follower") == cal.SIM6_NOMINAL
 
 
-@pytest.mark.parametrize("name", [".bench", "cell/01", "ws_" + "0" * 16, "sim6"])
+def test_a_workspace_that_first_opens_the_station_after_the_upgrade_gets_none_of_the_old_device(home):
+    Platform(Config.load())
+    old = home / "work" / "stations" / "sim6"
+    ws_a, sta_a = new_id("ws"), new_id("sta")
+    cal.CalibrationFile(old / "calibration", sta_a, ws_a).write("follower", "s", {"gripper_scale": 1.0})
+    cal.SimCalibrationDevice(old / "device").write_calibration("follower", MARKER)
+    b = _ctx(new_id("ws"))  # its station is made after the move: not an owner
+    assert b.device.read_calibration("follower") == cal.SIM6_NOMINAL
+    assert not old.exists()
+
+
+@pytest.mark.parametrize("name", [".bench", "cell/01", "ws_" + "0" * 16, "sim6", "cell/device"])
 def test_any_station_name_moves_to_its_owners(home, name):
     from rplat.station.folder import station_folder
 
@@ -118,6 +129,7 @@ def test_any_station_name_moves_to_its_owners(home, name):
     cal.CalibrationFile(root / name / "calibration", sta, ws).write("follower", "s", {"gripper_scale": 0.5})
     cal.SimCalibrationDevice(root / name / "device").write_calibration("follower", MARKER)
 
+    platform = Platform(Config.load())  # the upgrade: the next open moves it
     mine = station_folder(platform, ws, sta)
     assert cal.CalibrationFile(mine / "calibration", sta, ws).read("follower", "s") == {"gripper_scale": 0.5}
     for d in (mine, station_folder(platform, other_ws, other.id)):
@@ -127,22 +139,41 @@ def test_any_station_name_moves_to_its_owners(home, name):
     assert (home / "work" / "stations-by-name" / name / "device").is_dir()
 
 
+def test_a_name_inside_another_name_moves_in_the_same_pass(home):
+    from rplat.station.folder import move_name_keyed
+
+    platform = Platform(Config.load())
+    root = home / "work" / "stations"
+    got = {}
+    for name in ("cell", "cell/01", "cell/device"):
+        ws, sta = new_id("ws"), new_id("sta")
+        cal.CalibrationFile(root / name / "calibration", sta, ws).write("follower", "s", {"gripper_scale": 0.5})
+        got[name] = (ws, sta)
+
+    assert move_name_keyed(home, platform.meta) == ["cell/01", "cell/device", "cell"]
+    for name, (ws, sta) in got.items():
+        assert cal.CalibrationFile(root / ws / sta / "calibration", sta, ws).read("follower", "s") == {
+            "gripper_scale": 0.5}, name
+    assert not (root / "cell").exists()
+
+
 def test_many_callers_at_once_move_each_folder_once(home):
     from concurrent.futures import ThreadPoolExecutor
 
-    from rplat.station.folder import station_folder
+    from rplat.station.folder import move_name_keyed
 
+    platform = Platform(Config.load())
     root = home / "work" / "stations"
     owners = [(new_id("ws"), new_id("sta")) for _ in range(3)]
     for ws, sta in owners:
         cal.CalibrationFile(root / "sim6" / "calibration", sta, ws).write("follower", "s", {"gripper_scale": 2.0})
 
-    platform = Platform(Config.load())
     with ThreadPoolExecutor(8) as pool:
-        got = list(pool.map(lambda i: station_folder(platform, *owners[i % 3]), range(24)))
-    assert {str(g) for g in got} == {str(root / ws / sta) for ws, sta in owners}
+        got = list(pool.map(lambda i: move_name_keyed(home, platform.meta), range(24)))
+    assert sorted(got) == [[]] * 23 + [["sim6"]]
     for ws, sta in owners:
-        assert cal.CalibrationFile(root / ws / sta / "calibration", sta, ws).read("follower", "s") == {"gripper_scale": 2.0}
+        assert cal.CalibrationFile(root / ws / sta / "calibration", sta, ws).read("follower", "s") == {
+            "gripper_scale": 2.0}
     assert [p.name for p in (home / "work" / "stations-by-name").iterdir()] == ["sim6"]
 
 
