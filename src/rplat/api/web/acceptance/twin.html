@@ -3,8 +3,8 @@
 {% block title %}Twin{% endblock %}
 {% block body %}
 <div class="head"><div>
-  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/acceptance">Acceptance</a> / <a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ view.station_id }}">{{ view.station }}</a></div>
-  <h1>Twin of {{ view.station }}</h1>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/acceptance">Acceptance</a> / <a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ view.station_id }}">{{ view.station | user }}</a></div>
+  <h1>Twin of {{ view.station | user }}</h1>
   <p class="muted">Its level from the scene and the gates it passed, as they are now. The twin informs a decision; it never takes one it is not at the level for.</p>
 </div></div>
 {% set t = view.twin %}

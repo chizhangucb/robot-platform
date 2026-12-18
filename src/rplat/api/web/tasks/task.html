@@ -1,19 +1,19 @@
 {% extends "base.html" %}
 {% import "_m.html" as m with context %}
-{% block title %}{{ t.name }}{% endblock %}
+{% block title %}{{ t.name | user }}{% endblock %}
 {% block body %}
 <div class="head"><div>
-  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/define">Define</a> / {{ t.key }}</div>
-  <h1>{{ t.name }} <span class="pill">v{{ t.version }}</span></h1>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/define">Define</a> / {{ t.key | user }}</div>
+  <h1>{{ t.name | user }} <span class="pill">v{{ t.version }}</span></h1>
   <div class="mono muted small">{{ t.id }}</div>
 </div>{{ m.lineage(t.id) }}</div>
 <div class="card">
   <dl class="kv">
-    <dt>Instruction</dt><dd>{{ t.instruction or "none" }}</dd>
-    <dt>Success when</dt><dd>{{ t.success_criteria }}</dd>
+    <dt>Instruction</dt><dd>{{ t.instruction | note if t.instruction else "none" }}</dd>
+    <dt>Success when</dt><dd>{{ t.success_criteria | note }}</dd>
     <dt>Judge</dt><dd>{% if not t.judge_id %}<span class="muted">the station's own outcome</span>{% else %}{{ m.rid(t.judge_id) }} {% if t.judge.counts %}<span class="pill good">counts</span>{% else %}<span class="pill bad">does not count</span>{% endif %} <span class="small muted">{{ t.judge.why }}</span>{% endif %}</dd>
     {% if t.takt_s is not none %}<dt>Takt</dt><dd>{{ t.takt_s | val }} s</dd>{% endif %}
-    {% if t.variations %}<dt>Variations</dt><dd>{{ t.variations | join(", ") }}</dd>{% endif %}
+    {% if t.variations %}<dt>Variations</dt><dd>{{ t.variations | map("user") | join(", ") }}</dd>{% endif %}
     <dt>Versions</dt><dd>{% for v in t.versions %}{% if v.id == t.id %}<strong>v{{ v.version }}</strong>{% else %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/tasks/{{ v.id }}">v{{ v.version }}</a>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}</dd>
   </dl>
 </div>
@@ -23,8 +23,8 @@
   <div class="table"><table>
     <thead><tr><th>Revision</th><th>Name</th><th class="num">Episodes</th><th>Splits</th><th>From</th><th>When</th></tr></thead>
     <tbody>{% for r in t.revisions %}
-      <tr><td>{{ m.rid(r.id, "datasets") }}</td><td>{{ r.name }}</td><td class="num">{{ r.episodes }}</td>
-        <td class="small">{% for k, n in r.splits.items() %}{{ k }} {{ n }}{% if not loop.last %}, {% endif %}{% endfor %}</td>
+      <tr><td>{{ m.rid(r.id, "datasets") }}</td><td>{{ r.name | user }}</td><td class="num">{{ r.episodes }}</td>
+        <td class="small">{% for k, n in r.splits.items() %}{{ k | user }} {{ n }}{% if not loop.last %}, {% endif %}{% endfor %}</td>
         <td>{{ m.rid(r.parent_id) if r.parent_id else "" }}</td><td class="small">{{ r.created_at | when }}</td></tr>
     {% endfor %}</tbody>
   </table></div>
@@ -44,7 +44,7 @@
 <div class="grid two">
 <div class="card">
   <h2>Rounds</h2>
-  {% if t.rounds %}<ul class="tree">{% for r in t.rounds %}<li><span class="kind">{{ r.station }}</span><a href="{{ prefix }}/workspaces/{{ ws.id }}/rounds/{{ r.id }}">round {{ r.index }}</a><span class="via">{{ r.state }}{% if r.decision %}, {{ r.decision }}{% endif %}</span></li>{% endfor %}</ul>
+  {% if t.rounds %}<ul class="tree">{% for r in t.rounds %}<li><span class="kind">{{ r.station | user }}</span><a href="{{ prefix }}/workspaces/{{ ws.id }}/rounds/{{ r.id }}">round {{ r.index }}</a><span class="via">{{ r.state }}{% if r.decision %}, {{ r.decision }}{% endif %}</span></li>{% endfor %}</ul>
   {% else %}<p class="empty">No rounds.</p>{% endif %}
 </div>
 <div class="card">

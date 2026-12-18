@@ -85,6 +85,15 @@ def round_outcome(st: Any, r: Any) -> str:
     return f"at {r.state}"
 
 
+#: what a read raises when a stored record has the wrong shape for it (a key missing, a value of another type)
+UNREADABLE = (KeyError, TypeError, ValueError, AttributeError, IndexError)
+
+
+def unreadable(e: BaseException) -> str:
+    """Why a record's read broke, for a list row or a page: refused with what broke (file names only)."""
+    return f"its records do not read ({type(e).__name__}: {file_names_only(str(e))})"
+
+
 def file_names_only(text: Any) -> Any:
     """``text`` with every absolute path cut to its file name: a reason the server wrote for itself (a settings
     file, a document it could not write) names the file, never where the server keeps it. Not a string: as is."""

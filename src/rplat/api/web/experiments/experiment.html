@@ -18,7 +18,7 @@
 {% if r %}
 <div class="card">
   <dl class="kv">
-    <dt>Station</dt><dd>{{ r.station }}</dd>
+    <dt>Station</dt><dd>{{ r.station | user }}</dd>
     <dt>Started</dt><dd>{{ r.started_at | when }}</dd>
     <dt>Budget</dt><dd>{{ r.budget }} rounds per arm, {{ r.max_turns }} turns</dd>
     <dt>Fence</dt><dd><span class="mono" title="{{ r.seal_sha256 }}">{{ r.seal_sha256[:12] }}</span> <span class="muted small">{{ r.fence["items"] | join(", ") | replace("_", " ") }}</span></dd>

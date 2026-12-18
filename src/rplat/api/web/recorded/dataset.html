@@ -3,15 +3,15 @@
 {% block title %}Dataset revision{% endblock %}
 {% block body %}
 <div class="head"><div>
-  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/datasets">Dataset revisions</a> / {{ d.name }}</div>
-  <h1>{{ d.name }}</h1>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/datasets">Dataset revisions</a> / {{ d.name | user }}</div>
+  <h1>{{ d.name | user }}</h1>
   <div class="mono muted small">{{ d.id }}</div>
 </div>{{ m.lineage(d.id) }}</div>
 <div class="card">
   <dl class="kv">
     <dt>Task</dt><dd>{{ m.rid(d.task_id, "tasks") }}{% if d.task_version %} v{{ d.task_version }}{% endif %}</dd>
     <dt>Episodes</dt><dd>{{ d.episodes }}</dd>
-    <dt>Splits</dt><dd>{% for x in d.splits %}{{ x.name }} ({{ x.role }}) {{ x.episodes }}{% if not loop.last %}, {% endif %}{% else %}none{% endfor %}</dd>
+    <dt>Splits</dt><dd>{% for x in d.splits %}{{ x.name | user }} ({{ x.role }}) {{ x.episodes }}{% if not loop.last %}, {% endif %}{% else %}none{% endfor %}</dd>
     <dt>From</dt><dd>{% if d.parent_id %}{{ m.rid(d.parent_id, "datasets") }}{% else %}<span class="muted">the raw sessions</span>{% endif %}{% if d.derivation_id %}, derivation {{ m.rid(d.derivation_id) }}{% endif %}</dd>
     {% if d.held_out_set_id %}<dt>Held out</dt><dd>{{ m.rid(d.held_out_set_id) }}</dd>{% endif %}
     {% if d.digest %}<dt>Digest</dt><dd class="mono small">{{ d.digest[:16] }}</dd>{% endif %}

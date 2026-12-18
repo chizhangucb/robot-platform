@@ -3,7 +3,7 @@
 {% block title %}Sessions{% endblock %}
 {% block body %}
 <div class="head"><div>
-  <div class="crumbs">{{ ws.name }}</div>
+  <div class="crumbs">{{ ws.name | user }}</div>
   <h1>Sessions</h1>
   <p class="muted">Every recorded session in the index: collected, run, on the line, imported or generated.</p>
 </div></div>
@@ -14,7 +14,7 @@
   <div class="table"><table>
     <thead><tr><th>Session</th><th>Station</th><th>Mode</th><th class="num">Episodes</th><th>Started</th><th>State</th></tr></thead>
     <tbody>{% for s in view.sessions %}
-      <tr><td>{{ m.rid(s.id, "sessions") }}</td><td>{{ s.station }}</td><td>{{ s.mode }}</td><td class="num">{{ s.episodes }}</td>
+      <tr><td>{{ m.rid(s.id, "sessions") }}</td><td>{{ s.station | user }}</td><td>{{ s.mode }}</td><td class="num">{{ s.episodes }}</td>
         <td class="small">{{ s.started_at_ns | when }}</td>
         <td>{% if s.sealed is sameas false %}<span class="pill bad">unsealed</span>{% elif s.sealed %}<span class="pill good">sealed</span>{% else %}<span class="pill warn">not said</span>{% endif %}</td></tr>
     {% endfor %}</tbody>

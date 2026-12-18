@@ -2,7 +2,7 @@
 {% block title %}Agent keys{% endblock %}
 {% block body %}
 <div class="head"><div>
-  <div class="crumbs">{{ ws.name }}</div>
+  <div class="crumbs">{{ ws.name | user }}</div>
   <h1>Agent keys</h1>
   <p class="muted">The keys a cell's tool server takes, each for one station at one level. A key is shown once, when it is issued; the cell keeps only its hash, and neither is shown here.</p>
 </div></div>
@@ -13,7 +13,7 @@
   <div class="table"><table>
     <thead><tr><th>Key</th><th>Name</th><th>Level</th><th>Station</th><th>Issued</th><th>State</th></tr></thead>
     <tbody>{% for k in view["keys"] %}
-      <tr><td class="mono small">{{ k.key_id }}</td><td>{{ k.name }}</td><td>{{ k.level }}</td><td>{{ k.station }}</td>
+      <tr><td class="mono small">{{ k.key_id }}</td><td>{{ k.name | user }}</td><td>{{ k.level }}</td><td>{{ k.station | user }}</td>
         <td class="small">{{ k.issued_ns | when }}</td>
         <td>{% if k.revoked_ns %}<span class="pill bad">revoked {{ k.revoked_ns | when }}</span>{% else %}<span class="pill good">live</span>{% endif %}</td></tr>
     {% endfor %}</tbody>

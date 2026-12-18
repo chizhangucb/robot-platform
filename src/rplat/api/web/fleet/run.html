@@ -4,8 +4,8 @@
 {% macro iv(ci) -%}{% if ci %}[{{ ci[0] | signed }}, {{ ci[1] | signed }}]{% endif %}{%- endmacro %}
 {% macro row(r, kind) -%}
 <tr>
-  <td>{% if kind == "station" and r.id %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ r.id }}">{{ r.name }}</a>{% else %}{{ r.name }}{% endif %}</td>
-  {% if kind == "station" %}<td>{{ r.site or "" }}</td>{% endif %}
+  <td>{% if kind == "station" and r.id %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ r.id }}">{{ r.name | user }}</a>{% else %}{{ r.name | user }}{% endif %}</td>
+  {% if kind == "station" %}<td>{{ r.site | user }}</td>{% endif %}
   <td class="num">{{ r.successes }}/{{ r.judged }}{% if r.pending %} <span class="muted">+{{ r.pending }} unjudged</span>{% endif %}</td>
   <td class="num">{{ r.rate | pct }} <span class="muted small">[{{ r.ci[0] | pct }}, {{ r.ci[1] | pct }}]</span></td>
   <td class="num">{% if r.diff_vs_rest is not none %}{{ r.diff_vs_rest | signed }} <span class="muted small">{{ iv(r.diff_ci) }} vs {{ r.rest_is }}</span>{% endif %}</td>
@@ -28,8 +28,8 @@
     <dt>Diagnosis</dt><dd><strong>{{ c.diagnosis }}</strong>{% if c.exploratory %} <span class="pill warn">exploratory</span>{% endif %}</dd>
     <dt>Intervals</dt><dd>{{ c.level | pct }}; a station stands out at {{ "%.2f" | format(c.station_level * 100) }}%, a site at {{ "%.2f" | format(c.site_level * 100) }}%</dd>
     {% if c.target is not none %}<dt>Target</dt><dd>{{ c.target | pct }}</dd>{% endif %}
-    {% if c.flagged %}<dt>Flagged</dt><dd>{{ c.flagged | join(", ") }}</dd>{% endif %}
-    {% for name, s in c.injected.items() %}<dt>Injected fault</dt><dd>{{ name }}: policy replies {{ s | num(3) }} s late</dd>{% endfor %}
+    {% if c.flagged %}<dt>Flagged</dt><dd>{{ c.flagged | map("user") | join(", ") }}</dd>{% endif %}
+    {% for name, s in c.injected.items() %}<dt>Injected fault</dt><dd>{{ name | user }}: policy replies {{ s | num(3) }} s late</dd>{% endfor %}
   </dl>
   {% if c.reasons %}<ul class="small">{% for r in c.reasons %}<li>{{ r }}</li>{% endfor %}</ul>{% endif %}
   {% if c.exploratory_reasons %}<div class="note warn">Exploratory: {{ c.exploratory_reasons | join("; ") }}</div>{% endif %}
@@ -56,7 +56,7 @@
   <div class="table"><table>
     <thead><tr><th>Station</th><th class="num">Seconds</th><th>Session</th><th>Result</th></tr></thead>
     <tbody>{% for s in view.run.stations %}
-      <tr><td>{{ s.name }}</td><td class="num">{{ s.seconds | num(1) }}</td><td>{{ m.rid(s.session_id) }}</td>
+      <tr><td>{{ s.name | user }}</td><td class="num">{{ s.seconds | num(1) }}</td><td>{{ m.rid(s.session_id) }}</td>
         <td class="wrap">{% if s.error %}<span class="pill bad">error</span> {{ s.error }}{% elif s.stopped %}<span class="pill warn">stopped</span> {{ s.stopped }}{% else %}<span class="pill good">finished</span>{% endif %}</td></tr>
     {% endfor %}</tbody>
   </table></div>

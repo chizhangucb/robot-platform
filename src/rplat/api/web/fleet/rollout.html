@@ -18,11 +18,11 @@
       {% if r.get("rolling_back") %}<span class="pill bad">rolling back</span>{% endif %}
       {% if r.get("running") %}<span class="pill accent">a run holds it now</span>{% endif %}</dd>
     <dt>Stage</dt><dd>{{ r.current_stage + 1 }} of {{ r.stages | length }}</dd>
-    <dt>Started</dt><dd>{{ r.started.get("at") | when }}{% if r.started.get("canary_name") %}, canary {{ r.started.canary_name }}{% endif %}</dd>
+    <dt>Started</dt><dd>{{ r.started.get("at") | when }}{% if r.started.get("canary_name") %}, canary {{ r.started.canary_name | user }}{% endif %}</dd>
     {% if r.started.get("rule") %}<dt>Check rule</dt><dd class="small">{% for k, v in r.started.rule.items() %}{{ k }} {{ v }}{% if not loop.last %}, {% endif %}{% endfor %}</dd>{% endif %}
   </dl>
   {% if r.reasons %}<div class="note warn" style="margin-top:12px">{% for x in r.reasons %}<div>{{ x }}</div>{% endfor %}</div>{% endif %}
-  {% if r.not_restored %}<div class="note bad">Not brought back: {{ r.not_restored | join(", ") }}</div>{% endif %}
+  {% if r.not_restored %}<div class="note bad">Not brought back: {{ r.not_restored | map("user") | join(", ") }}</div>{% endif %}
 </div>
 {% for stage in r.stages %}
 <div class="card">
@@ -30,7 +30,7 @@
   <div class="table"><table>
     <thead><tr><th>Station</th><th>State</th><th>Runs</th><th>Check</th><th class="num">Baseline</th><th class="num">Candidate</th></tr></thead>
     <tbody>{% for s in stage %}
-      <tr><td><a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ s.station_id }}">{{ s.station }}</a></td>
+      <tr><td><a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ s.station_id }}">{{ s.station | user }}</a></td>
         <td><span class="pill {{ 'good' if s.state in ('passed',) else 'bad' if s.state in ('regressed', 'off') else '' }}">{{ s.state | replace("_", " ") }}</span></td>
         <td class="wrap">{% if s.runs %}{{ m.rid(s.runs) }}{% else %}<span class="muted small">{{ s.get("runs_problem") or "nothing" }}</span>{% endif %}</td>
         <td class="wrap">{% if s.get("comparison_id") %}{{ m.rid(s.comparison_id, "comparisons") if "data:read" in can else m.rid(s.comparison_id) }}{% endif %}

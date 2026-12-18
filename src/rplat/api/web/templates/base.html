@@ -11,7 +11,7 @@
 <header class="top"><div class="in">
   <a class="brand" href="{{ prefix }}"><span class="dot"></span>rplat</a>
   {% if ws %}
-  <span class="ws" title="{{ ws.id }}">{{ ws.name }}</span>
+  <span class="ws" title="{{ ws.id }}">{{ ws.name | user }}</span>
   <nav class="nav">
     {% if "station:read" in can %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/stations" class="{{ 'on' if active == 'stations' else '' }}">Stations</a>{% endif %}
     {% if "data:read" in can %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/rounds" class="{{ 'on' if active == 'rounds' else '' }}">Rounds</a>

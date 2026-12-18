@@ -30,8 +30,8 @@
 </div>
 <div class="card">
   <h2>Where it runs</h2>
-  {% if ck.promotions %}<ul class="tree">{% for x in ck.promotions %}<li><span class="kind">{{ x.action }}</span><a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ x.station_id }}">{{ x.station }}</a>{% if x.comparison_id %}<span class="via">on {{ m.rid(x.comparison_id, "comparisons") }}</span>{% endif %}<span class="via">{{ x.created_at | when }}</span></li>{% endfor %}</ul>
+  {% if ck.promotions %}<ul class="tree">{% for x in ck.promotions %}<li><span class="kind">{{ x.action }}</span><a href="{{ prefix }}/workspaces/{{ ws.id }}/stations/{{ x.station_id }}">{{ x.station | user }}</a>{% if x.comparison_id %}<span class="via">on {{ m.rid(x.comparison_id, "comparisons") }}</span>{% endif %}<span class="via">{{ x.created_at | when }}</span></li>{% endfor %}</ul>
   {% else %}<p class="empty">Never promoted.</p>{% endif %}
-  {% if ck.rounds %}<p class="small" style="margin-top:8px">Made by {% for r in ck.rounds %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/rounds/{{ r.id }}">round {{ r.index }} on {{ r.station }}</a>{% if not loop.last %}, {% endif %}{% endfor %}.</p>{% endif %}
+  {% if ck.rounds %}<p class="small" style="margin-top:8px">Made by {% for r in ck.rounds %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/rounds/{{ r.id }}">round {{ r.index }} on {{ r.station | user }}</a>{% if not loop.last %}, {% endif %}{% endfor %}.</p>{% endif %}
 </div>
 {% endblock %}

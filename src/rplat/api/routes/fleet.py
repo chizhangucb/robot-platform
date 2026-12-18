@@ -11,12 +11,16 @@ Data shape (``fleet_view``)::
     {"sites": [{"id", "name", "timezone", "stations": [row, ...]}],      # stations with no site last, site None
      "stations": n, "templates": [{"id", "name", "control_hz", "devices", "stations", "matching"}],
      "runs": [{"plan_id", "template", "template_id", "checkpoint_id", "trials", "stations", "at", "ended",
-               "seconds", "errors"}],
-     "rollouts": [{"id", "checkpoint_id", "status", "current_stage", "stages", "stations", "created_at"}]}
+               "seconds", "errors", "refused"}],
+     "rollouts": [{"id", "checkpoint_id", "status", "current_stage", "stages", "stations", "created_at",
+                   "refused"}]}
     row = {"id", "name", "status", "template", "template_id", "matches", "differences", "default", "changeover"}
 
 ``matches`` is None for a station made from no template (nothing to check it against), never True. A changeover
-whose record does not read is shown as ``{"problem": why}``, never as no changeover. Station ``status``, default
+whose record does not read is shown as ``{"problem": why}``, never as no changeover. A fleet run or a rollout is
+listed through the same checked read as its own page and the command (``rplat fleet compare``, ``rplat rollout
+status ID``): one whose records do not check is listed with ``refused`` (why) and no status, never as ended or
+done. Station ``status``, default
 checkpoint and changeover are read per station; the page reads nothing the API does not return.
 
 Station reads need ``station:read`` (an Operator at a station sees the fleet); a fleet run's comparison needs
@@ -31,7 +35,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 
 from rplat.api.auth import Principal, requires
-from rplat.api.routes._common import answer, file_names_only, frame, get, scrub, store
+from rplat.api.routes._common import UNREADABLE, answer, file_names_only, frame, get, scrub, store, unreadable
 
 router = APIRouter()
 
@@ -123,18 +127,25 @@ def fleet_view(request: Request, p: Principal) -> dict[str, Any]:
         plan_id = d.get("plan_id")
         end = st.try_get(Event, derived_id("ev", plan_id, RUN_ENDED)) if isinstance(plan_id, str) else None
         t = templates.get(d.get("template_id"))
+        refused = _comparison(meta, p.workspace_id, plan_id)[1]
         runs.append({"plan_id": plan_id, "template_id": d.get("template_id"), "template": t.name if t else None,
                      "checkpoint_id": d.get("checkpoint_id"), "trials": d.get("trials"),
-                     "at": e.created_at.isoformat(), "ended": end is not None,
+                     "at": e.created_at.isoformat(), "ended": end is not None, "refused": refused,
                      "seconds": end.data.get("seconds") if end is not None else None,
                      "stations": len(end.data.get("stations") or []) if end is not None else None,
                      "errors": sorted(str(x.get("name") or x.get("station_id")) for x in (end.data.get("stations")
                                                                                          or [])
                                       if isinstance(x, Mapping) and (x.get("error") or x.get("stopped")))
                      if end is not None else []})
-    rollouts = [{"id": r.id, "checkpoint_id": r.checkpoint_id, "status": r.status, "current_stage": r.current_stage,
-                 "stages": len(r.stages), "stations": len(r.station_ids), "created_at": r.created_at.isoformat()}
-                for r in ro.rollouts(st, p.workspace_id)]
+    rollouts = []
+    for r in ro.rollouts(st, p.workspace_id):
+        got = _rollout(request, p, r.id)  # the read ``rplat rollout status ID`` and the rollout's page make
+        rep = got["report"]
+        rollouts.append({"id": r.id, "checkpoint_id": r.checkpoint_id, "refused": got["refused"],
+                         "status": rep["status"] if rep else None,
+                         "current_stage": rep["current_stage"] if rep else None,
+                         "stages": len(rep["stages"]) if rep else len(r.stages),
+                         "stations": len(r.station_ids), "created_at": r.created_at.isoformat()})
     return {"workspace_id": p.workspace_id, "stations": len(stations), "sites": sites,
             "templates": [{"id": t.id, "name": t.name, "control_hz": t.control_hz,
                            "devices": [{"role": x.role, "kind": x.kind, "adapter": x.adapter} for x in t.devices],
@@ -145,7 +156,6 @@ def fleet_view(request: Request, p: Principal) -> dict[str, Any]:
 def run_view(request: Request, p: Principal, plan_id: str) -> dict[str, Any]:
     """One fleet run: its comparison as ``rplat fleet compare`` reads it, or why it does not read (``refused``; no
     number is shown then)."""
-    from rplat.fleet import compare as fc
     from rplat.schema import Event, TrialPlan, derived_id
 
     st = store(request, p)
@@ -157,33 +167,56 @@ def run_view(request: Request, p: Principal, plan_id: str) -> dict[str, Any]:
                                "stations": [{k: scrub(x.get(k)) for k in ("station_id", "name", "seconds", "session_id",
                                                                     "error", "stopped")}
                                             for x in end.data.get("stations") or [] if isinstance(x, Mapping)]}}
-    try:
-        out["comparison"] = fc.load_comparison(request.app.state.platform.meta, p.workspace_id, plan_id).to_dict()
-    except fc.ResultError as e:
-        out["refused"] = file_names_only(str(e))
+    out["comparison"], out["refused"] = _comparison(request.app.state.platform.meta, p.workspace_id, plan_id)
     return out
 
 
-def rollout_view(request: Request, p: Principal, rollout_id: str) -> dict[str, Any]:
-    """One rollout, as ``rplat rollout status`` reads it, or why it does not read (``refused``)."""
-    from rplat.fleet import rollout as ro
-    from rplat.schema import Rollout, Station
+def _comparison(meta: Any, workspace_id: str, plan_id: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """The fleet run's comparison as ``rplat fleet compare`` reads it, or why it does not read (no comparison then).
+    The fleet's list and the run's own page both read it here. A record that breaks the read in any other way is
+    refused too, with what broke, never a server error for the whole list."""
+    from rplat.fleet import compare as fc
 
-    st = store(request, p)
-    get(st, Rollout, rollout_id, "ro")
-    names = {s.id: s.name for s in st.find(Station)}
+    if not isinstance(plan_id, str):
+        return None, f"its fleet_run record names no plan ({plan_id!r})"
+    try:
+        return scrub(fc.load_comparison(meta, workspace_id, plan_id).to_dict()), None
+    except fc.ResultError as e:
+        return None, file_names_only(str(e))
+    except UNREADABLE as e:
+        return None, unreadable(e)
+
+
+def _rollout(request: Request, p: Principal, rollout_id: str) -> dict[str, Any]:
+    """The rollout as ``rplat rollout status`` reads it (``report``), or why it does not read (``refused``, no
+    report). The fleet's list and the rollout's own page both read it here, so a rollout whose records do not check
+    is never listed as done."""
+    from rplat.fleet import rollout as ro
+    from rplat.schema import Station
+
     try:
         rep = ro.status(request.app.state.platform, rollout_id, workspace_id=p.workspace_id).to_dict()
     except ro.RolloutRefused as e:
-        return {"rollout_id": rollout_id, "refused": file_names_only("; ".join(e.reasons) if getattr(e, "reasons", None) else str(e)),
+        return {"refused": file_names_only("; ".join(e.reasons) if getattr(e, "reasons", None) else str(e)),
                 "report": None}
+    except UNREADABLE as e:  # a record that breaks the read another way: refused with what broke, never a 500
+        return {"refused": unreadable(e), "report": None}
+    names = {s.id: s.name for s in store(request, p).find(Station)}
     for stage in rep["stages"]:
         for row in stage:
             row["station"] = row.get("station") or names.get(row["station_id"], row["station_id"])
     rule = (rep.get("started") or {}).get("rule")
     if isinstance(rule, dict) and isinstance(rule.get("source"), str):
         rule["source"] = Path(rule["source"]).name  # the settings file by name: the server's folders stay its own
-    return {"rollout_id": rollout_id, "refused": None, "report": rep}
+    return {"refused": None, "report": scrub(rep)}  # reasons name files, never where the server keeps them
+
+
+def rollout_view(request: Request, p: Principal, rollout_id: str) -> dict[str, Any]:
+    """One rollout, as ``rplat rollout status`` reads it, or why it does not read (``refused``)."""
+    from rplat.schema import Rollout
+
+    get(store(request, p), Rollout, rollout_id, "ro")
+    return {"rollout_id": rollout_id, **_rollout(request, p, rollout_id)}
 
 
 def changeover_view(request: Request, p: Principal, station_id: str) -> dict[str, Any]:

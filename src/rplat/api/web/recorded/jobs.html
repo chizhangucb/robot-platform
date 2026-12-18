@@ -3,7 +3,7 @@
 {% block title %}Jobs and spend{% endblock %}
 {% block body %}
 <div class="head"><div>
-  <div class="crumbs">{{ ws.name }}</div>
+  <div class="crumbs">{{ ws.name | user }}</div>
   <h1>Jobs and spend</h1>
   <p class="muted">Training jobs, compute runs with their cost so far, and spend against the cap, as recorded. What a provider says is running right now is asked from the command line (<span class="mono">rplat jobs list</span>).</p>
 </div></div>
@@ -27,7 +27,7 @@
   <div class="table"><table>
     <thead><tr><th>Job</th><th>Task</th><th>Trainer</th><th>Status</th><th>Revision</th><th>Checkpoint</th><th>When</th></tr></thead>
     <tbody>{% for j in view.training_jobs %}
-      <tr><td>{{ m.rid(j.id) }}</td><td>{{ m.rid(j.task_id, "tasks") }}</td><td>{{ j.trainer }}{% if j.compute %} <span class="muted small">on {{ j.compute }}</span>{% endif %}</td>
+      <tr><td>{{ m.rid(j.id) }}</td><td>{{ m.rid(j.task_id, "tasks") }}</td><td>{{ j.trainer | user }}{% if j.compute %} <span class="muted small">on {{ j.compute | user }}</span>{% endif %}</td>
         <td><span class="pill {{ 'good' if j.status == 'succeeded' else 'bad' if j.status in ('failed', 'diverged', 'cancelled') else 'warn' }}">{{ j.status }}</span></td>
         <td>{{ m.rid(j.dataset_revision_id, "datasets") }}</td><td>{% if j.output_checkpoint_id %}{{ m.rid(j.output_checkpoint_id, "checkpoints") }}{% else %}<span class="muted">none</span>{% endif %}</td>
         <td class="small">{{ j.created_at | when }}</td></tr>
@@ -41,7 +41,7 @@
   <div class="table"><table>
     <thead><tr><th>Run</th><th>Name</th><th>Target</th><th>State</th><th class="num">Spent</th><th class="num">Outstanding</th><th>Attempts</th></tr></thead>
     <tbody>{% for r in view.runs %}
-      <tr><td class="mono small">{{ r.run_id }}</td><td>{{ r.name }}</td><td>{{ r.target }}/{{ r.adapter }}</td><td><span class="pill">{{ r.state }}</span></td>
+      <tr><td class="mono small">{{ r.run_id }}</td><td>{{ r.name | user }}</td><td>{{ r.target | user }}/{{ r.adapter | user }}</td><td><span class="pill">{{ r.state }}</span></td>
         <td class="num">{{ r.spent }}</td><td class="num">{{ r.outstanding }}</td>
         <td class="wrap small">{% for a in r.attempts %}#{{ a.attempt }} {{ a.state }}{% if a.leftover %} <span class="pill bad">leftover</span>{% endif %}{% if a.unmirrored %} <span class="pill bad">checkpoints lost</span>{% endif %}{% if not loop.last %}; {% endif %}{% endfor %}
           {% for x in r.problems %}<div class="small">journal problem: {{ x }}</div>{% endfor %}</td></tr>
@@ -52,14 +52,14 @@
 <div class="grid two">
 <div class="card">
   <h2>Spend approval requests</h2>
-  {% if view.requests %}<ul class="tree">{% for q in view.requests %}<li><span class="kind">{{ q.amount }} {{ q.currency }}</span><span>{{ q.provider }}: {{ q.resource }}</span><span class="via">{% if q.approvals %}<span class="pill good">approved</span>{% else %}<span class="pill warn">waiting</span>{% endif %} {{ q.at | when }}</span></li>{% endfor %}</ul>
+  {% if view.requests %}<ul class="tree">{% for q in view.requests %}<li><span class="kind">{{ q.amount }} {{ q.currency }}</span><span>{{ q.provider | user }}: {{ q.resource | user }}</span><span class="via">{% if q.approvals %}<span class="pill good">approved</span>{% else %}<span class="pill warn">waiting</span>{% endif %} {{ q.at | when }}</span></li>{% endfor %}</ul>
   {% else %}<p class="empty">No spend needed a yes.</p>{% endif %}
 </div>
 <div class="card">
   <h2>Ledger</h2>
   {% if l.rows %}<div class="table"><table>
     <thead><tr><th>#</th><th>Kind</th><th class="num">Amount</th><th>Provider</th><th>Resource</th></tr></thead>
-    <tbody>{% for r in l.rows %}<tr><td>{{ r.seq }}</td><td>{{ r.kind }}</td><td class="num">{{ r.amount }} {{ r.currency }}</td><td>{{ r.provider }}</td><td class="small">{{ r.resource }}</td></tr>{% endfor %}</tbody>
+    <tbody>{% for r in l.rows %}<tr><td>{{ r.seq }}</td><td>{{ r.kind }}</td><td class="num">{{ r.amount }} {{ r.currency }}</td><td>{{ r.provider | user }}</td><td class="small">{{ r.resource | user }}</td></tr>{% endfor %}</tbody>
   </table></div>
   {% else %}<p class="empty">Nothing spent or estimated yet.</p>{% endif %}
 </div>

@@ -524,3 +524,296 @@ def test_file_names_only_cuts_absolute_paths_and_leaves_everything_else():
     assert file_names_only("/srv/home/improve.yaml: bad") == "improve.yaml: bad"
     assert file_names_only("1/2 of a/b/c, ev_x") == "1/2 of a/b/c, ev_x"
     assert scrub({"a": ["/x/y/z.md"], "n": 3, "/k/e/y": None}) == {"a": ["z.md"], "n": 3, "/k/e/y": None}
+
+
+# ---------------------------------------------------------------- round 1: a list says what its record's own read says
+
+
+def test_a_rollout_whose_records_do_not_check_is_listed_refused_never_done(fresh_screens):
+    """A rollout record that says done with no start record behind it: ``rplat rollout status ID`` and the rollout's
+    page refuse it, so the fleet's list does too (no status, never a green done)."""
+    from rplat.fleet import rollout as ro
+    from rplat.schema import Rollout
+
+    site = fresh_screens
+    x = ids(site)
+    sid = x["cell01"]
+    bad = site.plat.meta.put(Rollout(workspace_id=WS, checkpoint_id=ids(site)["checkpoint"], station_ids=(sid,),
+                                     stages=((sid,),), status="done"))
+    with pytest.raises(ro.RolloutRefused, match="start record is missing"):
+        ro.status(site.plat, bad.id, workspace_id=WS)
+    c = site.client("eng")
+    rows = {r["id"]: r for r in c.get(f"/workspaces/{WS}/fleet").json()["rollouts"]}
+    assert rows[bad.id]["status"] is None and rows[bad.id]["current_stage"] is None
+    assert "start record is missing" in rows[bad.id]["refused"]
+    assert rows[bad.id]["refused"] == c.get(f"/workspaces/{WS}/rollouts/{bad.id}").json()["refused"]
+    good = c.get(f"/workspaces/{WS}/rollouts/{x['rollout']}").json()["report"]  # one that checks: as its page says
+    assert rows[x["rollout"]]["refused"] is None and rows[x["rollout"]]["status"] == good["status"]
+    page = c.get(f"/web/workspaces/{WS}/fleet", headers=HTML).text
+    row = re.search(rf'<tr><td>[^\n]*{bad.id}.*?</tr>', page, re.S).group(0)
+    assert 'pill bad">refused' in row and "good" not in row and "done" not in row.split("refused", 1)[1]
+
+
+def test_a_fleet_run_whose_comparison_does_not_read_is_listed_refused_never_ended(fresh_screens):
+    """A second ``fleet_run`` record for the same plan: ``rplat fleet compare`` and the run's page refuse to read
+    it, so the fleet's list shows the run refused, not ended."""
+    from rplat.schema import Event, new_id
+
+    site = fresh_screens
+    x = ids(site)
+    m = site.plat.meta
+    run = next(e for e in m.find(Event, type="fleet_run") if e.data.get("plan_id") == x["plan"])
+    m.put(Event.model_validate({**run.model_dump(mode="json"), "id": new_id("ev")}))
+    c = site.client("eng")
+    detail = c.get(f"/workspaces/{WS}/fleet/runs/{x['plan']}").json()["refused"]
+    assert detail and "2 fleet_run records" in detail
+    rows = [r for r in c.get(f"/workspaces/{WS}/fleet").json()["runs"] if r["plan_id"] == x["plan"]]
+    assert len(rows) == 2 and all(r["refused"] == detail for r in rows)
+    page = c.get(f"/web/workspaces/{WS}/fleet", headers=HTML).text
+    runs = page[page.index("<h2>Fleet runs</h2>"):]
+    assert runs.count('pill bad">refused') == 2 and 'pill good">ended' not in runs
+
+
+def test_a_regression_check_outside_its_stations_history_is_listed_refused_never_held(fresh_screens):
+    """A check written past ``rplat promotion check`` (an id outside the station's sequence): ``rplat promotion
+    history`` refuses the station's history, so the acceptance list shows its checks refused with no verdict."""
+    from rplat.improve.promote import CHECK_EVENT, PromotionRefused, history
+    from rplat.schema import Event, new_id
+
+    site = fresh_screens
+    m = site.plat.meta
+    real = next(e for e in m.find(Event, type=CHECK_EVENT) if e.workspace_id == WS)
+    planted = m.put(Event.model_validate({**real.model_dump(mode="json"), "id": new_id("ev"),
+                                          "data": {**real.data, "regressed": False, "reasons": []}}))
+    with pytest.raises(PromotionRefused):
+        history(m, WS, real.station_id)
+    c = site.client("eng")
+    rows = {r["id"]: r for r in c.get(f"/workspaces/{WS}/acceptance").json()["checks"]}
+    for rid in (real.id, planted.id):
+        assert rows[rid]["regressed"] is None and "promotion history does not check" in rows[rid]["refused"]
+    others = [r for r in rows.values() if r["station_id"] != real.station_id]
+    assert all(r["refused"] is None for r in others)
+    page = c.get(f"/web/workspaces/{WS}/acceptance", headers=HTML).text
+    row = re.search(rf'<tr><td>[^\n]*{planted.id}.*?</tr>', page, re.S).group(0)
+    assert 'pill bad">refused' in row and "held" not in row
+
+
+def test_a_record_that_breaks_its_read_another_way_is_listed_refused_and_the_list_still_reads(screens, monkeypatch):
+    """A stored record of the wrong shape breaks a read with a KeyError or a TypeError, not the read's own refusal:
+    the row and the record's page say it is refused and what broke; the rest of the fleet still shows."""
+    from rplat.fleet import compare as fc
+    from rplat.fleet import rollout as ro
+    from rplat.improve import promote
+
+    def broken(kind):
+        def read(*a, **k):
+            raise kind("stations")
+        return read
+
+    monkeypatch.setattr(ro, "status", broken(KeyError))
+    monkeypatch.setattr(fc, "load_comparison", broken(TypeError))
+    x = ids(screens)
+    c = screens.client("eng")
+    fleet = c.get(f"/workspaces/{WS}/fleet").json()
+    assert all(r["refused"] == "its records do not read (KeyError: 'stations')" for r in fleet["rollouts"])
+    assert all(r["refused"] == "its records do not read (TypeError: stations)" for r in fleet["runs"])
+    assert {s["name"] for s in fleet["sites"]} >= {"north", "south"} and fleet["stations"] >= 10
+    assert c.get(f"/workspaces/{WS}/rollouts/{x['rollout']}").json()["refused"].startswith("its records do not read")
+    assert c.get(f"/workspaces/{WS}/fleet/runs/{x['plan']}").json()["refused"].startswith("its records do not read")
+    assert c.get(f"/web/workspaces/{WS}/fleet", headers=HTML).status_code == 200
+    monkeypatch.setattr(promote, "history", broken(AttributeError))
+    checks = c.get(f"/workspaces/{WS}/acceptance").json()["checks"]
+    assert checks and all(r["regressed"] is None and "AttributeError" in r["refused"] for r in checks)
+
+
+# ---------------------------------------------------------------- round 1: no page or answer says where the server keeps files
+
+
+C10_MODULES = ("experiments", "acceptance", "fleet", "tasks", "recorded", "jobs", "team")
+
+
+def _new_screen(app, path: str) -> bool:
+    """Whether ``path`` is served by a C10 route module."""
+    from starlette.routing import Match
+
+    from rplat.api import auth
+
+    scope = {"type": "http", "method": "GET", "path": path.split("?")[0], "root_path": "", "query_string": b"",
+             "headers": []}
+    for _, route, _ in auth.walk_routes(app.routes):
+        if route.matches(scope)[0] == Match.FULL:
+            return getattr(route.endpoint, "__module__", "").rsplit(".", 1)[-1] in C10_MODULES
+    return False
+
+
+def _every_new_screen(site, c) -> dict[str, str]:
+    """Every new page reachable by its links, plus every new screen by name, each with its API answer:
+    path -> text."""
+    pages = {p: t for p, (_, t) in crawl(c).items()}
+    for path in screens_of(ids(site)):
+        pages.setdefault("/web" + path, c.get("/web" + path, headers=HTML).text)
+    out = {}
+    for p, text in pages.items():
+        if _new_screen(site.app, p):
+            out[p] = text
+            out[p.removeprefix("/web")] = c.get(p.removeprefix("/web")).text
+    return out
+
+
+@pytest.fixture
+def deep_screens(screens_home, tmp_path):
+    """The screens' records under a long absolute path, as a server keeps them."""
+    home = tmp_path / "srv" / "rplat-homes-this-server-keeps" / "home"
+    shutil.copytree(screens_home, home)
+    return build_site(home)
+
+
+def test_no_new_page_or_answer_says_where_the_server_keeps_its_files(deep_screens):
+    """Crawl every new screen and its API answer of a home whose files live under a long absolute path, after the
+    records that name files on the server: an experiment run whose config file changed after it read it, a report
+    whose document could not be written, a settings section that does not parse. None says where the home is."""
+    import hashlib
+
+    from fence_kit import start_run
+
+    from rplat.schema import Judge, Member
+
+    site = deep_screens
+    plat = site.plat
+    member = next(m.id for m in plat.meta.find(Member) if (m.login_subject or "").startswith("local:"))
+    judge = next(j.id for j in plat.meta.find(Judge) if j.workspace_id == WS and j.kind == "ground_truth")
+    config = site.home / "operator" / "experiment.yaml"
+    config.parent.mkdir()
+    config.write_text("steps: 4\n")
+    result, _, _ = start_run(plat, member, judge, config_file={
+        "path": str(config), "sha256": hashlib.sha256(config.read_bytes()).hexdigest()})
+    config.write_text("steps: 8\n")
+    x = ids(site)
+    where = f"{site.home}/acceptance/elsewhere/not-for-the-reader"
+    _report(site, x, written=False, write_error=f"PermissionError: [Errno 13] Permission denied: '{where}'",
+            reasons=[f"document {where} was not written"])
+    settings = site.home / "improve.yaml"
+    settings.write_text(settings.read_text() + "spend: [not, a, mapping]\n")
+    c = site.client("eng")
+    note = c.get(f"/workspaces/{WS}/experiments/{result['run_id']}").json()["config_note"]
+    assert note.startswith("the config file experiment.yaml changed")
+    seen = _every_new_screen(site, c)
+    assert f"/web/workspaces/{WS}/experiments/{result['run_id']}" in seen and len(seen) > 60
+    for path, text in seen.items():
+        assert "rplat-homes-this-server-keeps" not in text, path
+
+
+def test_an_experiment_refused_on_a_server_path_names_the_file_only(fresh_screens, monkeypatch):
+    """A run whose records do not check, refused with a reason that names a file on the server: the 409, its page
+    and the list name the file, never where the server keeps it."""
+    import rplat.agent.experimenter as experimenter
+
+    site = fresh_screens
+    x = ids(site)
+    where = f"{site.home}/operator/experiment.yaml"
+
+    def refuse(platform, run_id, *a, **k):
+        raise experimenter.ExperimentRefused(f"the seal's config file {where} does not match its record")
+
+    monkeypatch.setattr(experimenter, "build_report", refuse)
+    c = site.client("eng")
+    got = c.get(f"/workspaces/{WS}/experiments/{x['run']}")
+    page = c.get(f"/web/workspaces/{WS}/experiments/{x['run']}", headers=HTML)
+    listed = c.get(f"/workspaces/{WS}/experiments")
+    assert got.status_code == 409 and page.status_code == 409
+    assert "config file experiment.yaml does not match" in got.json()["detail"]
+    for text in (got.text, page.text, listed.text):
+        assert str(site.home) not in text and "experiment.yaml" in text
+
+
+# ---------------------------------------------------------------- round 1: what a person wrote is shown as model text is
+
+
+INVISIBLE = ("\u200b", "\u200d", "\u2063", "\ufeff", "\u202e")
+
+
+LONG = 3000  # characters of a hostile name: past every cap
+
+
+def _hostile_names(site) -> None:
+    """Names and notes people wrote, on every kind of record the new screens show: each with an invisible
+    character and a run of its own capital letter far longer than any cap."""
+    from rplat.agent.permissions import KeyStore
+    from rplat.schema import (DatasetRevision, Judge, Member, Recipe, Site, Station, Task, Template, Workspace,
+                              new_id)
+
+    m = site.plat.meta
+
+    def first(cls, **kw):
+        return next(r for r in sorted(m.find(cls, **kw), key=lambda r: r.id) if r.workspace_id == WS)
+
+    def put(rec, **update):
+        """``rec`` with ``update`` over it; a write-once record as a new one beside it (a new chain if it has one)."""
+        d = {**rec.model_dump(), **update}
+        try:
+            m.put(type(rec).model_validate(d))
+        except ValueError as e:
+            if "write-once" not in str(e):
+                raise
+            d["id"] = new_id(rec.id.split("_")[0])
+            if "key" in d and "previous_id" in d:
+                d.update(key=f"{d['key']}-hostile", version=1, previous_id=None)
+            m.put(type(rec).model_validate(d))
+
+    put(first(Station, name="sim cell-03"), name="sim cell-0\u200b1")  # passes for sim cell-01
+    put(first(Station, name="sim cell-04"), name="sim cell-04\u202e " + "L" * LONG)
+    put(first(Site, name="north"), name="north\u2063" + "S" * LONG, timezone="UTC\u200b" + "Z" * LONG)
+    put(first(Task), name="\u200bball" + "T" * LONG, success_criteria="\ufeffin the tray " + "C" * LONG,
+        instruction="\u200d" + "I" * LONG)
+    put(first(Template), name="\u200bcell" + "P" * LONG)
+    put(first(Judge), name="\u200btruth" + "J" * LONG)
+    put(first(Recipe), name="\u200brecipe" + "R" * LONG)
+    put(first(DatasetRevision), name="\u200brev" + "D" * LONG)
+    put(next(x for x in sorted(m.find(Member), key=lambda r: r.id) if x.workspace_id == WS),
+        display_name="\u200bperson" + "M" * LONG)
+    put(m.get(Workspace, WS), name="\u200bworkspace" + "W" * LONG)
+    KeyStore(site.home).issue(level="R1", station="sim6", workspace_id=WS, name="\u200bkey" + "K" * LONG)
+
+
+def test_what_a_person_wrote_reaches_a_new_page_escaped_visibly_and_cut_short(fresh_screens):
+    """Station, site, task, template, judge, recipe, revision, member, workspace and key names, success criteria and
+    instructions: on every new page no invisible character reaches the HTML raw (it is shown escaped, so a name
+    cannot pass for another station's), each is cut in its own cell at its cap with its full length said, and no
+    value at all (a reason that quotes a name too) runs past the page's cap. The API answers the record as is."""
+    from rplat.api.web import NOTE_LIMIT, PAGE_LIMIT, USER_LIMIT
+
+    site = fresh_screens
+    _hostile_names(site)
+    c = site.client("eng")
+    seen = _every_new_screen(site, c)
+    pages = {p: t for p, t in seen.items() if p.startswith("/web")}
+    assert len(pages) > 30
+    for path, text in pages.items():
+        for ch in INVISIBLE:
+            assert ch not in text, (path, hex(ord(ch)))
+        run = re.search(r"([A-Z])\1{%d,}" % PAGE_LIMIT, text)
+        assert run is None, (path, run.group(0)[:20] if run else None)
+    every = "\n".join(pages.values())
+    for letter, cap in (("L", USER_LIMIT), ("S", USER_LIMIT), ("Z", USER_LIMIT), ("T", USER_LIMIT),
+                        ("P", USER_LIMIT), ("J", USER_LIMIT), ("R", USER_LIMIT), ("D", USER_LIMIT),
+                        ("M", USER_LIMIT), ("W", USER_LIMIT), ("K", USER_LIMIT), ("C", NOTE_LIMIT),
+                        ("I", NOTE_LIMIT)):
+        assert re.search(r"(?<!%s)%s{%d,%d}\.\.\. \(\d+ chars\)" % (letter, letter, cap - 30, cap), every), letter
+    fleet = pages[f"/web/workspaces/{WS}/fleet"]
+    assert "sim cell-0\\u200b1" in fleet and "sim cell-04\\u202e" in fleet  # shown escaped, never drawn
+    assert "L" * LONG in c.get(f"/workspaces/{WS}/fleet").text  # the API answers data as recorded
+
+
+def test_user_text_escapes_what_is_not_drawn_and_cuts_with_the_full_length():
+    from rplat.api.web import NOTE_LIMIT, USER_LIMIT, _finalize, note_text, user_text
+
+    assert user_text("sim cell-01") == "sim cell-01" and user_text(None) == "" and user_text(3) == "3"
+    assert user_text("sim cell-0\u200b1") == "sim cell-0\\u200b1"
+    assert user_text("a\nb\tc\x1b[2J") == "a\\nb\\tc\\x1b[2J"
+    assert user_text("a" * USER_LIMIT) == "a" * USER_LIMIT
+    assert user_text("a" * (USER_LIMIT + 1)) == "a" * USER_LIMIT + f"... ({USER_LIMIT + 1} chars)"
+    assert note_text("b" * 1000) == "b" * NOTE_LIMIT + "... (1000 chars)"
+    from markupsafe import Markup
+
+    assert _finalize(Markup("<a>\u200b</a>")) == Markup("<a>\u200b</a>")  # a macro's markup: as it is
+    assert _finalize("x\u200b") == "x\\u200b" and _finalize(None) is None and _finalize(2) == 2

@@ -3,7 +3,7 @@
 {% block title %}Agent calls{% endblock %}
 {% block body %}
 <div class="head"><div>
-  <div class="crumbs">{{ ws.name }}</div>
+  <div class="crumbs">{{ ws.name | user }}</div>
   <h1>Agent calls</h1>
   <p class="muted">Every call an agent made to a cell's tool server, and its answer. What an agent wrote (the tool it named, its arguments) is shown quoted and cut short, never as part of the page.</p>
 </div></div>

@@ -3,7 +3,7 @@
 {% block title %}Factory metrics{% endblock %}
 {% block body %}
 <div class="head"><div>
-  <div class="crumbs">{{ ws.name }}</div>
+  <div class="crumbs">{{ ws.name | user }}</div>
   <h1>Factory metrics</h1>
   <p class="muted">Cycle time, throughput and interventions per hour over the sessions you choose, as <span class="mono">rplat factory</span> measures them.</p>
 </div></div>
@@ -35,7 +35,7 @@
       <tbody>{% for s in view.sessions %}
         <tr><td><input type="checkbox" name="session" value="{{ s.id }}" id="s-{{ s.id }}" style="width:auto" {% if s.chosen %}checked{% endif %}></td>
           <td><label for="s-{{ s.id }}" class="mono" style="margin:0;color:inherit">{{ s.id | short }}</label></td>
-          <td>{{ s.station }}</td><td>{{ s.mode }}</td><td class="small">{{ s.started_at_ns | when }}</td></tr>
+          <td>{{ s.station | user }}</td><td>{{ s.mode }}</td><td class="small">{{ s.started_at_ns | when }}</td></tr>
       {% endfor %}</tbody>
     </table></div>
     <div class="inline" style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-top:12px">

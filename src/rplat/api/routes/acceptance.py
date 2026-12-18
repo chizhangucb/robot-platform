@@ -11,13 +11,16 @@ Data shape. ``acceptance_list``::
     {"stations": [{"id", "name", "report_id", "verdict", "created_at"}],    # each station's newest report, or none
      "reports": [{"report_id", "station", "station_id", "verdict", "accepted", "written", "checkpoint_id",
                   "reasons", "created_at"}],                                  # newest first
-     "checks": [{"id", "station", "station_id", "checkpoint_id", "regressed", "reasons", "created_at"}]}
+     "checks": [{"id", "station", "station_id", "checkpoint_id", "regressed", "refused", "reasons",
+                 "created_at"}]}                                      # through each station's checked history
 
-``report_view`` is the recorded report (the event's data) plus ``report_id``, ``document`` (``{"verified": bool,
-"problem"}``: the document's bytes against the sha256 recorded, ``read_report``) and no file path (a path on the
-server is not the reader's business). A report that says it was not written is shown with why, never as accepted
-paper. ``factory_view`` is ``{"sessions": [choosable], "chosen", "takt_s", "metrics": FactoryMetrics.to_dict() or
-None, "refused"}``. ``twin_view`` is ``{"station_id", "station", "twin": twin_section(...) or None, "numbers"}``.
+A regression check is listed as ``rplat promotion history`` reads it: one whose station's history does not check is
+listed with ``refused`` (why) and no verdict (``regressed`` None), never as held. ``report_view`` is the recorded
+report (the event's data) plus ``report_id``, ``document`` (``{"verified": bool, "problem"}``: the document's bytes
+against the sha256 recorded, ``read_report``) and no file path (a path on the server is not the reader's
+business). A report that says it was not written is shown with why, never as accepted paper. ``factory_view`` is
+``{"sessions": [choosable], "chosen", "takt_s", "metrics": FactoryMetrics.to_dict() or None, "refused"}``.
+``twin_view`` is ``{"station_id", "station", "twin": twin_section(...) or None, "numbers"}``.
 
 Every read needs ``data:read``.
 """
@@ -29,7 +32,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query, Request
 
 from rplat.api.auth import Principal, requires
-from rplat.api.routes._common import Missing, answer, file_names_only, frame, get, scrub, store
+from rplat.api.routes._common import (UNREADABLE, Missing, answer, file_names_only, frame, get, scrub, store,
+                                      unreadable)
 
 router = APIRouter()
 
@@ -61,6 +65,7 @@ def acceptance_list(request: Request, p: Principal) -> dict[str, Any]:
 
     st = store(request, p)
     names = {s.id: s.name for s in st.find(Station)}
+    histories: dict[Any, Any] = {}
     evs = sorted(st.find(Event, type=EVENT), key=lambda e: (e.created_at, e.id), reverse=True)
     reports = []
     for e in evs[:REPORTS_SHOWN]:
@@ -77,13 +82,37 @@ def acceptance_list(request: Request, p: Principal) -> dict[str, Any]:
                  "verdict": newest[sid]["verdict"] if sid in newest else None,
                  "created_at": newest[sid]["created_at"] if sid in newest else None}
                 for sid, name in sorted(names.items(), key=lambda x: (x[1], x[0]))]
-    checks = [{"id": e.id, "station_id": e.station_id, "station": names.get(e.station_id, e.station_id),
-               "checkpoint_id": e.data.get("checkpoint_id"), "regressed": e.data.get("regressed"),
-               "reasons": scrub(list(e.data.get("reasons") or [])), "comparison_id": e.data.get("comparison_id"),
-               "created_at": e.created_at.isoformat()}
-              for e in sorted(st.find(Event, type=CHECK_EVENT), key=lambda e: (e.created_at, e.id),
-                              reverse=True)[:REPORTS_SHOWN]]
+    checks = []
+    for e in sorted(st.find(Event, type=CHECK_EVENT), key=lambda e: (e.created_at, e.id),
+                    reverse=True)[:REPORTS_SHOWN]:
+        refused = _check_refused(request, p, e, histories)
+        checks.append({"id": e.id, "station_id": e.station_id, "station": names.get(e.station_id, e.station_id),
+                       "checkpoint_id": e.data.get("checkpoint_id"), "refused": refused,
+                       "regressed": None if refused else e.data.get("regressed"),
+                       "reasons": scrub(list(e.data.get("reasons") or [])),
+                       "comparison_id": e.data.get("comparison_id"), "created_at": e.created_at.isoformat()})
     return {"stations": stations, "reports": reports, "total": len(evs), "checks": checks}
+
+
+def _check_refused(request: Request, p: Principal, ev: Any, histories: dict[Any, Any]) -> str | None:
+    """Why the regression check ``ev`` does not read as ``rplat promotion history`` reads it (the station's checked
+    promotion history: contiguous, never changed, nothing outside it), or None. ``histories`` keeps each station's
+    read for the next check of it."""
+    from rplat.improve.promote import PromotionRefused, history
+
+    sid = ev.station_id
+    if sid not in histories:
+        try:  # the history's own checks read the store's versions; it reads only rows of this workspace
+            h = history(request.app.state.platform.meta, p.workspace_id, sid) if sid else None
+            histories[sid] = {x.id for x in h.checks} if h is not None else "the check names no station"
+        except PromotionRefused as e:
+            histories[sid] = "its station's promotion history does not check: " + file_names_only("; ".join(e.reasons))
+        except UNREADABLE as e:
+            histories[sid] = unreadable(e)
+    got = histories[sid]
+    if isinstance(got, str):
+        return got
+    return None if ev.id in got else f"check {ev.id} is not in its station's promotion history"
 
 
 def _accepted(d: Any) -> bool:

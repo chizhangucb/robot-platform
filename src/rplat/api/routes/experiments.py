@@ -7,9 +7,11 @@ keys themselves).
 Read only: starting or resuming a run has no API operation, and an agent never gets one here (the fence).
 
 Model text. A hypothesis, a tool name, a proposer's stop reason or a call's arguments were written by a model. The
-API returns them as recorded, as ``--json`` prints them; a page shows them only through the ``model`` filter
-(``rplat.agent.fence.shown``: one quoted excerpt, escaped, capped at 120 columns) and the page's HTML escaping, so no
-model text is ever markup or passes for a line of the page.
+API returns them as recorded, as ``--json`` prints them, but for absolute paths (below); a page shows them only
+through the ``model`` filter (``rplat.agent.fence.shown``: one quoted excerpt, escaped, capped at 120 columns) and
+the page's HTML escaping, so no model text is ever markup or passes for a line of the page. Every absolute path in a
+run's report or refusal is cut to its file name (``scrub``), model text included: the server's folders are not the
+reader's business.
 
 Data shape: ``experiment_list`` is ``{"runs": [{"run_id", "station", "started_at", "budget", "finished", "winner",
 "problem"}]}`` (a run whose records do not check is listed with ``problem`` and no numbers); ``experiment_view`` is
@@ -26,7 +28,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 
 from rplat.api.auth import Principal, requires
-from rplat.api.routes._common import Missing, Refused, answer, file_names_only, frame, store
+from rplat.api.routes._common import Missing, Refused, answer, file_names_only, frame, scrub, store
 
 router = APIRouter()
 
@@ -76,15 +78,17 @@ def experiment_list(request: Request, p: Principal) -> dict[str, Any]:
 
 
 def experiment_view(request: Request, p: Principal, run_id: str) -> dict[str, Any]:
-    """``rplat experiment show`` as data. A run whose records do not check is refused (409) with why."""
+    """``rplat experiment show`` as data, every absolute path in it cut to its file name (the config note names the
+    operator's config file; where the server keeps it is not the reader's business). A run whose records do not
+    check is refused (409) with why, its paths cut the same way."""
     from rplat.agent.experimenter import ExperimentRefused, build_report
     from rplat.agent.fence import flat
 
     _run_event(request, p, run_id)
     try:
-        return build_report(request.app.state.platform, run_id)
+        return scrub(build_report(request.app.state.platform, run_id))
     except ExperimentRefused as e:
-        raise Refused(flat(e)) from None
+        raise Refused(file_names_only(flat(e))) from None
 
 
 def calls_view(request: Request, p: Principal) -> dict[str, Any]:
@@ -106,8 +110,9 @@ def calls_view(request: Request, p: Principal) -> dict[str, Any]:
         rows.append({"call_id": d.get("call_id"), "at": e.created_at.isoformat(), "station_id": e.station_id,
                      "tool": d.get("tool"), "channel": d.get("channel"), "key_id": d.get("key_id"),
                      "key_fingerprint": d.get("key_fingerprint"), "level": d.get("level"), "args": d.get("args"),
-                     "outcome": x.get("outcome"), "reason": x.get("reason"), "duration_ms": x.get("duration_ms"),
-                     "session_id": x.get("session_id"), "episode_id": x.get("episode_id")})
+                     "outcome": x.get("outcome"), "reason": file_names_only(x.get("reason")),
+                     "duration_ms": x.get("duration_ms"), "session_id": x.get("session_id"),
+                     "episode_id": x.get("episode_id")})
     return {"calls": rows, "total": len(starts)}
 
 

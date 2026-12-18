@@ -34,7 +34,53 @@ def env() -> Any:
     e.filters["when"] = when
     e.filters["model"] = model_text
     e.filters["flat"] = flat_text
+    e.filters["user"] = user_text
+    e.filters["note"] = note_text
     return e
+
+
+USER_LIMIT = 80  # columns of a name a person gave (a station, site, task, template, key, member)
+NOTE_LIMIT = 240  # columns of a line a person wrote (success criteria, an instruction, a reason, a note)
+PAGE_LIMIT = 1000  # columns of any one value a screen shows (a reason that quotes a name); past it, cut
+
+
+def _excerpt(text: str, limit: int) -> str:
+    """``text`` by the rules model text is shown by (``rplat.agent.fence``): every character that is not a letter,
+    number, punctuation or symbol a terminal draws at least one column wide is escaped visibly (``\\u200b``), every
+    run of blanks is one space, and it is cut at ``limit`` columns with ``...`` and its full length in characters.
+    Not quoted: a page lays it out in its own cell."""
+    from rplat.agent.fence import _pieces
+
+    got, cols = [], 0
+    for piece, w in _pieces(text, False):
+        if cols + w > limit:
+            return f"{''.join(got)}... ({len(text)} chars)"
+        got.append(piece)
+        cols += w
+    return "".join(got)
+
+
+def user_text(value: Any, limit: int = USER_LIMIT) -> str:
+    """Text a person wrote (a station, site, task or key name, success criteria, a note), for a page: escaped and
+    cut as ``_excerpt`` does, so a zero-width or control character never reaches the page raw (a name cannot pass
+    for another station's) and no name runs on. The template escapes it again as HTML."""
+    return "" if value is None else _excerpt(value if isinstance(value, str) else str(value), limit)
+
+
+def note_text(value: Any) -> str:
+    """``user_text`` for a line a person wrote (success criteria, an instruction, a reason): cut at ``NOTE_LIMIT``."""
+    return user_text(value, NOTE_LIMIT)
+
+
+def _finalize(value: Any) -> Any:
+    """What every ``{{ ... }}`` of a screen (``screens_env``) passes through: a string is escaped and cut as
+    ``_excerpt`` does at ``PAGE_LIMIT`` (so no character a page shows is invisible, whichever field it came
+    from); markup a macro made and anything not a string are left as they are."""
+    from markupsafe import Markup
+
+    if isinstance(value, Markup) or not isinstance(value, str):
+        return value
+    return _excerpt(value, PAGE_LIMIT)
 
 
 def model_text(value: Any, limit: int | None = None) -> str:
@@ -61,10 +107,11 @@ def flat_text(value: Any) -> str:
 @lru_cache(maxsize=1)
 def screens_env() -> Any:
     """The template environment for screens whose templates live in a folder of their own beside ``templates/``
-    (``fleet/fleet.html``): the same filters, ``base.html`` and ``_m.html`` still found."""
+    (``fleet/fleet.html``): the same filters, ``base.html`` and ``_m.html`` still found, and every value shown
+    through ``_finalize``."""
     from jinja2 import FileSystemLoader
 
-    return env().overlay(loader=FileSystemLoader([str(TEMPLATES), str(HERE)]))
+    return env().overlay(loader=FileSystemLoader([str(TEMPLATES), str(HERE)]), finalize=_finalize)
 
 
 def short_id(rid: Any) -> str:
