@@ -5,13 +5,15 @@ CI installs no extras, so ``LeRobotDataset`` is not there. This reader loads a d
 (``meta/info.json``, ``meta/tasks.parquet``, ``meta/episodes/*/*.parquet``, ``data/*/*.parquet``), not from rplat's
 writer, so the two can disagree:
 
-- ``info.json``: ``codebase_version`` must be ``v3.0`` (LeRobot refuses another major version), ``fps`` a positive
-  int, ``features`` present, every feature's dtype and shape one LeRobot maps to a column type;
+- ``info.json``: ``codebase_version`` must be ``v3.0`` (LeRobot refuses another major version), ``fps``,
+  ``chunks_size``, ``data_files_size_in_mb`` and ``video_files_size_in_mb`` positive numbers (``fps`` and
+  ``chunks_size`` ints), ``features`` present, every feature's dtype and shape one LeRobot maps to a column type;
 - ``tasks.parquet``: a frame indexed by the task string with a ``task_index`` column;
 - the episodes table: every row's ``dataset_from_index`` to ``dataset_to_index`` range, ``length`` and data file;
-- the data files: every parquet under ``data/*/`` (sorted, as LeRobot globs them), each column cast to the type its
-  feature declares (a missing column, a wrong dtype or a wrong width is refused), ``index`` equal to the row
-  position, and ``timestamp`` equal to ``frame_index / fps`` within LeRobot's default tolerance (``1 / fps - 1e-4``).
+- the data files: every parquet under ``data/*/`` (sorted, as LeRobot globs them), each column of exactly the type
+  its feature declares (a missing or undeclared column, a wrong dtype or a wrong width is refused, never cast),
+  ``index`` equal to the row position, and ``timestamp`` finite and equal to ``frame_index / fps`` within LeRobot's
+  default tolerance (``tolerance_s``, 1e-4 s).
 
 ``reader[i]`` gives frame ``i`` as LeRobot's ``__getitem__`` does: every data column plus ``task``, the task string
 of its ``task_index``. Anything that does not hold raises ``LeRobotFormatError`` naming it.
@@ -32,6 +34,9 @@ DTYPES = {"float32": pa.float32(), "float64": pa.float64(), "int64": pa.int64(),
 EPISODE_COLUMNS = ("episode_index", "tasks", "length", "dataset_from_index", "dataset_to_index", "data/chunk_index",
                    "data/file_index")
 DEFAULT_COLUMNS = ("timestamp", "frame_index", "episode_index", "index", "task_index")
+TOLERANCE_S = 1e-4  # LeRobot's default ``tolerance_s``
+POSITIVE = (("fps", int), ("chunks_size", int), ("data_files_size_in_mb", (int, float)),
+            ("video_files_size_in_mb", (int, float)))
 
 
 class LeRobotFormatError(ValueError):
@@ -59,10 +64,11 @@ class LeRobotV3Reader:
         if self.info.get("codebase_version") != CODEBASE_VERSION:
             raise LeRobotFormatError(f"codebase_version {self.info.get('codebase_version')!r} is not "
                                      f"{CODEBASE_VERSION}")
-        fps = self.info.get("fps")
-        if not isinstance(fps, int) or isinstance(fps, bool) or fps <= 0:
-            raise LeRobotFormatError(f"fps {fps!r} is not a positive int")
-        self.fps: int = fps
+        for key, kind in POSITIVE:
+            v = self.info.get(key)
+            if not isinstance(v, kind) or isinstance(v, bool) or not v > 0 or not np.isfinite(v):
+                raise LeRobotFormatError(f"{key} {v!r} is not a positive {getattr(kind, '__name__', 'number')}")
+        self.fps: int = self.info["fps"]
         self.features: dict[str, dict[str, Any]] = self.info.get("features") or {}
         missing = [k for k in DEFAULT_COLUMNS if k not in self.features]
         if missing:
@@ -105,13 +111,22 @@ class LeRobotV3Reader:
         parts = []
         for p in paths:
             t = pq.read_table(p)
+            rel = p.relative_to(self.root)
             missing = [f.name for f in self.schema if f.name not in t.column_names]
             if missing:
-                raise LeRobotFormatError(f"{p.relative_to(self.root)}: columns {missing} are missing")
-            try:
+                raise LeRobotFormatError(f"{rel}: columns {missing} are missing")
+            extra = [c for c in t.column_names if c not in self.schema.names]
+            if extra:
+                raise LeRobotFormatError(f"{rel}: columns {extra} are not declared in features")
+            for f in self.schema:
+                got = t.schema.field(f.name).type
+                if got != f.type and not (pa.types.is_fixed_size_list(f.type) and pa.types.is_list(got)
+                                          and got.value_type == f.type.value_type):
+                    raise LeRobotFormatError(f"{rel}: {f.name} is {got}, declared {f.type}")
+            try:  # a variable-size list of the declared values: its width is checked by the cast
                 parts.append(t.select(self.schema.names).cast(self.schema))
             except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError) as e:
-                raise LeRobotFormatError(f"{p.relative_to(self.root)} does not have the declared features: {e}")
+                raise LeRobotFormatError(f"{rel} does not have the declared features: {e}")
         return pa.concat_tables(parts)
 
     def _check(self) -> None:
@@ -126,7 +141,9 @@ class LeRobotV3Reader:
         ep_col = self.data.column("episode_index").to_numpy()
         fi = self.data.column("frame_index").to_numpy()
         ts = self.data.column("timestamp").to_numpy().astype(np.float64)
-        tol = 1.0 / self.fps - 1e-4
+        if not np.isfinite(ts).all():
+            raise LeRobotFormatError(f"timestamps are not finite at rows {np.flatnonzero(~np.isfinite(ts))[:5].tolist()}")
+        tol = TOLERANCE_S
         start = 0
         for k, ep in enumerate(self.episodes):
             lo, hi = ep["dataset_from_index"], ep["dataset_to_index"]
@@ -140,7 +157,7 @@ class LeRobotV3Reader:
             if not (ep_col[lo:hi] == k).all() or not np.array_equal(fi[lo:hi], np.arange(hi - lo)):
                 raise LeRobotFormatError(f"episode {k}: its rows are not frames 0..{hi - lo - 1} of episode {k}")
             off = np.abs(ts[lo:hi] - fi[lo:hi] / self.fps)
-            if (off > tol).any():
+            if not (off <= tol).all():
                 raise LeRobotFormatError(f"episode {k}: timestamps are off frame_index / fps by up to "
                                          f"{off.max():.6f} s (tolerance {tol:.6f} s)")
             start = hi
