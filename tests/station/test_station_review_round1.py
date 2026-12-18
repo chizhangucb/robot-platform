@@ -8,6 +8,8 @@ from dataclasses import replace
 import pytest
 from typer.testing import CliRunner
 
+from _helpers.station_world import cli_sim6_folder
+
 from rplat.cli import build_app
 from rplat.safety import reset_stations
 from rplat.station import calibration as cal
@@ -29,12 +31,6 @@ def cli_home(tmp_path, monkeypatch):
     reset_stations()
     yield tmp_path
     reset_stations()
-
-
-def sim6_folder(tmp):
-    """The CLI's sim6 folder in the local workspace (keyed by workspace and station id, ``rplat.station.folder``)."""
-    (d,) = (tmp / "home" / "work" / "stations" / snap.LOCAL_WORKSPACE_ID).iterdir()
-    return d
 
 
 # 1. the live snapshot must equal the enrolled one
@@ -117,7 +113,7 @@ def test_enroll_of_an_unchanged_station_needs_no_replace(world):
 
 def test_cli_enroll_refuses_then_replaces(cli_home):
     assert run("station", "enroll", "sim6").exit_code == 0
-    dev = cal.SimCalibrationDevice(sim6_folder(cli_home) / "device")
+    dev = cal.SimCalibrationDevice(cli_sim6_folder(cli_home / "home") / "device")
     dev.write_calibration("follower", {"joint_offsets": [0.2] * 6, "gripper_scale": 1.0})
     r = run("station", "enroll", "sim6")
     assert r.exit_code == 1 and "--replace" in r.output
@@ -162,7 +158,7 @@ def test_a_file_for_another_arm_or_workspace_is_refused(world):
 
 def test_cli_restore_refuses_a_copied_file(cli_home):
     run("station", "enroll", "sim6")
-    d = sim6_folder(cli_home) / "calibration"
+    d = cli_sim6_folder(cli_home / "home") / "calibration"
     (path,) = list(d.rglob("follower.json"))
     doc = json.loads(path.read_text())
     path.write_text(json.dumps({**doc, "station_id": "sta_zzzzzzzzzzzzzzzz"}))
@@ -259,7 +255,7 @@ def test_an_unreadable_calibration_file_is_a_named_block_not_a_traceback(world):
 
 def test_cli_unreadable_file_blocks_with_exit_1(cli_home):
     run("station", "enroll", "sim6")
-    (path,) = list((sim6_folder(cli_home) / "calibration").rglob("follower.json"))
+    (path,) = list((cli_sim6_folder(cli_home / "home") / "calibration").rglob("follower.json"))
     path.write_text("{")
     r = run("station", "check", "sim6")
     assert r.exit_code == 1 and "calibration" in r.output and "Traceback" not in r.output

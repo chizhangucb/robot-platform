@@ -8,6 +8,12 @@ from rplat.station.discovery import SimStation, SimWiring
 SWAP = {"overhead": "front", "front": "overhead", "wrist": "wrist"}
 
 
+def cli_sim6_folder(home):
+    """The folder the CLI keeps sim6 in under ``home`` (the local workspace's only station, ``rplat.station.folder``)."""
+    (d,) = (home / "work" / "stations" / snap.LOCAL_WORKSPACE_ID).iterdir()
+    return d
+
+
 class World:
     """A local platform with one enrolled sim6 station. ``check(...)`` runs the station check on a chosen wiring."""
 

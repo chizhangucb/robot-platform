@@ -78,6 +78,7 @@ def test_folders_keyed_by_name_move_once_and_keep_their_calibration(home):
 def test_the_move_never_overwrites_a_folder_of_its_own_and_keeps_the_old_one(home):
     from rplat.station.folder import move_name_keyed
 
+    platform = Platform(Config.load())
     root = home / "work" / "stations"
     ws, sta = new_id("ws"), new_id("sta")
     old = root / "sim6"
@@ -86,14 +87,44 @@ def test_the_move_never_overwrites_a_folder_of_its_own_and_keeps_the_old_one(hom
     newer = {"joint_offsets": [0.0] * 6, "gripper_scale": 1.0}
     cal.SimCalibrationDevice(root / ws / sta / "device").write_calibration("follower", newer)
 
-    assert move_name_keyed(root) == ["sim6"]
+    assert move_name_keyed(platform) == ["sim6"]
     assert cal.SimCalibrationDevice(root / ws / sta / "device").read_calibration("follower") == newer
     assert not (root / ws / sta / "calibration").exists()
-    kept = root / ".moved" / "sim6"
+    kept = home / "work" / "stations-by-name" / "sim6"
     assert cal.SimCalibrationDevice(kept / "device").read_calibration("follower") == MARKER
     assert cal.CalibrationFile(kept / "calibration", sta, ws).read("follower", "s") == {"joint_offsets": [0.5] * 6}
-    assert move_name_keyed(root) == []  # once
-    assert sorted(p.name for p in root.iterdir()) == [".move.lock", ".moved", ws]
+    assert move_name_keyed(platform) == []  # once
+    assert [p.name for p in root.iterdir()] == [ws]
+
+
+def test_a_station_with_only_a_device_keeps_it(home):
+    platform = Platform(Config.load())
+    ws = new_id("ws")
+    snap.ensure_station(platform.meta, "sim6", ws)
+    cal.SimCalibrationDevice(home / "work" / "stations" / "sim6" / "device").write_calibration("follower", MARKER)
+    assert _ctx(ws).device.read_calibration("follower") == MARKER
+    assert _ctx(new_id("ws")).device.read_calibration("follower") == cal.SIM6_NOMINAL
+
+
+@pytest.mark.parametrize("name", [".bench", "cell/01", "ws_" + "0" * 16, "sim6"])
+def test_any_station_name_moves_to_its_owners(home, name):
+    from rplat.station.folder import station_folder
+
+    platform = Platform(Config.load())
+    root = home / "work" / "stations"
+    ws, sta = new_id("ws"), new_id("sta")
+    other_ws = new_id("ws")
+    other = snap.ensure_station(platform.meta, name, other_ws)  # device only: its station record names it
+    cal.CalibrationFile(root / name / "calibration", sta, ws).write("follower", "s", {"gripper_scale": 0.5})
+    cal.SimCalibrationDevice(root / name / "device").write_calibration("follower", MARKER)
+
+    mine = station_folder(platform, ws, sta)
+    assert cal.CalibrationFile(mine / "calibration", sta, ws).read("follower", "s") == {"gripper_scale": 0.5}
+    for d in (mine, station_folder(platform, other_ws, other.id)):
+        assert cal.SimCalibrationDevice(d / "device").read_calibration("follower") == MARKER
+    assert not (root / name).exists()
+    assert sorted(p.name for p in root.iterdir()) == sorted({ws, other_ws})
+    assert (home / "work" / "stations-by-name" / name / "device").is_dir()
 
 
 def test_many_callers_at_once_move_each_folder_once(home):
@@ -112,7 +143,7 @@ def test_many_callers_at_once_move_each_folder_once(home):
     assert {str(g) for g in got} == {str(root / ws / sta) for ws, sta in owners}
     for ws, sta in owners:
         assert cal.CalibrationFile(root / ws / sta / "calibration", sta, ws).read("follower", "s") == {"gripper_scale": 2.0}
-    assert [p.name for p in (root / ".moved").iterdir()] == ["sim6"]
+    assert [p.name for p in (home / "work" / "stations-by-name").iterdir()] == ["sim6"]
 
 
 def test_no_station_folder_is_keyed_by_name_alone():
