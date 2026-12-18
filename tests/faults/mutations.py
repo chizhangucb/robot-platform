@@ -102,8 +102,8 @@ MUTATIONS: dict[str, tuple[tuple[str, str], ...]] = {
     "malformed command": (("        if why:\n            self._hold(why)\n            raise ValueError(why)\n"
                            "        return arr.astype(float)",
                            "        return np.zeros(self._shape) if why else arr.astype(float)"),),
-    "arm write fails": (("                except BaseException as e:\n                    self._hold(f\"write failed:",
-                         "                except ZeroDivisionError as e:\n                    self._hold(f\"write failed:"),),
+    "arm write fails": (("                        except BaseException as e:\n                            self._hold(f\"write failed:",
+                         "                        except ZeroDivisionError as e:\n                            self._hold(f\"write failed:"),),
     "real arm with no start token": (("        if real and token is None:\n            out.append(",
                                       "        if False:\n            out.append("),
                                      ("if why or (real and token is None):", "if why:"),),

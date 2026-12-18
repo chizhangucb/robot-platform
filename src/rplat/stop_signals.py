@@ -50,6 +50,17 @@ gets a new number and arms as before.
 - ``held()`` wraps a block that must run to its end (a session write, a tick from its command to its records). A
   signal during it latches at once the same way; its follow-ups and effect wait until the outermost held block is
   done. Outside ``watching`` it puts the handler in place for the block and back after.
+- ``device_call()`` wraps a call out to a device inside a held block (System 0's arm write and force read). A held
+  signal's effect (the interrupt) may cut it short: ``CUT_SHORT_S`` after the signal came, or at once when a second
+  stop signal comes, so a device that never answers never keeps a Ctrl-C from ending the run (CHI-1162). Only the
+  effect lands there: the follow-ups still wait for the held blocks to unwind, so a listener never runs inside the
+  code it interrupted. The stop thread wakes the main thread for it (``_cut_short``). The effect counts as delivered
+  only once its exception is seen leaving the outermost open device call: one Python drops (raised inside a
+  finalizer, a weakref or gc callback, or a device call inside one) is raised again at the next cut check, or as
+  that call returns, and never twice to the caller. One the device code is handling (an ``except`` that caught
+  it, a ``finally`` it runs) is left alone for ``CLEANUP_S``, then raised again. A further stop signal raises it at
+  once: the second Ctrl-C always gets out. A stop signal whose effect a cut raised is that signal's effect until
+  the held blocks are done: the same signal again, or the stop thread's wake, runs it no second time.
 
 A signal that was ignored (``SIG_IGN``, as under ``nohup``) stays ignored, and one whose handler was not set from
 Python is left alone (it cannot be put back). Outside ``watching`` (a held block on its own) a signal whose previous
@@ -60,6 +71,7 @@ every stop to end its run cleanly, between its armed scopes too.
 from __future__ import annotations
 
 import contextlib
+import _thread
 import functools
 import itertools
 import os
@@ -67,6 +79,7 @@ import select
 import signal
 import sys
 import threading
+import time
 import weakref
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -82,6 +95,20 @@ _TERMINATE = frozenset(int(getattr(signal, n)) for n in ("SIGTERM", "SIGHUP") if
 #: wants it (Python's default is 5 ms), so the stop thread waits at most about this for it behind pure Python code
 #: on any thread. The control loop runs its episodes at this interval already (``rplat.station.loop``)
 SWITCH_INTERVAL_S = 0.0005
+#: how long a held stop signal's effect waits for a device call (``device_call``) before it cuts it short: five
+#: times a real bus's own timeout (the SO-101's is 50 ms), so a write that answers is never cut, and short enough
+#: that a Ctrl-C still feels immediate
+CUT_SHORT_S = 0.25
+#: while a cut is owed, the stop thread wakes the main thread again this often (it may have been somewhere a cut
+#: cannot land, such as a device call's own entry)
+CUT_RETRY_S = 0.05
+#: how long a cut's interrupt that the device code is handling (an ``except`` that caught it, or a ``finally`` or
+#: ``__exit__`` it runs on its way out) is left alone before it is raised again: a cleanup gets as long as the write
+#: itself did, and device code that caught it and carries on (a retry) is cut again then. A further stop signal
+#: raises it at once
+CLEANUP_S = 0.25
+#: the byte the main thread writes to the stop thread's pipe to say a held signal's clock started (no signal has it)
+_POKE = 255
 
 #: a hook takes the signal's name and returns what to run once the block is done (or None)
 Hook = Callable[[str], "Callable[[], None] | None"]
@@ -192,6 +219,26 @@ class _State:
         self.draining = False
         self.came: list[tuple[int, Any]] = []  # (signal, its previous handler), in the order they came
         self.later: list[Callable[[], None]] = []  # the hooks' follow-ups
+        #: when the first signal now waiting in ``came`` was held (``time.monotonic_ns``), stamped as it is held
+        #: (meaningful only while ``came`` is not empty): a device call is cut short ``CUT_SHORT_S`` after it
+        self.held_ns = 0
+        #: another stop signal came while one was held: a device call is cut short at once
+        self.urgent = False
+        #: the effect a cut raised inside a device call (``_cut``) not yet seen leaving it: (the exception, its
+        #: signal, the outermost open device call's token). Owed until that call's exit sees it pass (an inner
+        #: call's exit does not count: code around it may still drop or catch it): raised again at the next cut
+        #: check if it was dropped (a finalizer, a weakref or gc callback) or caught, or as that call returns
+        self.out: tuple[BaseException, int, object] | None = None
+        #: when the owed effect was last raised (``time.monotonic_ns``): handled by the device code (``_propagating``)
+        #: it is left alone for ``CLEANUP_S`` from then. None: a further stop signal came, raise it at the next chance
+        #: (never a time: the monotonic clock may read less than ``CLEANUP_S``, as on a machine just booted)
+        self.out_ns: int | None = None
+        #: the signals whose effect a cut raised while the held blocks open now were open: the same signal again
+        #: (or the stop thread's wake for it) lists nothing until they are done, so its effect never runs twice
+        self.cut: list[int] = []
+        #: the signal the stop thread last woke the main thread's handler with to cut (``_cut_short``), until a
+        #: handler run takes it (0: none). Such a run lists no effect: it is a wake, not a stop signal
+        self.asked = 0
         self.mask: Any = None  # the main thread's signal mask before the scope blocked the stop signals
         self.wake: int | None = None  # the wakeup fd before the scope pointed it at the stop thread
         self.switch: tuple[float, float] | None = None  # (the switch interval before the scope, the one it set)
@@ -220,6 +267,7 @@ class _Taker:
         self.cv = threading.Condition()
         self.asked = 0  # flushes the main thread asked for (a 0 byte each: no signal has number 0)
         self.done = 0  # flushes the stop thread has answered, every signal byte before each one latched
+        self.cut_ns = 0  # when this thread last woke the main thread to cut a device call short (``_cut_short``)
 
 
 _taker = _Taker()
@@ -232,6 +280,18 @@ def _take(r: int) -> None:
     with contextlib.suppress(Exception):
         signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)  # it is the thread meant to take them
     while True:
+        wait = _cut_wait()
+        if wait is not None:  # a stop signal is held: wake when a device call it waits on is owed a cut
+            try:
+                ready = select.select([r], [], [], wait)[0]
+            except (OSError, ValueError):
+                return
+            if not ready:
+                try:
+                    _cut_short()
+                except Exception as e:  # noqa: BLE001 (the thread must outlive any hook)
+                    errors.append(f"stop thread: {type(e).__name__}: {e}")
+                continue
         try:
             got = os.read(r, 512)
         except OSError:
@@ -243,6 +303,8 @@ def _take(r: int) -> None:
             for b in got:
                 if b == 0:
                     flushes += 1
+                    continue
+                if b == _POKE:  # the main thread held a signal: the wait above is worked out again
                     continue
                 fwd = _taker.forward
                 if fwd >= 0:
@@ -259,6 +321,50 @@ def _take(r: int) -> None:
             with _taker.cv:
                 _taker.done += flushes
                 _taker.cv.notify_all()
+
+
+def _cut_wait() -> float | None:
+    """How long the stop thread may wait on its pipe before it wakes the main thread to cut a device call short
+    (``_cut_short``): None while no stop signal is held and no cut's effect is owed. Plain reads."""
+    if not (_st.came or _st.out is not None):
+        return None
+    now = time.monotonic_ns()
+    at = now if _st.urgent else _st.held_ns + int(CUT_SHORT_S * 1e9)
+    at = max(at, _taker.cut_ns + int(CUT_RETRY_S * 1e9))  # one wake per CUT_RETRY_S at most
+    return max(0.0, (at - now) / 1e9)
+
+
+def _cut_short() -> None:
+    """The stop thread, once a held signal is owed a cut: if the main thread is in a device call, run the main
+    thread's handler again (``_thread.interrupt_main``, the signal it holds, or the one whose cut's effect is still
+    owed), which cuts the call short where it can (``_may_cut``). Under ``_cut_lock``, which a device call takes to
+    end: no handler run is asked for once the call has ended.
+
+    The handler runs later, at the main thread's next bytecode, and the main thread may cut or drain meanwhile (a
+    second stop signal), so the run may find nothing left to do. It never lists the signal again, so its effect
+    never runs a second time: the run takes the wake (``asked``) and lists nothing, and a signal whose effect a cut
+    already raised lists nothing until the held blocks are done (``cut``)."""
+    with _cut_lock:
+        _taker.cut_ns = time.monotonic_ns()
+        if _st.draining or not any(type(t) is _IO for t in _st.blocks.copy()):
+            return
+        came, o = _st.came.copy(), _st.out
+        if came:
+            signum = came[0][0]
+        elif o is not None:
+            signum = o[1]
+        else:  # drained meanwhile
+            return
+        _st.asked = signum  # before the wake: the run it causes takes it
+        _thread.interrupt_main(signum)  # also a byte in this thread's pipe: latching again changes nothing
+
+
+def _poke() -> None:
+    """Tell the stop thread a signal is held now, so it works out when a device call is owed a cut. One write to its
+    pipe (no lock): safe in a signal handler. Never raises."""
+    if _taker.pid == os.getpid() and _taker.w >= 0:
+        with contextlib.suppress(OSError):
+            os.write(_taker.w, bytes((_POKE,)))
 
 
 def _flush_taker() -> None:
@@ -367,15 +473,116 @@ def holding() -> bool:
 
 
 def _handler(signum: int, frame: Any) -> None:
+    again = bool(_st.came) or _st.out is not None  # one is held or owed already: another signal (or a wake)
     _latch_all(signal.Signals(signum).name)  # first, before anything else: the latch (done if the stop thread was first)
-    if all(s != signum for s, _ in _st.came):
+    asked = _st.asked == signum  # the stop thread's wake to cut (``_cut_short``): no new signal, nothing listed
+    if asked:
+        _st.asked = 0
+    elif not again:
+        _st.held_ns, _st.urgent = time.monotonic_ns(), False  # before it is listed: the stop thread reads both
+    if not asked and signum not in _st.cut and all(s != signum for s, _ in _st.came):
         prev = _st.old.get(signum, _default(signum))
         if prev == signal.SIG_DFL and _st.terminate and signum in _TERMINATE:
             prev = _raise_terminated  # under ``watching``: the run ends like a Ctrl-C, never killed mid scope
         _st.came.append((signum, prev))
     if _st.blocks or _st.busy or _st.draining or _entering(frame):
-        return  # a held block, or this module's own bookkeeping: the effect runs once it is done
+        # a held block, or this module's own bookkeeping: the effect runs once it is done, or cuts a device call
+        # short (``device_call``) once it waited CUT_SHORT_S or another stop signal came
+        if again and not asked:
+            # another stop signal: cut at once, and an owed effect is raised again at the next chance, however the
+            # device code is handling it (the second Ctrl-C always gets out, as without a scope)
+            _st.urgent, _st.out_ns = True, None
+        _poke()
+        if _may_cut(frame):
+            _cut()
+        return
     _drain()
+
+
+def _may_cut(frame: Any) -> bool:
+    """Whether a held signal's effect lands here and now: the main thread is in a device call (the innermost open
+    block; not a held block inside it, nor this module's own steps), and the signal waited ``CUT_SHORT_S`` or
+    another one came. ``frame`` (the one a handler interrupted) is checked as a drain's would be."""
+    b = _st.blocks
+    return ((bool(_st.came) or _st.out is not None) and bool(b) and type(b[-1]) is _IO
+            and not (_st.busy or _st.draining)
+            and (_st.urgent or time.monotonic_ns() - _st.held_ns >= CUT_SHORT_S * 1e9)
+            and (frame is None or not _entering(frame)))
+
+
+def _cut() -> None:
+    """The held signals' effects (the interrupt) now, inside a device call. The follow-ups stay listed and run as
+    the held blocks unwind (``held.__exit__``), so a listener never runs inside the code the interrupt cut short,
+    where it could wait on a lock that code holds (CHI-1162).
+
+    The effect is delivered only once its exception is seen leaving the outermost open device call
+    (``device_call.__exit__``); until then it is owed (``out``). Raised where Python drops it (a ``__del__``, a
+    weakref or gc callback: "Exception ignored", a device call inside one included), it is raised again here, at the
+    next cut check, the same exception, so the caller gets it once. Handled by the device code (an ``except`` that
+    caught it, or a ``finally`` or ``__exit__`` it runs on its way out), it is left alone for ``CLEANUP_S``, so a
+    cleanup is not cut part way, then raised again: Python cannot tell a cleanup that will pass it on from code that
+    caught it and carries on, and neither may keep the run going. A further stop signal raises it at once."""
+    o = _st.out
+    if o is not None and _due(o[0]):
+        _st.out_ns = time.monotonic_ns()
+        raise o[0]
+    if not _st.came:
+        return
+    _st.draining = True
+    try:
+        first, ran = _effects()
+    finally:
+        _st.draining = False
+    _st.cut.extend(ran)  # each ran once: the same signal again lists nothing while the held blocks are open
+    if first is None:
+        return
+    tok = next((t for t in _st.blocks.copy() if type(t) is _IO), None)  # the outermost device call
+    if tok is not None:  # owed until seen leaving that call (stamped, then one store)
+        _st.out_ns = time.monotonic_ns()
+        _st.out = (first[0], first[1], tok)
+        _poke()  # the stop thread may have worked its wait out meanwhile (nothing listed, nothing owed: no limit)
+    raise first[0]
+
+
+def _due(e: BaseException) -> bool:
+    """Whether the owed effect ``e`` is raised again now: it is not being handled on this thread (dropped, or caught
+    and done with), or it has been for ``CLEANUP_S`` since it was last raised, or a further stop signal came."""
+    at = _st.out_ns
+    return at is None or not _propagating(e) or time.monotonic_ns() - at >= CLEANUP_S * 1e9
+
+
+def _propagating(e: BaseException) -> bool:
+    """Whether ``e`` is being handled on this thread: the exception being handled now (an ``except`` that caught it,
+    a ``finally`` or an ``__exit__`` it runs), or one that exception was raised from or during."""
+    todo, seen = [sys.exception()], set()
+    while todo:
+        x = todo.pop()
+        if x is None or id(x) in seen:
+            continue
+        if x is e:
+            return True
+        seen.add(id(x))
+        todo += (x.__cause__, x.__context__)
+    return False
+
+
+def _left(e: BaseException, exc: BaseException | None) -> bool:
+    """Whether the exception ``exc`` leaving a device call delivers the cut's effect ``e``: ``e`` itself, or an
+    interrupt raised from or during it (a second stop's). An error the device code raised from it does not."""
+    if exc is e:
+        return True
+    if exc is None or isinstance(exc, Exception):
+        return False
+    todo, seen = [exc.__cause__, exc.__context__], set()
+    while todo:
+        x = todo.pop()
+        if x is None or id(x) in seen:
+            continue
+        if x is e:
+            return True
+        seen.add(id(x))
+        todo += (x.__cause__, x.__context__)
+    return False
 
 
 def _entering(frame: Any) -> bool:
@@ -425,26 +632,37 @@ def _drain() -> None:
                     fn()
                 except Exception as e:  # noqa: BLE001
                     errors.append(f"stop follow-up: {type(e).__name__}: {e}")
-            while _st.came:
-                try:
-                    s, prev = _st.came.pop(0)
-                except IndexError:
-                    break
-                try:
-                    if callable(prev):
-                        prev(s, None)
-                    else:  # SIG_DFL: the default action (for SIGTERM the process ends here, as it would have)
-                        signal.signal(s, signal.SIG_DFL)
-                        signal.pthread_sigmask(signal.SIG_UNBLOCK, (s,))  # raised on this thread: not blocked here
-                        signal.raise_signal(s)
-                except BaseException as e:  # noqa: BLE001 (every signal gets its effect; the first exception is raised)
-                    first = first or e
+            raised, _ = _effects()
+            first = first or (raised[0] if raised is not None else None)
         finally:
             _st.draining = False
         if not (_st.later or _st.came):
             break
     if first is not None:
         raise first
+
+
+def _effects() -> tuple[tuple[BaseException, int] | None, list[int]]:
+    """Each held signal's own effect, in the order they came, each once (taken off its list before it runs). Returns
+    the first exception one raised with its signal, and the signals whose effect ran."""
+    first: tuple[BaseException, int] | None = None
+    ran: list[int] = []
+    while _st.came:
+        try:
+            s, prev = _st.came.pop(0)
+        except IndexError:
+            break
+        ran.append(s)
+        try:
+            if callable(prev):
+                prev(s, None)
+            else:  # SIG_DFL: the default action (for SIGTERM the process ends here, as it would have)
+                signal.signal(s, signal.SIG_DFL)
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, (s,))  # raised on this thread: not blocked here
+                signal.raise_signal(s)
+        except BaseException as e:  # noqa: BLE001 (every signal gets its effect; the first exception is raised)
+            first = first or (e, s)
+    return first, ran
 
 
 def _install(terminate: bool = False) -> bool:
@@ -457,6 +675,8 @@ def _install(terminate: bool = False) -> bool:
     if not _st.draining:  # a follow-up that writes puts it back in place mid drain: what came is still to run
         _st.blocks.clear()
         _st.came.clear()
+        _st.out, _st.asked = None, 0
+        _st.cut.clear()
     _st.terminate = terminate  # likewise no scope is open: a stale value from an interrupted one goes
     # a new number before the first handler goes in: a signal on it from here counts against this number, and no
     # System 0 arms under it until it is marked in place
@@ -555,13 +775,73 @@ class held:
                 _st.blocks.remove(tok)
             except ValueError:
                 pass
+            if not _st.blocks:  # the held blocks are done: a signal a cut ran is a new one from here
+                _st.cut.clear()
             if self._mine:
                 _uninstall()
         finally:
             _st.busy = False
         if not (_st.blocks or _st.draining) and (_st.later or _st.came):
             _drain()  # not from inside a drain (a follow-up that writes): that one picks them up
+        elif _may_cut(None):
+            _cut()  # a held block inside a device call ended while that call is owed a cut
         return False
+
+
+class _IO:
+    """The token a device call puts on the open blocks (``device_call``)."""
+
+    __slots__ = ()
+
+
+#: taken by a device call to take its token off (never to put it on), and by the stop thread to check one is open and
+#: wake the main thread for a cut as one step (``_cut_short``). Never taken by a signal handler
+_cut_lock = threading.Lock()
+
+
+class device_call:
+    """A call out to a device inside a held block, on the main thread (System 0's arm write and force read). A held
+    stop signal's effect (the interrupt) may cut it short: ``CUT_SHORT_S`` after the signal came, or at once once
+    another stop signal comes, so a device that never answers never keeps a Ctrl-C from ending the run (CHI-1162).
+    The latch is set at once as anywhere; only the effect lands inside the call, and the follow-ups (the listeners)
+    still run as the held blocks unwind. Elsewhere (off the main thread, outside a held block) it changes nothing.
+    A call stuck where Python code cannot run (one system call that never returns, C code that holds the interpreter
+    throughout) is cut short only once it returns: the stop signal goes to the stop thread, never into that call."""
+
+    def __enter__(self) -> device_call:
+        self._tok: _IO | None = None
+        if _st.blocks and _main():
+            if ((_st.came or _st.out is not None) and not (_st.busy or _st.draining)
+                    and (_st.urgent or time.monotonic_ns() - _st.held_ns >= CUT_SHORT_S * 1e9)):
+                _cut()  # owed one already: the call never starts
+            # no lock to enter (one append): the stop thread sees the call listed or not, and either is safe
+            self._tok = tok = _IO()
+            _st.blocks.append(tok)
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        tok = self._tok
+        if tok is not None:
+            with _cut_lock:
+                with contextlib.suppress(ValueError):
+                    _st.blocks.remove(tok)
+            o = _st.out
+            # only the outermost device call delivers it: past an inner one, code around it (a finalizer Python
+            # drops it in, device code that catches it) may still keep it from the caller, so it stays owed
+            if o is not None and o[2] is tok:  # a cut's effect raised inside this call: delivered now, once
+                _st.out = None
+                if o[0] is _st.term_exc:
+                    _st.term_lost = False  # dropped once maybe, but delivered: ``watching`` raises it no more
+                if not _left(o[0], exc[1]):
+                    raise o[0]  # dropped or caught inside the call: it leaves with the call
+        return False
+
+
+def handler_here() -> bool:
+    """True when a ``held`` block here would hold a stop signal: this is the main thread and the handler is in place
+    (off it a ``held`` block changes nothing; with no handler in place one would put it in place for the block).
+    Plain reads."""
+    return _st.installed and _main()
 
 
 def whole(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -572,7 +852,7 @@ def whole(fn: Callable[..., Any]) -> Callable[..., Any]:
 
     @functools.wraps(fn)
     def run(*args: Any, **kwargs: Any) -> Any:
-        if _st.installed and _main():
+        if handler_here():
             with held():
                 return fn(*args, **kwargs)
         return fn(*args, **kwargs)
@@ -631,7 +911,7 @@ class watching:
 #: drains what came before it returns; a signal on its very last line waits for the next drain (the next held
 #: block's end, the next signal, or the end of ``watching``)
 _WAIT_IN = {watching.__enter__.__code__, watching.__exit__.__code__, held.__enter__.__code__,
-            held.__exit__.__code__}
+            held.__exit__.__code__, device_call.__enter__.__code__, device_call.__exit__.__code__}
 
 
 def wait_in(*functions: Callable[..., Any]) -> None:
