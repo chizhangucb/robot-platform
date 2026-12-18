@@ -180,7 +180,8 @@ def test_workflow_matrix_covers_every_shard_once():
     matrix = jobs["test"]["strategy"]["matrix"]["include"]
     seen = []
     for entry in matrix:
-        m = re.fullmatch(r'-m (timing|"not timing") --shard ([0-9]+)/([0-9]+)( -n auto --dist worksteal)?', entry["args"])
+        m = re.fullmatch(r'-m "(timing|not timing) and not slow" --shard ([0-9]+)/([0-9]+)( -n auto --dist worksteal)?',
+                         entry["args"])
         assert m, entry
         timing = m.group(1) == "timing"
         assert timing == (m.group(4) is None), f"timing shards run serially, the rest with xdist: {entry}"
@@ -208,8 +209,8 @@ def _workflow():
 def test_timing_tests_run_in_three_shards():
     """CHI-1003: three timing shards, so no one of them is the long pole."""
     matrix = _workflow()["jobs"]["test"]["strategy"]["matrix"]["include"]
-    assert sorted(e["shard"] for e in matrix if e["args"].startswith("-m timing ")) == ["timing-1", "timing-2",
-                                                                                         "timing-3"]
+    assert sorted(e["shard"] for e in matrix if e["args"].startswith('-m "timing and not slow" ')) == [
+        "timing-1", "timing-2", "timing-3"]
     assert all(e["args"].endswith(f"--shard {e['shard'][-1]}/3") for e in matrix if e["shard"].startswith("timing"))
 
 
@@ -307,18 +308,19 @@ def test_the_split_of_the_real_durations_is_balanced():
 
 def _rest_shards() -> int:
     matrix = _workflow()["jobs"]["test"]["strategy"]["matrix"]["include"]
-    return len([e for e in matrix if e["args"].startswith('-m "not timing" ')])
+    return len([e for e in matrix if e["args"].startswith('-m "not timing and not slow" ')])
 
 
 def test_the_rest_runs_in_three_shards():
     """CHI-1157: two rest shards ran past their 25 min cap once the C04 rounds joined the v1 stage test."""
     matrix = _workflow()["jobs"]["test"]["strategy"]["matrix"]["include"]
-    rest = [e for e in matrix if e["args"].startswith('-m "not timing" ')]
+    rest = [e for e in matrix if e["args"].startswith('-m "not timing and not slow" ')]
     assert [e["shard"] for e in rest] == ["rest-1", "rest-2", "rest-3"]
     # worksteal (CHI-1157 follow-up): a worker that runs out takes tests queued on a busy one. With the default
     # load mode each worker got a fixed block up front, so the C04 round tests ran one after another on one worker
     # and rest-1 reached its 25 min cap at 97% on main (66d3cd8).
-    assert all(e["args"] == f'-m "not timing" --shard {e["shard"][-1]}/3 -n auto --dist worksteal' for e in rest)
+    assert all(e["args"] == f'-m "not timing and not slow" --shard {e["shard"][-1]}/3 -n auto --dist worksteal'
+               for e in rest)
 
 
 def test_the_real_rest_split_is_balanced_by_module():
@@ -330,16 +332,16 @@ def test_the_real_rest_split_is_balanced_by_module():
     got: dict[int, set[str]] = {}
     for k in range(1, n + 1):
         r = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "-m",
-                            "not timing", "--shard", f"{k}/{n}"], cwd=TESTS.parent, capture_output=True, text=True,
-                           timeout=300)
+                            "not timing and not slow", "--shard", f"{k}/{n}"], cwd=TESTS.parent, capture_output=True,
+                           text=True, timeout=300)
         assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
         got[k] = {ln.split("::", 1)[0] for ln in r.stdout.splitlines() if "::" in ln}
     every = set().union(*got.values())
     assert sum(len(v) for v in got.values()) == len(every), "a module was split across shards"
-    assert set(d) <= every
+    assert set(d) - {m for m in ci_shards.SLOW if "::" not in m} <= every  # a module all slow runs nightly
     load = [sum(d.get(m, ci_shards.REST_DEFAULT_S) for m in got[k]) for k in range(1, n + 1)]
     assert max(load) <= 1.1 * min(load), load
-    longest = sorted(d, key=lambda m: -d[m])[:n]
+    longest = sorted(set(d) & every, key=lambda m: -d[m])[:n]
     assert len({k for k in got for m in longest if m in got[k]}) == n, "two of the longest modules share a shard"
 
 
@@ -417,3 +419,83 @@ def test_durations_come_from_junit_by_node_id(tmp_path):
     assert ci_shards.durations_from_junit([j]) == {
         "tests/station/test_agent_perf.py::test_the_sync_worker_adds_no_loop_lateness": 15.6,
         "tests/station/test_collect_perf.py::test_loop_jitter_at_50_hz_on_sim6_with_teleop_in_the_loop[sim_leader]": 6.0}
+
+
+# ---- slow tests run nightly, not per PR (C13) ----
+
+
+def test_a_selected_collect_line_counts_what_runs(tmp_path):
+    """``-m "not slow"`` makes pytest say ``N/M tests collected (K deselected)``: N is what the shards must run."""
+    write_results(tmp_path, collected="3200/3294 tests collected (94 deselected) in 16.53s", shards={"a": 3000,
+                                                                                                    "b": 200})
+    assert sc.check(tmp_path, 2).startswith("ok: shards ran 3200 tests")
+    with pytest.raises(sc.CountRefused, match="ran 3294 tests"):
+        write_results(tmp_path / "all", collected="3200/3294 tests collected (94 deselected)",
+                      shards={"a": 3094, "b": 200})
+        sc.check(tmp_path / "all", 2)
+
+
+@pytest.mark.parametrize("nodeid,fixtures,want", [
+    ("tests/e2e/test_v1.py::test_x", (), True),
+    ("tests/e2e/test_v1.py::test_x[a-1]", (), True),
+    ("tests/e2e/test_v10.py::test_x", (), False),
+    ("tests/station/test_collect_cli.py::test_live_collect_twenty_episodes_with_the_scripted_expert", (), True),
+    ("tests/station/test_collect_cli.py::test_live_collect_twenty_episodes_with_the_scripted_expert_too", (), False),
+    ("tests/e2e/test_v0.py::test_y", ("tmp_path", "demo"), True),
+    ("tests/e2e/test_v0.py::test_y", ("tmp_path",), False),
+    ("tests/e2e/test_v2.py::test_y", ("demo",), False),
+])
+def test_is_slow(nodeid, fixtures, want):
+    assert ci_shards.is_slow(nodeid, fixtures) is want
+
+
+def _collect(*args: str) -> list[str]:
+    r = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *args],
+                       cwd=TESTS.parent, capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+    return [ln.strip() for ln in r.stdout.splitlines() if "::" in ln]
+
+
+def test_every_slow_entry_names_tests_and_slow_and_the_rest_split_the_suite():
+    """Collected for real: every entry of SLOW and SLOW_FIXTURES marks at least one test, and the PR suite (not slow)
+    and the nightly one (slow) together are the whole suite, each test in exactly one."""
+    slow = _collect("-m", "slow")
+    rest = _collect("-m", "not slow")
+    every = _collect()
+    assert not set(slow) & set(rest) and sorted(slow + rest) == sorted(every)
+    for entry in ci_shards.SLOW:
+        assert any(t == entry or t.startswith((entry + "::", entry + "[")) for t in slow), entry
+    for module in ci_shards.SLOW_FIXTURES:
+        assert any(t.startswith(module + "::") for t in slow), module
+        assert any(t.startswith(module + "::") for t in rest), f"{module}: its quick tests should stay per PR"
+
+
+def test_the_pr_suite_counts_and_runs_only_tests_not_slow():
+    jobs = _workflow()["jobs"]
+    count = next(s["run"] for s in jobs["lint"]["steps"] if s.get("name") == "Count every collected test")
+    assert count == 'uv run pytest --collect-only -q -m "not slow" | tail -n 1 | tee collected.txt'
+    assert all(e["args"].startswith(('-m "timing and not slow" ', '-m "not timing and not slow" '))
+               for e in jobs["test"]["strategy"]["matrix"]["include"])
+
+
+def test_the_nightly_workflow_runs_every_slow_test_and_checks_the_count():
+    import yaml
+
+    wf = yaml.safe_load((TESTS.parent / ".github" / "workflows" / "nightly.yml").read_text(encoding="utf-8"))
+    on = wf[True]  # YAML reads the key `on` as true
+    assert on["schedule"] and "workflow_dispatch" in on
+    paths = on["pull_request"]["paths"]
+    for guarded in ("src/rplat/station/**", "src/rplat/safety/**", "src/rplat/stop_signals.py", "tests/ci_shards.py",
+                    ".github/workflows/nightly.yml"):
+        assert guarded in paths, guarded
+    matrix = wf["jobs"]["slow"]["strategy"]["matrix"]["include"]
+    assert [(e["shard"], e["args"]) for e in matrix] == [
+        ("timing-1", '-m "timing and slow" --shard 1/2'), ("timing-2", '-m "timing and slow" --shard 2/2'),
+        ("rest-1", '-m "not timing and slow" --shard 1/2 -n auto --dist worksteal'),
+        ("rest-2", '-m "not timing and slow" --shard 2/2 -n auto --dist worksteal')]
+    gate = wf["jobs"]["slow-all"]
+    assert gate["needs"] == ["slow"] and gate["if"] == "${{ always() }}"
+    run = gate["steps"][-1]["run"]
+    assert 'test "${{ needs.slow.result }}" = success' in run
+    assert 'uv run pytest --collect-only -q -m slow | tail -n 1' in run
+    assert run.rstrip().endswith(f"python3 tests/rules/shard_count.py results {len(matrix)}")

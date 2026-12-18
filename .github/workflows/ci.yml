@@ -14,21 +14,27 @@ concurrency:
 permissions:
   contents: read
 
-# Lint runs once. Tests run as a matrix of shards (see tests/ci_shards.py):
-# - timing-1 to timing-3: every test marked `timing` (tests/station plus any module that reads a clock for
-#   a figure), split by test and by how long each takes, run serially, so no other test shares their runner's CPU.
+# Lint runs once. Tests run as a matrix of shards (see tests/ci_shards.py). Tests marked `slow` (the list `SLOW` in
+# tests/ci_shards.py: the stage tests, the C04 rounds and a few exhaustive stop and Ctrl-C sweeps) are not run here,
+# so a PR's suite stays under the plan's 10 min (C13); .github/workflows/nightly.yml runs them every night, and on a
+# PR that touches the code they guard.
+# - timing-1 to timing-3: every test marked `timing` and not `slow` (tests/station plus any module that reads a
+#   clock for a figure), split by test and by how long each takes, run serially, so no other test shares their
+#   runner's CPU.
 #   Each first prints the runner's CPU and a calibration (tests/timing_calibration.py) that every loop lateness
 #   test reports against, and last the loop lateness lines it logged.
-# - rest-1 to rest-3: everything else, split by module and by how long each takes (tests/rest_durations.json, CHI-1157),
-#   run with pytest-xdist (--dist worksteal: an idle worker takes tests queued on a busy one).
+# - rest-1 to rest-3: everything else not `slow`, split by module and by how long each takes
+#   (tests/rest_durations.json, CHI-1157), run with pytest-xdist (--dist worksteal: an idle worker takes tests
+#   queued on a busy one).
 # Every test has a 1200 s cap (pytest-timeout, pyproject.toml), well above the slowest (the v1 stage test, about
-# 15 min on CI): a hung test is named in the log and its worker ends, instead of the shard running into its job cap.
+# 15 min on CI, nightly): a hung test is named in the log and its worker ends, instead of the shard running into its
+# job cap.
 # timing-retry runs only when a shard failed: two attempts at once, each on a fresh runner, rerun once the loop and
 # stop budget tests a timing shard failed (tests/fresh_retry.py says exactly what it may rescue; anything else
 # stays failed).
 # `ci` is the one check to require: it fails unless lint passed, every shard passed (or failed only those tests
 # and the retry rescued them: one attempt passed, none failed on a runner that did not calibrate slow), and the
-# shards together ran exactly the tests that `pytest --collect-only` finds.
+# shards together ran exactly the tests that `pytest --collect-only -m "not slow"` finds.
 
 jobs:
   lint:
@@ -53,7 +59,7 @@ jobs:
           ${{ github.event.pull_request.head.sha }}
       - name: Count every collected test
         if: ${{ !cancelled() }}
-        run: uv run pytest --collect-only -q | tail -n 1 | tee collected.txt
+        run: uv run pytest --collect-only -q -m "not slow" | tail -n 1 | tee collected.txt
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
@@ -70,22 +76,22 @@ jobs:
       matrix:
         include:
           - shard: timing-1
-            args: -m timing --shard 1/3
+            args: -m "timing and not slow" --shard 1/3
             timeout: 25
           - shard: timing-2
-            args: -m timing --shard 2/3
+            args: -m "timing and not slow" --shard 2/3
             timeout: 25
           - shard: timing-3
-            args: -m timing --shard 3/3
+            args: -m "timing and not slow" --shard 3/3
             timeout: 25
           - shard: rest-1
-            args: -m "not timing" --shard 1/3 -n auto --dist worksteal
+            args: -m "not timing and not slow" --shard 1/3 -n auto --dist worksteal
             timeout: 25
           - shard: rest-2
-            args: -m "not timing" --shard 2/3 -n auto --dist worksteal
+            args: -m "not timing and not slow" --shard 2/3 -n auto --dist worksteal
             timeout: 25
           - shard: rest-3
-            args: -m "not timing" --shard 3/3 -n auto --dist worksteal
+            args: -m "not timing and not slow" --shard 3/3 -n auto --dist worksteal
             timeout: 25
     steps:
       - uses: actions/checkout@v4

@@ -1,0 +1,100 @@
+name: Nightly
+
+# The tests marked `slow` (the list `SLOW` in tests/ci_shards.py: the v0 and v1 stage tests, the C04 rounds and the
+# exhaustive stop and Ctrl-C sweeps of the station), which the per-PR suite (ci.yml) leaves out so it stays under the
+# plan's 10 min (C13). They run every night on main, by hand (workflow_dispatch), and on any pull request that touches
+# the code they guard or this split, so a change to the station, System 0, rescue, improvement rounds or the demo is
+# never merged on the fast suite alone. Each group is split in two by tests/ci_shards.py, as ci.yml splits its own.
+# Locally: `uv run pytest -m slow` runs them alone; a plain `uv run pytest` runs everything.
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/rplat/station/**"
+      - "src/rplat/safety/**"
+      - "src/rplat/stop_signals.py"
+      - "src/rplat/data/session.py"
+      - "src/rplat/rescue/**"
+      - "src/rplat/improve/**"
+      - "src/rplat/adapters/trainer/**"
+      - "src/rplat/cli/demo.py"
+      - "src/rplat/cli/collect.py"
+      - "tests/e2e/**"
+      - "tests/ci_shards.py"
+      - ".github/workflows/nightly.yml"
+
+concurrency:
+  group: nightly-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  slow:
+    name: slow (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: timing-1
+            args: -m "timing and slow" --shard 1/2
+          - shard: timing-2
+            args: -m "timing and slow" --shard 2/2
+          - shard: rest-1
+            args: -m "not timing and slow" --shard 1/2 -n auto --dist worksteal
+          - shard: rest-2
+            args: -m "not timing and slow" --shard 2/2 -n auto --dist worksteal
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version-file: .python-version
+      - run: uv sync --frozen
+      - name: Runner calibration
+        if: startsWith(matrix.shard, 'timing-')
+        run: |
+          lscpu | grep -E '^(Model name|Vendor ID|CPU\(s\)|Thread\(s\) per core|CPU max MHz|Hypervisor vendor)' || true
+          uv run python tests/timing_calibration.py --out "$PWD/calibration-${{ matrix.shard }}.json"
+          echo "RPLAT_TIMING_CALIBRATION=$PWD/calibration-${{ matrix.shard }}.json" >> "$GITHUB_ENV"
+      - name: Slow tests
+        run: uv run pytest ${{ matrix.args }} -rs --durations=20 --junitxml=slow-${{ matrix.shard }}.xml
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          overwrite: true
+          name: slow-${{ matrix.shard }}
+          path: slow-${{ matrix.shard }}.xml
+
+  # One result to read: fails unless every slow shard passed, and they together ran every slow test, no more and no
+  # fewer (the same count check ci.yml uses, on `pytest --collect-only -m slow`).
+  slow-all:
+    name: slow
+    if: ${{ always() }}
+    needs: [slow]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version-file: .python-version
+      - run: uv sync --frozen
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: slow-*
+          path: results
+      - name: Every slow shard passed and together they ran every slow test
+        run: |
+          test "${{ needs.slow.result }}" = success
+          mkdir -p results/collected
+          uv run pytest --collect-only -q -m slow | tail -n 1 | tee results/collected/collected.txt
+          for f in results/slow-*/slow-*.xml; do d="results/junit-$(basename "$f" .xml)"; mkdir -p "$d"; cp "$f" "$d/junit-$(basename "$f")"; done
+          python3 tests/rules/shard_count.py results 4

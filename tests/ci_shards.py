@@ -20,6 +20,10 @@ The rest is split by module the same way (CHI-1157): ``rest_durations.json`` hol
 the shard with the least so far. A hash of the path put the v1 stage test (15 min on CI) and the C04 rounds in one
 shard and ran it past its 25 min cap. Refresh the file with
 ``python tests/ci_shards.py rest-durations junit-rest-*.xml``.
+
+Tests that take a minute or more (``SLOW``, ``SLOW_FIXTURES``) are marked ``slow`` (C13): every PR runs
+``-m "not slow"`` and stays under the plan's 10 min, and .github/workflows/nightly.yml runs ``-m slow``. With
+``--shard`` the slow tests and the rest are packed apart, so each selection is balanced on its own.
 """
 
 from __future__ import annotations
@@ -41,6 +45,26 @@ REST_DURATIONS = TESTS / "rest_durations.json"
 REST_DEFAULT_S = 2.0  # a module not in the file: most take a second or two in all
 REST_LISTED_S = 10.0  # the file lists the modules at or over this
 TIMING_DIRS = ("station",)
+#: Tests CI runs nightly (.github/workflows/nightly.yml), not on every pull request, so the PR suite stays under the
+#: plan's 10 min (C13). Each is a module id (every test in it) or a node id (every parametrization of that test),
+#: and each took a minute or more on CI. They are marked ``slow``: ``uv run pytest -m slow`` runs them alone, and a
+#: plain ``uv run pytest`` runs everything, slow tests included.
+SLOW = (
+    "tests/e2e/test_v1.py",  # the v1 stage test, about 16 min
+    "tests/station/test_collect_review_round4.py::"
+    "test_a_ctrl_c_at_every_line_of_the_guarded_write_path_never_indexes_a_file_missing_data",  # 400 s
+    "tests/station/test_collect_review_round5.py::"
+    "test_a_stop_signal_at_every_line_of_the_armed_loop_latches_at_once_and_loses_no_applied_tick",  # 2 x 240 s
+    "tests/station/test_collect_cli.py::test_live_collect_twenty_episodes_with_the_scripted_expert",  # 100 s
+    "tests/web/test_rescue_live.py::"
+    "test_a_person_at_the_console_rescues_a_stuck_sim_station_and_the_episode_resumes",  # 75 s
+)
+#: Also slow: every test of the module that uses its expensive module fixture (directly or through another fixture),
+#: so the module's quick unit tests stay in the PR suite.
+SLOW_FIXTURES = {
+    "tests/e2e/test_v0.py": "demo",  # one `rplat demo` run, about 5 min, under the v0 stage test (11 min in all)
+    "tests/improve/test_c04_round.py": "started",  # a promoted sim6 start under a round of each upper rung (21 min)
+}
 TIMING_WORDS = re.compile(r"perf|jitter|latency|p9[59]|monotonic|sleep\(")
 
 
@@ -121,34 +145,59 @@ def pytest_addoption(parser):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "timing: asserts on wall time; CI runs these alone, never in parallel")
+    config.addinivalue_line("markers", "slow: listed in tests/ci_shards.py SLOW; CI runs these nightly, not per PR")
     value = config.getoption("--shard")
     config._rplat_shard = None if value is None else parse_shard(value)
 
 
-@pytest.hookimpl(tryfirst=True)  # mark first, so -m timing sees the marker
+def is_slow(nodeid: str, fixtures: tuple[str, ...] = ()) -> bool:
+    """Whether a test (its node id ``tests/...::name[params]`` and the fixtures it uses) is one ``SLOW`` or
+    ``SLOW_FIXTURES`` names."""
+    if any(nodeid == s or nodeid.startswith((s + "::", s + "[")) for s in SLOW):
+        return True
+    fixture = SLOW_FIXTURES.get(nodeid.split("::", 1)[0])
+    return fixture is not None and fixture in fixtures
+
+
+@pytest.hookimpl(tryfirst=True)  # mark first, so -m timing and -m slow see the markers
 def pytest_collection_modifyitems(config, items):
     cache: dict[Path, bool] = {}
+    slow: set[str] = set()
     for item in items:
         path = Path(item.fspath)
         if path not in cache:
             cache[path] = is_timing_module(path)
         if cache[path]:
             item.add_marker(pytest.mark.timing)
+        nid = f"{module_id(path)}::{item.nodeid.split('::', 1)[1]}" if "::" in item.nodeid else module_id(path)
+        if is_slow(nid, tuple(getattr(item, "fixturenames", ()))):
+            item.add_marker(pytest.mark.slow)
+            slow.add(item.nodeid)
     shard = config._rplat_shard
     if shard is None:
         return
     k, n = shard
-    timing = [i for i in items if cache[Path(i.fspath)]]
-    # the loop and stop budget tests all in one shard: one runner's speed decides them, not the slowest of three
-    budget = {i.nodeid for i in timing if any(i.get_closest_marker(m) is not None for m in perf_retry.MARKS)}
-    packed = pack([i.nodeid for i in timing], n, load_durations(), budget)
-    # the rest by module: a module's tests stay together (its module fixtures run once per shard)
-    rest = {p: module_id(p) for p, is_timing in cache.items() if not is_timing}
-    by_module = pack(list(rest.values()), n, load_durations(REST_DURATIONS, modules=True), default=REST_DEFAULT_S)
+    # slow and the rest are split apart, so each of `-m "not slow"` (every PR) and `-m slow` (nightly) is balanced
+    packed: dict[str, int] = {}
+    by_module: dict[str, int] = {}
+    rest: dict[tuple[Path, bool], str] = {}
+    for group in (False, True):
+        timing = [i for i in items if cache[Path(i.fspath)] and (i.nodeid in slow) == group]
+        # the loop and stop budget tests all in one shard: one runner's speed decides them, not the slowest of three
+        budget = {i.nodeid for i in timing if any(i.get_closest_marker(m) is not None for m in perf_retry.MARKS)}
+        packed.update(pack([i.nodeid for i in timing], n, load_durations(), budget))
+        # the rest by module: a module's tests stay together (its module fixtures run once per shard)
+        mods = {(Path(i.fspath), group): module_id(Path(i.fspath)) for i in items
+                if not cache[Path(i.fspath)] and (i.nodeid in slow) == group}
+        rest.update(mods)
+        packed_mods = pack(list(mods.values()), n, load_durations(REST_DURATIONS, modules=True),
+                           default=REST_DEFAULT_S)
+        by_module.update({f"{group}:{m}": v for m, v in packed_mods.items()})
     keep, drop = [], []
     for item in items:
         path = Path(item.fspath)
-        mine = packed[item.nodeid] if cache[path] else by_module[rest[path]]
+        group = item.nodeid in slow
+        mine = packed[item.nodeid] if cache[path] else by_module[f"{group}:{rest[(path, group)]}"]
         (keep if mine == k else drop).append(item)
     if drop:
         config.hook.pytest_deselected(items=drop)
