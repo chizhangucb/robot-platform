@@ -55,10 +55,12 @@ gets a new number and arms as before.
   stop signal comes, so a device that never answers never keeps a Ctrl-C from ending the run (CHI-1162). Only the
   effect lands there: the follow-ups still wait for the held blocks to unwind, so a listener never runs inside the
   code it interrupted. The stop thread wakes the main thread for it (``_cut_short``). The effect counts as delivered
-  only once its exception is seen leaving the device call: one Python drops (raised inside a finalizer, a weakref
-  or gc callback) or that code catches is raised again at the next cut check, or at once as the call returns, and
-  never twice. A stop signal whose effect a cut raised is that signal's effect until the held blocks are done: the
-  same signal again, or the stop thread's wake, runs it no second time.
+  only once its exception is seen leaving the outermost open device call: one Python drops (raised inside a
+  finalizer, a weakref or gc callback, or a device call inside one) is raised again at the next cut check, or as
+  that call returns, and never twice to the caller. One the device code is handling (an ``except`` that caught
+  it, a ``finally`` it runs) is left alone for ``CLEANUP_S``, then raised again. A further stop signal raises it at
+  once: the second Ctrl-C always gets out. A stop signal whose effect a cut raised is that signal's effect until
+  the held blocks are done: the same signal again, or the stop thread's wake, runs it no second time.
 
 A signal that was ignored (``SIG_IGN``, as under ``nohup``) stays ignored, and one whose handler was not set from
 Python is left alone (it cannot be put back). Outside ``watching`` (a held block on its own) a signal whose previous
@@ -100,6 +102,11 @@ CUT_SHORT_S = 0.25
 #: while a cut is owed, the stop thread wakes the main thread again this often (it may have been somewhere a cut
 #: cannot land, such as a device call's own entry)
 CUT_RETRY_S = 0.05
+#: how long a cut's interrupt that the device code is handling (an ``except`` that caught it, or a ``finally`` or
+#: ``__exit__`` it runs on its way out) is left alone before it is raised again: a cleanup gets as long as the write
+#: itself did, and device code that caught it and carries on (a retry) is cut again then. A further stop signal
+#: raises it at once
+CLEANUP_S = 0.25
 #: the byte the main thread writes to the stop thread's pipe to say a held signal's clock started (no signal has it)
 _POKE = 255
 
@@ -218,9 +225,13 @@ class _State:
         #: another stop signal came while one was held: a device call is cut short at once
         self.urgent = False
         #: the effect a cut raised inside a device call (``_cut``) not yet seen leaving it: (the exception, its
-        #: signal, that call's token). Owed until that call's exit sees it pass: raised again at the next cut check
-        #: if it was dropped (a finalizer, a weakref or gc callback, code that caught it), or as the call returns
+        #: signal, the outermost open device call's token). Owed until that call's exit sees it pass (an inner
+        #: call's exit does not count: code around it may still drop or catch it): raised again at the next cut
+        #: check if it was dropped (a finalizer, a weakref or gc callback) or caught, or as that call returns
         self.out: tuple[BaseException, int, object] | None = None
+        #: when the owed effect was last raised (``time.monotonic_ns``): handled by the device code (``_propagating``)
+        #: it is left alone for ``CLEANUP_S`` from then. 0: a further stop signal came, raise it at the next chance
+        self.out_ns = 0
         #: the signals whose effect a cut raised while the held blocks open now were open: the same signal again
         #: (or the stop thread's wake for it) lists nothing until they are done, so its effect never runs twice
         self.cut: list[int] = []
@@ -477,7 +488,9 @@ def _handler(signum: int, frame: Any) -> None:
         # a held block, or this module's own bookkeeping: the effect runs once it is done, or cuts a device call
         # short (``device_call``) once it waited CUT_SHORT_S or another stop signal came
         if again and not asked:
-            _st.urgent = True
+            # another stop signal: cut at once, and an owed effect is raised again at the next chance, however the
+            # device code is handling it (the second Ctrl-C always gets out, as without a scope)
+            _st.urgent, _st.out_ns = True, 0
         _poke()
         if _may_cut(frame):
             _cut()
@@ -501,13 +514,16 @@ def _cut() -> None:
     the held blocks unwind (``held.__exit__``), so a listener never runs inside the code the interrupt cut short,
     where it could wait on a lock that code holds (CHI-1162).
 
-    The effect is delivered only once its exception is seen leaving the device call (``device_call.__exit__``);
-    until then it is owed (``out``). Raised where Python drops it (a ``__del__``, a weakref or gc callback: "Exception
-    ignored") or caught by the code it cut, it is raised again here, at the next cut check, the same exception, so
-    the caller gets it once. Still on its way out (the exception being handled now, or one it led to), it is left
-    alone: a cleanup it runs is not cut again."""
+    The effect is delivered only once its exception is seen leaving the outermost open device call
+    (``device_call.__exit__``); until then it is owed (``out``). Raised where Python drops it (a ``__del__``, a
+    weakref or gc callback: "Exception ignored", a device call inside one included), it is raised again here, at the
+    next cut check, the same exception, so the caller gets it once. Handled by the device code (an ``except`` that
+    caught it, or a ``finally`` or ``__exit__`` it runs on its way out), it is left alone for ``CLEANUP_S``, so a
+    cleanup is not cut part way, then raised again: Python cannot tell a cleanup that will pass it on from code that
+    caught it and carries on, and neither may keep the run going. A further stop signal raises it at once."""
     o = _st.out
-    if o is not None and not _propagating(o[0]):
+    if o is not None and _due(o[0]):
+        _st.out_ns = time.monotonic_ns()
         raise o[0]
     if not _st.came:
         return
@@ -519,15 +535,22 @@ def _cut() -> None:
     _st.cut.extend(ran)  # each ran once: the same signal again lists nothing while the held blocks are open
     if first is None:
         return
-    tok = next((t for t in reversed(_st.blocks.copy()) if type(t) is _IO), None)
-    if tok is not None:  # owed until seen leaving the call (one store)
+    tok = next((t for t in _st.blocks.copy() if type(t) is _IO), None)  # the outermost device call
+    if tok is not None:  # owed until seen leaving that call (stamped, then one store)
+        _st.out_ns = time.monotonic_ns()
         _st.out = (first[0], first[1], tok)
     raise first[0]
 
 
+def _due(e: BaseException) -> bool:
+    """Whether the owed effect ``e`` is raised again now: it is not being handled on this thread (dropped, or caught
+    and done with), or it has been for ``CLEANUP_S`` since it was last raised, or a further stop signal came."""
+    return not _propagating(e) or time.monotonic_ns() - _st.out_ns >= CLEANUP_S * 1e9
+
+
 def _propagating(e: BaseException) -> bool:
-    """Whether ``e`` is on its way out on this thread: the exception being handled now (an ``except``, a ``finally``
-    or an ``__exit__`` it runs), or one that exception was raised from or during."""
+    """Whether ``e`` is being handled on this thread: the exception being handled now (an ``except`` that caught it,
+    a ``finally`` or an ``__exit__`` it runs), or one that exception was raised from or during."""
     todo, seen = [sys.exception()], set()
     while todo:
         x = todo.pop()
@@ -800,6 +823,8 @@ class device_call:
                 with contextlib.suppress(ValueError):
                     _st.blocks.remove(tok)
             o = _st.out
+            # only the outermost device call delivers it: past an inner one, code around it (a finalizer Python
+            # drops it in, device code that catches it) may still keep it from the caller, so it stays owed
             if o is not None and o[2] is tok:  # a cut's effect raised inside this call: delivered now, once
                 _st.out = None
                 if o[0] is _st.term_exc:

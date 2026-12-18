@@ -838,10 +838,11 @@ class CleansUpAfterTheCut(FakeArm):
 
 
 def test_a_cut_on_its_way_out_is_never_raised_again_into_the_cleanup_it_runs(tmp_path, monkeypatch):
-    """While the cut's interrupt unwinds the write (a ``finally`` that takes longer than the stop thread's retry),
-    it is owed but on its way out: the stop thread's wakes leave it alone, so the cleanup runs to its end and the
-    interrupt leaves once."""
+    """While the cut's interrupt unwinds the write (a ``finally`` that takes longer than the stop thread's retry,
+    within ``CLEANUP_S``), it is owed but on its way out: the stop thread's wakes leave it alone, so the cleanup runs
+    to its end and the interrupt leaves once."""
     monkeypatch.setattr(stop_signals, "CUT_SHORT_S", 0.05, raising=False)
+    monkeypatch.setattr(stop_signals, "CLEANUP_S", 2.0, raising=False)
     runs = _Runs()
     old = signal.signal(signal.SIGINT, runs)
     try:
@@ -858,3 +859,194 @@ def test_a_cut_on_its_way_out_is_never_raised_again_into_the_cleanup_it_runs(tmp
     assert isinstance(got, KeyboardInterrupt) and arm.cleaned and not arm.capped
     assert runs.n == 1 and stop_signals._st.out is None
     w.close()
+
+
+# Round 3 (Codex high, the live lane): an owed cut stays owed until it leaves the outermost device call, device code
+# that catches it and carries on is cut again, and every further stop signal raises it at once. Each test failed on
+# 01f5b8a: the write ran on to its ``CAP_S`` (in the field: for good, unsealed, and further Ctrl-Cs did nothing).
+
+
+def _spin(cap_s: float) -> bool:
+    """Poll a bus that never answers until ``cap_s`` (a bound on the test only). True if it ran to that bound."""
+    end = time.monotonic() + cap_s
+    while time.monotonic() < end:
+        time.sleep(0.001)
+    return True
+
+
+class NestsTheCut(FakeArm):
+    """The ``K``th write opens a device call inside its own, where the cut lands: from a finalizer the write runs
+    (``fin``: Python drops what leaves it), or itself, catching what leaves the inner call and then polling on
+    (``catch_spin``) or returning (``catch_ret``). ``capped``: nothing cut the write after that."""
+
+    FAKE = True
+    CAP_S = 3.0
+
+    def __init__(self, how: str) -> None:
+        super().__init__()
+        self.how = how
+        self.writes = 0
+        self.entered = threading.Event()
+        self.caught: list[str] = []
+        self.capped = False
+
+    def act(self, action: object) -> None:
+        self.writes += 1
+        if self.writes == K:
+            self.entered.set()
+            if self.how == "fin":
+                class Finalized:
+                    def __del__(self) -> None:
+                        with stop_signals.device_call():
+                            _spin(NestsTheCut.CAP_S)
+
+                Finalized()  # freed at once: its ``__del__`` runs here, its device call inside this write's
+                self.capped = _spin(self.CAP_S)
+            else:
+                try:
+                    with stop_signals.device_call():
+                        _spin(self.CAP_S)
+                except KeyboardInterrupt as e:
+                    self.caught.append(type(e).__name__)
+                if self.how == "catch_ret":
+                    return  # swallowed: the write "returns"
+                self.capped = _spin(self.CAP_S)
+        t = self._target(action)
+        self.sent.append(t.copy())
+        self.q = t.copy()
+
+
+@pytest.mark.parametrize("how", ["fin", "catch_spin", "catch_ret"])
+def test_a_cut_that_leaves_an_inner_device_call_stays_owed_until_it_leaves_the_outermost(tmp_path, monkeypatch, how):
+    """The cut lands in a device call opened inside the write's: by a finalizer (Python drops the interrupt as it
+    leaves the finalizer), or by the write's own code, which catches it and polls on or returns. The interrupt left
+    the inner call but not the write's, so it is still owed: raised again at the next cut check, or as the write
+    returns, and the run ends sealed, the effect run once. On 01f5b8a the inner call's exit took it as delivered."""
+    monkeypatch.setattr(stop_signals, "CUT_SHORT_S", 0.05, raising=False)
+    dropped: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda u: dropped.append(type(u.exc_value).__name__))
+    runs = _Runs()
+    old = signal.signal(signal.SIGINT, runs)
+    try:
+        arm = NestsTheCut(how)
+        s0, w, path = _dropped_rig(tmp_path, arm)
+
+        def send():
+            assert arm.entered.wait(WAIT_S)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        got = _run_stuck(s0, arm, send)
+    finally:
+        signal.signal(signal.SIGINT, old)
+    if how == "fin":
+        assert dropped == ["KeyboardInterrupt"], "the cut left the finalizer, where Python drops it"
+    else:
+        assert arm.caught == ["KeyboardInterrupt"] and dropped == []
+    _check_stuck_stop(s0, arm, w, path, got, KeyboardInterrupt)
+    assert runs.n == 1, "the signal's effect ran once: the same interrupt was raised again"
+    assert stop_signals._st.out is None and stop_signals._st.came == []
+
+
+class HandlesTheCut(FakeArm):
+    """The ``K``th write's bus wait is cut, and the device code handles the interrupt without letting it go: it
+    catches it and retries its wait inside the ``except`` (``retry``: once, ``retry2``: catching the retry's too),
+    or runs a ``finally`` cleanup that never ends (``cleanup``). ``caught``: each interrupt it caught, as it did."""
+
+    FAKE = True
+    CAP_S = 3.0
+
+    def __init__(self, how: str) -> None:
+        super().__init__()
+        self.how = how
+        self.writes = 0
+        self.entered = threading.Event()
+        self.caught: list[float] = []
+        self.capped = False
+
+    def _retry(self, times: int) -> None:
+        try:
+            _spin(self.CAP_S)
+        except KeyboardInterrupt:
+            self.caught.append(time.monotonic())
+            if times > 1:
+                self._retry(times - 1)
+            self.capped = _spin(self.CAP_S)  # the device retries its bus wait while handling the error
+
+    def act(self, action: object) -> None:
+        self.writes += 1
+        if self.writes == K:
+            self.entered.set()
+            if self.how == "cleanup":
+                try:
+                    _spin(self.CAP_S)
+                finally:
+                    self.caught.append(time.monotonic())
+                    self.capped = _spin(self.CAP_S)
+            else:
+                self._retry(2 if self.how == "retry2" else 1)
+        t = self._target(action)
+        self.sent.append(t.copy())
+        self.q = t.copy()
+
+
+@pytest.mark.parametrize("how", ["retry", "cleanup"])
+def test_a_cut_the_device_code_keeps_handling_is_raised_again_after_cleanup_s(tmp_path, monkeypatch, how):
+    """The cut lands in a write that catches it and retries inside its ``except``, or runs a ``finally`` that never
+    ends: the interrupt is being handled but never leaves. It is left alone for ``CLEANUP_S``, then raised again, and
+    the run ends sealed, the effect run once. On 01f5b8a it was taken as on its way out and never raised again: the
+    write ran on to ``CAP_S`` (one Ctrl-C hangs a scope-less run here too; this is better than that)."""
+    monkeypatch.setattr(stop_signals, "CUT_SHORT_S", 0.05, raising=False)
+    monkeypatch.setattr(stop_signals, "CLEANUP_S", 0.1, raising=False)
+    runs = _Runs()
+    old = signal.signal(signal.SIGINT, runs)
+    try:
+        arm = HandlesTheCut(how)
+        s0, w, path = _dropped_rig(tmp_path, arm)
+
+        def send():
+            assert arm.entered.wait(WAIT_S)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        got = _run_stuck(s0, arm, send)
+    finally:
+        signal.signal(signal.SIGINT, old)
+    assert len(arm.caught) == 1
+    _check_stuck_stop(s0, arm, w, path, got, KeyboardInterrupt)
+    assert runs.n == 1 and stop_signals._st.out is None and stop_signals._st.came == []
+
+
+@pytest.mark.parametrize("how, signals", [("retry", 2), ("retry2", 3), ("cleanup", 2)])
+def test_every_further_stop_signal_raises_an_owed_cut_at_once(tmp_path, monkeypatch, how, signals):
+    """However the device code handles the cut (catching it and retrying, again and again, or a cleanup that never
+    ends), every further stop signal raises it at once, as without a scope a second Ctrl-C raises: the last one
+    gets out. ``CLEANUP_S`` is out of reach here. The interrupt reaches the caller once and the effect runs once.
+    On 01f5b8a no further Ctrl-C got out: the write ran on to ``CAP_S``."""
+    monkeypatch.setattr(stop_signals, "CUT_SHORT_S", 0.05, raising=False)
+    monkeypatch.setattr(stop_signals, "CLEANUP_S", 3600.0, raising=False)
+    runs = _Runs()
+    old = signal.signal(signal.SIGINT, runs)
+    sent: list[float] = []
+    try:
+        arm = HandlesTheCut(how)
+        s0, w, path = _dropped_rig(tmp_path, arm)
+
+        def send():
+            assert arm.entered.wait(WAIT_S)
+            for k in range(signals):
+                if k:  # each further one once the device code has caught (or is cleaning up after) the last
+                    end = time.monotonic() + WAIT_S
+                    while len(arm.caught) < k and time.monotonic() < end:
+                        time.sleep(0.001)
+                    if len(arm.caught) < k:
+                        return
+                sent.append(time.monotonic())
+                os.kill(os.getpid(), signal.SIGINT)
+
+        got = _run_stuck(s0, arm, send)
+        landed = time.monotonic()
+    finally:
+        signal.signal(signal.SIGINT, old)
+    assert len(sent) == signals and len(arm.caught) == signals - 1, f"caught {len(arm.caught)} of {len(sent)}"
+    assert landed - sent[-1] < 1.0, "the last stop signal got out at once"
+    _check_stuck_stop(s0, arm, w, path, got, KeyboardInterrupt)
+    assert runs.n == 1 and stop_signals._st.out is None and stop_signals._st.came == []
