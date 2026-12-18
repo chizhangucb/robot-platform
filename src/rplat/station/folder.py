@@ -69,8 +69,9 @@ def _name_keyed(root: Path) -> list[str]:
 
 def _first_open(home: Path) -> datetime:
     """When this home was first opened by this code: the first open records it, beside ``work`` so a restore of
-    ``work`` keeps it. A record that cannot be read counts as the earliest time: no station owns a folder by name
-    alone, the side that never hands one workspace's device to another."""
+    ``work`` keeps it. A record that cannot be written refuses the open: a station made meanwhile would count as made
+    before the upgrade once one is. A record that cannot be read counts as the earliest time: no station owns a folder
+    by name alone, the side that never hands one workspace's device to another."""
     f = home / FIRST_OPEN
     if not f.exists():
         tmp = home / f"{FIRST_OPEN}.{os.getpid()}.{threading.get_ident()}"
@@ -84,14 +85,15 @@ def _first_open(home: Path) -> datetime:
                 os.link(tmp, f)  # whole, and only the first caller's
             except FileExistsError:
                 pass
-        except OSError:  # a home that cannot be written: nothing can appear in it later either
-            return now()
+        except OSError as e:
+            raise OSError(e.errno, f"cannot record this home's first open in {f}: {e.strerror or e}") from e
         finally:
             tmp.unlink(missing_ok=True)
     try:
-        return datetime.fromisoformat(f.read_text(encoding="utf-8"))
+        when = datetime.fromisoformat(f.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return datetime.min.replace(tzinfo=timezone.utc)
+        when = None
+    return when if when is not None and when.tzinfo is not None else datetime.min.replace(tzinfo=timezone.utc)
 
 
 def _kept_name(name: str) -> str:

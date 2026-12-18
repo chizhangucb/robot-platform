@@ -263,11 +263,12 @@ def test_a_long_nested_name_is_kept_under_a_folder_name_the_disk_takes(home):
     assert cal.CalibrationFile(mine, sta, ws).read("follower", "s") == {"g": 1}
 
 
-def test_a_first_open_record_that_cannot_be_read_gives_no_station_a_folder_by_name_alone(home):
+@pytest.mark.parametrize("record", ["", "2026-01-01T00:00:00"], ids=["empty", "no time zone"])
+def test_a_first_open_record_that_cannot_be_read_gives_no_station_a_folder_by_name_alone(home, record):
     from rplat.station.folder import FIRST_OPEN
 
     a = _ctx(new_id("ws"))
-    (home / FIRST_OPEN).write_text("")  # a write cut short, a bad edit
+    (home / FIRST_OPEN).write_text(record)  # a write cut short, a bad edit
     old = home / "work" / "stations" / "sim6"
     cal.SimCalibrationDevice(old / "device").write_calibration("follower", MARKER)
     cal.CalibrationFile(old / "calibration", a.station.id, a.workspace).write("follower", "s", {"g": 1})
@@ -284,3 +285,23 @@ def test_restoring_the_work_folder_keeps_the_first_open(home):
     shutil.rmtree(home / "work")  # a backup of work from before the upgrade comes back
     cal.SimCalibrationDevice(home / "work" / "stations" / "sim6" / "device").write_calibration("follower", MARKER)
     assert _ctx(since.workspace).device.read_calibration("follower") == cal.SIM6_NOMINAL
+
+
+def test_an_open_that_cannot_record_its_first_open_is_refused_and_records_nothing_late(home, monkeypatch):
+    import errno
+
+    from rplat.station import folder
+
+    link = folder.os.link
+
+    def broken(*a):
+        raise OSError(errno.EIO, "I/O error")
+
+    monkeypatch.setattr(folder.os, "link", broken)
+    with pytest.raises(OSError, match="first open"):
+        Platform(Config.load())
+    assert not (home / folder.FIRST_OPEN).exists()
+    monkeypatch.setattr(folder.os, "link", link)
+    a = _ctx(new_id("ws"))  # the first open that records it; made after
+    cal.SimCalibrationDevice(home / "work" / "stations" / "sim6" / "device").write_calibration("follower", MARKER)
+    assert _ctx(a.workspace).device.read_calibration("follower") == cal.SIM6_NOMINAL
