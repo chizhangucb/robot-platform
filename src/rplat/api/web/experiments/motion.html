@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Agent motion{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs"><a href="{{ prefix }}/workspaces/{{ ws.id }}/agent/motion">Agent motion</a> / artifact</div>
+  <h1>Agent motion <span class="mono small" title="{{ sha }}">{{ sha[:12] }}</span></h1>
+</div></div>
+{% if refused %}
+<div class="note bad">This motion is refused, so nothing of it is shown and it does not run: {{ refused }}</div>
+{% endif %}
+{% if r %}
+{% set doc = r.artifact %}{% set mo = doc.motion %}{% set rv = r.reviews %}
+<div class="card">
+  <dl class="kv">
+    <dt>sha256</dt><dd class="mono small wrap">{{ r.sha256 }} <span class="muted">({{ r.bytes }} bytes, verified)</span></dd>
+    <dt>Review</dt><dd>{% if rv.rejected %}<span class="pill bad">rejected</span>{% elif rv.ok %}<span class="pill good">approved</span>{% else %}<span class="pill warn">not reviewed</span>{% endif %}
+      <div class="small">approved by {% if rv.approved %}{{ rv.approved | join(", ") }}{% else %}nobody{% endif %}; rejected by {% if rv.rejected %}{{ rv.rejected | join(", ") }}{% else %}nobody{% endif %}</div>
+      {% for v in rv.void %}<div class="small">{{ v | flat }}</div>{% endfor %}</dd>
+    <dt>Station</dt><dd>{{ doc.station | user }} <span class="mono muted small">{{ doc.station_id }}</span></dd>
+    <dt>Bound to</dt><dd>snapshot <span class="mono small">{{ doc.binding.snapshot_id }}</span>, calibration <span class="mono small" title="{{ doc.binding.calibration_digest }}">{{ doc.binding.calibration_digest[:16] }}</span>
+      <div class="small muted">A run checks this binding against the station's calibration again before anything moves.</div></dd>
+    <dt>Author</dt><dd>agent key <span class="mono small">{{ doc.author.key_id | user }}</span> ({{ doc.author.level }})</dd>
+    <dt>Submitted</dt><dd>{{ doc.submitted_at_ns | when }}</dd>
+    <dt>Arm</dt><dd>{{ mo.arm | flat }}, speed {{ mo.speed | val }} rad/s</dd>
+    <dt>Dry run at submit</dt><dd>{% if r.dry_run and r.dry_run.ok is sameas true %}passed: {{ r.dry_run.rows }} steps, {{ r.dry_run.seconds }} s on an arm that tracks exactly{% else %}<span class="pill bad">not passed</span>{% endif %}</dd>
+    <dt>Note</dt><dd class="wrap">{% if mo.note is not none %}the agent's note, quoted: {{ mo.note | model }}{% else %}<span class="muted">none</span>{% endif %}</dd>
+  </dl>
+</div>
+<div class="card">
+  <h2>Waypoints</h2>
+  <div class="table"><table>
+    <thead><tr><th class="num">#</th>{% for j in mo.joints %}<th class="num">{{ j | flat }}</th>{% endfor %}</tr></thead>
+    <tbody>{% for w in mo.waypoints %}
+      <tr><td class="num">{{ loop.index0 }}</td>{% for x in w %}<td class="num">{{ x | num(4) }}</td>{% endfor %}</tr>
+    {% endfor %}</tbody>
+  </table></div>
+</div>
+{% endif %}
+{% endblock %}

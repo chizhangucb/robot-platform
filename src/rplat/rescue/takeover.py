@@ -16,8 +16,9 @@ state                     frames (phase)         control source     what happens
 ``cued``                  ``pause``              ``scripted_skill`` the match is cued to the person (a
                                                                     ``takeover_transition`` event and ``on_cue``);
                                                                     the follower and the leader hold. After
-                                                                    ``release_s`` (1 s) the leader is released
-                                                                    (torque off). A leader that drifts out of
+                                                                    ``release_s`` (1 s), on a reading that says
+                                                                    the person holds it (``engaged``), the leader
+                                                                    is released (torque off). A leader that drifts out of
                                                                     tolerance goes back to ``sync``, on the same
                                                                     clock. Bound: ``sync_s`` plus ``release_s``
                                                                     from the takeover start (sync and its cue are
@@ -49,7 +50,8 @@ of the last tick (which joint stayed how far off, which policy call never came b
 ``handback`` leave on the tick they run.
 
 Faults. Whatever a tick raises while a takeover is on (a timeout, a refused reading, System 0 refusing the leader, a
-policy error while it comes back, an interrupt) holds System 0 first, then records a ``takeover_transition`` to
+policy error while it comes back, an interrupt) holds System 0 first (after the leader's torque goes back on, if it was
+released: see below), then records a ``takeover_transition`` to
 ``timed_out``, ``stopped`` or ``faulted`` with the cause, then ``takeover_end``; the error is raised as itself and the
 loop ends the episode aborted. An episode that ends with a take still on records ``ended`` and ``takeover_end`` (held
 first when it ended on a fault the loop did not hold). Every ``takeover_start`` gets its ``takeover_end``: a take whose
@@ -72,8 +74,16 @@ System 0's step limit from the reading before it once the leader is released (``
 ``engaged`` once the person has the arm is a handback. Leader drive on needs System 0 to hold the same leader device
 with ``leader_sync``; a station with more than one arm is refused (takeover is per arm; one arm per station here).
 
-Leader torque goes off only at release. At a timeout, a fault or a cancel it stays on, holding the leader where it
-is: a real leader released with no hand on it falls.
+Leader torque (leader drive on). A real leader whose torque is off with no hand on it falls, so torque is off only
+while the person holds the leader. It goes off only at release, and only on a reading that says the person holds the
+leader (``engaged``): until one comes, ``cued`` holds the leader and waits, on the same bound. It comes back on before
+every way out of the person's hands: into ``handback`` (asked, or the person let go) and into ``wait_policy`` (a
+handback or a let-go in ``blend_in`` cancels), so the leader holds where the person left it. A fault after release
+(a timeout, a refused reading, any error but a stop or an interrupt) turns it on before System 0 holds: once held,
+System 0 takes no leader write, and nothing reads the leader after the take ends. At a timeout, a fault or a cancel
+before release it stays on. A stop, an interrupt, or an episode end, while the person holds it leaves it as it is:
+System 0 is latched or disarmed by then. Every ``takeover_transition`` names it (``leader_torque``: on, off, or
+unknown after a torque write that failed), as it is when the record is written.
 
 Wiring. ``TakeoverLoop`` is a ``ControlLoop`` that takes a ``Takeover``: it wraps the session writer so each control
 step carries the phase and control source of the tick that wrote it, and the chunk executor so each tick's row comes
@@ -224,6 +234,8 @@ class Takeover:
         #: the file whole while one is listed (``TakeoverLoop.mark_whole``)
         self.unended: set[int] = set()
         self._clear_take()
+        if settings.leader_drive:
+            self._torque = None  # not known until this machine writes it (a leader left on by a past run stays on)
 
     # ------------------------------------------------------------ wiring
 
@@ -285,7 +297,7 @@ class Takeover:
         self._blend: Blend | None = None
         self._last: _Reading | None = None
         self._last_tick_ns = 0
-        self._torque = False
+        self._torque: bool | None = False  # the leader's torque as last written; None: unknown (a write failed)
         self._reset_done = False
 
     def episode_reset(self) -> None:
@@ -309,8 +321,8 @@ class Takeover:
         """This tick's row. ``ex`` is the loop's own chunk executor, ``prev`` the last applied command.
 
         Whatever this tick raises while a takeover is on (a timeout, a refused reading, System 0 refusing a leader
-        write, a policy error while it comes back, an interrupt) holds System 0 first, then records why
-        (``_fault``), then is raised as itself."""
+        write, a policy error while it comes back, an interrupt) holds System 0, then records why (``_fault``), then
+        is raised as itself."""
         if not self._bound:
             raise LoadRefused("takeover is not bound to a control loop")
         t = max(int(t_sched_ns), int(now_ns))  # when the command goes out
@@ -417,10 +429,22 @@ class Takeover:
         self.unended.add(self._take)  # before its start is written: a failed write still leaves it listed
         self._emit("takeover_start", {"arm": self.arm}, t)
         self._go(SYNC, t, "takeover asked", leader_drive=self.settings.leader_drive)
-        if self.settings.leader_drive and not self._torque:
-            self._s0.leader_torque(True)
-            self._torque = True
-            self._after_io(t)
+        self._hold_leader(t)
+
+    def _hold_leader(self, t: int, *, check_bound: bool = True) -> None:
+        """Leader drive on and its torque not known on: torque on, through System 0 (the leader holds where it is).
+        Then the state's bound (``_after_io``), unless ``check_bound`` is False."""
+        if self.settings.leader_drive and self._torque is not True:
+            self._set_torque(True)
+            if check_bound:
+                self._after_io(t)
+
+    def _set_torque(self, on: bool) -> None:
+        """One leader torque write through System 0. Unknown (None) while it is out: a write that fails part way
+        (some servos written) leaves it unknown, and the record says so."""
+        self._torque = None
+        self._s0.leader_torque(on)
+        self._torque = on
 
     def _clear_take_keep_torque(self) -> None:
         torque = self._torque
@@ -466,9 +490,12 @@ class Takeover:
             return Pick(None, None, None)
         if (t - self._t_state) / 1e9 < self.settings.release_s:
             return Pick(None, None, None)
-        if self.settings.leader_drive and self._torque:
-            self._s0.leader_torque(False)
-            self._torque = False
+        if self.settings.leader_drive and not r.engaged:
+            # torque goes off only into a person's hand: hold and wait for one, on the same bound
+            self._miss = "the person never held the leader (no engaged reading), so it was never released"
+            return Pick(None, None, None)
+        if self.settings.leader_drive and self._torque is not False:
+            self._set_torque(False)
             self._after_io(t)  # released, but nothing blends to it past the bound
         self._blend = Blend(prev, t, self.settings.blend_s, self.cap, self._lo, self._hi)
         self._go(BLEND_IN, t, "released")
@@ -574,13 +601,23 @@ class Takeover:
         return ""
 
     def _go(self, to: str, t: int, why: str, **extra: Any) -> None:
+        """Enter ``to`` and record it. Into ``handback`` or ``wait_policy`` the person's hands are off the arm from
+        here, and nothing reads the leader: its torque comes back on first (``_hold_leader``), so it never hangs
+        free. Nothing it returns is taken, so a slow write is not held against the bound of the state it leaves. A
+        torque write that fails raises in that state (``pick`` holds, then records it)."""
+        if to in (HANDBACK, WAIT_POLICY):
+            self._hold_leader(t, check_bound=False)  # nothing it returns is taken: no bound check after it
         frm = self.state
         self.state, self._t_state = to, t
         self._limit, self._miss = self._bound_of(to, t), self._first_miss(to)
         if to == WAIT_POLICY:
             self._reset_done = False
-        self._log(to, t, frm=frm, why=why, **extra)
-        self._emit("takeover_transition", {"arm": self.arm, "from": frm, "to": to, "why": why, **extra}, t)
+        self._log(to, t, frm=frm, why=why, leader_torque=self._torque_word(), **extra)
+        self._emit("takeover_transition", {"arm": self.arm, "from": frm, "to": to, "why": why, **extra,
+                                           "leader_torque": self._torque_word()}, t)
+
+    def _torque_word(self) -> str:
+        return "unknown" if self._torque is None else "on" if self._torque else "off"
 
     def _log(self, what: str, t: int, **kw: Any) -> None:
         self.log.append({"to": what, "t_ns": t, **kw})
@@ -590,12 +627,13 @@ class Takeover:
         raise TakeoverTimeout(state, limit_s, detail)
 
     def _fault(self, e: BaseException, t: int) -> None:
-        """A tick raised while a takeover is on: hold System 0 first, then record a named transition with the
-        cause, then end the take. Leader torque stays as it was (a held leader stays held: a real one let go with no
-        hand on it falls). A record that cannot be written leaves the take listed in ``unended``, so the file is
-        never marked whole; the error raised is always ``e``."""
+        """A tick raised while a takeover is on: leader torque on if it may be off (``_hold_leader_at_fault``), then
+        hold System 0, then record a named transition with the cause, then end the take. A record that cannot be
+        written leaves the take listed in ``unended``, so the file is never marked whole; the error raised is always
+        ``e``."""
         frm = self.state
         cause = f"{type(e).__name__}: {e}".rstrip(": ")
+        self._hold_leader_at_fault(e, t)
         self._s0.hold(f"takeover fault in {frm}: {cause}")
         if isinstance(e, TakeoverTimeout):
             to, extra = "timed_out", {"limit_s": e.limit_s, "why": e.detail}
@@ -605,11 +643,25 @@ class Takeover:
             extra = {"why": cause, "error": type(e).__name__}
             self._log(to, t, frm=frm, why=cause)
         data = {"arm": self.arm, "from": e.state if isinstance(e, TakeoverTimeout) else frm, "to": to, **extra,
-                "leader_torque": "on" if self._torque else "off"}
+                "leader_torque": self._torque_word()}
         try:
             self._emit("takeover_transition", data, t)
             self._end_take(t)
         except Exception:  # noqa: BLE001 (the take stays in ``unended``: the file is never marked whole)
+            pass
+
+    def _hold_leader_at_fault(self, e: BaseException, t: int) -> None:
+        """Released (torque off or unknown) and the take ends on ``e``: nothing reads the leader from here, and the
+        person may let it go, so torque goes on before the hold, while System 0 still takes a leader write. Not for
+        a stop (``StopLatched``) or an interrupt: those hold at once, and a latched System 0 refuses the write anyway.
+        A torque write that fails here holds the station itself (System 0) and is recorded as unknown; ``e`` is
+        still what is raised."""
+        if (not self.settings.leader_drive or self._torque is True or not isinstance(e, Exception)
+                or isinstance(e, StopLatched) or self._s0.latched):
+            return
+        try:
+            self._hold_leader(t, check_bound=False)
+        except Exception:  # noqa: BLE001 (System 0 held on it; the record says unknown; ``e`` is what is raised)
             pass
 
     def episode_over(self, end_reason: str, t: int) -> None:
@@ -624,7 +676,7 @@ class Takeover:
             why = f"the episode ended ({end_reason}) during the takeover" + (f": {latch}" if latch else "")
             self._log("ended", t, frm=self.state, why=why)
             self._emit("takeover_transition", {"arm": self.arm, "from": self.state, "to": "ended", "why": why,
-                                               "leader_torque": "on" if self._torque else "off"}, t)
+                                               "leader_torque": self._torque_word()}, t)
             self._end_take(t)
         except Exception:  # noqa: BLE001 (the take stays in ``unended``: the file is never marked whole)
             pass

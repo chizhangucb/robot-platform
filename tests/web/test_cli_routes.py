@@ -29,6 +29,8 @@ EXCEPTIONS = {
     "sim view": "renders the simulated cell to a PNG file on this machine",
     "station check": "runs the checks at the station against its devices",
     "station restore": "writes calibration values to a device at the station (hardware)",
+    "motion run": "drives the station's arm through System 0 on the station's machine (hardware); its session is on "
+                  "the sessions page",
     "checkpoint gc": "lists or deletes unreferenced checkpoint files in this home's blob store",
     "jobs targets": "lists this machine's configured compute targets and whether each can run here",
     "jobs sweep": "asks each compute provider, with this machine's keys, what still bills",

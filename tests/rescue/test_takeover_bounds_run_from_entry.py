@@ -185,8 +185,8 @@ def test_a_cue_read_that_returns_past_the_cue_bound_never_releases(tmp_path):
 
 
 def test_a_torque_off_that_returns_past_the_cue_bound_never_blends(tmp_path):
-    """Leader drive on: the release's torque-off returns past the cue bound. The leader is off (the record says so),
-    but the follower never blends to it: held, named. A first run finds when the sim leader matches; the second sets
+    """Leader drive on: the release's torque-off returns past the cue bound. The follower never blends to it: held,
+    named, and the leader's torque back on before the hold (the record says so). A first run finds when the sim leader matches; the second sets
     sync_s 30 ms past that, so the release tick is 30 ms inside the bound and the torque-off takes 40 ms."""
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
@@ -209,7 +209,7 @@ def test_a_torque_off_that_returns_past_the_cue_bound_never_blends(tmp_path):
     s = r.machine.settings
     _, rd = held_and_named(r, "cued", s.sync_s + s.release_s)
     assert late
-    assert events(rd, "takeover_transition")[-1]["data"]["leader_torque"] == "off"
+    assert events(rd, "takeover_transition")[-1]["data"]["leader_torque"] == "on" and r.device.torque is True
 
 
 def test_a_correcting_read_that_returns_past_the_bound_is_not_driven(tmp_path):

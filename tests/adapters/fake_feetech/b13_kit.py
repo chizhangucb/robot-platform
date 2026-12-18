@@ -119,11 +119,11 @@ def ticks_of(pose):
 
 
 def run_takeover(tmp_path, *, operator=(1.0, 1.5), episode_s: float = 7.0, max_step: float = 0.05,
-                 hand_speed_rad_s: float = 0.4, on_cue=None):
+                 hand_speed_rad_s: float = 0.4, on_cue=None, script=None):
     """One episode on a real clock: the real-flagged SO-101 follower and leader adapters, each on its own fake bus,
     System 0 holding both (so a start token is needed), a policy holding ``HOLD``, and a scripted person taking the
-    arm over ``operator[0]`` s in and handing back after ``operator[1]`` s of correcting. Returns everything a test
-    or the live proof reads."""
+    arm over ``operator[0]`` s in and handing back after ``operator[1]`` s of correcting. ``script(machine, leader)``
+    runs once before the episode (a pedal, a request). Returns everything a test or the live proof reads."""
     from rplat.data.session import SessionMeta, SessionWriter
     from rplat.rescue.takeover import ScriptedOperator, Takeover, TakeoverLoop, TakeoverSettings, handover_report
     from rplat.safety import System0
@@ -171,6 +171,8 @@ def run_takeover(tmp_path, *, operator=(1.0, 1.5), episode_s: float = 7.0, max_s
                         checkpoint=ck, threaded=False, token_for=token_for, takeover=machine)
     holder["loop"] = loop
     loop.setup()
+    if script is not None:
+        script(machine, leader)
     try:
         result = loop.run_episode()
     finally:
