@@ -350,9 +350,15 @@ def run_plan_session(platform: Any, wiring: Any, *, plan: Sequence[Mapping[str, 
                      episode_s: float = DEFAULT_EPISODE_S, sim_time: bool = True, allow_fakes: bool = False,
                      trial_plan_id: str | None = None, trial_index: int | None = None,
                      initial_condition: Any = None, tool_server_version: str = "",
-                     instruction: str | None = None) -> PlanRun:
+                     instruction: str | None = None, on_armed: Callable[[Any], None] | None = None,
+                     tick_guard: Callable[[int], None] | None = None) -> PlanRun:
     """Check the station, then run one checked plan as one episode of one recorded session, indexed, as
-    ``rplat.station.loop.run_sim_session`` runs a policy. Only a simulated station: anything else is refused."""
+    ``rplat.station.loop.run_sim_session`` runs a policy. Only a simulated station: anything else is refused.
+
+    ``on_armed(snapshot)``: called once System 0 has armed, before the scene reset and the first command, with the
+    snapshot the station check passed (the loop's ``on_armed``). ``tick_guard(t_ns)``: called on each tick of the open
+    episode before its command (the loop's ``tick_guard``). Either one stops the motion by setting the station's stop
+    latch (the normal stop path: latched, the session sealed); whatever they raise ends the episode held."""
     from rplat import slots
     from rplat.data.index import Index
     from rplat.data.session import SessionMeta, SessionWriter
@@ -423,7 +429,9 @@ def run_plan_session(platform: Any, wiring: Any, *, plan: Sequence[Mapping[str, 
                              settings=settings, clock=clock, checkpoint=carrier, sensors=sensors,
                              instruction=instruction or task.instruction, threaded=not sim_time,
                              control_source="planner",
-                             record_checkpoint=False, planner_config_id=planner_config.id)
+                             record_checkpoint=False, planner_config_id=planner_config.id,
+                             on_armed=None if on_armed is None else (lambda: on_armed(expected)),
+                             tick_guard=tick_guard)
         holder["loop"] = loop
         driver.applied = loop.applied  # what the hold reply records
         driver.halt = loop.executor.halt  # a plan that ends halts the loop's rows at once (Halt)

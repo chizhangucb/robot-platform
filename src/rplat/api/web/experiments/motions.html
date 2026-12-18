@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Agent motion{% endblock %}
+{% block body %}
+<div class="head"><div>
+  <div class="crumbs">{{ ws.name | user }}</div>
+  <h1>Agent motion</h1>
+  <p class="muted">Motion an agent wrote, stored as an artifact named by the sha256 of its bytes and bound to one station and its calibration. It runs only after a person approves exactly those bytes. Read only: an agent submits with <span class="mono">rplat motion submit</span>, a person reviews with <span class="mono">rplat motion review</span>, and <span class="mono">rplat motion run</span> runs it through System 0 on the station's machine.</p>
+</div></div>
+{% include "experiments/_nav.html" %}
+<div class="card">
+  {% if view.motions %}
+  {% if view.total > view.motions | length %}<p class="muted small">The newest {{ view.motions | length }} of {{ view.total }}.</p>{% endif %}
+  <div class="table"><table>
+    <thead><tr><th>Artifact</th><th>Submitted</th><th>Station</th><th>Agent key</th><th class="num">Waypoints</th><th>Dry run</th><th>Review</th></tr></thead>
+    <tbody>{% for r in view.motions %}
+      <tr>
+        <td class="mono small">{% if r.sha256 %}<a href="{{ prefix }}/workspaces/{{ ws.id }}/agent/motion/{{ r.sha256 }}" title="{{ r.sha256 }}">{{ r.sha256[:12] }}</a>{% else %}<span class="muted">no sha256</span>{% endif %}</td>
+        <td class="small">{{ r.submitted_at | when }}</td>
+        {% if r.problem %}
+        <td colspan="5" class="wrap"><span class="pill bad">refused</span><div class="small">{{ r.problem }}</div></td>
+        {% else %}
+        <td>{{ r.station | user }}</td>
+        <td class="mono small">{{ r.author_key_id | user }}</td>
+        <td class="num">{{ r.waypoints }}</td>
+        <td>{% if r.dry_run_ok %}passed at submit{% else %}<span class="pill bad">not passed</span>{% endif %}</td>
+        <td>{% if r.review == "approved" %}<span class="pill good">approved</span>{% elif r.review == "rejected" %}<span class="pill bad">rejected</span>{% else %}<span class="pill warn">not reviewed</span>{% endif %}</td>
+        {% endif %}
+      </tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% else %}
+  <p class="empty">No agent motion in this workspace. An agent submits one with <span class="mono">rplat motion submit</span>.</p>
+  {% endif %}
+</div>
+{% endblock %}

@@ -103,6 +103,7 @@ def screens_home(seeded_home, tmp_path_factory) -> Path:
                                                            "hypothesis": HOSTILE}})
     start_run(plat, member, judge, runner=FastRunner(plat, rates={}), replies=[hostile])
     agent_calls(plat)
+    agent_motion(plat, member)
     fleet_run_and_rollout(plat, member, t)
     return home
 
@@ -157,6 +158,33 @@ def agent_calls(plat) -> None:
             server.call(key, tool, args)
         except CallRefused:
             pass
+
+
+def agent_motion(plat, member: str) -> None:
+    """Two motions an agent wrote for sim6 (``rplat motion submit``), each dry-run and stored as an artifact: one out
+    and back along shoulder_pan that the local owner approved (``rplat motion review --approve``), and one whose note
+    is hostile text, not reviewed."""
+    import json
+
+    from rplat.agent import motion as M
+    from rplat.agent.permissions import KeyStore
+    from rplat.schema import Station
+    from rplat.station.discovery import SimWiring
+    from rplat.station.snapshot import current_snapshot
+
+    key = KeyStore(plat.home).issue(level="R1", station="sim6", workspace_id=WS, name="motion agent")[1]
+    sim6 = next(s for s in plat.meta.find(Station, name="sim6") if s.workspace_id == WS)
+    snap = current_snapshot(plat.meta, sim6)
+    start = [float(x) for x in snap.safety_profile["start_pose"]]
+    joints = list(M.arm_device(snap, "follower").joint_names)
+    shas = []
+    for note, dx in (("pan out and back", 0.1), (HOSTILE, 0.05)):
+        doc = {"format": M.FORMAT, "version": 1, "station": "sim6", "arm": "follower", "joints": joints,
+               "units": "rad", "speed": 0.5, "waypoints": [[round(start[0] + dx, 6), *start[1:]], start],
+               "note": note}
+        shas.append(M.submit(plat, SimWiring(), json.dumps(doc).encode(), key=key, workspace_id=WS,
+                             allow_fakes=True, episode_s=4.0)["sha256"])
+    M.review(plat, shas[0], member_id=member, workspace_id=WS, approve=True, env={})
 
 
 @pytest.fixture(scope="session")
