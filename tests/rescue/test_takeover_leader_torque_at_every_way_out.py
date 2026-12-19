@@ -156,3 +156,25 @@ def test_a_torque_on_that_fails_at_the_way_out_is_in_the_session_file(tmp_path, 
     assert r.s0.latched and r.s0.latch.reason.startswith("leader torque failed: OSError")
     failed = [e["data"] for e in r.read().events() if e["type"] == "leader_torque_failed"]
     assert len(failed) == 1 and failed[0]["on"] is True and "leader bus gone" in failed[0]["reason"], failed
+
+
+def test_an_interrupt_while_the_loop_waits_for_the_stop_event_still_ends_the_take(tmp_path, monkeypatch):
+    """CHI-1449: a stop while the person drives, then a second Ctrl-C while the loop waits for the stop event to be
+    told (``_tell_stop(wait=True)``). The episode still finishes: the take ends in the file and leader torque goes
+    back on, and the interrupt is raised after that."""
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
+    seen = watch_torque(r, monkeypatch)
+    on_read(r, lambda: r.s0.hold("operator stop"))
+    real = r.loop._tell_stop
+
+    def tell_stop(wait=False):
+        if wait:
+            raise KeyboardInterrupt()
+        return real(wait)
+
+    r.loop._tell_stop = tell_stop
+    with pytest.raises(KeyboardInterrupt):
+        r.run()
+    assert "correcting" in [e["to"] for e in r.machine.log]
+    assert seen["writes"] == [True, False, True] and seen["at"][-1] == ("ended", "on", True)
+    assert r.device.torque is True and r.s0.latched and not r.s0.armed and not r.machine.unended
