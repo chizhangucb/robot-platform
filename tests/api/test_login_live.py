@@ -1,9 +1,9 @@
 """Live, PARKED until Chi says yes: two test logins in the real Supabase project, one adds the other as Operator.
 
 Skipped unless ``RPLAT_A13_LIVE=1``, ``SUPABASE_URL``, ``SUPABASE_ANON_KEY`` and ``SUPABASE_SERVICE_ROLE_KEY`` are
-set and the run has ``--force-enable-socket``. Run from the Mac with ``.env`` loaded:
+set and the run has ``--force-enable-socket``. Run from the Mac with the keys from 1Password:
 
-    RPLAT_A13_LIVE=1 uv run pytest tests/api/test_login_live.py --force-enable-socket -s
+    RPLAT_A13_LIVE=1 secret-run robot-platform -- uv run pytest tests/api/test_login_live.py --force-enable-socket -s
 
 Before it: ``supabase/migrations/20261215000000_login.sql`` applied to the project (it makes
 ``rplat_agent_keys`` and turns on row level security). Without the table the test stops at its first check.
