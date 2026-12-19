@@ -6,7 +6,7 @@ F11 ran the thinnest full loop once before ten lanes build on the contracts: a s
 
 | Surface | Version | What the check fingerprints |
 | --- | --- | --- |
-| Schema records | `rplat.schema.SCHEMA_VERSION` (3, ADR 0011) | the exported JSON schema of every record, the frame and every other pydantic model in `rplat.schema` (`ActionChunk`, the policy's return type, and every value part: field names, types, required fields, defaults), frozen fields and what each default factory gives, the id prefix table, the word lists in `rplat.schema.vocab` |
+| Schema records | `rplat.schema.SCHEMA_VERSION` (4, ADR 0013; 3, ADR 0011) | the exported JSON schema of every record, the frame and every other pydantic model in `rplat.schema` (`ActionChunk`, the policy's return type, and every value part: field names, types, required fields, defaults), frozen fields and what each default factory gives, the id prefix table, the word lists in `rplat.schema.vocab` |
 | Slot interfaces and manifests | `rplat.slots.SLOTS_VERSION` (3, ADR 0023; 2, ADR 0011) | the 18 slots; per interface its methods and signatures, properties with their return types, abstract and required methods, known and flag-only capabilities, capability methods and motor-write methods; the value types slots pass (`EquipmentProfile`, `Observation`, `PolicyInput` and the rest) with every field's default; the registry calls |
 | System 0's write API | `rplat.safety.SYSTEM0_API_VERSION` (3, ADR 0022; 2, ADR 0014) | `System0`'s public methods and signatures, `Step`, `SafetyLimits`, the safety errors, the stop latch, the station registry, the start token check, and the fixed bounds (`CLAMPS`, `MAX_POSE_AGE_S`, `MAX_WATCHDOG_S`, `MAX_TOKEN_LIFETIME_NS`) |
 

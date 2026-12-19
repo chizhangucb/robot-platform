@@ -1187,17 +1187,19 @@ class ControlLoop:
                 self.s0.hold(f"abnormal exit: {type(e).__name__}: {e}")
             raise
         finally:
-            self._tell_stop(wait=True)  # the stop event before the episode ends, whichever thread runs it (off main: here)
             try:
-                self.s0.stop()  # nothing to do when it never armed
-            finally:
-                if started:  # a start that failed ran no episode: nothing to finish, as before
-                    result.ticks = len(lateness)
-                    result.skipped = (last_k + 1) - len(lateness)
-                    result.lateness_ms = _percentiles(lateness)
-                    if self._sent_late:
-                        result.flags["sent_late"] = self._sent_late
-                    self._finish(result, episode_open, t0, first_step, lateness)
+                self._tell_stop(wait=True)  # the stop event before the episode ends, whichever thread runs it
+            finally:  # an interrupt in that wait (a second Ctrl-C) still stops and finishes the episode
+                try:
+                    self.s0.stop()  # nothing to do when it never armed
+                finally:
+                    if started:  # a start that failed ran no episode: nothing to finish, as before
+                        result.ticks = len(lateness)
+                        result.skipped = (last_k + 1) - len(lateness)
+                        result.lateness_ms = _percentiles(lateness)
+                        if self._sent_late:
+                            result.flags["sent_late"] = self._sent_late
+                        self._finish(result, episode_open, t0, first_step, lateness)
         return result
 
     def _hold_for_recording(self, reason: str) -> None:

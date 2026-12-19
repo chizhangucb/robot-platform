@@ -1,6 +1,6 @@
 # System 0 refuses a row past its deadline
 
-System 0's write API goes to version 2. `System0.command` takes an optional keyword `deadline_ns`, and `Step` gains `stale` (default `False`). Both are additive: a caller that omits `deadline_ns` gets exactly the version 1 behaviour.
+Amends ADR 0010 (System 0's write API is frozen): System 0's write API goes to version 2. `System0.command` takes an optional keyword `deadline_ns`, and `Step` gains `stale` (default `False`). Both are additive: a caller that omits `deadline_ns` gets exactly the version 1 behaviour.
 
 ## Why
 
