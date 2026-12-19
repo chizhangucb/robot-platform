@@ -32,6 +32,13 @@ def _ctx(ws):
     return _Ctx("sim6", None, ws)
 
 
+def _as_the_old_code_left_it(home):
+    """Stations made so far count as made before the upgrade: the old code never recorded a first open."""
+    from rplat.station.folder import FIRST_OPEN
+
+    (home / FIRST_OPEN).unlink()
+
+
 def test_calibration_written_in_one_workspace_is_not_seen_from_another(home):
     ws_a, ws_b = new_id("ws"), new_id("ws")
     a = _ctx(ws_a)
@@ -102,6 +109,7 @@ def test_a_station_with_only_a_device_keeps_it(home):
     ws = new_id("ws")
     snap.ensure_station(platform.meta, "sim6", ws)
     cal.SimCalibrationDevice(home / "work" / "stations" / "sim6" / "device").write_calibration("follower", MARKER)
+    _as_the_old_code_left_it(home)
     assert _ctx(ws).device.read_calibration("follower") == MARKER
     assert _ctx(new_id("ws")).device.read_calibration("follower") == cal.SIM6_NOMINAL
 
@@ -128,6 +136,7 @@ def test_any_station_name_moves_to_its_owners(home, name):
     other = snap.ensure_station(platform.meta, name, other_ws)  # device only: its station record names it
     cal.CalibrationFile(root / name / "calibration", sta, ws).write("follower", "s", {"gripper_scale": 0.5})
     cal.SimCalibrationDevice(root / name / "device").write_calibration("follower", MARKER)
+    _as_the_old_code_left_it(home)
 
     platform = Platform(Config.load())  # the upgrade: the next open moves it
     mine = station_folder(platform, ws, sta)
@@ -136,7 +145,7 @@ def test_any_station_name_moves_to_its_owners(home, name):
         assert cal.SimCalibrationDevice(d / "device").read_calibration("follower") == MARKER
     assert not (root / name).exists()
     assert sorted(p.name for p in root.iterdir()) == sorted({ws, other_ws})
-    assert (home / "work" / "stations-by-name" / name / "device").is_dir()
+    assert (home / "work" / "stations-by-name" / name.replace("/", "%2F") / "device").is_dir()
 
 
 def test_a_name_inside_another_name_moves_in_the_same_pass(home):
@@ -155,6 +164,60 @@ def test_a_name_inside_another_name_moves_in_the_same_pass(home):
         assert cal.CalibrationFile(root / ws / sta / "calibration", sta, ws).read("follower", "s") == {
             "gripper_scale": 0.5}, name
     assert not (root / "cell").exists()
+    assert sorted(p.name for p in (home / "work" / "stations-by-name").iterdir()) == [
+        "cell", "cell%2F01", "cell%2Fdevice"]  # each name's own folder, none inside another's
+    assert sorted(p.name for p in (home / "work" / "stations-by-name" / "cell").iterdir()) == [".name", "calibration"]
+
+
+def test_a_folder_that_appears_after_the_first_open_gives_stations_made_since_nothing(home):
+    """A process still on the old code, or a restored backup, writes a folder keyed by name after the upgrade."""
+    before = _ctx(new_id("ws"))  # made before the upgrade, in a workspace whose arm the old code last wrote
+    _as_the_old_code_left_it(home)
+    Platform(Config.load())  # the upgrade's first open: nothing to move yet
+    since = _ctx(new_id("ws"))  # made after it, never calibrated
+    old = home / "work" / "stations" / "sim6"
+    cal.SimCalibrationDevice(old / "device").write_calibration("follower", MARKER)
+    ws_held, sta_held = since.workspace, since.station.id
+    assert _ctx(ws_held).device.read_calibration("follower") == cal.SIM6_NOMINAL
+    assert _ctx(before.workspace).device.read_calibration("follower") == MARKER
+    assert not old.exists()
+
+    cal.CalibrationFile(old / "calibration", sta_held, ws_held).write("follower", "s", {"gripper_scale": 0.5})
+    assert _ctx(ws_held).files.read("follower", "s") == {"gripper_scale": 0.5}  # its own approved calibration: moved
+
+
+def test_owners_are_found_in_every_workspace_through_a_store_scoped_to_one(home):
+    from rplat.station.folder import move_name_keyed, station_folder
+    from rplat.store.scope import scoped
+
+    platform = Platform(Config.load())
+    ws = new_id("ws")
+    sta = snap.ensure_station(platform.meta, "sim6", ws).id
+    cal.SimCalibrationDevice(home / "work" / "stations" / "sim6" / "device").write_calibration("follower", MARKER)
+    _as_the_old_code_left_it(home)
+    assert move_name_keyed(home, scoped(platform.meta, new_id("ws"))) == ["sim6"]
+    assert cal.SimCalibrationDevice(station_folder(platform, ws, sta) / "device").read_calibration("follower") == MARKER
+
+
+def test_a_scan_that_meets_a_folder_another_caller_just_moved_carries_on(home, monkeypatch):
+    from rplat.station import folder
+
+    platform = Platform(Config.load())
+    root = home / "work" / "stations"
+    ws, sta = new_id("ws"), new_id("sta")
+    cal.CalibrationFile(root / "cell" / "01" / "calibration", sta, ws).write("follower", "s", {"gripper_scale": 0.5})
+    dirs, raced = folder._dirs, []
+
+    def slow(d):  # the scan has queued cell; another caller moves it all before the scan lists it
+        if d == root / "cell" and not raced:
+            raced.append(None)
+            raced[0] = folder.move_name_keyed(home, platform.meta)
+        return dirs(d)
+
+    monkeypatch.setattr(folder, "_dirs", slow)
+    assert folder.move_name_keyed(home, platform.meta) == []
+    assert raced == [["cell/01"]]
+    assert cal.CalibrationFile(root / ws / sta / "calibration", sta, ws).read("follower", "s") == {"gripper_scale": 0.5}
 
 
 def test_many_callers_at_once_move_each_folder_once(home):
@@ -182,3 +245,63 @@ def test_no_station_folder_is_keyed_by_name_alone():
              for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1)
              if re.search(r"""workdir\(\s*["']stations["']""", line)]
     assert found == []
+
+
+def test_a_long_nested_name_is_kept_under_a_folder_name_the_disk_takes(home):
+    from rplat.station.folder import move_name_keyed
+
+    platform = Platform(Config.load())
+    name = "a" * 130 + "/" + "b" * 130  # each part a valid folder name, the two together too long for one
+    ws, sta = new_id("ws"), new_id("sta")
+    cal.CalibrationFile(home / "work" / "stations" / name / "calibration", sta, ws).write("follower", "s", {"g": 1})
+    assert move_name_keyed(home, platform.meta) == [name]
+    assert move_name_keyed(home, platform.meta) == []
+    assert Platform(Config.load())  # opens again
+    (kept,) = (home / "work" / "stations-by-name").iterdir()
+    assert len(kept.name.encode()) <= 200 and (kept / ".name").read_text() == name
+    mine = home / "work" / "stations" / ws / sta / "calibration"
+    assert cal.CalibrationFile(mine, sta, ws).read("follower", "s") == {"g": 1}
+
+
+@pytest.mark.parametrize("record", ["", "2026-01-01T00:00:00"], ids=["empty", "no time zone"])
+def test_a_first_open_record_that_cannot_be_read_gives_no_station_a_folder_by_name_alone(home, record):
+    from rplat.station.folder import FIRST_OPEN
+
+    a = _ctx(new_id("ws"))
+    (home / FIRST_OPEN).write_text(record)  # a write cut short, a bad edit
+    old = home / "work" / "stations" / "sim6"
+    cal.SimCalibrationDevice(old / "device").write_calibration("follower", MARKER)
+    cal.CalibrationFile(old / "calibration", a.station.id, a.workspace).write("follower", "s", {"g": 1})
+    b = _ctx(new_id("ws"))  # opens
+    assert b.device.read_calibration("follower") == cal.SIM6_NOMINAL
+    assert _ctx(a.workspace).files.read("follower", "s") == {"g": 1}  # owners by approved calibration still move
+
+
+def test_restoring_the_work_folder_keeps_the_first_open(home):
+    _ctx(new_id("ws"))
+    since = _ctx(new_id("ws"))
+    import shutil
+
+    shutil.rmtree(home / "work")  # a backup of work from before the upgrade comes back
+    cal.SimCalibrationDevice(home / "work" / "stations" / "sim6" / "device").write_calibration("follower", MARKER)
+    assert _ctx(since.workspace).device.read_calibration("follower") == cal.SIM6_NOMINAL
+
+
+def test_an_open_that_cannot_record_its_first_open_is_refused_and_records_nothing_late(home, monkeypatch):
+    import errno
+
+    from rplat.station import folder
+
+    link = folder.os.link
+
+    def broken(*a):
+        raise OSError(errno.EIO, "I/O error")
+
+    monkeypatch.setattr(folder.os, "link", broken)
+    with pytest.raises(OSError, match="first open"):
+        Platform(Config.load())
+    assert not (home / folder.FIRST_OPEN).exists()
+    monkeypatch.setattr(folder.os, "link", link)
+    a = _ctx(new_id("ws"))  # the first open that records it; made after
+    cal.SimCalibrationDevice(home / "work" / "stations" / "sim6" / "device").write_calibration("follower", MARKER)
+    assert _ctx(a.workspace).device.read_calibration("follower") == cal.SIM6_NOMINAL
