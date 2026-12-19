@@ -712,7 +712,8 @@ class ControlLoop:
         thread, which may be idle in an event loop or under another library's handlers: the stop would land after
         the file was sealed. One another thread is telling (a hold's own thread, a slow listener) is not run twice:
         with ``wait`` it is waited for, at most ``STOP_EVENT_WAIT_S``, so the event comes before the episode's end.
-        Run before the episode ends and before the file is marked whole. Never raises."""
+        Run before the episode ends and before the file is marked whole. Raises no error (it is listed); an
+        interrupt in it, a second Ctrl-C in the wait, is raised."""
         latch = getattr(self.s0, "latch", None)
         tell = getattr(latch, "_tell_now", None)
         if tell is None or not getattr(latch, "is_set", False):

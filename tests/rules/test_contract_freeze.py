@@ -237,6 +237,7 @@ def test_adr_0010_names_the_version_the_code_runs_and_its_adr():
         assert rows[surface][0][0] == version, (f"ADR 0010's {ROWS[surface]!r} row names version "
                                                 f"{rows[surface][0][0]}; the code runs {version}")
         for v, number in rows[surface]:
+            assert str(v) in frozen[surface], f"ADR 0010 names {surface} v{v}; {FROZEN.name} has no such version"
             assert _adr_number(frozen[surface][str(v)]["adr"]) == number, (
                 f"ADR 0010 names ADR {number} for {surface} v{v}; {FROZEN.name} names {frozen[surface][str(v)]['adr']}")
 

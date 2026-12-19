@@ -705,9 +705,10 @@ class Takeover:
         """The episode ended (``TakeoverLoop._finish``). A take still on is ended in the file: when the episode
         ended on anything but its time running out and System 0 is not latched, hold it first; then leader torque
         on if it may be off (``_leader_on_at_end``: a stop, an interrupt or a fault the loop saw, or the episode's
-        end, while the person drives), so the record names the torque written. An error in the hold, the torque
-        write or the record is not raised (the take then stays in ``unended``). An interrupt is: one in the hold
-        after the torque write, one in the torque write once the take is ended in the file."""
+        end, while the person drives), so the record names the torque written. No error is raised: one in the
+        torque write leaves the torque unknown in the record, one in the hold or the record leaves the take in
+        ``unended``. An interrupt is raised: one in the hold or the record at once (the torque write still runs
+        after a hold), one in the torque write once the take is ended in the file."""
         if self._take is None:
             return
         interrupt = None

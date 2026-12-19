@@ -153,12 +153,16 @@ def test_a_failed_torque_on_in_a_run_holds_and_is_recorded(make, leader):
     assert [e["reason"] for e in events if e["type"] == "leader_torque_failed"] == [s0.holds[-1]["reason"]]
 
 
-def test_a_stop_that_lands_as_a_torque_on_write_fails_never_hides_the_failure(make, leader):
+@pytest.mark.parametrize("on", [True, False])
+def test_a_stop_that_lands_as_a_torque_write_fails_never_hides_the_failure(make, leader, on):
     """Codex r1: a stop from another thread lands after the write failed and before System 0's hold, so the hold
-    joins that stop's latch and records nothing of the failure. The failure is still recorded, by name."""
+    joins that stop's latch and records nothing of the failure. The failure is still recorded, by name, for on and
+    (CHI-1449) for off."""
     events = []
     s0 = make(teleop=leader, on_event=events.append)
     s0.start()
+    if not on:
+        s0.leader_torque(True)  # the person is about to take it: off is the write that fails
     real_hold = s0.hold
 
     def hold(why):
@@ -171,10 +175,11 @@ def test_a_stop_that_lands_as_a_torque_on_write_fails_never_hides_the_failure(ma
     s0.hold = hold
     setattr(leader, TORQUE, lambda on: (_ for _ in ()).throw(RuntimeError("leader bus gone")))
     with pytest.raises(RuntimeError, match="leader bus gone"):
-        s0.leader_torque(True)
+        s0.leader_torque(on)
     assert [h["reason"] for h in s0.holds] == ["concurrent operator stop"]  # the hold joined it
+    assert s0.latched and not s0.armed
     failed = [e for e in events if e["type"] == "leader_torque_failed"]
-    assert len(failed) == 1 and "leader bus gone" in failed[0]["reason"], events
+    assert len(failed) == 1 and failed[0]["on"] is on and "leader bus gone" in failed[0]["reason"], events
 
 
 def test_a_listener_that_raises_never_hides_the_write_error(make, leader):
@@ -228,31 +233,6 @@ def test_torque_on_while_stopped_lets_no_other_write_through(make, leader, plc, 
             write()
     assert s0.robot.sent == sent
     assert leader._values == values and leader.torque is True and not plc.read("done") and not s0.armed
-
-
-def test_a_failed_torque_off_holds_and_is_recorded_as_on_is(make, leader):
-    """CHI-1449: a failed off write is recorded by name too (``leader_torque_failed``, ``on`` False), so a stop that
-    lands as it fails never hides the failure, the same as for on."""
-    events = []
-    s0 = make(teleop=leader, on_event=events.append)
-    s0.start()
-    s0.leader_torque(True)
-    real_hold = s0.hold
-
-    def hold(why):
-        if why.startswith("leader torque failed"):  # the failure's own hold: another thread's stop lands first
-            th = threading.Thread(target=real_hold, args=("concurrent operator stop",))
-            th.start()
-            th.join(2.0)
-        real_hold(why)
-
-    s0.hold = hold
-    setattr(leader, TORQUE, lambda on: (_ for _ in ()).throw(RuntimeError("leader bus gone")))
-    with pytest.raises(RuntimeError, match="leader bus gone"):
-        s0.leader_torque(False)
-    assert [h["reason"] for h in s0.holds] == ["concurrent operator stop"] and s0.latched and not s0.armed
-    failed = [e for e in events if e["type"] == "leader_torque_failed"]
-    assert len(failed) == 1 and failed[0]["on"] is False and "leader bus gone" in failed[0]["reason"], events
 
 
 def test_torque_on_while_latched_still_refuses_a_leader_swapped_since_build():
