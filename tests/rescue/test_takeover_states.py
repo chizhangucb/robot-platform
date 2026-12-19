@@ -525,8 +525,9 @@ def test_an_interrupt_in_the_fault_torque_write_still_holds_records_and_ends_the
     real_hold = r.s0.hold
     r.s0.hold = lambda why: (holds.append(why), real_hold(why))[1]
     calls = _fault_after_release_with_torque_raising(r, interrupt)
-    with pytest.raises(TeleopRefused):  # the error raised stays the fault
+    with pytest.raises(type(interrupt)) as raised:  # CHI-1449: the interrupt is never swallowed
         r.run()
+    assert isinstance(raised.value.__context__, TeleopRefused)  # the fault it landed in rides along
     assert calls == [True, False, True]
     assert any(h.startswith("takeover fault in correcting") for h in holds)  # System 0's hold still ran
     rd = r.read()

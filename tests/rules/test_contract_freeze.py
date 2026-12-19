@@ -18,6 +18,7 @@ import dataclasses
 import hashlib
 import inspect
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -205,6 +206,51 @@ def test_every_version_names_an_adr_that_exists():
         for version, entry in versions.items():
             adr = ROOT / entry["adr"]
             assert adr.is_file() and adr.parent == ROOT / "docs" / "adr", f"{surface} v{version}: {entry['adr']}"
+
+
+ADR_0010 = ROOT / "docs" / "adr" / "0010-contract-freeze.md"
+ROWS = {"schema": "Schema records", "slots": "Slot interfaces and manifests", "system0": "System 0's write API"}
+
+
+def _adr_number(path: str) -> str:
+    return Path(path).name[:4]
+
+
+def adr_0010_rows() -> dict[str, list[tuple[int, str]]]:
+    """Each surface's row of ADR 0010's "What is frozen" table: the (version, ADR number) pairs its Version cell
+    names, newest first, as in ``(3, ADR 0022; 2, ADR 0014)``."""
+    out = {}
+    for surface, label in ROWS.items():
+        row = [ln for ln in ADR_0010.read_text().splitlines() if ln.startswith(f"| {label} |")]
+        assert len(row) == 1, f"ADR 0010 has {len(row)} table rows for {label!r}"
+        cell = row[0].split("|")[2]
+        out[surface] = [(int(v), n) for v, n in re.findall(r"(\d+), ADR (\d{4})", cell)]
+        assert out[surface], f"ADR 0010's {label!r} row names no version: {cell.strip()}"
+    return out
+
+
+def test_adr_0010_names_the_version_the_code_runs_and_its_adr():
+    """CHI-1449: a version bump cannot skip ADR 0010's table. Each row's newest (version, ADR) is the version the
+    code runs and the ADR ``frozen_contracts.json`` records for it."""
+    frozen, rows = _frozen(), adr_0010_rows()
+    for surface, (version, _) in current().items():
+        assert rows[surface][0][0] == version, (f"ADR 0010's {ROWS[surface]!r} row names version "
+                                                f"{rows[surface][0][0]}; the code runs {version}")
+        for v, number in rows[surface]:
+            assert str(v) in frozen[surface], f"ADR 0010 names {surface} v{v}; {FROZEN.name} has no such version"
+            assert _adr_number(frozen[surface][str(v)]["adr"]) == number, (
+                f"ADR 0010 names ADR {number} for {surface} v{v}; {FROZEN.name} names {frozen[surface][str(v)]['adr']}")
+
+
+def test_every_system0_version_names_an_adr_that_amends_adr_0010():
+    """CHI-1449: every System 0 version after the freeze names an ADR that says it amends ADR 0010, and ADR 0010's
+    System 0 row lists that ADR."""
+    listed = {number for _, number in adr_0010_rows()["system0"]}
+    for version, entry in _frozen()["system0"].items():
+        if Path(entry["adr"]).name == ADR_0010.name:
+            continue
+        assert "Amends ADR 0010" in (ROOT / entry["adr"]).read_text(), f"system0 v{version}: {entry['adr']}"
+        assert _adr_number(entry["adr"]) in listed, f"ADR 0010's System 0 row does not list {entry['adr']}"
 
 
 def test_versions_only_count_up():

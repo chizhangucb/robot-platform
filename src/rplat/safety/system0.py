@@ -908,9 +908,9 @@ class System0:
         falls. Torque on holds the leader where it is (the adapter sets each goal to the present pose first), so it
         moves nothing. During a run the write gate still runs first and its holds stand (a dead or expired
         watchdog); only its refusal no longer stops the on write. A device that is not the fake it was at build
-        still refuses it. A failed on write holds, as any failed leader write does, and is always recorded as a
-        ``leader_torque_failed`` event: a hold that joins a latch already set (one set before the call, or by a
-        stop that lands as it fails) records nothing new."""
+        still refuses it. A failed write, on or off, holds, as any failed leader write does, and is always recorded
+        as a ``leader_torque_failed`` event naming ``on``: a hold that joins a latch already set (one set before the
+        call, or by a stop that lands as it fails) records nothing new."""
         if type(on) is not bool:
             raise ValueError(f"leader torque is True or False, got {on!r}: refused, nothing written")
         with self._leader_lock:
@@ -926,22 +926,10 @@ class System0:
                 self._leader_prev = None  # read the leader again before the next sync: a person may have moved it
                 self._leader_gen += 1
                 run = (self._run, self._trips_at_start)
-            if not on:
-                self._leader_io(run, "leader torque off", "leader torque failed", self.teleop.torque_leader, False)
-                return
-            try:  # on: no ``_leader_check``, a stop since the gate never keeps the leader limp
-                self.teleop.torque_leader(True)
-            except BaseException as e:
-                why = f"leader torque failed: {type(e).__name__}: {e}"
-                try:
-                    self.hold(why)
-                finally:
-                    try:
-                        self._event({"type": "leader_torque_failed", "on": True, "reason": why,
-                                     "t_ns": self._clock_ns()})
-                    except Exception:  # noqa: BLE001 (a listener's error never hides the write's)
-                        pass
-                raise
+            failed = {"type": "leader_torque_failed", "on": on}
+            # on: no ``_leader_check``, a stop since the gate never keeps the leader limp
+            self._leader_io(run, f"leader torque {'on' if on else 'off'}", "leader torque failed",
+                            self.teleop.torque_leader, on, check=not on, failed=failed)
 
     def sync_leader(self, values: Sequence[float]) -> tuple[float, ...]:
         """Move the leader toward ``values`` (its action spec order) under the arm's joint, step and speed limits.
@@ -997,16 +985,28 @@ class System0:
                     self._leader_prev, self._leader_prev_ns = _frozen(a), self._clock_ns()
             return sent
 
-    def _leader_io(self, run: tuple[int, int], what: str, why: str, io: Callable[..., Any], *args: Any) -> Any:
+    def _leader_io(self, run: tuple[int, int], what: str, why: str, io: Callable[..., Any], *args: Any,
+                   check: bool = True, failed: dict[str, Any] | None = None) -> Any:
         """One leader read or write, under ``_leader_lock`` (one leader call at a time) and never under ``_lock``:
-        ``hold`` takes that lock, so a leader stuck in its I/O would delay every stop. A stop since the gate refuses
-        it before it starts (``_leader_check``); a stop after that check finds it in flight, as for the arm's write.
-        Any failure holds the whole station, the arm too. Caller holds ``_leader_lock`` and not ``_lock``."""
-        self._leader_check(run, what)
+        ``hold`` takes that lock, so a leader stuck in its I/O would delay every stop. With ``check``, a stop since
+        the gate refuses it before it starts (``_leader_check``); a stop after that check finds it in flight, as for
+        the arm's write. Any failure holds the whole station, the arm too, and then, with ``failed``, emits that
+        event with the reason: recorded by name even when the hold joins a latch already set. Caller holds
+        ``_leader_lock`` and not ``_lock``."""
+        if check:
+            self._leader_check(run, what)
         try:
             return io(*args)
         except BaseException as e:
-            self.hold(f"{why}: {type(e).__name__}: {e}")
+            reason = f"{why}: {type(e).__name__}: {e}"
+            try:
+                self.hold(reason)
+            finally:
+                if failed is not None:
+                    try:
+                        self._event({**failed, "reason": reason, "t_ns": self._clock_ns()})
+                    except Exception:  # noqa: BLE001 (a listener's error never hides the write's)
+                        pass
             raise
 
     def _leader_check(self, run: tuple[int, int], what: str) -> None:

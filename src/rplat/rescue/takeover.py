@@ -334,7 +334,7 @@ class Takeover:
 
         Whatever this tick raises while a takeover is on (a timeout, a refused reading, System 0 refusing a leader
         write, a policy error while it comes back, an interrupt) holds System 0, then records why (``_fault``), then
-        is raised as itself."""
+        is raised as itself, unless an interrupt lands in the fault's torque write: that interrupt is raised."""
         if not self._bound:
             raise LoadRefused("takeover is not bound to a control loop")
         t = max(int(t_sched_ns), int(now_ns))  # when the command goes out
@@ -653,17 +653,20 @@ class Takeover:
         (``_leader_on_at_end``), then record a named transition with the cause, then end the take. A fault turns
         torque on before the hold, so a torque write that fails latches naming itself; a stop (``StopLatched``) or
         an interrupt holds first, at once, and torque goes on after. A record that cannot be written leaves the take
-        listed in ``unended``, so the file is never marked whole; the error raised is always ``e``."""
+        listed in ``unended``, so the file is never marked whole. The caller raises ``e``; an interrupt that lands in
+        the torque write while ``e`` is an error is raised here instead, once the take is ended in the file, with
+        ``e`` as its context: a second Ctrl-C is never swallowed."""
         frm = self.state
         cause = f"{type(e).__name__}: {e}".rstrip(": ")
         stop = isinstance(e, StopLatched) or not isinstance(e, Exception)
+        interrupt = None
         if not stop:
-            self._leader_on_at_end(t)
+            interrupt = self._leader_on_at_end(t)
         try:
             self._s0.hold(f"takeover fault in {frm}: {cause}")
         finally:
             if stop:
-                self._leader_on_at_end(t)
+                interrupt = self._leader_on_at_end(t)
         if isinstance(e, TakeoverTimeout):
             to, extra = "timed_out", {"limit_s": e.limit_s, "why": e.detail}
             self._log(to, t, frm=e.state, why=str(e))
@@ -678,6 +681,8 @@ class Takeover:
             self._end_take(t)
         except Exception:  # noqa: BLE001 (the take stays in ``unended``: the file is never marked whole)
             pass
+        if interrupt is not None and isinstance(e, Exception):
+            raise interrupt
 
     def _leader_on_at_end(self, t: int) -> BaseException | None:
         """The take ends here (a fault, a stop, an interrupt, the episode's end): nothing reads the leader from now
@@ -700,8 +705,10 @@ class Takeover:
         """The episode ended (``TakeoverLoop._finish``). A take still on is ended in the file: when the episode
         ended on anything but its time running out and System 0 is not latched, hold it first; then leader torque
         on if it may be off (``_leader_on_at_end``: a stop, an interrupt or a fault the loop saw, or the episode's
-        end, while the person drives), so the record names the torque written. Never raises, but an interrupt that
-        lands in the torque write is raised once the take is ended in the file."""
+        end, while the person drives), so the record names the torque written. No error is raised: one in the
+        torque write leaves the torque unknown in the record, one in the hold or the record leaves the take in
+        ``unended``. An interrupt is raised: one in the hold or the record at once (the torque write still runs
+        after a hold), one in the torque write once the take is ended in the file."""
         if self._take is None:
             return
         interrupt = None
