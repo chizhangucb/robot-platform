@@ -30,7 +30,7 @@ from rplat.rescue.takeover import (
     TakeoverSettings,
     TakeoverTimeout,
 )
-from rplat.safety import NotStarted, StopLatched
+from rplat.safety import NotStarted
 from rplat.station.collect import TeleopRefused
 from rplat.station.executor import ChunkExecutor, LoadRefused
 from rplat.station.loop import Stopped
@@ -432,14 +432,17 @@ def test_a_let_go_in_blend_in_that_jumps_or_reads_late_turns_torque_on_before_th
     assert r.device.torque is True and r.s0.latched
 
 
-def test_a_stop_the_loop_sees_after_release_leaves_leader_torque_as_it_is(tmp_path, monkeypatch):
+def test_a_stop_the_loop_sees_after_release_turns_leader_torque_back_on(tmp_path, monkeypatch):
+    """A stop from another thread while the person drives: the loop's next write meets the latch and the episode
+    ends. The leader's torque comes back on, on a latched System 0 (ADR 0022), and the record names it."""
     r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
     seen = watch_torque(r, monkeypatch)
     on_state(r, "correcting", lambda: r.s0.hold("operator stop"))
     with pytest.raises(Stopped):
         r.run()
-    assert seen["writes"] == [True, False]  # a stop holds at once: no leader write after it (System 0 refuses one)
-    assert seen["at"][-1][1:] == ("off", False)  # the record says what the leader is
+    assert seen["writes"] == [True, False, True]  # on again after the stop, once
+    assert seen["at"][-1] == ("ended", "on", True)  # the record says what the leader is
+    assert r.device.torque is True and r.s0.latched and not r.s0.armed
 
 
 def _let_go_as(r, act):
@@ -458,11 +461,10 @@ def _let_go_as(r, act):
     r.device.read = read
 
 
-def test_a_stop_before_a_let_go_reading_is_recorded_stopped_with_the_torque_it_had(tmp_path, monkeypatch):
-    """The stop lands while the let-go reading is out: the handback's torque on is refused at System 0's gate
-    (``StopLatched``, nothing written), so the take ends in ``_fault``, stopped, and the record names the torque the
-    leader really has. Whether torque should come back on here is CHI-1279 box 1, open for Chi: this test pins only
-    that the record is true."""
+def test_a_stop_before_a_let_go_reading_still_hands_back_with_torque_on(tmp_path, monkeypatch):
+    """The stop lands while the let-go reading is out: the handback's torque on goes out on the latched System 0
+    (ADR 0022), the handback is recorded with it on, and the loop's next write meets the latch and ends the episode
+    with the take recorded ended."""
     r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
     seen = watch_torque(r, monkeypatch)
     picked = []
@@ -477,28 +479,25 @@ def test_a_stop_before_a_let_go_reading_is_recorded_stopped_with_the_torque_it_h
 
     r.machine.pick = pick
     _let_go_as(r, lambda: r.s0.hold("operator stop"))
-    with pytest.raises((Stopped, StopLatched)):
+    with pytest.raises(Stopped):
         r.run()
-    assert [type(e) for e in picked] == [StopLatched]  # the tick itself raised the stop
-    assert seen["writes"] == [True, False, True]  # the handback's torque on, refused; no fourth write at the fault
-    to, logged, real = seen["at"][-1]
-    assert to == "stopped" and logged == word(real)  # the record says what the leader is, not unknown
-    assert r.machine._torque is real
+    assert picked == []  # the tick handed back; the loop's write met the stop
+    assert seen["writes"] == [True, False, True]  # the handback's torque on went out; no second one at the end
+    assert ("handback", "on", True) in seen["at"] and seen["at"][-1] == ("ended", "on", True)
+    assert r.machine._torque is True and r.device.torque is True and r.s0.latched
 
 
-def test_a_torque_write_refused_because_motion_stopped_keeps_the_torque_it_had(tmp_path, monkeypatch):
-    """Motion stopped (no latch) while the let-go reading is out: the handback's torque on is refused at System 0's
-    gate (``NotStarted``, nothing written). The record names the torque the leader really has, not unknown
-    (whether it should come back on is CHI-1279 box 1, open for Chi)."""
+def test_a_torque_on_while_motion_is_stopped_goes_out(tmp_path, monkeypatch):
+    """Motion stopped (no latch) while the let-go reading is out: the handback's torque on still goes out on the
+    stopped System 0 (ADR 0022) and is recorded on; the loop's next write is refused and the episode ends held."""
     r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
     seen = watch_torque(r, monkeypatch)
     _let_go_as(r, r.s0.stop)
     with pytest.raises(NotStarted):
         r.run()
-    assert seen["writes"] == [True, False, True]  # refused at the gate; no second try at the fault (not started)
-    to, logged, real = seen["at"][-1]
-    assert to == "faulted" and logged == word(real)  # the record says what the leader is, not unknown
-    assert r.machine._torque is real and r.s0.latched
+    assert seen["writes"] == [True, False, True]  # the handback's torque on went out; none again at the end
+    assert ("handback", "on", True) in seen["at"] and seen["at"][-1] == ("ended", "on", True)
+    assert r.machine._torque is True and r.device.torque is True and r.s0.latched
 
 
 def _fault_after_release_with_torque_raising(r, error):
@@ -577,14 +576,14 @@ def test_a_torque_write_that_fails_records_the_torque_unknown(tmp_path, monkeypa
 
     def torque(on):
         calls.append(on)
-        if len(calls) == 3:  # the handback's torque on fails part way: some servos may be on
+        if len(calls) >= 3:  # the handback's torque on fails part way (some servos may be on), and so does the retry
             raise OSError("leader bus gone mid write")
         return real(on)
 
     setattr(r.device, TORQUE, torque)
     with pytest.raises(OSError):
         r.run()
-    assert calls == [True, False, True] and r.s0.latched
+    assert calls == [True, False, True, True] and r.s0.latched  # tried once more at the fault, on a latched System 0
     fault = [e["data"] for e in events(r.read(), "takeover_transition") if e["data"]["to"] == "faulted"]
     assert [f["leader_torque"] for f in fault] == ["unknown"]
     assert r.machine._torque is None
@@ -594,33 +593,32 @@ def test_a_torque_write_that_fails_at_the_takeover_start_faults_before_sync_and_
     """Torque goes on before the sync record, so a write that fails there faults from the state the take was asked
     in: the machine never got to sync. The take still ends in the file."""
     r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
-    real = getattr(r.device, TORQUE)
     calls = []
 
     def torque(on):
         calls.append(on)
-        if len(calls) == 1:
-            raise OSError("leader bus gone")
-        return real(on)
+        raise OSError("leader bus gone")
 
     setattr(r.device, TORQUE, torque)
     with pytest.raises(OSError):
         r.run()
-    assert calls == [True] and r.s0.latched
+    assert calls == [True, True] and r.s0.latched  # tried once more at the fault, on a latched System 0
     rd = r.read()
     moves = [(d["from"], d["to"], d["leader_torque"]) for d in (e["data"] for e in events(rd, "takeover_transition"))]
     assert moves == [("autonomous", "faulted", "unknown")]
     assert len(events(rd, "takeover_start")) == len(events(rd, "takeover_end")) == 1 and not r.machine.unended
 
 
-def test_an_episode_that_ends_while_the_person_drives_records_the_torque_it_left(tmp_path, monkeypatch):
+def test_an_episode_that_ends_while_the_person_drives_turns_leader_torque_back_on(tmp_path, monkeypatch):
+    """The episode's time runs out while the person drives: System 0 is stopped by then, and still takes torque on
+    (ADR 0022). The ended record names it."""
     r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=3.0)
     seen = watch_torque(r, monkeypatch)
     assert r.run()[0].end_reason == "finished"
     assert r.machine.state == "correcting"
     ended = [d["data"] for d in events(r.read(), "takeover_transition") if d["data"]["to"] == "ended"]
-    assert [d["leader_torque"] for d in ended] == [word(r.device.torque)] == ["off"]  # still in the person's hand
-    assert seen["writes"] == [True, False]
+    assert [d["leader_torque"] for d in ended] == [word(r.device.torque)] == ["on"]
+    assert seen["writes"] == [True, False, True] and not r.s0.armed and not r.s0.latched
 
 
 def test_a_takeover_asked_while_the_policy_comes_back_starts_again_from_where_the_arm_is(tmp_path):

@@ -1,7 +1,8 @@
 """Nothing in a takeover can make a stop or a hold wait. Every leader call the takeover makes through System 0 (the
 torque on at the start, the leader read of the first sync, every sync write, the torque off at release) is stalled
 here while another thread holds System 0: the hold returns at once and the latch is set at once, and no leader or arm
-write starts after it. Before the fix each of these held System 0's lock across the leader I/O, and the hold waited a
+write starts after it but torque on (the safe direction, taken latched: ADR 0022), which the stalled torque off at
+release then gets, so the leader is never left limp. Before the fix each of these held System 0's lock across the leader I/O, and the hold waited a
 quarter of the watchdog time for it."""
 import threading
 import time
@@ -36,7 +37,7 @@ def test_a_stalled_leader_call_never_delays_a_hold(tmp_path, site):
 
     def stalled(*a):
         if name != "read":
-            calls.append((name, r.s0.latched))
+            calls.append((name, a, r.s0.latched))
         if not seen and when(r.machine, a):
             seen["writes"] = r.s0.arm_writes
             th = threading.Thread(target=hold)
@@ -52,5 +53,8 @@ def test_a_stalled_leader_call_never_delays_a_hold(tmp_path, site):
     assert seen["latched_in_stall"] is True  # latched while the leader call was still stalled
     assert seen["hold_s"] < r.limits.watchdog_s / 8, seen  # never the quarter watchdog wait on System 0's lock
     assert r.s0.arm_writes == seen["writes"]  # no arm write after the hold
-    after = [c for c in calls if c[1]]
-    assert after == [], f"leader writes started after the latch: {after}"
+    after = [c[:2] for c in calls if c[2]]
+    on_after = [("torque_leader", (True,))] if site == "torque_off" else []  # off went out: on again after the stop
+    assert after == on_after, f"leader writes started after the latch: {after}"
+    if site == "torque_off":
+        assert r.device.torque is True

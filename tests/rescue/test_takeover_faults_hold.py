@@ -2,7 +2,8 @@
 refusing a leader outside its limits, a disconnected leader, a policy error while the policy comes back, a timeout)
 latches System 0 before anything is recorded, then a ``takeover_transition`` names the cause and a ``takeover_end``
 closes the take. An episode that ends with a take on closes it too, and a file whose takeover has no ``takeover_end``
-is never marked whole. Leader torque after a fault stays as it was (a held leader stays held)."""
+is never marked whole. Leader torque after a fault stays on if it was on (a held leader stays held), and a released one
+comes back on (``test_takeover_leader_torque_at_every_way_out.py``)."""
 import numpy as np
 import pytest
 from takeover_kit import ROLE, ScriptedOperator, events, rig

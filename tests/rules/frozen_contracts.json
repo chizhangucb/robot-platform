@@ -35,6 +35,10 @@
     "2": {
       "sha256": "9c7ee4ad825c514774a8939e293934b4aef475e5ef3e8694b1afdcb3c39d31a3",
       "adr": "docs/adr/0014-system0-row-deadline.md"
+    },
+    "3": {
+      "sha256": "9c7ee4ad825c514774a8939e293934b4aef475e5ef3e8694b1afdcb3c39d31a3",
+      "adr": "docs/adr/0022-leader-torque-on-while-stopped.md"
     }
   }
 }
