@@ -305,3 +305,24 @@ def test_an_open_that_cannot_record_its_first_open_is_refused_and_records_nothin
     a = _ctx(new_id("ws"))  # the first open that records it; made after
     cal.SimCalibrationDevice(home / "work" / "stations" / "sim6" / "device").write_calibration("follower", MARKER)
     assert _ctx(a.workspace).device.read_calibration("follower") == cal.SIM6_NOMINAL
+
+
+@pytest.mark.parametrize("code", ["ENOTSUP", "EOPNOTSUPP", "EPERM"])
+def test_a_home_with_no_hard_links_still_records_its_first_open(home, monkeypatch, code):
+    """CHI-1419: FAT, exFAT and some SMB or FUSE mounts refuse a hard link. The record is then written with an
+    exclusive create, so the home still opens, keeps its first open and moves nothing to a station made since."""
+    import errno
+
+    from rplat.station import folder
+
+    def no_links(*a):
+        raise OSError(getattr(errno, code), "no hard links here")
+
+    monkeypatch.setattr(folder.os, "link", no_links)
+    a = _ctx(new_id("ws"))  # the first open: recorded without a link
+    first = (home / folder.FIRST_OPEN).read_text()
+    Platform(Config.load())  # opens again, the record as it was
+    assert (home / folder.FIRST_OPEN).read_text() == first
+    assert [p.name for p in home.iterdir() if p.name.startswith(folder.FIRST_OPEN + ".")] == []  # no temp file left
+    cal.SimCalibrationDevice(home / "work" / "stations" / "sim6" / "device").write_calibration("follower", MARKER)
+    assert _ctx(a.workspace).device.read_calibration("follower") == cal.SIM6_NOMINAL
