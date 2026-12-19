@@ -59,6 +59,12 @@ jobs:
           uv run python tests/rules/commit_messages.py
           ${{ github.event.pull_request.base.sha }}
           ${{ github.event.pull_request.head.sha }}
+      - name: The line length baseline only shrinks
+        if: github.event_name == 'pull_request' && !cancelled()
+        run: >
+          uv run python tests/rules/line_length_baseline.py
+          ${{ github.event.pull_request.base.sha }}
+          ${{ github.event.pull_request.head.sha }}
       - name: Count every collected test
         if: ${{ !cancelled() }}
         run: uv run pytest --collect-only -q -m "not slow" | tail -n 1 | tee collected.txt
