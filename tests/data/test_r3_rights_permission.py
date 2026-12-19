@@ -4,7 +4,6 @@ Admin in ``ROLE_PERMISSIONS`` (ADR 0012), not the Admin role by name; the member
 
 A member without the permission is refused by name, in its own workspace, in another workspace, and whatever
 stations its roles give it."""
-
 import inspect
 from types import SimpleNamespace
 
@@ -49,29 +48,14 @@ def world(tmp_path):
 
     def imported(ws, name):
         src = LeRobotImport(write_dataset(tmp_path / name, episodes=1, video=False, license=None))
-        written = write_sessions(
-            src.episodes(10**6),
-            Target(ws, new_id("sta"), new_id("snap"), "ab" * 32, tmp_path / "raw"),
-            src.provenance(),
-            nominal_hz=src.fps,
-        )
+        written = write_sessions(src.episodes(10**6), Target(ws, new_id("sta"), new_id("snap"), "ab" * 32,
+                                                             tmp_path / "raw"), src.provenance(), nominal_hz=src.fps)
         assert all(r.gate_passed for r in index_and_gate_all(written, idx))
         return next(e.id for e in idx.episodes() if e.session_id == written[0].session_id)
 
-    return SimpleNamespace(
-        meta=plat.meta,
-        access=access,
-        idx=idx,
-        a=a,
-        b=b,
-        s1=s1,
-        alice=members["alice@example.com"],
-        bob=bob,
-        eve=eve,
-        dora=dora_id,
-        ep_a=imported(a, "dsa"),
-        ep_b=imported(b, "dsb"),
-    )
+    return SimpleNamespace(meta=plat.meta, access=access, idx=idx, a=a, b=b, s1=s1,
+                           alice=members["alice@example.com"], bob=bob, eve=eve, dora=dora_id,
+                           ep_a=imported(a, "dsa"), ep_b=imported(b, "dsb"))
 
 
 def _undecided(w, ep):
@@ -94,9 +78,8 @@ def test_an_admin_decides_and_members_without_the_permission_are_refused_by_name
     for who, holds in ((w.bob, "['operator']"), (w.eve, "['engineer']")):  # bob may start sessions on s1
         with pytest.raises(RightsRefused) as e:
             w.idx.add_label(w.ep_a, "license", "apache-2.0", member_id=who, meta=w.meta)
-        assert str(e.value) == (
-            f"member {who} holds {holds}; deciding rights needs admin (the rights:decide permission)"
-        )
+        assert str(e.value) == (f"member {who} holds {holds}; deciding rights needs admin (the rights:decide "
+                                "permission)")
     assert w.idx.episode(w.ep_a).rights.license == "mit"
 
 
@@ -162,9 +145,8 @@ def _agent(w):
 
     mid = new_id("mem")
     w.meta.put(Member(id=mid, workspace_id=w.a, kind="agent", display_name="bot", login_subject=f"agent:{mid}"))
-    w.meta.put(
-        Role(id=derived_id("role", mid, ENGINEER), workspace_id=w.a, member_id=mid, name=ENGINEER, granted_by=w.alice)
-    )
+    w.meta.put(Role(id=derived_id("role", mid, ENGINEER), workspace_id=w.a, member_id=mid, name=ENGINEER,
+                    granted_by=w.alice))
     return mid
 
 

@@ -4,7 +4,6 @@ Teleop readings are checked against where the arm is, by joint name (findings 1,
 strictly increasing (3); a session is sealed, cleaned up and indexed on every exit path, Ctrl-C included (6 to 9);
 the outcome label can be checked from the raw file (10).
 """
-
 import re
 import threading
 
@@ -115,7 +114,7 @@ def drive(tmp_path, dev, episode_s=1.0, **kw):
         err = e
     r.loop.close()
     r.writer.close()
-    writes = [np.asarray(a, dtype=float) for a in list(r.robot.sent)[mark.get("i", len(r.robot.sent)) :]]
+    writes = [np.asarray(a, dtype=float) for a in list(r.robot.sent)[mark.get("i", len(r.robot.sent)):]]
     return r, err, writes
 
 
@@ -174,51 +173,31 @@ def test_one_calls_budget_is_system0_max_speed_over_the_call_capped_by_max_step_
 
 def test_a_jump_in_collect_ends_aborted_and_is_never_labelled_a_demo(tmp_path):
     p = Platform.ephemeral(tmp_path / "home")
-    out = collect_sim_session(
-        p,
-        SimWiring(control_hz=50.0),
-        teleop=Probe("jump", good=20),
-        episodes=2,
-        episode_s=1.0,
-        workspace_id=snap.LOCAL_WORKSPACE_ID,
-        allow_fakes=True,
-        sim_time=True,
-        threaded=False,
-    )
+    out = collect_sim_session(p, SimWiring(control_hz=50.0), teleop=Probe("jump", good=20), episodes=2,
+                              episode_s=1.0, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, sim_time=True,
+                              threaded=False)
     assert out.stopped and "jump" in out.stopped and out.committed == 0
     eps = Index(p.home / "index").episodes(out.session_id)
     assert [e.end_reason for e in eps] == ["aborted"] and eps[0].labels == () and eps[0].outcome == "unknown"
     assert all(not v for v in out.labels.values())
 
 
-@pytest.mark.parametrize(
-    "bad,why",
-    [
-        ({"components": JOINTS[:5]}, "joint_names"),
-        ({"components": (*JOINTS[:5], "elbow")}, "joint_names"),
-        ({"arm": "leader"}, "joint_names"),
-        ({"reference": "delta"}, "joint_names"),
-        ({"space": "joint_velocity"}, "joint_names"),
-        ({"units": "deg"}, "joint_names"),
-    ],
-)
+@pytest.mark.parametrize("bad,why", [
+    ({"components": JOINTS[:5]}, "joint_names"),
+    ({"components": (*JOINTS[:5], "elbow")}, "joint_names"),
+    ({"arm": "leader"}, "joint_names"),
+    ({"reference": "delta"}, "joint_names"),
+    ({"space": "joint_velocity"}, "joint_names"),
+    ({"units": "deg"}, "joint_names"),
+])
 def test_a_device_whose_joints_cannot_be_matched_by_name_is_refused(bad, why):
     class Dev(Probe):
         def action_spec(self):
             return spec(**bad)
 
     with pytest.raises(LoadRefused, match=why):
-        TeleopDriver(
-            Dev(),
-            arm=ROLE,
-            joints=JOINTS,
-            horizon=4,
-            dt=0.02,
-            clock_ns=lambda: 0,
-            max_step=dict.fromkeys(JOINTS, 0.1),
-            max_speed=dict.fromkeys(JOINTS, 3.0),
-            steps_per_call=2,
-        )
+        TeleopDriver(Dev(), arm=ROLE, joints=JOINTS, horizon=4, dt=0.02, clock_ns=lambda: 0,
+                     max_step=dict.fromkeys(JOINTS, 0.1), max_speed=dict.fromkeys(JOINTS, 3.0), steps_per_call=2)
 
 
 def test_a_device_with_two_parts_is_refused():
@@ -228,33 +207,15 @@ def test_a_device_with_two_parts_is_refused():
             return ActionSpec(parts=[one, one.model_copy(update={"arm": "other"})])
 
     with pytest.raises(LoadRefused, match="parts"):
-        TeleopDriver(
-            Dev(),
-            arm=ROLE,
-            joints=JOINTS,
-            horizon=4,
-            dt=0.02,
-            clock_ns=lambda: 0,
-            max_step=dict.fromkeys(JOINTS, 0.1),
-            max_speed=dict.fromkeys(JOINTS, 3.0),
-            steps_per_call=2,
-        )
+        TeleopDriver(Dev(), arm=ROLE, joints=JOINTS, horizon=4, dt=0.02, clock_ns=lambda: 0,
+                     max_step=dict.fromkeys(JOINTS, 0.1), max_speed=dict.fromkeys(JOINTS, 3.0), steps_per_call=2)
 
 
 @pytest.mark.parametrize("max_step", [{}, dict.fromkeys(JOINTS, float("nan")), dict.fromkeys(JOINTS, 0.0)])
 def test_a_driver_without_a_step_limit_for_every_joint_is_refused(max_step):
     with pytest.raises(ValueError, match="max_step"):
-        TeleopDriver(
-            Probe(),
-            arm=ROLE,
-            joints=JOINTS,
-            horizon=4,
-            dt=0.02,
-            clock_ns=lambda: 0,
-            max_step=max_step,
-            max_speed=dict.fromkeys(JOINTS, 3.0),
-            steps_per_call=2,
-        )
+        TeleopDriver(Probe(), arm=ROLE, joints=JOINTS, horizon=4, dt=0.02, clock_ns=lambda: 0, max_step=max_step,
+                     max_speed=dict.fromkeys(JOINTS, 3.0), steps_per_call=2)
 
 
 # ---------------------------------------------------------------- finding 2: joints by name everywhere
@@ -350,19 +311,10 @@ class Bad(Probe):
         return TeleopReading(r.time_ns, tuple(v), True)
 
 
-@pytest.mark.parametrize(
-    "dev,reason",
-    [
-        (Raises(), "leader bus read failed"),
-        (Bad("stall"), "time_not_increasing"),
-        (Bad("nan"), "not_finite"),
-        (Bad("inf"), "not_finite"),
-        (Bad("shape"), "wrong_shape"),
-        (Probe("jump"), "jump"),
-        (Probe("order"), "jump"),
-        (Probe("nan_time"), "time_not_finite"),
-    ],
-)
+@pytest.mark.parametrize("dev,reason", [
+    (Raises(), "leader bus read failed"), (Bad("stall"), "time_not_increasing"), (Bad("nan"), "not_finite"),
+    (Bad("inf"), "not_finite"), (Bad("shape"), "wrong_shape"), (Probe("jump"), "jump"), (Probe("order"), "jump"),
+    (Probe("nan_time"), "time_not_finite")])
 def test_every_bad_teleop_probe_stops_with_a_named_reason_and_sends_no_command(tmp_path, dev, reason):
     r, err, after = drive(tmp_path, dev)
     assert err is not None and reason in str(err), err
@@ -420,26 +372,15 @@ class Tracked:
 
 def collect1(home, **kw):
     kw = {"teleop": "sim_leader", "episodes": 1, "episode_s": 0.2, "sim_time": True, "threaded": False, **kw}
-    return collect_sim_session(
-        Platform.ephemeral(home),
-        SimWiring(control_hz=50.0),
-        workspace_id=snap.LOCAL_WORKSPACE_ID,
-        allow_fakes=True,
-        **kw,
-    )
+    return collect_sim_session(Platform.ephemeral(home), SimWiring(control_hz=50.0),
+                               workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, **kw)
 
 
 def files(home):
     idx = Index(home / "index")
     keys = {r["raw_log_key"] for r in idx.rows("session")}
-    return (
-        [
-            (p.name, SessionReader(p).sealed, f"sessions/{p.name}" in keys)
-            for p in sorted((home / "sessions").glob("*.mcap"))
-        ]
-        if (home / "sessions").exists()
-        else []
-    )
+    return [(p.name, SessionReader(p).sealed, f"sessions/{p.name}" in keys) for p in
+            sorted((home / "sessions").glob("*.mcap"))] if (home / "sessions").exists() else []
 
 
 def test_ctrl_c_while_sealing_still_closes_the_sim_and_the_device_and_indexes_the_sealed_file(tmp_path, monkeypatch):
@@ -545,18 +486,9 @@ def test_ctrl_c_in_an_a06_run_also_seals_indexes_and_closes(tmp_path, monkeypatc
         raise KeyboardInterrupt()
 
     with pytest.raises(SessionInterrupted) as got:
-        run_sim_session(
-            Platform.ephemeral(tmp_path / "home"),
-            SimWiring(control_hz=50.0),
-            episodes=2,
-            policy_name="scripted",
-            episode_s=0.3,
-            workspace_id=snap.LOCAL_WORKSPACE_ID,
-            allow_fakes=True,
-            sim_time=True,
-            threaded=False,
-            on_episode=ctrl_c,
-        )
+        run_sim_session(Platform.ephemeral(tmp_path / "home"), SimWiring(control_hz=50.0), episodes=2,
+                        policy_name="scripted", episode_s=0.3, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, sim_time=True,
+                        threaded=False, on_episode=ctrl_c)
     assert t.leaked() == []
     assert [(s, i) for _, s, i in files(tmp_path / "home")] == [(True, True)]
     assert got.value.result.file_state == FILE_INDEXED
@@ -565,18 +497,9 @@ def test_ctrl_c_in_an_a06_run_also_seals_indexes_and_closes(tmp_path, monkeypatc
 def test_a_refused_a06_setup_leaves_no_file_and_no_live_sim(tmp_path, monkeypatch):
     t = Tracked(monkeypatch)
     with pytest.raises(ValueError, match="steps_per_call"):  # refused after the simulator is open
-        run_sim_session(
-            Platform.ephemeral(tmp_path / "home"),
-            SimWiring(control_hz=50.0),
-            episodes=1,
-            policy_name="scripted",
-            steps_per_call=5,
-            horizon=2,
-            workspace_id=snap.LOCAL_WORKSPACE_ID,
-            allow_fakes=True,
-            sim_time=True,
-            threaded=False,
-        )
+        run_sim_session(Platform.ephemeral(tmp_path / "home"), SimWiring(control_hz=50.0), episodes=1,
+                        policy_name="scripted", steps_per_call=5, horizon=2, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True,
+                        sim_time=True, threaded=False)
     assert t.leaked() == [] and files(tmp_path / "home") == []
 
 
@@ -585,17 +508,8 @@ def test_a_refused_a06_setup_leaves_no_file_and_no_live_sim(tmp_path, monkeypatc
 
 def test_the_outcome_label_can_be_checked_from_the_raw_file(tmp_path):
     p = Platform.ephemeral(tmp_path / "home")
-    out = collect_sim_session(
-        p,
-        SimWiring(control_hz=50.0),
-        teleop="scripted_expert",
-        episodes=2,
-        episode_s=8.0,
-        workspace_id=snap.LOCAL_WORKSPACE_ID,
-        allow_fakes=True,
-        sim_time=True,
-        threaded=False,
-    )
+    out = collect_sim_session(p, SimWiring(control_hz=50.0), teleop="scripted_expert", episodes=2, episode_s=8.0,
+                              workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, sim_time=True, threaded=False)
     assert out.committed == 2
     idx = Index(p.home / "index")
     for e in SessionReader(out.path).events():
@@ -610,19 +524,10 @@ def test_the_outcome_label_can_be_checked_from_the_raw_file(tmp_path):
 def test_with_defaults_an_a06_episode_end_records_nothing_new_but_its_outcome_evidence(tmp_path):
     """S3 round 2: ``rplat run`` records the outcome it reads (``task_success()``) as ``outcome_evidence``, so a run
     cut before its outcomes reach the index gets them back from catch-up. Nothing else new is recorded."""
-    out = run_sim_session(
-        Platform.ephemeral(tmp_path / "home"),
-        SimWiring(control_hz=50.0),
-        episodes=1,
-        policy_name="scripted",
-        episode_s=0.3,
-        workspace_id=snap.LOCAL_WORKSPACE_ID,
-        allow_fakes=True,
-        sim_time=True,
-        threaded=False,
-    )
+    out = run_sim_session(Platform.ephemeral(tmp_path / "home"), SimWiring(control_hz=50.0), episodes=1,
+                          policy_name="scripted", episode_s=0.3, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, sim_time=True,
+                          threaded=False)
     data = [e["data"] for e in SessionReader(out.path).events() if e["type"] == "episode_end"]
     assert data and all(set(d) <= {"episode_id", "reason", "outcome_evidence"} for d in data)
-    assert all(
-        d["outcome_evidence"] == {"outcome": o.outcome} for d, o in zip(data, out.episodes) if "outcome_evidence" in d
-    )
+    assert all(d["outcome_evidence"] == {"outcome": o.outcome} for d, o in zip(data, out.episodes)
+               if "outcome_evidence" in d)

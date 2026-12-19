@@ -1,5 +1,4 @@
 """Lesson: the watchdog is mandatory (Aftershock removed it)."""
-
 import dataclasses
 
 import pytest

@@ -1,5 +1,4 @@
 """Builders for the export and retention tests: a world with labelled episodes and a revision of them."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -20,24 +19,10 @@ def admin_of(meta, workspace_id: str) -> str:
     if meta.try_get(Member, mem) is None:
         if meta.try_get(Workspace, workspace_id) is None:
             meta.put(Workspace(id=workspace_id, workspace_id=workspace_id, name="test workspace"))
-        meta.put(
-            Member(
-                id=mem,
-                workspace_id=workspace_id,
-                kind="person",
-                display_name="admin@example.com",
-                login_subject="test-admin",
-            )
-        )
-        meta.put(
-            Role(
-                id=derived_id("role", mem, "admin"),
-                workspace_id=workspace_id,
-                member_id=mem,
-                name="admin",
-                granted_by=mem,
-            )
-        )
+        meta.put(Member(id=mem, workspace_id=workspace_id, kind="person", display_name="admin@example.com",
+                        login_subject="test-admin"))
+        meta.put(Role(id=derived_id("role", mem, "admin"), workspace_id=workspace_id, member_id=mem, name="admin",
+                      granted_by=mem))
     return mem
 
 
@@ -70,7 +55,8 @@ def admin_grant(index, episode_id: str, fmt: str, tmp_path, license: str | None 
     return meta
 
 
-def side_door_grant(index, episode_id: str, fmt: str, member_id: str | None = None, time_ns: int | None = None) -> None:
+def side_door_grant(index, episode_id: str, fmt: str, member_id: str | None = None,
+                    time_ns: int | None = None) -> None:
     """An ``allowed_export`` row written straight into the index's label table, past every check: what main's
     ``add_label`` wrote before R2 (no member, no role, no rights check), an older writer or a hand edit. A test of how
     readers treat such a row uses this; nothing in rplat writes one now."""
@@ -79,27 +65,14 @@ def side_door_grant(index, episode_id: str, fmt: str, member_id: str | None = No
     with index._locked():
         snap = index.snapshot(("episode", "label"))
         row = next(r for r in snap["episode"] if r["episode_id"] == episode_id)
-        index._commit(
-            {
-                "label": [
-                    *snap["label"],
-                    {
-                        "workspace_id": row["workspace_id"],
-                        "session_id": row["session_id"],
-                        "episode_id": episode_id,
-                        "key": "allowed_export",
-                        "value": fmt,
-                        "member_id": member_id,
-                        "time_ns": time.time_ns() if time_ns is None else time_ns,
-                    },
-                ]
-            }
-        )
+        index._commit({"label": [*snap["label"], {"workspace_id": row["workspace_id"], "session_id": row["session_id"],
+                                                   "episode_id": episode_id, "key": "allowed_export", "value": fmt,
+                                                   "member_id": member_id,
+                                                   "time_ns": time.time_ns() if time_ns is None else time_ns}]})
 
 
-def side_door_license(
-    index, episode_id: str, value: str, member_id: str | None = None, time_ns: int | None = None
-) -> None:
+def side_door_license(index, episode_id: str, value: str, member_id: str | None = None,
+                      time_ns: int | None = None) -> None:
     """A ``license`` row written straight into the index's label table, past ``add_label`` and its checks: what an
     older writer, a hand edit or a bug could leave. Readers must not trust it more than its marks allow."""
     import time
@@ -107,22 +80,10 @@ def side_door_license(
     with index._locked():
         snap = index.snapshot(("episode", "label"))
         row = next(r for r in snap["episode"] if r["episode_id"] == episode_id)
-        index._commit(
-            {
-                "label": [
-                    *snap["label"],
-                    {
-                        "workspace_id": row["workspace_id"],
-                        "session_id": row["session_id"],
-                        "episode_id": episode_id,
-                        "key": "license",
-                        "value": value,
-                        "member_id": member_id,
-                        "time_ns": time.time_ns() if time_ns is None else time_ns,
-                    },
-                ]
-            }
-        )
+        index._commit({"label": [*snap["label"], {"workspace_id": row["workspace_id"], "session_id": row["session_id"],
+                                                   "episode_id": episode_id, "key": "license", "value": value,
+                                                   "member_id": member_id,
+                                                   "time_ns": time.time_ns() if time_ns is None else time_ns}]})
 
 
 def allow(world: World, ids, formats=ALL, license: str | None = "internal") -> None:
@@ -154,14 +115,5 @@ def revision(world: World, specs, *, formats=ALL, sessions: int = 1):
 def pattern_specs(n: int = 2, **kw) -> list[EpSpec]:
     """Episodes where steps 0 to 9 are the policy's and from step 10 a person has taken over (phase correcting), so
     the intervention flag has both. Commanded is applied plus 0.01, so the two actions always differ."""
-    return [
-        EpSpec(
-            lead=4,
-            move=20,
-            trail=4,
-            control={i: "policy" for i in range(10)},
-            phases={i: "correcting" for i in range(10, 28)},
-            **kw,
-        )
-        for _ in range(n)
-    ]
+    return [EpSpec(lead=4, move=20, trail=4, control={i: "policy" for i in range(10)},
+                   phases={i: "correcting" for i in range(10, 28)}, **kw) for _ in range(n)]

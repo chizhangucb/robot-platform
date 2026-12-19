@@ -1,5 +1,4 @@
 """A07: teleop in the control loop, hands-free collection, labels after commit, coverage of placements."""
-
 import hashlib
 from pathlib import Path
 import threading
@@ -44,14 +43,12 @@ def sha(path):
 def collect(tmp_path, teleop="sim_leader", **kw):
     kw = {"episodes": 2, "episode_s": 1.0, "sim_time": True, "threaded": False, **kw}
     p = Platform.ephemeral(tmp_path / "home")
-    r = collect_sim_session(
-        p, SimWiring(control_hz=50.0), teleop=teleop, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, **kw
-    )
+    r = collect_sim_session(p, SimWiring(control_hz=50.0), teleop=teleop, workspace_id=snap.LOCAL_WORKSPACE_ID,
+                            allow_fakes=True, **kw)
     return p, r
 
 
 # ---------------------------------------------------------------- the three adapters
-
 
 def test_keyboard_moves_a_joint_while_a_key_is_held_and_engages_only_then():
     held = {"q"}
@@ -83,9 +80,7 @@ def test_keyboard_refuses_a_bad_keymap_and_a_read_before_connect():
 
 def test_sim_leader_follows_its_path_from_where_the_follower_is():
     t = [0]
-    dev = SimLeader(
-        waypoints=[(0.5,) * 6], speed=1.0, tremor=0.0, clock_ns=lambda: t.__setitem__(0, t[0] + 10**8) or t[0]
-    )
+    dev = SimLeader(waypoints=[(0.5,) * 6], speed=1.0, tremor=0.0, clock_ns=lambda: t.__setitem__(0, t[0] + 10**8) or t[0])
     dev.connect()
     dev.begin((0.1,) * 6)
     first = dev.read().values
@@ -123,7 +118,6 @@ def test_the_expert_fails_closed_on_a_ball_it_cannot_reach():
 
 # ---------------------------------------------------------------- frames are human, through the loop
 
-
 def test_teleop_rows_are_tagged_human_and_the_episode_has_no_checkpoint(tmp_path):
     r = teleop_rig(tmp_path, SimLeader(waypoints=[(0.2,) * 6], speed=0.5), episode_s=1.0)
     res = r.loop.run_episode(ic())
@@ -142,22 +136,16 @@ def test_teleop_rows_are_tagged_human_and_the_episode_has_no_checkpoint(tmp_path
     assert start["data"]["checkpoint_id"] is None
     chunks = list(rd.messages(["/policy/chunk"]))
     assert chunks and all(m.data["checkpoint_id"] == "" for m in chunks)  # ADR 0007: a person is not a checkpoint
-    assert all(
-        set(m.data["names"])
-        == {
-            f"{ROLE}/{j}"
-            for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
-        }
-        for m in chunks
-    )  # joint targets only
+    assert all(set(m.data["names"]) == {f"{ROLE}/{j}" for j in
+                                        ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll",
+                                         "gripper")} for m in chunks)  # joint targets only
 
 
 def test_teleop_commands_go_through_system0_only(tmp_path):
     """A fast device inside the read bound (2.8 rad/s, under sim6's 3 rad/s: S2 refuses faster) is followed only as
     fast as System 0 lets the arm move."""
-    r = teleop_rig(
-        tmp_path, SimLeader(waypoints=[(1.0, 0.5, 1.0, 0.5, 0.5, 0.5)], speed=2.8, tremor=0.0), episode_s=1.0
-    )
+    r = teleop_rig(tmp_path, SimLeader(waypoints=[(1.0, 0.5, 1.0, 0.5, 0.5, 0.5)], speed=2.8, tremor=0.0),
+                   episode_s=1.0)
     res = r.loop.run_episode(ic())
     r.loop.close()
     r.writer.close()
@@ -183,7 +171,6 @@ def test_a_device_asking_for_the_moon_is_refused_not_followed(tmp_path):
 
 
 # ---------------------------------------------------------------- a bad source never ends finished
-
 
 def test_a_source_that_raises_holds_system0_and_aborts(tmp_path):
     class Breaks(SimLeader):
@@ -308,7 +295,6 @@ def test_policy_state_does_not_leak_between_takes(tmp_path):
 
 # ---------------------------------------------------------------- the whole flow
 
-
 def test_collect_commits_labels_and_maps_coverage_hands_free(tmp_path):
     p, r = collect(tmp_path, "scripted_expert", episodes=3, episode_s=8.0)
     assert r.stopped is None and r.committed == 3 and r.gate_passed is True
@@ -350,33 +336,18 @@ def test_coverage_counts_match_the_recorded_placements(tmp_path):
 
 def test_a_second_spread_run_fills_cells_the_first_left_empty(tmp_path):
     p, a = collect(tmp_path, episodes=2, placement="spread")
-    b = collect_sim_session(
-        p,
-        SimWiring(control_hz=50.0),
-        teleop="sim_leader",
-        episodes=2,
-        workspace_id=snap.LOCAL_WORKSPACE_ID,
-        allow_fakes=True,
-        sim_time=True,
-        threaded=False,
-        episode_s=1.0,
-        placement="spread",
-    )
+    b = collect_sim_session(p, SimWiring(control_hz=50.0), teleop="sim_leader", episodes=2,
+                            workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, sim_time=True, threaded=False,
+                            episode_s=1.0, placement="spread")
     ca, cb = a.coverage["counts"], b.coverage["counts"]
     assert not set(ca) & set(cb)
 
 
 # ---------------------------------------------------------------- coverage unit
 
-
 def ep(ball):
-    return Episode(
-        workspace_id="ws_aaaaaaaaaaaaaaaa",
-        session_id="ses_aaaaaaaaaaaaaaaa",
-        station_id="sta_aaaaaaaaaaaaaaaa",
-        index=0,
-        initial_condition=InitialCondition(objects={"ball": ball} if ball else {}),
-    )
+    return Episode(workspace_id="ws_aaaaaaaaaaaaaaaa", session_id="ses_aaaaaaaaaaaaaaaa", station_id="sta_aaaaaaaaaaaaaaaa",
+                   index=0, initial_condition=InitialCondition(objects={"ball": ball} if ball else {}))
 
 
 def test_coverage_counts_cells_outside_and_unplaced_separately():
@@ -402,7 +373,6 @@ def test_a_bad_grid_is_refused(bad):
 
 # ---------------------------------------------------------------- labels after commit
 
-
 def test_a_label_is_a_new_row_and_the_sealed_session_is_unchanged(tmp_path):
     p, r = collect(tmp_path, episodes=1)
     idx = Index(p.home / "index")
@@ -415,10 +385,8 @@ def test_a_label_is_a_new_row_and_the_sealed_session_is_unchanged(tmp_path):
     assert sha(r.path) == before and SessionReader(r.path).sealed
 
 
-@pytest.mark.parametrize(
-    "bad,why",
-    [("unsealed", "not sealed"), ("failed", "failed"), ("no_commit", "no commit"), ("incomplete", "no commit")],
-)
+@pytest.mark.parametrize("bad,why", [("unsealed", "not sealed"), ("failed", "failed"),
+                                     ("no_commit", "no commit"), ("incomplete", "no commit")])
 def test_a_label_on_an_unsealed_failed_or_uncommitted_recording_is_refused(tmp_path, bad, why):
     from rplat.data.index import Built
     from rplat.schema import Event
@@ -430,16 +398,8 @@ def test_a_label_on_an_unsealed_failed_or_uncommitted_recording_is_refused(tmp_p
     if bad == "unsealed":
         ses = ses.model_copy(update={"sealed": False})
     elif bad == "failed":
-        evs = [
-            *evs,
-            Event(
-                workspace_id=ses.workspace_id,
-                session_id=ses.id,
-                type="record_failed",
-                log_time_ns=evs[-1].log_time_ns,
-                data={"error": "disk full"},
-            ),
-        ]
+        evs = [*evs, Event(workspace_id=ses.workspace_id, session_id=ses.id, type="record_failed",
+                           log_time_ns=evs[-1].log_time_ns, data={"error": "disk full"})]
     elif bad == "no_commit":
         evs = [e for e in evs if e.type != "episode_commit"]
     else:
@@ -482,20 +442,13 @@ def test_an_aborted_episode_is_not_labelled_as_a_finished_demo(tmp_path):
 
 # ---------------------------------------------------------------- refusals before anything moves
 
-
 def test_a_fake_teleop_is_refused_without_allow_fakes(tmp_path):
     from rplat.config import ConfigError
 
     p = Platform.ephemeral(tmp_path / "home")
     with pytest.raises(ConfigError, match="fake"):
-        collect_sim_session(
-            p,
-            SimWiring(control_hz=50.0),
-            teleop="sim_leader",
-            episodes=1,
-            workspace_id=snap.LOCAL_WORKSPACE_ID,
-            allow_fakes=False,
-        )
+        collect_sim_session(p, SimWiring(control_hz=50.0), teleop="sim_leader", episodes=1,
+                            workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=False)
 
 
 @pytest.mark.parametrize("kw", [{"episodes": 0}, {"episodes": True}, {"placement": "nowhere"}])
@@ -508,24 +461,14 @@ def test_bad_options_are_refused(tmp_path, kw):
 
 # ---------------------------------------------------------------- self-check: cleanup and the data source
 
-
 def test_a_refused_setup_leaves_no_session_file_and_no_live_sim(tmp_path):
     from rplat.station.executor import LoadRefused
 
     p = Platform.ephemeral(tmp_path / "home")
     with pytest.raises(LoadRefused):
-        collect_sim_session(
-            p,
-            SimWiring(control_hz=50.0),
-            teleop="sim_leader",
-            episodes=1,
-            steps_per_call=2,
-            horizon=2,
-            workspace_id=snap.LOCAL_WORKSPACE_ID,
-            allow_fakes=True,
-            sim_time=True,
-            threaded=False,
-        )
+        collect_sim_session(p, SimWiring(control_hz=50.0), teleop="sim_leader", episodes=1, steps_per_call=2,
+                            horizon=2, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, sim_time=True,
+                            threaded=False)
     assert list((p.home / "sessions").glob("*.mcap")) == []
 
 
@@ -536,8 +479,7 @@ def test_the_data_source_reads_a_committed_teleop_session_with_human_frames(tmp_
     (ep,) = list(TeleopDataSource(sessions=[r.path]).episodes(5))
     assert ep.rights["license"] and r.session_id in ep.rights["origin"]
     assert {f.control_source for f in ep.frames} <= {"human", "scripted_skill"} and "human" in {
-        f.control_source for f in ep.frames
-    }
+        f.control_source for f in ep.frames}
     assert all(f.action is not None and len(f.action) == len(ep.action_names) for f in ep.frames)
 
 
@@ -547,16 +489,9 @@ def test_the_data_source_refuses_a_session_whose_recording_failed(tmp_path):
     from rplat.schema import new_id
 
     path = tmp_path / "bad.mcap"
-    meta = SessionMeta(
-        session_id=new_id("ses"),
-        workspace_id=new_id("ws"),
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="0" * 64,
-        mode="teleop",
-        planner_adapter="none",
-        started_at_ns=1,
-    )
+    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
+                       snapshot_id=new_id("snap"), snapshot_digest="0" * 64, mode="teleop", planner_adapter="none",
+                       started_at_ns=1)
     w = SessionWriter(path, meta)
     w.event("record_failed", {"part": "joint_states", "error": "disk full"})
     w.close()

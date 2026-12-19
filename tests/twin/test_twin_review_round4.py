@@ -3,7 +3,6 @@
 Coverage is derived from the scene and the base manifest, never read from a stored result; image elements are checked
 before conversion; NumPy numbers are numbers everywhere (one shared check); blank names are refused.
 """
-
 import json
 
 import numpy as np
@@ -80,16 +79,8 @@ def test_an_l1_geometry_gate_still_covers_the_manifest(sim6_scene):
 def test_a_hand_built_result_that_covers_too_little_does_not_hold(sim6_scene):
     l2 = upgrade(sim6_scene, "L2")
     d = l2.digest()
-    thin = GateResult(
-        "geometry",
-        d,
-        True,
-        "max abs error",
-        0.0,
-        0.001,
-        1,
-        {"errors": {"geometry.ball.radius_m": 0.0}, "missing": [], "uncovered": []},
-    )
+    thin = GateResult("geometry", d, True, "max abs error", 0.0, 0.001, 1,
+                      {"errors": {"geometry.ball.radius_m": 0.0}, "missing": [], "uncovered": []})
     st = TwinState()
     st.record(thin, d)
     st.record(gates.contact_gate(l2, [0] * 5, [0] * 5, 0.01), d)
@@ -109,18 +100,10 @@ def test_a_compared_key_the_scene_lacks_does_not_count(sim6_scene):
 # ------------------------------------------------------------ 2. image elements
 
 
-@pytest.mark.parametrize(
-    "bad",
-    [
-        [[False, 0.0]],
-        [[0.0, np.bool_(True)]],
-        [[0.0, "0"]],
-        np.array([[0.0, True]], dtype=object),
-        np.array([[0.0, 0.5]], dtype=object),
-        np.zeros((2, 2), bool),
-        np.array([["a", "b"]]),
-    ],
-)
+@pytest.mark.parametrize("bad", [
+    [[False, 0.0]], [[0.0, np.bool_(True)]], [[0.0, "0"]], np.array([[0.0, True]], dtype=object),
+    np.array([[0.0, 0.5]], dtype=object), np.zeros((2, 2), bool), np.array([["a", "b"]]),
+])
 def test_repro2_boolean_and_text_pixels_are_refused(sim6_scene, bad):
     with pytest.raises(GateError, match="must be numbers"):
         gates.image_gate(sim6_scene, {c: (bad, bad) for c in CAMS}, 0.05)
@@ -141,15 +124,8 @@ def test_repro3_numpy_numbers_are_accepted(sim6_scene):
     assert r.passed and type(r.tolerance) is float
     r = gates.contact_gate(sim6_scene, [0] * 5, [0] * 5, 0.01, np.int64(5))
     assert r.passed and type(r.detail["min_samples"]) is int
-    v = fid.issue_verdict(
-        sim6_scene,
-        TwinState(),
-        "reachability",
-        task="t",
-        successes=np.int64(1),
-        n=np.int64(2),
-        reference_rate=np.float32(0.5),
-    )
+    v = fid.issue_verdict(sim6_scene, TwinState(), "reachability", task="t", successes=np.int64(1), n=np.int64(2),
+                          reference_rate=np.float32(0.5))
     assert v.accepted and type(v.successes) is int and type(v.n) is int
     json.dumps(v.to_dict())
     assert fid.too_good_flags(np.int32(1), np.uint8(2), reference_rate=np.float64(0.5)) == ()
@@ -181,16 +157,8 @@ def test_whole_numbers_take_ints_only(sim6_scene):
 
 def test_a_result_with_numpy_numbers_saves_as_json(sim6_scene):
     d = sim6_scene.digest()
-    r = GateResult(
-        "contact",
-        d,
-        True,
-        "rms residual",
-        np.float32(0.0),
-        np.float32(0.01),
-        np.int64(5),
-        {"min_samples": np.int64(5), "enough_samples": True},
-    )
+    r = GateResult("contact", d, True, "rms residual", np.float32(0.0), np.float32(0.01), np.int64(5),
+                   {"min_samples": np.int64(5), "enough_samples": True})
     st = TwinState()
     st.record(gates.geometry_gate(sim6_scene, good_geom(sim6_scene, off=0), 0.001), d)
     st.record(r, d)
@@ -200,23 +168,11 @@ def test_a_result_with_numpy_numbers_saves_as_json(sim6_scene):
 # ------------------------------------------------------------ 4. names
 
 
-@pytest.mark.parametrize(
-    "field,value",
-    [("twin_of", "   "), ("twin_of", ""), ("twin_of", None), ("task", " \t"), ("twin_id", "  "), ("twin_id", "")],
-)
+@pytest.mark.parametrize("field,value", [("twin_of", "   "), ("twin_of", ""), ("twin_of", None), ("task", " \t"),
+                                         ("twin_id", "  "), ("twin_id", "")])
 def test_repro4_blank_names_are_refused(field, value):
-    base = dict(
-        decision="pipeline_check",
-        required_level="L1",
-        twin_id=None,
-        twin_of="sim6",
-        twin_level="L1",
-        scene_digest="a" * 64,
-        gates_passed=(),
-        task="t",
-        successes=1,
-        n=2,
-    )
+    base = dict(decision="pipeline_check", required_level="L1", twin_id=None, twin_of="sim6", twin_level="L1",
+                scene_digest="a" * 64, gates_passed=(), task="t", successes=1, n=2)
     with pytest.raises(fid.VerdictRefused):
         fid.SimVerdict(**{**base, field: value})
 

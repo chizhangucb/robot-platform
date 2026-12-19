@@ -4,7 +4,6 @@ LeRobot's own ``from_pretrained`` loads weights with ``strict=False``: a tensor 
 model's random init and only a log line says so. The first test shows that hazard on LeRobot itself; the rest show
 that rplat's ``preflight`` and ``load`` refuse every such artifact, naming the tensors, and never hold a half
 loaded model."""
-
 import importlib.util
 
 import pytest
@@ -50,16 +49,13 @@ def test_lerobots_own_loader_keeps_a_missing_tensor_at_its_random_init(tmp_path)
     assert not torch.equal(loaded.state_dict()[DROPPED], saved)  # silently a random tensor
 
 
-@pytest.mark.parametrize(
-    "change, why",
-    [
-        (lambda t: t.pop(DROPPED), "missing from the weights, so they would keep their random init"),
-        (lambda t: t.update(extra=torch.zeros(2)), "the model does not have"),
-        (lambda t: t.update({DROPPED: torch.zeros(3, 3)}), f"tensor {DROPPED} is \\(3, 3\\)"),
-        (lambda t: t.update({DROPPED: t[DROPPED].double()}), "torch.float64"),
-        (lambda t: t[DROPPED].fill_(float("nan")), "holds NaN or infinity"),
-    ],
-)
+@pytest.mark.parametrize("change, why", [
+    (lambda t: t.pop(DROPPED), "missing from the weights, so they would keep their random init"),
+    (lambda t: t.update(extra=torch.zeros(2)), "the model does not have"),
+    (lambda t: t.update({DROPPED: torch.zeros(3, 3)}), f"tensor {DROPPED} is \\(3, 3\\)"),
+    (lambda t: t.update({DROPPED: t[DROPPED].double()}), "torch.float64"),
+    (lambda t: t[DROPPED].fill_(float("nan")), "holds NaN or infinity"),
+])
 def test_preflight_and_load_refuse_weights_that_do_not_cover_the_model(change, why):
     p, data = _saved()
     bad = _with_weights(data, change)

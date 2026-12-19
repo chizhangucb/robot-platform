@@ -1,6 +1,5 @@
 """A11 stage advisor: three canned A08 comparisons give continue, climb and stop. It only recommends: it writes
 nothing and starts nothing, and refuses a comparison that does not check out."""
-
 from __future__ import annotations
 
 import pytest
@@ -15,11 +14,9 @@ def test_three_canned_comparisons_give_continue_climb_and_stop():
     b, s, w = better(), same(), worse()
     assert (b.c.decision, s.c.decision, w.c.decision) == ("candidate_better", "no_difference", "candidate_worse")
     assert not (b.c.exploratory or s.c.exploratory or w.c.exploratory)
-    got = [
-        advise_stored(b.meta, b.c.id, rung_of_candidate=1),
-        advise_stored(s.meta, s.c.id, rung_of_candidate=1),
-        advise_stored(w.meta, w.c.id, rung_of_candidate=6),
-    ]
+    got = [advise_stored(b.meta, b.c.id, rung_of_candidate=1),
+           advise_stored(s.meta, s.c.id, rung_of_candidate=1),
+           advise_stored(w.meta, w.c.id, rung_of_candidate=6)]
     assert [a.verdict for a in got] == ["continue", "climb", "stop"]
     assert "still pays" in got[0].reasons[0]
     assert got[1].next_rung == 2 and "climb to rung 2 (bc_large)" in got[1].reasons[0]
@@ -75,13 +72,8 @@ def test_the_advisor_module_cannot_start_anything():
     import rplat.improve.advisor as mod
 
     names = {n.module for n in ast.walk(ast.parse(inspect.getsource(mod))) if isinstance(n, ast.ImportFrom)}
-    assert not names & {
-        "rplat.improve.queue",
-        "rplat.improve.checkpoint",
-        "rplat.improve.promote",
-        "rplat.improve.ledger",
-        "rplat.station.loop",
-    }
+    assert not names & {"rplat.improve.queue", "rplat.improve.checkpoint", "rplat.improve.promote",
+                        "rplat.improve.ledger", "rplat.station.loop"}
 
 
 def test_a_comparison_whose_numbers_do_not_recompute_is_refused():

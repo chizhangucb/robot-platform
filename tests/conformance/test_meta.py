@@ -5,7 +5,6 @@
 - Both hold across two store instances on the same data, with no window between check and write.
 - created_at is compared and ordered as a UTC instant.
 """
-
 import contextlib
 import threading
 from datetime import datetime, timedelta, timezone
@@ -133,13 +132,9 @@ def test_find_orders_by_instant_not_wall_text(adapter):
 def test_identity_guard_compares_instants(adapter):
     original = Station(workspace_id=WS, name="original", created_at=NOON)
     adapter.put(original)
-    same_instant = Station.model_validate(
-        original.model_dump() | {"name": "same", "created_at": NOON.astimezone(PLUS_ONE)}
-    )
+    same_instant = Station.model_validate(original.model_dump() | {"name": "same", "created_at": NOON.astimezone(PLUS_ONE)})
     adapter.put(same_instant)  # 13:00+01:00 is the same instant: accepted
-    other = Station.model_validate(
-        original.model_dump() | {"name": "other", "created_at": NOON.replace(tzinfo=PLUS_ONE)}
-    )
+    other = Station.model_validate(original.model_dump() | {"name": "other", "created_at": NOON.replace(tzinfo=PLUS_ONE)})
     with pytest.raises(ValueError, match="workspace_id or created_at"):
         adapter.put(other)  # same wall time, an hour earlier: refused
     stored = adapter.get(Station, original.id)
@@ -152,7 +147,6 @@ def test_identity_guard_compares_instants(adapter):
 @contextlib.contextmanager
 def held_first_write(store, started: threading.Event, done: threading.Event):
     """Pause ``store`` at its first statement of a put until ``done``: another store writes in that window."""
-
     def hold(*_args):
         statement = _args[2] if len(_args) > 2 else "SELECT"
         if statement.lstrip().upper().startswith(("SELECT", "INSERT", "UPDATE")) and not started.is_set():
@@ -161,7 +155,6 @@ def held_first_write(store, started: threading.Event, done: threading.Event):
 
     if hasattr(store, "engine"):  # SQL adapters: pause just before the statement reaches the database
         from sqlalchemy import event
-
         event.listen(store.engine, "before_cursor_execute", hold)
         try:
             yield
@@ -219,10 +212,8 @@ def test_a_concurrent_equal_write_once_put_is_a_no_op(adapter):
 
 def test_a_concurrent_put_cannot_move_a_mutable_record(adapter):
     original = Station(workspace_id=WS, name="original")
-    moved = Station.model_validate(
-        original.model_dump()
-        | {"workspace_id": new_id("ws"), "name": "moved", "created_at": original.created_at.replace(year=2000)}
-    )
+    moved = Station.model_validate(original.model_dump() | {"workspace_id": new_id("ws"), "name": "moved",
+                                                            "created_at": original.created_at.replace(year=2000)})
     refused = race(adapter, adapter.reopen(), moved, original)
     assert isinstance(refused, ValueError) and "workspace_id or created_at" in str(refused)
     stored = adapter.get(Station, original.id)
@@ -239,9 +230,7 @@ def test_a_concurrent_put_of_the_same_mutable_record_updates_it(adapter):
 
 def test_a_concurrent_put_with_another_instant_is_refused(adapter):
     original = Station(workspace_id=WS, name="original", created_at=NOON)
-    other = Station.model_validate(
-        original.model_dump() | {"name": "other", "created_at": NOON.replace(tzinfo=PLUS_ONE)}
-    )
+    other = Station.model_validate(original.model_dump() | {"name": "other", "created_at": NOON.replace(tzinfo=PLUS_ONE)})
     refused = race(adapter, adapter.reopen(), other, original)
     assert isinstance(refused, ValueError)
     assert adapter.get(Station, original.id).name == "original"
@@ -294,9 +283,8 @@ def test_stampede_cannot_move_a_mutable_record(adapter, round_):
     n = 6
     stores = [adapter] + [adapter.reopen() for _ in range(n - 1)]
     base = Station(workspace_id=WS, name="0")
-    recs = [
-        Station.model_validate(base.model_dump() | {"workspace_id": new_id("ws"), "name": str(i)}) for i in range(n)
-    ]
+    recs = [Station.model_validate(base.model_dump() | {"workspace_id": new_id("ws"), "name": str(i)})
+            for i in range(n)]
     out = _stampede(stores, recs)
     assert not [o for o in out if isinstance(o, tuple)], out
     winners = [i for i, o in enumerate(out) if o == "ok"]
@@ -355,7 +343,6 @@ def test_two_simultaneous_updates_both_land(adapter):
 
     if hasattr(adapter, "engine"):
         from sqlalchemy import event
-
         event.listen(adapter.engine, "before_cursor_execute", hold)
     else:
         started.set()
@@ -385,9 +372,8 @@ def test_many_simultaneous_updates_all_land(adapter, round_):
     def go(i):
         barrier.wait(timeout=10)
         try:
-            stores[i].update(
-                Episode, ep.id, **{("failure_label" if i % 2 else "labels"): (f"n{i}" if i % 2 else [f"l{i}"])}
-            )
+            stores[i].update(Episode, ep.id, **{("failure_label" if i % 2 else "labels"):
+                                                (f"n{i}" if i % 2 else [f"l{i}"])})
         except BaseException as e:  # noqa: BLE001
             errors.append(e)
 
@@ -405,15 +391,8 @@ def test_many_simultaneous_updates_all_land(adapter, round_):
 
 
 def _task(key, version=1, previous=None, ws=WS, **kw):
-    return Task(
-        workspace_id=ws,
-        key=key,
-        name=key,
-        success_criteria="done",
-        version=version,
-        previous_id=previous.id if previous else None,
-        **kw,
-    )
+    return Task(workspace_id=ws, key=key, name=key, success_criteria="done", version=version,
+                previous_id=previous.id if previous else None, **kw)
 
 
 def test_a_chain_has_one_v1_and_no_gaps(adapter):
@@ -447,15 +426,8 @@ def test_a_chain_cannot_follow_another_key_or_workspace(adapter):
 
 def test_a_recipe_chain_is_checked_too(adapter):
     def recipe(version=1, previous=None):
-        return Recipe(
-            workspace_id=WS,
-            key="rc",
-            name="rc",
-            rung="act",
-            trainer="t",
-            version=version,
-            previous_id=previous.id if previous else None,
-        )
+        return Recipe(workspace_id=WS, key="rc", name="rc", rung="act", trainer="t", version=version,
+                      previous_id=previous.id if previous else None)
 
     r1 = adapter.put(recipe())
     with pytest.raises(ValueError, match="already exists"):

@@ -1,5 +1,4 @@
 """A small control loop for sim6 tests: scripted policy through System 0, sim clock, no recording."""
-
 from __future__ import annotations
 
 import numpy as np
@@ -35,21 +34,12 @@ class SimClock:
 def make_station(seed_clock: SimClock | None = None, control_hz: float = HZ):
     clock = seed_clock or SimClock()
     robot = slots.create("simulator", "mujoco", clock=clock.seconds).build(
-        {"robot": "sim6", "arm": ARM, "control_hz": control_hz}
-    )
+        {"robot": "sim6", "arm": ARM, "control_hz": control_hz})
     robot.connect()
     limits = SafetyLimits.from_equipment(robot.equipment(), watchdog_s=0.5, max_step=0.1, max_speed=3.0, safe_pose=HOME)
     s0 = System0(robot, limits, clock_ns=clock)
-    policy = slots.create(
-        "policy",
-        "scripted",
-        arm=ARM,
-        joints=robot.joint_names,
-        waypoints=SCRIPTED_WAYPOINTS,
-        speed=SCRIPTED_SPEED,
-        horizon=HORIZON,
-        dt=1 / control_hz,
-    )
+    policy = slots.create("policy", "scripted", arm=ARM, joints=robot.joint_names, waypoints=SCRIPTED_WAYPOINTS,
+                          speed=SCRIPTED_SPEED, horizon=HORIZON, dt=1 / control_hz)
     return clock, robot, s0, policy
 
 

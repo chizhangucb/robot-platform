@@ -1,7 +1,6 @@
 """A claimed gain is re-run independently (a new training seed, the held-out initial conditions) and rejected if it
 does not hold, and the report says so. Fail closed: an unknown tool, a missing budget, an unvalidated judge or an
 inconclusive comparison never counts as a win."""
-
 from __future__ import annotations
 
 import pytest
@@ -53,14 +52,8 @@ def test_a_lucky_selection_that_does_not_re_run_is_rejected_and_the_report_says_
 
 def test_a_gain_that_holds_wins_and_says_by_how_much(platform, member, judge):
     runner = lucky(platform, rerun={K: (5, 25)})
-    rep, _, _ = start_run(
-        platform,
-        member,
-        judge,
-        runner=runner,
-        budget=6,
-        replies=[call("run_round_v1", config=A, hypothesis="the smallest first")],
-    )
+    rep, _, _ = start_run(platform, member, judge, runner=runner, budget=6, replies=[call(
+        "run_round_v1", config=A, hypothesis="the smallest first")])
     exp, grid = rep["arms"]["experimenter"], rep["arms"]["grid"]
     assert exp["rerun"]["accepted"] and grid["rerun"]["accepted"]
     c = exp["rerun"]["comparison"]
@@ -91,17 +84,8 @@ def test_one_held_gain_wins_over_one_that_did_not(platform, member, judge):
 
 def test_a_claim_not_above_the_baseline_is_rejected_without_a_re_run(platform, member, judge):
     runner = FastRunner(platform, rates={K: 2})
-    rep, _, _ = start_run(
-        platform,
-        member,
-        judge,
-        runner=runner,
-        budget=1,
-        replies=[
-            call("run_round_v1", config=GOOD, hypothesis="x"),
-            call("claim_gain_v1", round=0, hypothesis="trust me"),
-        ],
-    )
+    rep, _, _ = start_run(platform, member, judge, runner=runner, budget=1, replies=[
+        call("run_round_v1", config=GOOD, hypothesis="x"), call("claim_gain_v1", round=0, hypothesis="trust me")])
     rr = rep["arms"]["experimenter"]["rerun"]
     assert rr["claimed"] and not rr["accepted"] and "rejected without a re-run" in rr["reason"]
     assert runner.compared == [] and rep["winner"]["winner"] == "none"
@@ -153,9 +137,8 @@ def test_a_comparison_on_other_seeds_does_not_confirm(platform, member, judge):
         def compare(self, baseline_id, candidate_id, seeds, **kw):
             return super().compare(baseline_id, candidate_id, [s + 1 for s in seeds], **kw)
 
-    rep, _, _ = start_run(
-        platform, member, judge, runner=Elsewhere(platform, rates={K: 4}, rerun={K: (5, 25)}), budget=6
-    )
+    rep, _, _ = start_run(platform, member, judge, runner=Elsewhere(platform, rates={K: 4}, rerun={K: (5, 25)}),
+                          budget=6)
     for a in rep["arms"].values():
         assert not a["rerun"]["accepted"] and "not the sealed set, one pair each" in a["rerun"]["reason"]
 
@@ -174,17 +157,9 @@ def test_an_unvalidated_judge_cannot_score_a_run(platform, member):
 
 
 def test_missing_or_bad_settings_refuse_before_anything_is_recorded(platform, member, judge):
-    for over in (
-        {"budget": None},
-        {"pairs": 0},
-        {"min_effect": float("nan")},
-        {"alpha": 1.0},
-        {"space": {}},
-        {"space": {"steps": []}},
-        {"space": {"steps": [100, 100]}},
-        {"space": {"dropout": [0.1]}},
-        {"episode_s": -1.0},
-    ):
+    for over in ({"budget": None}, {"pairs": 0}, {"min_effect": float("nan")}, {"alpha": 1.0},
+                 {"space": {}}, {"space": {"steps": []}}, {"space": {"steps": [100, 100]}},
+                 {"space": {"dropout": [0.1]}}, {"episode_s": -1.0}):
         with pytest.raises(ExperimentRefused):
             start_run(platform, member, judge, **over)
     with pytest.raises(ExperimentRefused, match="no member"):

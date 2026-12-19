@@ -1,5 +1,4 @@
 """Line I/O conformance: typed signals, outputs only writable, inputs only set by the line."""
-
 import pytest
 from harness import assert_may_move, lacks, needs, needs_motion, slot_targets
 

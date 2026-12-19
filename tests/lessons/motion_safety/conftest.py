@@ -43,7 +43,6 @@ def system0(robot):
         kw.setdefault("watchdog_s", 0.5)
         built.append(System0(robot, SafetyLimits.from_equipment(robot.equipment(), **kw), **extra))
         return built[-1]
-
     yield build
     for s0 in built:
         s0.stop()

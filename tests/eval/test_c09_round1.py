@@ -1,7 +1,6 @@
 """C09 review round 1: a judge's verdicts count only after validation, on every path, not only the CLI.
 
 Each test here fails on 8b6579a."""
-
 from __future__ import annotations
 
 import pytest
@@ -47,13 +46,8 @@ def judge_rec(plat, adapter="rule", kind="rule", config=None):
 
 def validate_on(plat, idx, rec, sids, **kw):
     items = jv.evidence_from_index(idx, sids, WS, meta=plat.meta)
-    report = jv.validate(
-        plat.meta.get(Judge, rec.id),
-        "sim_truth",
-        items,
-        session_digests={s: idx.session(s).raw_sha256 for s in sids},
-        **kw,
-    )
+    report = jv.validate(plat.meta.get(Judge, rec.id), "sim_truth", items,
+                         session_digests={s: idx.session(s).raw_sha256 for s in sids}, **kw)
     saved, _, problem = jv.record(plat.meta, plat.meta.get_versioned(Judge, rec.id), report, index=idx)
     assert problem == ""
     return report, saved
@@ -63,34 +57,13 @@ def scored_plan(plat, ep_ids, *, plan_judge, trial_judge, outcome=None, record=T
     """A stored plan (naming ``plan_judge``) and one stored trial per spec on ``ep_ids``, naming ``trial_judge``,
     whose verdicts are recorded in the index (``record``; C09 round 2)."""
     a, b = new_id("ck"), new_id("ck")
-    plan = plat.meta.put(
-        build_plan(
-            workspace_id=WS,
-            task_id=new_id("task"),
-            task_version=1,
-            station_id=new_id("sta"),
-            initial_conditions=[InitialCondition(seed=i) for i in range(len(ep_ids) // 2)],
-            checkpoint_ids=[a, b],
-            judge_id=plan_judge,
-        )
-    )
+    plan = plat.meta.put(build_plan(workspace_id=WS, task_id=new_id("task"), task_version=1, station_id=new_id("sta"),
+                                    initial_conditions=[InitialCondition(seed=i) for i in range(len(ep_ids) // 2)],
+                                    checkpoint_ids=[a, b], judge_id=plan_judge))
     out = outcome or (lambda s: s.contender == b)
-    trials = [
-        plat.meta.put(
-            Trial(
-                workspace_id=WS,
-                plan_id=plan.id,
-                index=s.index,
-                checkpoint_id=s.checkpoint_id,
-                station_id=s.station_id,
-                initial_condition=s.initial_condition,
-                success=out(s),
-                judge_id=trial_judge,
-                episode_id=ep_ids[s.index],
-            )
-        )
-        for s in plan.trials
-    ]
+    trials = [plat.meta.put(Trial(workspace_id=WS, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
+                                  station_id=s.station_id, initial_condition=s.initial_condition, success=out(s),
+                                  judge_id=trial_judge, episode_id=ep_ids[s.index])) for s in plan.trials]
     if record and trial_judge is not None:
         record_verdicts(plat, Index(plat.home / "index"), trial_judge, trials)
     return plan, trials, a, b
@@ -100,32 +73,13 @@ def sim_scored_plan(plat, n_pairs):
     """A stored plan naming no judge and one stored trial per spec, on episodes whose files record the outcome each
     trial states: the simulator's own outcome."""
     a, b = new_id("ck"), new_id("ck")
-    plan = plat.meta.put(
-        build_plan(
-            workspace_id=WS,
-            task_id=new_id("task"),
-            task_version=1,
-            station_id=new_id("sta"),
-            initial_conditions=[InitialCondition(seed=i) for i in range(n_pairs)],
-            checkpoint_ids=[a, b],
-        )
-    )
+    plan = plat.meta.put(build_plan(workspace_id=WS, task_id=new_id("task"), task_version=1, station_id=new_id("sta"),
+                                    initial_conditions=[InitialCondition(seed=i) for i in range(n_pairs)],
+                                    checkpoint_ids=[a, b]))
     _, eps = plan_session(plat, plan, lambda s: s.contender == b)
-    trials = [
-        plat.meta.put(
-            Trial(
-                workspace_id=WS,
-                plan_id=plan.id,
-                index=s.index,
-                checkpoint_id=s.checkpoint_id,
-                station_id=s.station_id,
-                initial_condition=s.initial_condition,
-                success=s.contender == b,
-                episode_id=eps[s.index],
-            )
-        )
-        for s in plan.trials
-    ]
+    trials = [plat.meta.put(Trial(workspace_id=WS, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
+                                  station_id=s.station_id, initial_condition=s.initial_condition,
+                                  success=s.contender == b, episode_id=eps[s.index])) for s in plan.trials]
     return plan, trials, a, b
 
 
@@ -149,12 +103,8 @@ def test_the_library_refuses_an_unvalidated_plan_judge_with_no_cli(plat, idx):
 def test_a_trials_own_judge_is_checked_on_a_plan_that_names_none(plat, idx):
     """Live lane: trials scored by an unvalidated, inverted judge on a plan that names no judge were compared and
     saved through `rplat eval compare`."""
-    inverted = judge_rec(
-        plat,
-        "value",
-        "model",
-        {"bias": -2.0, "weights": {"dist_xy": 100.0, "speed": 200.0, "settled": -8.0, "fell": 20.0}},
-    )
+    inverted = judge_rec(plat, "value", "model", {"bias": -2.0, "weights": {"dist_xy": 100.0, "speed": 200.0,
+                                                                            "settled": -8.0, "fell": 20.0}})
     _, eps = write_session(plat, ["success", "failure"] * 4)
     plan, trials, a, b = scored_plan(plat, eps, plan_judge=None, trial_judge=inverted.id)
     with pytest.raises(ResultError, match=f"judge {inverted.id} does not count"):
@@ -168,9 +118,8 @@ def test_trials_with_no_judge_count_as_the_simulators_outcome_and_say_so(plat, i
     plan, trials, a, b = sim_scored_plan(plat, 4)
     r = compare(plan, trials, a, b, meta=plat.meta, index=idx)
     assert r.pairs.n == 4 and r.judges == ()
-    assert r.judging == (
-        "8 judged trial(s) name no judge: the simulator's own outcome as the index records it, counted as it is",
-    )
+    assert r.judging == ("8 judged trial(s) name no judge: the simulator's own outcome as the index records it, "
+                         "counted as it is",)
     out = cli("eval", "compare", a, b, "--plan", plan.id)
     assert out.exit_code == 0 and "the simulator's own outcome" in out.output
 
@@ -285,9 +234,8 @@ def test_the_cli_remembers_every_validation_session(plat):
 
 def test_validation_sessions_also_come_from_the_history_events(plat):
     rec = judge_rec(plat)
-    plat.meta.put(
-        Event(workspace_id=WS, type=jv.EVENT, data={"judge_id": rec.id, "session_ids": ["ses_000000000000000v"]})
-    )
+    plat.meta.put(Event(workspace_id=WS, type=jv.EVENT, data={"judge_id": rec.id,
+                                                             "session_ids": ["ses_000000000000000v"]}))
     assert jv.validation_sessions(plat.meta, rec) == {"ses_000000000000000v"}
 
 
@@ -345,7 +293,8 @@ def test_standing_names_the_bar(plat, idx):
 
 
 def test_a_takeover_between_episodes_is_counted(plat, idx):
-    sid, eps = write_session(plat, ["success", "success", "success"], gap_ns=10 * S, between={0: 2}, takeovers={1: 1})
+    sid, eps = write_session(plat, ["success", "success", "success"], gap_ns=10 * S, between={0: 2},
+                             takeovers={1: 1})
     m = from_index(idx, [sid])
     assert m.interventions == 3 and m.between == 2 and m.per_session[sid]["interventions"] == 3
     assert "outside every episode" in " ".join(m.reasons) and "(2 between episodes)" in m.text()
@@ -364,13 +313,10 @@ def cyc(i, start_s, end_s):
     return Cycle(f"ep_{i:016d}", "ses_a", int(start_s * S), int(end_s * S), "finished", "success")
 
 
-@pytest.mark.parametrize(
-    "cycles",
-    [
-        [cyc(0, 0, 10), cyc(1, 5, 15)],  # overlap
-        [cyc(0, 100, 110), cyc(1, 0, 10)],  # out of time order (the clock went back)
-    ],
-)
+@pytest.mark.parametrize("cycles", [
+    [cyc(0, 0, 10), cyc(1, 5, 15)],  # overlap
+    [cyc(0, 100, 110), cyc(1, 0, 10)],  # out of time order (the clock went back)
+])
 def test_episodes_that_overlap_or_are_out_of_order_are_named(cycles):
     m = metrics(cycles)
     assert not m.complete and m.out_of_order == ("ep_0000000000000001 starts before ep_0000000000000000 ends",)
@@ -391,19 +337,9 @@ def test_a_clock_that_went_back_between_episodes_is_named_from_the_index(plat, i
     path = plat.home / "sessions" / f"{sid}.mcap"
     path.parent.mkdir(parents=True, exist_ok=True)
     now = [1000 * S]
-    w = SessionWriter(
-        path,
-        SessionMeta(
-            session_id=sid,
-            workspace_id=WS,
-            station_id=new_id("sta"),
-            snapshot_id=new_id("snap"),
-            snapshot_digest="0" * 64,
-            mode="sim",
-            started_at_ns=now[0],
-        ),
-        clock_ns=lambda: now[0],
-    )
+    w = SessionWriter(path, SessionMeta(session_id=sid, workspace_id=WS, station_id=new_id("sta"),
+                                        snapshot_id=new_id("snap"), snapshot_digest="0" * 64, mode="sim",
+                                        started_at_ns=now[0]), clock_ns=lambda: now[0])
     w.add_arm("follower", ("j0",), 50.0)
     first, second = new_id("ep"), new_id("ep")
     for eid, start in ((first, 1000 * S), (second, 900 * S)):  # the clock goes back between them

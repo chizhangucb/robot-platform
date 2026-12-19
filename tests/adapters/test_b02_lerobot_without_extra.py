@@ -1,6 +1,5 @@
 """B02: the LeRobot adapters without the extra. Discovery and doctor list them with what they need, their conformance
 skips naming it, and everything that needs no torch (settings, headers, targets) is checked here, in CI."""
-
 import json
 import struct
 import subprocess
@@ -55,21 +54,16 @@ def test_conformance_skips_naming_the_missing_package(monkeypatch):
     import importlib.util
 
     real = importlib.util.find_spec
-    monkeypatch.setattr(
-        importlib.util,
-        "find_spec",
-        lambda name, *a: None if name.split(".")[0] in ("lerobot", "torch") else real(name, *a),
-    )
+    monkeypatch.setattr(importlib.util, "find_spec",
+                        lambda name, *a: None if name.split(".")[0] in ("lerobot", "torch") else real(name, *a))
     for slot, names in ADAPTERS.items():
         for name in names:
             assert slots.get(slot, name).available() == (False, "missing package lerobot")
 
 
 def test_discovery_registers_them_without_importing_torch():
-    code = (
-        "import sys; from rplat import slots; slots.adapters('policy'); slots.adapters('trainer'); "
-        "print(sorted(m for m in ('torch', 'lerobot', 'transformers') if m in sys.modules))"
-    )
+    code = ("import sys; from rplat import slots; slots.adapters('policy'); slots.adapters('trainer'); "
+            "print(sorted(m for m in ('torch', 'lerobot', 'transformers') if m in sys.modules))")
     p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
     assert p.returncode == 0, p.stderr
     assert p.stdout.strip() == "[]"
@@ -86,24 +80,21 @@ def test_smolvla_needs_its_backbone_in_the_local_cache():
 # ---------------------------------------------------------------- settings and recipes, refused by name
 
 
-@pytest.mark.parametrize(
-    "kind, model, why",
-    [
-        ("act", {"bogus": 1}, "unknown act model setting"),
-        ("act", {"dim_model": 130, "n_heads": 4}, "multiple of n_heads"),
-        ("act", {"chunk_size": 0}, "chunk_size must be a whole number"),
-        ("act", {"chunk_size": True}, "chunk_size must be a whole number"),
-        ("act", {"dropout": float("nan")}, "dropout must be a finite number"),
-        ("act", {"use_vae": 1}, "use_vae must be one of"),
-        ("act", {"vision_backbone": "resnet50"}, "vision_backbone must be one of"),
-        ("diffusion", {"horizon": 10}, "multiple of 2 \\*\\* len"),
-        ("diffusion", {"n_action_steps": 16}, "n_action_steps must be at most"),
-        ("diffusion", {"down_dims": []}, "down_dims"),
-        ("diffusion", {"num_inference_steps": 200}, "num_inference_steps"),
-        ("smolvla", {"vlm_model_name": "someone/else"}, "vlm_model_name must be one of"),
-        ("pi0", {}, "unknown LeRobot policy kind"),
-    ],
-)
+@pytest.mark.parametrize("kind, model, why", [
+    ("act", {"bogus": 1}, "unknown act model setting"),
+    ("act", {"dim_model": 130, "n_heads": 4}, "multiple of n_heads"),
+    ("act", {"chunk_size": 0}, "chunk_size must be a whole number"),
+    ("act", {"chunk_size": True}, "chunk_size must be a whole number"),
+    ("act", {"dropout": float("nan")}, "dropout must be a finite number"),
+    ("act", {"use_vae": 1}, "use_vae must be one of"),
+    ("act", {"vision_backbone": "resnet50"}, "vision_backbone must be one of"),
+    ("diffusion", {"horizon": 10}, "multiple of 2 \\*\\* len"),
+    ("diffusion", {"n_action_steps": 16}, "n_action_steps must be at most"),
+    ("diffusion", {"down_dims": []}, "down_dims"),
+    ("diffusion", {"num_inference_steps": 200}, "num_inference_steps"),
+    ("smolvla", {"vlm_model_name": "someone/else"}, "vlm_model_name must be one of"),
+    ("pi0", {}, "unknown LeRobot policy kind"),
+])
 def test_model_settings_are_checked(kind, model, why):
     with pytest.raises(ValueError, match=why):
         lr.check_model(kind, model)
@@ -115,19 +106,16 @@ def test_model_defaults_fill_what_is_left_out():
     assert lr.obs_steps("diffusion", m) == 2 and lr.obs_steps("act", lr.check_model("act", None)) == 1
 
 
-@pytest.mark.parametrize(
-    "recipe, why",
-    [
-        ({"policy": "smolvla"}, "training dataset holds joint states and actions only"),
-        ({"policy": "pi0"}, "policy must be one of"),
-        ({"steps": 0}, "steps must be a whole number"),
-        ({"lr": 0}, "lr must be a finite number > 0"),
-        ({"lr": float("inf")}, "lr must be a finite number"),
-        ({"threads": 1000}, "threads must be at most"),
-        ({"hidden": [8]}, "unknown recipe key"),
-        ({"model": {"nope": 1}}, "unknown act model setting"),
-    ],
-)
+@pytest.mark.parametrize("recipe, why", [
+    ({"policy": "smolvla"}, "training dataset holds joint states and actions only"),
+    ({"policy": "pi0"}, "policy must be one of"),
+    ({"steps": 0}, "steps must be a whole number"),
+    ({"lr": 0}, "lr must be a finite number > 0"),
+    ({"lr": float("inf")}, "lr must be a finite number"),
+    ({"threads": 1000}, "threads must be at most"),
+    ({"hidden": [8]}, "unknown recipe key"),
+    ({"model": {"nope": 1}}, "unknown act model setting"),
+])
 def test_recipes_are_checked(recipe, why):
     with pytest.raises(ValueError, match=why):
         lt.check_recipe(recipe)
@@ -142,52 +130,31 @@ def test_the_estimate_is_free_and_labeled():
 
 
 def _header(**over):
-    h = {
-        "format": lr.FORMAT,
-        "version": lr.FORMAT_VERSION,
-        "kind": "act",
-        "arm": "follower",
-        "joints": ["a", "b"],
-        "units": "rad",
-        "cameras": [],
-        "dt": 1 / 30,
-        "model": lr.check_model("act", None),
-        "seed": 0,
-        "norm": {
-            "stats_id": None,
-            "stats_digest": None,
-            "state_mean": [0.0, 0.0],
-            "state_std": [1.0, 1.0],
-            "action_std": [1.0, 1.0],
-            "action_min": [-1.0, -1.0],
-            "action_max": [1.0, 1.0],
-        },
-        "weights": {"sha256": "0" * 64, "bytes": 1},
-        "meta": {},
-    }
+    h = {"format": lr.FORMAT, "version": lr.FORMAT_VERSION, "kind": "act", "arm": "follower", "joints": ["a", "b"],
+         "units": "rad", "cameras": [], "dt": 1 / 30, "model": lr.check_model("act", None), "seed": 0,
+         "norm": {"stats_id": None, "stats_digest": None, "state_mean": [0.0, 0.0], "state_std": [1.0, 1.0],
+                  "action_std": [1.0, 1.0], "action_min": [-1.0, -1.0], "action_max": [1.0, 1.0]},
+         "weights": {"sha256": "0" * 64, "bytes": 1}, "meta": {}}
     h.update(over)
     return h
 
 
-@pytest.mark.parametrize(
-    "change, why",
-    [
-        (lambda h: h.pop("seed"), "missing keys \\['seed'\\]"),
-        (lambda h: h.update(extra=1), "unknown keys \\['extra'\\]"),
-        (lambda h: h.update(kind="pi0"), "unknown kind"),
-        (lambda h: h.update(joints=["a", "a"]), "each joint once"),
-        (lambda h: h["model"].pop("chunk_size"), "model must state every act setting"),
-        (lambda h: h["model"].update(chunk_size=-1), "chunk_size must be a whole number"),
-        (lambda h: h["norm"].update(state_std=[1.0, 0.0]), "norm.state_std holds a value <= 0"),
-        (lambda h: h["norm"].update(action_min=[2.0, 0.0]), "action_min is above"),
-        (lambda h: h["norm"].update(stats_id="ns_1"), "both set or both null"),
-        (lambda h: h.update(cameras=[{"role": "cam", "shape": [4, 4, 1]}]), "shape must be"),
-        (lambda h: h.update(cameras=[{"role": "follower", "shape": [4, 4, 3]}]), "cannot be the arm"),
-        (lambda h: h.update(kind="smolvla", model=lr.check_model("smolvla", None)), "at least one camera"),
-        (lambda h: h.update(dt=float("nan")), "dt must be"),
-        (lambda h: h.update(weights={"sha256": "x", "bytes": 1}), "weights must be"),
-    ],
-)
+@pytest.mark.parametrize("change, why", [
+    (lambda h: h.pop("seed"), "missing keys \\['seed'\\]"),
+    (lambda h: h.update(extra=1), "unknown keys \\['extra'\\]"),
+    (lambda h: h.update(kind="pi0"), "unknown kind"),
+    (lambda h: h.update(joints=["a", "a"]), "each joint once"),
+    (lambda h: h["model"].pop("chunk_size"), "model must state every act setting"),
+    (lambda h: h["model"].update(chunk_size=-1), "chunk_size must be a whole number"),
+    (lambda h: h["norm"].update(state_std=[1.0, 0.0]), "norm.state_std holds a value <= 0"),
+    (lambda h: h["norm"].update(action_min=[2.0, 0.0]), "action_min is above"),
+    (lambda h: h["norm"].update(stats_id="ns_1"), "both set or both null"),
+    (lambda h: h.update(cameras=[{"role": "cam", "shape": [4, 4, 1]}]), "shape must be"),
+    (lambda h: h.update(cameras=[{"role": "follower", "shape": [4, 4, 3]}]), "cannot be the arm"),
+    (lambda h: h.update(kind="smolvla", model=lr.check_model("smolvla", None)), "at least one camera"),
+    (lambda h: h.update(dt=float("nan")), "dt must be"),
+    (lambda h: h.update(weights={"sha256": "x", "bytes": 1}), "weights must be"),
+])
 def test_a_bad_header_is_refused(change, why):
     h = _header()
     change(h)
@@ -214,24 +181,16 @@ def test_artifact_bytes_round_trip_and_tampering_is_refused():
 
 def _arrays():
     # episode 0: steps 0, 1, 3 (step 2 was taken out of the view); episode 1: steps 5, 6
-    return {
-        "episode": np.array([0, 0, 0, 1, 1]),
-        "step": np.array([0, 1, 3, 5, 6]),
-        "action": np.array([[0.0], [1.0], [3.0], [50.0], [60.0]]),
-        "state": np.array([[0.5], [1.5], [3.5], [55.0], [65.0]]),
-    }
+    return {"episode": np.array([0, 0, 0, 1, 1]), "step": np.array([0, 1, 3, 5, 6]),
+            "action": np.array([[0.0], [1.0], [3.0], [50.0], [60.0]]),
+            "state": np.array([[0.5], [1.5], [3.5], [55.0], [65.0]])}
 
 
 def test_targets_bridge_gaps_pad_past_the_end_and_never_cross_episodes():
     vals, pad = lt.at_offsets(_arrays(), "action", range(3))
     assert vals[:, :, 0].tolist() == [[0, 1, 1], [1, 1, 3], [3, 3, 3], [50, 60, 60], [60, 60, 60]]
-    assert pad.tolist() == [
-        [False, False, False],
-        [False, False, False],
-        [False, True, True],
-        [False, False, True],
-        [False, True, True],
-    ]
+    assert pad.tolist() == [[False, False, False], [False, False, False], [False, True, True],
+                            [False, False, True], [False, True, True]]
 
 
 def test_history_before_the_first_step_takes_the_first_value():
@@ -247,9 +206,8 @@ def test_an_episode_that_repeats_a_step_is_refused():
         lt.at_offsets(a, "action", range(2))
 
 
-@pytest.mark.parametrize(
-    "name, values", [("step", [0.0, float("nan")]), ("step", [0.0, 1.5]), ("episode", [0.0, float("nan")])]
-)
+@pytest.mark.parametrize("name, values", [("step", [0.0, float("nan")]), ("step", [0.0, 1.5]),
+                                          ("episode", [0.0, float("nan")])])
 def test_a_step_or_episode_that_is_not_a_whole_number_is_refused(name, values):
     a = {"episode": np.array([0, 0]), "step": np.array([0, 1]), "action": np.ones((2, 1)), "state": np.zeros((2, 1))}
     a[name] = np.array(values)

@@ -4,7 +4,6 @@
 People: ``eng`` is an Engineer and Operator of sim6 in the round's workspace (added by its local owner, its Admin,
 through ``Access.add_member``), ``op`` only an Operator of sim6, ``out`` a person who is no member there.
 """
-
 from __future__ import annotations
 
 import shutil
@@ -34,11 +33,11 @@ def seeded_home(tmp_path_factory) -> Path:
         member = ensure_local_owner(plat.meta)
     reset_stations()
     try:
-        start_station(plat, member_id=member, workspace_id=WS, recipe=starter_recipe(), episodes=2, allow_fakes=True)
+        start_station(plat, member_id=member, workspace_id=WS, recipe=starter_recipe(), episodes=2,
+                      allow_fakes=True)
         try:
-            run_round(
-                plat, member_id=member, workspace_id=WS, allow_fakes=True, settings=RoundSettings(episodes=3, pairs=2)
-            )
+            run_round(plat, member_id=member, workspace_id=WS, allow_fakes=True,
+                      settings=RoundSettings(episodes=3, pairs=2))
         except RoundStopped:  # two pairs may decide nothing; the round's records are what the pages show
             pass
     finally:
@@ -91,14 +90,8 @@ def screens_home(seeded_home, tmp_path_factory) -> Path:
     try:
         t = save_template(plat.meta, template_from_wiring(WS, "sim cell", SimWiring(), allow_fakes=True))[0]
         create_fleet(plat, workspace_id=WS, template=t, n=10, sites=["north", "south"], allow_fakes=True)
-        rep = acc.build_report(
-            plat,
-            station="sim6",
-            workspace_id=WS,
-            wiring=SimWiring(station="sim6"),
-            suite=RegressionSuite(cases=2, episode_s=6.0, min_success=0.01),
-            allow_fakes=True,
-        )
+        rep = acc.build_report(plat, station="sim6", workspace_id=WS, wiring=SimWiring(station="sim6"),
+                               suite=RegressionSuite(cases=2, episode_s=6.0, min_success=0.01), allow_fakes=True)
         acc.write_report(plat, rep)
     finally:
         reset_stations()
@@ -106,9 +99,8 @@ def screens_home(seeded_home, tmp_path_factory) -> Path:
     judge = next((j.id for j in plat.meta.find(Judge) if j.workspace_id == WS and j.kind == "ground_truth"), None)
     if judge is None:
         judge = plat.meta.put(Judge(workspace_id=WS, name="sim truth", kind="ground_truth", adapter="sim_truth")).id
-    hostile = json.dumps(
-        {"tool": "run_round_v1", "args": {"config": {"steps": 400, "lr": 0.001}, "hypothesis": HOSTILE}}
-    )
+    hostile = json.dumps({"tool": "run_round_v1", "args": {"config": {"steps": 400, "lr": 0.001},
+                                                           "hypothesis": HOSTILE}})
     start_run(plat, member, judge, runner=FastRunner(plat, rates={}), replies=[hostile])
     agent_calls(plat)
     agent_motion(plat, member)
@@ -127,14 +119,8 @@ def fleet_run_and_rollout(plat, member: str, t) -> None:
     from rplat.safety import reset_stations
     from rplat.schema import Checkpoint, Round, Station
 
-    env = {
-        "RPLAT_HOME": str(plat.home),
-        "RPLAT_ALLOW_FAKES": "1",
-        "NO_COLOR": "1",
-        "COLUMNS": "200",
-        "RPLAT_TOKEN": None,
-        "RPLAT_LOGIN": None,
-    }
+    env = {"RPLAT_HOME": str(plat.home), "RPLAT_ALLOW_FAKES": "1", "NO_COLOR": "1", "COLUMNS": "200",
+           "RPLAT_TOKEN": None, "RPLAT_LOGIN": None}
     r = CliRunner().invoke(build_app(), ["fleet", "run", "-t", t.name, "-n", "2", "--episode-s", "2"], env=env)
     assert r.exit_code == 0, r.output
     sim6 = next(s for s in plat.meta.find(Station, name="sim6") if s.workspace_id == WS)
@@ -142,23 +128,15 @@ def fleet_run_and_rollout(plat, member: str, t) -> None:
     start = history(plat.meta, WS, sim6.id).runnable("sim6")[0]  # what sim6 runs: the starting checkpoint
     for name in (f"{t.name}-01", f"{t.name}-02"):
         reset_stations()
-        promote(
-            plat, start, station=name, member_id=member, workspace_id=WS, wiring=wiring_for(t, name), allow_fakes=True
-        )
+        promote(plat, start, station=name, member_id=member, workspace_id=WS,
+                wiring=wiring_for(t, name), allow_fakes=True)
     reset_stations()
-    (plat.home / "improve.yaml").write_text(
-        "regression: {metric: success_rate, max_drop: 0.1, pairs: 1, episode_s: 1.0}\n"
-    )
-    candidate = (
-        rnd.checkpoint_id
-        if rnd.checkpoint_id != start
-        else next(c.id for c in plat.meta.find(Checkpoint) if c.workspace_id == WS and c.id != start)
-    )
-    r = CliRunner().invoke(
-        build_app(),
-        ["rollout", "start", candidate, "-t", t.name, "--station", f"{t.name}-01", "--station", f"{t.name}-02"],
-        env=env,
-    )
+    (plat.home / "improve.yaml").write_text("regression: {metric: success_rate, max_drop: 0.1, pairs: 1, "
+                                            "episode_s: 1.0}\n")
+    candidate = rnd.checkpoint_id if rnd.checkpoint_id != start else next(
+        c.id for c in plat.meta.find(Checkpoint) if c.workspace_id == WS and c.id != start)
+    r = CliRunner().invoke(build_app(), ["rollout", "start", candidate, "-t", t.name, "--station",
+                                         f"{t.name}-01", "--station", f"{t.name}-02"], env=env)
     reset_stations()
     assert r.exit_code in (0, 3), r.output  # done, or rolled back on a regression: either is a real rollout
 
@@ -201,22 +179,11 @@ def agent_motion(plat, member: str) -> None:
     joints = list(M.arm_device(snap, "follower").joint_names)
     shas = []
     for note, dx in (("pan out and back", 0.1), (HOSTILE, 0.05)):
-        doc = {
-            "format": M.FORMAT,
-            "version": 1,
-            "station": "sim6",
-            "arm": "follower",
-            "joints": joints,
-            "units": "rad",
-            "speed": 0.5,
-            "waypoints": [[round(start[0] + dx, 6), *start[1:]], start],
-            "note": note,
-        }
-        shas.append(
-            M.submit(
-                plat, SimWiring(), json.dumps(doc).encode(), key=key, workspace_id=WS, allow_fakes=True, episode_s=4.0
-            )["sha256"]
-        )
+        doc = {"format": M.FORMAT, "version": 1, "station": "sim6", "arm": "follower", "joints": joints,
+               "units": "rad", "speed": 0.5, "waypoints": [[round(start[0] + dx, 6), *start[1:]], start],
+               "note": note}
+        shas.append(M.submit(plat, SimWiring(), json.dumps(doc).encode(), key=key, workspace_id=WS,
+                             allow_fakes=True, episode_s=4.0)["sha256"])
     M.review(plat, shas[0], member_id=member, workspace_id=WS, approve=True, env={})
 
 

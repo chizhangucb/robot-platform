@@ -13,7 +13,6 @@
 5. A record that does not check out names how to recover; audit and lineage list a withdrawal record with no row.
 6. The export's check reads the index once per decision, not once per episode of the chain.
 """
-
 # ruff: noqa: F811  (the fixtures home and world are imported by name)
 import json
 
@@ -43,10 +42,8 @@ from rplat.station.snapshot import LOCAL_WORKSPACE_ID as LOCAL
 
 
 def _state(idx, meta):
-    return (
-        [r for r in idx.rows("label") if r["key"] in ("allowed_export", EXPORT_WITHDRAWN)],
-        meta.find(Event, type=EXPORT_DECIDED),
-    )
+    return ([r for r in idx.rows("label") if r["key"] in ("allowed_export", EXPORT_WITHDRAWN)],
+            meta.find(Event, type=EXPORT_DECIDED))
 
 
 def _decided(w, ep, lic="mit"):
@@ -63,14 +60,12 @@ def test_add_label_allowed_export_is_refused_to_anyone_but_a_decider(world, who)
     _decided(w, w.ep_a)
     member = {"eve": w.eve, "none": None, "blank": "  ", "dora": w.dora}.get(who)
     if who == "agent":
-        alice_tok = w.access.login.complete_email_link(
-            w.access.login.start_email_link("alice@example.com"), w.access.login.inbox("alice@example.com")
-        ).token
+        alice_tok = w.access.login.complete_email_link(w.access.login.start_email_link("alice@example.com"),
+                                                       w.access.login.inbox("alice@example.com")).token
         member = w.access.add_agent(alice_tok, w.a, display_name="bot", roles=[ENGINEER])["member_id"]
     if who == "removed":
-        alice_tok = w.access.login.complete_email_link(
-            w.access.login.start_email_link("alice@example.com"), w.access.login.inbox("alice@example.com")
-        ).token
+        alice_tok = w.access.login.complete_email_link(w.access.login.start_email_link("alice@example.com"),
+                                                       w.access.login.inbox("alice@example.com")).token
         member = w.access.add_member(alice_tok, w.a, email="frank@example.com", roles=[ADMIN])["member_id"]
         w.access.remove_member(alice_tok, w.a, member)
     before = _state(w.idx, w.meta)
@@ -86,13 +81,8 @@ def test_add_label_allowed_export_by_an_admin_is_a_recorded_decision(world):  # 
     w.idx.add_label(w.ep_a, "allowed_export", "lerobot", member_id=w.alice, meta=w.meta)
     (row,), (ev,) = _state(w.idx, w.meta)
     assert (row["member_id"], row["value"]) == (w.alice, "lerobot")
-    assert dict(ev.data) == {
-        "episode_id": w.ep_a,
-        "format": "lerobot",
-        "action": "allowed",
-        "member_id": w.alice,
-        "time_ns": row["time_ns"],
-    }
+    assert dict(ev.data) == {"episode_id": w.ep_a, "format": "lerobot", "action": "allowed", "member_id": w.alice,
+                             "time_ns": row["time_ns"]}
     assert "lerobot" in w.idx.episode(w.ep_a).allowed_exports
 
 
@@ -107,15 +97,10 @@ def test_add_label_allowed_export_runs_the_exports_rights_checks(world):  # noqa
         for r in snap["episode"]:
             if r["episode_id"] == w.ep_a:
                 ep = Episode.model_validate_json(r["record_json"])
-                r["record_json"] = ep.model_copy(
-                    update={"rights": ep.rights.model_copy(update={"license": "n/a", "restrictions": ()})}
-                ).model_dump_json()
-        w.idx._commit(
-            {
-                "episode": snap["episode"],  # the claim stands alone: no licence row over it
-                "label": [r for r in snap["label"] if r["key"] != "license"],
-            }
-        )
+                r["record_json"] = ep.model_copy(update={"rights": ep.rights.model_copy(
+                    update={"license": "n/a", "restrictions": ()})}).model_dump_json()
+        w.idx._commit({"episode": snap["episode"],  # the claim stands alone: no licence row over it
+                       "label": [r for r in snap["label"] if r["key"] != "license"]})
     before = _state(w.idx, w.meta)
     with pytest.raises(RightsRefused, match=r"rights are unknown \(license is 'n/a'\)"):
         w.idx.add_label(w.ep_a, "allowed_export", "lerobot", member_id=w.alice, meta=w.meta)
@@ -286,13 +271,8 @@ def test_the_grant_hint_names_the_recipe_for_a_derived_copy(home):  # noqa: F811
 
 def test_a_record_that_does_not_check_out_says_how_to_recover(home, tmp_path):  # noqa: F811
     world, (eid,) = captured(home)
-    bad = Event(
-        id=derived_id("ev", "forged"),
-        workspace_id=LOCAL,
-        type=EXPORT_DECIDED,
-        episode_id=eid,
-        data={"episode_id": eid, "format": "lerobot", "action": "allowed", "member_id": "mem_x", "time_ns": 1},
-    )
+    bad = Event(id=derived_id("ev", "forged"), workspace_id=LOCAL, type=EXPORT_DECIDED, episode_id=eid,
+                data={"episode_id": eid, "format": "lerobot", "action": "allowed", "member_id": "mem_x", "time_ns": 1})
     world.platform.meta.put(bad)
     code, out = run("data", "allow-export", eid, "lerobot")
     assert code == 1 and f"deletes event {bad.id}" in out and "backup" in out, out
@@ -435,15 +415,8 @@ def test_a_batch_withdrawal_that_clashes_on_a_later_episode_records_nothing(home
     (owner,) = owners(world.platform.meta)
     t = 9_000_000_000_000_000_000
     clash = export_decision_event(LOCAL, ids[1], "lerobot", False, owner.id, t)
-    world.platform.meta.put(
-        Event(
-            id=clash.id,
-            workspace_id=LOCAL,
-            type=EXPORT_DECIDED,
-            episode_id=ids[1],
-            data={**clash.data, "action": "allowed"},
-        )
-    )
+    world.platform.meta.put(Event(id=clash.id, workspace_id=LOCAL, type=EXPORT_DECIDED, episode_id=ids[1],
+                                  data={**clash.data, "action": "allowed"}))
     before = _state(world.index, world.platform.meta)
     with pytest.raises(ValueError, match="already holds another decision: nothing was recorded"):
         world.index.decide_export(ids, "lerobot", allow=False, meta=world.platform.meta, time_ns=t)  # the owner
@@ -498,9 +471,8 @@ def test_a_members_grant_row_with_no_record_allows_nothing(tmp_path):
     # round 2: the revise's meta copy never carries the uncounted grant, so the copy is named first
     assert not d["allowed"] and "does not allow a lerobot export in the meta" in d["reason"], d
     assert "lerobot" not in w.platform.meta.get(Episode, eid).allowed_exports
-    assert "no recorded decision allows its lerobot export" in R_index.export_row_problem(
-        w.index, w.platform.meta, eid, "lerobot"
-    )
+    assert "no recorded decision allows its lerobot export" in R_index.export_row_problem(w.index, w.platform.meta,
+                                                                                         eid, "lerobot")
     grant_export(w.index, w.platform.meta, eid, "lerobot")  # the checked grant: recorded, so it counts
     w.revise([{"step": "curate"}])
     w.ds.refresh()
@@ -526,7 +498,8 @@ def _mallory(w, ws, store):
     if store.try_get(Workspace, ws) is None:
         store.put(Workspace(id=ws, workspace_id=ws, name="x"))
     store.put(Member(id=mal, workspace_id=ws, kind="person", display_name="mallory", login_subject="mallory"))
-    store.put(Role(id=derived_id("role", mal, "admin"), workspace_id=ws, member_id=mal, name="admin", granted_by=mal))
+    store.put(Role(id=derived_id("role", mal, "admin"), workspace_id=ws, member_id=mal, name="admin",
+                   granted_by=mal))
     return mal
 
 
@@ -548,9 +521,8 @@ def test_a_store_of_ones_own_never_decides_for_another_homes_index(tmp_path, mod
             w.index.add_label(eid, key, value, member_id=mal, meta=foreign)
     with pytest.raises(RightsRefused, match="is not the own store of home"):
         w.index.decide_export([eid], "lerobot", allow=True, member_id=mal, meta=foreign)
-    assert (
-        _state(w.index, w.platform.meta) == before and not foreign.find(Event, type=EXPORT_DECIDED, episode_id=eid)[2:]
-    )
+    assert _state(w.index, w.platform.meta) == before and not foreign.find(Event, type=EXPORT_DECIDED,
+                                                                             episode_id=eid)[2:]
     # a row past every check, its record in the foreign store only: the export and the audit read the real store
     rec = export_decision_event(ws, eid, "lerobot", True, mal, 9_000_000_000_000_000_000)
     foreign.put(rec)
@@ -562,9 +534,8 @@ def test_a_store_of_ones_own_never_decides_for_another_homes_index(tmp_path, mod
     w.ds.refresh()
     assert not export_decision(w.ds, eid, "lerobot")["allowed"]
     lines = "\n".join(render_exports(export_permissions(w.ds, rev)))
-    assert f"lerobot export allowed by {mal}" in lines and "no record in this meta store: allows nothing" in lines, (
+    assert f"lerobot export allowed by {mal}" in lines and "no record in this meta store: allows nothing" in lines, \
         lines
-    )
 
 
 def test_the_cli_refuses_an_index_of_another_home(home, tmp_path, people, monkeypatch):
@@ -575,11 +546,8 @@ def test_the_cli_refuses_an_index_of_another_home(home, tmp_path, people, monkey
     (eid,) = other.add(pattern_specs(1), name="s0")
     monkeypatch.setenv("RPLAT_TOKEN", people["alice"])
     before = (list(other.index.rows("label")), people["meta"].find(Event))
-    for args in (
-        ("license", eid, "mit"),
-        ("allow-export", eid, "lerobot"),
-        ("allow-export", "--withdraw", eid, "lerobot"),
-    ):
+    for args in (("license", eid, "mit"), ("allow-export", eid, "lerobot"),
+                 ("allow-export", "--withdraw", eid, "lerobot")):
         code, out = run("data", *args, "--index", str(other.home / "index"))
         assert code == 1 and "is not the own store of home" in out, (args, out)
     assert (list(other.index.rows("label")), people["meta"].find(Event)) == before
@@ -609,9 +577,8 @@ def test_a_licence_decided_again_in_another_case_is_the_same_licence(tmp_path, f
 def _export_without_index(home, tmp_path, rev, name):
     empty = tmp_path / f"empty-{name}"
     empty.mkdir()
-    return run(
-        "export", "lerobot", rev.id, "--out", str(tmp_path / name), "--raw-dir", str(home), "--index", str(empty)
-    )
+    return run("export", "lerobot", rev.id, "--out", str(tmp_path / name), "--raw-dir", str(home), "--index",
+               str(empty))
 
 
 def test_a_members_row_with_no_record_never_reaches_a_revisions_meta_copy(home, tmp_path):
@@ -644,7 +611,8 @@ def test_a_grant_recorded_in_a_store_of_ones_own_never_reaches_a_revisions_meta_
     store.put(Workspace(id=ws, workspace_id=ws, name="x")) if store.try_get(Workspace, ws) is None else None
     mal = derived_id("mem", ws, "mallory")
     store.put(Member(id=mal, workspace_id=ws, kind="person", display_name="mallory", login_subject="mallory"))
-    store.put(Role(id=derived_id("role", mal, "admin"), workspace_id=ws, member_id=mal, name="admin", granted_by=mal))
+    store.put(Role(id=derived_id("role", mal, "admin"), workspace_id=ws, member_id=mal, name="admin",
+                   granted_by=mal))
     (evil / "rplat.yaml").write_text(f"home: {home}\nmeta:\n  adapter: sqlite\n  config:\n    path: {store.path}\n")
     monkeypatch.chdir(evil)
     try:

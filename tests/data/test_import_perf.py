@@ -4,7 +4,6 @@ A SO-101 sized dataset (6 joints, 30 Hz) of 40 episodes of 300 frames is 400 s o
 reading the tables, writing a sealed raw session per episode, indexing it and running the integrity gate on it
 (the download is not part of it). Run ``uv run pytest tests/data/test_import_perf.py -s`` to print the numbers.
 """
-
 import time
 
 from import_helpers import do_import, write_dataset
@@ -19,10 +18,8 @@ def test_import_runs_at_least_ten_times_real_time(tmp_path):
     took = time.perf_counter() - t0
     data_s = sum(r.written.data_seconds for r in results)
     rate = data_s / took
-    print(
-        f"\nimported {len(results)} sessions, {data_s:.0f} s of data, in {took:.2f} s: {rate:.0f}x real time "
-        f"(floor {MIN_RATE:g}x)"
-    )
+    print(f"\nimported {len(results)} sessions, {data_s:.0f} s of data, in {took:.2f} s: {rate:.0f}x real time "
+          f"(floor {MIN_RATE:g}x)")
     assert len(results) == 40 and all(r.gate_passed for r in results)
     assert abs(data_s - 40 * 299 / 30.0) < 1.0
     assert rate >= MIN_RATE

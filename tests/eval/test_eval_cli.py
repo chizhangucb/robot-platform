@@ -85,23 +85,8 @@ def test_saved_comparison_keeps_its_settings(world, home):
     from rplat.eval.compare import settings_of
 
     plan, meta = home
-    r = runner.invoke(
-        build_app(),
-        [
-            "--json",
-            "eval",
-            "compare",
-            world.a,
-            world.b,
-            "--plan",
-            plan.id,
-            "--save",
-            "--discordance",
-            "0.8",
-            "--beta",
-            "0.1",
-        ],
-    )
+    r = runner.invoke(build_app(), ["--json", "eval", "compare", world.a, world.b, "--plan", plan.id, "--save",
+                                    "--discordance", "0.8", "--beta", "0.1"])
     assert r.exit_code == 0, r.output
     cid = json.loads(r.output)["comparison"]["id"]
     assert settings_of(meta, cid) == {"discordance": 0.8, "beta": 0.1}

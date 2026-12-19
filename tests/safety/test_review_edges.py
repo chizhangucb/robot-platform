@@ -1,5 +1,4 @@
 """Review round 1 (Codex) edge invariants on PR 15, adapted to the station-shared latch and ledger. In memory only."""
-
 import ast
 import threading
 import time
@@ -11,13 +10,8 @@ import pytest
 from rplat import slots
 from rplat.adapters.robot.fake import FakeArm
 from rplat.safety import (
-    GateRefused,
-    NotAtSafePose,
-    NotStarted,
-    SafetyLimits,
-    StopLatched,
-    System0,
-    station_latch,
+    GateRefused, NotAtSafePose, NotStarted, SafetyLimits,
+    StopLatched, System0, station_latch,
 )
 from rplat.schema import StartToken, new_id
 from rplat.slots import Identity
@@ -44,14 +38,9 @@ class BenchArm(FakeArm):
 def token(station, **kw):
     """A good token on the real wall clock: System 0 reads no other clock once a real device is attached."""
     now = time.time_ns()
-    fields = dict(
-        workspace_id=WORKSPACE,
-        station_id=station,
-        member_id=new_id("mem"),
-        method="station_button",
-        issued_at_ns=now - 1_000_000_000,
-        expires_at_ns=now + 30_000_000_000,
-    )
+    fields = dict(workspace_id=WORKSPACE, station_id=station, member_id=new_id("mem"),
+                  method="station_button", issued_at_ns=now - 1_000_000_000,
+                  expires_at_ns=now + 30_000_000_000)
     fields.update(kw)
     return StartToken(**fields)
 
@@ -87,12 +76,8 @@ def env():
 
 def test_combined_limits_irregular_chunk_rows_and_subtimeout_gaps(env):
     clock, build = env
-    s0 = build(
-        workspace=((-0.2, -1, -1), (0.2, 1, 1)),
-        fk=lambda q: (q[0], 0, 0),
-        max_step=(0.1, 0.03, 0.09, 0.05, 0.2, 0.02),
-        max_speed=(1, 2, 0.5, 3, 1, 2),
-    )
+    s0 = build(workspace=((-0.2, -1, -1), (0.2, 1, 1)), fk=lambda q: (q[0], 0, 0),
+               max_step=(0.1, 0.03, 0.09, 0.05, 0.2, 0.02), max_speed=(1, 2, 0.5, 3, 1, 2))
     s0.start()
     rng = np.random.default_rng(42)
     chunk = rng.uniform(-10, 10, (120, 6))
@@ -111,21 +96,10 @@ def test_combined_limits_irregular_chunk_rows_and_subtimeout_gaps(env):
         previous = received.copy()
 
 
-@pytest.mark.parametrize(
-    "bad",
-    [
-        [np.nan, 0, 0, 0, 0, 0],
-        [np.inf, 0, 0, 0, 0, 0],
-        [-np.inf, 0, 0, 0, 0, 0],
-        [0] * 5,
-        [0] * 7,
-        [],
-        np.zeros((1, 6)),
-        np.zeros((3, 6)),
-        [[1], [2]],
-        "abc",
-    ],
-)
+@pytest.mark.parametrize("bad", [
+    [np.nan, 0, 0, 0, 0, 0], [np.inf, 0, 0, 0, 0, 0], [-np.inf, 0, 0, 0, 0, 0],
+    [0] * 5, [0] * 7, [], np.zeros((1, 6)), np.zeros((3, 6)), [[1], [2]], "abc",
+])
 def test_invalid_vectors_and_whole_chunks_hold_without_sending(env, bad):
     _, build = env
     s0 = build()
@@ -144,10 +118,8 @@ def test_mutating_returned_applied_cannot_corrupt_next_command(env):
     first.applied[0] = 100  # normal in-place processing of a public numpy result
     clock.tick(0.1)
     second = s0.command([1, 0, 0, 0, 0, 0])
-    print(
-        f"previous_sent={s0.robot.sent[-2][0]} next_sent={s0.robot.sent[-1][0]} "
-        f"joint_hi={s0.limits.hi[0]} step={abs(s0.robot.sent[-1][0] - s0.robot.sent[-2][0])}"
-    )
+    print(f"previous_sent={s0.robot.sent[-2][0]} next_sent={s0.robot.sent[-1][0]} "
+          f"joint_hi={s0.limits.hi[0]} step={abs(s0.robot.sent[-1][0] - s0.robot.sent[-2][0])}")
     assert abs(second.applied[0] - s0.robot.sent[-2][0]) <= 0.1 + 1e-12
     assert second.applied[0] <= s0.limits.hi[0]
 
@@ -243,11 +215,9 @@ def test_unexpected_watchdog_thread_exit_disables_every_write(env, method):
     leader.connect()
     plc.connect()
     s0 = build(teleop=leader, line=plc)
-
     # A watchdog clock failure exits its actual thread without setting a latch or stop event.
     def exiting_clock():
         raise SystemExit
-
     s0._watchdog._clock_ns = exiting_clock
     try:
         s0.start()
@@ -258,12 +228,10 @@ def test_unexpected_watchdog_thread_exit_disables_every_write(env, method):
         assert not s0.armed and s0.latched and len(s0.holds) == 1, s0.holds
     s0._watchdog._thread.join(1)
     assert not s0._watchdog.alive
-    calls = {
-        "command": lambda: s0.command(np.zeros(6)),
-        "sync_leader": lambda: s0.sync_leader(np.zeros(6)),
-        "leader_torque": lambda: s0.leader_torque(False),  # on is taken latched (ADR 0022)
-        "line_output": lambda: s0.line_output("done", True),
-    }
+    calls = {"command": lambda: s0.command(np.zeros(6)),
+             "sync_leader": lambda: s0.sync_leader(np.zeros(6)),
+             "leader_torque": lambda: s0.leader_torque(False),  # on is taken latched (ADR 0022)
+             "line_output": lambda: s0.line_output("done", True)}
     if method == "sync_leader":
         leader.torque = True  # in-memory state setup
     with pytest.raises(StopLatched):
@@ -285,12 +253,10 @@ def test_shared_latch_clear_does_not_restart_other_arms_or_outputs(env, sta, met
         b.clear_latch(Identity(subject="agent", kind="agent"))
     if clear:
         b.clear_latch(PERSON)
-    calls = {
-        "command": lambda: b.command(np.zeros(6)),
-        "sync_leader": lambda: b.sync_leader(np.zeros(6)),
-        "leader_torque": lambda: b.leader_torque(False),  # on is taken latched (ADR 0022)
-        "line_output": lambda: b.line_output("done", True),
-    }
+    calls = {"command": lambda: b.command(np.zeros(6)),
+             "sync_leader": lambda: b.sync_leader(np.zeros(6)),
+             "leader_torque": lambda: b.leader_torque(False),  # on is taken latched (ADR 0022)
+             "line_output": lambda: b.line_output("done", True)}
     with pytest.raises(NotStarted if clear else StopLatched):
         calls[method]()
     assert b.robot.sent == [] and not plc.read("done") and not leader.torque
@@ -321,16 +287,11 @@ def test_stop_while_start_is_reading_cannot_be_ignored(env, sta):
     assert robot.sent == [] and not s0.armed
 
 
-@pytest.mark.parametrize(
-    "bad",
-    [
-        lambda now: {"station_id": new_id("sta")},
-        lambda now: {"workspace_id": new_id("ws")},
-        lambda now: {"expires_at_ns": now},
-        lambda now: {"issued_at_ns": now + 10_000_000_000},
-        lambda now: {"expires_at_ns": now + 121_000_000_000},
-    ],
-)
+@pytest.mark.parametrize("bad", [
+    lambda now: {"station_id": new_id("sta")}, lambda now: {"workspace_id": new_id("ws")},
+    lambda now: {"expires_at_ns": now}, lambda now: {"issued_at_ns": now + 10_000_000_000},
+    lambda now: {"expires_at_ns": now + 121_000_000_000},
+])
 def test_token_scope_expiry_future_and_lifetime_fail_closed(env, sta, bad):
     _, build = env
     s0 = build(robot=BenchArm(), station_id=sta, workspace_id=WORKSPACE, real_time=True)

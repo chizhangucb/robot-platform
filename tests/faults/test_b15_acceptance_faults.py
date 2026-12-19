@@ -3,7 +3,6 @@ enrolled, a bar nobody set, fakes not allowed, a config for another station, a c
 number whose chain is broken, a document that cannot be put in place or is interrupted while it is, a document
 changed after it was written, and a twin whose record or saved fit does not check. Each is refused, left out or
 recorded as what it is, by name; nothing is signed off on it."""
-
 from __future__ import annotations
 
 import json
@@ -49,16 +48,8 @@ def started(tmp_path_factory):
     with Index(p.home / "index").locked():
         member = ensure_local_owner(p.meta)
     reset_stations()
-    start_station(
-        p,
-        member_id=member,
-        workspace_id=LOCAL_WORKSPACE_ID,
-        recipe=starter_recipe(),
-        episodes=2,
-        episode_s=6.0,
-        allow_fakes=True,
-        wiring=SimWiring(station="sim6"),
-    )
+    start_station(p, member_id=member, workspace_id=LOCAL_WORKSPACE_ID, recipe=starter_recipe(), episodes=2,
+                  episode_s=6.0, allow_fakes=True, wiring=SimWiring(station="sim6"))
     reset_stations()
     return home
 
@@ -75,14 +66,8 @@ def report_of(home: Path):
     from rplat.station.snapshot import LOCAL_WORKSPACE_ID
 
     p = Platform.ephemeral(home)
-    return p, acc.build_report(
-        p,
-        station="sim6",
-        workspace_id=LOCAL_WORKSPACE_ID,
-        wiring=SimWiring(station="sim6"),
-        suite=SUITE,
-        allow_fakes=True,
-    )
+    return p, acc.build_report(p, station="sim6", workspace_id=LOCAL_WORKSPACE_ID, wiring=SimWiring(station="sim6"),
+                               suite=SUITE, allow_fakes=True)
 
 
 # ---------------------------------------------------------------- refused before anything runs
@@ -108,15 +93,10 @@ def test_fakes_not_allowed_refuses_before_anything_runs(home):
     assert Platform.ephemeral(home).meta.find(TrialPlan) == []
 
 
-@pytest.mark.parametrize(
-    "args,match",
-    [
-        (["--config", "sim7"], "is for station 'sim7'"),
-        (["--policy", "grpc"], "no bundled policy config"),
-        (["--cases", "0"], "cases must be"),
-        (["--episode-s", "nan"], "episode_s"),
-    ],
-)
+@pytest.mark.parametrize("args,match", [(["--config", "sim7"], "is for station 'sim7'"),
+                                        (["--policy", "grpc"], "no bundled policy config"),
+                                        (["--cases", "0"], "cases must be"),
+                                        (["--episode-s", "nan"], "episode_s")])
 def test_a_request_that_does_not_check_is_refused(home, args, match):
     r = cli("accept", "--station", "sim6", "--min-success", "0.5", *args, home=home)
     assert r.exit_code == 2 and match in r.output, r.output
@@ -147,9 +127,8 @@ def test_a_checkpoint_no_comparison_confirmed_is_not_accepted_and_every_number_s
 
 
 def test_the_cli_says_not_accepted_with_exit_1_and_writes_the_report(home):
-    r = cli(
-        "accept", "--station", "sim6", "--min-success", "0.01", "--cases", "2", "--episode-s", "6", "--json", home=home
-    )
+    r = cli("accept", "--station", "sim6", "--min-success", "0.01", "--cases", "2", "--episode-s", "6", "--json",
+            home=home)
     assert r.exit_code == 1, r.output
     d = json.loads(r.stdout)
     assert d["verdict"] == "not accepted" and d["written"] and Path(d["files"]["md"]["path"]).is_file()
@@ -169,14 +148,9 @@ def test_numbers_that_do_not_trace_are_left_out_by_name(home):
     p = Platform.ephemeral(home)
     ck = p.meta.find(Checkpoint)[0]
     ws = ck.workspace_id
-    nums = [
-        Number("ok", 1.0, ck.id),
-        Number("gone", 1.0, new_id("ck")),
-        Number("nan", float("nan"), ck.id),
-        Number("bool", True, ck.id),
-        Number("kind", 1.0, ck.dataset_revision_id.replace("ds_", "ses_")),
-        Number("elsewhere", 1.0, ck.id),
-    ]
+    nums = [Number("ok", 1.0, ck.id), Number("gone", 1.0, new_id("ck")), Number("nan", float("nan"), ck.id),
+            Number("bool", True, ck.id), Number("kind", 1.0, ck.dataset_revision_id.replace("ds_", "ses_")),
+            Number("elsewhere", 1.0, ck.id)]
     kept, reached, lost = acc.trace(p.meta, ws, nums[:-1])
     assert [n.name for n in kept] == ["ok"] and set(reached) == {ck.id}
     text = "; ".join(lost)
@@ -193,9 +167,8 @@ def test_a_chain_that_names_a_record_no_longer_stored_drops_the_number(home):
     ck = p.meta.find(Checkpoint)[0]
     rev = p.meta.get(DatasetRevision, ck.dataset_revision_id)
     missing = new_id("ep")
-    broken = p.meta.put(
-        DatasetRevision(workspace_id=rev.workspace_id, name="broken", task_id=rev.task_id, episode_ids=[missing])
-    )
+    broken = p.meta.put(DatasetRevision(workspace_id=rev.workspace_id, name="broken", task_id=rev.task_id,
+                                        episode_ids=[missing]))
     _, _, lost = acc.trace(p.meta, rev.workspace_id, [Number("revision.episodes", 1, broken.id)])
     assert lost and "not stored" in lost[0] and missing in lost[0]
 
@@ -308,7 +281,7 @@ def test_a_twin_whose_record_or_saved_fit_does_not_check_shows_no_number(home):
     sec, nums = acc.twin_section(p, st, st.workspace_id)
     assert sec["level"] == "L1" and nums == [] and "no calibration is saved" in sec["notes"][0]
     folder = home / "work" / "twins" / st.workspace_id / "sim6"
-    (folder / "sysid.json").write_text('{"run_id": "sysid-forged"}')
+    (folder / "sysid.json").write_text("{\"run_id\": \"sysid-forged\"}")
     sec, nums = acc.twin_section(p, st, st.workspace_id)
     assert nums == [] and "does not read" in sec["notes"][0]
     p.meta.update(Twin, tw.id, fidelity_level="L2")  # the record claims more than the scene and gates give
@@ -335,54 +308,17 @@ def _signed_off_world():
     base = meta.put(Checkpoint(workspace_id=ws, task_id=task, policy_adapter="bc_mlp", execution=es))
     ck = meta.put(Checkpoint(workspace_id=ws, task_id=task, policy_adapter="bc_mlp", execution=es, parent_id=base.id))
     st = meta.put(Station(workspace_id=ws, name="sim6"))
-    snap = meta.put(
-        StationSnapshot(
-            workspace_id=ws,
-            station_id=st.id,
-            version=1,
-            devices=[DeviceBinding(role="cam", kind="camera", adapter="sim", serial="1")],
-        )
-    )
+    snap = meta.put(StationSnapshot(workspace_id=ws, station_id=st.id, version=1,
+                                    devices=[DeviceBinding(role="cam", kind="camera", adapter="sim", serial="1")]))
     meta.update(Station, st.id, current_snapshot_id=snap.id, live_checkpoint_id=ck.id)
-    cmp = meta.put(
-        Comparison(
-            workspace_id=ws,
-            plan_id=new_id("tp"),
-            baseline_id=base.id,
-            candidate_id=ck.id,
-            n_baseline=20,
-            n_candidate=20,
-            p_baseline=0.4,
-            p_candidate=0.8,
-            ci_diff=(0.2, 0.6),
-            ci_level=0.95,
-            p_value=0.01,
-            decision="candidate_better",
-            exploratory=False,
-        )
-    )
-    meta.put(
-        Promotion(
-            id=promotion_id(ws, st.id, 0),
-            workspace_id=ws,
-            station_id=st.id,
-            checkpoint_id=base.id,
-            approved_by=new_id("mem"),
-            action="promote",
-        )
-    )
-    meta.put(
-        Promotion(
-            id=promotion_id(ws, st.id, 1),
-            workspace_id=ws,
-            station_id=st.id,
-            checkpoint_id=ck.id,
-            previous_checkpoint_id=base.id,
-            comparison_id=cmp.id,
-            approved_by=new_id("mem"),
-            action="promote",
-        )
-    )
+    cmp = meta.put(Comparison(workspace_id=ws, plan_id=new_id("tp"), baseline_id=base.id, candidate_id=ck.id,
+                              n_baseline=20, n_candidate=20, p_baseline=0.4, p_candidate=0.8, ci_diff=(0.2, 0.6),
+                              ci_level=0.95, p_value=0.01, decision="candidate_better", exploratory=False))
+    meta.put(Promotion(id=promotion_id(ws, st.id, 0), workspace_id=ws, station_id=st.id, checkpoint_id=base.id,
+                       approved_by=new_id("mem"), action="promote"))
+    meta.put(Promotion(id=promotion_id(ws, st.id, 1), workspace_id=ws, station_id=st.id, checkpoint_id=ck.id,
+                       previous_checkpoint_id=base.id, comparison_id=cmp.id, approved_by=new_id("mem"),
+                       action="promote"))
     return SimpleNamespace(meta=meta, ws=ws, st=meta.get(Station, st.id), ck=ck, base=base, snap=snap)
 
 
@@ -397,16 +333,8 @@ def _sign_off(w, monkeypatch, during):
     monkeypatch.setattr(acc, "twin_section", lambda *a, **k: (None, []))
     monkeypatch.setattr(acc, "trace", lambda meta, ws, nums: (list(nums), {n.source_id: [] for n in nums}, []))
     suite = RegressionSuite(cases=1, min_success=0.05)
-    result = rg.RegressionResult(
-        new_id("ev"),
-        new_id("tp"),
-        w.ck.id,
-        w.st.id,
-        w.snap.id,
-        suite,
-        rg.Verdict(1, 1, 1, 1.0, 0.8, 1.0, 0.95, "pass", ()),
-        [],
-    )
+    result = rg.RegressionResult(new_id("ev"), new_id("tp"), w.ck.id, w.st.id, w.snap.id, suite,
+                                 rg.Verdict(1, 1, 1, 1.0, 0.8, 1.0, 0.95, "pass", ()), [])
 
     def run_suite(platform, suite, *, station, checkpoint_id, **kw):
         during(platform, station, checkpoint_id)
@@ -414,31 +342,16 @@ def _sign_off(w, monkeypatch, during):
 
     monkeypatch.setattr("rplat.eval.regression.run_suite", run_suite)
     monkeypatch.setattr("rplat.eval.regression.check_recorded", lambda *a: result)
-    return acc.build_report(
-        SimpleNamespace(meta=w.meta, home=Path("/nonexistent")),
-        station="sim6",
-        workspace_id=w.ws,
-        wiring=SimpleNamespace(role="follower"),
-        suite=suite,
-        allow_fakes=True,
-    )
+    return acc.build_report(SimpleNamespace(meta=w.meta, home=Path("/nonexistent")), station="sim6",
+                            workspace_id=w.ws, wiring=SimpleNamespace(role="follower"), suite=suite, allow_fakes=True)
 
 
 def _regressed(w, platform, station, checkpoint_id):
     from rplat.improve.promote import append_check, promotion_id
 
-    append_check(
-        platform.meta,
-        workspace_id=w.ws,
-        station_id=station.id,
-        data={
-            "regressed": True,
-            "checkpoint_id": checkpoint_id,
-            "promotion_id": promotion_id(w.ws, station.id, 1),
-            "baseline_id": w.base.id,
-            "reasons": ["recorded while the suite ran"],
-        },
-    )
+    append_check(platform.meta, workspace_id=w.ws, station_id=station.id, data={
+        "regressed": True, "checkpoint_id": checkpoint_id, "promotion_id": promotion_id(w.ws, station.id, 1),
+        "baseline_id": w.base.id, "reasons": ["recorded while the suite ran"]})
 
 
 def test_the_signed_off_world_is_accepted_when_nothing_happens(monkeypatch):
@@ -462,17 +375,9 @@ def test_a_default_that_changes_while_the_suite_runs_is_not_signed_off(monkeypat
     w = _signed_off_world()
 
     def rolled_back(platform, station, checkpoint_id):
-        platform.meta.put(
-            Promotion(
-                id=promotion_id(w.ws, station.id, 2),
-                workspace_id=w.ws,
-                station_id=station.id,
-                checkpoint_id=w.base.id,
-                previous_checkpoint_id=w.ck.id,
-                approved_by=new_id("mem"),
-                action="rollback",
-            )
-        )
+        platform.meta.put(Promotion(id=promotion_id(w.ws, station.id, 2), workspace_id=w.ws, station_id=station.id,
+                                    checkpoint_id=w.base.id, previous_checkpoint_id=w.ck.id,
+                                    approved_by=new_id("mem"), action="rollback"))
 
     rep = _sign_off(w, monkeypatch, rolled_back)
     by = {c.name: c for c in rep.checks}
@@ -577,8 +482,7 @@ def test_a_disk_full_store_after_a_failed_rename_still_says_not_written(home, mo
 
 
 def test_marking_written_that_fails_with_a_failed_note_leaves_the_documents_to_a_record_saying_not_written(
-    home, monkeypatch
-):
+        home, monkeypatch):
     p, rep = _small(home)
 
     def full(*a, **k):
@@ -619,9 +523,8 @@ def test_a_workspace_that_is_not_a_workspace_id_is_refused(home, ws):
     assert r.exit_code == 2 and "not a workspace id" in r.output and "Traceback" not in r.output, r.output
     assert Platform.ephemeral(home).meta.find(TrialPlan) == []
     with pytest.raises(acc.AcceptanceRefused, match="not a workspace id"):
-        acc.build_report(
-            Platform.ephemeral(home), station="sim6", workspace_id=ws, wiring=None, suite=SUITE, allow_fakes=True
-        )
+        acc.build_report(Platform.ephemeral(home), station="sim6", workspace_id=ws, wiring=None, suite=SUITE,
+                         allow_fakes=True)
 
 
 # ---------------------------------------------------------------- found in review round 2 (failed on 061ff18)
@@ -657,9 +560,8 @@ def test_an_interrupt_just_after_the_written_mark_commits_never_undoes_the_docum
     acc.read_report(fresh, rep.report_id)  # it reads back whole
 
 
-def test_a_store_error_while_marking_written_still_takes_the_documents_away_when_the_mark_did_not_land(
-    home, monkeypatch
-):
+def test_a_store_error_while_marking_written_still_takes_the_documents_away_when_the_mark_did_not_land(home,
+                                                                                                         monkeypatch):
     p, rep = _small(home)
     real_update = p.meta.update
 

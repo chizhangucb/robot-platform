@@ -4,7 +4,6 @@ Every interrupt here is a real SIGINT sent to this process (``os.kill``) at a na
 time, as the round 3 live lane's probes did (r3_sigint_points.py). Each test failed on 400b1db (main) unless its
 docstring says it is a guard.
 """
-
 import hashlib
 import os
 import signal
@@ -51,15 +50,8 @@ def _stations():
 
 
 def collect(p, **kw):
-    args = dict(
-        teleop="scripted_expert",
-        episodes=1,
-        episode_s=0.4,
-        workspace_id=WS,
-        allow_fakes=True,
-        sim_time=True,
-        threaded=False,
-    )
+    args = dict(teleop="scripted_expert", episodes=1, episode_s=0.4, workspace_id=WS, allow_fakes=True,
+                sim_time=True, threaded=False)
     return collect_sim_session(p, SimWiring(control_hz=30.0), **{**args, **kw})
 
 
@@ -87,9 +79,8 @@ def files(p):
 # ---------------------------------------------------------------- CHI-1004: Ctrl-C at every point says what happened
 
 
-def test_a_ctrl_c_while_the_sealed_file_is_read_back_is_reported_and_the_session_is_still_indexed(
-    tmp_path, monkeypatch
-):
+def test_a_ctrl_c_while_the_sealed_file_is_read_back_is_reported_and_the_session_is_still_indexed(tmp_path,
+                                                                                                    monkeypatch):
     """Live lane: Ctrl-C while ``end_session`` read the sealed file back exited 130 with no word about the session
     (the CLI said 'interrupted before the session started'). Now the read-back runs to its end, the session is
     indexed, and the interrupt comes out as ``SessionInterrupted`` naming the file and its state."""
@@ -123,7 +114,6 @@ def test_a_ctrl_c_before_the_first_episode_keeps_no_session_file_and_indexes_not
         def setup(self):
             sigint(point)
             return real(self)
-
         monkeypatch.setattr(L.ControlLoop, "setup", setup)
     elif point == "inside_setup":
         real = SessionWriter.add_camera
@@ -131,7 +121,6 @@ def test_a_ctrl_c_before_the_first_episode_keeps_no_session_file_and_indexes_not
         def add_camera(self, *a, **kw):
             sigint(point)
             return real(self, *a, **kw)
-
         monkeypatch.setattr(SessionWriter, "add_camera", add_camera)
     elif point == "before_the_first_episode":
         real = L.ControlLoop.run_episode
@@ -139,7 +128,6 @@ def test_a_ctrl_c_before_the_first_episode_keeps_no_session_file_and_indexes_not
         def run_episode(self, *a, **kw):
             sigint(point)
             return real(self, *a, **kw)
-
         monkeypatch.setattr(L.ControlLoop, "run_episode", run_episode)
     else:  # the first episode's warm-up: a policy call on an unrecorded reading, before System 0 is asked to arm
         real = L.ControlLoop._warm_up
@@ -147,7 +135,6 @@ def test_a_ctrl_c_before_the_first_episode_keeps_no_session_file_and_indexes_not
         def warm_up(self, index):
             sigint(point)
             return real(self, index)
-
         monkeypatch.setattr(L.ControlLoop, "_warm_up", warm_up)
     out = interrupted_collect(p)
     monkeypatch.undo()
@@ -204,7 +191,6 @@ def test_a_start_that_turned_torque_on_and_then_failed_keeps_its_file(tmp_path, 
         def read_pose(self):
             q, problems = real(self)
             return (q, ["probe: the arm moved as torque came on"]) if torque else (q, problems)
-
         monkeypatch.setattr(System0, "_read_pose", read_pose)
     try:
         out = collect(p)  # a refused start may end the run as stopped, or raise: either way the file is the point
@@ -226,17 +212,8 @@ def test_rplat_run_stopped_before_its_first_episode_keeps_no_session_file_either
 
     monkeypatch.setattr(L.ControlLoop, "setup", setup)
     with pytest.raises(SessionInterrupted) as got:
-        run_sim_session(
-            p,
-            SimWiring(control_hz=30.0),
-            episodes=1,
-            workspace_id=WS,
-            policy_name="scripted",
-            episode_s=0.3,
-            sim_time=True,
-            threaded=False,
-            allow_fakes=True,
-        )
+        run_sim_session(p, SimWiring(control_hz=30.0), episodes=1, workspace_id=WS, policy_name="scripted",
+                        episode_s=0.3, sim_time=True, threaded=False, allow_fakes=True)
     out = got.value.result
     assert out.file_state == FILE_DROPPED and files(p) == [] and Index(p.home / "index").sessions() == []
 
@@ -255,7 +232,6 @@ def test_a_file_of_a_motion_attempt_is_never_dropped(tmp_path, monkeypatch, poin
             got = real_start(self, *a, **kw)
             sigint("System0.start returned")
             return got
-
         monkeypatch.setattr(System0, "start", start)
     else:
         real = L.ControlLoop._tick
@@ -266,7 +242,6 @@ def test_a_file_of_a_motion_attempt_is_never_dropped(tmp_path, monkeypatch, poin
             if len(n) == 2:
                 sigint("second tick")
             return real(self, *a, **kw)
-
         monkeypatch.setattr(L.ControlLoop, "_tick", tick)
     out = interrupted_collect(p)
     assert out.file_state == FILE_INDEXED and os.path.exists(out.path)
@@ -304,9 +279,8 @@ def test_the_file_state_says_sealed_only_for_a_file_read_back_sealed():
     assert FILE_NOT_WHOLE.startswith("sealed,") and "unsealed" not in FILE_NOT_WHOLE
 
 
-def test_an_interrupt_that_is_no_signal_twice_in_the_read_back_claims_nothing_and_indexes_nothing(
-    tmp_path, monkeypatch
-):
+def test_an_interrupt_that_is_no_signal_twice_in_the_read_back_claims_nothing_and_indexes_nothing(tmp_path,
+                                                                                                 monkeypatch):
     """A KeyboardInterrupt raised from inside the read-back (no signal, so not held) gets one more try; cut short
     twice, the run claims nothing about the file and does not index it; the next collect's catch-up does."""
     p = Platform.ephemeral(tmp_path / "home")
@@ -361,7 +335,8 @@ def test_a_ctrl_c_inside_one_message_write_leaves_summary_counts_that_match_the_
 
 
 @pytest.mark.parametrize("point", ["index", "store"])
-def test_a_ctrl_c_before_indexing_then_catch_up_rebuilds_the_outcome_and_the_teleop_label(tmp_path, monkeypatch, point):
+def test_a_ctrl_c_before_indexing_then_catch_up_rebuilds_the_outcome_and_the_teleop_label(tmp_path, monkeypatch,
+                                                                                         point):
     """Codex: after Ctrl-C before indexing, the next collect caught the session up with outcome unknown and no
     teleop label, though ``outcome_evidence`` in the file said what happened. Catch-up now rebuilds both from the
     file (and puts the file in the blob store first, ``point`` store: the Ctrl-C came during the put)."""
@@ -372,7 +347,6 @@ def test_a_ctrl_c_before_indexing_then_catch_up_rebuilds_the_outcome_and_the_tel
         def ingest(self, *a, **kw):
             sigint("Index.ingest")
             return real(self, *a, **kw)
-
         monkeypatch.setattr(Index, "ingest", ingest)
     else:
         real = p.blob.put
@@ -381,7 +355,6 @@ def test_a_ctrl_c_before_indexing_then_catch_up_rebuilds_the_outcome_and_the_tel
             if key.startswith("sessions/"):
                 sigint("blob put")
             return real(key, data)
-
         monkeypatch.setattr(p.blob, "put", put)
     first = interrupted_collect(p, episode_s=3.0, seed=3)
     monkeypatch.undo()
@@ -433,9 +406,8 @@ def test_a_person_s_outcome_set_during_a_catch_up_is_never_overridden(tmp_path, 
     monkeypatch.undo()
     built = L.index_session(p, first.path)
     (ep,) = built.episodes
-    evidence = next(e for e in SessionReader(first.path).events() if e["type"] == "episode_end")["data"][
-        "outcome_evidence"
-    ]["outcome"]
+    evidence = next(e for e in SessionReader(first.path).events()
+                    if e["type"] == "episode_end")["data"]["outcome_evidence"]["outcome"]
     person = "failure" if evidence == "success" else "success"
     idx = Index(p.home / "index")
     real_rows = Index.rows
@@ -519,9 +491,8 @@ def test_catch_up_labels_an_indexed_session_whose_run_was_cut_before_its_labels(
     assert first.file_state == FILE_INDEXED
     (ep,) = Index(p.home / "index").episodes(first.session_id)
     assert label_rows(p, ep.id) == []
-    evidence = next(e for e in SessionReader(first.path).events() if e["type"] == "episode_end")["data"][
-        "outcome_evidence"
-    ]["outcome"]
+    evidence = next(e for e in SessionReader(first.path).events()
+                    if e["type"] == "episode_end")["data"]["outcome_evidence"]["outcome"]
     want = evidence
     if person:
         want = "failure" if evidence == "success" else "success"
@@ -570,17 +541,8 @@ def test_a_run_whose_file_another_catch_up_indexed_first_adds_no_label_twice(tmp
     if command == "collect":
         out = collect(p, episode_s=3.0, seed=3)
     else:
-        out = run_sim_session(
-            p,
-            SimWiring(control_hz=30.0),
-            episodes=1,
-            workspace_id=WS,
-            policy_name="scripted",
-            episode_s=3.0,
-            sim_time=True,
-            threaded=False,
-            allow_fakes=True,
-        )
+        out = run_sim_session(p, SimWiring(control_hz=30.0), episodes=1, workspace_id=WS, policy_name="scripted",
+                              episode_s=3.0, sim_time=True, threaded=False, allow_fakes=True)
     monkeypatch.undo()
     assert caught == [[out.session_id]], caught  # the other catch-up indexed (and labelled) the run's file first
     (ep,) = Index(p.home / "index").episodes(out.session_id)
@@ -633,17 +595,8 @@ def test_a_run_cut_after_indexing_gets_its_outcomes_back_from_catch_up(tmp_path,
 
     monkeypatch.setattr(L, "index_session", index_then_cut)
     with pytest.raises(SessionInterrupted) as got:
-        run_sim_session(
-            p,
-            SimWiring(control_hz=30.0),
-            episodes=1,
-            workspace_id=WS,
-            policy_name="scripted",
-            episode_s=0.4,
-            sim_time=True,
-            threaded=False,
-            allow_fakes=True,
-        )
+        run_sim_session(p, SimWiring(control_hz=30.0), episodes=1, workspace_id=WS, policy_name="scripted",
+                        episode_s=0.4, sim_time=True, threaded=False, allow_fakes=True)
     monkeypatch.undo()
     out = got.value.result
     (res,) = out.episodes
@@ -718,17 +671,9 @@ def test_a_run_whose_robot_cannot_tell_success_records_unknown_and_no_evidence(t
     from rplat.adapters.robot.sim6 import Sim6Arm
 
     monkeypatch.setattr(Sim6Arm, "task_success", lambda self: None)
-    out = run_sim_session(
-        Platform.ephemeral(tmp_path / "home"),
-        SimWiring(control_hz=30.0),
-        episodes=1,
-        workspace_id=WS,
-        policy_name="scripted",
-        episode_s=0.4,
-        sim_time=True,
-        threaded=False,
-        allow_fakes=True,
-    )
+    out = run_sim_session(Platform.ephemeral(tmp_path / "home"), SimWiring(control_hz=30.0), episodes=1,
+                          workspace_id=WS, policy_name="scripted", episode_s=0.4, sim_time=True, threaded=False,
+                          allow_fakes=True)
     (res,) = out.episodes
     ends = [e["data"] for e in SessionReader(out.path).events() if e["type"] == "episode_end"]
     assert res.outcome == "unknown" and "outcome_evidence" not in ends[0], (res.outcome, ends)
@@ -772,9 +717,8 @@ def test_a_failed_setup_reports_a_failed_sim_close_and_leaves_nothing_open(tmp_p
     with pytest.raises(RuntimeError, match="setup failed after the loop was built") as got:
         collect(p, placement="spread", threaded=True)
     notes = getattr(got.value, "__notes__", [])
-    assert any("closing the simulator failed: RuntimeError: probe: the cameras did not close" in n for n in notes), (
+    assert any("closing the simulator failed: RuntimeError: probe: the cameras did not close" in n for n in notes), \
         notes
-    )
     assert opened and opened[-1].robot.connected is False
     workers = [t for t in threading.enumerate() if t.ident not in before and t.name == "policy-calls"]
     assert not any(t.is_alive() for t in workers)
@@ -816,14 +760,13 @@ def test_a_sim_station_close_that_fails_twice_raises_the_first_and_names_the_sec
     monkeypatch.setattr(Sim6, "disconnect", disconnect)
     with pytest.raises(RuntimeError, match="cameras did not close") as got:
         st.close()
-    assert any("disconnecting the arm failed too: RuntimeError: probe: arm bus stuck" in n for n in got.value.__notes__)
+    assert any("disconnecting the arm failed too: RuntimeError: probe: arm bus stuck" in n
+               for n in got.value.__notes__)
     caught: list[BaseException] = []
     problems: list[str] = []
     L._steps([("closing the simulator failed", st.close)], problems, caught)
-    assert problems == [
-        "closing the simulator failed: RuntimeError: probe: the cameras did not close; "
-        "disconnecting the arm failed too: RuntimeError: probe: arm bus stuck"
-    ], problems
+    assert problems == ["closing the simulator failed: RuntimeError: probe: the cameras did not close; "
+                        "disconnecting the arm failed too: RuntimeError: probe: arm bus stuck"], problems
 
 
 # ---------------------------------------------------------------- CHI-1002: enrolment under the index lock
@@ -943,7 +886,8 @@ def test_every_first_use_enrolment_goes_through_the_locked_helper():
     from rplat.rescue import escalation, takeover
     from rplat.station import collect as C
 
-    for fn in (C.collect_sim_session, L.run_sim_session, takeover.run_takeover_session, escalation.run_rescue_session):
+    for fn in (C.collect_sim_session, L.run_sim_session, takeover.run_takeover_session,
+               escalation.run_rescue_session):
         src = inspect.getsource(fn)
         assert "snap.enroll(" not in src and "snap.enroll_on_first_use(" in src, fn.__name__
 
@@ -954,16 +898,8 @@ def test_catch_up_names_index_rebuild_for_a_sealed_file_with_no_marker(tmp_path)
     p = Platform.ephemeral(tmp_path / "home")
     (p.home / "sessions").mkdir(parents=True)
     sid = new_id("ses")
-    meta = SessionMeta(
-        session_id=sid,
-        workspace_id=WS,
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="ab" * 32,
-        mode="teleop",
-        planner_adapter="none",
-        started_at_ns=1,
-    )
+    meta = SessionMeta(session_id=sid, workspace_id=WS, station_id=new_id("sta"), snapshot_id=new_id("snap"),
+                       snapshot_digest="ab" * 32, mode="teleop", planner_adapter="none", started_at_ns=1)
     w = SessionWriter(p.home / "sessions" / f"{sid}.mcap", meta, clock_ns=lambda: 2)
     w.close()
     report: list[str] = []
@@ -987,17 +923,8 @@ def test_a_collect_puts_its_sealed_session_in_the_blob_store_under_its_index_key
 
 def test_rplat_run_puts_its_session_in_the_blob_store_too(tmp_path):
     p = Platform.ephemeral(tmp_path / "home")
-    out = run_sim_session(
-        p,
-        SimWiring(control_hz=30.0),
-        episodes=1,
-        workspace_id=WS,
-        policy_name="scripted",
-        episode_s=0.3,
-        sim_time=True,
-        threaded=False,
-        allow_fakes=True,
-    )
+    out = run_sim_session(p, SimWiring(control_hz=30.0), episodes=1, workspace_id=WS, policy_name="scripted",
+                          episode_s=0.3, sim_time=True, threaded=False, allow_fakes=True)
     key = f"sessions/{os.path.basename(out.path)}"
     assert out.blob_key == key and p.blob.exists(key)
 
@@ -1069,11 +996,8 @@ def test_the_cli_names_a_session_not_in_the_blob_store(cli_home, monkeypatch, co
         return real(self, key, data)
 
     monkeypatch.setattr(LocalBlobStore, "put", put)
-    args = (
-        ["collect", "--station", "sim6", "--teleop", "scripted_expert"]
-        if command == "collect"
-        else ["run", "--station", "sim6", "--policy", "scripted"]
-    )
+    args = (["collect", "--station", "sim6", "--teleop", "scripted_expert"] if command == "collect" else
+            ["run", "--station", "sim6", "--policy", "scripted"])
     r = cli(*args, "-n", "1", "--episode-s", "0.4")
     assert "sealed and indexed" in r.output, r.output
     assert "not in the blob store: putting sessions/" in r.output and "disk full" in r.output, r.output
@@ -1084,12 +1008,8 @@ def test_the_cli_prints_every_cleanup_failure_of_a_failed_setup(cli_home, monkey
     from rplat.adapters.sensors.sim import SimSensors
     from rplat.station import coverage
 
-    assert (
-        cli(
-            "collect", "--station", "sim6", "--teleop", "scripted_expert", "-n", "1", "--episode-s", "0.4", "--sim-time"
-        ).exit_code
-        == 0
-    )  # enrolled: the next run's simulator is its own
+    assert cli("collect", "--station", "sim6", "--teleop", "scripted_expert", "-n", "1", "--episode-s", "0.4",
+               "--sim-time").exit_code == 0  # enrolled: the next run's simulator is its own
     failing = []
     real_close = SimSensors.close
 
@@ -1104,20 +1024,8 @@ def test_the_cli_prints_every_cleanup_failure_of_a_failed_setup(cli_home, monkey
 
     monkeypatch.setattr(coverage.Coverage, "next_placements", next_placements)
     monkeypatch.setattr(SimSensors, "close", close)
-    r = cli(
-        "collect",
-        "--station",
-        "sim6",
-        "--teleop",
-        "scripted_expert",
-        "-n",
-        "1",
-        "--episode-s",
-        "0.4",
-        "--sim-time",
-        "--placement",
-        "spread",
-    )
+    r = cli("collect", "--station", "sim6", "--teleop", "scripted_expert", "-n", "1", "--episode-s", "0.4",
+            "--sim-time", "--placement", "spread")
     assert r.exit_code == 2, r.output
     assert "probe: no placement" in r.output
     assert "closing the simulator failed: RuntimeError: probe: the cameras did not close" in r.output, r.output

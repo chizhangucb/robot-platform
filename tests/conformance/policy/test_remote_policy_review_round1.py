@@ -9,7 +9,6 @@ a Ctrl-C while the policy server starts leaves nothing running.
 
 All over a unix socket (the suite blocks TCP) except where marked.
 """
-
 import contextlib
 import dataclasses
 import json
@@ -85,9 +84,7 @@ class RawServer:
                 head, _, buf = buf.partition(b"\r\n\r\n")
                 lines = head.decode().split("\r\n")
                 method, path, _ = lines[0].split(" ")
-                n = next(
-                    (int(v) for k, _, v in (x.partition(": ") for x in lines[1:]) if k.lower() == "content-length"), 0
-                )
+                n = next((int(v) for k, _, v in (x.partition(": ") for x in lines[1:]) if k.lower() == "content-length"), 0)
                 while len(buf) < n:
                     buf += conn.recv(65536)
                 body, buf = buf[:n], buf[n:]
@@ -107,12 +104,8 @@ class RawServer:
 
 
 def reply(status: int, body: bytes, headers: bytes = b"") -> bytes:
-    return (
-        f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n".encode()
-        + headers
-        + b"\r\n"
-        + body
-    )
+    return (f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n".encode()
+            + headers + b"\r\n" + body)
 
 
 def info_bytes(policy) -> bytes:
@@ -238,10 +231,8 @@ def test_the_largest_reply_a_client_accepts_parses_well_inside_a_stop():
                 times.append(time.perf_counter() - t0)
             times.sort()
             medians[kind] = times[7] * 1e3
-            print(
-                f"parse of {len(body)} bytes ({kind}): median {times[7] * 1e3:.2f} ms, max {times[-1] * 1e3:.2f} ms, "
-                f"load {os.getloadavg()}"
-            )
+            print(f"parse of {len(body)} bytes ({kind}): median {times[7] * 1e3:.2f} ms, max {times[-1] * 1e3:.2f} ms, "
+                  f"load {os.getloadavg()}")
         assert max(medians.values()) < 5.0, medians
     finally:
         c.close()
@@ -257,9 +248,7 @@ def served_scripted():
 
 
 def _moved(inp, by):
-    return dataclasses.replace(
-        inp, observations={k: v + by for k, v in inp.observations.items()}, time_ns=inp.time_ns + 1
-    )
+    return dataclasses.replace(inp, observations={k: v + by for k, v in inp.observations.items()}, time_ns=inp.time_ns + 1)
 
 
 def test_a_reply_that_answers_another_call_is_refused(served_scripted, monkeypatch):
@@ -368,17 +357,9 @@ def test_the_identity_is_never_none_and_names_what_is_served():
             http.served_identity(a, bad)
 
 
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"identity": None},
-        {"identity": "settings:short"},
-        {"identity": "artifact:" + "a" * 64},
-        {"horizon": 0},
-        {"horizon": True},
-        {"horizon": None},
-    ],
-)
+@pytest.mark.parametrize("change", [{"identity": None}, {"identity": "settings:short"},
+                                    {"identity": "artifact:" + "a" * 64}, {"horizon": 0}, {"horizon": True},
+                                    {"horizon": None}])
 def test_info_without_a_checked_identity_or_horizon_is_refused(served_scripted, monkeypatch, change):
     real = http.info_for
     monkeypatch.setattr(fake_remote, "info_for", lambda *a, **k: {**real(*a, **k), **change})
@@ -408,18 +389,8 @@ def _session(tmp_path, wiring, **kw):
     reset_stations()
     p = Platform.ephemeral(tmp_path / "home")
     try:
-        r = run_sim_session(
-            p,
-            wiring,
-            workspace_id=snap.LOCAL_WORKSPACE_ID,
-            allow_fakes=True,
-            episodes=1,
-            episode_s=0.6,
-            sim_time=True,
-            threaded=False,
-            policy_name="scripted",
-            **kw,
-        )
+        r = run_sim_session(p, wiring, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, episodes=1,
+                            episode_s=0.6, sim_time=True, threaded=False, policy_name="scripted", **kw)
     finally:
         reset_stations()
     return p, r
@@ -432,15 +403,9 @@ def test_a_server_serving_other_scripted_waypoints_is_refused_before_any_call(tm
     from rplat.station.loop import scripted_policy
 
     good = scripted_policy("follower", 30.0)
-    bad = slots.create(
-        "policy",
-        "scripted",
-        arm="follower",
-        waypoints=[[w + 0.5 if i == 0 else w for i, w in enumerate(good.waypoints[0])]],
-        speed=good.speed,
-        horizon=good.horizon,
-        dt=good.dt,
-    )
+    bad = slots.create("policy", "scripted", arm="follower", waypoints=[[w + 0.5 if i == 0 else w for i, w in
+                                                                         enumerate(good.waypoints[0])]],
+                       speed=good.speed, horizon=good.horizon, dt=good.dt)
     bad.load(None)
     with FakeRemoteServer(bad, address="unix") as server:
         wiring = SimWiring(control_hz=30.0, policy={"adapter": "http", "url": server.url})
@@ -450,17 +415,8 @@ def test_a_server_serving_other_scripted_waypoints_is_refused_before_any_call(tm
 
         p = Platform.ephemeral(tmp_path / "home")
         with pytest.raises(ServerRefused, match="identity"):
-            run_sim_session(
-                p,
-                wiring,
-                workspace_id=snap.LOCAL_WORKSPACE_ID,
-                allow_fakes=True,
-                episodes=1,
-                episode_s=0.4,
-                sim_time=True,
-                threaded=False,
-                policy_name="scripted",
-            )
+            run_sim_session(p, wiring, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, episodes=1,
+                            episode_s=0.4, sim_time=True, threaded=False, policy_name="scripted")
         assert server.calls == 0
         assert not p.meta.find(Event, type="policy_selected")
 
@@ -475,15 +431,8 @@ def test_a_server_that_swaps_its_artifact_mid_run_never_drives_the_arm(tmp_path,
 
     good = scripted_policy("follower", 30.0)
     swap_at = http.PROBE_CALLS + http.PROBE_WARMUP + 5
-    other = slots.create(
-        "policy",
-        "scripted",
-        arm="follower",
-        waypoints=[[HOME[0] + 0.6, *HOME[1:]]],
-        speed=5.0,
-        horizon=good.horizon,
-        dt=good.dt,
-    )
+    other = slots.create("policy", "scripted", arm="follower",
+                         waypoints=[[HOME[0] + 0.6, *HOME[1:]]], speed=5.0, horizon=good.horizon, dt=good.dt)
     other.load(None)
     real_post, n = fake_remote._Handler.do_POST, [0]
 

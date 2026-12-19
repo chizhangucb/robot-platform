@@ -1,6 +1,5 @@
 """Seeded faults of the v2 fault pass (``fault_table.py``) whose existing tests only saw that something failed: here
 each is caught by its own check, by name, and leaves nothing behind."""
-
 from __future__ import annotations
 
 import sys

@@ -5,7 +5,6 @@ and a lease row it renews. Recovery acts on a marker only when its lease is prov
 during recovery changes nothing. The two-process tests run real ``retention apply`` processes
 (``retention_worker.py``). Each test here failed on 183de20.
 """
-
 import json
 import os
 import signal
@@ -44,15 +43,8 @@ def session_of(world, name):
 
 
 def trial_of(ses, episode_id):
-    return Trial(
-        workspace_id=ses.workspace_id,
-        plan_id=new_id("tp"),
-        index=0,
-        checkpoint_id=new_id("ck"),
-        station_id=ses.station_id,
-        episode_id=episode_id,
-        success=True,
-    )
+    return Trial(workspace_id=ses.workspace_id, plan_id=new_id("tp"), index=0, checkpoint_id=new_id("ck"),
+                 station_id=ses.station_id, episode_id=episode_id, success=True)
 
 
 def markers(world):
@@ -253,9 +245,8 @@ def test_a_run_whose_lease_was_taken_over_stops_before_its_next_delete(world, mo
 
 
 def _spawn(*args):
-    return subprocess.Popen(
-        [sys.executable, str(WORKER), *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-    )
+    return subprocess.Popen([sys.executable, str(WORKER), *map(str, args)], stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
 
 
 def _result(proc, timeout=120):
@@ -314,6 +305,5 @@ def test_a_killed_apply_process_is_finished_by_the_next(world, two, when):
     b = _result(_spawn("apply", world.home, NOW))
     assert [(r["session_id"], r["reason"]) for r in b["recovered"]] == [(ses.id, "deleted")]
     assert b["deleting_markers"] == 0 and not world.ds.blob.exists(ses.raw_log_key)
-    assert [e.type for e in world.ds.meta.find(Event, session_id=ses.id) if e.type.startswith("raw_session")] == [
-        retention.DELETED
-    ]
+    assert [e.type for e in world.ds.meta.find(Event, session_id=ses.id) if e.type.startswith("raw_session")] \
+        == [retention.DELETED]

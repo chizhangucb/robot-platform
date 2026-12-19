@@ -1,5 +1,4 @@
 """Trainer conformance: labeled cost estimates, an artifact under out_dir, finetune when declared."""
-
 import math
 from pathlib import Path
 

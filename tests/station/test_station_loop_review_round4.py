@@ -1,6 +1,5 @@
 """PR 26 review round 4 (Codex), the recording path: a hung call is ``call_abandoned`` and its late
 reply never touches a sealed file; no failure in the worker strands a call or kills the worker unseen."""
-
 import dataclasses
 import logging
 import sys
@@ -37,9 +36,8 @@ class Futures(Counting):
 
     def infer(self, x):
         ch = super().infer(x)
-        return ch.model_copy(
-            update={"predicted_states": PredictedStates(names=ch.names, horizon=ch.horizon, dt=ch.dt, data=ch.data)}
-        )
+        return ch.model_copy(update={"predicted_states": PredictedStates(
+            names=ch.names, horizon=ch.horizon, dt=ch.dt, data=ch.data)})
 
 
 def topics(r):
@@ -55,30 +53,16 @@ def events(r, kind):
 
 def install_worker(r, policy, timeout=0.01):
     r.loop.executor.close()
-    ex = ChunkExecutor(
-        policy,
-        r.loop.actions,
-        steps_per_call=5,
-        period_s=0.02,
-        clock_ns=r.loop._now,
-        dt=0.02,
-        horizon=10,
-        threaded=True,
-        futures=True,
-        reset_timeout_s=timeout,
-    )
+    ex = ChunkExecutor(policy, r.loop.actions, steps_per_call=5, period_s=0.02, clock_ns=r.loop._now, dt=0.02,
+                       horizon=10, threaded=True, futures=True, reset_timeout_s=timeout)
     r.loop.executor = ex
     r.loop.settings = dataclasses.replace(r.loop.settings, first_call_timeout_s=0, warm_up=False)
     return ex
 
 
 def request(r, ex):
-    return ex.request(
-        PolicyInput(observations={f"{ROLE}/joint_states": np.zeros(6)}),
-        obs_ns=r.loop._now(),
-        anchor=np.zeros(6),
-        consumed=(),
-    )
+    return ex.request(PolicyInput(observations={f"{ROLE}/joint_states": np.zeros(6)}), obs_ns=r.loop._now(),
+                      anchor=np.zeros(6), consumed=())
 
 
 # ---------------------------------------------------------------- 1. (round 5 replaced retries: no retry, a failed
@@ -88,9 +72,8 @@ def request(r, ex):
 # ---------------------------------------------------------------- 2. a hung call is abandoned, explicitly
 
 
-def test_close_gives_up_on_a_hung_call_explicitly_and_its_late_reply_never_touches_the_file(
-    tmp_path, caplog, monkeypatch
-):
+def test_close_gives_up_on_a_hung_call_explicitly_and_its_late_reply_never_touches_the_file(tmp_path, caplog,
+                                                                                          monkeypatch):
     entered, release = threading.Event(), threading.Event()
     thread_errors = []
     monkeypatch.setattr(threading, "excepthook", lambda a: thread_errors.append(a.exc_value))
@@ -163,13 +146,11 @@ def test_completed_inference_survives_a_bookkeeping_failure(failure):
     p, clock = Counting(), Clock()
     ex = executor(p, clock)
     if failure == "latency":
-
         def bad_latency(index):
             raise RuntimeError("bookkeeping failed")
 
         ex._sim_latency = bad_latency
     else:
-
         def bad_clock():
             if p.calls:
                 raise RuntimeError("bookkeeping failed")
@@ -275,14 +256,9 @@ def test_each_exception_after_start_stops_motion_and_restores_the_interval(tmp_p
     r = rig(tmp_path, Counting(), episode_s=0.04)
     before = sys.getswitchinterval()
     target, name = {
-        "sleep": (r.clock, "sleep_until"),
-        "read": (r.loop, "_read"),
-        "push": (r.loop.observer, "push"),
-        "path": (r.loop.start_pose, "path"),
-        "begin": (r.writer, "begin_episode"),
-        "pick": (r.loop.executor, "pick"),
-        "command": (r.s0, "command"),
-        "finish": (r.loop, "_finish"),
+        "sleep": (r.clock, "sleep_until"), "read": (r.loop, "_read"), "push": (r.loop.observer, "push"),
+        "path": (r.loop.start_pose, "path"), "begin": (r.writer, "begin_episode"),
+        "pick": (r.loop.executor, "pick"), "command": (r.s0, "command"), "finish": (r.loop, "_finish"),
     }[fault]
     original = getattr(target, name)
 
@@ -292,7 +268,6 @@ def test_each_exception_after_start_stops_motion_and_restores_the_interval(tmp_p
         return original(*a, **kw)
 
     if fault == "path":
-
         class Pose:  # StartPose is frozen: a proxy that fails on one method
             def __getattr__(self, n):
                 return fail if n == name else getattr(target, n)
@@ -325,11 +300,8 @@ def test_a_warm_up_failure_after_a_reply_arrived_still_records_it(tmp_path, faul
                 entered.set()
                 assert release.wait(3)
                 ch = super().infer(x)
-                return ch.model_copy(
-                    update={
-                        "predicted_states": PredictedStates(names=ch.names, horizon=ch.horizon, dt=ch.dt, data=ch.data)
-                    }
-                )
+                return ch.model_copy(update={"predicted_states": PredictedStates(
+                    names=ch.names, horizon=ch.horizon, dt=ch.dt, data=ch.data)})
             if fault == "infer":
                 raise RuntimeError("warmup infer")
             return super().infer(x)

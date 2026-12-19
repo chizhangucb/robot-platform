@@ -1,6 +1,5 @@
 """Each bug the PR 27 round 2 review (Codex) found, as a test. Field by field coverage of the digest is in
 ``test_dataset_digest_fields.py``."""
-
 import os
 
 import pytest
@@ -104,14 +103,8 @@ def test_stats_that_name_other_bytes_than_the_indexed_raw_file_are_refused(one):
     one.platform.blob.put(key, forged)
     import hashlib
 
-    fake = NormStats(
-        workspace_id=ns.workspace_id,
-        dataset_revision_id=one.rev.id,
-        episode_ids=ns.episode_ids,
-        names=ns.names,
-        artifact_key=key,
-        digest=hashlib.sha256(forged).hexdigest(),
-    )
+    fake = NormStats(workspace_id=ns.workspace_id, dataset_revision_id=one.rev.id, episode_ids=ns.episode_ids,
+                     names=ns.names, artifact_key=key, digest=hashlib.sha256(forged).hexdigest())
     with pytest.raises(StaleStats, match="other than the raw file the index recorded"):
         verify_stats(one.ds, fake, one.rev)
 
@@ -192,9 +185,8 @@ def test_held_out_sessions_count_toward_the_eval_fraction(tmp_path):
     held = w.add([EpSpec()])
     for _ in range(3):
         w.add([EpSpec()])
-    rev = w.revise(
-        [{"step": "split", "params": {"eval_fraction": 0.5}}], held_out={"episodes": held}, member=w.member
-    ).revision
+    rev = w.revise([{"step": "split", "params": {"eval_fraction": 0.5}}], held_out={"episodes": held},
+                   member=w.member).revision
     assert len(sessions_of(w, rev.episodes_in("eval"))) == 2  # half of four: the held-out one and one more
     assert len(sessions_of(w, rev.episodes_in("train"))) == 2
 
@@ -226,9 +218,8 @@ def test_adding_eval_episodes_to_an_unsplit_revision_keeps_its_training_episodes
 def test_adding_to_eval_an_episode_of_a_session_the_unsplit_parent_trains_on_is_refused(tmp_path):
     w = World(tmp_path)
     a, b = w.add([EpSpec(), EpSpec()])
-    rev = new_revision(
-        w.ds, revision_id=new_id("ds"), workspace_id=w.ws, name="r", task_id=w.task, task_version=None, episode_ids=[a]
-    )  # unsplit: a trains
+    rev = new_revision(w.ds, revision_id=new_id("ds"), workspace_id=w.ws, name="r", task_id=w.task,
+                       task_version=None, episode_ids=[a])  # unsplit: a trains
     w.platform.meta.put(rev)
     with pytest.raises(RevisionRefused, match="share session"):
         add_episodes(w.ds, rev, [b], split="eval", role="eval")
@@ -241,26 +232,10 @@ def test_adding_to_eval_an_episode_of_a_session_the_unsplit_parent_trains_on_is_
 def test_integer_mix_weights_hash_the_way_the_stored_revision_holds_them(tmp_path, weight):
     w = World(tmp_path)
     ids = w.add([EpSpec()])
-    as_int = new_revision(
-        w.ds,
-        revision_id=new_id("ds"),
-        workspace_id=w.ws,
-        name="r",
-        task_id=w.task,
-        task_version=None,
-        episode_ids=ids,
-        mix={"sim": weight},
-    )
-    as_float = new_revision(
-        w.ds,
-        revision_id=new_id("ds"),
-        workspace_id=w.ws,
-        name="r",
-        task_id=w.task,
-        task_version=None,
-        episode_ids=ids,
-        mix={"sim": float(weight)},
-    )
+    as_int = new_revision(w.ds, revision_id=new_id("ds"), workspace_id=w.ws, name="r", task_id=w.task,
+                          task_version=None, episode_ids=ids, mix={"sim": weight})
+    as_float = new_revision(w.ds, revision_id=new_id("ds"), workspace_id=w.ws, name="r", task_id=w.task,
+                            task_version=None, episode_ids=ids, mix={"sim": float(weight)})
     assert as_int.digest == as_float.digest
     check_revision(w.ds, as_int)
     w.platform.meta.put(as_int)
@@ -273,14 +248,8 @@ def test_every_revision_of_a_recipe_verifies_after_it_is_stored(tmp_path):
     w = World(tmp_path)
     for _ in range(3):
         w.add([EpSpec(), EpSpec()])
-    done = w.revise(
-        [
-            {"step": "trim_idle"},
-            {"step": "mix", "params": {"weights": {"sim": 1}}},
-            {"step": "split", "params": {"eval_fraction": 0.4}},
-            {"step": "stats"},
-        ]
-    )
+    done = w.revise([{"step": "trim_idle"}, {"step": "mix", "params": {"weights": {"sim": 1}}},
+                     {"step": "split", "params": {"eval_fraction": 0.4}}, {"step": "stats"}])
     for r in done.revisions:
         verify_revision(w.ds, w.platform.meta.get(DatasetRevision, r.id))
     later = add_episodes(w.ds, done.revision, [])

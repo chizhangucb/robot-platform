@@ -3,7 +3,6 @@
 Adapted from the review's own tests where System 0 now refuses outright: a baseline outside the workspace and a
 leader outside the joint limits are refused or held, never written, so those tests accept the refusal too.
 """
-
 import time
 
 import numpy as np
@@ -25,7 +24,7 @@ def build(**kw):
     robot = slots.create("robot", "fake")
     robot.connect()
     settings = kw.pop("settings", {})
-    lim = SafetyLimits.from_equipment(robot.equipment(), watchdog_s=2, max_step=0.05, **settings)
+    lim = SafetyLimits.from_equipment(robot.equipment(), watchdog_s=2, max_step=.05, **settings)
     return System0(robot, lim, clock_ns=lambda: 1_000_000_000, **kw)
 
 
@@ -43,16 +42,9 @@ def test_torque_settling_outside_workspace_does_not_authorize_an_outside_write()
 
     robot = SettlesOutside()
     robot.connect()
-    system = System0(
-        robot,
-        SafetyLimits.from_equipment(
-            robot.equipment(),
-            watchdog_s=2,
-            max_step=0.05,
-            workspace=((-0.5, -1, -1), (0.5, 1, 1)),
-        ),
-        fk=lambda q: (q[0], 0, 0),
-    )
+    system = System0(robot, SafetyLimits.from_equipment(
+        robot.equipment(), watchdog_s=2, max_step=0.05, workspace=((-0.5, -1, -1), (0.5, 1, 1)),
+    ), fk=lambda q: (q[0], 0, 0))
     try:
         with pytest.raises(GateRefused, match="outside the workspace"):
             system.start()
@@ -65,14 +57,14 @@ def test_torque_settling_outside_workspace_does_not_authorize_an_outside_write()
 
 
 def test_scene_reset_must_not_keep_pose_outside_workspace():
-    s = build(settings={"workspace": ((0.2, -1.0, -1.0), (0.5, 1.0, 1.0))}, fk=lambda q: (q[0], 0, 0))
-    s.robot.q[0] = 0.3
+    s = build(settings={"workspace": ((.2, -1., -1.), (.5, 1., 1.))}, fk=lambda q: (q[0], 0, 0))
+    s.robot.q[0] = .3
     try:
         s.start()
         with pytest.raises(StopLatched, match="outside the workspace"):
             s.scene_reset()  # the fake resets to 0.0, outside [0.2, 0.5]
         with pytest.raises(StopLatched):
-            s.command([0.4, 0, 0, 0, 0, 0])
+            s.command([.4, 0, 0, 0, 0, 0])
         assert s.latched and s.robot.sent == []
     finally:
         s.stop()
@@ -102,18 +94,9 @@ def test_speed_uses_elapsed_time_between_actual_writes_after_slow_fk():
             slow[0] = False
         return (0, 0, 0)
 
-    system = System0(
-        robot,
-        SafetyLimits.from_equipment(
-            robot.equipment(),
-            watchdog_s=2,
-            max_step=0.15,
-            max_speed=0.1,
-            workspace=((-1, -1, -1), (1, 1, 1)),
-        ),
-        clock_ns=lambda: now[0],
-        fk=fk,
-    )
+    system = System0(robot, SafetyLimits.from_equipment(
+        robot.equipment(), watchdog_s=2, max_step=0.15, max_speed=0.1, workspace=((-1, -1, -1), (1, 1, 1)),
+    ), clock_ns=lambda: now[0], fk=fk)
     try:
         system.start()
         slow[0] = True
@@ -132,15 +115,15 @@ def test_speed_uses_elapsed_time_between_actual_writes_after_slow_fk():
 def test_outside_leader_pose_cannot_jump_to_joint_boundary():
     leader = slots.create("teleop", "fake")
     leader.connect()
-    leader._values = (1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    s = build(teleop=leader, settings={"lo": (-0.2,) * 5 + (0.0,), "hi": (0.2,) * 6})
+    leader._values = (1., 0., 0., 0., 0., 0.)
+    s = build(teleop=leader, settings={"lo": (-.2,) * 5 + (0.,), "hi": (.2,) * 6})
     try:
         s.start()
         s.leader_torque(True)
         initial = leader._values[0]
         with pytest.raises(SafetyError, match="outside the arm's joint limits"):
-            s.sync_leader((0.0,) * 6)
-        assert abs(leader._values[0] - initial) <= 0.05  # nothing was written
+            s.sync_leader((0.,) * 6)
+        assert abs(leader._values[0] - initial) <= .05  # nothing was written
     finally:
         s.stop()
 
@@ -149,22 +132,18 @@ def test_leader_steps_count_from_its_measured_pose():
     now = [1_000_000_000]
     leader = slots.create("teleop", "fake")
     leader.connect()
-    leader._values = (0.15, 0.0, 0.0, 0.0, 0.0, 0.0)
+    leader._values = (0.15, 0., 0., 0., 0., 0.)
     robot = slots.create("robot", "fake")
     robot.connect()
-    s = System0(
-        robot,
-        SafetyLimits.from_equipment(robot.equipment(), watchdog_s=2, max_step=0.05),
-        teleop=leader,
-        clock_ns=lambda: now[0],
-    )
+    s = System0(robot, SafetyLimits.from_equipment(robot.equipment(), watchdog_s=2, max_step=.05), teleop=leader,
+                clock_ns=lambda: now[0])
     s.start()
     s.leader_torque(True)
     measured = None
     for _ in range(3):
         now[0] += 100_000_000
         s.command(robot.q)
-        sent = s.sync_leader((-1.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+        sent = s.sync_leader((-1.0, 0., 0., 0., 0., 0.))
         if measured is None:
             measured = 0.15 + 0.01 * np.sin(1 / 10)  # the fake leader drifts once on the read
             assert abs(sent[0] - measured) <= 1e-9  # first sync: dt 0, no move, and no jump to a boundary
@@ -191,19 +170,18 @@ def test_failed_auxiliary_write_holds_station(path):
             call = lambda: s.leader_torque(True)  # noqa: E731
         elif path == "sync_leader":
             s.leader_torque(True)
-            s.sync_leader([0.0] * 6)  # reads the leader; the next sync only writes
+            s.sync_leader([0.] * 6)  # reads the leader; the next sync only writes
             leader.disconnect()
-            call = lambda: s.sync_leader([0.0] * 6)  # noqa: E731
+            call = lambda: s.sync_leader([0.] * 6)  # noqa: E731
         else:
             line.disconnect()
             call = lambda: s.line_output("done", True)  # noqa: E731
         with pytest.raises(RuntimeError, match="not connected"):
             call()
-        assert {"leader_torque": "leader torque", "sync_leader": "leader sync", "line_output": "line output"}[
-            path
-        ] in s.holds[-1]["reason"]
+        assert {"leader_torque": "leader torque", "sync_leader": "leader sync", "line_output": "line output"}[path] in \
+            s.holds[-1]["reason"]
         with pytest.raises(StopLatched):
-            s.command([0.0] * 6)
+            s.command([0.] * 6)
         assert s.latched and not s.armed and s.robot.sent == []
     finally:
         s.stop()
@@ -360,19 +338,14 @@ def test_forget_station_and_reconnect_cannot_replay_a_spent_token():
 
     wall = time.time_ns()  # a real device: System 0 reads the real wall clock only
     sid, ws = new_id("sta"), new_id("ws")
-    tok = StartToken(
-        workspace_id=ws,
-        station_id=sid,
-        member_id=new_id("mem"),
-        method="station_button",
-        issued_at_ns=wall - 1_000_000_000,
-        expires_at_ns=wall + 59_000_000_000,
-    )
+    tok = StartToken(workspace_id=ws, station_id=sid, member_id=new_id("mem"), method="station_button",
+                     issued_at_ns=wall - 1_000_000_000, expires_at_ns=wall + 59_000_000_000)
 
     def connect():
         r = BenchArm()
         r.connect()
-        return System0(r, SafetyLimits.from_equipment(r.equipment(), watchdog_s=2), station_id=sid, workspace_id=ws)
+        return System0(r, SafetyLimits.from_equipment(r.equipment(), watchdog_s=2), station_id=sid,
+                       workspace_id=ws)
 
     s = connect()
     s.start(tok)

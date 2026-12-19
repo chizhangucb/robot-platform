@@ -1,5 +1,4 @@
 """Seeded faults for the integrity gate: one builder that records a small session, with or without a fault."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -38,34 +37,17 @@ def jpeg(n: int) -> bytes:
     return b"\xff\xd8" + n.to_bytes(4, "big") * 8 + b"\xff\xd9"
 
 
-def record(
-    path: Path,
-    *,
-    episodes: int = 1,
-    ticks: int = 90,
-    hz: float = 30.0,
-    cam_hz: float | None = 30.0,
-    joint=lambda e, i: [0.02 * i],
-    command=lambda e, i: ([0.02 * i], "joint_position"),
-    frame=lambda e, i: jpeg(1000 * e + i),
-    age=lambda e, i: LATENCY,
-    cam_from=lambda e: 0,
-    gap_ticks: int = 20,
-) -> tuple[Path, list[str]]:
+def record(path: Path, *, episodes: int = 1, ticks: int = 90, hz: float = 30.0, cam_hz: float | None = 30.0,
+           joint=lambda e, i: [0.02 * i], command=lambda e, i: ([0.02 * i], "joint_position"),
+           frame=lambda e, i: jpeg(1000 * e + i), age=lambda e, i: LATENCY, cam_from=lambda e: 0,
+           gap_ticks: int = 20) -> tuple[Path, list[str]]:
     """One arm (one joint) and one camera ``cam``, both at ``hz``. Every part is a function of the episode index and
     the tick: ``joint`` gives the measured position, ``command`` the command and its form, ``frame`` the camera frame
     (``None`` skips it), ``age`` how late the frame is written, ``cam_from(e)`` the first tick the camera delivers.
     Between episodes the arm is held where it is and the camera keeps the episode's last frame, for ``gap_ticks`` ticks."""
     clock = Clock()
-    meta = SessionMeta(
-        session_id=new_id("ses"),
-        workspace_id=new_id("ws"),
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="cd" * 32,
-        mode="sim",
-        started_at_ns=clock.t,
-    )
+    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
+                       snapshot_id=new_id("snap"), snapshot_digest="cd" * 32, mode="sim", started_at_ns=clock.t)
     w = SessionWriter(path, meta, clock_ns=clock)
     w.add_arm("arm", ["j"], hz)
     w.add_camera("cam", cam_hz)
@@ -106,15 +88,8 @@ def record(
 def build(path: Path, fault: str | None = None, *, episodes: int = 2) -> tuple[Path, list[str]]:
     """Record ``episodes`` episodes of 3 s on one arm and two cameras at 30 Hz. Returns the path and episode ids."""
     clock = Clock()
-    meta = SessionMeta(
-        session_id=new_id("ses"),
-        workspace_id=new_id("ws"),
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="ab" * 32,
-        mode="sim",
-        started_at_ns=clock.t,
-    )
+    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
+                       snapshot_id=new_id("snap"), snapshot_digest="ab" * 32, mode="sim", started_at_ns=clock.t)
     w = SessionWriter(path, meta, clock_ns=clock)
     w.add_arm("follower", JOINTS, 30.0)
     cams = ("cam_top", "cam_side")
@@ -130,12 +105,8 @@ def build(path: Path, fault: str | None = None, *, episodes: int = 2) -> tuple[P
             k = 20  # the driver keeps handing over its last reading
         if fault == "static_scene":
             k = 0
-        w.joint_states(
-            "follower",
-            at(t),
-            [] if empty else [0.02 * k] * len(JOINTS),  # the arm follows its command
-            [] if empty else [0.1] * len(JOINTS),
-        )
+        w.joint_states("follower", at(t), [] if empty else [0.02 * k] * len(JOINTS),  # the arm follows its command
+                       [] if empty else [0.1] * len(JOINTS))
 
     ids, n, cur = [], 0, T0
     for e in range(episodes):
@@ -183,9 +154,8 @@ def build(path: Path, fault: str | None = None, *, episodes: int = 2) -> tuple[P
                 cmd = [0.0] * 3
             w.action_commanded("follower", t, cmd)
             w.action_applied("follower", t + 1000, cmd)
-            w.control_step(
-                "follower", t, n, control_source="human", takeover_phase="autonomous", applied_time_ns=t + 1000
-            )
+            w.control_step("follower", t, n, control_source="human", takeover_phase="autonomous",
+                           applied_time_ns=t + 1000)
         clock.t = cur + LATENCY
         w.end_episode(t_ns=cur)
         n += 1

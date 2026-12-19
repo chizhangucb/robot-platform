@@ -1,5 +1,4 @@
 """Round 1: recorded timing, station, initial conditions, geometry, and an atomic generate."""
-
 from types import SimpleNamespace
 
 import pytest
@@ -34,7 +33,8 @@ def _l3():
 
 
 def _episode(**kw):
-    base = dict(id="ep_round1", outcome="failure", station_id="sta_sim", initial_condition=InitialCondition(seed=3))
+    base = dict(id="ep_round1", outcome="failure", station_id="sta_sim",
+                initial_condition=InitialCondition(seed=3))
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -70,40 +70,21 @@ def test_reproduce_refuses_another_station(monkeypatch):
     called = []
     monkeypatch.setattr("rplat.adapters.data_source.sim_generator.replay_actions", lambda *a, **k: called.append(1))
     with pytest.raises(ReproduceRefused, match="not the twin's station"):
-        reproduce(
-            scene,
-            state,
-            _episode(station_id="sta_bench"),
-            [HOME, HOME],
-            twin_id="tw_round1",
-            hz=50.0,
-            station_id="sta_sim",
-            asset_pins=assets.pins(),
-            states=[HOME, HOME],
-        )
+        reproduce(scene, state, _episode(station_id="sta_bench"), [HOME, HOME], twin_id="tw_round1", hz=50.0,
+                  station_id="sta_sim", asset_pins=assets.pins(), states=[HOME, HOME])
     assert called == []
 
 
 def test_generate_refuses_demos_from_another_station(rig):  # noqa: F811
     with pytest.raises(GenerateRefused, match="another station"):
-        generate(
-            rig.ds,
-            rig.rev,
-            rig.scene,
-            rig.state,
-            rig_settings(),
-            twin_id=rig.twin.id,
-            out_dir=rig.home / "sessions",
-            station_id="sta_other",
-            snapshot_id=rig.snap.id,
-            snapshot_digest=rig.snap.digest,
-        )
+        generate(rig.ds, rig.rev, rig.scene, rig.state, rig_settings(), twin_id=rig.twin.id,
+                 out_dir=rig.home / "sessions", station_id="sta_other", snapshot_id=rig.snap.id,
+                 snapshot_digest=rig.snap.digest)
     assert list((rig.home / "sessions").glob("*.mcap")) == []
 
 
 def rig_settings():
     from rplat.twin.generate import GeneratorSettings
-
     return GeneratorSettings(seed=1, count=1, steps=4)
 
 
@@ -111,7 +92,6 @@ def test_tray_height_is_applied_and_read_back():
     scene, state = _l3()
     seen = []
     from rplat.adapters.data_source import sim_generator as sg
-
     original = sg._open
 
     def opened(*args, **kwargs):
@@ -126,23 +106,13 @@ def test_tray_height_is_applied_and_read_back():
         return robot, s0
 
     import rplat.adapters.data_source.sim_generator as mod
-
     # patching the name replay_actions calls: _open is looked up in the module at call time
     monkey = pytest.MonkeyPatch()
     monkey.setattr(mod, "_open", opened)
     try:
         ic = InitialCondition(seed=3, objects={"tray": (0.20, 0.20, 0.5)})
-        reproduce(
-            scene,
-            state,
-            _episode(initial_condition=ic),
-            [HOME, HOME],
-            twin_id="tw_round1",
-            hz=50.0,
-            station_id="sta_sim",
-            asset_pins=assets.pins(),
-            states=[HOME, HOME],
-        )
+        reproduce(scene, state, _episode(initial_condition=ic), [HOME, HOME], twin_id="tw_round1", hz=50.0,
+                  station_id="sta_sim", asset_pins=assets.pins(), states=[HOME, HOME])
     finally:
         monkey.undo()
     assert seen[0] == pytest.approx([0.2, 0.2, 0.5])
@@ -178,39 +148,20 @@ def test_an_arm_start_sim6_cannot_apply_is_refused():
     scene, state = _l3()
     ic = InitialCondition(seed=3, arm_start={"leader": (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)})
     with pytest.raises(ReproduceRefused, match="cannot apply"):
-        reproduce(
-            scene,
-            state,
-            _episode(initial_condition=ic),
-            [HOME, HOME],
-            twin_id="tw_round1",
-            hz=50.0,
-            station_id="sta_sim",
-            asset_pins=assets.pins(),
-            states=[HOME, HOME],
-        )
+        reproduce(scene, state, _episode(initial_condition=ic), [HOME, HOME], twin_id="tw_round1", hz=50.0,
+                  station_id="sta_sim", asset_pins=assets.pins(), states=[HOME, HOME])
 
 
 def test_a_tray_quaternion_is_refused_by_name():
     scene, state = _l3()
     ic = InitialCondition(seed=3, objects={"tray": (0.2, 0.2, 0.0, 1.0)})
     with pytest.raises(ReproduceRefused, match="quaternion"):
-        reproduce(
-            scene,
-            state,
-            _episode(initial_condition=ic),
-            [HOME, HOME],
-            twin_id="tw_round1",
-            hz=50.0,
-            station_id="sta_sim",
-            asset_pins=assets.pins(),
-            states=[HOME, HOME],
-        )
+        reproduce(scene, state, _episode(initial_condition=ic), [HOME, HOME], twin_id="tw_round1", hz=50.0,
+                  station_id="sta_sim", asset_pins=assets.pins(), states=[HOME, HOME])
 
 
 def test_generate_applies_scene_geometry_or_refuses_it(rig, monkeypatch):  # noqa: F811
     from rplat.adapters.data_source import sim_generator as sg
-
     rig.scene = rig.scene.with_value("geometry.ball.radius_m", 0.04, "scan", "review measurement")
     rig.state = TwinState()
     run_all(rig.scene, rig.state, image=True)
@@ -238,7 +189,6 @@ def test_generate_applies_scene_geometry_or_refuses_it(rig, monkeypatch):  # noq
 
 def test_failed_index_publish_leaves_no_generated_rows_or_files(rig, monkeypatch):  # noqa: F811
     import os
-
     original = os.replace
 
     def fail_episode_publish(src, dst):
@@ -294,22 +244,14 @@ def test_actions_of_reads_a_jittered_recording(tmp_path):
 
     path = tmp_path / "jitter.mcap"
     clock = Clock()
-    meta = SessionMeta(
-        session_id=new_id("ses"),
-        workspace_id=new_id("ws"),
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="ab" * 32,
-        mode="sim",
-        started_at_ns=clock.t,
-    )
+    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
+                       snapshot_id=new_id("snap"), snapshot_digest="ab" * 32, mode="sim", started_at_ns=clock.t)
     gaps = (20_000_000, 35_000_000, 22_000_000)
     w = SessionWriter(path, meta, clock_ns=clock)
     w.add_arm("follower", JOINTS, 50.0)
     eid = new_id("ep")
-    w.begin_episode(
-        eid, source="sim", t_ns=clock.t, task_id=new_id("task"), task_version=1, initial_condition={"seed": 3}
-    )
+    w.begin_episode(eid, source="sim", t_ns=clock.t, task_id=new_id("task"), task_version=1,
+                    initial_condition={"seed": 3})
     t = clock.t
     for i, gap in enumerate(gaps):
         t += gap
@@ -317,9 +259,8 @@ def test_actions_of_reads_a_jittered_recording(tmp_path):
         w.joint_states("follower", t, [0.0] * 6, [0.0] * 6)
         w.action_commanded("follower", t, list(HOME))
         w.action_applied("follower", t, list(HOME))
-        w.control_step(
-            "follower", t, i, control_source="scripted_skill", takeover_phase="autonomous", applied_time_ns=t
-        )
+        w.control_step("follower", t, i, control_source="scripted_skill", takeover_phase="autonomous",
+                       applied_time_ns=t)
     clock.t = t
     w.end_episode(t_ns=t)
     t += 20_000_000

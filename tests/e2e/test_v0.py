@@ -9,7 +9,6 @@ declines to promote.
 
     RPLAT_A12_LIVE=1 uv run pytest tests/e2e/test_v0.py -s     # also checks the demo's wall time (10 min)
 """
-
 from __future__ import annotations
 
 import json
@@ -43,11 +42,8 @@ def demo(tmp_path_factory):
     assert r.exit_code == 0, r.output
     data = json.loads(r.stdout)
     if os.environ.get("RPLAT_A12_LIVE") == "1":
-        print(
-            f"\nrplat demo: {data['wall_seconds']} s, load average {data['load_before']} before, "
-            f"{data['load_after']} after",
-            file=sys.stderr,
-        )
+        print(f"\nrplat demo: {data['wall_seconds']} s, load average {data['load_before']} before, "
+              f"{data['load_after']} after", file=sys.stderr)
         assert data["wall_seconds"] < 600, data["wall_seconds"]
     assert not (root / "config-home").exists()
     return data, home
@@ -90,21 +86,12 @@ def test_v0_the_gain_is_confirmed_and_promoted(demo):
     assert c.candidate_id == rnd["checkpoint_id"]
     assert c.ci_diff[0] > 0 and c.decision == "candidate_better"
     pro = meta.get(Promotion, rnd["promotion_id"])
-    assert (pro.checkpoint_id, pro.comparison_id, pro.previous_checkpoint_id, pro.action) == (
-        rnd["checkpoint_id"],
-        c.id,
-        rnd["baseline_id"],
-        "promote",
-    )
+    assert (pro.checkpoint_id, pro.comparison_id, pro.previous_checkpoint_id, pro.action) == \
+        (rnd["checkpoint_id"], c.id, rnd["baseline_id"], "promote")
     assert station_default(meta, rnd["workspace_id"], rnd["station_id"]) == rnd["checkpoint_id"]
     rec = meta.get(Round, rnd["round_id"])
-    assert (rec.state, rec.decision, rec.dataset_revision_id, rec.checkpoint_id, rec.comparison_id) == (
-        "done",
-        rnd["verdict"],
-        rnd["revision_id"],
-        rnd["checkpoint_id"],
-        c.id,
-    )
+    assert (rec.state, rec.decision, rec.dataset_revision_id, rec.checkpoint_id, rec.comparison_id) == \
+        ("done", rnd["verdict"], rnd["revision_id"], rnd["checkpoint_id"], c.id)
 
 
 def test_every_number_in_the_report_opens_its_full_lineage(demo):
@@ -118,12 +105,8 @@ def test_every_number_in_the_report_opens_its_full_lineage(demo):
     store = scoped(_platform(home).meta, ws)
     numbers = data["start"]["numbers"] + data["round"]["numbers"]
     assert len(numbers) >= 15
-    need = {
-        "ses": {"station_snapshot"},
-        "ds": {"station_snapshot", "dataset_revision"},
-        "ck": {"station_snapshot", "dataset_revision", "checkpoint"},
-        "cmp": FOUR,
-    }
+    need = {"ses": {"station_snapshot"}, "ds": {"station_snapshot", "dataset_revision"},
+            "ck": {"station_snapshot", "dataset_revision", "checkpoint"}, "cmp": FOUR}
     for n in numbers:
         src = n["source_id"]
         nodes = lineage(store, src)
@@ -135,12 +118,8 @@ def test_every_number_in_the_report_opens_its_full_lineage(demo):
         rec = store.get(record_class(src), src)  # the number is the record's own
         if isinstance(rec, Comparison):
             field = n["name"].split(".", 1)[1]
-            want_v = {
-                "pairs": rec.n_candidate,
-                "difference": rec.p_candidate - rec.p_baseline,
-                "ci_low": rec.ci_diff[0],
-                "ci_high": rec.ci_diff[1],
-            }.get(field, getattr(rec, field, None))
+            want_v = {"pairs": rec.n_candidate, "difference": rec.p_candidate - rec.p_baseline,
+                      "ci_low": rec.ci_diff[0], "ci_high": rec.ci_diff[1]}.get(field, getattr(rec, field, None))
             assert n["value"] == pytest.approx(want_v), n
         elif isinstance(rec, DatasetRevision):
             assert n["value"] == len(rec.episode_ids)
@@ -182,30 +161,16 @@ def test_a_round_on_a_station_with_nothing_promoted_is_refused_and_records_nothi
     assert p.meta.find(Round) == []
 
 
-@pytest.mark.parametrize(
-    "bad",
-    [
-        {"episodes": 0},
-        {"pairs": True},
-        {"min_effect": 1.0},
-        {"target": float("nan")},
-        {"trial_episode_s": float("inf")},
-        {"seed": -1},
-    ],
-)
+@pytest.mark.parametrize("bad", [{"episodes": 0}, {"pairs": True}, {"min_effect": 1.0}, {"target": float("nan")},
+                                 {"trial_episode_s": float("inf")}, {"seed": -1}])
 def test_bad_settings_are_refused_before_anything_runs(copied, bad):
     from rplat.improve.round import RoundRefused, RoundSettings, run_round
     from rplat.schema import Round
 
     data, p = copied
     with pytest.raises(RoundRefused):
-        run_round(
-            p,
-            member_id=data["member_id"],
-            workspace_id=data["round"]["workspace_id"],
-            allow_fakes=True,
-            settings=RoundSettings(**bad),
-        )
+        run_round(p, member_id=data["member_id"], workspace_id=data["round"]["workspace_id"], allow_fakes=True,
+                  settings=RoundSettings(**bad))
     assert len(p.meta.find(Round)) == 1  # the demo's own round only
 
 
@@ -218,9 +183,8 @@ def test_a_round_the_gate_refuses_stops_honestly(copied, monkeypatch):
     ws, before = data["round"]["workspace_id"], data["round"]["checkpoint_id"]
     monkeypatch.setattr(rnd, "gate_step", lambda platform, sid: ([], {"ep_x": "repeated_frames"}))
     with pytest.raises(rnd.RoundStopped) as e:
-        rnd.run_round(
-            p, member_id=data["member_id"], workspace_id=ws, allow_fakes=True, settings=rnd.RoundSettings(episodes=1)
-        )
+        rnd.run_round(p, member_id=data["member_id"], workspace_id=ws, allow_fakes=True,
+                      settings=rnd.RoundSettings(episodes=1))
     r = e.value.report
     assert (r.status, r.stopped_at) == ("stopped", "gate") and "refused every committed episode" in r.reason
     assert r.checkpoint_id is None and r.promotion_id is None
@@ -241,13 +205,8 @@ def test_an_interrupted_round_is_recorded_as_stopped_and_the_interrupt_goes_on(c
 
     monkeypatch.setattr(rnd, "revise_step", stop)
     with pytest.raises(KeyboardInterrupt):
-        rnd.run_round(
-            p,
-            member_id=data["member_id"],
-            workspace_id=data["round"]["workspace_id"],
-            allow_fakes=True,
-            settings=rnd.RoundSettings(episodes=1),
-        )
+        rnd.run_round(p, member_id=data["member_id"], workspace_id=data["round"]["workspace_id"], allow_fakes=True,
+                      settings=rnd.RoundSettings(episodes=1))
     rec = [r for r in p.meta.find(Round) if r.index == 1][0]
     assert (rec.state, rec.decision) == ("stopped", "pause") and "revise" in rec.decision_reason
 
@@ -259,13 +218,8 @@ def test_an_unconfirmed_candidate_is_not_promoted(copied):
 
     data, p = copied
     ws, sid, before = data["round"]["workspace_id"], data["round"]["station_id"], data["round"]["checkpoint_id"]
-    r = rnd.run_round(
-        p,
-        member_id=data["member_id"],
-        workspace_id=ws,
-        allow_fakes=True,
-        settings=rnd.RoundSettings(episodes=1, pairs=1),
-    )
+    r = rnd.run_round(p, member_id=data["member_id"], workspace_id=ws, allow_fakes=True,
+                      settings=rnd.RoundSettings(episodes=1, pairs=1))
     assert r.status == "not_promoted" and r.promotion_id is None and r.comparison_id
     assert r.decision != "candidate_better" or r.exploratory
     assert station_default(p.meta, ws, sid) == before
@@ -329,29 +283,13 @@ def test_promotion_is_refused_when_the_station_moved_off_the_rounds_baseline(cop
     st = p.meta.get(Station, rnd["station_id"])
     rows = len(history(p.meta, rnd["workspace_id"], st.id).rows)
     with pytest.raises(PromotionRefused, match="not the round's baseline"):
-        promote_over(
-            p,
-            rnd["checkpoint_id"],
-            baseline_id=rnd["baseline_id"],
-            station=st,
-            member_id=data["member_id"],
-            workspace_id=rnd["workspace_id"],
-            comparison_id=rnd["comparison_id"],
-            wiring=SimWiring(),
-            allow_fakes=True,
-        )
+        promote_over(p, rnd["checkpoint_id"], baseline_id=rnd["baseline_id"], station=st, member_id=data["member_id"],
+                     workspace_id=rnd["workspace_id"], comparison_id=rnd["comparison_id"], wiring=SimWiring(),
+                     allow_fakes=True)
     with pytest.raises(PromotionRefused, match="is not"):
-        promote_over(
-            p,
-            rnd["checkpoint_id"],
-            baseline_id=rnd["checkpoint_id"],
-            station=st,
-            member_id=data["member_id"],
-            workspace_id=rnd["workspace_id"],
-            comparison_id=rnd["comparison_id"],
-            wiring=SimWiring(),
-            allow_fakes=True,
-        )
+        promote_over(p, rnd["checkpoint_id"], baseline_id=rnd["checkpoint_id"], station=st,
+                     member_id=data["member_id"], workspace_id=rnd["workspace_id"],
+                     comparison_id=rnd["comparison_id"], wiring=SimWiring(), allow_fakes=True)
     assert len(history(p.meta, rnd["workspace_id"], st.id).rows) == rows
 
 
@@ -363,13 +301,8 @@ def test_trials_on_placements_a_contender_trained_on_are_refused(copied):
     data, p = copied
     plans = len(p.meta.find(TrialPlan))
     with pytest.raises(rnd.RoundStopped) as e:
-        rnd.run_round(
-            p,
-            member_id=data["member_id"],
-            workspace_id=data["round"]["workspace_id"],
-            allow_fakes=True,
-            settings=rnd.RoundSettings(episodes=1, pairs=2, trial_seed=1000),
-        )
+        rnd.run_round(p, member_id=data["member_id"], workspace_id=data["round"]["workspace_id"], allow_fakes=True,
+                      settings=rnd.RoundSettings(episodes=1, pairs=2, trial_seed=1000))
     assert e.value.report.stopped_at == "compare" and "training episode" in e.value.report.reason
     assert len(p.meta.find(TrialPlan)) == plans  # refused before the plan was frozen
 
@@ -385,15 +318,8 @@ def _fake():
 
     meta = FakeMetaStore()
     ws = new_id("ws")
-    task = meta.put(
-        Task(
-            workspace_id=ws,
-            key="ball_into_tray",
-            name="ball into tray",
-            instruction="put the ball in the tray",
-            success_criteria="ball rests in the tray",
-        )
-    )
+    task = meta.put(Task(workspace_id=ws, key="ball_into_tray", name="ball into tray",
+                         instruction="put the ball in the tray", success_criteria="ball rests in the tray"))
     return SimpleNamespace(meta=meta, home=None), meta, ws, task
 
 
@@ -401,15 +327,8 @@ def _ck(meta, ws, task, revision_id=None):
     from rplat.schema import Checkpoint
     from rplat.schema.examples import example_execution_settings
 
-    return meta.put(
-        Checkpoint(
-            workspace_id=ws,
-            task_id=task.id,
-            policy_adapter="bc_mlp",
-            execution=example_execution_settings(),
-            dataset_revision_id=revision_id,
-        )
-    )
+    return meta.put(Checkpoint(workspace_id=ws, task_id=task.id, policy_adapter="bc_mlp",
+                               execution=example_execution_settings(), dataset_revision_id=revision_id))
 
 
 def _promoted(meta, ws, checkpoint_id):
@@ -418,16 +337,8 @@ def _promoted(meta, ws, checkpoint_id):
 
     member = meta.put(Member(workspace_id=ws, kind="person", display_name="operator"))
     station = meta.put(Station(workspace_id=ws, name="sim6", live_checkpoint_id=checkpoint_id))
-    meta.put(
-        Promotion(
-            id=promotion_id(ws, station.id, 0),
-            workspace_id=ws,
-            station_id=station.id,
-            checkpoint_id=checkpoint_id,
-            approved_by=member.id,
-            action="promote",
-        )
-    )
+    meta.put(Promotion(id=promotion_id(ws, station.id, 0), workspace_id=ws, station_id=station.id,
+                       checkpoint_id=checkpoint_id, approved_by=member.id, action="promote"))
     return station, member
 
 
@@ -445,33 +356,14 @@ def test_a_trial_seed_a_contender_trained_on_is_refused_before_trials_run(monkey
     _scene(monkeypatch)
     monkeypatch.setattr("rplat.improve.promote.run_plan", lambda *a, **k: pytest.fail("trials ran"))
     p, meta, ws, task = _fake()
-    ep = meta.put(
-        Episode(
-            workspace_id=ws,
-            session_id=new_id("ses"),
-            station_id=new_id("sta"),
-            index=0,
-            initial_condition=InitialCondition(seed=7),
-            end_reason="finished",
-        )
-    )
+    ep = meta.put(Episode(workspace_id=ws, session_id=new_id("ses"), station_id=new_id("sta"), index=0,
+                          initial_condition=InitialCondition(seed=7), end_reason="finished"))
     rev = meta.put(DatasetRevision(workspace_id=ws, name="r", task_id=task.id, episode_ids=[ep.id]))
     base, cand = _ck(meta, ws, task), _ck(meta, ws, task, rev.id)
     st = meta.put(Station(workspace_id=ws, name="sim6"))
     with pytest.raises(ValueError, match="seeds of training episodes"):
-        rnd.compare_step(
-            p,
-            SimpleNamespace(role="follower"),
-            station=st,
-            baseline_id=base.id,
-            candidate_id=cand.id,
-            pairs=3,
-            seed=5,
-            episode_s=1.0,
-            min_effect=0.3,
-            workspace_id=ws,
-            allow_fakes=True,
-        )
+        rnd.compare_step(p, SimpleNamespace(role="follower"), station=st, baseline_id=base.id, candidate_id=cand.id,
+                         pairs=3, seed=5, episode_s=1.0, min_effect=0.3, workspace_id=ws, allow_fakes=True)
     assert meta.find(TrialPlan) == []
 
 
@@ -488,44 +380,21 @@ def test_an_unfinished_comparison_is_not_saved(monkeypatch):
     st = meta.put(Station(workspace_id=ws, name="sim6"))
 
     def run(platform, plan, **k):  # every pair a tie (the sequential test never decides), the last one unjudged
-        return [
-            Trial(
-                workspace_id=ws,
-                plan_id=plan.id,
-                index=s.index,
-                checkpoint_id=s.checkpoint_id,
-                station_id=s.station_id,
-                initial_condition=s.initial_condition,
-                success=None if s.pair == 11 else True,
-                judge_id=sim_truth_id(meta, ws),
-            )
-            for s in plan.trials
-        ]
+        return [Trial(workspace_id=ws, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
+                      station_id=s.station_id, initial_condition=s.initial_condition,
+                      success=None if s.pair == 11 else True, judge_id=sim_truth_id(meta, ws)) for s in plan.trials]
 
     monkeypatch.setattr("rplat.improve.promote.run_plan", run)
     seen = []
     with pytest.raises(RuntimeError, match="no judged outcome.*11 of 12 pairs judged"):
-        rnd.compare_step(
-            p,
-            SimpleNamespace(role="follower"),
-            station=st,
-            baseline_id=base.id,
-            candidate_id=cand.id,
-            pairs=12,
-            seed=50_000,
-            episode_s=1.0,
-            min_effect=0.3,
-            workspace_id=ws,
-            allow_fakes=True,
-            on_plan=seen.append,
-        )
+        rnd.compare_step(p, SimpleNamespace(role="follower"), station=st, baseline_id=base.id, candidate_id=cand.id,
+                         pairs=12, seed=50_000, episode_s=1.0, min_effect=0.3, workspace_id=ws, allow_fakes=True,
+                         on_plan=seen.append)
     assert meta.find(Comparison) == [] and len(seen) == 1
 
 
-@pytest.mark.parametrize(
-    "decision,exploratory",
-    [("no_difference", True), ("candidate_better", True), ("candidate_worse", False), ("candidate_better", False)],
-)
+@pytest.mark.parametrize("decision,exploratory", [("no_difference", True), ("candidate_better", True),
+                                                  ("candidate_worse", False), ("candidate_better", False)])
 def test_promote_over_needs_a_confirmed_win(monkeypatch, decision, exploratory):
     from types import SimpleNamespace
 
@@ -537,35 +406,12 @@ def test_promote_over_needs_a_confirmed_win(monkeypatch, decision, exploratory):
     p, meta, ws, task = _fake()
     base, cand = _ck(meta, ws, task), _ck(meta, ws, task)
     st, member = _promoted(meta, ws, base.id)
-    c = meta.put(
-        Comparison(
-            workspace_id=ws,
-            plan_id=new_id("tp"),
-            baseline_id=base.id,
-            candidate_id=cand.id,
-            n_baseline=8,
-            n_candidate=8,
-            p_baseline=0.0,
-            p_candidate=1.0,
-            ci_diff=(-0.2, 0.4),
-            ci_level=0.95,
-            p_value=0.5,
-            decision=decision,
-            exploratory=exploratory,
-        )
-    )
+    c = meta.put(Comparison(workspace_id=ws, plan_id=new_id("tp"), baseline_id=base.id, candidate_id=cand.id,
+                            n_baseline=8, n_candidate=8, p_baseline=0.0, p_candidate=1.0, ci_diff=(-0.2, 0.4),
+                            ci_level=0.95, p_value=0.5, decision=decision, exploratory=exploratory))
     with pytest.raises(PromotionRefused, match="only a confirmed better candidate"):
-        promote_over(
-            p,
-            cand.id,
-            baseline_id=base.id,
-            station=st,
-            member_id=member.id,
-            workspace_id=ws,
-            comparison_id=c.id,
-            wiring=SimpleNamespace(role="follower", station="sim6"),
-            allow_fakes=True,
-        )
+        promote_over(p, cand.id, baseline_id=base.id, station=st, member_id=member.id, workspace_id=ws,
+                     comparison_id=c.id, wiring=SimpleNamespace(role="follower", station="sim6"), allow_fakes=True)
     assert station_default(meta, ws, st.id) == base.id and len(history(meta, ws, st.id).rows) == 1
 
 
@@ -583,59 +429,29 @@ def test_a_promotion_that_landed_with_a_lagging_station_row_is_reported_promoted
     monkeypatch.setattr("rplat.improve.promote.verify_for_station", lambda *a, **k: None)
     monkeypatch.setattr(rnd, "collect_step", lambda *a, **k: SimpleNamespace(session_id=new_id("ses"), committed=1))
     monkeypatch.setattr(rnd, "gate_step", lambda *a, **k: (["ep"], {}))
-    monkeypatch.setattr(
-        rnd, "revise_step", lambda *a, **k: SimpleNamespace(revision=SimpleNamespace(id=None), dropped={})
-    )
-    job = SimpleNamespace(
-        training_job_id=new_id("job"),
-        recipe=None,
-        estimate=SimpleNamespace(id=new_id("ev")),
-        actual=SimpleNamespace(id=new_id("ev")),
-    )
+    monkeypatch.setattr(rnd, "revise_step", lambda *a, **k: SimpleNamespace(revision=SimpleNamespace(id=None),
+                                                                            dropped={}))
+    job = SimpleNamespace(training_job_id=new_id("job"), recipe=None, estimate=SimpleNamespace(id=new_id("ev")),
+                          actual=SimpleNamespace(id=new_id("ev")))
     monkeypatch.setattr(rnd, "train_step", lambda *a, **k: (cand, None, job))
-    result = SimpleNamespace(
-        pairs_pending=0, pairs=SimpleNamespace(n=4), pairs_excluded=0, pairs_planned=4, exploratory_reasons=[]
-    )
-    monkeypatch.setattr(
-        rnd,
-        "compare_step",
-        lambda *a, **k: (
-            SimpleNamespace(id=new_id("tp")),
-            result,
-            SimpleNamespace(
-                id=new_id("cmp"), decision="candidate_better", exploratory=False, ci_diff=(0.2, 0.9), ci_level=0.95
-            ),
-        ),
-    )
-    monkeypatch.setattr(
-        "rplat.improve.advisor.advise_stored",
-        lambda *a, **k: SimpleNamespace(verdict="continue", reasons=("the candidate is better",)),
-    )
+    result = SimpleNamespace(pairs_pending=0, pairs=SimpleNamespace(n=4), pairs_excluded=0, pairs_planned=4,
+                             exploratory_reasons=[])
+    monkeypatch.setattr(rnd, "compare_step", lambda *a, **k: (SimpleNamespace(id=new_id("tp")), result, SimpleNamespace(
+        id=new_id("cmp"), decision="candidate_better", exploratory=False, ci_diff=(0.2, 0.9), ci_level=0.95)))
+    monkeypatch.setattr("rplat.improve.advisor.advise_stored", lambda *a, **k: SimpleNamespace(
+        verdict="continue", reasons=("the candidate is better",)))
     monkeypatch.setattr(rnd, "_numbers_from_records", lambda *a: None)
 
     def commit(*a, **k):
-        rec = meta.put(
-            Promotion(
-                id=promotion_id(ws, st.id, 1),
-                workspace_id=ws,
-                station_id=st.id,
-                checkpoint_id=cand.id,
-                previous_checkpoint_id=base.id,
-                approved_by=who.id,
-                action="promote",
-            )
-        )
+        rec = meta.put(Promotion(id=promotion_id(ws, st.id, 1), workspace_id=ws, station_id=st.id,
+                                 checkpoint_id=cand.id, previous_checkpoint_id=base.id, approved_by=who.id,
+                                 action="promote"))
         raise PointerStale(rec, "recorded, but the station row moved")
 
     monkeypatch.setattr(rnd, "promote_over", commit)
-    report = rnd.run_round(
-        p,
-        member_id=who.id,
-        workspace_id=ws,
-        allow_fakes=True,
-        wiring=SimpleNamespace(station="sim6", role="follower"),
-        settings=rnd.RoundSettings(recipe=rnd.default_recipe(), episodes=1, pairs=1),
-    )
+    report = rnd.run_round(p, member_id=who.id, workspace_id=ws, allow_fakes=True,
+                           wiring=SimpleNamespace(station="sim6", role="follower"),
+                           settings=rnd.RoundSettings(recipe=rnd.default_recipe(), episodes=1, pairs=1))
     assert station_default(meta, ws, st.id) == cand.id
     assert report.status == "promoted" and report.promotion_id == promotion_id(ws, st.id, 1)
     assert "live_checkpoint_id was not updated" in report.reason and "note:" in report.render()
@@ -657,16 +473,8 @@ def test_the_starting_point_is_refused_when_a_promotion_lands_while_it_is_made(m
 
     def collect(*a, **k):  # the station enrolls, then another promotion lands, while this one collects
         st = meta.put(Station(workspace_id=ws, name="sim6", live_checkpoint_id=first.id))
-        meta.put(
-            Promotion(
-                id=promotion_id(ws, st.id, 0),
-                workspace_id=ws,
-                station_id=st.id,
-                checkpoint_id=first.id,
-                approved_by=member,
-                action="promote",
-            )
-        )
+        meta.put(Promotion(id=promotion_id(ws, st.id, 0), workspace_id=ws, station_id=st.id,
+                           checkpoint_id=first.id, approved_by=member, action="promote"))
         held["st"] = st
         return SimpleNamespace(session_id=new_id("ses"))
 
@@ -674,15 +482,8 @@ def test_the_starting_point_is_refused_when_a_promotion_lands_while_it_is_made(m
     monkeypatch.setattr(rnd, "revise_step", lambda *a, **k: SimpleNamespace(revision=rev))
     monkeypatch.setattr(rnd, "train_step", lambda *a, **k: (second, None, None))
     with pytest.raises(rnd.RoundRefused, match="got a promotion history"):
-        rnd.start_station(
-            p,
-            member_id=member,
-            workspace_id=ws,
-            recipe=rnd.default_recipe(),
-            episodes=1,
-            wiring=SimpleNamespace(station="sim6", role="follower"),
-            allow_fakes=True,
-        )
+        rnd.start_station(p, member_id=member, workspace_id=ws, recipe=rnd.default_recipe(), episodes=1,
+                          wiring=SimpleNamespace(station="sim6", role="follower"), allow_fakes=True)
     st = held["st"]
     assert station_default(meta, ws, st.id) == first.id and len(history(meta, ws, st.id).rows) == 1
 
@@ -705,15 +506,10 @@ def _round_kit(monkeypatch, success):
     monkeypatch.setattr("rplat.improve.promote.verify_for_station", lambda *a, **k: None)
     monkeypatch.setattr(rnd, "collect_step", lambda *a, **k: SimpleNamespace(session_id=new_id("ses"), committed=1))
     monkeypatch.setattr(rnd, "gate_step", lambda *a, **k: (["episode"], {}))
-    monkeypatch.setattr(
-        rnd, "revise_step", lambda *a, **k: SimpleNamespace(revision=SimpleNamespace(id=None), dropped={})
-    )
-    job = SimpleNamespace(
-        training_job_id=new_id("job"),
-        recipe=None,
-        estimate=SimpleNamespace(id=new_id("ev")),
-        actual=SimpleNamespace(id=new_id("ev")),
-    )
+    monkeypatch.setattr(rnd, "revise_step", lambda *a, **k: SimpleNamespace(revision=SimpleNamespace(id=None),
+                                                                            dropped={}))
+    job = SimpleNamespace(training_job_id=new_id("job"), recipe=None, estimate=SimpleNamespace(id=new_id("ev")),
+                          actual=SimpleNamespace(id=new_id("ev")))
     monkeypatch.setattr(rnd, "train_step", lambda *a, **k: (cand, None, job))
     monkeypatch.setattr(rnd, "_numbers_from_records", lambda *a: None)
     ran = []
@@ -722,30 +518,15 @@ def _round_kit(monkeypatch, success):
         out = []
         for s in plan.trials:
             ran.append(s.index)
-            out.append(
-                meta.put(
-                    Trial(
-                        workspace_id=ws,
-                        plan_id=plan.id,
-                        index=s.index,
-                        checkpoint_id=s.checkpoint_id,
-                        station_id=s.station_id,
-                        initial_condition=s.initial_condition,
-                        success=success(s, cand.id),
-                        judge_id=sim_truth_id(meta, ws),
-                    )
-                )
-            )
+            out.append(meta.put(Trial(workspace_id=ws, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
+                                      station_id=s.station_id, initial_condition=s.initial_condition,
+                                      success=success(s, cand.id), judge_id=sim_truth_id(meta, ws))))
         return out
 
     monkeypatch.setattr("rplat.improve.promote.run_plan", run)
-    go = dict(
-        member_id=who.id,
-        workspace_id=ws,
-        allow_fakes=True,
-        wiring=SimpleNamespace(station="sim6", role="follower"),
-        settings=rnd.RoundSettings(recipe=rnd.default_recipe(), pairs=30, min_effect=0.3),
-    )
+    go = dict(member_id=who.id, workspace_id=ws, allow_fakes=True,
+              wiring=SimpleNamespace(station="sim6", role="follower"),
+              settings=rnd.RoundSettings(recipe=rnd.default_recipe(), pairs=30, min_effect=0.3))
     return SimpleNamespace(rnd=rnd, p=p, meta=meta, ws=ws, base=base, cand=cand, st=st, who=who, ran=ran, go=go)
 
 
@@ -782,47 +563,18 @@ def test_promote_over_refuses_a_decision_that_rests_on_only_the_first_pairs(monk
     p, meta, ws, task = _fake()
     base, cand = _ck(meta, ws, task), _ck(meta, ws, task)
     st, member = _promoted(meta, ws, base.id)
-    plan = freeze(
-        meta,
-        build_plan(
-            workspace_id=ws,
-            task_id=task.id,
-            task_version=task.version,
-            station_id=st.id,
-            initial_conditions=[InitialCondition(seed=100_000 + i) for i in range(30)],
-            checkpoint_ids=[base.id, cand.id],
-            min_effect=0.3,
-        ),
-    )
-    trials = [
-        meta.put(
-            Trial(
-                workspace_id=ws,
-                plan_id=plan.id,
-                index=s.index,
-                checkpoint_id=s.checkpoint_id,
-                station_id=s.station_id,
-                initial_condition=s.initial_condition,
-                success=(s.checkpoint_id == cand.id) == (s.pair < 8),
-                judge_id=sim_truth_id(meta, ws),
-            )
-        )
-        for s in plan.trials
-    ]
+    plan = freeze(meta, build_plan(workspace_id=ws, task_id=task.id, task_version=task.version, station_id=st.id,
+                                   initial_conditions=[InitialCondition(seed=100_000 + i) for i in range(30)],
+                                   checkpoint_ids=[base.id, cand.id], min_effect=0.3))
+    trials = [meta.put(Trial(workspace_id=ws, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
+                             station_id=s.station_id, initial_condition=s.initial_condition,
+                             success=(s.checkpoint_id == cand.id) == (s.pair < 8),
+                             judge_id=sim_truth_id(meta, ws))) for s in plan.trials]
     c = save_comparison(meta, compare(plan, trials, base.id, cand.id, meta=meta))
     assert c.decision == "candidate_better" and not c.exploratory and c.ci_diff[1] < 0  # the a814de8 shape
     with pytest.raises(PromotionRefused, match="interval .* does not exclude zero"):
-        promote_over(
-            p,
-            cand.id,
-            baseline_id=base.id,
-            station=st,
-            member_id=member.id,
-            workspace_id=ws,
-            comparison_id=c.id,
-            wiring=SimpleNamespace(role="follower", station="sim6"),
-            allow_fakes=True,
-        )
+        promote_over(p, cand.id, baseline_id=base.id, station=st, member_id=member.id, workspace_id=ws,
+                     comparison_id=c.id, wiring=SimpleNamespace(role="follower", station="sim6"), allow_fakes=True)
     from rplat.improve.round import rests_on_every_pair
 
     assert "rests on the first" in (rests_on_every_pair(meta, c, None) or "")
@@ -838,21 +590,14 @@ def test_a_round_does_not_promote_when_the_interval_does_not_exclude_zero(monkey
 
     k = _round_kit(monkeypatch, lambda s, cand: True)
     result = SimpleNamespace(pairs=SimpleNamespace(n=30), pairs_excluded=0, exploratory_reasons=())
-    monkeypatch.setattr(
-        k.rnd,
-        "compare_step",
-        lambda *a, **kw: (
-            SimpleNamespace(id=new_id("tp")),
-            result,
-            SimpleNamespace(
-                id=new_id("cmp"), decision="candidate_better", exploratory=False, ci_diff=(-0.25, 0.25), ci_level=0.95
-            ),
-        ),
-    )
-    monkeypatch.setattr(
-        "rplat.improve.advisor.advise_stored",
-        lambda *a, **kw: SimpleNamespace(verdict="continue", reasons=("the candidate is better",)),
-    )
+    monkeypatch.setattr(k.rnd, "compare_step", lambda *a, **kw: (SimpleNamespace(id=new_id("tp")), result,
+                                                                 SimpleNamespace(id=new_id("cmp"),
+                                                                                 decision="candidate_better",
+                                                                                 exploratory=False,
+                                                                                 ci_diff=(-0.25, 0.25),
+                                                                                 ci_level=0.95)))
+    monkeypatch.setattr("rplat.improve.advisor.advise_stored", lambda *a, **kw: SimpleNamespace(
+        verdict="continue", reasons=("the candidate is better",)))
     monkeypatch.setattr(k.rnd, "promote_over", lambda *a, **kw: pytest.fail("promoted"))
     report = k.rnd.run_round(k.p, **k.go)
     assert report.status == "not_promoted" and "does not exclude zero" in report.reason

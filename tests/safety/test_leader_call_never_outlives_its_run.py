@@ -6,7 +6,6 @@ start, in between refuses the call by name and nothing is written (B04 round 2, 
 Before, ``stop()`` moved neither the trip count nor anything the call checked, and ``start()`` reset the count the
 call compared with, so an old call passed every check in the new run: a stale first-sync read sent the leader a pose
 0.8 rad from where it was (max step 0.05), and a torque-off landed after ``stop()`` returned."""
-
 import threading
 
 import numpy as np

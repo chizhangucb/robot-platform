@@ -1,5 +1,4 @@
 """The A10 and A11 fixtures from ``tests/improve/``."""
-
 import sys
 from pathlib import Path
 

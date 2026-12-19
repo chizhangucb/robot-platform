@@ -1,5 +1,4 @@
 """Generic S3 settings: the options that make Backblaze B2, R2 and MinIO work, checked on the built client."""
-
 import pytest
 
 pytest.importorskip("moto")

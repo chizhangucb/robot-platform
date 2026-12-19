@@ -1,5 +1,4 @@
 """Data source conformance: episodes respect the limit, times rise, words come from the vocabularies."""
-
 import math
 
 import pytest

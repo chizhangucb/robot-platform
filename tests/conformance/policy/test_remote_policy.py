@@ -7,7 +7,6 @@ and every malformed, failed or dropped reply refused by name, never turned into 
 These are the http adapter's own tests: ``remote`` stays a flag-only capability of the policy slot (ADR 0010; a slot
 section for it needs a slots version bump, which B01 does not make). All over a unix socket: the suite blocks TCP.
 """
-
 import dataclasses
 import json
 import time
@@ -41,14 +40,8 @@ def inputs(spec, n, seed=0):
     out = []
     for i in range(n):
         base = zeros_for(spec, "go back" if i % 2 else "go forward")
-        obs = {
-            k: (
-                rng.normal(size=v.shape).astype(v.dtype)
-                if v.dtype.kind == "f"
-                else rng.integers(0, 255, size=v.shape, dtype=v.dtype)
-            )
-            for k, v in base.observations.items()
-        }
+        obs = {k: (rng.normal(size=v.shape).astype(v.dtype) if v.dtype.kind == "f" else
+                   rng.integers(0, 255, size=v.shape, dtype=v.dtype)) for k, v in base.observations.items()}
         out.append(dataclasses.replace(base, observations=obs, time_ns=1000 + i))
     return out
 
@@ -133,39 +126,29 @@ def _answer_as(served, monkeypatch, chunk_json: dict | None, raw: bytes | None =
     monkeypatch.setattr(fake_remote._Handler, "_send", send)
 
 
-@pytest.mark.parametrize(
-    "status,body,match",
-    [
-        (200, b"not json at all", "not an action chunk"),
-        (
-            200,
-            b'{"names": ["follower/shoulder_pan"], "horizon": 4, "dt": 0.1, "data": [0,0,0,0]}',
-            "not an action chunk",
-        ),
-        (500, b'{"error": "boom"}', "infer replied 500"),
-        (503, b"", "infer replied 503"),
-    ],
-)
+@pytest.mark.parametrize("status,body,match", [
+    (200, b"not json at all", "not an action chunk"),
+    (200, b'{"names": ["follower/shoulder_pan"], "horizon": 4, "dt": 0.1, "data": [0,0,0,0]}', "not an action chunk"),
+    (500, b'{"error": "boom"}', "infer replied 500"),
+    (503, b"", "infer replied 503"),
+])
 def test_a_reply_that_is_not_a_valid_chunk_is_refused(served, client, status, body, match):
     served.fail_next = (status, body)
     with pytest.raises(RemotePolicyError, match=match):
         client.infer(zeros_for(client.observation_spec()))
 
 
-@pytest.mark.parametrize(
-    "change,match",
-    [
-        ({"names": ["follower/shoulder_pan"], "data": [0.0] * 4}, "columns"),
-        ({"horizon": 2}, "rows"),
-    ],
-)
+@pytest.mark.parametrize("change,match", [
+    ({"names": ["follower/shoulder_pan"], "data": [0.0] * 4}, "columns"),
+    ({"horizon": 2}, "rows"),
+])
 def test_a_chunk_that_is_not_the_stated_shape_is_refused(served, client, monkeypatch, change, match):
     inp = zeros_for(client.observation_spec())
     good = json.loads(client.infer(inp).model_dump_json())
     bad = {**good, **change}
     if "horizon" in change:
         w = len(good["names"])
-        bad["data"] = good["data"][: change["horizon"] * w]
+        bad["data"] = good["data"][:change["horizon"] * w]
         bad["predicted_states"] = None
     _answer_as(served, monkeypatch, bad)
     with pytest.raises(RemotePolicyError, match=match):
@@ -200,17 +183,13 @@ def test_a_bad_input_is_refused_before_anything_is_sent(served, client):
 
 def test_the_server_refuses_a_malformed_request_itself(served):
     w = http._Wire(served.url, 1.0, lambda status, data, closes: None)
-    for body in (
-        b"{}",
-        b'{"call_id": "c", "instruction": "", "time_ns": 1, "observations": {"a": {"dtype": '
-        b'"object", "shape": [1], "data": ""}}}',
-        b'{"call_id": "c", "instruction": "", "time_ns": -1, "observations": {}}',
-        b'{"call_id": "c", "instruction": "", "time_ns": 1, "observations": {"a": '
-        b'{"dtype": "float32", "shape": [2], "data": "AAAA"}}}',
-        b'{"instruction": "", "time_ns": 1, "observations": {}}',  # no call id
-        b'{"call_id": "", "instruction": "", "time_ns": 1, "observations": {}}',
-        b'{"call_id": "' + b"c" * 65 + b'", "instruction": "", "time_ns": 1, "observations": {}}',
-    ):
+    for body in (b"{}", b'{"call_id": "c", "instruction": "", "time_ns": 1, "observations": {"a": {"dtype": '
+                 b'"object", "shape": [1], "data": ""}}}', b'{"call_id": "c", "instruction": "", "time_ns": -1, '
+                 b'"observations": {}}', b'{"call_id": "c", "instruction": "", "time_ns": 1, "observations": {"a": '
+                 b'{"dtype": "float32", "shape": [2], "data": "AAAA"}}}',
+                 b'{"instruction": "", "time_ns": 1, "observations": {}}',  # no call id
+                 b'{"call_id": "", "instruction": "", "time_ns": 1, "observations": {}}',
+                 b'{"call_id": "' + b"c" * 65 + b'", "instruction": "", "time_ns": 1, "observations": {}}'):
         status, data = w.request("POST", "/v1/infer", body, limit=http.ERROR_LIMIT)
         assert status == 422, data
     w.close()
@@ -242,24 +221,16 @@ def test_a_pinned_server_version_or_artifact_that_differs_is_refused(served):
 @pytest.mark.parametrize("protocol", ["rplat-policy-http/1", "rplat-policy-http/3"])
 def test_another_protocol_is_refused(served, monkeypatch, protocol):
     real = http.info_for
-    monkeypatch.setattr(
-        "rplat.adapters.policy.fake_remote.info_for", lambda *a, **k: {**real(*a, **k), "protocol": protocol}
-    )
+    monkeypatch.setattr("rplat.adapters.policy.fake_remote.info_for",
+                        lambda *a, **k: {**real(*a, **k), "protocol": protocol})
     with pytest.raises(ServerRefused, match=protocol):
         connect(served.url)
 
 
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"server_version": ""},
-        {"artifact_sha256": "short"},
-        {"artifact_sha256": "A" * 64},
-        {"capabilities": ["chunks", "save"]},
-        {"action_spec": {"parts": []}},
-        {"observation_spec": []},
-    ],
-)
+@pytest.mark.parametrize("change", [{"server_version": ""}, {"artifact_sha256": "short"},
+                                    {"artifact_sha256": "A" * 64},
+                                    {"capabilities": ["chunks", "save"]}, {"action_spec": {"parts": []}},
+                                    {"observation_spec": []}])
 def test_info_that_does_not_check_is_refused(served, monkeypatch, change):
     real = http.info_for
     monkeypatch.setattr("rplat.adapters.policy.fake_remote.info_for", lambda *a, **k: {**real(*a, **k), **change})

@@ -3,7 +3,6 @@
 A stopped import leaves a pending journal naming its file names. A sealed capture of another session put at one of
 those names (restored from a backup, say) is not the import's: the sweep reads each file's own session id and import
 event first, and leaves anything the import did not write. Each test here fails on origin/main 7f49f18."""
-
 from __future__ import annotations
 
 import os
@@ -24,15 +23,8 @@ from test_import_crash_points import HZ, PROV, ep, target
 def capture(path: Path) -> tuple[str, str]:
     """A sealed real capture (no import event) at ``path``. Returns its session and episode ids."""
     sid, eid = new_id("ses"), new_id("ep")
-    meta = SessionMeta(
-        session_id=sid,
-        workspace_id=new_id("ws"),
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="ab" * 32,
-        mode="teleop",
-        started_at_ns=1000,
-    )
+    meta = SessionMeta(session_id=sid, workspace_id=new_id("ws"), station_id=new_id("sta"), snapshot_id=new_id("snap"),
+                       snapshot_digest="ab" * 32, mode="teleop", started_at_ns=1000)
     w = SessionWriter(path, meta, clock_ns=lambda: 1000, commit_wait_s=0)
     w.add_arm("follower", ["j0"], 50)
     w.begin_episode(eid, source="real", t_ns=1000)

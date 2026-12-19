@@ -1,6 +1,5 @@
 """What a fresh read of the dataset code found after round 2, each as a test: ways data that should not train
 reached a training view, or a valid dataset was refused."""
-
 import math
 
 import dataset_helpers
@@ -22,16 +21,8 @@ from rplat.schema import new_id
 
 
 def manual(w, ids, **kw):
-    rev = new_revision(
-        w.ds,
-        revision_id=new_id("ds"),
-        workspace_id=w.ws,
-        name="r",
-        task_id=w.task,
-        task_version=None,
-        episode_ids=ids,
-        **kw,
-    )
+    rev = new_revision(w.ds, revision_id=new_id("ds"), workspace_id=w.ws, name="r", task_id=w.task,
+                       task_version=None, episode_ids=ids, **kw)
     w.platform.meta.put(rev)
     return rev
 
@@ -221,15 +212,8 @@ def test_a_sample_that_came_after_its_commit_never_trains(tmp_path):
     w.ds.refresh()
     (ep,) = w.index.episodes(meta.session_id)
     assert "late_sample_dropped" in ep.validity_flags
-    w.platform.meta.put(
-        CheckException(
-            workspace_id=w.ws,
-            check="timestamp_order",
-            skipped_by=w.member,
-            reason="a lagging joint stream",
-            session_id=meta.session_id,
-        )
-    )
+    w.platform.meta.put(CheckException(workspace_id=w.ws, check="timestamp_order", skipped_by=w.member,
+                                       reason="a lagging joint stream", session_id=meta.session_id))
     rev = w.revise([]).revision  # the exception lets the gate through
     frames = list(training_view(w.ds, rev).frames())
     assert len(frames) == 40 and not [f for f in frames if 777.0 in f.state]

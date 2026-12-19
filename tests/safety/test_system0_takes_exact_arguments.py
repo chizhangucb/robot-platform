@@ -4,7 +4,6 @@ B13 round 1: ``leader_torque("off")`` went through ``bool(...)`` and turned the 
 torque request that is not exactly True or False (a numpy bool too) is refused before the gate and writes nothing.
 The sweep of System 0 found one more coercion of the same kind: ``np.asarray`` reads a True among a command's or a
 leader sync's numbers as 1.0, and a bool deadline reads as 1 ns; each is refused by name now."""
-
 import numpy as np
 import pytest
 
@@ -13,22 +12,8 @@ from rplat.adapters.robot.so101 import SO101FakeBus
 from rplat.adapters.teleop.so101_leader import SO101LeaderFakeBus
 from rplat.safety import NotStarted, SafetyLimits, System0
 
-NOT_BOOLS = [
-    "off",
-    "on",
-    "False",
-    "True",
-    0,
-    1,
-    0.0001,
-    None,
-    [0],
-    [],
-    (),
-    np.bool_(False),
-    np.bool_(True),
-    np.array(True),
-]
+NOT_BOOLS = ["off", "on", "False", "True", 0, 1, 0.0001, None, [0], [], (), np.bool_(False), np.bool_(True),
+             np.array(True)]
 
 
 @pytest.fixture
@@ -37,7 +22,8 @@ def rig():
     robot.connect()
     leader = SO101LeaderFakeBus()
     leader.connect()
-    s0 = System0(robot, SafetyLimits.from_equipment(robot.equipment(), watchdog_s=1.0, max_step=0.05), teleop=leader)
+    s0 = System0(robot, SafetyLimits.from_equipment(robot.equipment(), watchdog_s=1.0, max_step=0.05),
+                 teleop=leader)
     yield robot, leader, s0
     s0.stop()
 
@@ -74,16 +60,8 @@ def test_true_and_false_still_turn_the_leader_on_and_off(rig):
     assert torque_registers(leader) == [0]
 
 
-@pytest.mark.parametrize(
-    "target",
-    [
-        [True, 0, 0, 0, 0, 0.1],
-        [0, 0, 0, 0, np.bool_(False), 0.1],
-        [0, 0, 0, 0, 0, np.array(True)],
-        np.ones(6, dtype=bool),
-    ],
-    ids=repr,
-)
+@pytest.mark.parametrize("target", [[True, 0, 0, 0, 0, 0.1], [0, 0, 0, 0, np.bool_(False), 0.1],
+                                    [0, 0, 0, 0, 0, np.array(True)], np.ones(6, dtype=bool)], ids=repr)
 def test_a_command_with_a_bool_among_its_numbers_is_refused_and_writes_nothing(rig, target):
     robot, leader, s0 = rig
     s0.start()

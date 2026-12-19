@@ -22,16 +22,11 @@ def conftest_imports(source: str, name: str) -> list[str]:
 
 
 def test_no_test_imports_from_a_conftest():
-    found = [
-        hit
-        for path in sorted(TESTS.rglob("*.py"))
-        for hit in conftest_imports(path.read_text(encoding="utf-8"), str(path.relative_to(TESTS)))
-    ]
+    found = [hit for path in sorted(TESTS.rglob("*.py"))
+             for hit in conftest_imports(path.read_text(encoding="utf-8"), str(path.relative_to(TESTS)))]
     assert not found, "imports from conftest (move the helper to tests/_helpers/): " + "; ".join(found)
 
 
 def test_the_check_sees_both_import_forms():
-    source = (
-        "from conftest import SWAP\nimport conftest\nimport conftest_like\nfrom _helpers.station_world import SWAP\n"
-    )
+    source = "from conftest import SWAP\nimport conftest\nimport conftest_like\nfrom _helpers.station_world import SWAP\n"
     assert conftest_imports(source, "probe.py") == ["probe.py:1", "probe.py:2"]

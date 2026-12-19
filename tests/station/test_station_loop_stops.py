@@ -1,5 +1,4 @@
 """Stops during an episode: a stop latch ends it and is recorded; a failing policy holds System 0."""
-
 import pytest
 from loop_kit import ROLE, Counting, rig
 

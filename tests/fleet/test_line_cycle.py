@@ -1,5 +1,4 @@
 """C03 the station side of the line handshake, unit by unit, on the fake PLC with a stand-in System 0."""
-
 import contextlib
 
 import pytest
@@ -102,15 +101,8 @@ def test_after_a_cycle_the_start_must_drop_before_the_next(plc):
 
 def test_no_part_present_refuses_that_start_and_keeps_waiting(plc):
     lc = cycle(plc)
-    script(
-        plc,
-        {
-            2: [("cycle_start", True)],
-            6: [("cycle_start", False)],
-            8: [("part_present", True)],
-            10: [("cycle_start", True)],
-        },
-    )
+    script(plc, {2: [("cycle_start", True)], 6: [("cycle_start", False)], 8: [("part_present", True)],
+                 10: [("cycle_start", True)]})
     assert lc.wait(0) is True
     lc.armed()
     assert lc.cycles == 1
@@ -204,47 +196,23 @@ class _Line(LineIO):
         raise AssertionError
 
 
-@pytest.mark.parametrize(
-    "specs,why",
-    [
-        ((SignalSpec("done", "out", "bool"),), "no 'cycle_start' signal"),
-        ((SignalSpec("cycle_start", "in", "bool"),), "no 'done' signal"),
-        ((SignalSpec("cycle_start", "out", "bool"), SignalSpec("done", "out", "bool")), "'cycle_start' is out bool"),
-        ((SignalSpec("cycle_start", "in", "bool"), SignalSpec("done", "out", "int")), "'done' is out int"),
-        (
-            (
-                SignalSpec("cycle_start", "in", "bool"),
-                SignalSpec("done", "out", "bool"),
-                SignalSpec("part_present", "in", "int"),
-            ),
-            "'part_present' is in int",
-        ),
-        (
-            (
-                SignalSpec("cycle_start", "in", "bool"),
-                SignalSpec("done", "out", "bool"),
-                SignalSpec("count", "in", "int"),
-            ),
-            "'count' is in int",
-        ),
-    ],
-)
+@pytest.mark.parametrize("specs,why", [
+    ((SignalSpec("done", "out", "bool"),), "no 'cycle_start' signal"),
+    ((SignalSpec("cycle_start", "in", "bool"),), "no 'done' signal"),
+    ((SignalSpec("cycle_start", "out", "bool"), SignalSpec("done", "out", "bool")), "'cycle_start' is out bool"),
+    ((SignalSpec("cycle_start", "in", "bool"), SignalSpec("done", "out", "int")), "'done' is out int"),
+    ((SignalSpec("cycle_start", "in", "bool"), SignalSpec("done", "out", "bool"),
+      SignalSpec("part_present", "in", "int")), "'part_present' is in int"),
+    ((SignalSpec("cycle_start", "in", "bool"), SignalSpec("done", "out", "bool"),
+      SignalSpec("count", "in", "int")), "'count' is in int"),
+])
 def test_a_line_without_the_handshake_signals_is_refused(specs, why):
     with pytest.raises(LineRefused, match=why):
         check_line(_Line(specs))
 
 
-@pytest.mark.parametrize(
-    "kw",
-    [
-        {"wait_s": 0},
-        {"wait_s": -1},
-        {"wait_s": True},
-        {"wait_s": float("nan")},
-        {"wait_s": 1, "poll_s": 0},
-        {"wait_s": 1, "poll_s": 2},
-    ],
-)
+@pytest.mark.parametrize("kw", [{"wait_s": 0}, {"wait_s": -1}, {"wait_s": True}, {"wait_s": float("nan")},
+                                {"wait_s": 1, "poll_s": 0}, {"wait_s": 1, "poll_s": 2}])
 def test_bad_waits_are_refused(plc, kw):
     with pytest.raises(ValueError):
         LineCycle(plc, **kw)
@@ -400,17 +368,11 @@ def test_an_old_motion_start_is_not_taken_for_this_cycles(plc):
     assert lc.cycles == 0 and [e["kind"] for e in lc.log] == ["signal", "refused", "ended"]
 
 
-@pytest.mark.parametrize(
-    "change, why",
-    [
-        (
-            {"cycle_start": False},
-            "line: cycle_start reads False right before arming (True at the cycle start): the line "
-            "withdrew its start, nothing answered",
-        ),
-        ({"part_present": False}, "line: part_present reads False right before arming: no part, nothing answered"),
-    ],
-)
+@pytest.mark.parametrize("change, why", [
+    ({"cycle_start": False}, "line: cycle_start reads False right before arming (True at the cycle start): the line "
+                             "withdrew its start, nothing answered"),
+    ({"part_present": False}, "line: part_present reads False right before arming: no part, nothing answered"),
+])
 def test_a_line_that_withdrew_its_start_is_not_answered(plc, change, why):
     """Live lane: the line dropped cycle_start while the station waited for the index lock; 2 s later the station
     armed and ran a whole episode for it. The line is read again under the lock, last before the start."""
@@ -465,20 +427,13 @@ def test_the_line_is_read_under_the_lock_after_the_gate_and_before_the_start(plc
     assert trail == ["lock", "gate", "read cycle_start", "read part_present", "start", "unlock"]
 
 
-@pytest.mark.parametrize(
-    "err, why",
-    [
-        (
-            TimeoutError("index/.lock: the index lock was not free within 5 s"),
-            "the index lock was not free within 5 s, so the changeover gate could not be read under it (TimeoutError)",
-        ),
-        (
-            PermissionError(13, "Permission denied"),
-            "the index lock cannot be taken, so the changeover gate could not be read under it: PermissionError: [Errno 13] "
-            "Permission denied",
-        ),
-    ],
-)
+@pytest.mark.parametrize("err, why", [
+    (TimeoutError("index/.lock: the index lock was not free within 5 s"),
+     "the index lock was not free within 5 s, so the changeover gate could not be read under it (TimeoutError)"),
+    (PermissionError(13, "Permission denied"),
+     "the index lock cannot be taken, so the changeover gate could not be read under it: PermissionError: [Errno 13] "
+     "Permission denied"),
+])
 def test_a_lock_not_taken_refuses_the_episode_by_name(plc, err, why):
     """Live lane: the lock wait had no deadline, and a lock that could not be taken was a raw traceback. Both refuse
     the episode by name, as a closed gate does: nothing armed, nothing written, not counted."""

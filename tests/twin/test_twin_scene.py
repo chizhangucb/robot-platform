@@ -1,5 +1,4 @@
 """B08: scene.yaml, where every value has a source."""
-
 import pytest
 
 from rplat.twin.scene import SOURCE_TAGS, Scene, SceneError

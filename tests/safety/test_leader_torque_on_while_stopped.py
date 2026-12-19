@@ -4,7 +4,6 @@ A person holds a leader with its torque off while they drive. A stop, an interru
 System 0 latched or not started, and before this it refused torque on, so a real leader with no hand on it fell. On
 is the safe direction: the adapter sets each goal to the present pose before torque on, so nothing moves. Off is
 still refused while latched or not started, and so is every other write."""
-
 import threading
 import time
 
@@ -117,7 +116,6 @@ def test_torque_on_while_latched_writes_outside_the_hold_lock(make, leader, how)
             t0 = time.monotonic()
             s0.hold("another stop while the leader is stalled")
             seen["hold_s"] = time.monotonic() - t0
-
         th = threading.Thread(target=hold)
         th.start()
         th.join(2.0)
@@ -229,12 +227,8 @@ def test_torque_on_while_stopped_lets_no_other_write_through(make, leader, plc, 
     s0.leader_torque(True)
     refusal = StopLatched if how == "latched" else NotStarted
     values = leader._values
-    for write in (
-        lambda: s0.command(robot.q),
-        lambda: s0.sync_leader([0.1] * 6),
-        lambda: s0.line_output("done", True),
-        lambda: s0.leader_torque(False),
-    ):
+    for write in (lambda: s0.command(robot.q), lambda: s0.sync_leader([0.1] * 6),
+                  lambda: s0.line_output("done", True), lambda: s0.leader_torque(False)):
         with pytest.raises(refusal):
             write()
     assert s0.robot.sent == sent

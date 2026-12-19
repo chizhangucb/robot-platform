@@ -1,5 +1,4 @@
 """Judge conformance: outcomes from the vocabulary, the examples judged right, no guess without evidence."""
-
 from harness import lacks, needs, slot_targets
 
 from rplat.schema.vocab import JUDGE_KINDS, OUTCOMES

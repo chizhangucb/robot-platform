@@ -5,7 +5,6 @@ blob delete (before or after the real delete), touches ``<signals>/fenced`` and 
 ``python retention_worker.py apply <home> <now_ns> [no-index]``: a plain ``retention apply``.
 Both print the plan as JSON on the last line.
 """
-
 from __future__ import annotations
 
 import json

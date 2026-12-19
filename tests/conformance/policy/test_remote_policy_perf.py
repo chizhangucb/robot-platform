@@ -4,7 +4,6 @@ Over TCP to 127.0.0.1, the transport a policy server on this host uses (the rest
 TCP is blocked in tests except here). Overhead is the remote median minus the in-process median over the same
 inputs; the load average is printed next to it. A timing test: CI runs it alone.
 """
-
 import os
 import statistics
 import sys
@@ -47,10 +46,7 @@ def test_the_round_trip_on_localhost_adds_at_most_10_ms(served):
             remote.close()
     overhead = statistics.median(there) - statistics.median(here)
     p99 = sorted(there)[int(0.99 * len(there)) - 1]
-    print(
-        f"\n{served}: in process median {statistics.median(here):.3f} ms; over localhost median "
-        f"{statistics.median(there):.3f} ms, p99 {p99:.3f} ms; overhead {overhead:.3f} ms (budget {BUDGET_MS} ms); "
-        f"host probe p99 {probe['p99_ms']:.3f} ms; load average {os.getloadavg()[0]:.2f}",
-        file=sys.stderr,
-    )
+    print(f"\n{served}: in process median {statistics.median(here):.3f} ms; over localhost median "
+          f"{statistics.median(there):.3f} ms, p99 {p99:.3f} ms; overhead {overhead:.3f} ms (budget {BUDGET_MS} ms); "
+          f"host probe p99 {probe['p99_ms']:.3f} ms; load average {os.getloadavg()[0]:.2f}", file=sys.stderr)
     assert overhead <= BUDGET_MS, f"remote round trip adds {overhead:.3f} ms over in process (budget {BUDGET_MS} ms)"

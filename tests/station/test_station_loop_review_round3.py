@@ -1,6 +1,5 @@
 """PR 26 review round 3 (Codex), loop side: motion stops whatever fails right after start; every reply that
 finishes before close or reset returns is recorded, chunk and futures."""
-
 import dataclasses
 import inspect
 import sys
@@ -74,32 +73,18 @@ def test_a_reply_finishing_after_the_flush_timeout_is_recorded(tmp_path, path):
                 entered.set()
                 assert release.wait(5)
             ch = super().infer(inp)
-            return ch.model_copy(
-                update={"predicted_states": PredictedStates(names=ch.names, horizon=ch.horizon, dt=ch.dt, data=ch.data)}
-            )
+            return ch.model_copy(update={"predicted_states": PredictedStates(
+                names=ch.names, horizon=ch.horizon, dt=ch.dt, data=ch.data)})
 
     p = Slow()
     r = rig(tmp_path, p, episode_s=0.04)
     r.loop.executor.close()
-    ex = ChunkExecutor(
-        p,
-        r.loop.actions,
-        steps_per_call=5,
-        period_s=0.02,
-        clock_ns=r.loop._now,
-        dt=0.02,
-        horizon=10,
-        threaded=True,
-        futures=True,
-    )
+    ex = ChunkExecutor(p, r.loop.actions, steps_per_call=5, period_s=0.02, clock_ns=r.loop._now, dt=0.02,
+                       horizon=10, threaded=True, futures=True)
     r.loop.executor = ex
     r.loop.settings = dataclasses.replace(r.loop.settings, warm_up=False)
-    call = ex.request(
-        PolicyInput(observations={f"{ROLE}/joint_states": np.zeros(6)}),
-        obs_ns=r.loop._now(),
-        anchor=np.zeros(6),
-        consumed=(),
-    )
+    call = ex.request(PolicyInput(observations={f"{ROLE}/joint_states": np.zeros(6)}), obs_ns=r.loop._now(),
+                      anchor=np.zeros(6), consumed=())
     assert entered.wait(1)
     wait_for = ex._done.wait_for
     waits = []

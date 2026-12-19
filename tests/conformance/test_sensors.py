@@ -1,5 +1,4 @@
 """Sensors conformance: declared modalities are delivered with their shape, dtype and capture times."""
-
 import numpy as np
 import pytest
 from harness import lacks, needs, slot_targets

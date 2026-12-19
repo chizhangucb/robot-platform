@@ -1,5 +1,4 @@
 """B11 unit: the capture guide, the sim capture bundle (all or nothing, hashed as read) and the pose solvers."""
-
 import json
 import shutil
 
@@ -43,27 +42,11 @@ def test_a_guide_with_too_few_views_is_refused_by_ring():
         capture_sim("/nonexistent/never-written", g)
 
 
-@pytest.mark.parametrize(
-    "field,value",
-    [
-        ("fovy_deg", float("nan")),
-        ("width", 10.5),
-        ("anchors", ("front", "front")),
-        ("target_m", (0, 0, True)),
-        ("min_overlap", 0.1),
-        ("near_views", -1),
-    ],
-)
+@pytest.mark.parametrize("field,value", [("fovy_deg", float("nan")), ("width", 10.5), ("anchors", ("front", "front")),
+                                         ("target_m", (0, 0, True)), ("min_overlap", 0.1), ("near_views", -1)])
 def test_a_guide_refuses_bad_numbers(field, value):
-    d = dict(
-        station="sim6",
-        target_m=(0, 0, 0),
-        rings=(Ring(1.0, 0.3, 16),),
-        fovy_deg=55.0,
-        width=160,
-        height=120,
-        anchors=("front",),
-    )
+    d = dict(station="sim6", target_m=(0, 0, 0), rings=(Ring(1.0, 0.3, 16),), fovy_deg=55.0, width=160, height=120,
+             anchors=("front",))
     d[field] = value
     with pytest.raises(CaptureError):
         Guide(**d)
@@ -119,19 +102,16 @@ def test_a_missing_anchor_frame_or_pose_is_refused(sim_capture, tmp_path):
         load_capture(tmp_path / "b" / "cap")
 
 
-@pytest.mark.parametrize(
-    "edit",
-    [
-        lambda m: m.update(extra=1),
-        lambda m: m.update(format="rplat.capture/0"),
-        lambda m: m["frames"][0].update(file="../outside.png"),
-        lambda m: m["frames"][0].update(width=True),
-        lambda m: m["anchors"]["front"].update(center=[0, "0", 0]),
-        lambda m: m["anchors"]["front"].update(source="  "),
-        lambda m: m["frames"][1].update(name=m["frames"][0]["name"]),
-        lambda m: m.update(source="real"),
-    ],
-)
+@pytest.mark.parametrize("edit", [
+    lambda m: m.update(extra=1),
+    lambda m: m.update(format="rplat.capture/0"),
+    lambda m: m["frames"][0].update(file="../outside.png"),
+    lambda m: m["frames"][0].update(width=True),
+    lambda m: m["anchors"]["front"].update(center=[0, "0", 0]),
+    lambda m: m["anchors"]["front"].update(source="  "),
+    lambda m: m["frames"][1].update(name=m["frames"][0]["name"]),
+    lambda m: m.update(source="real"),
+])
 def test_a_malformed_manifest_is_refused(sim_capture, tmp_path, edit):
     d = _copy(sim_capture, tmp_path)
     m = _manifest(d)

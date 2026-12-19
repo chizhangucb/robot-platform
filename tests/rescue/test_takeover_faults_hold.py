@@ -4,7 +4,6 @@ latches System 0 before anything is recorded, then a ``takeover_transition`` nam
 closes the take. An episode that ends with a take on closes it too, and a file whose takeover has no ``takeover_end``
 is never marked whole. Leader torque after a fault stays on if it was on (a held leader stays held), and a released one
 comes back on (``test_takeover_leader_torque_at_every_way_out.py``)."""
-
 import numpy as np
 import pytest
 from takeover_kit import ROLE, ScriptedOperator, events, rig
@@ -40,11 +39,8 @@ def leader_mode(r, mode, when):
 def file_order(rd):
     """The events in the order they were written (the sim rig's stop latch stamps real time, its ticks sim time)."""
     evs = sorted((e for e in rd.events() if e["topic"] == "/session/events"), key=lambda e: e["sequence"])
-    return [
-        (e["type"], e["data"].get("to"))
-        for e in evs
-        if e["type"] in ("stop_latch", "takeover_start", "takeover_end", "takeover_transition")
-    ]
+    return [(e["type"], e["data"].get("to")) for e in evs
+            if e["type"] in ("stop_latch", "takeover_start", "takeover_end", "takeover_transition")]
 
 
 def whole(r):

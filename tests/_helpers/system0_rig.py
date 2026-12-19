@@ -1,5 +1,4 @@
 """Helpers for System 0 over the fake robot (tests/safety, tests/lessons/motion_safety)."""
-
 from rplat.safety import SafetyLimits
 
 

@@ -16,7 +16,6 @@ R2. The write path records its own write in flight. The stop event read every Sy
 
 Each test failed on ad88c2f unless its docstring says it is a guard.
 """
-
 import dis
 import sys
 import threading
@@ -151,9 +150,8 @@ def test_a_scene_reset_after_the_main_scope_ended_never_moves_the_arm(tmp_path):
     assert box["off"] == "Stopped", box
 
 
-@pytest.mark.parametrize(
-    "pause", ["self._armed = True", "self._watchdog.arm(now)"], ids=["before_it_is_armed", "after_it_is_armed"]
-)
+@pytest.mark.parametrize("pause", ["self._armed = True", "self._watchdog.arm(now)"],
+                         ids=["before_it_is_armed", "after_it_is_armed"])
 def test_a_system0_arming_as_its_scope_ends_is_latched(pause):
     """The check then act inside ``start``: a System 0 on another thread arming under the main thread's scope is paused
     just before it marks itself armed (it has read the handler's number) or just after; the scope ends meanwhile.
@@ -172,7 +170,6 @@ def test_a_system0_arming_as_its_scope_ends_is_latched(pause):
                 at.set()
                 go.wait(30)
             return local
-
         return local
 
     def arm():
@@ -318,9 +315,7 @@ def _pause_trip_after_set(at, go):
                 at.set()
                 go.wait(30)
             return local
-
         return local
-
     return trace
 
 
@@ -376,9 +371,7 @@ def _on_registry_walk(make):
             if event == "line" and frame.f_lineno == inside and not done:
                 done.append(make())
             return local
-
         return local
-
     return trace, done
 
 
@@ -454,9 +447,8 @@ def test_a_stop_hook_registered_while_another_registers_is_never_lost():
     hooks = stop_signals._hooks
     bound = [r() for r in (hooks.values() if isinstance(hooks, dict) else hooks)]
     owners = [getattr(b, "__self__", None) for b in bound]
-    assert [any(o is s for o in owners) for s in (first, second, made[0])] == [True, True, True], (
+    assert [any(o is s for o in owners) for s in (first, second, made[0])] == [True, True, True], \
         "a System 0 whose stop hook is gone: a stop signal would not latch it"
-    )
 
 
 @pytest.mark.parametrize("fault", ["undecided", "not_recorded"])
@@ -466,10 +458,8 @@ def test_a_stop_event_the_file_cannot_hold_as_it_was_is_a_recording_problem(tmp_
     file was marked complete."""
     rig = round7._rig(tmp_path, "r")
     if fault == "undecided":
-
         def broken(trip):
             raise RuntimeError("injected")
-
         monkeypatch.setattr(rig.s0, "_flight_at", broken, raising=False)
     else:
         real = rig.loop.w.event
@@ -478,7 +468,6 @@ def test_a_stop_event_the_file_cannot_hold_as_it_was_is_a_recording_problem(tmp_
             if name == "stop_latch":
                 raise ValueError("injected")
             return real(name, data, **kw)
-
         rig.loop.w.event = event
 
     def during_write():

@@ -1,7 +1,6 @@
 """Round 3: a reproduction starts where the episode ran, provenance names what executed, rebuild never decides by a
 file's name, and a generate that is stopped at any line, by any signal from any thread or by kill -9, leaves
 nothing live once the index is opened again."""
-
 import json
 import os
 import shutil
@@ -82,17 +81,8 @@ def test_a_generated_failure_replays_from_the_start_it_ran(rig, monkeypatch):  #
     ep = rig.ds.index.episode(eid)
     assert list(ep.initial_condition.objects["tray"]) == pytest.approx([0.3, 0.3, 0.1])
     recorded = actions_of(ep, result.path, sha256_file(result.path))
-    replay = reproduce(
-        rig.scene,
-        rig.state,
-        ep,
-        recorded.actions,
-        twin_id=rig.twin.id,
-        hz=recorded.hz,
-        times_ns=recorded.times_ns,
-        station_id=rig.station.id,
-        states=recorded.states,
-    )
+    replay = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
+                       times_ns=recorded.times_ns, station_id=rig.station.id, states=recorded.states)
     assert len(seen) == 2  # the generation's reset and the replay's: no seed drawn again anywhere
     assert seen[0][0] == pytest.approx(seen[1][0]) and seen[0][1] == pytest.approx(seen[1][1])
     assert replay.applied_start["objects"]["tray"] == pytest.approx([0.3, 0.3, 0.1])
@@ -104,64 +94,33 @@ def test_a_seed_only_episode_is_drawn_on_the_scene_it_recorded():
     scene, state = _l3(geometry__tray__pos_m=[0.3, 0.3, 0.1], geometry__ball__radius_m=0.03)
     ic = InitialCondition(seed=3, tags=(f"scene:{scene.digest()}",))
     ep = SimpleNamespace(id="ep_seed_scene", outcome="failure", station_id="sta_sim", initial_condition=ic)
-    result = reproduce(
-        scene, state, ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim", states=[HOME, HOME]
-    )
+    result = reproduce(scene, state, ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim",
+                       states=[HOME, HOME])
     assert result.start["objects"]["tray"] == pytest.approx([0.3, 0.3, 0.1])
     assert result.start["objects"]["ball"][2] == pytest.approx(0.03)
     assert result.applied_start["objects"]["tray"] == pytest.approx([0.3, 0.3, 0.1])
     other, other_state = _l3(geometry__tray__pos_m=[0.25, 0.25, 0.0])
     with pytest.raises(ReproduceRefused, match="recorded on scene"):
-        reproduce(
-            other,
-            other_state,
-            ep,
-            [HOME, HOME],
-            twin_id="tw_round3",
-            hz=50.0,
-            station_id="sta_sim",
-            states=[HOME, HOME],
-        )
+        reproduce(other, other_state, ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim",
+                  states=[HOME, HOME])
 
 
-@pytest.mark.parametrize(
-    "pins,match",
-    [
-        (None, "records no sim6 asset pin"),
-        ({}, "records no pin for sim6_cell.xml"),
-        ({"sim6_cell.xml": "00" * 32}, "this build pins"),
-    ],
-)
+@pytest.mark.parametrize("pins,match", [
+    (None, "records no sim6 asset pin"),
+    ({}, "records no pin for sim6_cell.xml"),
+    ({"sim6_cell.xml": "00" * 32}, "this build pins"),
+])
 def test_a_seed_only_station_episode_needs_the_asset_pin_it_ran_on(pins, match):
     """No scene: tag means the station's asset. Its seed is drawn only when the session's snapshot pins the asset
     this build runs; anything else is refused before motion."""
     scene, state = _l3(geometry__tray__pos_m=[0.3, 0.3, 0.1])
-    ep = SimpleNamespace(
-        id="ep_seed_asset", outcome="failure", station_id="sta_sim", initial_condition=InitialCondition(seed=3)
-    )
+    ep = SimpleNamespace(id="ep_seed_asset", outcome="failure", station_id="sta_sim",
+                         initial_condition=InitialCondition(seed=3))
     with pytest.raises(ReproduceRefused, match=match):
-        reproduce(
-            scene,
-            state,
-            ep,
-            [HOME, HOME],
-            twin_id="tw_round3",
-            hz=50.0,
-            station_id="sta_sim",
-            asset_pins=pins,
-            states=[HOME, HOME],
-        )
-    result = reproduce(
-        scene,
-        state,
-        ep,
-        [HOME, HOME],
-        twin_id="tw_round3",
-        hz=50.0,
-        station_id="sta_sim",
-        asset_pins=assets.pins(),
-        states=[HOME, HOME],
-    )
+        reproduce(scene, state, ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim",
+                  asset_pins=pins, states=[HOME, HOME])
+    result = reproduce(scene, state, ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim",
+                       asset_pins=assets.pins(), states=[HOME, HOME])
     asset_tray = [float(x) for x in sg.asset_scene().values["geometry.tray.pos_m"].value]
     assert result.start["objects"]["tray"] == pytest.approx(asset_tray)  # where it ran, not the twin's tray
     assert result.applied_start["objects"]["tray"] == pytest.approx(asset_tray)
@@ -172,42 +131,23 @@ def test_the_cli_reads_the_asset_pin_from_the_episode_snapshot(rig):  # noqa: F8
     from rplat.station.snapshot import save_snapshot
     from rplat.twin.reproduce import asset_pins_of
 
-    assert (
-        asset_pins_of(rig.ds.meta, SimpleNamespace(snapshot_id=rig.snap.id, snapshot_digest=rig.snap.digest)) is None
-    )  # the rig's snapshot records no pin
-    arm = DeviceBinding(
-        role="follower",
-        kind="arm",
-        adapter="sim6",
-        serial="sim6-follower",
-        params={"asset_pins": assets.pins()},
-        joint_names=sg.JOINTS,
-        command_space="joint_position",
-    )
-    snap = save_snapshot(
-        rig.ds.meta,
-        rig.station,
-        StationSnapshot(workspace_id=rig.ws, station_id=rig.station.id, version=2, devices=(arm,), control_hz=50.0),
-    )
-    assert (
-        asset_pins_of(rig.ds.meta, SimpleNamespace(snapshot_id=snap.id, snapshot_digest=snap.digest)) == assets.pins()
-    )
+    assert asset_pins_of(rig.ds.meta, SimpleNamespace(snapshot_id=rig.snap.id, snapshot_digest=rig.snap.digest)) \
+        is None  # the rig's snapshot records no pin
+    arm = DeviceBinding(role="follower", kind="arm", adapter="sim6", serial="sim6-follower",
+                        params={"asset_pins": assets.pins()}, joint_names=sg.JOINTS, command_space="joint_position")
+    snap = save_snapshot(rig.ds.meta, rig.station, StationSnapshot(
+        workspace_id=rig.ws, station_id=rig.station.id, version=2, devices=(arm,), control_hz=50.0))
+    assert asset_pins_of(rig.ds.meta, SimpleNamespace(snapshot_id=snap.id, snapshot_digest=snap.digest)) \
+        == assets.pins()
     assert asset_pins_of(rig.ds.meta, SimpleNamespace(snapshot_id=snap.id, snapshot_digest="ab" * 32)) is None
 
 
 def test_reproduced_needs_the_applied_start_to_equal_the_recorded_one(rig, monkeypatch):  # noqa: F811
     """The check is code, not an assumption: a reset that holds another start is refused."""
     path = rig.home / "failure.mcap"
-    sid, eid, _ball, success = record_failure(
-        path,
-        workspace_id=rig.ws,
-        station_id=rig.station.id,
-        snapshot_id=rig.snap.id,
-        snapshot_digest=rig.snap.digest,
-        task_id=rig.task,
-        seed=3,
-        steps=8,
-    )
+    sid, eid, _ball, success = record_failure(path, workspace_id=rig.ws, station_id=rig.station.id,
+                                              snapshot_id=rig.snap.id, snapshot_digest=rig.snap.digest,
+                                              task_id=rig.task, seed=3, steps=8)
     assert success is False
     rig.ds.index.ingest(path, raw_log_key=str(path.resolve()))
     rig.ds.index.set_outcome(eid, "failure")
@@ -222,17 +162,8 @@ def test_reproduced_needs_the_applied_start_to_equal_the_recorded_one(rig, monke
 
     monkeypatch.setattr(sg, "start_of", moved)
     with pytest.raises(ReproduceRefused, match="did not start where the episode did: tray"):
-        reproduce(
-            rig.scene,
-            rig.state,
-            ep,
-            recorded.actions,
-            twin_id=rig.twin.id,
-            hz=recorded.hz,
-            times_ns=recorded.times_ns,
-            station_id=rig.station.id,
-            states=recorded.states,
-        )
+        reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
+                  times_ns=recorded.times_ns, station_id=rig.station.id, states=recorded.states)
 
 
 # ---------------------------------------------------------------- 2. provenance is what executed
@@ -279,16 +210,8 @@ def test_a_scene_that_reports_its_own_digest_is_not_taken():
 # ---------------------------------------------------------------- 3. rebuild never decides by name
 
 
-SPECIAL_NAMES = (
-    "bench.recovered.mcap",
-    "twin-generate-bench.mcap",
-    ".twin-generate-1-abcd.mcap",
-    ".ses_bench.mcap",
-    ".hidden.mcap",
-    f"{'a' * 32}.mcap",
-    "bench.mcap.1.abcd.part.mcap",
-    "twin-generate-staging.mcap",
-)
+SPECIAL_NAMES = ("bench.recovered.mcap", "twin-generate-bench.mcap", ".twin-generate-1-abcd.mcap", ".ses_bench.mcap",
+                 ".hidden.mcap", f"{'a' * 32}.mcap", "bench.mcap.1.abcd.part.mcap", "twin-generate-staging.mcap")
 
 
 @pytest.mark.parametrize("name", SPECIAL_NAMES)
@@ -307,15 +230,8 @@ def test_a_sealed_capture_is_kept_whatever_it_is_named(tmp_path, name):
 
 
 def _unsealed(path: Path) -> str:
-    meta = SessionMeta(
-        session_id=new_id("ses"),
-        workspace_id=new_id("ws"),
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="ab" * 32,
-        mode="teleop",
-        started_at_ns=1000,
-    )
+    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
+                       snapshot_id=new_id("snap"), snapshot_digest="ab" * 32, mode="teleop", started_at_ns=1000)
     w = SessionWriter(path, meta, clock_ns=lambda: 1000)
     w.add_arm("follower", ["j0"], 50)
     w.begin_episode(new_id("ep"), source="real", t_ns=1000, initial_condition={"seed": 1})
@@ -423,19 +339,11 @@ def _committed(rig):  # noqa: F811
     assert list((rig.home / "twin-generate-staging").glob("*.mcap")) == []
 
 
-_CLEANUP = {
-    sys.modules["rplat.twin.generate"]._stop_run.__code__,
-    sys.modules["rplat.twin.generate"]._signals_deferred.__wrapped__.__code__,
-    gj.finish.__code__,
-    gj._remove_files.__code__,
-    gj._drop_journal.__code__,
-    gj._never_published.__code__,
-    gj._listed.__code__,
-    gj.read_run.__code__,
-    gj.marker_of.__code__,
-    gj.RunLock.release.__code__,
-    gj._fsync_dir.__code__,
-}
+_CLEANUP = {sys.modules["rplat.twin.generate"]._stop_run.__code__,
+            sys.modules["rplat.twin.generate"]._signals_deferred.__wrapped__.__code__,
+            gj.finish.__code__, gj._remove_files.__code__, gj._drop_journal.__code__, gj._never_published.__code__,
+            gj._listed.__code__, gj.read_run.__code__, gj.marker_of.__code__, gj.RunLock.release.__code__,
+            gj._fsync_dir.__code__}
 
 
 def _cleanup_codes():
@@ -468,7 +376,6 @@ class _Sweep:
 
 def _fail_publish(rig, sweep, monkeypatch):  # noqa: F811
     """The switch fails after the file moved and the derivation was stored: the most cleanup there is."""
-
     def refuse(builts, **kw):
         sweep.armed = True
         raise RuntimeError("injected switch failure")
@@ -543,7 +450,6 @@ def test_a_stop_at_every_line_of_cleanup_is_finished_by_the_next_open(rig, monke
     total = _count(rig, codes, monkeypatch)
     left = 0
     for at in range(1, total + 1):
-
         def die():
             raise _Died()
 
@@ -567,14 +473,8 @@ def test_a_stop_at_every_line_of_cleanup_is_finished_by_the_next_open(rig, monke
 
 def _publish_codes():
     mod = sys.modules["rplat.twin.generate"]
-    return {
-        mod._publish.__code__,
-        mod._check_built.__code__,
-        gj.mark_publishing.__code__,
-        gj.write_run.__code__,
-        gj.begin.__code__,
-        gj.RunLock.acquire.__code__,
-    }
+    return {mod._publish.__code__, mod._check_built.__code__, gj.mark_publishing.__code__, gj.write_run.__code__,
+            gj.begin.__code__, gj.RunLock.acquire.__code__}
 
 
 def test_a_process_signal_at_every_line_of_the_publish_path(rig, capsys):  # noqa: F811
@@ -629,12 +529,8 @@ def _reset_generated(rig):  # noqa: F811
     with index._locked():
         cur = index.snapshot()
         gen_sessions = {e["session_id"] for e in cur["episode"] if e["source"] == "generated"}
-        index._commit(
-            {
-                t: [r for r in cur[t] if r["session_id"] not in gen_sessions]
-                for t in ("session", "episode", "stream", "event")
-            }
-        )
+        index._commit({t: [r for r in cur[t] if r["session_id"] not in gen_sessions]
+                       for t in ("session", "episode", "stream", "event")})
     for d in rig.ds.meta.find(Derivation, operation="twin_generate"):
         forget_derivation(rig.ds.meta, d.id)
     for p in (rig.home / "sessions").glob("*.mcap"):
@@ -697,13 +593,8 @@ KILL_POINTS = ("staged", "drafted", "publishing", "moved", "recorded", "switched
 def test_kill_9_at_each_point_then_open_again(tmp_path, point):
     home = tmp_path / "home"
     code = _WORKER.format(twin=str(TWIN), tests=str(TWIN.parent), home=str(home), point=point)
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        timeout=300,
-        env={**os.environ, "PYTHONPATH": f"{TWIN}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"},
-    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300,
+                          env={**os.environ, "PYTHONPATH": f"{TWIN}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"})
     assert proc.returncode == -signal.SIGKILL, (proc.returncode, proc.stdout[-2000:], proc.stderr[-4000:])
     platform = Platform.ephemeral(home)
     index = Index(home / "index")  # the next open
@@ -756,19 +647,11 @@ def test_a_run_that_may_have_published_to_a_lost_index_is_quarantined_not_delete
 
 
 def test_a_twin_generate_marker_must_name_its_own_session(tmp_path):
-    meta = SessionMeta(
-        session_id=new_id("ses"),
-        workspace_id=new_id("ws"),
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="ab" * 32,
-        mode="sim",
-        started_at_ns=1000,
-    )
+    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
+                       snapshot_id=new_id("snap"), snapshot_digest="ab" * 32, mode="sim", started_at_ns=1000)
     path = tmp_path / "x.mcap"
-    w = SessionWriter(
-        path, meta, clock_ns=lambda: 1000, markers={gj.MARKER: {"run_id": "a" * 32, "session_id": "ses_other"}}
-    )
+    w = SessionWriter(path, meta, clock_ns=lambda: 1000, markers={gj.MARKER: {"run_id": "a" * 32,
+                                                                              "session_id": "ses_other"}})
     w.add_arm("follower", ["j0"], 50)
     w.close()
     with pytest.raises(SessionError, match="generate marker does not name this session"):
@@ -794,17 +677,9 @@ def test_a_generated_episode_never_reads_as_captured_downstream(rig, tmp_path): 
     for eid in done.episode_ids:
         grant(rig, eid, "rlds")
     rig.ds.refresh()
-    revised = revise(
-        rig.ds,
-        RevisionRecipe.from_dict(
-            {
-                "name": "generated only",
-                "task": rig.task,
-                "sessions": [done.session_id],
-                "steps": [{"step": "split", "params": {"eval_fraction": 0}}],
-            }
-        ),
-    ).revision
+    revised = revise(rig.ds, RevisionRecipe.from_dict({
+        "name": "generated only", "task": rig.task, "sessions": [done.session_id],
+        "steps": [{"step": "split", "params": {"eval_fraction": 0}}]})).revision
     view = training_view(rig.ds, revised)
     assert view.episodes and {e.source for e in view.episodes} == {"generated"}
     for e in view.episodes:
@@ -831,10 +706,8 @@ def test_a_generated_episode_inside_an_import_is_refused():
     importer's (or the capture) rights."""
     from rplat.data.index import _episode_rights
 
-    events = [
-        {"type": "source_import", "data": {"provenance": "rollout", "license": "mit"}},
-        {"type": "episode_start", "episode_id": "ep_a", "data": {"source": "generated"}},
-    ]
+    events = [{"type": "source_import", "data": {"provenance": "rollout", "license": "mit"}},
+              {"type": "episode_start", "episode_id": "ep_a", "data": {"source": "generated"}}]
     with pytest.raises(SessionError, match="generated data is missing"):
         _episode_rights({"source": "generated"}, "generated", "sim", "ep_a", events)
 
@@ -842,60 +715,31 @@ def test_a_generated_episode_inside_an_import_is_refused():
 def test_the_replay_digest_names_the_tray_the_episode_put_there():
     """Round 3 live lane: the recorded tray replaced the twin's while the printed digest named the twin's tray."""
     scene, state = _l3(geometry__tray__pos_m=[0.3, 0.3, 0.1])
-    ep = SimpleNamespace(
-        id="ep_tray", outcome="failure", station_id="sta_sim", initial_condition=InitialCondition(seed=3)
-    )
-    result = reproduce(
-        scene,
-        state,
-        ep,
-        [HOME, HOME],
-        twin_id="tw_round3",
-        hz=50.0,
-        station_id="sta_sim",
-        asset_pins=assets.pins(),
-        states=[HOME, HOME],
-    )
+    ep = SimpleNamespace(id="ep_tray", outcome="failure", station_id="sta_sim",
+                         initial_condition=InitialCondition(seed=3))
+    result = reproduce(scene, state, ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim",
+                       asset_pins=assets.pins(), states=[HOME, HOME])
     asset_tray = [float(x) for x in sg.asset_scene().values["geometry.tray.pos_m"].value]
     assert result.applied_start["objects"]["tray"] == pytest.approx(asset_tray)
     assert result.twin_scene_digest == scene.digest()
-    ran = scene.with_value(
-        "geometry.tray.pos_m", result.applied_start["objects"]["tray"], "capture", "episode:ep_tray:start"
-    )
+    ran = scene.with_value("geometry.tray.pos_m", result.applied_start["objects"]["tray"], "capture",
+                           "episode:ep_tray:start")
     assert result.scene_digest == ran.digest() != scene.digest()
     assert "with the episode's tray" in result.text() and "applied ball" in result.text()
     same = _l3()[0]  # a twin whose tray is the asset's: what ran is the twin itself
-    result = reproduce(
-        same,
-        _l3()[1],
-        ep,
-        [HOME, HOME],
-        twin_id="tw_round3",
-        hz=50.0,
-        station_id="sta_sim",
-        asset_pins=assets.pins(),
-        states=[HOME, HOME],
-    )
+    result = reproduce(same, _l3()[1], ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim",
+                       asset_pins=assets.pins(), states=[HOME, HOME])
     assert result.scene_digest == result.twin_scene_digest == same.digest()
 
 
-@pytest.mark.parametrize(
-    "ball,match",
-    [
-        ([0.2, 0.0, 0.02], "ball_geom is 20.0 mm inside table"),
-        ([0.2, 0.0, 0.0], "ball_geom is 40.0 mm inside table"),
-    ],
-)
+@pytest.mark.parametrize("ball,match", [
+    ([0.2, 0.0, 0.02], "ball_geom is 20.0 mm inside table"),
+    ([0.2, 0.0, 0.0], "ball_geom is 40.0 mm inside table"),
+])
 def test_a_start_the_loaded_scene_cannot_hold_is_refused_before_motion(ball, match, monkeypatch):
     scene, state = _l3(geometry__ball__radius_m=0.04)
-    ep = SimpleNamespace(
-        id="ep_inside",
-        outcome="failure",
-        station_id="sta_sim",
-        initial_condition=InitialCondition(
-            objects={"ball": ball, "tray": [0.141, 0.162, 0.0]}, arm_start={"follower": list(HOME)}
-        ),
-    )
+    ep = SimpleNamespace(id="ep_inside", outcome="failure", station_id="sta_sim", initial_condition=InitialCondition(
+        objects={"ball": ball, "tray": [0.141, 0.162, 0.0]}, arm_start={"follower": list(HOME)}))
     commands = []
     original = sg._open
 
@@ -907,9 +751,8 @@ def test_a_start_the_loaded_scene_cannot_hold_is_refused_before_motion(ball, mat
 
     monkeypatch.setattr(sg, "_open", opened)
     with pytest.raises(ReproduceRefused, match=f"not physically valid for the loaded scene: {match}"):
-        reproduce(
-            scene, state, ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim", states=[HOME, HOME]
-        )
+        reproduce(scene, state, ep, [HOME, HOME], twin_id="tw_round3", hz=50.0, station_id="sta_sim",
+                  states=[HOME, HOME])
     assert commands == []
 
 
@@ -919,18 +762,9 @@ def test_generate_refuses_a_folder_a_rebuild_does_not_read(rig, tmp_path):  # no
 
     elsewhere = tmp_path / "elsewhere"
     with pytest.raises(GenerateRefused, match="generated sessions go to the raw session folder"):
-        generate(
-            rig.ds,
-            rig.rev,
-            rig.scene,
-            rig.state,
-            GeneratorSettings(seed=1, count=1, steps=4),
-            twin_id=rig.twin.id,
-            out_dir=elsewhere,
-            station_id=rig.station.id,
-            snapshot_id=rig.snap.id,
-            snapshot_digest=rig.snap.digest,
-        )
+        generate(rig.ds, rig.rev, rig.scene, rig.state, GeneratorSettings(seed=1, count=1, steps=4),
+                 twin_id=rig.twin.id, out_dir=elsewhere, station_id=rig.station.id, snapshot_id=rig.snap.id,
+                 snapshot_digest=rig.snap.digest)
     assert not elsewhere.exists() and not (tmp_path / "twin-generate-staging").exists()
     assert rig.ds.meta.find(Derivation, operation="twin_generate") == []
     done = _gen(rig, count=1)

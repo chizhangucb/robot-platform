@@ -1,5 +1,4 @@
 """The B14 kit from ``tests/improve/``."""
-
 import sys
 from pathlib import Path
 

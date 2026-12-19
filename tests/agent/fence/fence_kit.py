@@ -7,7 +7,6 @@ another table (``rerun``: baseline and candidate successes out of the pairs), ea
 truth judge, so the Experimenter reads them back and checks them exactly as it would a sim run's. It can be told to
 fail or be interrupted at a given call. The station, its snapshot and the judge are real records.
 """
-
 from __future__ import annotations
 
 from typing import Any
@@ -23,15 +22,8 @@ class Boom(RuntimeError):
 
 
 class FastRunner:
-    def __init__(
-        self,
-        platform: Any,
-        *,
-        rates: dict | None = None,
-        rerun: dict | None = None,
-        base_selection: int = 2,
-        fail: dict | None = None,
-    ):
+    def __init__(self, platform: Any, *, rates: dict | None = None, rerun: dict | None = None,
+                 base_selection: int = 2, fail: dict | None = None):
         self.platform = platform
         self.rates = rates or {}  # config_key -> successes on the selection set (default 0)
         self.rerun = rerun or {}  # config_key -> (baseline successes, candidate successes) out of the pairs
@@ -74,11 +66,8 @@ class FastRunner:
     def score(self, checkpoint_id, seeds, *, judge_id, episode_s):
         self._maybe_fail("score")
         n = len(seeds)
-        k = (
-            self.base_selection
-            if checkpoint_id == self.baseline_id
-            else self.rates.get(self.trained[checkpoint_id]["config"], 0)
-        )
+        k = self.base_selection if checkpoint_id == self.baseline_id else \
+            self.rates.get(self.trained[checkpoint_id]["config"], 0)
         return {"successes": min(k, n), "n": n, "unjudged_seeds": [], "episode_ids": []}
 
     def compare(self, baseline_id, candidate_id, seeds, *, judge_id, min_effect, alpha, episode_s):
@@ -93,40 +82,18 @@ class FastRunner:
         cfg = self.trained.get(candidate_id, {}).get("config")
         kb, kc = self.rerun.get(cfg, (0, 0)) if baseline_id == self.baseline_id else self.rerun.get("head", (0, 0))
         self.compared.append((baseline_id, candidate_id, list(seeds), min_effect, alpha))
-        plan = freeze(
-            meta,
-            build_plan(
-                workspace_id=WS,
-                task_id=task.id,
-                task_version=task.version,
-                station_id=st.id,
-                initial_conditions=[InitialCondition(seed=s) for s in seeds],
-                checkpoint_ids=[baseline_id, candidate_id],
-                judge_id=judge_id,
-                min_effect=min_effect,
-                alpha=alpha,
-            ),
-        )
+        plan = freeze(meta, build_plan(workspace_id=WS, task_id=task.id, task_version=task.version,
+                                       station_id=st.id, initial_conditions=[InitialCondition(seed=s) for s in seeds],
+                                       checkpoint_ids=[baseline_id, candidate_id], judge_id=judge_id,
+                                       min_effect=min_effect, alpha=alpha))
         trials = []
         for spec in plan.trials:
             ok = spec.pair < (kb if spec.checkpoint_id == baseline_id else kc)
-            trials.append(
-                meta.put(
-                    Trial(
-                        workspace_id=WS,
-                        plan_id=plan.id,
-                        index=spec.index,
-                        checkpoint_id=spec.checkpoint_id,
-                        station_id=st.id,
-                        initial_condition=spec.initial_condition,
-                        success=ok,
-                        judge_id=judge_id,
-                    )
-                )
-            )
-        return save_comparison(
-            meta, compare(plan, trials, baseline_id, candidate_id, meta=meta, index=_index(self.platform))
-        ).id
+            trials.append(meta.put(Trial(workspace_id=WS, plan_id=plan.id, index=spec.index,
+                                         checkpoint_id=spec.checkpoint_id, station_id=st.id,
+                                         initial_condition=spec.initial_condition, success=ok, judge_id=judge_id)))
+        return save_comparison(meta, compare(plan, trials, baseline_id, candidate_id, meta=meta,
+                                             index=_index(self.platform))).id
 
 
 def _index(platform):
@@ -149,20 +116,8 @@ def start_run(platform, member, judge, *, runner=None, replies=None, model=None,
 
     runner = runner or FastRunner(platform)
     model = model or FakeExperimenterModel(replies=replies)
-    return (
-        start(
-            platform,
-            settings(judge_id=judge, **over),
-            member_id=member,
-            workspace_id=WS,
-            allow_fakes=True,
-            runner=runner,
-            agent=model,
-            progress=progress,
-        ),
-        runner,
-        model,
-    )
+    return start(platform, settings(judge_id=judge, **over), member_id=member, workspace_id=WS, allow_fakes=True,
+                 runner=runner, agent=model, progress=progress), runner, model
 
 
 def events(platform, type: str, run_id: str | None = None) -> list:

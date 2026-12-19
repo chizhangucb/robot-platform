@@ -1,6 +1,5 @@
 """UVC cameras are bound by unique id, never by index: listing order does not move a role, an index is refused, and
 a missing or doubled id opens nothing."""
-
 import sys
 
 import numpy as np
@@ -12,10 +11,8 @@ A, B = "usb-FAKE_Cam_A-video-index0", "usb-FAKE_Cam_B-video-index0"
 
 
 def cams(**over):
-    c = {
-        "cam_top": {"unique_id": A, "size": [48, 64], "fps": 30.0},
-        "cam_wrist": {"unique_id": B, "size": [48, 64], "fps": 30.0},
-    }
+    c = {"cam_top": {"unique_id": A, "size": [48, 64], "fps": 30.0},
+         "cam_wrist": {"unique_id": B, "size": [48, 64], "fps": 30.0}}
     c.update(over)
     return c
 
@@ -84,10 +81,8 @@ def test_with_no_backend_for_this_os_the_camera_is_refused_by_name():
         default_backend()
 
 
-@pytest.mark.parametrize(
-    "uid",
-    ["../../video0", "usb-Cam/../../../video0", "a/b", "..", ".hidden", "a\\b", "~", "~cam", "usb\x00Cam-video-index0"],
-)
+@pytest.mark.parametrize("uid", ["../../video0", "usb-Cam/../../../video0", "a/b", "..", ".hidden", "a\\b", "~",
+                                 "~cam", "usb\x00Cam-video-index0"])
 def test_a_unique_id_that_is_a_path_is_refused(uid):
     """Grok self-check finding: ``../../video0`` passed the index check and resolved to /dev/video0."""
     with pytest.raises(ValueError, match="unique id"):
@@ -114,13 +109,8 @@ def cv2_stub(monkeypatch):
         def set(self, *a):
             pass
 
-    stub = types.SimpleNamespace(
-        CAP_V4L2=200,
-        CAP_PROP_FRAME_WIDTH=3,
-        CAP_PROP_FRAME_HEIGHT=4,
-        CAP_PROP_FPS=5,
-        VideoCapture=lambda dev, api: (opened.append(dev), Cap())[1],
-    )
+    stub = types.SimpleNamespace(CAP_V4L2=200, CAP_PROP_FRAME_WIDTH=3, CAP_PROP_FRAME_HEIGHT=4, CAP_PROP_FPS=5,
+                                 VideoCapture=lambda dev, api: (opened.append(dev), Cap())[1])
     monkeypatch.setitem(sys.modules, "cv2", stub)
     return opened
 

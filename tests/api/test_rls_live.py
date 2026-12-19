@@ -6,7 +6,6 @@ Skipped unless RPLAT_PG_URL is set and the run has --force-enable-socket. Everyt
 - A fresh schema with no migration: the store makes its tables at run time, each with row level security on.
 - A schema holding a table made without it (an older rplat): the store refuses to open.
 """
-
 import os
 import secrets
 
@@ -56,15 +55,9 @@ def test_tables_made_at_run_time_have_row_level_security(admin):
     store.usage_ledger("rls-test")
     store.engine.dispose()
     with eng.connect() as c:
-        rows = dict(
-            c.execute(
-                text(
-                    "SELECT c.relname, c.relrowsecurity FROM pg_class c JOIN pg_namespace n "
-                    "ON n.oid = c.relnamespace WHERE n.nspname = :s AND c.relkind = 'r'"
-                ),
-                {"s": name},
-            ).all()
-        )
+        rows = dict(c.execute(text("SELECT c.relname, c.relrowsecurity FROM pg_class c JOIN pg_namespace n "
+                                   "ON n.oid = c.relnamespace WHERE n.nspname = :s AND c.relkind = 'r'"),
+                              {"s": name}).all())
     assert {t.name for t in rplat_tables()} <= set(rows) and all(rows.values()), rows
 
 
@@ -76,11 +69,7 @@ def test_an_open_table_stops_the_store(admin):
     eng, schema, url = admin
     name = schema()
     with eng.begin() as c:
-        c.execute(
-            text(
-                f'CREATE TABLE "{name}".spent_tokens (token_id varchar(40) primary key, '
-                "expires_at_ns bigint not null, spent_at_ns bigint not null)"
-            )
-        )
+        c.execute(text(f'CREATE TABLE "{name}".spent_tokens (token_id varchar(40) primary key, '
+                       "expires_at_ns bigint not null, spent_at_ns bigint not null)"))
     with pytest.raises(RuntimeError, match="no row level security"):
         PostgresStore(url, name)

@@ -5,7 +5,6 @@ plain local home can decide an imported licence, and main's own sequence for cap
 ``license internal``) still works with no extra step. Signed in, the signed-in member decides, as before. The local
 owner decides nothing in any other workspace. Licence rows an older writer left in the local workspace are recorded
 as the local owner's once, by a named upgrade."""
-
 import json
 import threading
 import time
@@ -84,7 +83,7 @@ def test_a_plain_local_home_decides_an_imported_licence_and_then_exports_and_tra
     world.ds.refresh()
     rev = world.revise([{"step": "curate"}]).revision
     assert export_decision(world.ds, ids[0], "lerobot")["allowed"]  # the rights check passes (the fixture has no
-    assert len(list(training_view(world.ds, rev).frames())) > 0  # applied action, so the live proof exports)
+    assert len(list(training_view(world.ds, rev).frames())) > 0      # applied action, so the live proof exports)
 
 
 def test_rplat_data_license_records_the_local_owner_and_refuses_an_unclear_licence(home, tmp_path):
@@ -178,6 +177,7 @@ def test_rplat_data_license_records_nothing_when_one_target_is_outside_the_local
     code, out = run("data", "license", local_ids[0], other_ids[0], "mit")
     assert code == 1 and "nothing was recorded" in out
     assert len(world.index.rows("label")) == before and owners(world.platform.meta) == []
+
 
 
 def test_the_local_owner_has_no_power_outside_the_local_workspace(home, tmp_path):
@@ -278,11 +278,11 @@ def test_a_rebuild_keeps_the_local_owner_and_its_decisions(home, tmp_path):
 # ---------------------------------------------------------------- captured data: as on main
 
 
-def test_captured_sim6_data_on_a_plain_local_home_exports_and_trains_with_mains_own_steps(home, tmp_path, monkeypatch):
+def test_captured_sim6_data_on_a_plain_local_home_exports_and_trains_with_mains_own_steps(home, tmp_path,
+                                                                                         monkeypatch):
     monkeypatch.setenv("RPLAT_ALLOW_FAKES", "1")
-    code, out = run(
-        "--json", "run", "--station", "sim6", "--policy", "scripted", "--episodes", "2", "--episode-s", "0.5"
-    )
+    code, out = run("--json", "run", "--station", "sim6", "--policy", "scripted", "--episodes", "2",
+                    "--episode-s", "0.5")
     assert code == 0, out
     idx = Index(home / "index")
     eps = idx.episodes()
@@ -294,12 +294,8 @@ def test_captured_sim6_data_on_a_plain_local_home_exports_and_trains_with_mains_
         idx.add_label(e.id, "license", "internal")
         idx.add_label(e.id, "allowed_export", "lerobot")
     raw = [str(home / idx.session(s).raw_log_key) for s in sorted({e.session_id for e in eps})]
-    recipe = {
-        "name": "sim6",
-        "task": eps[0].task_id,
-        "sessions": raw,
-        "steps": [{"step": "integrity"}, {"step": "trim_idle"}, {"step": "curate"}, {"step": "stats"}],
-    }
+    recipe = {"name": "sim6", "task": eps[0].task_id, "sessions": raw,
+              "steps": [{"step": "integrity"}, {"step": "trim_idle"}, {"step": "curate"}, {"step": "stats"}]}
     f = tmp_path / "recipe.yaml"
     f.write_text(yaml.safe_dump(recipe))
     code, out = run("--json", "data", "revise", "--recipe", str(f))
@@ -309,7 +305,8 @@ def test_captured_sim6_data_on_a_plain_local_home_exports_and_trains_with_mains_
     assert code == 0, out
     done = json.loads(out)
     plat = Platform()
-    view = training_view(Datasets.from_platform(plat, index=Index(home / "index")), plat.meta.get(DatasetRevision, rid))
+    view = training_view(Datasets.from_platform(plat, index=Index(home / "index")),
+                         plat.meta.get(DatasetRevision, rid))
     assert done["frames"] == len(list(view.frames())) > 0 and done["episodes"] == len(eps)
     (owner,) = owners(plat.meta)
     assert {idx.license_row(e.id)["member_id"] for e in eps} == {owner.id}

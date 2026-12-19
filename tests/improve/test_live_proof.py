@@ -12,7 +12,6 @@
 
 Pass: the trained policy's success rate is above the random policy's. Every timing is reported with the load average
 of this machine next to it."""
-
 from __future__ import annotations
 
 import json
@@ -51,24 +50,12 @@ def _random_policy(equipment, seed: int, horizon: int = 10, dt: float = 1 / RATE
             self.horizon, self.dt, self.rng = horizon, dt, np.random.default_rng(seed)
 
         def observation_spec(self):
-            return (
-                ObservationPart(
-                    key=f"{arm.role}/joint_states", kind="joint_state", role=arm.role, shape=(len(arm.joints),)
-                ),
-            )
+            return (ObservationPart(key=f"{arm.role}/joint_states", kind="joint_state", role=arm.role,
+                                    shape=(len(arm.joints),)),)
 
         def action_spec(self):
-            return ActionSpec(
-                parts=[
-                    ActionPart(
-                        arm=arm.role,
-                        space="joint_position",
-                        reference="absolute",
-                        units="rad",
-                        components=tuple(j.name for j in arm.joints),
-                    )
-                ]
-            )
+            return ActionSpec(parts=[ActionPart(arm=arm.role, space="joint_position", reference="absolute",
+                                                units="rad", components=tuple(j.name for j in arm.joints))])
 
         def load(self, artifact_path):
             assert artifact_path is None
@@ -78,12 +65,8 @@ def _random_policy(equipment, seed: int, horizon: int = 10, dt: float = 1 / RATE
 
         def infer(self, inp):
             q = self.rng.uniform(lo, hi)
-            return ActionChunk(
-                names=self.action_spec().names,
-                horizon=self.horizon,
-                dt=self.dt,
-                data=tuple(float(x) for _ in range(self.horizon) for x in q),
-            )
+            return ActionChunk(names=self.action_spec().names, horizon=self.horizon, dt=self.dt,
+                               data=tuple(float(x) for _ in range(self.horizon) for x in q))
 
     return RandomJoints()
 
@@ -125,18 +108,8 @@ def test_a10_live_proof(tmp_path, monkeypatch):
     def record(n):
         nonlocal seed
         reset_stations()
-        r = run_sim_session(
-            p,
-            SimWiring(control_hz=RATE),
-            episodes=n,
-            workspace_id=WS,
-            allow_fakes=True,
-            sim_time=True,
-            threaded=False,
-            seed=seed,
-            episode_s=12.0,
-            policy_name="scripted",
-        )
+        r = run_sim_session(p, SimWiring(control_hz=RATE), episodes=n, workspace_id=WS, allow_fakes=True,
+                            sim_time=True, threaded=False, seed=seed, episode_s=12.0, policy_name="scripted")
         assert r.stopped is None, r.stopped
         sessions.append(r.session_id)
         recorded.extend(e.outcome for e in r.episodes)
@@ -152,32 +125,18 @@ def test_a10_live_proof(tmp_path, monkeypatch):
         rev = build_revision(p, sessions, name=f"a10-live-{len(sessions)}", steps=STEPS)
     trained_on = rev.revision.episode_ids
     assert len(trained_on) == EXPERT
-    report["expert"] = {
-        "recorded": seed,
-        "sessions": len(sessions),
-        "revision": rev.revision.id,
-        "trained_episodes": len(trained_on),
-        "refused": dict(rev.dropped),
-        "expert_success_recorded": rate(recorded),
-        "seconds": round(time.perf_counter() - t0, 1),
-        "load_before": l0,
-        "load_after": load(),
-    }
+    report["expert"] = {"recorded": seed, "sessions": len(sessions), "revision": rev.revision.id,
+                        "trained_episodes": len(trained_on), "refused": dict(rev.dropped),
+                        "expert_success_recorded": rate(recorded),
+                        "seconds": round(time.perf_counter() - t0, 1), "load_before": l0, "load_after": load()}
 
     # 2. rplat train
     member = new_id("mem")
     l0, t0 = load(), time.perf_counter()
     out = cli("train", "--revision", rev.revision.id, "--recipe", str(RECIPE), "--member", member)
-    report["train"] = {
-        "wall_s": round(time.perf_counter() - t0, 2),
-        "job_s": out["seconds"],
-        "load_before": l0,
-        "load_after": load(),
-        "checkpoint_id": out["checkpoint_id"],
-        "metrics": out["metrics"],
-        "frames": out["frames"],
-        "episodes": out["episodes"],
-    }
+    report["train"] = {"wall_s": round(time.perf_counter() - t0, 2), "job_s": out["seconds"], "load_before": l0,
+                       "load_after": load(), "checkpoint_id": out["checkpoint_id"], "metrics": out["metrics"],
+                       "frames": out["frames"], "episodes": out["episodes"]}
     ck_id = out["checkpoint_id"]
     assert report["train"]["wall_s"] < 120, "training on 50 episodes must take under 2 minutes"
 
@@ -199,21 +158,11 @@ def test_a10_live_proof(tmp_path, monkeypatch):
         jitter.append(r["jitter"]["lateness_ms"])  # tick lateness from the recorded file, per session
         for k, v in e["flags"].items():
             flags[k] = flags.get(k, 0) + v
-    report["bc"] = {
-        **rate(bc),
-        "seeds": list(EVAL_SEEDS),
-        "clock": "real",
-        "ticks": ticks,
-        "skipped_ticks": skipped,
-        "flags": flags,
-        "tick_lateness_ms": {
-            "worst_p50": max(j["p50"] for j in jitter),
-            "worst_p99": max(j["p99"] for j in jitter),
-            "max": max(j["max"] for j in jitter),
-        },
-        "load_before": l0,
-        "load_after": load(),
-    }
+    report["bc"] = {**rate(bc), "seeds": list(EVAL_SEEDS), "clock": "real", "ticks": ticks, "skipped_ticks": skipped, "flags": flags,
+                    "tick_lateness_ms": {"worst_p50": max(j["p50"] for j in jitter),
+                                         "worst_p99": max(j["p99"] for j in jitter),
+                                         "max": max(j["max"] for j in jitter)},
+                    "load_before": l0, "load_after": load()}
 
     # 4. the random baseline and the scripted expert: same seeds, same real-clock `rplat run` path as the trained one
     from rplat import slots
@@ -224,9 +173,8 @@ def test_a10_live_proof(tmp_path, monkeypatch):
     swap: dict = {}
 
     def policy_for_run(role, rate_hz, horizon=10):  # test-only entry point: the random baseline in place of scripted
-        return (
-            _random_policy(eq, swap["seed"], horizon, 1.0 / rate_hz) if swap else real_scripted(role, rate_hz, horizon)
-        )
+        return _random_policy(eq, swap["seed"], horizon, 1.0 / rate_hz) if swap else real_scripted(role, rate_hz,
+                                                                                                   horizon)
 
     def checkpoint_for_run(meta, task, policy, adapter, steps_per_call):
         return real_ensure(meta, task, policy, "random" if swap else adapter, steps_per_call)
@@ -248,17 +196,11 @@ def test_a10_live_proof(tmp_path, monkeypatch):
     swap.clear()
     for name in ("random", "scripted"):
         outs = runs[name]
-        report[name] = {
-            **rate([o for o, _, _ in outs]),
-            "seeds": list(EVAL_SEEDS),
-            "clock": "real",
-            "path": "rplat run --policy scripted (random: policy swapped in by the test)",
-            "ticks": sum(t for _, t, _ in outs),
-            "tick_lateness_ms": {
-                "worst_p99": max(j["p99"] for _, _, j in outs),
-                "max": max(j["max"] for _, _, j in outs),
-            },
-        }
+        report[name] = {**rate([o for o, _, _ in outs]), "seeds": list(EVAL_SEEDS), "clock": "real",
+                        "path": "rplat run --policy scripted (random: policy swapped in by the test)",
+                        "ticks": sum(t for _, t, _ in outs),
+                        "tick_lateness_ms": {"worst_p99": max(j["p99"] for _, _, j in outs),
+                                             "max": max(j["max"] for _, _, j in outs)}}
     report["random"]["policy_seed"] = f"{RANDOM_SEED} + episode seed"
     report["baselines_load"] = {"before": l0, "after": load()}
     report["checkpoint"] = p.meta.get(Checkpoint, ck_id).model_dump(mode="json")["execution"]["extra"]

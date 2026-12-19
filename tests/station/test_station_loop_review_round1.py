@@ -1,5 +1,4 @@
 """PR 26 review round 1: each finding and each reviewer probe as a test."""
-
 import threading
 import time
 
@@ -123,36 +122,16 @@ def test_real_clock_a_loop_that_wakes_late_never_runs_a_row_past_its_time(tmp_pa
     robot.connect()
     profile = safety_profile(robot.equipment(), {"safe_pose": HOME})
     path = tmp_path / "late.mcap"
-    meta = SessionMeta(
-        session_id=new_id("ses"),
-        workspace_id=new_id("ws"),
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="0" * 64,
-        mode="sim",
-        planner_adapter="none",
-        started_at_ns=clock.mono_ns() + clock.offset_ns,
-    )
+    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
+                       snapshot_id=new_id("snap"), snapshot_digest="0" * 64, mode="sim", planner_adapter="none",
+                       started_at_ns=clock.mono_ns() + clock.offset_ns)
     w = SessionWriter(path, meta, clock_ns=lambda: clock.mono_ns() + clock.offset_ns)
-    s0 = System0(
-        robot,
-        limits_from_profile(profile, robot.equipment()),
-        station_id=meta.station_id,
-        workspace_id=meta.workspace_id,
-    )
+    s0 = System0(robot, limits_from_profile(profile, robot.equipment()), station_id=meta.station_id,
+                 workspace_id=meta.workspace_id)
     pol = Counting(horizon=H)
     ck = checkpoint_for(pol, "test", 5, task_id=new_id("task"), workspace_id=meta.workspace_id)
-    loop = ControlLoop(
-        robot=robot,
-        system0=s0,
-        policy=pol,
-        writer=w,
-        profile=profile,
-        clock=clock,
-        checkpoint=ck,
-        settings=LoopSettings(rate_hz=RATE, steps_per_call=5, episode_s=1.5),
-        threaded=True,
-    )
+    loop = ControlLoop(robot=robot, system0=s0, policy=pol, writer=w, profile=profile, clock=clock, checkpoint=ck,
+                       settings=LoopSettings(rate_hz=RATE, steps_per_call=5, episode_s=1.5), threaded=True)
     loop.setup()
     sleep, n = clock.sleep_until, {"k": 0}
 
@@ -308,12 +287,9 @@ class Futures(Counting):
 
     def infer(self, i):
         ch = super().infer(i)
-        return ch.model_copy(
-            update={
-                "predicted_states": PredictedStates(names=ch.names, horizon=ch.horizon, dt=ch.dt, data=ch.data),
-                "predicted_frames": (PredictedFrame(role=self.role, offset=1, format="png", data=b"fake"),),
-            }
-        )
+        return ch.model_copy(update={
+            "predicted_states": PredictedStates(names=ch.names, horizon=ch.horizon, dt=ch.dt, data=ch.data),
+            "predicted_frames": (PredictedFrame(role=self.role, offset=1, format="png", data=b"fake"),)})
 
 
 def test_predicted_states_and_frames_are_recorded_under_their_call(tmp_path):
@@ -373,7 +349,8 @@ def test_every_episode_warms_the_policy_up_then_resets_it_before_motion(tmp_path
     r.loop.run_episode(ic())
     r.writer.close()
     ev = [e for e in r.read().events() if e["type"] in ("policy_warmup", "motion_started")]
-    assert [e["type"] for e in sorted(ev, key=lambda e: e["log_time_ns"])] == ["policy_warmup", "motion_started"] * 2
+    assert [e["type"] for e in sorted(ev, key=lambda e: e["log_time_ns"])] == \
+        ["policy_warmup", "motion_started"] * 2
     assert [e["data"]["episode_index"] for e in ev if e["type"] == "policy_warmup"] == [0, 1]
     assert p.resets == 2
 
@@ -389,25 +366,10 @@ def test_the_loop_refuses_a_profile_other_than_the_one_system0_runs(tmp_path):
 
     r = rig(tmp_path, Counting(), episode_s=0.2)
     strict = safety_profile(r.robot.equipment(), {"safe_pose": HOME, "max_speed": 0.01})
-    sm = SessionMeta(
-        session_id=new_id("ses"),
-        workspace_id=new_id("ws"),
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="0" * 64,
-        mode="sim",
-    )
+    sm = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
+                     snapshot_id=new_id("snap"), snapshot_digest="0" * 64, mode="sim")
     w = SessionWriter(tmp_path / "strict.mcap", sm, clock_ns=r.loop._now)
     with pytest.raises(LoadRefused, match="other limits"):
-        ControlLoop(
-            robot=r.robot,
-            system0=r.s0,
-            policy=r.loop.policy,
-            writer=w,
-            profile=strict,
-            settings=r.loop.settings,
-            clock=r.clock,
-            checkpoint=r.loop.checkpoint,
-            threaded=False,
-        )
+        ControlLoop(robot=r.robot, system0=r.s0, policy=r.loop.policy, writer=w, profile=strict,
+                    settings=r.loop.settings, clock=r.clock, checkpoint=r.loop.checkpoint, threaded=False)
     w.close()

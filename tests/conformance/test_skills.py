@@ -1,5 +1,4 @@
 """Skills conformance: a skill only proposes chunks in its spec, refuses bad starts, and finishes."""
-
 import math
 
 import numpy as np

@@ -1,7 +1,6 @@
 """The round 6 review's findings, each as a test: a refusal that lands during a read is recorded however the
 read ends, whenever a frame was served, and ``len`` refuses a refused episode but records nothing (it serves no
 frames)."""
-
 import gc
 
 import pytest
@@ -13,9 +12,8 @@ from rplat.schema import Episode, Event
 
 
 def events(w, eid=None):
-    return [
-        e for e in w.ds.meta.find(Event) if e.type == REFUSAL_EVENT and (eid is None or e.data.get("episode_id") == eid)
-    ]
+    return [e for e in w.ds.meta.find(Event)
+            if e.type == REFUSAL_EVENT and (eid is None or e.data.get("episode_id") == eid)]
 
 
 # ---- 1: the record is made in a finally: exhaustion, close, collection, a consumer's exception

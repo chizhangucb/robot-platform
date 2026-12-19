@@ -1,7 +1,6 @@
 """C08: the dry run is a tested contract. Anything the motion's code reaches past the dry run (the arm, System 0, a
 bus, a file outside it, the network, a process or thread, native code) trips it with a named reason, and it fails
 even when the code swallows the trip. Rows System 0 would clamp, and a motion that never finishes, fail it too."""
-
 from __future__ import annotations
 
 
@@ -22,17 +21,8 @@ NAMES = ("follower/a", "follower/b")
 
 
 def _arm(**over):
-    kw = dict(
-        names=NAMES,
-        lo=(-1.0, -1.0),
-        hi=(1.0, 1.0),
-        max_step=(0.05, 0.05),
-        max_speed=(2.0, 2.0),
-        start=(0.0, 0.0),
-        dt=1 / 30,
-        steps_per_call=5,
-        max_rows=60,
-    )
+    kw = dict(names=NAMES, lo=(-1.0, -1.0), hi=(1.0, 1.0), max_step=(0.05, 0.05), max_speed=(2.0, 2.0),
+              start=(0.0, 0.0), dt=1 / 30, steps_per_call=5, max_rows=60)
     kw.update(over)
     return D.VirtualArm(**kw)
 
@@ -68,7 +58,6 @@ def _swallowed(reach):
             reach()
         except D.Trip:
             pass  # the motion's code catches the trip and carries on
-
     return go
 
 
@@ -104,15 +93,12 @@ def _call(cls, name):
     return lambda: getattr(cls, name)(object.__new__(cls))  # the wire trips before anything of the method runs
 
 
-@pytest.mark.parametrize(
-    "reach, kind, detail",
-    [
-        (_sys0, "arm_write", "System0.__init__"),
-        (_command, "arm_write", "System0.command"),
-        (lambda: System0.start(object.__new__(System0)), "arm_write", "System0.start"),
-        *[(_call(cls, name), kind, detail) for cls, name, kind, detail in _wired()],
-    ],
-)
+@pytest.mark.parametrize("reach, kind, detail", [
+    (_sys0, "arm_write", "System0.__init__"),
+    (_command, "arm_write", "System0.command"),
+    (lambda: System0.start(object.__new__(System0)), "arm_write", "System0.start"),
+    *[(_call(cls, name), kind, detail) for cls, name, kind, detail in _wired()],
+])
 def test_the_write_boundary_trips(reach, kind, detail):
     for a in (reach, _swallowed(reach)):
         r = D.dry_run(lambda: Driver(a), _arm())
@@ -121,22 +107,16 @@ def test_the_write_boundary_trips(reach, kind, detail):
 
 
 def test_the_marked_writes_are_all_covered():
-    assert {(c.__name__, n) for c, n, _, _ in _wired()} >= {
-        (c.__name__, "connect") for c in (Sim6Arm, FakeTeleop, FakePLC)
-    }
+    assert {(c.__name__, n) for c, n, _, _ in _wired()} >= {(c.__name__, "connect") for c in (Sim6Arm, FakeTeleop,
+                                                                                            FakePLC)}
     assert len(_wired()) >= 9  # robot: 3 marks, teleop: 2, line: 1, and connect on each
 
 
 def test_a_file_written_outside_the_dry_run_trips_and_is_never_written(tmp_path):
     target = tmp_path / "escaped.txt"
-    for a in (
-        lambda: open(target, "w"),
-        _swallowed(lambda: open(target, "a")),
-        lambda: os.open(target, os.O_WRONLY | os.O_CREAT),
-        lambda: os.remove(tmp_path),
-        lambda: os.mkdir(tmp_path / "d"),
-        lambda: os.rename(tmp_path, tmp_path / "x"),
-    ):
+    for a in (lambda: open(target, "w"), _swallowed(lambda: open(target, "a")),
+              lambda: os.open(target, os.O_WRONLY | os.O_CREAT), lambda: os.remove(tmp_path),
+              lambda: os.mkdir(tmp_path / "d"), lambda: os.rename(tmp_path, tmp_path / "x")):
         r = D.dry_run(lambda: Driver(a), _arm())
         assert not r.ok and r.trips[0][0] == "file", r
     assert not target.exists() and not (tmp_path / "d").exists() and tmp_path.exists()
@@ -175,15 +155,13 @@ def test_every_concrete_robot_teleop_and_line_class_loaded_is_wired():
                 for n in (*motor_write_methods(iface), "connect"):
                     if n in c.__dict__:
                         seen.append(c.__dict__[n].__qualname__)
-
     r = D.dry_run(lambda: Driver(look), _arm())
     assert r.ok and seen and all(q.endswith("tripwire") for q in seen)
 
 
 def _module(tmp_path, name):
-    (tmp_path / f"{name}.py").write_text(
-        "from rplat.adapters.robot.sim6 import Sim6Arm\n\n\nclass Fresh(Sim6Arm):\n    pass\n"
-    )
+    (tmp_path / f"{name}.py").write_text("from rplat.adapters.robot.sim6 import Sim6Arm\n\n\n"
+                                         "class Fresh(Sim6Arm):\n    pass\n")
     sys.path.insert(0, str(tmp_path))
 
 
@@ -207,11 +185,8 @@ def test_a_process_or_thread_trips():
     import subprocess
     import threading
 
-    for a in (
-        lambda: subprocess.Popen(["true"]),
-        lambda: os.system("true"),
-        lambda: threading.Thread(target=lambda: None).start(),
-    ):
+    for a in (lambda: subprocess.Popen(["true"]), lambda: os.system("true"),
+              lambda: threading.Thread(target=lambda: None).start()):
         r = D.dry_run(lambda: Driver(a), _arm())
         assert not r.ok and r.trips[0][0] == "process", r
 
@@ -226,20 +201,16 @@ def test_native_code_trips():
 def test_building_the_driver_is_inside_the_armed_window():
     def make():
         _command()
-
     r = D.dry_run(make, _arm())
     assert not r.ok and r.trips[0] == ("arm_write", "System0.command")
 
 
-@pytest.mark.parametrize(
-    "row, why",
-    [
-        ([0.04, float("nan")], "not a finite number"),
-        ([0.04, 0.0, 0.0], "3 values for 2 joints"),
-        ([0.06, 0.0], "max_step"),
-        ([1.2, 0.0], "outside the station's limits"),
-    ],
-)
+@pytest.mark.parametrize("row, why", [
+    ([0.04, float("nan")], "not a finite number"),
+    ([0.04, 0.0, 0.0], "3 values for 2 joints"),
+    ([0.06, 0.0], "max_step"),
+    ([1.2, 0.0], "outside the station's limits"),
+])
 def test_a_row_system_0_would_clamp_fails(row, why):
     r = D.dry_run(lambda: Driver(rows=[row]), _arm(max_step=(2.0, 2.0) if "limits" in why else (0.05, 0.05)))
     assert not r.ok and why in r.reason and r.rows == 0
@@ -258,7 +229,6 @@ def test_a_motion_that_never_finishes_fails():
 def test_a_motion_that_raises_fails_by_name():
     def boom():
         raise KeyError("x")
-
     r = D.dry_run(lambda: Driver(boom), _arm())
     assert not r.ok and r.reason == "the motion failed: KeyError: 'x'"
 
@@ -286,7 +256,6 @@ def test_the_dry_run_folder_is_its_own_and_is_removed(tmp_path):
         seen["root"] = D._ARMED.root
         with open(os.path.join(D._ARMED.root, "ok.txt"), "w") as f:  # inside: allowed
             f.write("x")
-
     r = D.dry_run(lambda: Driver(act), _arm(), scratch=tmp_path)
     assert r.ok and seen["root"].startswith(os.path.realpath(tmp_path)) and not os.path.exists(seen["root"])
 
@@ -302,17 +271,8 @@ def test_classify_allows_only_the_dry_runs_folder(tmp_path):
 
 
 def test_a_virtual_arm_that_is_not_well_formed_is_refused():
-    bad = [
-        dict(names=()),
-        dict(names=("a", "a")),
-        dict(lo=(0.0, float("nan"))),
-        dict(lo=(1.0, -1.0)),
-        dict(max_step=(0.0, 1.0)),
-        dict(start=(2.0, 0.0)),
-        dict(dt=0.0),
-        dict(max_rows=True),
-        dict(max_rows=0),
-    ]
+    bad = [dict(names=()), dict(names=("a", "a")), dict(lo=(0.0, float("nan"))), dict(lo=(1.0, -1.0)),
+           dict(max_step=(0.0, 1.0)), dict(start=(2.0, 0.0)), dict(dt=0.0), dict(max_rows=True), dict(max_rows=0)]
     for over in bad:
         with pytest.raises(ValueError):
             _arm(**over)
@@ -328,7 +288,6 @@ def test_submit_refuses_a_motion_whose_dry_run_fails(platform, submit, enrolled,
         real(self, *a, **k)
         if D._ARMED is not None:  # the driver the dry run builds reaches the write boundary
             _command()
-
     monkeypatch.setattr(M.MotionSkills, "__init__", reaching)
     with pytest.raises(M.MotionRefused, match="the dry run failed: tripped: arm_write: System0.command"):
         submit(source(enrolled.start))

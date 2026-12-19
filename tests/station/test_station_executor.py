@@ -1,5 +1,4 @@
 """Chunk executor parts on their own: rows to joint targets, observations by spec, row picking and resets."""
-
 import threading
 import time
 
@@ -29,14 +28,9 @@ def spec(*parts):
 
 
 def test_absolute_delta_and_velocity_columns(eq):
-    m = ActionMap(
-        spec(
-            dict(space="joint_position", reference="absolute", components=J[:3]),
-            dict(space="joint_position", reference="delta", components=J[3:5]),
-            dict(space="joint_velocity", reference="absolute", components=J[5:]),
-        ),
-        eq,
-    )
+    m = ActionMap(spec(dict(space="joint_position", reference="absolute", components=J[:3]),
+                       dict(space="joint_position", reference="delta", components=J[3:5]),
+                       dict(space="joint_velocity", reference="absolute", components=J[5:])), eq)
     anchor, prev = np.full(6, 1.0), np.full(6, 2.0)
     out = m.target([0.1, 0.2, 0.3, 0.5, -0.5, 4.0], anchor=anchor, prev=prev, period_s=0.02)
     assert np.allclose(out, [0.1, 0.2, 0.3, 1.5, 0.5, 2.08])
@@ -49,31 +43,12 @@ def test_a_joint_no_column_drives_fails_closed(eq):
 
 def test_ee_pose_and_unknown_arms_are_refused(eq):
     with pytest.raises(LoadRefused, match="inverse kinematics"):
-        ActionMap(
-            ActionSpec(
-                parts=[
-                    ActionPart(
-                        arm=ROLE,
-                        space="ee_pose",
-                        reference="absolute",
-                        units="m",
-                        components=("x", "y", "z", "qw", "qx", "qy", "qz"),
-                        rotation_form="quat_wxyz",
-                        frame=f"{ROLE}/base",
-                    )
-                ]
-            ),
-            eq,
-        )
+        ActionMap(ActionSpec(parts=[ActionPart(arm=ROLE, space="ee_pose", reference="absolute", units="m",
+                                               components=("x", "y", "z", "qw", "qx", "qy", "qz"),
+                                               rotation_form="quat_wxyz", frame=f"{ROLE}/base")]), eq)
     with pytest.raises(LoadRefused, match="drives arm 'leader'"):
-        ActionMap(
-            ActionSpec(
-                parts=[
-                    ActionPart(arm="leader", space="joint_position", reference="absolute", units="rad", components=J)
-                ]
-            ),
-            eq,
-        )
+        ActionMap(ActionSpec(parts=[ActionPart(arm="leader", space="joint_position", reference="absolute",
+                                               units="rad", components=J)]), eq)
 
 
 def joint_part(history=1):
@@ -81,20 +56,14 @@ def joint_part(history=1):
 
 
 def test_observations_come_only_from_what_the_station_records(eq):
-    for bad in (
-        ObservationPart(key="ball", kind="object_pose", role="ball", shape=(7,)),
-        ObservationPart(key="truth", kind="joint_state", role="ball", shape=(6,)),
-        ObservationPart(key="cam_top", kind="image", role="cam_top", shape=(120, 160, 3)),
-    ):
+    for bad in (ObservationPart(key="ball", kind="object_pose", role="ball", shape=(7,)),
+                ObservationPart(key="truth", kind="joint_state", role="ball", shape=(6,)),
+                ObservationPart(key="cam_top", kind="image", role="cam_top", shape=(120, 160, 3))):
         with pytest.raises(LoadRefused, match="not recorded"):
             ObservationSource((joint_part(), bad), eq, {"cam_overhead": (120, 160, 3)}, 0.02)
     with pytest.raises(LoadRefused, match="shape"):
-        ObservationSource(
-            (ObservationPart(key="cam", kind="image", role="cam_overhead", shape=(10, 10, 3)),),
-            eq,
-            {"cam_overhead": (120, 160, 3)},
-            0.02,
-        )
+        ObservationSource((ObservationPart(key="cam", kind="image", role="cam_overhead", shape=(10, 10, 3)),), eq,
+                          {"cam_overhead": (120, 160, 3)}, 0.02)
 
 
 def test_history_never_reaches_back_into_the_episode_before(eq):
@@ -121,15 +90,8 @@ class Clock:
 
 
 def executor(policy, clock, **kw):
-    return ChunkExecutor(
-        policy,
-        ActionMap(policy.action_spec(), _sim_eq()),
-        steps_per_call=kw.pop("spc", 5),
-        period_s=0.02,
-        clock_ns=clock,
-        threaded=kw.pop("threaded", False),
-        **kw,
-    )
+    return ChunkExecutor(policy, ActionMap(policy.action_spec(), _sim_eq()), steps_per_call=kw.pop("spc", 5),
+                         period_s=0.02, clock_ns=clock, threaded=kw.pop("threaded", False), **kw)
 
 
 def inp(policy):

@@ -1,5 +1,4 @@
 """`/health` says which build the deployed app runs (C13: the deployed app shows the same build), with no login."""
-
 import pytest
 from fastapi.testclient import TestClient
 
@@ -32,9 +31,8 @@ def test_a_build_the_deploy_states_wins(get, monkeypatch):
     assert get().json()["build"] == "abc1234"
 
 
-@pytest.mark.parametrize(
-    "value", ["", "   ", "main", "not a sha", "abc", "g" * 40, "a" * 41, "abc1234\nx", "postgres://user:secret@host/db"]
-)
+@pytest.mark.parametrize("value", ["", "   ", "main", "not a sha", "abc", "g" * 40, "a" * 41, "abc1234\nx",
+                                   "postgres://user:secret@host/db"])
 def test_anything_but_a_commit_id_is_unknown_never_shown(get, monkeypatch, value):
     monkeypatch.setenv("RPLAT_BUILD", value)
     assert get().json() == {"status": "ok", "build": "unknown"}

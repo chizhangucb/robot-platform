@@ -1,5 +1,4 @@
 """``rplat.station.blend``: a blend from a held pose to an incoming target, capped per tick, refused on bad input."""
-
 import math
 
 import numpy as np
@@ -15,19 +14,10 @@ def test_step_cap_is_the_smaller_of_step_and_speed_per_period_times_the_margin()
     assert np.allclose(c, [0.03, 0.005, 0.01])
 
 
-@pytest.mark.parametrize(
-    "args",
-    [
-        ([0.1], [3.0, 3.0], 0.02, 0.5),
-        ([0.1], [3.0], 0.0, 0.5),
-        ([0.1], [3.0], 0.02, 0.0),
-        ([0.1], [3.0], 0.02, 1.5),
-        ([0.1], [3.0], 0.02, True),
-        ([0.0], [3.0], 0.02, 0.5),
-        ([math.nan], [3.0], 0.02, 0.5),
-        ([0.1], [3.0], math.inf, 0.5),
-    ],
-)
+@pytest.mark.parametrize("args", [
+    ([0.1], [3.0, 3.0], 0.02, 0.5), ([0.1], [3.0], 0.0, 0.5), ([0.1], [3.0], 0.02, 0.0), ([0.1], [3.0], 0.02, 1.5),
+    ([0.1], [3.0], 0.02, True), ([0.0], [3.0], 0.02, 0.5), ([math.nan], [3.0], 0.02, 0.5), ([0.1], [3.0], math.inf, 0.5),
+])
 def test_step_cap_refuses_what_is_not_a_limit(args):
     with pytest.raises(ValueError):
         step_cap(*args)
@@ -45,16 +35,8 @@ def test_toward_keeps_the_target_inside_the_joint_limits():
     assert not held and np.allclose(t, [1.0, 0, 0])
 
 
-@pytest.mark.parametrize(
-    "prev,desired",
-    [
-        ([0, 0, 0], [0, math.nan, 0]),
-        ([0, 0], [0, 0, 0]),
-        ([0, 0, math.inf], [0, 0, 0]),
-        ([0, 0, 0], ["a", 0, 0]),
-        ([[0, 0, 0]], [0, 0, 0]),
-    ],
-)
+@pytest.mark.parametrize("prev,desired", [([0, 0, 0], [0, math.nan, 0]), ([0, 0], [0, 0, 0]), ([0, 0, math.inf], [0, 0, 0]),
+                                          ([0, 0, 0], ["a", 0, 0]), ([[0, 0, 0]], [0, 0, 0])])
 def test_toward_refuses_bad_vectors(prev, desired):
     with pytest.raises(ValueError):
         toward(prev, desired, CAP)
@@ -94,18 +76,8 @@ def test_a_blend_weight_is_linear_in_time():
     assert b.weight(1_000 + 10**9) == 1.0 and b.weight(0) == 0.0
 
 
-@pytest.mark.parametrize(
-    "kw",
-    [
-        {"blend_s": 0.0},
-        {"blend_s": math.nan},
-        {"blend_s": True},
-        {"t0_ns": 1.5},
-        {"cap": np.zeros(3)},
-        {"cap": np.full(2, 0.1)},
-        {"start": [0, math.nan, 0]},
-    ],
-)
+@pytest.mark.parametrize("kw", [{"blend_s": 0.0}, {"blend_s": math.nan}, {"blend_s": True}, {"t0_ns": 1.5},
+                                {"cap": np.zeros(3)}, {"cap": np.full(2, 0.1)}, {"start": [0, math.nan, 0]}])
 def test_a_blend_refuses_bad_settings(kw):
     args = {"start": [0, 0, 0], "t0_ns": 0, "blend_s": 0.5, "cap": CAP, **kw}
     with pytest.raises(ValueError):
@@ -127,13 +99,8 @@ def test_tick_cap_is_smaller_for_an_early_tick_and_never_above_the_cap():
     assert np.allclose(tick_cap(cap, [3.0, 3.0, 3.0], 0.005, 0.5), [0.0075, 0.0075, 0.0075])
     assert np.allclose(tick_cap(cap, [3.0, 3.0, 3.0], 0.5, 0.5), cap)  # a late tick moves no more than the cap
     assert np.allclose(tick_cap(cap, [3.0, 3.0, 3.0], 0.0, 0.5), 0.0)  # no time between ticks: no motion
-    for bad in (
-        (cap, [3.0] * 3, -0.01, 0.5),
-        (cap, [3.0] * 3, math.nan, 0.5),
-        (cap, [3.0] * 2, 0.02, 0.5),
-        (cap, [3.0] * 3, True, 0.5),
-        (cap, [3.0] * 3, 0.02, 0.0),
-    ):
+    for bad in ((cap, [3.0] * 3, -0.01, 0.5), (cap, [3.0] * 3, math.nan, 0.5), (cap, [3.0] * 2, 0.02, 0.5),
+                (cap, [3.0] * 3, True, 0.5), (cap, [3.0] * 3, 0.02, 0.0)):
         with pytest.raises(ValueError):
             tick_cap(*bad)
 

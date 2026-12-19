@@ -45,13 +45,7 @@ def test_no_results_yet(world):
 
 def test_under_powered_complete_run_is_labelled_exploratory(world):
     plan = world.plan(30, sequential=False)  # 30 pairs, a small effect: nowhere near enough for min_effect 0.1
-    r = compare(
-        plan,
-        world.trials(plan, lambda c, p: c == world.b and p % 3 == 0 or p % 2 == 0),
-        world.a,
-        world.b,
-        meta=world.meta,
-    )
+    r = compare(plan, world.trials(plan, lambda c, p: c == world.b and p % 3 == 0 or p % 2 == 0), world.a, world.b, meta=world.meta)
     assert r.comparison.exploratory
     assert any("needed to see" in x for x in r.exploratory_reasons)
     assert r.comparison.decision in {"no_difference", "candidate_better"}
@@ -59,13 +53,7 @@ def test_under_powered_complete_run_is_labelled_exploratory(world):
 
 def test_fixed_run_with_enough_pairs_is_not_exploratory(world):
     plan = world.plan(900, sequential=False)
-    r = compare(
-        plan,
-        world.trials(plan, lambda c, p: p % 2 == 0 or (c == world.b and p % 5 == 0)),
-        world.a,
-        world.b,
-        meta=world.meta,
-    )
+    r = compare(plan, world.trials(plan, lambda c, p: p % 2 == 0 or (c == world.b and p % 5 == 0)), world.a, world.b, meta=world.meta)
     assert not r.comparison.exploratory and r.comparison.decision == "candidate_better"
 
 
@@ -80,10 +68,9 @@ def test_a_result_that_breaks_its_spec_is_rejected(world):
     plan = world.plan(6)
     good = world.trials(plan, lambda c, p: True)
     other_plan = world.plan(6)
-
     def swap(i, **kw):
         t = good[i]
-        return [*good[:i], Trial.model_validate({**t.model_dump(), **kw}), *good[i + 1 :]]
+        return [*good[:i], Trial.model_validate({**t.model_dump(), **kw}), *good[i + 1:]]
 
     cases = {
         "belongs to plan": [Trial.model_validate({**good[0].model_dump(), "plan_id": other_plan.id}), *good[1:]],
@@ -127,18 +114,13 @@ def test_coverage_is_reported_by_group(world):
     assert r.by_coverage["in"]["pairs"] == 4 and r.by_coverage["out"]["pairs"] == 4
     assert r.by_coverage["in"]["diff"] == pytest.approx(0.5)
     assert "untagged" not in r.by_coverage
-    assert compare(
-        plan, world.trials(plan, lambda c, p: True), world.a, world.b, meta=world.meta
-    ).by_coverage.keys() == {"untagged"}
+    assert compare(plan, world.trials(plan, lambda c, p: True), world.a, world.b, meta=world.meta).by_coverage.keys() == {"untagged"}
 
 
 def test_swapping_sides_flips_the_difference(world):
     plan = world.plan(40)
     trials = world.trials(plan, lambda c, p: c == world.b or p % 2 == 0)
-    ab, ba = (
-        compare(plan, trials, world.a, world.b, meta=world.meta),
-        compare(plan, trials, world.b, world.a, meta=world.meta),
-    )
+    ab, ba = compare(plan, trials, world.a, world.b, meta=world.meta), compare(plan, trials, world.b, world.a, meta=world.meta)
     assert ab.pairs.diff == pytest.approx(-ba.pairs.diff)
     lo, hi = ab.comparison.ci_diff
     assert ba.comparison.ci_diff == pytest.approx((-hi, -lo))
@@ -147,30 +129,13 @@ def test_swapping_sides_flips_the_difference(world):
 
 def test_planner_config_against_checkpoint(world):
     plc = new_id("plc")
-    plan = P.build_plan(
-        workspace_id=world.ws,
-        task_id=world.task,
-        task_version=1,
-        station_id=world.station,
-        initial_conditions=world.ics(30),
-        checkpoint_ids=[world.a],
-        planner_config_ids=[plc],
-        judge_id=world.judge,
-    )
-    trials = [
-        Trial(
-            workspace_id=world.ws,
-            plan_id=plan.id,
-            index=s.index,
-            checkpoint_id=s.checkpoint_id,
-            planner_config_id=s.planner_config_id,
-            station_id=s.station_id,
-            initial_condition=s.initial_condition,
-            success=s.planner_config_id is not None or s.pair % 2 == 0,
-            judge_id=plan.judge_id,
-        )
-        for s in plan.trials
-    ]
+    plan = P.build_plan(workspace_id=world.ws, task_id=world.task, task_version=1, station_id=world.station,
+                        initial_conditions=world.ics(30), checkpoint_ids=[world.a], planner_config_ids=[plc],
+                        judge_id=world.judge)
+    trials = [Trial(workspace_id=world.ws, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
+                    planner_config_id=s.planner_config_id, station_id=s.station_id,
+                    initial_condition=s.initial_condition, success=s.planner_config_id is not None or s.pair % 2 == 0,
+                    judge_id=plan.judge_id) for s in plan.trials]
     r = compare(plan, trials, world.a, plc, meta=world.meta)
     assert r.comparison.candidate_id == plc and r.comparison.decision == "candidate_better"
 
@@ -266,13 +231,7 @@ def test_bad_settings_are_refused_before_counting(world):
 def test_no_difference_from_the_sequential_test_says_what_it_assumed(world):
     plan = world.plan(400)
     # the candidate and the baseline each win every other pair that differs: no lean either way
-    r = compare(
-        plan,
-        world.trials(plan, lambda c, p: p % 4 == 0 if c == world.a else p % 4 == 2),
-        world.a,
-        world.b,
-        meta=world.meta,
-    )
+    r = compare(plan, world.trials(plan, lambda c, p: p % 4 == 0 if c == world.a else p % 4 == 2), world.a, world.b, meta=world.meta)
     assert r.sequential.decision == "no_difference"
     assert "assuming 0.5 of pairs differ" in r.settings["no_difference_means"]
 
@@ -285,16 +244,9 @@ def test_settings_that_cross_the_sequential_lines_are_refused(world):
     with pytest.raises(ValueError, match="beta must be below"):
         compare(plan, trials, world.a, world.b, meta=world.meta, beta=0.99)
     with pytest.raises(ValueError, match="beta must be below"):
-        validate_comparison(
-            compare(plan, trials, world.a, world.b, meta=world.meta).comparison,
-            plan,
-            trials,
-            meta=world.meta,
-            beta=0.99,
-        )
+        validate_comparison(compare(plan, trials, world.a, world.b, meta=world.meta).comparison, plan, trials, meta=world.meta, beta=0.99)
     assert compare(plan, trials, world.a, world.b, meta=world.meta, beta=0.97).comparison.decision == "candidate_worse"
     from rplat.eval import sequential
-
     with pytest.raises(ValueError, match="beta must be below"):
         sequential.SprtDesign(alpha=0.05, beta=0.99, q1=0.6)
     with pytest.raises(ValueError, match="beta must be below"):

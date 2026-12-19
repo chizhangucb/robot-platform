@@ -2,7 +2,6 @@
 ``stop_latch`` event is in the file before the episode ends, nothing goes out after the latch, and the file is whole.
 Run as a server runs it (off the main thread, the main thread idle in one C call) and as the CLI runs it (on the main
 thread, under ``stop_signals.as_interrupt``)."""
-
 from __future__ import annotations
 
 import os
@@ -44,9 +43,8 @@ def _stop_records(platform, session_id):
     from rplat.station.loop import recording_problem
 
     path = platform.home / "sessions" / f"{session_id}.mcap"
-    evs = sorted(
-        (e for e in SessionReader(path).events() if e["topic"] == "/session/events"), key=lambda e: e["sequence"]
-    )
+    evs = sorted((e for e in SessionReader(path).events() if e["topic"] == "/session/events"),
+                 key=lambda e: e["sequence"])
     return [e["type"] for e in evs], recording_problem(path)
 
 
@@ -60,9 +58,8 @@ def test_a_stop_off_the_main_thread_latches_and_seals(platform, wiring, approved
 
     def work():
         try:
-            result["out"] = M.run_motion(
-                platform, wiring, approved, workspace_id=WS, allow_fakes=True, episode_s=EPISODE_S
-            )
+            result["out"] = M.run_motion(platform, wiring, approved, workspace_id=WS, allow_fakes=True,
+                                         episode_s=EPISODE_S)
         except BaseException as e:  # noqa: BLE001
             result["error"] = e
         finally:

@@ -1,5 +1,4 @@
 """Perf: `station check` on three cameras fails above 5 seconds."""
-
 import time
 
 import pytest
@@ -11,10 +10,8 @@ from rplat.safety import reset_stations
 LIMIT_S = 5.0
 
 
-@pytest.mark.parametrize(
-    "renderer,size",
-    [("flat", "[120, 160]"), ("flat", "[480, 640]"), ("mujoco", "[120, 160]"), ("mujoco", "[480, 640]")],
-)
+@pytest.mark.parametrize("renderer,size", [("flat", "[120, 160]"), ("flat", "[480, 640]"), ("mujoco", "[120, 160]"),
+                                           ("mujoco", "[480, 640]")])
 def test_station_check_on_three_cameras_is_under_five_seconds(tmp_path, monkeypatch, renderer, size):
     from rplat import slots
 

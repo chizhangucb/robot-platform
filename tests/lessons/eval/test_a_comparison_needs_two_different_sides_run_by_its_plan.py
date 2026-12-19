@@ -1,5 +1,4 @@
 """Lesson: a comparison of a contender with itself, or with one the plan never ran, proves nothing (F11 review)."""
-
 import pytest
 
 from rplat.eval.compare import ResultError, compare, validate_comparison

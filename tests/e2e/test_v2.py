@@ -20,7 +20,6 @@ coin toss. Everything around it (start, promote, check, rollback, records) is th
 
 The whole v2 build is sim-proven by one command, ``uv run pytest`` (docs/status.md).
 """
-
 from __future__ import annotations
 
 import importlib.util
@@ -130,23 +129,14 @@ def test_ten_stations_across_two_sites_from_one_template_and_a_seeded_bad_statio
     # names it and what differs, and only it
     st = station(p, "t-04")
     snap = p.meta.get(StationSnapshot, st.current_snapshot_id)
-    off = p.meta.put(
-        StationSnapshot(
-            workspace_id=WS,
-            station_id=st.id,
-            version=snap.version + 1,
-            devices=snap.devices,
-            calibrations=snap.calibrations,
-            safety_profile=dict(snap.safety_profile),
-            control_hz=snap.control_hz / 2,
-        )
-    )
+    off = p.meta.put(StationSnapshot(workspace_id=WS, station_id=st.id, version=snap.version + 1,
+                                     devices=snap.devices, calibrations=snap.calibrations,
+                                     safety_profile=dict(snap.safety_profile), control_hz=snap.control_hz / 2))
     p.meta.update(Station, st.id, current_snapshot_id=off.id)
     rows = {r["station"]: r for r in rplat("fleet", "show", "-t", "t", "--json", code=1).json()["stations"]}
     assert not rows["t-04"]["matches"] and rows["t-04"]["snapshot_id"] == off.id
-    assert rows["t-04"]["differences"] == [
-        f"control rate {snap.control_hz / 2:g} Hz, the template's is {snap.control_hz:g} Hz"
-    ]
+    assert rows["t-04"]["differences"] == [f"control rate {snap.control_hz / 2:g} Hz, the template's is "
+                                           f"{snap.control_hz:g} Hz"]
     assert all(r["matches"] and r["differences"] == [] for n, r in rows.items() if n != "t-04")
 
 
@@ -168,12 +158,9 @@ def _build(home: Path) -> dict:
     p = t.platform
     cks = {"good": t.outcome.checkpoint.id}
     for name, over in (("good2", {"seed": 1}), ("worse", {"steps": 5})):
-        cks[name] = train_checkpoint(
-            p,
-            revision_id=t.revised.revision.id,
-            recipe=TrainRecipe.from_dict(recipe_dict(name=name, **over)),
-            member_id=t.member,
-        ).checkpoint.id
+        cks[name] = train_checkpoint(p, revision_id=t.revised.revision.id,
+                                     recipe=TrainRecipe.from_dict(recipe_dict(name=name, **over)),
+                                     member_id=t.member).checkpoint.id
     for ck in cks.values():
         _measure(p, ck)
     with pytest.MonkeyPatch.context() as mp:
@@ -184,22 +171,11 @@ def _build(home: Path) -> dict:
         owner = ensure_local_owner(p.meta)
     tpl = find_template(p.meta, WS, "t")
     for row in made["stations"]:
-        promote(
-            p,
-            cks["good"],
-            station=row["station"],
-            member_id=owner,
-            workspace_id=WS,
-            wiring=wiring_for(tpl, row["station"]),
-            allow_fakes=True,
-        )
+        promote(p, cks["good"], station=row["station"], member_id=owner, workspace_id=WS,
+                wiring=wiring_for(tpl, row["station"]), allow_fakes=True)
     reset_stations()
-    return {
-        "checkpoints": cks,
-        "sessions": [r.session_id for r in t.sessions],
-        "owner": owner,
-        "stations": [r["station"] for r in made["stations"]],
-    }
+    return {"checkpoints": cks, "sessions": [r.session_id for r in t.sessions], "owner": owner,
+            "stations": [r["station"] for r in made["stations"]]}
 
 
 @pytest.fixture(scope="module")
@@ -231,18 +207,16 @@ def test_a_good_checkpoint_reaches_all_ten_then_a_seeded_regression_at_the_canar
 
     p, f = stage
     cks, names = f["checkpoints"], f["stations"]
-    (p.home / "improve.yaml").write_text(
-        "regression: {metric: success_rate, max_drop: 0.1, pairs: 1, episode_s: 1.0}\n"
-    )
+    (p.home / "improve.yaml").write_text("regression: {metric: success_rate, max_drop: 0.1, pairs: 1, "
+                                         "episode_s: 1.0}\n")
 
     def runs():
         return {n: history(p.meta, WS, station(p, n).id).runnable(n)[0] for n in names}
 
     def ran(ck):
         ids = {station(p, n).id: n for n in names}
-        return sorted(
-            {ids[e.station_id] for e in p.meta.find(Episode) if e.checkpoint_id == ck and e.station_id in ids}
-        )
+        return sorted({ids[e.station_id] for e in p.meta.find(Episode) if e.checkpoint_id == ck
+                       and e.station_id in ids})
 
     assert set(runs().values()) == {cks["good"]}
 
@@ -262,9 +236,8 @@ def test_a_good_checkpoint_reaches_all_ten_then_a_seeded_regression_at_the_canar
     canary = station(p, names[0])
     before = {n: [x.id for x in history(p.meta, WS, station(p, n).id).rows] for n in names}
     calls: list[str] = []
-    monkeypatch.setattr(
-        pm, "run_plan", lambda platform, plan, **kw: seeded(regress={canary.id}, calls=calls)(platform, plan)
-    )
+    monkeypatch.setattr(pm, "run_plan", lambda platform, plan, **kw: seeded(regress={canary.id}, calls=calls)(
+        platform, plan))
     bad = rplat("rollout", "start", cks["worse"], "-t", "t", "--json", code=3).json()
     assert bad["status"] == "rolled_back" and bad["not_restored"] == [], bad
     first = bad["stages"][0][0]
@@ -299,16 +272,14 @@ def test_a_regression_past_the_canary_rolls_back_every_station_the_rollout_switc
 
     p, f = stage
     cks, names = f["checkpoints"], f["stations"]
-    (p.home / "improve.yaml").write_text(
-        "regression: {metric: success_rate, max_drop: 0.1, pairs: 1, episode_s: 1.0}\n"
-    )
+    (p.home / "improve.yaml").write_text("regression: {metric: success_rate, max_drop: 0.1, pairs: 1, "
+                                         "episode_s: 1.0}\n")
     ids = {n: station(p, n).id for n in names}
     before = {n: [x.id for x in history(p.meta, WS, ids[n]).rows] for n in names}
     assert {history(p.meta, WS, ids[n]).runnable(n)[0] for n in names} == {cks["good"]}
     calls: list[str] = []
-    monkeypatch.setattr(
-        pm, "run_plan", lambda platform, plan, **kw: seeded(regress={ids[names[1]]}, calls=calls)(platform, plan)
-    )
+    monkeypatch.setattr(pm, "run_plan", lambda platform, plan, **kw: seeded(regress={ids[names[1]]}, calls=calls)(
+        platform, plan))
 
     bad = rplat("rollout", "start", cks["worse"], "-t", "t", "--json", code=3).json()
     assert bad["status"] == "rolled_back" and bad["not_restored"] == [], bad
@@ -322,9 +293,8 @@ def test_a_regression_past_the_canary_rolls_back_every_station_the_rollout_switc
 
     # every station runs what it ran before; the nine past stage 2 never changed
     assert {n: history(p.meta, WS, ids[n]).runnable(n)[0] for n in names} == {n: cks["good"] for n in names}
-    switched = {names[0], names[1]} | {
-        s["station"] for s in bad["stages"][1] if s["state"] not in ("planned", "waiting")
-    }
+    switched = {names[0], names[1]} | {s["station"] for s in bad["stages"][1] if s["state"] not in ("planned",
+                                                                                                     "waiting")}
     assert all([x.id for x in history(p.meta, WS, ids[n]).rows] == before[n] for n in names if n not in switched)
 
     # the canary's way back is the rollout's own restore (a restore_to tied to this rollout), not a check's
@@ -334,7 +304,8 @@ def test_a_regression_past_the_canary_rolls_back_every_station_the_rollout_switc
     assert [i.data["context"]["rollout_id"] for i in intents] == [bad["rollout_id"]]
     # the regressed station's way back is its own check's restore, named by the rollout as already done
     h2 = history(p.meta, WS, ids[names[1]])
-    assert [(x.action, x.checkpoint_id) for x in h2.rows[-2:]] == [("promote", cks["worse"]), ("rollback", cks["good"])]
+    assert [(x.action, x.checkpoint_id) for x in h2.rows[-2:]] == [("promote", cks["worse"]),
+                                                                   ("rollback", cks["good"])]
     assert restore_intents(p.meta, WS, h2.rows[-1]) == []
     assert p.meta.get(Rollout, bad["rollout_id"]).status == "rolled_back"
 
@@ -348,22 +319,8 @@ def test_the_fake_plc_starts_each_cycle_and_the_station_raises_done(stage):
 
     p, f = stage
     ck = f["checkpoints"]["good"]
-    r = rplat(
-        "line",
-        "run",
-        "--station",
-        "sim6",
-        "--line",
-        "fake",
-        "--cycles",
-        "2",
-        "--simulate-line",
-        "--episode-s",
-        "0.4",
-        "--checkpoint",
-        ck,
-        "--json",
-    ).json()
+    r = rplat("line", "run", "--station", "sim6", "--line", "fake", "--cycles", "2", "--simulate-line",
+              "--episode-s", "0.4", "--checkpoint", ck, "--json").json()
     assert r["cycles"] == 2 and not r["ended"] and not r["line_error"], r
     log = r["log"]
     for n in (1, 2):
@@ -394,12 +351,8 @@ def test_the_recorded_sessions_export_as_lerobot_and_load_frame_for_frame(stage,
 
     p, f = stage
     sessions = f["sessions"]
-    recipe = {
-        "name": "v2-export",
-        "task": ensure_task(p.meta, WS).id,
-        "sessions": sessions,
-        "steps": [{"step": "integrity"}, {"step": "curate"}, {"step": "stats"}],
-    }
+    recipe = {"name": "v2-export", "task": ensure_task(p.meta, WS).id, "sessions": sessions,
+              "steps": [{"step": "integrity"}, {"step": "curate"}, {"step": "stats"}]}
     (tmp_path / "recipe.yaml").write_text(yaml.safe_dump(recipe))
 
     def revise():
@@ -455,7 +408,6 @@ def _edit_info(**kv):
         info = json.loads(f.read_text())
         info.update(kv)
         f.write_text(json.dumps(info))
-
     return edit
 
 
@@ -466,7 +418,6 @@ def _drop_column(col):
         for f in (root / "data").glob("*/*.parquet"):
             t = pq.read_table(f)
             pq.write_table(t.drop_columns([col]), f)
-
     return edit
 
 
@@ -512,18 +463,12 @@ def test_every_feature_row_names_collected_tests_or_says_not_proven():
         assert found or cells[2].startswith("not proven"), row
         ids += found
         tagged |= set(re.findall(r"`(tests/[^`]+::[^`]+)` \(nightly\)", cells[2]))
-        assert cells[2].count("(nightly)") == len(re.findall(r"` \(nightly\)", cells[2])), (
+        assert cells[2].count("(nightly)") == len(re.findall(r"` \(nightly\)", cells[2])), \
             f"{pr}: (nightly) must follow the test it tags: {row}"
-        )
 
     def collect(*args):
-        r = subprocess.run(
-            [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *args, *ids],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            timeout=600,
-        )
+        r = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *args,
+                            *ids], cwd=root, capture_output=True, text=True, timeout=600)
         assert r.returncode in (0, 5), r.stdout[-3000:] + r.stderr[-3000:]  # 5: -m slow selected none
         got = {line.strip() for line in r.stdout.splitlines() if "::" in line}
         return {t for t in ids if t in got or any(g.startswith(t + "[") for g in got)}
@@ -531,6 +476,5 @@ def test_every_feature_row_names_collected_tests_or_says_not_proven():
     missing = set(ids) - collect()
     assert not missing, sorted(missing)
     slow = collect("-m", "slow")
-    assert tagged == slow, (
-        f"tagged (nightly) but not slow: {sorted(tagged - slow)}; slow but not tagged: {sorted(slow - tagged)}"
-    )
+    assert tagged == slow, f"tagged (nightly) but not slow: {sorted(tagged - slow)}; " \
+                           f"slow but not tagged: {sorted(slow - tagged)}"

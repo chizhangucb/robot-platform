@@ -1,5 +1,4 @@
 """Pipeline step conformance: pure, complete, never passes an invalid episode, derivations traced."""
-
 import pytest
 from harness import lacks, needs, slot_targets
 
@@ -13,13 +12,10 @@ WS = new_id("ws")
 
 def inputs():
     ses, sta = new_id("ses"), new_id("sta")
-    eps = [
-        Episode(workspace_id=WS, session_id=ses, station_id=sta, index=i, num_frames=n, source="sim")
-        for i, n in enumerate((10, 50, 1, 30))
-    ]
-    eps.append(
-        Episode(workspace_id=WS, session_id=ses, station_id=sta, index=4, num_frames=40, validity_flags=("invalid",))
-    )
+    eps = [Episode(workspace_id=WS, session_id=ses, station_id=sta, index=i, num_frames=n, source="sim")
+           for i, n in enumerate((10, 50, 1, 30))]
+    eps.append(Episode(workspace_id=WS, session_id=ses, station_id=sta, index=4, num_frames=40,
+                       validity_flags=("invalid",)))
     return eps
 
 

@@ -1,5 +1,4 @@
 """Helpers shared by the sim6 camera, sensor and live tests."""
-
 from __future__ import annotations
 
 import numpy as np

@@ -1,5 +1,4 @@
 """Skills (scripted, policy_skill), plan checks and the plan driver that stands where a policy would."""
-
 from __future__ import annotations
 
 import math
@@ -30,15 +29,8 @@ def drive(sk, skill, args, q, limit=500):
 
 
 def scripted(**kw):
-    base = dict(
-        joints=J,
-        home=[0, 0],
-        speed=1.0,
-        horizon=4,
-        dt=0.05,
-        tol=1e-3,
-        paths={"there": {"waypoints": [[0.5, 0.0], [0.5, 0.5]], "description": "out and up"}},
-    )
+    base = dict(joints=J, home=[0, 0], speed=1.0, horizon=4, dt=0.05, tol=1e-3,
+                paths={"there": {"waypoints": [[0.5, 0.0], [0.5, 0.5]], "description": "out and up"}})
     return slots.create("skills", "scripted", **{**base, **kw})
 
 
@@ -62,52 +54,27 @@ def test_scripted_skill_out_of_steps_is_done_and_not_ok():
         sk.step(obs([0, 0]))
 
 
-@pytest.mark.parametrize(
-    "skill, args, err",
-    [
-        ("move_to", {}, ValueError),
-        ("move_to", {"target": [1.0]}, ValueError),
-        ("move_to", {"target": [math.nan, 0]}, ValueError),
-        ("home", {"x": 1}, ValueError),
-        ("fly", {}, KeyError),
-    ],
-)
+@pytest.mark.parametrize("skill, args, err", [
+    ("move_to", {}, ValueError), ("move_to", {"target": [1.0]}, ValueError),
+    ("move_to", {"target": [math.nan, 0]}, ValueError), ("home", {"x": 1}, ValueError), ("fly", {}, KeyError),
+])
 def test_scripted_refuses_bad_starts(skill, args, err):
     with pytest.raises(err):
         scripted().start(skill, args)
 
 
-@pytest.mark.parametrize(
-    "bad",
-    [
-        {"paths": {"home": {"waypoints": [[0, 0]]}}},
-        {"paths": {"p": {"waypoints": []}}},
-        {"paths": {"p": {"waypoints": [[0, 0]], "colour": 1}}},
-        {"speed": 0},
-        {"home": [0]},
-        {"horizon": 0},
-        {"joints": ("a", "a")},
-    ],
-)
+@pytest.mark.parametrize("bad", [{"paths": {"home": {"waypoints": [[0, 0]]}}}, {"paths": {"p": {"waypoints": []}}},
+                                 {"paths": {"p": {"waypoints": [[0, 0]], "colour": 1}}}, {"speed": 0},
+                                 {"home": [0]}, {"horizon": 0}, {"joints": ("a", "a")}])
 def test_scripted_refuses_bad_settings(bad):
     with pytest.raises(ValueError):
         scripted(**bad)
 
 
 def test_policy_skill_runs_a_policy_until_the_arm_settles():
-    sk = slots.create(
-        "skills",
-        "policy_skill",
-        skill="reach",
-        policy_config={
-            "arm": "follower",
-            "joints": J,
-            "waypoints": [[0.3, 0.3]],
-            "speed": 1.0,
-            "horizon": 4,
-            "dt": 0.05,
-        },
-    )
+    sk = slots.create("skills", "policy_skill", skill="reach",
+                      policy_config={"arm": "follower", "joints": J, "waypoints": [[0.3, 0.3]], "speed": 1.0,
+                                     "horizon": 4, "dt": 0.05})
     assert [s.name for s in sk.skills()] == ["reach"] and "policy_backed" in sk.CAPABILITIES
     st, q, _ = drive(sk, "reach", {}, [0, 0])
     assert st.ok is True and np.allclose(q, [0.3, 0.3], atol=1e-2)
@@ -118,19 +85,9 @@ def test_policy_skill_runs_a_policy_until_the_arm_settles():
 
 
 def test_policy_skill_out_of_budget_is_not_ok():
-    sk = slots.create(
-        "skills",
-        "policy_skill",
-        max_steps=3,
-        policy_config={
-            "arm": "follower",
-            "joints": J,
-            "waypoints": [[3.0, 3.0]],
-            "speed": 0.1,
-            "horizon": 4,
-            "dt": 0.05,
-        },
-    )
+    sk = slots.create("skills", "policy_skill", max_steps=3,
+                      policy_config={"arm": "follower", "joints": J, "waypoints": [[3.0, 3.0]], "speed": 0.1,
+                                     "horizon": 4, "dt": 0.05})
     st, _, _ = drive(sk, "policy", {}, [0, 0])
     assert st.done and st.ok is False
 
@@ -142,19 +99,12 @@ def make():
     return scripted()
 
 
-@pytest.mark.parametrize(
-    "plan, why",
-    [
-        ([], "no steps"),
-        ("sweep", "list"),
-        ([{"skill": "fly"}], "no skill 'fly'"),
-        ([{"skill": "move_to", "args": {}}], "takes"),
-        ([{"skill": "home", "args": {"x": 1}}], "takes"),
-        ([{"skill": "move_to", "args": {"target": [1.0]}}], "refuses"),
-        ([{"skill": "home", "more": 1}], "unknown keys"),
-        ([{"skill": "home", "args": [1]}], "object"),
-    ],
-)
+@pytest.mark.parametrize("plan, why", [
+    ([], "no steps"), ("sweep", "list"), ([{"skill": "fly"}], "no skill 'fly'"),
+    ([{"skill": "move_to", "args": {}}], "takes"), ([{"skill": "home", "args": {"x": 1}}], "takes"),
+    ([{"skill": "move_to", "args": {"target": [1.0]}}], "refuses"), ([{"skill": "home", "more": 1}], "unknown keys"),
+    ([{"skill": "home", "args": [1]}], "object"),
+])
 def test_check_plan_refuses_the_whole_plan(plan, why):
     from rplat.agent.cell import PlanRefused, check_plan
 
@@ -242,9 +192,8 @@ def test_sim6_skills_split_its_scripted_path():
     from rplat.agent.cell import skills_config
 
     cfg = skills_config(Sim6Arm, "follower", 30.0)
-    assert cfg["paths"]["sweep"]["waypoints"] + cfg["paths"]["retract"]["waypoints"] == [
-        list(w) for w in SCRIPTED_WAYPOINTS
-    ]
+    assert cfg["paths"]["sweep"]["waypoints"] + cfg["paths"]["retract"]["waypoints"] == \
+        [list(w) for w in SCRIPTED_WAYPOINTS]
     assert tuple(cfg["paths"]["retract"]["waypoints"][-1]) == tuple(HOME)
 
 
@@ -278,17 +227,8 @@ def test_driver_holds_at_the_last_applied_command_not_its_last_proposed_row():
     (the last one applied), never at the tenth it proposed: holding there moved the arm on after the failure."""
     from rplat.agent.cell import PlanDriver
 
-    sk = slots.create(
-        "skills",
-        "scripted",
-        joints=("a",),
-        home=[0],
-        horizon=10,
-        dt=0.05,
-        speed=1,
-        max_steps=1,
-        paths={"reach": {"waypoints": [[1.0]]}},
-    )
+    sk = slots.create("skills", "scripted", joints=("a",), home=[0], horizon=10, dt=0.05, speed=1, max_steps=1,
+                      paths={"reach": {"waypoints": [[1.0]]}})
     applied: dict[str, float] = {}
     d = PlanDriver(sk, [{"skill": "reach", "args": {}}], horizon=10, dt=0.05, applied=lambda: dict(applied) or None)
     first = d.infer(obs([0.0]))
@@ -321,26 +261,21 @@ def test_driver_holds_at_the_last_applied_command_when_a_skill_raises():
                 raise RuntimeError("skill fault")
             return self.inner.step(inp)
 
-    d = PlanDriver(
-        Raises(),
-        [{"skill": "there", "args": {}}],
-        horizon=6,
-        dt=0.05,
-        applied=lambda: {"follower/a": 0.11, "follower/b": 0.02},
-    )
+    d = PlanDriver(Raises(), [{"skill": "there", "args": {}}], horizon=6, dt=0.05,
+                   applied=lambda: {"follower/a": 0.11, "follower/b": 0.02})
     d.infer(obs([0, 0]))
     held = d.infer(obs([0.3, 0.3]))  # the reading is not the hold target either: the applied command is
     assert d.results[0].state == "failed"
     assert all(held.row(i) == (0.11, 0.02) for i in range(held.horizon))
 
 
-@pytest.mark.parametrize(
-    "applied, why", [({"follower/a": 0.1}, "names no"), ({"follower/a": 0.1, "follower/b": math.nan}, "finite")]
-)
+@pytest.mark.parametrize("applied, why", [({"follower/a": 0.1}, "names no"),
+                                          ({"follower/a": 0.1, "follower/b": math.nan}, "finite")])
 def test_driver_refuses_to_hold_at_an_applied_command_it_cannot_read(applied, why):
     from rplat.agent.cell import PlanDriver
 
-    d = PlanDriver(scripted(max_steps=1), [{"skill": "there", "args": {}}], horizon=6, dt=0.05, applied=lambda: applied)
+    d = PlanDriver(scripted(max_steps=1), [{"skill": "there", "args": {}}], horizon=6, dt=0.05,
+                   applied=lambda: applied)
     d.infer(obs([0, 0]))
     with pytest.raises(RuntimeError, match=why):  # the loop holds through System 0 (PolicyError), never guesses
         d.infer(obs([0, 0]))

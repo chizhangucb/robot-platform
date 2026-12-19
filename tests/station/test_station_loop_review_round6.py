@@ -1,7 +1,6 @@
 """PR 26 review round 6 (Codex): once the recording has failed nothing else reaches the file, from any thread; a
 marker counts as written only when it was; a failure in finalisation ends the episode through the hold path; a
 failed or unsealed recording is never indexed; close and reset wait one deadline."""
-
 import dataclasses
 import sys
 import threading
@@ -42,12 +41,9 @@ class Futures(Counting):
 
     def infer(self, x):
         ch = super().infer(x)
-        return ch.model_copy(
-            update={
-                "predicted_states": PredictedStates(names=ch.names, horizon=ch.horizon, dt=ch.dt, data=ch.data),
-                "predicted_frames": (PredictedFrame(role="review_cam", offset=0, format="jpeg", data=b"image"),),
-            }
-        )
+        return ch.model_copy(update={
+            "predicted_states": PredictedStates(names=ch.names, horizon=ch.horizon, dt=ch.dt, data=ch.data),
+            "predicted_frames": (PredictedFrame(role="review_cam", offset=0, format="jpeg", data=b"image"),)})
 
 
 def pending(r):
@@ -110,15 +106,12 @@ def test_reply_parts_form_an_ordered_prefix_without_retries(tmp_path, part, acce
     r.writer.close()
     expected = [(c.call_id, name) for c in calls for name in parts]
     fault = expected.index((calls[1].call_id, part))
-    assert trace == expected[: fault + 1] and len(trace) == len(set(trace))
+    assert trace == expected[:fault + 1] and len(trace) == len(set(trace))
     assert closed.record_failure["part"] == part
-    topic = {
-        "/policy/chunk": "chunk",
-        "/policy/predicted_states": "predicted_states",
-        "/policy/predicted/review_cam/image": "predicted_frame",
-    }
+    topic = {"/policy/chunk": "chunk", "/policy/predicted_states": "predicted_states",
+             "/policy/predicted/review_cam/image": "predicted_frame"}
     actual = [(m.data["policy_call_id"], topic[m.topic]) for m in r.read().messages() if m.topic in topic]
-    assert actual == expected[: fault + int(accepted)]
+    assert actual == expected[:fault + int(accepted)]
     assert len(events(r, "record_failed")) == 1
 
 
@@ -166,7 +159,7 @@ def test_a_system0_event_in_progress_finishes_before_the_failure_and_nothing_fol
         # write order (sequence): the latch stamps its own clock, so log times are not comparable in this rig
         kinds = [e["type"] for e in sorted(events(r), key=lambda e: e["sequence"])]
         assert kinds.index("stop_latch") < kinds.index("record_failed")
-        assert kinds[kinds.index("record_failed") + 1 :] == []
+        assert kinds[kinds.index("record_failed") + 1:] == []
     finally:
         release.set()
         latch.join(1)
@@ -374,9 +367,8 @@ def _traced(r):
     return trace
 
 
-@pytest.mark.parametrize(
-    "part", ["chunk", "joint_states", "action_commanded", "action_applied", "control_step", "begin_episode"]
-)
+@pytest.mark.parametrize("part", ["chunk", "joint_states", "action_commanded", "action_applied", "control_step",
+                                  "begin_episode"])
 def test_a_tick_recording_failure_takes_the_safety_path(tmp_path, part):
     r = rig(tmp_path, Counting(), episode_s=0.1)
     original = getattr(r.writer, part)
@@ -408,24 +400,15 @@ def test_a_tick_recording_failure_takes_the_safety_path(tmp_path, part):
 def test_a_finalisation_recording_failure_takes_the_safety_path_and_never_finishes(tmp_path, part):
     r = rig(tmp_path, Counting(), episode_s=0.1)
     trace = _traced(r)
-    method = {
-        "motion_stopped": "event",
-        "end_episode": "end_episode",
-        "post_end_joint_states": "joint_states",
-        "control_loop": "event",
-    }[part]
+    method = {"motion_stopped": "event", "end_episode": "end_episode", "post_end_joint_states": "joint_states",
+              "control_loop": "event"}[part]
     original = getattr(r.writer, method)
     fired = []
 
     def broken(*a, **kw):
-        should_fail = (
-            part == "end_episode"
-            or part == "post_end_joint_states"
-            and not r.s0.armed
-            and r.writer._pending is not None
-            or part in ("motion_stopped", "control_loop")
-            and a[0] == part
-        )
+        should_fail = (part == "end_episode"
+                       or part == "post_end_joint_states" and not r.s0.armed and r.writer._pending is not None
+                       or part in ("motion_stopped", "control_loop") and a[0] == part)
         if should_fail and not fired:
             fired.append(True)
             trace.append("failed")
@@ -473,17 +456,9 @@ def test_the_runner_never_indexes_a_failed_recording(tmp_path, monkeypatch, part
     monkeypatch.setattr(SessionWriter, part, broken)
     indexed = _watch_ingest(monkeypatch)
     p = Platform.ephemeral(tmp_path / "home")
-    out = run_sim_session(
-        p,
-        SimWiring(control_hz=50),
-        episodes=1,
-        episode_s=0.1,
-        workspace_id=snap.LOCAL_WORKSPACE_ID,
-        sim_time=True,
-        threaded=False,
-        allow_fakes=True,
-        policy_name="scripted",
-    )
+    out = run_sim_session(p, SimWiring(control_hz=50), episodes=1, episode_s=0.1,
+                          workspace_id=snap.LOCAL_WORKSPACE_ID, sim_time=True, threaded=False, allow_fakes=True,
+                          policy_name="scripted")
     assert writes and out.stopped and indexed == []
     with pytest.raises(KeyError):
         p.meta.get(Session, out.session_id)
@@ -507,17 +482,9 @@ def test_the_runner_never_indexes_when_sealing_fails(tmp_path, monkeypatch):
     indexed = _watch_ingest(monkeypatch)
     p = Platform.ephemeral(tmp_path / "home")
     try:
-        out = run_sim_session(
-            p,
-            SimWiring(control_hz=50),
-            episodes=1,
-            episode_s=0.1,
-            workspace_id=snap.LOCAL_WORKSPACE_ID,
-            sim_time=True,
-            threaded=False,
-            allow_fakes=True,
-            policy_name="scripted",
-        )
+        out = run_sim_session(p, SimWiring(control_hz=50), episodes=1, episode_s=0.1,
+                              workspace_id=snap.LOCAL_WORKSPACE_ID, sim_time=True, threaded=False, allow_fakes=True,
+                          policy_name="scripted")
         assert "sealing the file failed" in out.stopped and indexed == []
         assert not SessionReader(out.path).sealed
         with pytest.raises(KeyError):

@@ -2,7 +2,6 @@
 refusal record (C09, ADR 0021): never from what the trial says, and never as a success.
 
 The ones that count a refusal fail on 0b2882d (every trial with no episode and no judge was refused there)."""
-
 from __future__ import annotations
 
 import pytest
@@ -30,34 +29,16 @@ def meta():
 
 def planner_plan(meta, pairs=3):
     a, b = new_id("plc"), new_id("plc")
-    plan = meta.put(
-        build_plan(
-            workspace_id=WS,
-            task_id=new_id("task"),
-            task_version=1,
-            station_id=new_id("sta"),
-            initial_conditions=[InitialCondition(seed=i) for i in range(pairs)],
-            planner_config_ids=[a, b],
-            sequential=False,
-        )
-    )
+    plan = meta.put(build_plan(workspace_id=WS, task_id=new_id("task"), task_version=1, station_id=new_id("sta"),
+                               initial_conditions=[InitialCondition(seed=i) for i in range(pairs)],
+                               planner_config_ids=[a, b], sequential=False))
     return plan, a, b
 
 
 def trial(plan, spec, success, **kw):
-    return Trial(
-        **{
-            "id": planner_trial_id(plan.id, spec.index),
-            "workspace_id": WS,
-            "plan_id": plan.id,
-            "index": spec.index,
-            "planner_config_id": spec.planner_config_id,
-            "station_id": spec.station_id,
-            "initial_condition": spec.initial_condition,
-            "success": success,
-            **kw,
-        }
-    )
+    return Trial(**{"id": planner_trial_id(plan.id, spec.index), "workspace_id": WS, "plan_id": plan.id,
+                    "index": spec.index, "planner_config_id": spec.planner_config_id, "station_id": spec.station_id,
+                    "initial_condition": spec.initial_condition, "success": success, **kw})
 
 
 def all_refused(meta, plan):
@@ -131,18 +112,15 @@ def test_a_refusal_record_counts_only_for_its_own_trial_and_planner(meta):
         compare(plan, [other, *trials[1:]], a, b, meta=meta, index=None)
 
 
-@pytest.mark.parametrize(
-    "change,why",
-    [
-        ({}, None),  # the record as written counts
-        ({"type": "planner_trial"}, "no planner refusal is recorded"),
-        ({"data_outcome": "success"}, "is not of this trial"),
-        ({"data_index": True}, "is not of this trial"),
-        ({"data_trial_id": "tr_000000000000000a"}, "is not of this trial"),
-        ({"data_planner_config_id": "plc_000000000000000a"}, "is not of this trial"),
-        ({"workspace_id": "ws_000000000000000b"}, "is not of this trial"),
-    ],
-)
+@pytest.mark.parametrize("change,why", [
+    ({}, None),  # the record as written counts
+    ({"type": "planner_trial"}, "no planner refusal is recorded"),
+    ({"data_outcome": "success"}, "is not of this trial"),
+    ({"data_index": True}, "is not of this trial"),
+    ({"data_trial_id": "tr_000000000000000a"}, "is not of this trial"),
+    ({"data_planner_config_id": "plc_000000000000000a"}, "is not of this trial"),
+    ({"workspace_id": "ws_000000000000000b"}, "is not of this trial"),
+])
 def test_a_forged_or_altered_refusal_record_does_not_count(meta, change, why):
     plan, a, b = planner_plan(meta, pairs=1)
     spec = sorted(plan.trials, key=lambda s: s.index)[0]
@@ -173,30 +151,12 @@ def test_a_refusal_is_recorded_once_for_a_planner_trial_with_a_reason(meta):
 
 def test_a_checkpoint_trial_has_no_refusal_record(meta):
     a, b = new_id("ck"), new_id("ck")
-    plan = meta.put(
-        build_plan(
-            workspace_id=WS,
-            task_id=new_id("task"),
-            task_version=1,
-            station_id=new_id("sta"),
-            initial_conditions=[InitialCondition(seed=0)],
-            checkpoint_ids=[a, b],
-        )
-    )
+    plan = meta.put(build_plan(workspace_id=WS, task_id=new_id("task"), task_version=1, station_id=new_id("sta"),
+                               initial_conditions=[InitialCondition(seed=0)], checkpoint_ids=[a, b]))
     with pytest.raises(ValueError, match="runs no planner config"):
         record_refusal(meta, plan, plan.trials[0], "no plan")
-    ts = [
-        Trial(
-            workspace_id=WS,
-            plan_id=plan.id,
-            index=s.index,
-            checkpoint_id=s.checkpoint_id,
-            station_id=s.station_id,
-            initial_condition=s.initial_condition,
-            success=False,
-        )
-        for s in plan.trials
-    ]
+    ts = [Trial(workspace_id=WS, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
+                station_id=s.station_id, initial_condition=s.initial_condition, success=False) for s in plan.trials]
     with pytest.raises(ResultError, match="runs no planner config"):
         compare(plan, ts, a, b, meta=meta, index=None)
 

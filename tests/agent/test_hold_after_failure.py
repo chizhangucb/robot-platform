@@ -13,7 +13,6 @@ the loop) or ``loop`` (inside System 0's write of a row on the control thread, w
 as after the failure if the skill had raised by the time the write returned. Every write after must equal the last
 one before, exactly: no row of the old chunk lands and the hold never steps back.
 """
-
 from __future__ import annotations
 
 import threading
@@ -94,23 +93,12 @@ def run_failing(platform, monkeypatch, *, sim_time: bool, fail_after: int, where
         if where == "executor" and st["failed"] and once():
             time.sleep(stall)
 
-    for cls, name, fn in (
-        (ChunkExecutor, "request", request),
-        (ScriptedSkills, "step", step),
-        (System0, "command", command),
-        (ControlLoop, "applied", applied),
-        (ChunkExecutor, "_check", check),
-        (PlanDriver, "infer", infer),
-    ):
+    for cls, name, fn in ((ChunkExecutor, "request", request), (ScriptedSkills, "step", step),
+                          (System0, "command", command), (ControlLoop, "applied", applied),
+                          (ChunkExecutor, "_check", check), (PlanDriver, "infer", infer)):
         monkeypatch.setattr(cls, name, fn)
-    cell = Cell(
-        platform,
-        wiring=SimWiring(),
-        workspace_id=LOCAL_WORKSPACE_ID,
-        allow_fakes=True,
-        episode_s=1.2,
-        sim_time=sim_time,
-    )
+    cell = Cell(platform, wiring=SimWiring(), workspace_id=LOCAL_WORKSPACE_ID, allow_fakes=True, episode_s=1.2,
+                sim_time=sim_time)
     run = cell.run([{"skill": "sweep", "args": {}}], instruction="sweep")
     before = [a for f, a in st["writes"] if not f]
     after = [a for f, a in st["writes"] if f]
@@ -132,21 +120,18 @@ def check_held(out: dict, fail_after: int) -> None:
 @pytest.mark.parametrize("fail_after", FAIL_AFTER)
 @pytest.mark.parametrize("where", WHERE)
 def test_sim_time_a_failed_skill_holds_the_last_applied_command(platform, monkeypatch, where, fail_after, stall_ms):
-    check_held(
-        run_failing(platform, monkeypatch, sim_time=True, fail_after=fail_after, where=where, stall_ms=stall_ms),
-        fail_after,
-    )
+    check_held(run_failing(platform, monkeypatch, sim_time=True, fail_after=fail_after, where=where,
+                           stall_ms=stall_ms), fail_after)
 
 
 @pytest.mark.parametrize("stall_ms", STALLS_MS)
 @pytest.mark.parametrize("fail_after", FAIL_AFTER)
 @pytest.mark.parametrize("where", WHERE)
-def test_real_time_a_failed_skill_holds_the_last_applied_command(platform, monkeypatch, where, fail_after, stall_ms):
+def test_real_time_a_failed_skill_holds_the_last_applied_command(platform, monkeypatch, where, fail_after,
+                                                                  stall_ms):
     """The threaded executor: the skill runs on the policy worker, the loop on its own thread."""
-    check_held(
-        run_failing(platform, monkeypatch, sim_time=False, fail_after=fail_after, where=where, stall_ms=stall_ms),
-        fail_after,
-    )
+    check_held(run_failing(platform, monkeypatch, sim_time=False, fail_after=fail_after, where=where,
+                           stall_ms=stall_ms), fail_after)
 
 
 # ---- the halt itself
@@ -158,16 +143,8 @@ def test_the_driver_steps_its_skill_and_decides_under_the_halt_lock():
     from rplat.agent.cell import PlanDriver
     from rplat.slots import create
 
-    sk = create(
-        "skills",
-        "scripted",
-        joints=("a", "b"),
-        home=[0, 0],
-        horizon=10,
-        dt=0.05,
-        speed=1,
-        paths={"there": {"waypoints": [[0.4, 0.2]]}},
-    )
+    sk = create("skills", "scripted", joints=("a", "b"), home=[0, 0], horizon=10, dt=0.05, speed=1,
+                paths={"there": {"waypoints": [[0.4, 0.2]]}})
     d = PlanDriver(sk, [{"skill": "there", "args": {}}], horizon=10, dt=0.05)
     seen: list = []
     orig = sk.step
@@ -191,17 +168,8 @@ def test_the_driver_halts_when_its_plan_ends_ok_or_not_ok():
     from rplat.slots import create
 
     for max_steps, want in ((2000, "the plan finished"), (1, "skill 'there' not ok")):
-        sk = create(
-            "skills",
-            "scripted",
-            joints=("a", "b"),
-            home=[0, 0],
-            horizon=10,
-            dt=0.05,
-            speed=1,
-            max_steps=max_steps,
-            paths={"there": {"waypoints": [[0.4, 0.2]]}},
-        )
+        sk = create("skills", "scripted", joints=("a", "b"), home=[0, 0], horizon=10, dt=0.05, speed=1,
+                    max_steps=max_steps, paths={"there": {"waypoints": [[0.4, 0.2]]}})
         d = PlanDriver(sk, [{"skill": "there", "args": {}}], horizon=10, dt=0.05)
         d.infer(obs([0, 0]))
         assert d.halt.reason is None

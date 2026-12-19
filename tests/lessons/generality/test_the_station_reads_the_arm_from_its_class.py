@@ -1,7 +1,6 @@
 """Lesson (B01): station code reads what an arm needs (its joints, home, scripted path, camera serials) from the
 arm's class, never from the name sim6. A seven-joint arm gets a seven-joint scripted baseline, leader arm and
 camera serials of its own."""
-
 import pytest
 
 from rplat import slots
@@ -42,9 +41,8 @@ def test_a_leader_arm_follows_the_station_arms_path_with_its_joints():
     assert device_kwargs("sim_leader", "elsewhere") is None and device_kwargs("other", SimWiring()) is None
 
 
-@pytest.mark.parametrize(
-    "bad", [dict(joints=()), dict(joints=("a", "a")), dict(joints=("a", "b"), waypoints=[(0.0, 0.0, 0.0)])]
-)
+@pytest.mark.parametrize("bad", [dict(joints=()), dict(joints=("a", "a")),
+                                 dict(joints=("a", "b"), waypoints=[(0.0, 0.0, 0.0)])])
 def test_a_leader_arm_with_joints_that_do_not_check_is_refused(bad):
     with pytest.raises(ValueError):
         slots.create("teleop", "sim_leader", **bad)
@@ -67,16 +65,9 @@ def test_a_run_that_cannot_honour_the_policy_runtime_config_refuses_it(tmp_path)
 
     wiring = SimWiring(policy={"adapter": "http", "serve": "fake_remote", "timeout_s": 1.0})
     with pytest.raises(ValueError, match="policy runtime"):
-        run_takeover_session(
-            Platform.ephemeral(tmp_path / "home"),
-            wiring,
-            workspace_id=snap.LOCAL_WORKSPACE_ID,
-            operator=ScriptedOperator(0.5, 0.5),
-            settings=TakeoverSettings(leader_drive=False),
-            allow_fakes=True,
-            sim_time=True,
-            threaded=False,
-        )
+        run_takeover_session(Platform.ephemeral(tmp_path / "home"), wiring, workspace_id=snap.LOCAL_WORKSPACE_ID,
+                             operator=ScriptedOperator(0.5, 0.5), settings=TakeoverSettings(leader_drive=False), allow_fakes=True,
+                             sim_time=True, threaded=False)
 
 
 @pytest.mark.parametrize("cls", [Sim6Arm, Sim7Arm])

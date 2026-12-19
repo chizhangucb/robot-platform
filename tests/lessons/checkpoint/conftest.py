@@ -1,5 +1,4 @@
 """The A10 fixtures from ``tests/improve/a10_kit.py``."""
-
 import sys
 from pathlib import Path
 

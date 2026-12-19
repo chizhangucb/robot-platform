@@ -1,5 +1,4 @@
 """A local platform with one enrolled sim6 station (tests/station, tests/lessons/calibration, device_identity)."""
-
 from rplat.platform import Platform
 from rplat.station import calibration as cal
 from rplat.station import health
@@ -26,16 +25,8 @@ class World:
         self.device = cal.SimCalibrationDevice(home / "device")
         self.wiring = SimWiring()
         with self.live(nominal=True) as live:
-            self.enrolled = snap.enroll(
-                self.platform.meta,
-                self.platform.blob,
-                self.station,
-                live.found(),
-                live.sensors,
-                self.files,
-                self.device,
-                self.wiring.control_hz,
-            ).snapshot
+            self.enrolled = snap.enroll(self.platform.meta, self.platform.blob, self.station, live.found(),
+                                        live.sensors, self.files, self.device, self.wiring.control_hz).snapshot
 
     def live(self, wiring=None, nominal=False):
         w = wiring or self.wiring
@@ -50,23 +41,10 @@ class World:
         with self.live(wiring) as live:
             live_snap = None
             if snapshot and exp is not None:
-                live_snap = lambda: snap.live_snapshot(
-                    self.platform.meta,
-                    self.platform.blob,
-                    self.station,  # noqa: E731
-                    live.found(),
-                    self.device,
-                    (wiring or self.wiring).control_hz,
-                    exp.version,
-                )
+                live_snap = lambda: snap.live_snapshot(self.platform.meta, self.platform.blob, self.station,  # noqa: E731
+                                                       live.found(), self.device, (wiring or self.wiring).control_hz,
+                                                       exp.version)
             return health.run_check(
-                station="sim6",
-                expected=exp,
-                found=live.found(),
-                sensors=live.sensors,
-                blob=self.platform.blob,
-                files=self.files,
-                device=self.device,
-                skips=skips,
-                live_snapshot=live_snap,
-            )
+                station="sim6", expected=exp, found=live.found(), sensors=live.sensors, blob=self.platform.blob,
+                files=self.files, device=self.device, skips=skips, live_snapshot=live_snap)
+

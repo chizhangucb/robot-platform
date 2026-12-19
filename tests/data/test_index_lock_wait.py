@@ -2,7 +2,6 @@
 
 The lock is ``flock`` on ``index/.lock``. Another holder is modelled by its own open file on another thread, which
 ``flock`` treats as another process would be (each open file is its own lock owner)."""
-
 import fcntl
 import os
 import signal

@@ -1,5 +1,4 @@
 """Every record round trips, carries its workspace, and is refused without one."""
-
 import json
 
 import jsonschema

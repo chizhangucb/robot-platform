@@ -5,7 +5,6 @@
 frame count, episode count and per-episode lengths equal the training view's, and one export of an episode that does
 not allow it is refused. Run ``uv run pytest tests/data/test_export_live.py -s`` to print the output.
 """
-
 import json
 import re
 import sys
@@ -58,12 +57,8 @@ def test_live_sim6_demo_revision_exported_and_loaded_with_lerobot(tmp_path, monk
         decide_license(idx, Platform().meta, i, "internal")
     for i in ids[:-1]:  # every episode but one is allowed to export as lerobot
         grant_export(idx, Platform().meta, i, "lerobot")
-    recipe = {
-        "name": "sim20",
-        "task": new_id("task"),
-        "sessions": [str(p) for p in paths],
-        "steps": [{"step": "integrity"}, {"step": "trim_idle"}, {"step": "curate"}, {"step": "stats"}],
-    }
+    recipe = {"name": "sim20", "task": new_id("task"), "sessions": [str(p) for p in paths],
+              "steps": [{"step": "integrity"}, {"step": "trim_idle"}, {"step": "curate"}, {"step": "stats"}]}
     f = tmp_path / "recipe.yaml"
     f.write_text(yaml.safe_dump(recipe))
     code, out = run("--json", "data", "revise", "--recipe", str(f))
@@ -99,15 +94,11 @@ def test_live_sim6_demo_revision_exported_and_loaded_with_lerobot(tmp_path, monk
     by_source: dict[str, int] = {}
     for e in manifest["episodes"]:
         by_source[e["episode_id"]] = by_source.get(e["episode_id"], 0) + e["frames"]
-    print(
-        f"LeRobot: {lr.num_episodes} episodes, {lr.num_frames} frames, fps {lr.fps}, features "
-        f"{sorted(k for k in lr.features)}"
-    )
-    print(
-        f"view: {len(want)} episodes, {sum(want.values())} frames; gaps split: {len(manifest['gaps'])}; "
-        f"action: {manifest['action']} ({manifest['applied_action_spec']['arms']['follower']['space']}); "
-        f"frame counts match: {lr.num_frames == sum(want.values())}"
-    )
+    print(f"LeRobot: {lr.num_episodes} episodes, {lr.num_frames} frames, fps {lr.fps}, features "
+          f"{sorted(k for k in lr.features)}")
+    print(f"view: {len(want)} episodes, {sum(want.values())} frames; gaps split: {len(manifest['gaps'])}; "
+          f"action: {manifest['action']} ({manifest['applied_action_spec']['arms']['follower']['space']}); "
+          f"frame counts match: {lr.num_frames == sum(want.values())}")
     assert lr.num_episodes == done["episodes"] == len(manifest["episodes"])
     assert lr.num_frames == sum(want.values()) == done["frames"] and by_source == want
     assert got == [e["frames"] for e in manifest["episodes"]] and len(lr) == lr.num_frames and lr.fps == 50

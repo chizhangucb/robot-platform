@@ -1,5 +1,4 @@
 """What the B14 tests share: a home with a spend cap, a fake cloud, a resumable training script, and a run helper."""
-
 from __future__ import annotations
 
 import sys
@@ -35,19 +34,9 @@ def train_cmd(steps: int = 60, every: int = 10, sleep_s: float = 0.02) -> list[s
 
 
 def run(p: Platform, fc: Any, cmd: list[str] | None = None, **kw: Any) -> jobs.RunResult:
-    args = dict(
-        target="gpu",
-        name="fit",
-        command=cmd or train_cmd(),
-        max_seconds=60,
-        workspace_id=WS,
-        member_id=MEM,
-        policy=kw.pop("policy", policy()),
-        adapter=fc,
-        poll_s=0.01,
-        mirror_every_s=0.01,
-        teardown_s=1.0,
-    )
+    args = dict(target="gpu", name="fit", command=cmd or train_cmd(), max_seconds=60, workspace_id=WS,
+                member_id=MEM, policy=kw.pop("policy", policy()), adapter=fc, poll_s=0.01, mirror_every_s=0.01,
+                teardown_s=1.0)
     args.update(kw)
     return jobs.run_job(p, **args)
 
@@ -56,7 +45,6 @@ def drop_first(after_checkpoints: int = 3):
     def inject(adapter: Any, n: int) -> None:
         if n == 1:
             adapter.drop_next(after_checkpoints=after_checkpoints, reason="spot instance reclaimed")
-
     return inject
 
 

@@ -5,7 +5,6 @@ nobody closes: the next write (a round's stop record) then waits the busy timeou
 is in place (``rplat round``, ``rplat demo``, every station command), each store call runs whole
 (``stop_signals.whole``): the signal latches at once and its interrupt lands after the call returns.
 """
-
 from __future__ import annotations
 
 import os

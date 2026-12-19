@@ -2,7 +2,6 @@
 refused export reports the retractions it retried. CHI-999: retention re-checks published exports whose check after
 the rename never finished, removes lease files of killed runs, and ``retention run --apply`` exits 3 when an export
 is still readable. Each test here failed on origin/main 2a11c1e."""
-
 import os
 import shutil
 from pathlib import Path
@@ -39,15 +38,8 @@ def session_of(world, name):
 
 
 def trial_of(ses, episode_id):
-    return Trial(
-        workspace_id=ses.workspace_id,
-        plan_id=new_id("tp"),
-        index=0,
-        checkpoint_id=new_id("ck"),
-        station_id=ses.station_id,
-        episode_id=episode_id,
-        success=True,
-    )
+    return Trial(workspace_id=ses.workspace_id, plan_id=new_id("tp"), index=0, checkpoint_id=new_id("ck"),
+                 station_id=ses.station_id, episode_id=episode_id, success=True)
 
 
 def cli(world, monkeypatch, *args):
@@ -206,13 +198,13 @@ def _export_then_kill(world, tmp_path, monkeypatch):
     return rev, ids, out, world.ds.meta.find(Event, type=EXPORT_EVENT)[0]
 
 
-def test_retention_retracts_a_published_export_whose_permission_narrowed_before_its_check(world, tmp_path, monkeypatch):
+def test_retention_retracts_a_published_export_whose_permission_narrowed_before_its_check(world, tmp_path,
+                                                                                          monkeypatch):
     rev, ids, out, ev = _export_then_kill(world, tmp_path, monkeypatch)
     world.ds.meta.update(Episode, ids[0], allowed_exports=())  # narrowed in the instant before the check
     dry = retention.plan(world.ds, RULE, now_ns=NOW)
     assert [(r["export_id"], r["state"]) for r in dry.retractions] == [
-        (ev.id, "pending (not re-checked since it became visible)")
-    ]
+        (ev.id, "pending (not re-checked since it became visible)")]
     assert out.exists()  # a dry run changes nothing
     done = retention.apply(world.ds, RULE, now_ns=NOW)
     assert [(r["export_id"], r["state"]) for r in done.retractions] == [(ev.id, "retracted")]
@@ -319,14 +311,8 @@ def test_a_live_or_still_needed_lease_file_is_kept(world):
     fd = os.open(live.file, os.O_RDWR)  # another process holds it: live
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     named = killed_lease(world)  # its run's marker still names it: recovery's proof
-    world.ds.meta.put(
-        Event(
-            workspace_id=ses.workspace_id,
-            type=retention.DELETING,
-            session_id=new_id("ses"),
-            data={"lease": {"run": named.run, "host": "elsewhere", "file": str(named.file)}},
-        )
-    )
+    world.ds.meta.put(Event(workspace_id=ses.workspace_id, type=retention.DELETING, session_id=new_id("ses"),
+                            data={"lease": {"run": named.run, "host": "elsewhere", "file": str(named.file)}}))
     fresh = world.home / "retention" / "leases" / "run-0000000000000000.lease"
     fresh.write_bytes(b"")  # being created: its run has not written its name yet
     try:

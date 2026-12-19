@@ -1,5 +1,4 @@
 """The F08 live and perf proofs, sized for CI. Full runs: ``uv run python -m rplat.safety.proof live|perf``."""
-
 from rplat.safety.proof import PERF_BUDGET_US, live, perf
 
 

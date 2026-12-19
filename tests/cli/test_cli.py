@@ -1,5 +1,4 @@
 """What a user sees from the `rplat` command: help, version, doctor, --json, discovery, startup cost."""
-
 import json
 import re
 import subprocess
@@ -58,12 +57,8 @@ def test_doctor_json_validates_against_schema():
 
 def test_doctor_names_missing_extra_and_what_it_blocks():
     extras = [
-        Extra(
-            name="ghost",
-            module="rplat_no_such_module_xyz",
-            install="uv pip install ghost",
-            blocks=["policy:ghost-policy", "trainer:ghost-trainer"],
-        ),
+        Extra(name="ghost", module="rplat_no_such_module_xyz", install="uv pip install ghost",
+              blocks=["policy:ghost-policy", "trainer:ghost-trainer"]),
         Extra(name="here", module="json", install="", blocks=["nothing"]),
     ]
     report = build_report(extras=extras)
@@ -79,19 +74,8 @@ def test_doctor_names_missing_extra_and_what_it_blocks():
 
 def test_doctor_text_shows_missing_and_blocks(monkeypatch):
     import rplat.cli.doctor as d
-
-    monkeypatch.setattr(
-        d,
-        "EXTRAS",
-        [
-            Extra(
-                name="ghost",
-                module="rplat_no_such_module_xyz",
-                install="uv pip install ghost",
-                blocks=["policy:ghost-policy"],
-            )
-        ],
-    )
+    monkeypatch.setattr(d, "EXTRAS", [Extra(name="ghost", module="rplat_no_such_module_xyz",
+                                            install="uv pip install ghost", blocks=["policy:ghost-policy"])])
     r = run("doctor")
     assert r.exit_code == 0
     assert "ghost" in r.output and "policy:ghost-policy" in r.output
@@ -105,22 +89,13 @@ def test_doctor_reports_adapter_availability():
 
     report = build_report(extras=[], adapter_map={"robot": {"needy": Needy}})
     robot = next(s for s in report["slots"] if s["slot"] == "robot")
-    assert robot["adapters"] == [
-        {
-            "name": "needy",
-            "available": False,
-            "reason": "missing env RPLAT_TEST_NEVER_SET",
-            "fake": False,
-            "capabilities": [],
-            "flag_only": [],
-        }
-    ]
+    assert robot["adapters"] == [{"name": "needy", "available": False, "reason": "missing env RPLAT_TEST_NEVER_SET",
+                                  "fake": False, "capabilities": [], "flag_only": []}]
     assert any(m["kind"] == "adapter" and m["name"] == "robot:needy" for m in report["missing"])
 
 
 def test_command_modules_are_discovered(tmp_path, monkeypatch):
     import rplat.cli as cli
-
     (tmp_path / "hello.py").write_text(
         "import typer\n"
         "def register(app):\n"
@@ -147,18 +122,15 @@ def _leaf_commands_without_json(cmd, path=""):
 
 def _app_with(tmp_path, monkeypatch, source):
     import rplat.cli as cli
-
     sys.modules.pop("rplat.cli.extra", None)
     (tmp_path / "extra.py").write_text(source)
     monkeypatch.setattr(cli, "__path__", [*cli.__path__, str(tmp_path)])
     import typer.main
-
     return typer.main.get_command(cli.build_app())
 
 
 def test_every_command_takes_json():
     import typer.main
-
     assert _leaf_commands_without_json(typer.main.get_command(build_app())) == []
 
 
@@ -172,7 +144,8 @@ GROUP_ALL_JSON = (
     "    def b(j: bool = typer.Option(False, '--json')): pass\n"
     "    app.add_typer(g, name='grp')\n"
 )
-GROUP_ONE_MISSING = GROUP_ALL_JSON.replace("def b(j: bool = typer.Option(False, '--json')): pass", "def b(): pass")
+GROUP_ONE_MISSING = GROUP_ALL_JSON.replace(
+    "def b(j: bool = typer.Option(False, '--json')): pass", "def b(): pass")
 GROUP_CALLBACK_ONLY = (
     "import typer\n"
     "def register(app):\n"
@@ -228,7 +201,6 @@ def test_no_heavy_imports_at_startup():
 
 def test_entry_point_main_is_importable():
     import rplat
-
     assert callable(rplat.main)
 
 
@@ -236,10 +208,8 @@ def test_help_cold_start_median_under_500ms():
     import shutil
     import statistics
     import time
-
     exe = shutil.which("rplat") or str(__import__("pathlib").Path(sys.executable).parent / "rplat")
     import os
-
     slack = 2.0 if os.environ.get("CI") else 1.0  # shared CI runners are slower and noisier than a laptop
     subprocess.run([exe, "--help"], capture_output=True, check=True)  # warm up: first run reads cold files
     times = []
@@ -253,13 +223,8 @@ def test_help_cold_start_median_under_500ms():
 def test_every_adapter_with_requirements_says_what_it_blocks():
     from rplat import slots
     from rplat.cli.doctor import ADAPTER_BLOCKS
-
-    missing = [
-        f"{slot}:{name}"
-        for slot in slots.SLOTS
-        for name, cls in slots.adapters(slot).items()
-        if cls.REQUIRES and not cls.BLOCKS and f"{slot}:{name}" not in ADAPTER_BLOCKS
-    ]
+    missing = [f"{slot}:{name}" for slot in slots.SLOTS for name, cls in slots.adapters(slot).items()
+               if cls.REQUIRES and not cls.BLOCKS and f"{slot}:{name}" not in ADAPTER_BLOCKS]
     assert missing == [], f"set BLOCKS on these adapters: {missing}"
 
 
@@ -287,13 +252,7 @@ def test_doctor_names_a_real_adapter_with_an_unmet_need(monkeypatch):
     report = build_report(extras=[])
     blob = next(s for s in report["slots"] if s["slot"] == "blob")
     s3 = next(a for a in blob["adapters"] if a["name"] == "s3")
-    assert s3 == {
-        "name": "s3",
-        "available": False,
-        "reason": "missing env RPLAT_S3_BUCKET",
-        "fake": False,
-        "flag_only": [],
-        "capabilities": [],
-    }
+    assert s3 == {"name": "s3", "available": False, "reason": "missing env RPLAT_S3_BUCKET", "fake": False, "flag_only": [],
+                  "capabilities": []}
     m = next(m for m in report["missing"] if m["name"] == "blob:s3")
     assert m["blocks"] == ["cloud file storage and sync"]

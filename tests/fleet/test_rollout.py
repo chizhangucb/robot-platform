@@ -1,6 +1,5 @@
 """C02 rollouts: a checkpoint moves across ten simulated stations in stages, canary first; a regression is restored
 and the checkpoint comes back off every station it reached; anything that is not a passed check holds it."""
-
 from __future__ import annotations
 
 import threading
@@ -22,13 +21,8 @@ def stations(p):
 
 def snapshot_of(p):
     """Every fleet station's promotion rows and pointer, to show which stations changed."""
-    return {
-        s.name: (
-            [(r.id, r.action, r.checkpoint_id) for r in history(p.meta, WS, s.id).rows],
-            p.meta.get(Station, s.id).live_checkpoint_id,
-        )
-        for s in stations(p)
-    }
+    return {s.name: ([(r.id, r.action, r.checkpoint_id) for r in history(p.meta, WS, s.id).rows],
+                     p.meta.get(Station, s.id).live_checkpoint_id) for s in stations(p)}
 
 
 def runs(p):
@@ -36,16 +30,14 @@ def runs(p):
 
 
 def go(p, f, ck, *, runner, member=None, **kw):
-    r = ro.start(
-        p, ck, workspace_id=WS, member_id=member or f.alice, template=template(p, f), rule=RULE, allow_fakes=True, **kw
-    )
+    r = ro.start(p, ck, workspace_id=WS, member_id=member or f.alice, template=template(p, f), rule=RULE,
+                 allow_fakes=True, **kw)
     return r, ro.advance(p, r.id, workspace_id=WS, member_id=member or f.alice, allow_fakes=True, runner=runner)
 
 
 def events(p, ro_id, type_):
-    return sorted(
-        (e for e in p.meta.find(Event, type=type_) if e.data.get("rollout_id") == ro_id), key=lambda e: e.created_at
-    )
+    return sorted((e for e in p.meta.find(Event, type=type_) if e.data.get("rollout_id") == ro_id),
+                  key=lambda e: e.created_at)
 
 
 # ---------------------------------------------------------------- the two outcomes
@@ -60,9 +52,8 @@ def test_a_seeded_regression_at_the_canary_stops_the_rollout_and_restores_it(fle
     assert rep.status == "rolled_back" and p.meta.get(Rollout, r.id).status == "rolled_back"
     assert calls == [canary.id]  # only the canary was checked
     after = snapshot_of(p)
-    assert {n: v for n, v in after.items() if n != canary.name} == {
-        n: v for n, v in before.items() if n != canary.name
-    }  # no station past the canary changed
+    assert {n: v for n, v in after.items() if n != canary.name} == \
+        {n: v for n, v in before.items() if n != canary.name}  # no station past the canary changed
     rows = history(p.meta, WS, canary.id).rows
     assert [(x.action, x.checkpoint_id) for x in rows[-2:]] == [("promote", f.worse), ("rollback", f.good)]
     assert runs(p)[canary.name] == f.good == p.meta.get(Station, canary.id).live_checkpoint_id
@@ -130,7 +121,6 @@ def test_a_refused_check_holds_and_never_advances(fleet, monkeypatch):
 
     def refuse(*a, **k):
         raise pm.CheckRefused("seeded: the rule cannot be read")
-
     monkeypatch.setattr(pm, "check_regression", refuse)
     r, rep = go(p, f, f.good2, runner=seeded())
     assert rep.status == "halted" and rep.current_stage == 0
@@ -149,13 +139,11 @@ def test_a_station_that_cannot_be_verified_is_named_and_nothing_starts(fleet, mo
         if station.name == "t-05":
             raise CheckpointRefused(["seeded: no measurement on this host"])
         return real(platform, ck, station=station, **kw)
-
     monkeypatch.setattr(pm, "verify_for_station", verify)
     with pytest.raises(ro.RolloutRefused) as e:
         ro.start(p, f.good2, workspace_id=WS, member_id=f.alice, template=template(p, f), rule=RULE, allow_fakes=True)
-    assert e.value.reasons == [
-        f"t-05: {f.good2} does not pass its start verification: seeded: no measurement on this host"
-    ]
+    assert e.value.reasons == [f"t-05: {f.good2} does not pass its start verification: seeded: no measurement "
+                               "on this host"]
     assert p.meta.find(Rollout) == [] and p.meta.find(Event, type=ro.STARTED_EVENT) == []
 
 
@@ -170,7 +158,6 @@ def test_a_station_that_cannot_be_promoted_mid_rollout_holds_by_name(fleet, monk
         if station.name == "t-04":
             raise CheckpointRefused(["seeded: artifact changed"])
         return real(platform, ck, station=station, **kw)
-
     monkeypatch.setattr(pm, "verify_for_station", verify)
     rep = ro.advance(p, r.id, workspace_id=WS, member_id=f.alice, allow_fakes=True, runner=seeded())
     assert rep.status == "halted" and rep.current_stage == 2
@@ -181,12 +168,10 @@ def test_a_station_that_cannot_be_promoted_mid_rollout_holds_by_name(fleet, monk
 def test_start_refusals_name_every_station_and_write_nothing(fleet):
     p, f = fleet
     t = template(p, f)
-    for kw, want in (
-        ({"stages": [2, 8]}, "the first stage is the canary"),
-        ({"stages": [1, 2]}, "add up to 3"),
-        ({"canary": "t-99"}, "canary 't-99' is not one"),
-        ({"stations": ["t-01", "nope"]}, "are not in template t's fleet"),
-    ):
+    for kw, want in (({"stages": [2, 8]}, "the first stage is the canary"),
+                     ({"stages": [1, 2]}, "add up to 3"),
+                     ({"canary": "t-99"}, "canary 't-99' is not one"),
+                     ({"stations": ["t-01", "nope"]}, "are not in template t's fleet")):
         with pytest.raises(ro.RolloutRefused, match=want):
             ro.start(p, f.good2, workspace_id=WS, member_id=f.alice, template=t, rule=RULE, allow_fakes=True, **kw)
     with pytest.raises(ro.RolloutRefused, match="already runs"):
@@ -194,15 +179,8 @@ def test_start_refusals_name_every_station_and_write_nothing(fleet):
     with pytest.raises(ro.RolloutRefused, match="no checkpoint"):
         ro.start(p, new_id("ck"), workspace_id=WS, member_id=f.alice, template=t, rule=RULE, allow_fakes=True)
     with pytest.raises(ro.RolloutRefused, match="no regression section"):
-        ro.start(
-            p,
-            f.good2,
-            workspace_id=WS,
-            member_id=f.alice,
-            template=t,
-            rule=RegressionRule.from_dict(None),
-            allow_fakes=True,
-        )
+        ro.start(p, f.good2, workspace_id=WS, member_id=f.alice, template=t, rule=RegressionRule.from_dict(None),
+                 allow_fakes=True)
     assert p.meta.find(Rollout) == []
 
 
@@ -233,12 +211,8 @@ def test_a_regression_at_a_later_stage_takes_the_checkpoint_off_every_station_it
         elif s.id == bad.id:
             assert rows[-1].action == "rollback"  # restored by its own check (A11)
         else:  # passed or not yet checked: the checkpoint it ran before, as a restore of it (it is good again)
-            assert (
-                rows[-1].action,
-                rows[-1].checkpoint_id,
-                rows[-1].previous_checkpoint_id,
-                rows[-2].checkpoint_id,
-            ) == ("rollback", f.good, f.good2, f.good2)
+            assert (rows[-1].action, rows[-1].checkpoint_id, rows[-1].previous_checkpoint_id,
+                    rows[-2].checkpoint_id) == ("rollback", f.good, f.good2, f.good2)
     end = events(p, r.id, ro.END_EVENT)[0]
     assert {b["station"] for b in end.data["rollback"]} == reached
     assert end.data["status"] == "rolled_back"
@@ -254,7 +228,6 @@ def test_a_station_whose_restore_is_refused_is_named_never_skipped(fleet):
         ck = platform.meta.get(Checkpoint, f.good)
         platform.blob.put(ck.artifact_key, platform.blob.get(ck.artifact_key)[:-1] + b"\x01")
         return out
-
     r, rep = go(p, f, f.worse, runner=run)
     assert rep.status == "rolled_back" and len(rep.not_restored) == 1
     assert rep.not_restored[0].startswith("t-01: runs nothing (station t-01: its promoted checkpoint")
@@ -276,14 +249,12 @@ def test_a_station_the_rollback_cannot_restore_is_named(fleet, monkeypatch):
         if station.name == "t-02" and ck == f.good and broken["on"]:
             raise CheckpointRefused(["seeded: the old checkpoint no longer verifies here"])
         return real(platform, ck, station=station, **kw)
-
     broken = {"on": False}
 
     def run(platform, plan, **kw):
         if plan.trials[0].station_id == bad.id:
             broken["on"] = True
         return inner(platform, plan, **kw)
-
     monkeypatch.setattr(pm, "verify_for_station", verify)
     r, rep = go(p, f, f.good2, runner=run)
     assert rep.status == "rolled_back" and len(rep.not_restored) == 1
@@ -308,7 +279,6 @@ def test_a_run_interrupted_mid_stage_reports_its_state_and_resumes(fleet):
             calls.append(sts[2].id)
             raise KeyboardInterrupt
         return inner(platform, plan, **kw)
-
     r = ro.start(p, f.good2, workspace_id=WS, member_id=f.alice, template=template(p, f), rule=RULE, allow_fakes=True)
     with pytest.raises(KeyboardInterrupt):
         ro.advance(p, r.id, workspace_id=WS, member_id=f.alice, allow_fakes=True, runner=run)
@@ -338,7 +308,6 @@ def test_a_crash_between_promote_and_its_check_resumes_from_the_promotion_histor
         if n["promotes"] == 3:
             raise SystemExit("killed")
         return out
-
     monkeypatch.setattr(pm, "promote", promote)
     with pytest.raises(SystemExit):
         ro.advance(p, r.id, workspace_id=WS, member_id=f.alice, allow_fakes=True, runner=seeded())
@@ -360,7 +329,6 @@ def test_a_crash_after_a_stage_ended_record_applies_it_without_checking_again(fl
         if kw.get("current_stage") == 1:
             raise SystemExit("killed after the stage-ended record")
         return real(ctx, **kw)
-
     monkeypatch.setattr(ro, "_set", dies)
     calls = []
     with pytest.raises(SystemExit):
@@ -391,7 +359,6 @@ def test_a_regression_recorded_before_the_check_errors_still_rolls_the_fleet_bac
     def log_then_fail(*a, **k):
         real(*a, **k)
         raise RuntimeError("seeded: failed after the restore was logged")
-
     monkeypatch.setattr(pm, "_log_restore", log_then_fail)
     r, rep = go(p, f, f.good2, runner=seeded(regress={bad.id}))
     assert rep.status == "rolled_back" and rep.not_restored == [], (rep.status, rep.reasons)
@@ -407,9 +374,9 @@ def test_a_restore_stopped_after_its_verdict_is_finished_on_resume(fleet, monkey
 
     def die(*a, **k):
         raise SystemExit("seeded: stopped after the verdict, before the restore row")
-
     monkeypatch.setattr(pm, "_restore", die)
-    r = ro.start(p, f.good2, workspace_id=WS, member_id=f.alice, template=template(p, f), rule=RULE, allow_fakes=True)
+    r = ro.start(p, f.good2, workspace_id=WS, member_id=f.alice, template=template(p, f), rule=RULE,
+                 allow_fakes=True)
     with pytest.raises(SystemExit):
         ro.advance(p, r.id, workspace_id=WS, member_id=f.alice, allow_fakes=True, runner=seeded(regress={bad.id}))
     monkeypatch.setattr(pm, "_restore", real)
@@ -419,10 +386,8 @@ def test_a_restore_stopped_after_its_verdict_is_finished_on_resume(fleet, monkey
     rep = ro.advance(p, r.id, workspace_id=WS, member_id=f.alice, allow_fakes=True, runner=seeded(calls=calls))
     assert rep.status == "rolled_back" and rep.not_restored == [], (rep.reasons, rep.not_restored)
     assert calls == []  # restored on the stored verdict: no trial ran again
-    assert [(x.action, x.checkpoint_id) for x in history(p.meta, WS, bad.id).rows[-2:]] == [
-        ("promote", f.good2),
-        ("rollback", f.good),
-    ]
+    assert [(x.action, x.checkpoint_id) for x in history(p.meta, WS, bad.id).rows[-2:]] == \
+        [("promote", f.good2), ("rollback", f.good)]
     assert set(runs(p).values()) == {f.good}
     assert {p.meta.get(Station, s.id).live_checkpoint_id for s in stations(p)} == {f.good}
 
@@ -435,19 +400,9 @@ def test_a_station_switched_after_the_stage_read_it_is_never_overwritten(fleet, 
 
     def promote(platform, ck, *, station, **kw):
         if station == "t-02" and ck == f.good2 and not slipped:
-            slipped.append(
-                real(
-                    platform,
-                    f.worse,
-                    station=station,
-                    member_id=f.alice,
-                    workspace_id=WS,
-                    wiring=kw["wiring"],
-                    allow_fakes=True,
-                )
-            )
+            slipped.append(real(platform, f.worse, station=station, member_id=f.alice, workspace_id=WS,
+                                wiring=kw["wiring"], allow_fakes=True))
         return real(platform, ck, station=station, **kw)
-
     monkeypatch.setattr(pm, "promote", promote)
     r, rep = go(p, f, f.good2, runner=seeded())
     assert rep.status == "halted" and rep.current_stage == 1
@@ -466,19 +421,9 @@ def test_the_rollback_never_restores_over_a_switch_made_since(fleet, monkeypatch
 
     def restore_to(platform, ck, *, station, **kw):
         if station == "t-01" and ck == f.good and not slipped:  # the rollback's restore of t-01
-            slipped.append(
-                pm.promote(
-                    platform,
-                    f.worse,
-                    station=station,
-                    member_id=f.alice,
-                    workspace_id=WS,
-                    wiring=kw["wiring"],
-                    allow_fakes=True,
-                )
-            )
+            slipped.append(pm.promote(platform, f.worse, station=station, member_id=f.alice, workspace_id=WS,
+                                      wiring=kw["wiring"], allow_fakes=True))
         return real(platform, ck, station=station, **kw)
-
     monkeypatch.setattr(pm, "restore_to", restore_to)
     r, rep = go(p, f, f.good2, runner=seeded(regress={sts[3].id}))
     assert rep.status == "rolled_back"
@@ -496,12 +441,10 @@ def test_the_rollback_never_restores_over_a_switch_made_since(fleet, monkeypatch
 def test_only_a_person_allowed_to_promote_may_roll_out(fleet):
     p, f = fleet
     t = template(p, f)
-    for who, want in (
-        (f.oscar, "holds \\['operator'\\]; a rollout needs admin"),
-        (f.agent, "is an agent"),
-        (new_id("mem"), "is not a member of workspace"),
-        ("someone", "not a member id"),
-    ):
+    for who, want in ((f.oscar, "holds \\['operator'\\]; a rollout needs admin"),
+                      (f.agent, "is an agent"),
+                      (new_id("mem"), "is not a member of workspace"),
+                      ("someone", "not a member id")):
         with pytest.raises(ro.RolloutRefused, match=want):
             ro.start(p, f.good2, workspace_id=WS, member_id=who, template=t, rule=RULE, allow_fakes=True)
     assert p.meta.find(Rollout) == []
@@ -522,20 +465,17 @@ def test_a_rollout_only_touches_stations_of_its_own_workspace(fleet):
     p.meta.put(Workspace(id=other, workspace_id=other, name="other"))
     bob = derived_id("mem", other, "user:bob")
     p.meta.put(Member(id=bob, workspace_id=other, kind="person", display_name="bob", login_subject="user:bob"))
-    p.meta.put(
-        Role(id=derived_id("role", bob, "admin"), workspace_id=other, member_id=bob, name="admin", granted_by=bob)
-    )
+    p.meta.put(Role(id=derived_id("role", bob, "admin"), workspace_id=other, member_id=bob, name="admin",
+                    granted_by=bob))
     t = template(p, f)
     with pytest.raises(ro.RolloutRefused, match=f"template {t.id} is not in workspace {other}"):
         ro.start(p, f.good2, workspace_id=other, member_id=bob, template=t, rule=RULE, allow_fakes=True)
     with pytest.raises(ro.RolloutRefused, match="is not a member of workspace"):  # alice is not a member there
         ro.start(p, f.good2, workspace_id=other, member_id=f.alice, template=t, rule=RULE, allow_fakes=True)
     r = ro.start(p, f.good2, workspace_id=WS, member_id=f.alice, template=t, rule=RULE, allow_fakes=True)
-    for call in (
-        lambda: ro.advance(p, r.id, workspace_id=other, member_id=bob, allow_fakes=True, runner=seeded()),
-        lambda: ro.status(p, r.id, workspace_id=other),
-        lambda: ro.abort(p, r.id, workspace_id=other, member_id=bob, allow_fakes=True),
-    ):
+    for call in (lambda: ro.advance(p, r.id, workspace_id=other, member_id=bob, allow_fakes=True, runner=seeded()),
+                 lambda: ro.status(p, r.id, workspace_id=other),
+                 lambda: ro.abort(p, r.id, workspace_id=other, member_id=bob, allow_fakes=True)):
         with pytest.raises(ro.RolloutRefused, match=f"no rollout {r.id} in workspace {other}"):
             call()
     assert set(runs(p).values()) == {f.good}
@@ -544,49 +484,17 @@ def test_a_rollout_only_touches_stations_of_its_own_workspace(fleet):
 def test_two_rollouts_never_hold_one_station(fleet):
     p, f = fleet
     t = template(p, f)
-    a = ro.start(
-        p,
-        f.good2,
-        workspace_id=WS,
-        member_id=f.alice,
-        template=t,
-        rule=RULE,
-        allow_fakes=True,
-        stations=["t-01", "t-02", "t-03"],
-    )
+    a = ro.start(p, f.good2, workspace_id=WS, member_id=f.alice, template=t, rule=RULE, allow_fakes=True,
+                 stations=["t-01", "t-02", "t-03"])
     with pytest.raises(ro.RolloutRefused, match=f"rollout {a.id} \\(in_progress\\) already holds stations"):
-        ro.start(
-            p,
-            f.worse,
-            workspace_id=WS,
-            member_id=f.alice,
-            template=t,
-            rule=RULE,
-            allow_fakes=True,
-            stations=["t-03", "t-04"],
-        )
-    b = ro.start(
-        p,
-        f.worse,
-        workspace_id=WS,
-        member_id=f.alice,
-        template=t,
-        rule=RULE,
-        allow_fakes=True,
-        stations=["t-04", "t-05"],
-    )  # no shared station: fine
+        ro.start(p, f.worse, workspace_id=WS, member_id=f.alice, template=t, rule=RULE, allow_fakes=True,
+                 stations=["t-03", "t-04"])
+    b = ro.start(p, f.worse, workspace_id=WS, member_id=f.alice, template=t, rule=RULE, allow_fakes=True,
+                 stations=["t-04", "t-05"])  # no shared station: fine
     assert ro.advance(p, a.id, workspace_id=WS, member_id=f.alice, allow_fakes=True, runner=seeded()).status == "done"
     assert ro.abort(p, b.id, workspace_id=WS, member_id=f.alice, allow_fakes=True).status == "rolled_back"
-    ro.start(
-        p,
-        f.worse,
-        workspace_id=WS,
-        member_id=f.alice,
-        template=t,
-        rule=RULE,
-        allow_fakes=True,
-        stations=["t-03", "t-04"],
-    )  # both finished: the stations are free again
+    ro.start(p, f.worse, workspace_id=WS, member_id=f.alice, template=t, rule=RULE, allow_fakes=True,
+             stations=["t-03", "t-04"])  # both finished: the stations are free again
 
 
 def test_two_starts_at_once_cannot_both_take_a_station(fleet, monkeypatch):
@@ -604,22 +512,12 @@ def test_two_starts_at_once_cannot_both_take_a_station(fleet, monkeypatch):
             inside.set()
             assert release.wait(10)
         return out
-
     monkeypatch.setattr(ro, "_held_by_others", held)
     got = {}
 
     def a():
-        got["a"] = ro.start(
-            p,
-            f.good2,
-            workspace_id=WS,
-            member_id=f.alice,
-            template=t,
-            rule=RULE,
-            allow_fakes=True,
-            stations=["t-01", "t-02"],
-        )
-
+        got["a"] = ro.start(p, f.good2, workspace_id=WS, member_id=f.alice, template=t, rule=RULE, allow_fakes=True,
+                            stations=["t-01", "t-02"])
     th = threading.Thread(target=a)
     th.start()
     assert inside.wait(30)
@@ -627,19 +525,10 @@ def test_two_starts_at_once_cannot_both_take_a_station(fleet, monkeypatch):
 
     def b():
         try:
-            res["b"] = ro.start(
-                p,
-                f.worse,
-                workspace_id=WS,
-                member_id=f.alice,
-                template=t,
-                rule=RULE,
-                allow_fakes=True,
-                stations=["t-02", "t-03"],
-            )
+            res["b"] = ro.start(p, f.worse, workspace_id=WS, member_id=f.alice, template=t, rule=RULE,
+                                allow_fakes=True, stations=["t-02", "t-03"])
         except ro.RolloutRefused as e:
             res["b"] = e
-
     tb = threading.Thread(target=b)
     tb.start()
     tb.join(1.0)
@@ -663,7 +552,6 @@ def test_every_switch_goes_through_the_promotion_path(fleet, monkeypatch):
     def commit(platform, **kw):
         commits.append((kw["station"].name, kw["action"]))
         return real(platform, **kw)
-
     monkeypatch.setattr(pm, "_commit", commit)
     go(p, f, f.worse, runner=seeded(regress={canary.id}))
     assert commits == [("t-01", "promote"), ("t-01", "rollback")]
@@ -702,3 +590,4 @@ def test_default_stages():
     assert ro.default_stages(16) == [1, 2, 4, 8, 1]
     with pytest.raises(ro.RolloutRefused):
         ro.default_stages(0)
+

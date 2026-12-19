@@ -1,5 +1,4 @@
 """B09 review round 1: measured values get into the scene with a source, through the shared number check."""
-
 import numpy as np
 import pytest
 
@@ -11,11 +10,7 @@ FRIC, MASS, RAD = "physics.ball.friction", "physics.ball.mass_kg", "geometry.bal
 
 def test_measured_values_carry_their_source(sim6_scene):
     new = measure(sim6_scene, {RAD: 0.021, MASS: 0.03}, "ruler-2026-12-14")
-    assert (
-        new.get(RAD) == 0.021
-        and new.values[RAD].source.tag == "measured"
-        and new.values[RAD].source.ref == "ruler-2026-12-14"
-    )
+    assert new.get(RAD) == 0.021 and new.values[RAD].source.tag == "measured" and new.values[RAD].source.ref == "ruler-2026-12-14"
     assert new.values[MASS].source.rank == 2
     assert sim6_scene.get(RAD) == 0.02  # the original is untouched
 
@@ -30,9 +25,7 @@ def test_one_element_keeps_its_own_source_and_the_value_is_the_weakest(sim6_scen
 
 
 def test_numpy_numbers_are_numbers(sim6_scene):
-    new = measure(
-        sim6_scene, {RAD: np.float64(0.021), "geometry.table.pos_m": np.array([0.15, 0.05, -0.01]).tolist()}, "r"
-    )
+    new = measure(sim6_scene, {RAD: np.float64(0.021), "geometry.table.pos_m": np.array([0.15, 0.05, -0.01]).tolist()}, "r")
     assert new.get(RAD) == 0.021
 
 
@@ -43,22 +36,9 @@ def test_a_bad_number_is_refused(sim6_scene, bad):
 
 
 def test_bad_keys_shapes_tags_refs_are_refused(sim6_scene):
-    for vals in (
-        {"geometry.nope": 1.0},
-        {"geometry.table.pos_m": 0.1},
-        {RAD: [0.02, 0.03]},
-        {f"{FRIC}[9]": 1.0},
-        {f"{RAD}[0]": 1.0},
-        {f"{FRIC}[x]": 1.0},
-        {"": 1.0},
-        {5: 1.0},
-        {},
-        [],
-        None,
-        {FRIC: 1.0},
-        {FRIC: (1.0, True, 0.1)},
-        {"geometry.table.pos_m": (0.1, float("nan"), 0.0)},
-    ):
+    for vals in ({"geometry.nope": 1.0}, {"geometry.table.pos_m": 0.1}, {RAD: [0.02, 0.03]}, {f"{FRIC}[9]": 1.0}, {f"{RAD}[0]": 1.0},
+                 {f"{FRIC}[x]": 1.0}, {"": 1.0}, {5: 1.0}, {}, [], None, {FRIC: 1.0}, {FRIC: (1.0, True, 0.1)},
+                 {"geometry.table.pos_m": (0.1, float("nan"), 0.0)}):
         with pytest.raises(MeasureError):
             measure(sim6_scene, vals, "r")
     for ref in ("", "  ", None, 5):
@@ -84,9 +64,7 @@ def test_it_does_not_overwrite_a_fitted_value(sim6_scene):
         measure(el, {f"{FRIC}[2]": 0.02}, "r")
     with pytest.raises(MeasureError, match="identified"):
         measure(el, {FRIC: (1.0, 0.005, 0.02)}, "r")
-    assert (
-        measure(el, {f"{FRIC}[0]": 1.1}, "r").values[FRIC].element_source(2).tag == "identified"
-    )  # the neighbour is fine
+    assert measure(el, {f"{FRIC}[0]": 1.1}, "r").values[FRIC].element_source(2).tag == "identified"  # the neighbour is fine
 
 
 def test_all_or_nothing(sim6_scene):
@@ -111,16 +89,11 @@ def test_with_element_checks(sim6_scene):
 
 def test_elements_must_agree_with_the_value_and_its_weakest_source():
     base = {"value": [1.0, 0.1, 0.1], "source": {"tag": "measured", "ref": "a"}}
-    good = {
-        **base,
-        "source": {"tag": "default", "ref": "b"},
-        "elements": [{"tag": "measured", "ref": "a"}, {"tag": "default", "ref": "b"}, {"tag": "measured", "ref": "a"}],
-    }
+    good = {**base, "source": {"tag": "default", "ref": "b"},
+            "elements": [{"tag": "measured", "ref": "a"}, {"tag": "default", "ref": "b"}, {"tag": "measured", "ref": "a"}]}
     Scene.build("sim6", {"physics.ball.friction": good})
-    for bad in (
-        {**good, "elements": good["elements"][:2]},  # wrong length
-        {**good, "source": {"tag": "measured", "ref": "a"}},  # the source is not the weakest element
-        {**good, "value": 1.0},
-    ):  # a scalar with elements
+    for bad in ({**good, "elements": good["elements"][:2]},  # wrong length
+                {**good, "source": {"tag": "measured", "ref": "a"}},  # the source is not the weakest element
+                {**good, "value": 1.0}):  # a scalar with elements
         with pytest.raises(SceneError):
             Scene.build("sim6", {"physics.ball.friction": bad})

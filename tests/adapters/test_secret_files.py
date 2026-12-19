@@ -2,7 +2,6 @@
 
 The on-prem stack (``deploy/compose.yaml``) gives the server only the path of each secret's file, never the value.
 """
-
 from __future__ import annotations
 
 import pytest
@@ -23,19 +22,10 @@ def test_the_file_is_read_raw_with_one_trailing_line_break_dropped(tmp_path, dat
     assert read_secret_file(_file(tmp_path, data), "X_FILE") == VALUE
 
 
-@pytest.mark.parametrize(
-    ("data", "why"),
-    [
-        (b"", "is empty"),
-        (b"\n", "is empty"),
-        (VALUE.encode() + b"\n\n", "one line"),
-        (VALUE.encode() + b"\nmore", "one line"),
-        (VALUE.encode() + b"\r\n", "one line"),
-        (b"\n" + VALUE.encode(), "one line"),
-        (VALUE.encode() + b"\0", "one line"),
-        (b"\xff\xfe" + b"x" * 20, "UTF-8"),
-    ],
-)
+@pytest.mark.parametrize(("data", "why"), [
+    (b"", "is empty"), (b"\n", "is empty"), (VALUE.encode() + b"\n\n", "one line"),
+    (VALUE.encode() + b"\nmore", "one line"), (VALUE.encode() + b"\r\n", "one line"),
+    (b"\n" + VALUE.encode(), "one line"), (VALUE.encode() + b"\0", "one line"), (b"\xff\xfe" + b"x" * 20, "UTF-8")])
 def test_a_file_that_is_not_one_line_of_text_is_refused_by_name_without_its_value(tmp_path, data, why):
     with pytest.raises(SecretFileError, match=why) as e:
         read_secret_file(_file(tmp_path, data), "X_FILE")
@@ -72,17 +62,10 @@ def test_env_secret_reads_the_file_or_the_variable_and_refuses_both(tmp_path, mo
 
 # ---------- the adapters ----------
 
-
 @pytest.fixture
 def clean(monkeypatch):
-    for k in (
-        "RPLAT_PG_PASSWORD",
-        "RPLAT_PG_PASSWORD_FILE",
-        "RPLAT_S3_ACCESS_KEY_ID",
-        "RPLAT_S3_ACCESS_KEY_ID_FILE",
-        "RPLAT_S3_SECRET_ACCESS_KEY",
-        "RPLAT_S3_SECRET_ACCESS_KEY_FILE",
-    ):
+    for k in ("RPLAT_PG_PASSWORD", "RPLAT_PG_PASSWORD_FILE", "RPLAT_S3_ACCESS_KEY_ID", "RPLAT_S3_ACCESS_KEY_ID_FILE",
+              "RPLAT_S3_SECRET_ACCESS_KEY", "RPLAT_S3_SECRET_ACCESS_KEY_FILE"):
         monkeypatch.delenv(k, raising=False)
     return monkeypatch
 

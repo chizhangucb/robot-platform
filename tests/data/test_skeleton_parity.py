@@ -4,7 +4,6 @@ The skeleton keeps the per-topic ``sequence`` counters itself and derives event 
 its run through ``SessionWriter`` and rebuilding the index from the file must give the same ids, the same counters,
 the same commit records and the same frames.
 """
-
 import importlib.util
 import sys
 from pathlib import Path
@@ -36,17 +35,9 @@ def replay(sk, tmp_path):
     reset_stations()
     ses = run.session
     clock = Clock(ses.started_at_ns)
-    meta = SessionMeta(
-        session_id=ses.id,
-        workspace_id=ses.workspace_id,
-        station_id=ses.station_id,
-        snapshot_id=ses.snapshot_id,
-        snapshot_digest=ses.snapshot_digest,
-        mode=ses.mode,
-        operator_id=ses.operator_id,
-        planner_adapter=ses.planner_adapter,
-        started_at_ns=ses.started_at_ns,
-    )
+    meta = SessionMeta(session_id=ses.id, workspace_id=ses.workspace_id, station_id=ses.station_id,
+                       snapshot_id=ses.snapshot_id, snapshot_digest=ses.snapshot_digest, mode=ses.mode,
+                       operator_id=ses.operator_id, planner_adapter=ses.planner_adapter, started_at_ns=ses.started_at_ns)
     path = tmp_path / "raw" / f"{ses.id}.mcap"
     path.parent.mkdir()
     w = SessionWriter(path, meta, clock_ns=clock)
@@ -69,31 +60,16 @@ def replay(sk, tmp_path):
                 if f.policy_call_id not in sent_call:
                     sent_call.add(f.policy_call_id)
                     c = calls[f.policy_call_id]
-                    w.chunk(
-                        c.response_time_ns,
-                        policy_call_id=c.id,
-                        checkpoint_id=c.checkpoint_id,
-                        names=[f"{sk.ARM}/{j}" for j in sk.JOINTS],
-                        horizon=c.horizon,
-                        dt=c.dt,
-                        data=[0.0] * (c.horizon * len(sk.JOINTS)),
-                        request_ns=c.request_time_ns,
-                        obs_capture_ns=c.obs_capture_time_ns,
-                        observations=[(o.topic, o.log_time_ns, seq) for o in c.observations],
-                    )
+                    w.chunk(c.response_time_ns, policy_call_id=c.id, checkpoint_id=c.checkpoint_id,
+                            names=[f"{sk.ARM}/{j}" for j in sk.JOINTS], horizon=c.horizon, dt=c.dt,
+                            data=[0.0] * (c.horizon * len(sk.JOINTS)), request_ns=c.request_time_ns,
+                            obs_capture_ns=c.obs_capture_time_ns,
+                            observations=[(o.topic, o.log_time_ns, seq) for o in c.observations])
                 w.action_commanded(sk.ARM, f.log_time_ns, list(f.commanded))
                 w.action_applied(sk.ARM, f.applied_time_ns, list(f.applied))
-                w.control_step(
-                    sk.ARM,
-                    f.log_time_ns,
-                    f.step,
-                    control_source=f.control_source,
-                    takeover_phase=f.takeover_phase,
-                    policy_call_id=f.policy_call_id,
-                    chunk_offset=f.chunk_offset,
-                    flags=f.flags,
-                    applied_time_ns=f.applied_time_ns,
-                )
+                w.control_step(sk.ARM, f.log_time_ns, f.step, control_source=f.control_source,
+                               takeover_phase=f.takeover_phase, policy_call_id=f.policy_call_id,
+                               chunk_offset=f.chunk_offset, flags=f.flags, applied_time_ns=f.applied_time_ns)
         elif ev.type == "episode_end":
             clock.t = ev.log_time_ns
             w.end_episode(plain(ev)["reason"], t_ns=ev.log_time_ns)
@@ -122,10 +98,7 @@ def test_the_written_file_gives_the_ids_and_counters_the_skeleton_derived(replay
         s = streams[want.topic]
         assert s.id == want.id
         assert (s.message_count, s.first_log_time_ns, s.last_log_time_ns) == (
-            want.message_count,
-            want.first_log_time_ns,
-            want.last_log_time_ns,
-        ), want.topic
+            want.message_count, want.first_log_time_ns, want.last_log_time_ns), want.topic
         assert (s.schema_name, s.kind, s.role) == (want.schema_name, want.kind, want.role)
         assert s.names == want.names and s.nominal_hz == want.nominal_hz
 
@@ -135,22 +108,8 @@ def test_the_episodes_and_frames_read_back_as_the_skeleton_wrote_them(replay, tm
     idx = Index(tmp_path / "index")
     idx.ingest(path)
     for got, want in zip(idx.episodes(run.session.id), run.episodes):
-        for f in (
-            "id",
-            "index",
-            "task_id",
-            "task_version",
-            "trial_plan_id",
-            "trial_index",
-            "checkpoint_id",
-            "source",
-            "start_time_ns",
-            "end_time_ns",
-            "end_reason",
-            "arms",
-            "num_frames",
-            "initial_condition",
-        ):
+        for f in ("id", "index", "task_id", "task_version", "trial_plan_id", "trial_index", "checkpoint_id", "source",
+                  "start_time_ns", "end_time_ns", "end_reason", "arms", "num_frames", "initial_condition"):
             assert getattr(got, f) == getattr(want, f), f
         assert got.validity_flags == ()
     frames = list(SessionReader(path).frames())
@@ -161,9 +120,5 @@ def test_the_episodes_and_frames_read_back_as_the_skeleton_wrote_them(replay, tm
     ses = idx.session(run.session.id)
     assert ses.policy_loads == run.session.policy_loads  # rebuilt from the policy_load event alone
     assert (ses.station_id, ses.snapshot_id, ses.snapshot_digest, ses.started_at_ns, ses.ended_at_ns) == (
-        run.session.station_id,
-        run.session.snapshot_id,
-        run.session.snapshot_digest,
-        run.session.started_at_ns,
-        run.session.ended_at_ns,
-    )
+        run.session.station_id, run.session.snapshot_id, run.session.snapshot_digest, run.session.started_at_ns,
+        run.session.ended_at_ns)

@@ -6,7 +6,6 @@ past is refused; the episode still commits with every camera caught up; a stop n
 is gone when the run ends, however it ends. A session on sim time keeps drawing on the loop's thread, the same every
 run.
 """
-
 import os
 import signal
 import subprocess
@@ -60,13 +59,8 @@ def workers(monkeypatch):
 
 def _session(tmp_path, **kw):
     kw = {"episodes": 2, "episode_s": 0.6, "policy_name": "scripted", **kw}
-    return run_sim_session(
-        Platform.ephemeral(tmp_path / "home"),
-        SimWiring(control_hz=50.0),
-        workspace_id=snap.LOCAL_WORKSPACE_ID,
-        allow_fakes=True,
-        **kw,
-    )
+    return run_sim_session(Platform.ephemeral(tmp_path / "home"), SimWiring(control_hz=50.0),
+                           workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, **kw)
 
 
 def _camera_times(path) -> dict[str, list[int]]:
@@ -90,12 +84,8 @@ def test_a_real_time_session_draws_its_cameras_in_a_worker_and_records_them_true
     # real one): not asserted here, where other jobs may share the machine
     status = {c.name: c.status for c in rep.checks}
     assert {k: v for k, v in status.items() if k != "stream_rate"} == {
-        "repeated_frames": "pass",
-        "frame_age": "pass",
-        "missing_fields": "pass",
-        "timestamp_order": "pass",
-        "warm_up": "pass",
-    }, rep.render()
+        "repeated_frames": "pass", "frame_age": "pass", "missing_fields": "pass", "timestamp_order": "pass",
+        "warm_up": "pass"}, rep.render()
 
 
 def test_a_sim_time_session_draws_on_the_loops_thread_the_same_every_run(tmp_path, workers):
@@ -161,12 +151,8 @@ def test_a_frame_read_again_is_recorded_once_under_its_own_capture_time(tmp_path
     # every observation a chunk names is a message in the file
     rd = r.read()
     recorded = {(m.topic, m.log_time_ns, m.sequence) for c in CAMS for m in rd.messages([camera_topic(c)])}
-    named = [
-        o
-        for m in rd.messages(["/policy/chunk"])
-        for o in zip(m.data["obs_topics"], m.data["obs_log_time"], m.data["obs_sequence"])
-        if o[0].startswith("/camera")
-    ]
+    named = [o for m in rd.messages(["/policy/chunk"]) for o in zip(m.data["obs_topics"], m.data["obs_log_time"],
+                                                                     m.data["obs_sequence"]) if o[0].startswith("/camera")]
     assert all(tuple(o) in recorded for o in named)
 
 
@@ -232,9 +218,8 @@ def test_a_ctrl_c_mid_session_seals_the_file_and_ends_the_worker(tmp_path, worke
     assert len(sessions) == 1 and SessionReader(sessions[0]).sealed
 
 
-def test_a_hung_camera_worker_ends_the_episode_held_by_name_and_the_run_still_ends_clean(
-    tmp_path, workers, monkeypatch
-):
+def test_a_hung_camera_worker_ends_the_episode_held_by_name_and_the_run_still_ends_clean(tmp_path, workers,
+                                                                                         monkeypatch):
     monkeypatch.setattr(simsens, "WORKER_STALL_S", 0.3)
     from rplat.station import loop as L
 
@@ -303,11 +288,8 @@ def test_a_camera_that_fails_mid_run_is_one_named_line_at_the_command_not_a_trac
         return real(self)
 
     monkeypatch.setattr(simsens.SimSensors, "read", read)
-    args = (
-        ["collect", "--station", "sim6", "--teleop", "scripted_expert"]
-        if command == "collect"
-        else ["run", "--station", "sim6", "--policy", "scripted"]
-    )
+    args = (["collect", "--station", "sim6", "--teleop", "scripted_expert"] if command == "collect"
+            else ["run", "--station", "sim6", "--policy", "scripted"])
     r = CliRunner().invoke(build_app(), [*args, "-n", "1", "--episode-s", "2", "--sim-time"])
     assert r.exit_code == 1, r.output
     assert not isinstance(r.exception, RuntimeError), r.exception
@@ -318,9 +300,8 @@ def test_a_camera_that_fails_mid_run_is_one_named_line_at_the_command_not_a_trac
 
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")  # one lands in a finalizer
-def test_a_ctrl_c_at_any_line_of_the_stations_close_in_a_session_leaves_no_worker_and_no_hang(
-    tmp_path, workers, monkeypatch
-):
+def test_a_ctrl_c_at_any_line_of_the_stations_close_in_a_session_leaves_no_worker_and_no_hang(tmp_path, workers,
+                                                                                             monkeypatch):
     """Round 2 (Codex): a Ctrl-C at the first line of the camera worker's close, as the session closed its station,
     left the worker running after the session, a collection and 1.5 s. Here it lands at every line of the station's
     close in turn (the station's, the sensors', the worker's, the end of its process), until one session closes it
@@ -360,15 +341,8 @@ def test_a_ctrl_c_at_any_line_of_the_stations_close_in_a_session_leaves_no_worke
         home = tmp_path / f"k{k}"
         t = time.monotonic()
         try:
-            run_sim_session(
-                Platform.ephemeral(home),
-                SimWiring(control_hz=50.0),
-                workspace_id=snap.LOCAL_WORKSPACE_ID,
-                allow_fakes=True,
-                episodes=1,
-                episode_s=0.1,
-                policy_name="scripted",
-            )
+            run_sim_session(Platform.ephemeral(home), SimWiring(control_hz=50.0), workspace_id=snap.LOCAL_WORKSPACE_ID,
+                            allow_fakes=True, episodes=1, episode_s=0.1, policy_name="scripted")
         except KeyboardInterrupt:
             assert landed[-1:] == [k]
         took = time.monotonic() - t

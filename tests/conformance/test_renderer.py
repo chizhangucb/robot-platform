@@ -1,5 +1,4 @@
 """Renderer conformance: images of the asked size and type, unknown cameras refused, depth when declared."""
-
 import numpy as np
 import pytest
 from harness import lacks, needs, slot_targets

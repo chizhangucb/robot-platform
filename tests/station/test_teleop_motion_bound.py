@@ -3,7 +3,6 @@ since the last accepted target, never by a step count. A bursty, stalled or late
 
 Unit tests drive ``TeleopDriver`` on a hand-set clock; the loop tests run a hostile leader on sim6 and sim7 through
 the control loop and System 0 and read what the arm got."""
-
 import math
 
 import numpy as np
@@ -55,11 +54,8 @@ class Leader:
         self.t = 0
 
     def action_spec(self):
-        return ActionSpec(
-            parts=[
-                ActionPart(arm=ROLE, space="joint_position", reference="absolute", units="rad", components=self.names)
-            ]
-        )
+        return ActionSpec(parts=[ActionPart(arm=ROLE, space="joint_position", reference="absolute", units="rad",
+                                            components=self.names)])
 
     def read(self):
         self.t += 1
@@ -67,17 +63,9 @@ class Leader:
 
 
 def make(clock, dev, spc=2):
-    return TeleopDriver(
-        dev,
-        arm=ROLE,
-        joints=JOINTS,
-        horizon=spc + 2,
-        dt=1 / RATE,
-        clock_ns=clock,
-        max_step=dict.fromkeys(JOINTS, STEP),
-        max_speed=dict.fromkeys(JOINTS, SPEED),
-        steps_per_call=spc,
-    )
+    return TeleopDriver(dev, arm=ROLE, joints=JOINTS, horizon=spc + 2, dt=1 / RATE, clock_ns=clock,
+                        max_step=dict.fromkeys(JOINTS, STEP), max_speed=dict.fromkeys(JOINTS, SPEED),
+                        steps_per_call=spc)
 
 
 def call(drv, pose=(0.0,) * 6):
@@ -192,17 +180,9 @@ def test_the_first_reading_of_a_take_is_held_to_one_calls_worth_from_the_followe
 
 def test_a_slower_station_speed_limit_tightens_the_bound():
     clock, dev = Clock(), Leader()
-    drv = TeleopDriver(
-        dev,
-        arm=ROLE,
-        joints=JOINTS,
-        horizon=4,
-        dt=1 / RATE,
-        clock_ns=clock,
-        max_step=dict.fromkeys(JOINTS, STEP),
-        max_speed={**dict.fromkeys(JOINTS, SPEED), "gripper": 0.5},
-        steps_per_call=2,
-    )
+    drv = TeleopDriver(dev, arm=ROLE, joints=JOINTS, horizon=4, dt=1 / RATE, clock_ns=clock,
+                       max_step=dict.fromkeys(JOINTS, STEP), max_speed={**dict.fromkeys(JOINTS, SPEED), "gripper": 0.5},
+                       steps_per_call=2)
     call(drv)
     clock.advance(0.04)
     dev.values[5] = 0.03  # 0.5 rad/s x 0.04 s = 0.02
@@ -211,46 +191,19 @@ def test_a_slower_station_speed_limit_tightens_the_bound():
     assert "gripper" in str(e.value)
 
 
-@pytest.mark.parametrize(
-    "max_speed",
-    [
-        None,
-        {},
-        dict.fromkeys(JOINTS, float("nan")),
-        dict.fromkeys(JOINTS, 0.0),
-        dict.fromkeys(JOINTS, -1.0),
-        dict.fromkeys(JOINTS, True),
-    ],
-)
+@pytest.mark.parametrize("max_speed", [None, {}, dict.fromkeys(JOINTS, float("nan")), dict.fromkeys(JOINTS, 0.0),
+                                       dict.fromkeys(JOINTS, -1.0), dict.fromkeys(JOINTS, True)])
 def test_a_driver_without_a_speed_limit_for_every_joint_is_refused(max_speed):
     with pytest.raises(ValueError, match="max_speed"):
-        TeleopDriver(
-            Leader(),
-            arm=ROLE,
-            joints=JOINTS,
-            horizon=4,
-            dt=0.02,
-            clock_ns=Clock(),
-            max_step=dict.fromkeys(JOINTS, STEP),
-            max_speed=max_speed,
-            steps_per_call=2,
-        )
+        TeleopDriver(Leader(), arm=ROLE, joints=JOINTS, horizon=4, dt=0.02, clock_ns=Clock(),
+                     max_step=dict.fromkeys(JOINTS, STEP), max_speed=max_speed, steps_per_call=2)
 
 
 @pytest.mark.parametrize("dt", [0, -0.02, float("nan"), float("inf"), True])
 def test_a_driver_without_a_finite_period_is_refused(dt):
     with pytest.raises(ValueError, match="dt"):
-        TeleopDriver(
-            Leader(),
-            arm=ROLE,
-            joints=JOINTS,
-            horizon=4,
-            dt=dt,
-            clock_ns=Clock(),
-            max_step=dict.fromkeys(JOINTS, STEP),
-            max_speed=dict.fromkeys(JOINTS, SPEED),
-            steps_per_call=2,
-        )
+        TeleopDriver(Leader(), arm=ROLE, joints=JOINTS, horizon=4, dt=dt, clock_ns=Clock(),
+                     max_step=dict.fromkeys(JOINTS, STEP), max_speed=dict.fromkeys(JOINTS, SPEED), steps_per_call=2)
 
 
 @pytest.mark.parametrize("elapsed", [float("nan"), -1.0, float("inf")])
@@ -274,11 +227,8 @@ class Hostile:
         self.log: list[tuple[int, float]] = []  # (read in take, pan offset)
 
     def action_spec(self):
-        return ActionSpec(
-            parts=[
-                ActionPart(arm=ROLE, space="joint_position", reference="absolute", units="rad", components=self.names)
-            ]
-        )
+        return ActionSpec(parts=[ActionPart(arm=ROLE, space="joint_position", reference="absolute", units="rad",
+                                            components=self.names)])
 
     def connect(self):
         pass
@@ -330,7 +280,7 @@ def run(tmp_path, model, script, episode_s=1.0):
 
     def spy(inp):
         ch = inner(inp)
-        accepted.append((r.loop._now(), np.asarray(ch.data[: len(names)], dtype=float)))
+        accepted.append((r.loop._now(), np.asarray(ch.data[:len(names)], dtype=float)))
         return ch
 
     r.driver.infer = spy
@@ -377,9 +327,8 @@ def test_a_leader_inside_the_speed_limit_runs_the_whole_episode_and_the_follower
 
 
 @pytest.mark.parametrize("model", ["sim6", "sim7"])
-@pytest.mark.parametrize(
-    "script,why", [(burst, "jump"), (stall_then_jump, "jump"), (huge, "jump"), (nan, "not_finite")]
-)
+@pytest.mark.parametrize("script,why", [(burst, "jump"), (stall_then_jump, "jump"), (huge, "jump"),
+                                        (nan, "not_finite")])
 def test_a_hostile_leader_is_refused_held_and_never_followed(tmp_path, model, script, why):
     r, dev, accepted, err = run(tmp_path, model, script)
     assert err is not None and f"({why})" in str(err), err

@@ -12,7 +12,6 @@ another thread at most ``FLIGHT_WAIT_S``, so no reader can wait on itself. The h
 flight lock is replaced by one that refuses at once (instead of waiting for good) when the thread holding it asks
 for it again, so the old code fails these tests rather than hanging them.
 """
-
 import os
 import sys
 import signal
@@ -257,14 +256,8 @@ def test_every_lock_on_a_stop_signals_follow_up_path_is_re_entrant(tmp_path):
     arm = FakeArm()
     arm.connect()
     s0 = System0(arm, SafetyLimits.from_equipment(arm.equipment(), watchdog_s=2.0, max_step=10.0))
-    meta = SessionMeta(
-        session_id=new_id("ses"),
-        workspace_id=new_id("ws"),
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="0" * 64,
-        mode="sim",
-    )
+    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
+                       snapshot_id=new_id("snap"), snapshot_digest="0" * 64, mode="sim")
     w = SessionWriter(tmp_path / "s.mcap", meta)
     try:
         assert isinstance(s0._flight_lock, rlock)
@@ -312,14 +305,8 @@ def _stuck_rig(tmp_path):
 
     arm = NeverReturns()
     arm.connect()
-    meta = SessionMeta(
-        session_id=new_id("ses"),
-        workspace_id=new_id("ws"),
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="0" * 64,
-        mode="sim",
-    )
+    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
+                       snapshot_id=new_id("snap"), snapshot_digest="0" * 64, mode="sim")
     path = tmp_path / "s.mcap"
     w = SessionWriter(path, meta)
 
@@ -558,14 +545,8 @@ def _dropped_rig(tmp_path, arm):
     from rplat.schema.ids import new_id
 
     arm.connect()
-    meta = SessionMeta(
-        session_id=new_id("ses"),
-        workspace_id=new_id("ws"),
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="0" * 64,
-        mode="sim",
-    )
+    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
+                       snapshot_id=new_id("snap"), snapshot_digest="0" * 64, mode="sim")
     path = tmp_path / "s.mcap"
     w = SessionWriter(path, meta)
 
@@ -843,12 +824,8 @@ def test_a_second_stop_never_lands_inside_refuse_while_system0s_lock_is_held(mon
                 seen["raised_in_refuse"].append(type(e).__name__)
         return None
 
-    monkeypatch.setattr(
-        System0,
-        "_flight_busy",
-        property(lambda self: self.__dict__.get("_flight_busy", False), lambda self, v: busy_set(v)),
-        raising=False,
-    )
+    monkeypatch.setattr(System0, "_flight_busy", property(lambda self: self.__dict__.get("_flight_busy", False),
+                                                          lambda self, v: busy_set(v)), raising=False)
     with pytest.raises(KeyboardInterrupt):
         with stop_signals.armed(s0):
             old = sys.gettrace()
@@ -953,7 +930,6 @@ class NestsTheCut(FakeArm):
         if self.writes == K:
             self.entered.set()
             if self.how == "fin":
-
                 class Finalized:
                     def __del__(self) -> None:
                         with stop_signals.device_call():

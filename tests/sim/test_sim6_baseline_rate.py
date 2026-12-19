@@ -1,5 +1,4 @@
 """The blind scripted baseline's success rate over seeded balls: about half, so a gain is measurable in a demo."""
-
 from sim6_loop import make_station, run_scripted
 
 from rplat.adapters.robot.sim6 import BALL_JITTER

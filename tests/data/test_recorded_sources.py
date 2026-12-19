@@ -1,5 +1,4 @@
 """Rollout and watch: thin sources over recorded sessions. Nothing gets out that a check would stop."""
-
 from pathlib import Path
 
 import pytest
@@ -16,19 +15,8 @@ from rplat.schema import new_id
 JOINTS = ("shoulder_pan", "elbow_flex", "gripper")
 
 
-def session(
-    raw: Path,
-    idx: Index | None,
-    mode="autonomous",
-    *,
-    source="policy",
-    phase="autonomous",
-    flags=(),
-    steps=20,
-    joints=True,
-    commands=True,
-    ingest=True,
-) -> Path:
+def session(raw: Path, idx: Index | None, mode="autonomous", *, source="policy", phase="autonomous", flags=(),
+            steps=20, joints=True, commands=True, ingest=True) -> Path:
     clock = Clock()
     meta = new_meta(mode=mode, started_at_ns=clock.t)
     raw.mkdir(parents=True, exist_ok=True)
@@ -41,16 +29,8 @@ def session(
         q = [0.02 * i] * 3
         w.joint_states("follower", t, q)
         w.action_commanded("follower", t, [x + 0.01 for x in q])
-        w.control_step(
-            "follower",
-            t,
-            i,
-            control_source=source,
-            takeover_phase=phase,
-            flags=flags,
-            policy_call_id=call if source == "policy" else "",
-            chunk_offset=i if source == "policy" else None,
-        )
+        w.control_step("follower", t, i, control_source=source, takeover_phase=phase, flags=flags,
+                       policy_call_id=call if source == "policy" else "", chunk_offset=i if source == "policy" else None)
     w.end_episode(t_ns=clock.t)
     t = clock.tick(STEP)
     w.joint_states("follower", t, [0.0] * 3)
@@ -107,15 +87,12 @@ def test_a_round_trip_through_the_sink_passes_the_gate(tmp_path, kind):
     abandon(ws)
 
 
-@pytest.mark.parametrize(
-    "why,kw,note",
-    [
-        ("a human step", {"source": "human"}, "not autonomous"),
-        ("a takeover phase", {"phase": "correcting"}, "not autonomous"),
-        ("a pause", {"phase": "pause"}, "not autonomous"),
-        ("a stop latch", {"source": "safety_override", "flags": ("stop_latch",)}, "not autonomous"),
-    ],
-)
+@pytest.mark.parametrize("why,kw,note", [
+    ("a human step", {"source": "human"}, "not autonomous"),
+    ("a takeover phase", {"phase": "correcting"}, "not autonomous"),
+    ("a pause", {"phase": "pause"}, "not autonomous"),
+    ("a stop latch", {"source": "safety_override", "flags": ("stop_latch",)}, "not autonomous"),
+])
 def test_an_episode_with_a_person_or_a_takeover_is_left_out_whole(tmp_path, kind, why, kw, note):
     cls, mode = kind
     raw, idx = tmp_path / "raw", Index(tmp_path / "idx")
@@ -139,9 +116,8 @@ def test_a_session_that_fails_the_gate_gives_nothing(tmp_path, kind):
         t = clock.tick(STEP)
         w.joint_states("follower", t, [0.0] * 3)
         w.action_commanded("follower", t, [0.5 * i] * 3)
-        w.control_step(
-            "follower", t, i, control_source="policy", takeover_phase="autonomous", policy_call_id=call, chunk_offset=i
-        )
+        w.control_step("follower", t, i, control_source="policy", takeover_phase="autonomous", policy_call_id=call,
+                       chunk_offset=i)
     w.end_episode(t_ns=clock.t)
     w.joint_states("follower", clock.tick(STEP), [0.0] * 3)
     w.poll()
@@ -175,9 +151,7 @@ def test_a_file_changed_since_it_was_indexed_gives_nothing(tmp_path, kind, monke
     cls, mode = kind
     raw, idx = tmp_path / "raw", Index(tmp_path / "idx")
     session(raw, idx, mode)
-    monkeypatch.setattr(
-        "rplat.data.session.sha256_file", lambda path: "0" * 64
-    )  # the bytes are no longer the hashed ones
+    monkeypatch.setattr("rplat.data.session.sha256_file", lambda path: "0" * 64)  # the bytes are no longer the hashed ones
     src, eps = take(cls, raw, tmp_path / "idx")
     assert eps == [] and "differ from the hash" in next(iter(src.skipped.values()))
 
@@ -196,9 +170,8 @@ def test_a_session_of_two_arms_needs_the_arm_named(tmp_path):
         for role in ("left", "right"):
             w.joint_states(role, t, [0.02 * i] * 3)
             w.action_commanded(role, t, [0.02 * i + 0.01] * 3)
-            w.control_step(
-                role, t, i, control_source="policy", takeover_phase="autonomous", policy_call_id=call, chunk_offset=i
-            )
+            w.control_step(role, t, i, control_source="policy", takeover_phase="autonomous", policy_call_id=call,
+                           chunk_offset=i)
     w.end_episode(t_ns=clock.t)
     for role in ("left", "right"):
         w.joint_states(role, clock.tick(STEP), [0.0] * 3)

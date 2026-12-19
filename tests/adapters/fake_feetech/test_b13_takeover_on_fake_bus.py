@@ -2,7 +2,6 @@
 real-flagged SO-101 adapters on it, on a real clock. It completes; every follower write is a System 0 command and
 moves no joint further than System 0's step limit at the wire; leader auto-sync obeys the same bound; leader torque
 goes on for the sync, off at release and on again at the handback, nothing else."""
-
 import numpy as np
 import pytest
 from b13_kit import FULL, EveryStation, rad_per_tick, run_takeover
@@ -92,19 +91,14 @@ def _cancel_in_blend_in(machine, leader):
 def _let_go(state):
     def script(machine, leader):
         leader.pedal = lambda: machine.state != state  # the person's pedal comes up in ``state``
-
     return script
 
 
-@pytest.mark.parametrize(
-    "script,out",
-    [
-        (_cancel_in_blend_in, "wait_policy"),
-        (_let_go("blend_in"), "wait_policy"),
-        (_let_go("correcting"), "handback"),
-    ],
-    ids=["cancel_in_blend_in", "let_go_in_blend_in", "let_go_in_correcting"],
-)
+@pytest.mark.parametrize("script,out", [
+    (_cancel_in_blend_in, "wait_policy"),
+    (_let_go("blend_in"), "wait_policy"),
+    (_let_go("correcting"), "handback"),
+], ids=["cancel_in_blend_in", "let_go_in_blend_in", "let_go_in_correcting"])
 def test_a_cancel_or_a_let_go_after_release_leaves_the_leader_held_on_the_bus(tmp_path, script, out):
     from rplat.adapters.meta.fake import FakeMetaStore
     from rplat.safety import SPENT, reset_stations

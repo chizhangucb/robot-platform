@@ -1,5 +1,4 @@
 """`rplat agent run`: the session runs as `rplat run` does while a sync worker process sends what it records."""
-
 import json
 
 import pytest
@@ -24,10 +23,8 @@ def _env(tmp_path, monkeypatch):
 
 def server_yaml(tmp_path, folder="srv"):
     p = tmp_path / f"{folder}.yaml"
-    p.write_text(
-        f"meta: {{adapter: sqlite, config: {{path: {tmp_path}/{folder}/meta.db}}}}\n"
-        f"blob: {{adapter: local, config: {{root: {tmp_path}/{folder}/blobs}}}}\n"
-    )
+    p.write_text(f"meta: {{adapter: sqlite, config: {{path: {tmp_path}/{folder}/meta.db}}}}\n"
+                 f"blob: {{adapter: local, config: {{root: {tmp_path}/{folder}/blobs}}}}\n")
     return p
 
 
@@ -38,25 +35,8 @@ def agent(*args):
 def test_agent_run_records_locally_and_the_server_ends_with_the_same(tmp_path):
     (tmp_path / "srv").mkdir()
     srv = server_yaml(tmp_path)
-    out = agent(
-        "run",
-        "--server",
-        str(srv),
-        "--station",
-        "sim6",
-        "--policy",
-        "scripted",
-        "-n",
-        "2",
-        "--episode-s",
-        "0.5",
-        "--sim-time",
-        "--interval-s",
-        "0.2",
-        "--wait-s",
-        "20",
-        "--json",
-    )
+    out = agent("run", "--server", str(srv), "--station", "sim6", "--policy", "scripted", "-n", "2",
+                "--episode-s", "0.5", "--sim-time", "--interval-s", "0.2", "--wait-s", "20", "--json")
     assert out.exit_code == 0, out.output
     d = json.loads(out.output)
     assert d["worker_exit"] == 0 and d["session"]["file_state"] == "sealed and indexed"
@@ -70,25 +50,8 @@ def test_agent_run_records_locally_and_the_server_ends_with_the_same(tmp_path):
 
 def test_agent_run_with_the_server_down_runs_the_session_and_buffers_it(tmp_path):
     srv = server_yaml(tmp_path, "down")  # its folder does not exist: unreachable
-    out = agent(
-        "run",
-        "--server",
-        str(srv),
-        "--station",
-        "sim6",
-        "--policy",
-        "scripted",
-        "-n",
-        "1",
-        "--episode-s",
-        "0.5",
-        "--sim-time",
-        "--interval-s",
-        "0.2",
-        "--wait-s",
-        "0.5",
-        "--json",
-    )
+    out = agent("run", "--server", str(srv), "--station", "sim6", "--policy", "scripted", "-n", "1",
+                "--episode-s", "0.5", "--sim-time", "--interval-s", "0.2", "--wait-s", "0.5", "--json")
     assert out.exit_code == 3, out.output
     d = json.loads(out.output)
     assert d["session"]["stopped"] is None and d["session"]["file_state"] == "sealed and indexed"
@@ -131,24 +94,15 @@ def test_follow_syncs_while_the_run_goes_on_then_drains():
     from rplat.store.sync import PassReport
 
     down = "server unreachable: ConnectionError"
-    passes = [
-        PassReport(records=2, blobs=1, bytes=10),
-        PassReport(stopped=down),
-        PassReport(stopped=down),
-        PassReport(),
-    ]
+    passes = [PassReport(records=2, blobs=1, bytes=10), PassReport(stopped=down), PassReport(stopped=down),
+              PassReport()]
     answers = iter([False, False, False, False, False, False, False, True])
     said = []
     assert follow(S(), interval_s=0.0, wait_s=7.0, finished=lambda t: next(answers), say=said.append) == "report"
     assert calls == ["scan", "push"] * 4 + [("drain", 7.0)]
     # one line per send, one when the server goes away, one when it is back: not one per pass while it is down
-    assert said == [
-        "sent 2 records and 1 files (10 bytes), refused 0",
-        f"pass stopped: {down}",
-        "server reachable again",
-        "session over: draining what is left",
-        f"pass stopped: {down}",
-    ]
+    assert said == ["sent 2 records and 1 files (10 bytes), refused 0", f"pass stopped: {down}",
+                    "server reachable again", "session over: draining what is left", f"pass stopped: {down}"]
 
 
 def test_the_worker_runs_at_the_lowest_cpu_priority(tmp_path):

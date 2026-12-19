@@ -1,5 +1,4 @@
 """The integrity gate as a pipeline step, and the link from a skipped check to a clean comparison."""
-
 from gate_faults import build
 
 from rplat import slots
@@ -16,10 +15,8 @@ def episode(ws, ses, sta, ep_id, index):
 def test_the_step_drops_only_the_failed_episode(tmp_path):
     path, (ep1, ep2) = build(tmp_path / "bad.mcap", "frozen_camera")
     r = gate_session(path)
-    eps = [
-        episode(r.workspace_id, r.session_id, r.station_id, ep1, 0),
-        episode(r.workspace_id, r.session_id, r.station_id, ep2, 1),
-    ]
+    eps = [episode(r.workspace_id, r.session_id, r.station_id, ep1, 0),
+           episode(r.workspace_id, r.session_id, r.station_id, ep2, 1)]
     out = slots.create("pipeline_step", "integrity").run(eps, {"sessions": {r.session_id: str(path)}})
     assert out.kept == (ep2,) and set(out.dropped) == {ep1}
     assert "repeated_frames" in out.dropped[ep1] and "/camera/cam_top" in out.dropped[ep1]
@@ -49,7 +46,6 @@ def test_an_excepted_session_goes_on_and_is_listed(tmp_path):
 
 # ---- an exception excludes the trials it covered from clean comparisons
 
-
 class World:
     def __init__(self, ws=None):
         from rplat.adapters.meta.fake import FakeMetaStore
@@ -57,38 +53,19 @@ class World:
 
         self.ws, self.task, self.station = ws or new_id("ws"), new_id("task"), new_id("sta")
         self.meta = FakeMetaStore()  # a real, stored judge: sim truth is a reference, its verdicts count as they are
-        self.judge = self.meta.put(
-            Judge(workspace_id=self.ws, name="sim_truth", kind="ground_truth", adapter="sim_truth")
-        ).id
+        self.judge = self.meta.put(Judge(workspace_id=self.ws, name="sim_truth", kind="ground_truth",
+                                         adapter="sim_truth")).id
         self.a, self.b = new_id("ck"), new_id("ck")
 
     def plan(self, n):
         ics = [InitialCondition(arm_start={"follower": [0.01 * i] * 6}, seed=i) for i in range(n)]
-        return build_plan(
-            workspace_id=self.ws,
-            task_id=self.task,
-            task_version=1,
-            station_id=self.station,
-            initial_conditions=ics,
-            checkpoint_ids=[self.a, self.b],
-            judge_id=self.judge,
-        )
+        return build_plan(workspace_id=self.ws, task_id=self.task, task_version=1, station_id=self.station,
+                          initial_conditions=ics, checkpoint_ids=[self.a, self.b], judge_id=self.judge)
 
     def trials(self, plan, episodes):
-        return [
-            Trial(
-                workspace_id=self.ws,
-                plan_id=plan.id,
-                index=s.index,
-                checkpoint_id=s.checkpoint_id,
-                station_id=s.station_id,
-                initial_condition=s.initial_condition,
-                success=s.contender == self.b,
-                judge_id=plan.judge_id,
-                episode_id=episodes.get(s.index),
-            )
-            for s in plan.trials
-        ]
+        return [Trial(workspace_id=self.ws, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
+                      station_id=s.station_id, initial_condition=s.initial_condition, success=s.contender == self.b,
+                      judge_id=plan.judge_id, episode_id=episodes.get(s.index)) for s in plan.trials]
 
 
 def exc_for(report, check, **scope):
@@ -129,9 +106,8 @@ def test_the_link_matches_on_check_and_scope(tmp_path):
 
     def linked(*excs):
         report = gate_session(path, exceptions=excs)
-        return [
-            t.index for t in trials_with_exceptions(trials, excs, {bad.session_id: report}, sessions) if t.exception_ids
-        ]
+        return [t.index for t in trials_with_exceptions(trials, excs, {bad.session_id: report}, sessions)
+                if t.exception_ids]
 
     assert linked(exc_for(bad, "frame_age", episode_id=e1)) == [0]  # one episode: one trial
     assert linked(exc_for(bad, "warm_up", session_id=bad.session_id)) == []  # a check that passed

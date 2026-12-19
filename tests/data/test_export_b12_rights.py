@@ -1,6 +1,5 @@
 """Merge of C05 with B12 (coordinator ruling): an export refuses an episode that carries B12's ``license_unknown``
 (or ``license_conflict``) mark, by name, whatever licence row or licence value sits beside it."""
-
 import pytest
 from dataset_helpers import World
 from export_helpers import admin_of, allow, pattern_specs, revision, side_door_license
@@ -21,11 +20,8 @@ def test_a_meta_copy_with_a_licence_and_an_unknown_mark_is_refused_by_name(world
     rev, ids = revision(world, pattern_specs(1))
     meta = world.platform.meta
     e = meta.get(Episode, ids[0])  # a side door: a licence value set beside the mark, no decision behind it
-    meta.update(
-        Episode,
-        ids[0],
-        rights=e.rights.model_copy(update={"license": "mit", "restrictions": (*e.rights.restrictions, mark)}),
-    )
+    meta.update(Episode, ids[0], rights=e.rights.model_copy(update={"license": "mit",
+                                                                    "restrictions": (*e.rights.restrictions, mark)}))
     d = export_decision(world.ds, ids[0], fmt)
     assert not d["allowed"] and mark in d["reason"] and ids[0] in d["reason"]
     with pytest.raises(ExportRefused, match=mark):
@@ -45,9 +41,8 @@ def test_a_licence_row_written_past_the_admin_check_never_makes_an_episode_expor
     with pytest.raises(ExportRefused, match=LICENSE_UNKNOWN):
         export_revision(world.ds, rev, "lerobot", tmp_path / "out")
     # an Admin's new decision clears it again
-    world.index.add_label(
-        ids[0], "license", "internal", member_id=admin_of(world.platform.meta, world.ws), meta=world.platform.meta
-    )
+    world.index.add_label(ids[0], "license", "internal", member_id=admin_of(world.platform.meta, world.ws),
+                          meta=world.platform.meta)
     world.ds.refresh()
     assert export_decision(world.ds, ids[0], "lerobot")["allowed"]
 
@@ -77,24 +72,10 @@ def test_a_licence_row_with_a_member_written_past_add_label_is_not_a_decision(wo
         member = "mem_0000000000000000"
     elif who == "engineer":
         member = derived_id("mem", world.ws, "engineer")
-        meta.put(
-            Member(
-                id=member,
-                workspace_id=world.ws,
-                kind="person",
-                display_name="bob@example.com",
-                login_subject="test-engineer",
-            )
-        )
-        meta.put(
-            Role(
-                id=derived_id("role", member, "engineer"),
-                workspace_id=world.ws,
-                member_id=member,
-                name="engineer",
-                granted_by=admin_of(meta, world.ws),
-            )
-        )
+        meta.put(Member(id=member, workspace_id=world.ws, kind="person", display_name="bob@example.com",
+                        login_subject="test-engineer"))
+        meta.put(Role(id=derived_id("role", member, "engineer"), workspace_id=world.ws, member_id=member,
+                      name="engineer", granted_by=admin_of(meta, world.ws)))
     else:
         member = admin_of(meta, world.ws)  # a real Admin's id, but the Admin never made this decision
     side_door_license(world.index, ids[0], "apache-2.0", member_id=member)

@@ -1,6 +1,5 @@
 """What the A11 tests share: people who sign in (fake login, A13's Access), a ledger, and a home with two trained
 checkpoints measured on this host, the second one deliberately worse."""
-
 from __future__ import annotations
 
 import shutil
@@ -24,13 +23,8 @@ def policy(cap: str = "50.00", ask: str = "5.00") -> SpendPolicy:
 
 
 def estimate(amount: str, provider: str = "gpu_cloud", resource: str = "gpu job") -> Estimate:
-    return Estimate(
-        amount=Decimal(amount),
-        currency="USD",
-        provider=provider,
-        resource=resource,
-        basis="test price, labelled as such",
-    )
+    return Estimate(amount=Decimal(amount), currency="USD", provider=provider, resource=resource,
+                    basis="test price, labelled as such")
 
 
 @dataclass
@@ -88,38 +82,16 @@ class Canned:
         self.meta = meta if meta is not None else FakeMetaStore()
         self.ws, self.a, self.b = ws or new_id("ws"), new_id("ck"), new_id("ck")
         # a real, stored judge (C09): sim truth is a reference, so its verdicts count as they are
-        self.judge = self.meta.put(
-            Judge(workspace_id=self.ws, name="sim_truth", kind="ground_truth", adapter="sim_truth")
-        ).id
+        self.judge = self.meta.put(Judge(workspace_id=self.ws, name="sim_truth", kind="ground_truth",
+                                         adapter="sim_truth")).id
         ics = [InitialCondition(arm_start={"follower": [0.01 * i] * 6}, seed=i) for i in range(n)]
-        self.plan = freeze(
-            self.meta,
-            build_plan(
-                workspace_id=self.ws,
-                task_id=new_id("task"),
-                task_version=1,
-                station_id=new_id("sta"),
-                initial_conditions=ics,
-                checkpoint_ids=[self.a, self.b],
-                judge_id=self.judge,
-                sequential=sequential,
-            ),
-        )
-        self.trials = [
-            self.meta.put(
-                Trial(
-                    workspace_id=self.ws,
-                    plan_id=self.plan.id,
-                    index=s.index,
-                    checkpoint_id=s.checkpoint_id,
-                    station_id=s.station_id,
-                    initial_condition=s.initial_condition,
-                    judge_id=self.judge,
-                    success=outcome(s.checkpoint_id == self.b, s.pair),
-                )
-            )
-            for s in self.plan.trials
-        ]
+        self.plan = freeze(self.meta, build_plan(
+            workspace_id=self.ws, task_id=new_id("task"), task_version=1, station_id=new_id("sta"),
+            initial_conditions=ics, checkpoint_ids=[self.a, self.b], judge_id=self.judge, sequential=sequential))
+        self.trials = [self.meta.put(Trial(
+            workspace_id=self.ws, plan_id=self.plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
+            station_id=s.station_id, initial_condition=s.initial_condition, judge_id=self.judge,
+            success=outcome(s.checkpoint_id == self.b, s.pair))) for s in self.plan.trials]
         self.result = compare(self.plan, self.trials, self.a, self.b, meta=self.meta)
         self.c = save_comparison(self.meta, self.result)
 
@@ -165,12 +137,8 @@ def pair_golden(tmp_path_factory) -> Pair:
 
     reset_stations()
     t = train_small(tmp_path_factory.mktemp("a11") / "home")
-    worse = train_checkpoint(
-        t.platform,
-        revision_id=t.revised.revision.id,
-        recipe=TrainRecipe.from_dict(recipe_dict(name="worse", steps=5)),
-        member_id=t.member,
-    )
+    worse = train_checkpoint(t.platform, revision_id=t.revised.revision.id,
+                             recipe=TrainRecipe.from_dict(recipe_dict(name="worse", steps=5)), member_id=t.member)
     for ck in (t.outcome.checkpoint.id, worse.checkpoint.id):
         _measure(t.platform, ck)
     reset_stations()

@@ -5,7 +5,6 @@ without its meta records is completed (2); two first collects make one station a
 that fails validation is skipped by name (ride-along); an interrupted seal is retried (ride-along); a writer that
 cannot start removes its file even when the close fails (ride-along).
 """
-
 import json
 import os
 import signal
@@ -49,9 +48,8 @@ def _stations():
 
 
 def collect(p, **kw):
-    args = dict(
-        teleop="sim_leader", episodes=1, episode_s=0.2, workspace_id=WS, allow_fakes=True, sim_time=True, threaded=False
-    )
+    args = dict(teleop="sim_leader", episodes=1, episode_s=0.2, workspace_id=WS, allow_fakes=True, sim_time=True,
+                threaded=False)
     return collect_sim_session(p, SimWiring(control_hz=50.0), **{**args, **kw})
 
 
@@ -61,41 +59,15 @@ def small_file(folder, *, sid=None, whole=True, bad_policy=False):
     folder.mkdir(parents=True, exist_ok=True)
     sid = sid or new_id("ses")
     path = folder / f"{sid}.mcap"
-    meta = SessionMeta(
-        session_id=sid,
-        workspace_id=WS,
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="ab" * 32,
-        mode="sim",
-        planner_adapter="none",
-        started_at_ns=1_000,
-    )
+    meta = SessionMeta(session_id=sid, workspace_id=WS, station_id=new_id("sta"), snapshot_id=new_id("snap"),
+                       snapshot_digest="ab" * 32, mode="sim", planner_adapter="none", started_at_ns=1_000)
     t = [1_000]
     w = SessionWriter(path, meta, clock_ns=lambda: t[0])
     if bad_policy:
-        spec = ActionSpec(
-            parts=[
-                ActionPart(
-                    arm="follower",
-                    space="joint_position",
-                    reference="absolute",
-                    units="rad",
-                    components=("shoulder_pan",),
-                )
-            ]
-        )
-        w.event(
-            "policy_load",
-            {
-                "checkpoint_id": new_id("ck"),
-                "norm_stats_id": None,
-                "inference_config": {},
-                "action_spec": spec.canonical_json(),
-                "action_spec_sha256": "0" * 64,
-            },
-            t_ns=2_000,
-        )
+        spec = ActionSpec(parts=[ActionPart(arm="follower", space="joint_position", reference="absolute",
+                                            units="rad", components=("shoulder_pan",))])
+        w.event("policy_load", {"checkpoint_id": new_id("ck"), "norm_stats_id": None, "inference_config": {},
+                                "action_spec": spec.canonical_json(), "action_spec_sha256": "0" * 64}, t_ns=2_000)
     if whole:
         w.event(WHOLE, {"episodes": 0}, t_ns=3_000)
     t[0] = 4_000
@@ -129,9 +101,8 @@ def test_catchup_never_indexes_a_failed_file_whose_failure_event_also_failed(tmp
     report: list[str] = []
     assert index_pending(p, report) == []
     assert not Index(p.home / "index").sessions()
-    assert report == [
-        f"not indexed: sessions/{first.session_id}.mcap: not sealed (a run may still be writing it, or a crash left it)"
-    ]
+    assert report == [f"not indexed: sessions/{first.session_id}.mcap: not sealed (a run may still be writing it, "
+                      "or a crash left it)"]
 
 
 def test_catchup_skips_a_sealed_file_that_never_said_it_was_whole(tmp_path):
@@ -155,11 +126,8 @@ def test_a_whole_collect_says_so_and_is_indexed(tmp_path):
 def _meta_complete(p, sid):
     idx = Index(p.home / "index")
     eps = [r["episode_id"] for r in idx.rows("episode") if r["session_id"] == sid]
-    return (
-        p.meta.try_get(Session, sid) is not None
-        and len(eps) > 0
-        and all(p.meta.try_get(Episode, e) is not None for e in eps)
-    )
+    return (p.meta.try_get(Session, sid) is not None and len(eps) > 0
+            and all(p.meta.try_get(Episode, e) is not None for e in eps))
 
 
 @pytest.mark.parametrize("kind", ["session", "episode"])
@@ -353,16 +321,8 @@ def test_ctrl_c_inside_finish_is_retried_and_the_session_is_sealed_and_indexed(t
 
 def test_a_sigint_in_the_middle_of_the_footer_is_held_until_the_file_is_sealed(tmp_path, monkeypatch):
     path = tmp_path / "x.mcap"
-    meta = SessionMeta(
-        session_id=new_id("ses"),
-        workspace_id=WS,
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="ab" * 32,
-        mode="sim",
-        planner_adapter="none",
-        started_at_ns=1_000,
-    )
+    meta = SessionMeta(session_id=new_id("ses"), workspace_id=WS, station_id=new_id("sta"), snapshot_id=new_id("snap"),
+                       snapshot_digest="ab" * 32, mode="sim", planner_adapter="none", started_at_ns=1_000)
     w = SessionWriter(path, meta, clock_ns=lambda: 2_000)
     w.event(WHOLE, {}, t_ns=2_000)
     real = mcap_io.Writer.finish
@@ -425,16 +385,8 @@ def _magics(path):
 
 def test_a_retry_after_a_failed_fsync_writes_the_footer_once(tmp_path, monkeypatch):
     path = tmp_path / "f.mcap"
-    meta = SessionMeta(
-        session_id=new_id("ses"),
-        workspace_id=WS,
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="ab" * 32,
-        mode="sim",
-        planner_adapter="none",
-        started_at_ns=1_000,
-    )
+    meta = SessionMeta(session_id=new_id("ses"), workspace_id=WS, station_id=new_id("sta"), snapshot_id=new_id("snap"),
+                       snapshot_digest="ab" * 32, mode="sim", planner_adapter="none", started_at_ns=1_000)
     w = SessionWriter(path, meta, clock_ns=lambda: 2_000)
     real = FileWriter.sync
     failed = []

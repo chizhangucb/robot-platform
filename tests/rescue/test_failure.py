@@ -1,7 +1,6 @@
 """The failure judge: the trivial detector always runs, a learned judge only beside it; agreement gives the tag and
 the cause, disagreement or no evidence gives unknown and needs_review; the labels land in the index for committed
 episodes only and read back through the normal reader."""
-
 import pytest
 
 from rplat.rescue.failure import FAILURE_TAGS, FailureJudge
@@ -28,24 +27,21 @@ class Learned(Judge):
         return Verdict(self.outcome, f"the model says {self.outcome}", 0.7)
 
 
-@pytest.mark.parametrize(
-    "facts, outcome, tag",
-    [
-        ({"end_reason": "finished", "in_tray": True, "alerts": []}, "success", None),
-        ({"end_reason": "finished", "in_tray": True, "alerts": ["drift"]}, "success", None),
-        ({"end_reason": "finished", "in_tray": False, "alerts": ["stuck"]}, "failure", "stuck"),
-        ({"end_reason": "finished", "in_tray": False, "alerts": ["failing", "drift"]}, "failure", "failing"),
-        ({"end_reason": "finished", "in_tray": False, "alerts": ["drift"]}, "failure", "missed"),
-        ({"end_reason": "stop_latch", "alerts": ["stuck"]}, "failure", "stopped"),
-        ({"end_reason": "aborted", "alerts": []}, "failure", "aborted"),
-        ({"end_reason": "finished", "alerts": []}, "unknown", "needs_review"),
-        ({"end_reason": "finished", "in_tray": "yes", "alerts": []}, "unknown", "needs_review"),
-        ({"end_reason": None, "in_tray": True}, "unknown", "needs_review"),
-        ({"end_reason": "finished", "in_tray": True, "alerts": "stuck"}, "unknown", "needs_review"),
-        ({"end_reason": "finished", "in_tray": True}, "unknown", "needs_review"),  # monitors not reported: unknown
-        ({"end_reason": "stop_latch"}, "unknown", "needs_review"),
-    ],
-)
+@pytest.mark.parametrize("facts, outcome, tag", [
+    ({"end_reason": "finished", "in_tray": True, "alerts": []}, "success", None),
+    ({"end_reason": "finished", "in_tray": True, "alerts": ["drift"]}, "success", None),
+    ({"end_reason": "finished", "in_tray": False, "alerts": ["stuck"]}, "failure", "stuck"),
+    ({"end_reason": "finished", "in_tray": False, "alerts": ["failing", "drift"]}, "failure", "failing"),
+    ({"end_reason": "finished", "in_tray": False, "alerts": ["drift"]}, "failure", "missed"),
+    ({"end_reason": "stop_latch", "alerts": ["stuck"]}, "failure", "stopped"),
+    ({"end_reason": "aborted", "alerts": []}, "failure", "aborted"),
+    ({"end_reason": "finished", "alerts": []}, "unknown", "needs_review"),
+    ({"end_reason": "finished", "in_tray": "yes", "alerts": []}, "unknown", "needs_review"),
+    ({"end_reason": None, "in_tray": True}, "unknown", "needs_review"),
+    ({"end_reason": "finished", "in_tray": True, "alerts": "stuck"}, "unknown", "needs_review"),
+    ({"end_reason": "finished", "in_tray": True}, "unknown", "needs_review"),  # monitors not reported: unknown
+    ({"end_reason": "stop_latch"}, "unknown", "needs_review"),
+])
 def test_the_trivial_detector_gives_the_outcome_tag_and_cause(facts, outcome, tag):
     lab = FailureJudge().label(EP, "ball_into_tray", facts)
     assert (lab.outcome, lab.tag) == (outcome, tag)
@@ -60,7 +56,8 @@ def test_a_learned_judge_runs_beside_the_trivial_detector_never_in_its_place():
     off = fj.label(EP, "t", {"end_reason": "finished", "in_tray": True, "alerts": []})
     assert (off.outcome, off.tag) == ("unknown", "needs_review")
     assert "disagree" in off.cause and "learned says failure" in off.cause
-    down = FailureJudge([Learned(boom=True)]).label(EP, "t", {"end_reason": "finished", "in_tray": True, "alerts": []})
+    down = FailureJudge([Learned(boom=True)]).label(EP, "t", {"end_reason": "finished", "in_tray": True,
+                                                              "alerts": []})
     assert (down.outcome, down.tag) == ("unknown", "needs_review") and "model server down" in down.cause
 
 

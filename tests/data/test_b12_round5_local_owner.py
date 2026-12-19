@@ -8,7 +8,6 @@ never "signed out". A caller that names a local owner is refused by name: the lo
 Every site (``add_label``, ``rplat data license``, the upgrade of older rows) reads login state and picks the
 decider through one function each.
 """
-
 import os
 from collections.abc import Mapping
 
@@ -137,10 +136,8 @@ STATES = {
     "blank_token": None,
     "dangling_symlink": lambda h, t: (h / "login.json").symlink_to(t / "missing"),
     "symlink_loop": _symlink_loop,
-    "symlink_to_a_file": lambda h, t: (
-        (t / "real.json").write_text('{"token": "t"}'),
-        (h / "login.json").symlink_to(t / "real.json"),
-    ),
+    "symlink_to_a_file": lambda h, t: ((t / "real.json").write_text('{"token": "t"}'),
+                                       (h / "login.json").symlink_to(t / "real.json")),
     "directory": lambda h, t: (h / "login.json").mkdir(),
     "unreadable": _unreadable,
     "empty": lambda h, t: (h / "login.json").write_text(""),
@@ -294,12 +291,8 @@ def _import(home, idx, tmp_path, name, **kw):
     from rplat.schema import new_id
 
     src = LeRobotImport(write_dataset(tmp_path / name, episodes=1, video=False, **kw))
-    written = write_sessions(
-        src.episodes(10**6),
-        Target(LOCAL, new_id("sta"), new_id("snap"), "ab" * 32, home / "raw"),
-        src.provenance(),
-        nominal_hz=src.fps,
-    )
+    written = write_sessions(src.episodes(10**6), Target(LOCAL, new_id("sta"), new_id("snap"), "ab" * 32,
+                                                         home / "raw"), src.provenance(), nominal_hz=src.fps)
     assert all(r.gate_passed for r in index_and_gate_all(written, idx))
     return next(e.id for e in idx.episodes() if e.session_id == written[0].session_id)
 
@@ -340,18 +333,10 @@ def _upgrade_state(plat, idx, roles):
             return [norm(v) for v in x]
         return "owner" if x == oid and oid else name.get(x, x)
 
-    rows = {
-        name[e]: (
-            idx.license_row(e)["value"],
-            norm(idx.license_row(e)["member_id"]),
-            license_row_recorded(plat.meta, LOCAL, idx.license_row(e)),
-        )
-        for e in roles.values()
-    }
-    events = {
-        k: norm(dict(e.data)) if (e := plat.meta.try_get(Event, i)) else None
-        for k, i in (("plan", upgrade_plan_id()), ("final", upgrade_event_id()))
-    }
+    rows = {name[e]: (idx.license_row(e)["value"], norm(idx.license_row(e)["member_id"]),
+                      license_row_recorded(plat.meta, LOCAL, idx.license_row(e))) for e in roles.values()}
+    events = {k: norm(dict(e.data)) if (e := plat.meta.try_get(Event, i)) else None
+              for k, i in (("plan", upgrade_plan_id()), ("final", upgrade_event_id()))}
     decided = sorted(norm(e.data["episode_id"]) for e in plat.meta.find(Event, type="license_decided"))
     return {"rows": rows, "events": events, "decided": decided, "owners": len(owners(plat.meta))}
 
@@ -378,11 +363,9 @@ def test_an_interrupted_upgrade_is_finished_by_the_next_run_to_the_same_state(ho
     def put(rec):
         kind = getattr(rec, "type", None)
         seen.append(kind)
-        if (
-            (where == "after_the_plan" and kind == "license_decided")
-            or (where == "after_some_records" and seen.count("license_decided") == 2)
-            or (where == "committed_but_no_final_event" and kind == "local_licence_upgrade")
-        ):
+        if ((where == "after_the_plan" and kind == "license_decided")
+                or (where == "after_some_records" and seen.count("license_decided") == 2)
+                or (where == "committed_but_no_final_event" and kind == "local_licence_upgrade")):
             raise KeyboardInterrupt(where)
         return real_put(rec)
 
@@ -409,30 +392,17 @@ def test_an_upgrade_record_with_other_content_is_refused_by_name(home, tmp_path)
     from rplat.api.local_owner import UpgradeRefused, upgrade_plan_id
 
     plat, idx, roles = _main_made_home(home, tmp_path)
-    plat.meta.put(
-        Event(
-            id=upgrade_plan_id(),
-            workspace_id=LOCAL,
-            type="local_licence_upgrade_plan",
-            data={"member_id": "mem_000000000000000x", "covered": [{"episode_id": roles["cap0"]}], "skipped": {}},
-        )
-    )
+    plat.meta.put(Event(id=upgrade_plan_id(), workspace_id=LOCAL, type="local_licence_upgrade_plan",
+                        data={"member_id": "mem_000000000000000x", "covered": [{"episode_id": roles["cap0"]}],
+                              "skipped": {}}))
     with pytest.raises(UpgradeRefused, match="not one this upgrade can finish"):
         upgrade_older_licence_rows(idx, plat.meta)
     assert not license_row_recorded(plat.meta, LOCAL, idx.license_row(roles["cap0"]))
 
 
-@pytest.mark.parametrize(
-    "claim",
-    [
-        dict(license=None),
-        dict(license="mit"),
-        dict(license="cc-by-nc-4.0"),
-        dict(license="internal"),
-        dict(license="mit", info_license="apache-2.0"),
-    ],
-    ids=["none", "mit", "cc-by-nc-4.0", "internal", "conflict"],
-)
+@pytest.mark.parametrize("claim", [dict(license=None), dict(license="mit"), dict(license="cc-by-nc-4.0"),
+                                   dict(license="internal"), dict(license="mit", info_license="apache-2.0")],
+                         ids=["none", "mit", "cc-by-nc-4.0", "internal", "conflict"])
 def test_the_upgrade_never_covers_an_imported_episode(home, tmp_path, claim):
     from export_helpers import side_door_license
 

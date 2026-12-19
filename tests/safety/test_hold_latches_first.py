@@ -6,7 +6,6 @@ waited up to a quarter of the watchdog time while thousands of writes went out. 
 stop signal sets it, and every write's final gate refuses after it. The order is checked here with a lock that logs
 who asked for it and when, so no test here depends on how fast a thread is scheduled.
 """
-
 import inspect
 import sys
 import threading
@@ -318,14 +317,8 @@ def test_one_stop_is_recorded_once_when_a_timed_out_hold_and_the_lock_holder_rec
     the same stop, interleaved at the store. On main both passed the check and the stop was recorded twice."""
     s0 = build(FakeArm())
     s0.start()
-    store = (
-        next(
-            i
-            for i, line in enumerate(inspect.getsourcelines(System0._record_hold)[0])
-            if "self._held_trips = trips" in line
-        )
-        + System0._record_hold.__code__.co_firstlineno
-    )
+    store = next(i for i, line in enumerate(inspect.getsourcelines(System0._record_hold)[0])
+                 if "self._held_trips = trips" in line) + System0._record_hold.__code__.co_firstlineno
     first_in, second_done = threading.Event(), threading.Event()
     holder_ident: list[int] = []
 
@@ -414,11 +407,8 @@ def every_write(s0):
             out.append("start")
         except (StopLatched, NotStarted, Exception):  # noqa: BLE001 (a refusal is what is checked)
             pass
-    for name, call in (
-        ("command", lambda: s0.command(np.zeros(6))),
-        ("scene_reset", s0.scene_reset),
-        ("line_output", lambda: s0.line_output("done", True)),
-    ):
+    for name, call in (("command", lambda: s0.command(np.zeros(6))), ("scene_reset", s0.scene_reset),
+                       ("line_output", lambda: s0.line_output("done", True))):
         try:
             call()
             out.append(name)
@@ -453,11 +443,8 @@ def _interleave(line):
         if code is not trip_code and code is not hold_code:
             return tracer if event == "call" and code.co_name in ("_trip", "hold") else None
         if event == "line":
-            key = (
-                "trip"
-                if code is trip_code and frame.f_lineno == line
-                else ("lock" if code is hold_code and frame.f_lineno == acquire else None)
-            )
+            key = "trip" if code is trip_code and frame.f_lineno == line else (
+                "lock" if code is hold_code and frame.f_lineno == acquire else None)
             if key is not None and not at[key].is_set():
                 at[key].set()
                 go[key].wait(WAIT_S)

@@ -3,7 +3,6 @@ from the record of its outcome, never from what the trial says; separation holds
 advisor and the screens check standing too.
 
 Each test here fails on 187572f."""
-
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -40,9 +39,8 @@ def judge_rec(plat, adapter="rule", kind="rule", config=None, ws=WS):
 
 def validate_on(plat, idx, rec, sids):
     items = jv.evidence_from_index(idx, sids, WS, meta=plat.meta)
-    report = jv.validate(
-        plat.meta.get(Judge, rec.id), "sim_truth", items, session_digests={s: idx.session(s).raw_sha256 for s in sids}
-    )
+    report = jv.validate(plat.meta.get(Judge, rec.id), "sim_truth", items,
+                         session_digests={s: idx.session(s).raw_sha256 for s in sids})
     saved, _, problem = jv.record(plat.meta, plat.meta.get_versioned(Judge, rec.id), report, index=idx)
     assert problem == "" and report.passed
     return saved
@@ -51,43 +49,21 @@ def validate_on(plat, idx, rec, sids):
 def plan_on(plat, eps, *, plan_judge=None, trial_judge=None, success=None):
     """A stored plan and one stored trial per spec on ``eps``; ``success(spec)`` (default: the candidate wins)."""
     a, b = new_id("ck"), new_id("ck")
-    plan = plat.meta.put(
-        build_plan(
-            workspace_id=WS,
-            task_id=new_id("task"),
-            task_version=1,
-            station_id=new_id("sta"),
-            initial_conditions=[InitialCondition(seed=i) for i in range(len(eps) // 2)],
-            checkpoint_ids=[a, b],
-            judge_id=plan_judge,
-        )
-    )
+    plan = plat.meta.put(build_plan(workspace_id=WS, task_id=new_id("task"), task_version=1, station_id=new_id("sta"),
+                                    initial_conditions=[InitialCondition(seed=i) for i in range(len(eps) // 2)],
+                                    checkpoint_ids=[a, b], judge_id=plan_judge))
     ok = success or (lambda s: s.contender == b)
-    trials = [
-        plat.meta.put(
-            Trial(
-                workspace_id=WS,
-                plan_id=plan.id,
-                index=s.index,
-                checkpoint_id=s.checkpoint_id,
-                station_id=s.station_id,
-                initial_condition=s.initial_condition,
-                success=ok(s),
-                judge_id=trial_judge,
-                episode_id=eps[s.index],
-            )
-        )
-        for s in plan.trials
-    ]
+    trials = [plat.meta.put(Trial(workspace_id=WS, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
+                                  station_id=s.station_id, initial_condition=s.initial_condition, success=ok(s),
+                                  judge_id=trial_judge, episode_id=eps[s.index])) for s in plan.trials]
     return plan, trials, a, b
 
 
 def judge_scored(plat, idx, rec, kinds=MIXED, *, record=True):
     """A session, the rule judge's own calls on it (recorded as its verdicts), and bare trials carrying them."""
     sid, eps = write_session(plat, kinds)
-    calls = {
-        it.episode_id: jv.adapter_for(rec).judge(it.evidence).outcome for it in jv.evidence_from_index(idx, [sid], WS)
-    }
+    calls = {it.episode_id: jv.adapter_for(rec).judge(it.evidence).outcome
+             for it in jv.evidence_from_index(idx, [sid], WS)}
     if record:
         for ep in eps:
             jv.record_verdict(plat.meta, idx, rec, ep, calls[ep])
@@ -103,9 +79,8 @@ def test_the_codex_probe_bare_trials_on_an_unvalidated_judges_indexed_outcomes_a
     judge_id counted 25 pairs."""
     rec = judge_rec(plat)
     sid, eps = write_session(plat, MIXED)
-    calls = {
-        it.episode_id: jv.adapter_for(rec).judge(it.evidence).outcome for it in jv.evidence_from_index(idx, [sid], WS)
-    }
+    calls = {it.episode_id: jv.adapter_for(rec).judge(it.evidence).outcome
+             for it in jv.evidence_from_index(idx, [sid], WS)}
     for ep in eps:
         idx.set_outcome(ep, calls[ep], judge_id=rec.id)
     plan, trials, a, b = plan_on(plat, eps, success=lambda s: calls[eps[s.index]] == "success")
@@ -134,9 +109,8 @@ def test_a_trial_naming_another_judge_than_its_outcomes_record_is_refused(plat, 
     with pytest.raises(ResultError, match=f"names judge {ref.id}, but episode .* was recorded by judge {rec.id}"):
         compare(plan, as_ref, a, b, meta=plat.meta, index=idx)
     eps = [t.episode_id for t in trials]
-    ref_plan, on_ref_plan, a2, b2 = plan_on(
-        plat, eps, plan_judge=ref.id, trial_judge=ref.id, success=lambda s: trials[s.index].success
-    )
+    ref_plan, on_ref_plan, a2, b2 = plan_on(plat, eps, plan_judge=ref.id, trial_judge=ref.id,
+                                            success=lambda s: trials[s.index].success)
     with pytest.raises(ResultError, match=f"recorded by judge {rec.id}"):
         compare(ref_plan, on_ref_plan, a2, b2, meta=plat.meta, index=idx)
 
@@ -167,9 +141,8 @@ def test_a_verdict_made_before_its_judge_changed_is_another_judge_configs(plat, 
 def test_a_trial_must_carry_the_outcome_its_record_holds(plat, idx):
     _, eps = write_session(plat, ["success"] * 8)
     plan, trials, a, b = plan_on(plat, eps)  # half the trials say failure
-    with pytest.raises(
-        ResultError, match="says failure, but episode .* recorded outcome is success \\(the simulator's own record\\)"
-    ):
+    with pytest.raises(ResultError, match="says failure, but episode .* recorded outcome is success \\(the "
+                                          "simulator's own record\\)"):
         compare(plan, trials, a, b, meta=plat.meta, index=idx)
 
 
@@ -256,11 +229,9 @@ def test_a_tampered_report_still_adds_its_sessions(plat, idx):
     rec = judge_rec(plat)
     v, _ = write_session(plat, MIXED)
     saved = validate_on(plat, idx, rec, [v])
-    plat.meta.update(
-        Judge, rec.id, validation_evidence=saved.validation_evidence.replace('"passed":true', '"passed":false')
-    )
+    plat.meta.update(Judge, rec.id, validation_evidence=saved.validation_evidence.replace('"passed":true',
+                                                                                          '"passed":false'))
     from rplat.schema import Event
-
     for ev in plat.meta.find(Event, type=jv.EVENT):
         plat.meta.update(Event, ev.id, data={"judge_id": rec.id, "session_ids": []})
     assert v in jv.validation_sessions(plat.meta, judge_rec(plat))
@@ -299,9 +270,8 @@ def test_validate_comparison_with_no_trials_reads_the_stored_ones(plat, idx):
 
     rec = judge_rec(plat)
     _, _, _, plan, trials, a, b = judge_scored(plat, idx, rec)
-    c = compare(
-        plan, [t.model_copy(update={"success": None}) for t in trials], a, b, meta=plat.meta, index=idx
-    ).comparison
+    c = compare(plan, [t.model_copy(update={"success": None}) for t in trials], a, b, meta=plat.meta,
+                index=idx).comparison
     with pytest.raises(ResultError, match=f"judge {rec.id} does not count"):
         validate_comparison(c, plan, meta=plat.meta, index=idx)
 

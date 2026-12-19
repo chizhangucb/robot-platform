@@ -1,6 +1,5 @@
 """Register writes are transactional and read back; a failed or mismatched read-back rolls back and refuses by name.
 Torque writes are explicit (connect and disconnect write nothing) and logged with what they read back."""
-
 import pytest
 
 from rplat.adapters.robot._fake_feetech import FAKE_CALIBRATION, FakeFeetechBus
@@ -21,7 +20,7 @@ from rplat.adapters.teleop.so101_leader import SO101LeaderFakeBus
 
 
 def regs(fake, servo, addr, n=2):
-    return bytes(fake.servos[servo].regs[addr : addr + n])
+    return bytes(fake.servos[servo].regs[addr:addr + n])
 
 
 def test_a_mismatched_read_back_rolls_every_register_back_and_refuses_by_name():
@@ -90,14 +89,13 @@ def test_torque_writes_are_read_back_and_logged():
     r._arm.write_torque(True)  # in use only System 0 calls this, through the robot's torque method
     writes = [e for e in r.events if e["type"] == "torque_write"]
     assert [(e["servo"], e["value"], e["read_back"], e["ok"]) for e in writes] == [
-        (s, "01", "01", True) for s in range(1, 7)
-    ]
+        (s, "01", "01", True) for s in range(1, 7)]
     assert r.torque == "on" and log[-1] == {"type": "torque", "on": True, "arm": "so101 follower"}
 
 
 def test_torque_on_sets_each_goal_to_where_the_servo_is_first():
     fake = FakeFeetechBus.so101(torque=False)
-    fake.servos[2].regs[ADDR_GOAL : ADDR_GOAL + 2] = word(3000)  # a stale goal from an earlier run
+    fake.servos[2].regs[ADDR_GOAL:ADDR_GOAL + 2] = word(3000)  # a stale goal from an earlier run
     r = SO101FakeBus(fake)
     r.connect()
     r._arm.write_torque(True)
@@ -147,18 +145,15 @@ def test_connect_refuses_a_servo_with_another_model_number():
     assert fake.closed
 
 
-@pytest.mark.parametrize(
-    "change,word_",
-    [
-        (lambda c: c["joints"].pop(), "names joints"),
-        (lambda c: c["joints"][1].update(id=1), "repeats a servo id"),
-        (lambda c: c["joints"][0].update(lo=3000, hi=1000), "below hi"),
-        (lambda c: c["joints"][0].update(zero=4096), "0..4095"),
-        (lambda c: c["joints"][0].update(sign=True), "sign must be 1 or -1"),
-        (lambda c: c["joints"][0].pop("zero"), "missing \\['zero'\\]"),
-        (lambda c: c["joints"][0].update(offset=1), "unknown \\['offset'\\]"),
-    ],
-)
+@pytest.mark.parametrize("change,word_", [
+    (lambda c: c["joints"].pop(), "names joints"),
+    (lambda c: c["joints"][1].update(id=1), "repeats a servo id"),
+    (lambda c: c["joints"][0].update(lo=3000, hi=1000), "below hi"),
+    (lambda c: c["joints"][0].update(zero=4096), "0..4095"),
+    (lambda c: c["joints"][0].update(sign=True), "sign must be 1 or -1"),
+    (lambda c: c["joints"][0].pop("zero"), "missing \\['zero'\\]"),
+    (lambda c: c["joints"][0].update(offset=1), "unknown \\['offset'\\]"),
+])
 def test_a_calibration_that_is_missing_or_ambiguous_is_refused(change, word_):
     import copy
 
@@ -216,11 +211,8 @@ def test_a_torque_write_waits_for_a_goal_write_already_past_its_torque_check():
     a.join(5)
     b.join(5)
     assert not finished_early, "the torque write ran between the goal write and its read back"
-    order = [
-        (i, p[0] if p else None)
-        for i, p, _ in fake.log
-        if i in (SYNC_WRITE, SYNC_READ) or (i == WRITE and p[0] == ADDR_TORQUE)
-    ]
+    order = [(i, p[0] if p else None) for i, p, _ in fake.log if i in (SYNC_WRITE, SYNC_READ) or
+             (i == WRITE and p[0] == ADDR_TORQUE)]
     goal_read_back = order.index((SYNC_READ, ADDR_GOAL), order.index((SYNC_WRITE, ADDR_GOAL)))
     first_torque_write = order.index((WRITE, ADDR_TORQUE))
     assert goal_read_back < first_torque_write
@@ -270,10 +262,8 @@ def test_a_second_transaction_waits_so_a_rollback_never_undoes_a_committed_write
     a = threading.Thread(target=stale, name="stale")
     a.start()
     assert held.wait(5)
-    b = threading.Thread(
-        target=lambda: (bus.transact([RegWrite(1, ADDR_GOAL, word(3000))], what="committed"), b_done.set()),
-        name="committed",
-    )
+    b = threading.Thread(target=lambda: (bus.transact([RegWrite(1, ADDR_GOAL, word(3000))], what="committed"),
+                                         b_done.set()), name="committed")
     b.start()
     finished_early = b_done.wait(0.3)
     go.set()

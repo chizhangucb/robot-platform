@@ -1,7 +1,6 @@
 """PR 25 round 5: a change that commits and dies before applying is recovered by the reads that need it, on both
 stores. The new member's own request settles it; a lost entry's inert record grants nothing; every read of members
 is taken at a settled version."""
-
 import pytest
 
 from rplat.adapters.login.fake import FakeLogin
@@ -34,7 +33,6 @@ def _token(login, name):
 def _crash_after_commit(monkeypatch, access):
     def crash(*_):
         raise Crash
-
     monkeypatch.setattr(access, "_committed", crash)
 
 
@@ -95,9 +93,8 @@ def test_a_lost_entrys_inert_member_gives_not_found(meta, login, monkeypatch):
     ws = access.ensure_home(owner)
     v = access.log.head(ws)
     plan = Plan("add_member")
-    new = plan.create(
-        Member(workspace_id=ws, kind="person", display_name="alice", login_subject=_email_key("alice@example.com"))
-    )
+    new = plan.create(Member(workspace_id=ws, kind="person", display_name="alice",
+                             login_subject=_email_key("alice@example.com")))
     other = Access(meta.reopen(), login)
     set_pointer = meta.put_expecting
 
@@ -106,7 +103,6 @@ def test_a_lost_entrys_inert_member_gives_not_found(meta, login, monkeypatch):
             monkeypatch.setattr(meta, "put_expecting", set_pointer)
             other.add_member(owner, ws, email="carol@example.com", roles=[ENGINEER])
         return set_pointer(record, version)
-
     monkeypatch.setattr(meta, "put_expecting", race)
     assert not access.log.commit(ws, v, plan)
     inert = meta.get(Member, new.id)

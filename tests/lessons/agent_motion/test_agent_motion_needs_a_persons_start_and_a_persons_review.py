@@ -3,7 +3,6 @@
 An artifact runs only on a simulated cell, through System 0, on the cell's own path: there is no new path to an arm.
 A real arm is refused before anything moves (a real start is a person's, with a start token at the station, ADR
 0005), the agent's own channel gains no verb for motion, and the agent never reviews its own motion."""
-
 import inspect
 from dataclasses import replace
 

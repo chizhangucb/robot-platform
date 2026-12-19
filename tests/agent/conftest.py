@@ -1,5 +1,4 @@
 """A sim6 cell on a throwaway platform, its key store and its tool server."""
-
 from __future__ import annotations
 
 import pytest

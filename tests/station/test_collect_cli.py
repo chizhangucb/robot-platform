@@ -1,5 +1,4 @@
 """`rplat collect` through the command line, on sim6. The live case is the A07 pass: 20 committed, the gate passes."""
-
 import json
 import os
 import re
@@ -30,10 +29,8 @@ def run(*args):
 def test_live_collect_twenty_episodes_with_the_scripted_expert():
     r = run("--teleop", "scripted_expert", "-n", "20", "--sim-time", "--json")
     d = json.loads(r.output)
-    print(
-        f"\n20 episodes: committed {d['committed']}, gate passed {d['gate_passed']}, "
-        f"outcomes {sorted(e['outcome'] for e in d['episodes']).count('success')} success of {len(d['episodes'])}"
-    )
+    print(f"\n20 episodes: committed {d['committed']}, gate passed {d['gate_passed']}, "
+          f"outcomes {sorted(e['outcome'] for e in d['episodes']).count('success')} success of {len(d['episodes'])}")
     print(f"coverage: {d['coverage']['covered']}/{d['coverage']['cells']} cells, counts {d['coverage']['counts']}")
     if proof := os.environ.get("RPLAT_PROOF_DIR"):
         os.makedirs(proof, exist_ok=True)
@@ -45,9 +42,8 @@ def test_live_collect_twenty_episodes_with_the_scripted_expert():
 
 
 def test_text_output_has_labels_coverage_and_the_gate():
-    r = run(
-        "--teleop", "sim_leader", "--leader-scripted", "-n", "1", "--episode-s", "1", "--sim-time", "--label", "bench"
-    )
+    r = run("--teleop", "sim_leader", "--leader-scripted", "-n", "1", "--episode-s", "1", "--sim-time", "--label",
+            "bench")
     assert r.exit_code == 0, r.output
     assert "teleop:sim_leader" in r.output and "label=bench" in r.output
     assert "coverage of ball placements" in r.output and "gate: PASS" in r.output
@@ -73,13 +69,8 @@ def leader_file(tmp_path, name="leader.yaml", **over):
     """A leader path file: sim6's scripted ball into tray path, as a person's hand on a leader would move it."""
     from rplat.adapters.robot.sim6 import SCRIPTED_SPEED, SCRIPTED_WAYPOINTS, SO101_JOINTS
 
-    d = {
-        "units": "rad",
-        "joints": list(SO101_JOINTS),
-        "speed": SCRIPTED_SPEED,
-        "waypoints": [list(w) for w in SCRIPTED_WAYPOINTS],
-        **over,
-    }
+    d = {"units": "rad", "joints": list(SO101_JOINTS), "speed": SCRIPTED_SPEED,
+         "waypoints": [list(w) for w in SCRIPTED_WAYPOINTS], **over}
     for k in [k for k, v in d.items() if v is DROP]:
         del d[k]
     p = tmp_path / name
@@ -132,32 +123,29 @@ def test_a_leader_path_is_only_for_the_sim_leader_and_only_one_source(tmp_path):
     assert sessions(tmp_path) == []
 
 
-@pytest.mark.parametrize(
-    "over,said",
-    [
-        ({"units": DROP}, "missing ['units']"),
-        ({"units": "deg"}, "units must be 'rad'"),
-        ({"units": None}, "units must be 'rad'"),
-        ({"speed": DROP}, "missing ['speed']"),
-        ({"speed": 0}, "speed must be"),
-        ({"speed": float("nan")}, "speed must be"),
-        ({"speed": True}, "speed must be"),
-        ({"speed": "fast"}, "speed must be"),
-        ({"joints": DROP}, "missing ['joints']"),
-        ({"joints": []}, "joints must be"),
-        ({"joints": ["a", "a", "b", "c", "d", "e"]}, "joints must be"),
-        ({"joints": ["", "b", "c", "d", "e", "f"]}, "joints must be"),
-        ({"waypoints": []}, "waypoints must be"),
-        ({"waypoints": DROP}, "missing ['waypoints']"),
-        ({"waypoints": [[0.1] * 5]}, "waypoint 0 must be 6"),
-        ({"waypoints": [[0.1] * 5 + [float("nan")]]}, "waypoint 0 must be 6"),
-        ({"waypoints": [[0.1] * 5 + [float("inf")]]}, "waypoint 0 must be 6"),
-        ({"waypoints": [[0.1] * 5 + [True]]}, "waypoint 0 must be 6"),
-        ({"waypoints": [[0.1] * 5 + ["0.1"]]}, "waypoint 0 must be 6"),
-        ({"waypoints": [[0.1] * 5 + [None]]}, "waypoint 0 must be 6"),
-        ({"tremor": 0.0}, "unknown keys ['tremor']"),
-    ],
-)
+@pytest.mark.parametrize("over,said", [
+    ({"units": DROP}, "missing ['units']"),
+    ({"units": "deg"}, "units must be 'rad'"),
+    ({"units": None}, "units must be 'rad'"),
+    ({"speed": DROP}, "missing ['speed']"),
+    ({"speed": 0}, "speed must be"),
+    ({"speed": float("nan")}, "speed must be"),
+    ({"speed": True}, "speed must be"),
+    ({"speed": "fast"}, "speed must be"),
+    ({"joints": DROP}, "missing ['joints']"),
+    ({"joints": []}, "joints must be"),
+    ({"joints": ["a", "a", "b", "c", "d", "e"]}, "joints must be"),
+    ({"joints": ["", "b", "c", "d", "e", "f"]}, "joints must be"),
+    ({"waypoints": []}, "waypoints must be"),
+    ({"waypoints": DROP}, "missing ['waypoints']"),
+    ({"waypoints": [[0.1] * 5]}, "waypoint 0 must be 6"),
+    ({"waypoints": [[0.1] * 5 + [float("nan")]]}, "waypoint 0 must be 6"),
+    ({"waypoints": [[0.1] * 5 + [float("inf")]]}, "waypoint 0 must be 6"),
+    ({"waypoints": [[0.1] * 5 + [True]]}, "waypoint 0 must be 6"),
+    ({"waypoints": [[0.1] * 5 + ["0.1"]]}, "waypoint 0 must be 6"),
+    ({"waypoints": [[0.1] * 5 + [None]]}, "waypoint 0 must be 6"),
+    ({"tremor": 0.0}, "unknown keys ['tremor']"),
+])
 def test_a_bad_leader_path_file_is_refused_by_name_and_records_nothing(tmp_path, over, said):
     r = run("--teleop", "sim_leader", "--leader-path", str(leader_file(tmp_path, **over)), "-n", "1", "--sim-time")
     assert r.exit_code == 2, r.output
@@ -165,17 +153,9 @@ def test_a_bad_leader_path_file_is_refused_by_name_and_records_nothing(tmp_path,
     assert sessions(tmp_path) == [] and not (tmp_path / "home" / "index").exists()
 
 
-@pytest.mark.parametrize(
-    "text,said",
-    [
-        (None, "cannot read"),
-        (b"\xff\xfe", "cannot read"),
-        (b"", "must be a mapping"),
-        (b"[1, 2]", "must be a mapping"),
-        (b"units: rad\nunits: rad\n", "duplicate key"),
-        (b"units: [", "not YAML"),
-    ],
-)
+@pytest.mark.parametrize("text,said", [(None, "cannot read"), (b"\xff\xfe", "cannot read"), (b"", "must be a mapping"),
+                                       (b"[1, 2]", "must be a mapping"), (b"units: rad\nunits: rad\n", "duplicate key"),
+                                       (b"units: [", "not YAML")])
 def test_an_unreadable_leader_path_file_is_refused_by_name(tmp_path, text, said):
     p = tmp_path / "leader.yaml"
     if text is not None:
@@ -207,7 +187,7 @@ def test_leader_scripted_on_an_arm_with_no_scripted_path_is_refused_before_the_s
 def test_a_number_too_large_for_a_float_is_refused_by_name_not_a_crash(tmp_path, where):
     from rplat.adapters.robot.sim6 import SCRIPTED_WAYPOINTS
 
-    huge = 10**400
+    huge = 10 ** 400
     over = {"speed": huge} if where == "speed" else {"waypoints": [[*SCRIPTED_WAYPOINTS[0][:5], huge]]}
     r = run("--teleop", "sim_leader", "--leader-path", str(leader_file(tmp_path, **over)), "-n", "1", "--sim-time")
     assert r.exit_code == 2, r.output
@@ -225,9 +205,9 @@ def test_the_sim_leader_refuses_a_speed_or_waypoint_that_is_not_a_finite_number(
     with pytest.raises(ValueError, match="tremor"):
         SimLeader(tremor=True)
     with pytest.raises(ValueError, match="speed"):
-        SimLeader(waypoints=[(0.1,) * 6], speed=10**400)
+        SimLeader(waypoints=[(0.1,) * 6], speed=10 ** 400)
     with pytest.raises(ValueError, match="waypoint"):
-        SimLeader(waypoints=[(0.1,) * 5 + (10**400,)])
+        SimLeader(waypoints=[(0.1,) * 5 + (10 ** 400,)])
     assert SimLeader(waypoints=[(np.float32(0.1),) * 6], speed=np.float64(0.5)).speed == 0.5
 
 

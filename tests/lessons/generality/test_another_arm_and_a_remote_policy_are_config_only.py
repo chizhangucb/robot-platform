@@ -4,7 +4,6 @@ change. The station config names the arm (``robot: sim7``), the policy runtime c
 
 Runs here put the fake policy server on 127.0.0.1 (TCP), as ``rplat demo --policy http`` does.
 """
-
 import ast
 import dataclasses
 import json
@@ -77,23 +76,20 @@ def test_the_arm_comes_from_the_config():
     assert assets.HERE.joinpath("sim7", "sim7_cell.xml").is_file()
 
 
-@pytest.mark.parametrize(
-    "bad,match",
-    [
-        ({"adapter": "nope"}, "must name a policy adapter"),
-        ({"adapter": "bc_mlp"}, "has no host"),
-        ({"adapter": "http"}, "exactly one of url"),
-        ({"adapter": "http", "url": "http://127.0.0.1:1", "serve": "fake_remote"}, "exactly one of url"),
-        ({"adapter": "http", "serve": "something_else"}, "serve must be fake_remote"),
-        ({"adapter": "http", "url": "ftp://x:1"}, "url"),
-        ({"adapter": "http", "serve": "fake_remote", "timeout_s": 0}, "timeout_s"),
-        ({"adapter": "http", "serve": "fake_remote", "timeout_s": float("nan")}, "timeout_s"),
-        ({"adapter": "http", "serve": "fake_remote", "retries": 3}, "unknown keys"),
-        ({"adapter": "http", "serve": "fake_remote", "server_version": ""}, "server_version"),
-        (["http"], "must be a mapping"),
-        ("http", "must be a mapping"),
-    ],
-)
+@pytest.mark.parametrize("bad,match", [
+    ({"adapter": "nope"}, "must name a policy adapter"),
+    ({"adapter": "bc_mlp"}, "has no host"),
+    ({"adapter": "http"}, "exactly one of url"),
+    ({"adapter": "http", "url": "http://127.0.0.1:1", "serve": "fake_remote"}, "exactly one of url"),
+    ({"adapter": "http", "serve": "something_else"}, "serve must be fake_remote"),
+    ({"adapter": "http", "url": "ftp://x:1"}, "url"),
+    ({"adapter": "http", "serve": "fake_remote", "timeout_s": 0}, "timeout_s"),
+    ({"adapter": "http", "serve": "fake_remote", "timeout_s": float("nan")}, "timeout_s"),
+    ({"adapter": "http", "serve": "fake_remote", "retries": 3}, "unknown keys"),
+    ({"adapter": "http", "serve": "fake_remote", "server_version": ""}, "server_version"),
+    (["http"], "must be a mapping"),
+    ("http", "must be a mapping"),
+])
 def test_a_policy_runtime_config_that_does_not_check_is_refused(bad, match):
     with pytest.raises(ConfigError, match=match):
         check_policy_runtime(bad)
@@ -112,18 +108,8 @@ def test_a_station_config_naming_an_unknown_arm_or_runtime_is_refused(tmp_path):
 
 def _run(tmp_path, wiring, **kw):
     p = Platform.ephemeral(tmp_path / "home")
-    r = run_sim_session(
-        p,
-        wiring,
-        workspace_id=snap.LOCAL_WORKSPACE_ID,
-        allow_fakes=True,
-        episodes=2,
-        episode_s=0.4,
-        sim_time=True,
-        threaded=False,
-        policy_name="scripted",
-        **kw,
-    )
+    r = run_sim_session(p, wiring, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, episodes=2,
+                        episode_s=0.4, sim_time=True, threaded=False, policy_name="scripted", **kw)
     return p, r
 
 
@@ -159,17 +145,9 @@ def test_a_fake_policy_server_needs_allow_fakes(tmp_path):
     wiring, _ = demo_wiring("sim6", "http")
     p = Platform.ephemeral(tmp_path / "home")
     with pytest.raises(Exception, match="fake"):
-        run_sim_session(
-            p,
-            dataclasses.replace(wiring, control_hz=50.0),
-            workspace_id=snap.LOCAL_WORKSPACE_ID,
-            allow_fakes=False,
-            episodes=1,
-            episode_s=0.2,
-            sim_time=True,
-            threaded=False,
-            policy_name="scripted",
-        )
+        run_sim_session(p, dataclasses.replace(wiring, control_hz=50.0), workspace_id=snap.LOCAL_WORKSPACE_ID,
+                        allow_fakes=False, episodes=1, episode_s=0.2, sim_time=True, threaded=False,
+                        policy_name="scripted")
 
 
 @pytest.mark.enable_socket
@@ -178,41 +156,23 @@ def test_a_server_that_does_not_serve_the_checkpoint_stops_the_run_before_anythi
     from rplat.adapters.policy import fake_remote
 
     real = fake_remote.info_for
-    monkeypatch.setattr(
-        fake_remote,
-        "info_for",
-        lambda *a, **k: {
-            **real(*a, **k),
-            "observation_spec": [
-                {"key": "follower/joint_states", "kind": "joint_state", "role": "follower", "shape": [7], "history": 3}
-            ],
-        },
-    )
+    monkeypatch.setattr(fake_remote, "info_for", lambda *a, **k: {**real(*a, **k), "observation_spec": [
+        {"key": "follower/joint_states", "kind": "joint_state", "role": "follower", "shape": [7], "history": 3}]})
     wiring, _ = demo_wiring("sim7", "http")
     p = Platform.ephemeral(tmp_path / "home")
     with pytest.raises(Exception, match="observation spec"):
-        run_sim_session(
-            p,
-            dataclasses.replace(wiring, control_hz=50.0),
-            workspace_id=snap.LOCAL_WORKSPACE_ID,
-            allow_fakes=True,
-            episodes=1,
-            episode_s=0.2,
-            sim_time=True,
-            threaded=False,
-            policy_name="scripted",
-        )
+        run_sim_session(p, dataclasses.replace(wiring, control_hz=50.0), workspace_id=snap.LOCAL_WORKSPACE_ID,
+                        allow_fakes=True, episodes=1, episode_s=0.2, sim_time=True, threaded=False,
+                        policy_name="scripted")
     assert not p.meta.find(Event, type="policy_selected")
 
 
 def test_the_demo_refuses_a_config_it_cannot_find(tmp_path):
     from rplat.cli import build_app
 
-    for args, match in (
-        (["--station", "sim9"], "no bundled station config 'sim9'"),
-        (["--policy", "grpc"], "no bundled policy config 'grpc'"),
-        (["--station", str(tmp_path / "missing.yaml")], "is not a file"),
-    ):
+    for args, match in ((["--station", "sim9"], "no bundled station config 'sim9'"),
+                        (["--policy", "grpc"], "no bundled policy config 'grpc'"),
+                        (["--station", str(tmp_path / "missing.yaml")], "is not a file")):
         r = CliRunner().invoke(build_app(), ["demo", "--home", str(tmp_path / "h"), *args])
         assert r.exit_code == 2 and match in r.output, r.output
 
@@ -225,25 +185,9 @@ def test_the_demo_runs_on_sim7_with_the_policy_behind_a_server(tmp_path, monkeyp
     monkeypatch.setenv("RPLAT_HOME", str(tmp_path / "config-home"))
     for k in ("RPLAT_LOGIN", "RPLAT_TOKEN", "RPLAT_ALLOW_FAKES"):
         monkeypatch.delenv(k, raising=False)
-    r = CliRunner().invoke(
-        build_app(),
-        [
-            "demo",
-            "--home",
-            str(tmp_path / "demo"),
-            "--station",
-            "sim7",
-            "--policy",
-            "http",
-            "--start-episodes",
-            "2",
-            "--episodes",
-            "2",
-            "--pairs",
-            "2",
-            "--json",
-        ],
-    )
+    r = CliRunner().invoke(build_app(), ["demo", "--home", str(tmp_path / "demo"), "--station", "sim7",
+                                         "--policy", "http", "--start-episodes", "2", "--episodes", "2",
+                                         "--pairs", "2", "--json"])
     assert r.exit_code in (0, 1), r.output  # 1: the round ran and did not promote (too few pairs to confirm)
     data = json.loads(r.stdout)
     assert data["round"]["status"] in ("promoted", "not_promoted"), data["round"]

@@ -145,7 +145,8 @@ def motor_write_calls(source: str, names: frozenset[str]) -> list[tuple[int, str
             f = node.func
             called = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
             if called in NAME_LOOKUPS:
-                found += [(node.lineno, a.value) for a in node.args if isinstance(a, ast.Constant) and a.value in names]
+                found += [(node.lineno, a.value) for a in node.args
+                          if isinstance(a, ast.Constant) and a.value in names]
         elif isinstance(node, ast.Subscript):
             s = node.slice
             if isinstance(s, ast.Constant) and s.value in names:
@@ -153,7 +154,8 @@ def motor_write_calls(source: str, names: frozenset[str]) -> list[tuple[int, str
     return sorted(set(found))
 
 
-def motor_write_findings(root: Path, names: frozenset[str], exempt: dict[str, str] | None = None) -> list[str]:
+def motor_write_findings(root: Path, names: frozenset[str],
+                         exempt: dict[str, str] | None = None) -> list[str]:
     exempt = MOTOR_WRITE_EXEMPT if exempt is None else exempt
     found = []
     for path in tracked_files(root):
@@ -171,23 +173,14 @@ def motor_write_findings(root: Path, names: frozenset[str], exempt: dict[str, st
 # The Feetech bus's own writes, under the slot methods: a goal or torque write, a register transaction, a raw sync
 # write. Only the adapters that implement them and System 0 may reach them; a station file calling
 # ``robot._arm.write_goal`` or ``robot._arm.bus.sync_write`` would move an arm with no System 0 in the way.
-BUS_WRITE_NAMES = frozenset(
-    {
-        "write_goal",
-        "write_torque",
-        "transact",
-        "sync_write",
-        "_write_goal",
-        "_write_torque",
-        "_transact",
-        "_goal_rollback",
-    }
-)
+BUS_WRITE_NAMES = frozenset({"write_goal", "write_torque", "transact", "sync_write",
+                             "_write_goal", "_write_torque", "_transact", "_goal_rollback"})
 BUS_WRITE_ALLOWED = ("src/rplat/adapters/", "src/rplat/safety/")
 # Tests of the bus itself, each on FakeFeetechBus only, with why.
 BUS_WRITE_EXEMPT: dict[str, str] = {
     "tests/adapters/fake_feetech/": "B13's bus tests: transactions, rollback and read back on FakeFeetechBus",
-    "tests/lessons/calibration/test_register_writes_are_transactional_and_read_back.py": "the lesson that register writes roll back, on FakeFeetechBus",
+    "tests/lessons/calibration/test_register_writes_are_transactional_and_read_back.py":
+        "the lesson that register writes roll back, on FakeFeetechBus",
 }
 
 
@@ -202,9 +195,8 @@ def bus_write_findings(root: Path, exempt: dict[str, str] | None = None) -> list
         if text is None:
             continue
         for line, name in motor_write_calls(text, BUS_WRITE_NAMES):
-            found.append(
-                f"rule motor-write: {r}:{line} uses bus write {name}; only rplat.adapters and rplat.safety may"
-            )
+            found.append(f"rule motor-write: {r}:{line} uses bus write {name}; only rplat.adapters and rplat.safety "
+                         "may")
     return found
 
 
@@ -221,21 +213,16 @@ def imports_fake_writes(source: str, package: str = "") -> bool:
     """``package`` is the dotted package of the file (``rplat.station`` for src/rplat/station/loop.py)."""
     pkg, _, leaf = FAKE_WRITES_MODULE.rpartition(".")
     for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.Import) and any(
-            a.name == FAKE_WRITES_MODULE or a.name.startswith(FAKE_WRITES_MODULE + ".") for a in node.names
-        ):
+        if isinstance(node, ast.Import) and any(a.name == FAKE_WRITES_MODULE or a.name.startswith(FAKE_WRITES_MODULE + ".")
+                                                for a in node.names):
             return True
         if isinstance(node, ast.ImportFrom):
             mod = _absolute(node, package)
-            if (
-                mod == FAKE_WRITES_MODULE
-                or mod.startswith(FAKE_WRITES_MODULE + ".")
-                or (mod == pkg and any(a.name == leaf for a in node.names))
-            ):
+            if mod == FAKE_WRITES_MODULE or mod.startswith(FAKE_WRITES_MODULE + ".") or (
+                    mod == pkg and any(a.name == leaf for a in node.names)):
                 return True
-        if isinstance(node, ast.Call) and any(
-            isinstance(a, ast.Constant) and a.value == FAKE_WRITES_MODULE for a in node.args
-        ):  # importlib.import_module("...")
+        if isinstance(node, ast.Call) and any(isinstance(a, ast.Constant) and a.value == FAKE_WRITES_MODULE
+                                              for a in node.args):  # importlib.import_module("...")
             return True
         if isinstance(node, ast.Attribute) and node.attr == leaf:  # rplat.safety.conformance, safety.conformance
             v = node.value
@@ -273,12 +260,8 @@ TOKEN_LEDGERS = frozenset({"SPENT", "TokenLedger", "ledger"})
 
 
 def _is_ledger(node: ast.AST) -> bool:
-    return (
-        isinstance(node, ast.Name)
-        and node.id in TOKEN_LEDGERS
-        or isinstance(node, ast.Attribute)
-        and node.attr in TOKEN_LEDGERS
-    )
+    return (isinstance(node, ast.Name) and node.id in TOKEN_LEDGERS
+            or isinstance(node, ast.Attribute) and node.attr in TOKEN_LEDGERS)
 
 
 def _ledger_name(node: ast.AST) -> str:
@@ -294,23 +277,15 @@ def safety_reset_uses(source: str) -> list[tuple[int, str]]:
         if isinstance(node, ast.Name) and node.id in TEST_ONLY_RESETS:
             found.append((node.lineno, node.id))
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            found += [
-                (node.lineno, a.name.rsplit(".", 1)[-1])
-                for a in node.names
-                if a.name.rsplit(".", 1)[-1] in TEST_ONLY_RESETS
-            ]
+            found += [(node.lineno, a.name.rsplit(".", 1)[-1]) for a in node.names
+                      if a.name.rsplit(".", 1)[-1] in TEST_ONLY_RESETS]
         elif isinstance(node, ast.Attribute) and node.attr == "clear" and _is_ledger(node.value):
             found.append((node.lineno, f"{_ledger_name(node.value)}.clear"))
         elif isinstance(node, ast.Call):
             f = node.func
             called = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
-            if (
-                called in NAME_LOOKUPS
-                and len(node.args) >= 2
-                and _is_ledger(node.args[0])
-                and isinstance(node.args[1], ast.Constant)
-                and node.args[1].value == "clear"
-            ):
+            if (called in NAME_LOOKUPS and len(node.args) >= 2 and _is_ledger(node.args[0])
+                    and isinstance(node.args[1], ast.Constant) and node.args[1].value == "clear"):
                 found.append((node.lineno, f"{_ledger_name(node.args[0])}.clear"))
     return sorted(set(found))
 
@@ -326,10 +301,8 @@ def safety_reset_findings(root: Path, home: dict[str, str] | None = None) -> lis
         if text is None:
             continue
         for line, name in safety_reset_uses(text):
-            found.append(
-                f"rule test-only-reset: {r}:{line} uses {name}, a safety reset for tests only; a run reads "
-                "its own station's latch and refuses while it is set (rplat.station.loop.stop_problems)"
-            )
+            found.append(f"rule test-only-reset: {r}:{line} uses {name}, a safety reset for tests only; a run reads "
+                         "its own station's latch and refuses while it is set (rplat.station.loop.stop_problems)")
     return found
 
 

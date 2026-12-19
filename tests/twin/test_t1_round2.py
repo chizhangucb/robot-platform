@@ -1,6 +1,5 @@
 """T1 round 2: generated is any stored marker, every reader of an episode's source uses that one test, v2
 per-episode markers count on a local and a hub import, and quarantine never overwrites (PR 96 review, H1 to H4)."""
-
 import hashlib
 import json
 import sys
@@ -58,34 +57,14 @@ def test_an_episode_the_meta_store_says_is_generated_never_scores_whatever_the_i
         add_episodes(rig.ds, rig.rev, [ep.id], split="eval", role="eval")
     # a revision stored straight into the meta store (as an older build could): the check refuses it too
     rid = new_id("ds")
-    drv = make_derivation(
-        workspace_id=rig.ws,
-        operation="add_episodes",
-        params={"episode_ids": [ep.id]},
-        source_ids=[rig.rev.id],
-        source_digests={rig.rev.id: rig.rev.digest},
-        output_id=rid,
-    )
-    rev = record_revision(
-        rig.ds,
-        new_revision(
-            rig.ds,
-            revision_id=rid,
-            workspace_id=rig.ws,
-            name="old",
-            task_id=rig.task,
-            task_version=None,
-            episode_ids=[*rig.rev.episode_ids, ep.id],
-            mix={"real": 1.0},
-            splits=[
-                SplitRecord(name="train", role="train", episode_ids=rig.rev.episode_ids),
-                SplitRecord(name="eval", role="eval", episode_ids=(ep.id,)),
-            ],
-            parent_id=rig.rev.id,
-            derivation=drv,
-        ),
-        drv,
-    )
+    drv = make_derivation(workspace_id=rig.ws, operation="add_episodes", params={"episode_ids": [ep.id]},
+                          source_ids=[rig.rev.id], source_digests={rig.rev.id: rig.rev.digest}, output_id=rid)
+    rev = record_revision(rig.ds, new_revision(
+        rig.ds, revision_id=rid, workspace_id=rig.ws, name="old", task_id=rig.task, task_version=None,
+        episode_ids=[*rig.rev.episode_ids, ep.id], mix={"real": 1.0},
+        splits=[SplitRecord(name="train", role="train", episode_ids=rig.rev.episode_ids),
+                SplitRecord(name="eval", role="eval", episode_ids=(ep.id,))],
+        parent_id=rig.rev.id, derivation=drv), drv)
     with pytest.raises(RevisionRefused, match="generated data trains, never scores"):
         check_revision(rig.ds, rev)
     with pytest.raises(ValueError, match=f"episode {ep.id} is generated data, which never scores"):
@@ -115,9 +94,8 @@ def test_mirroring_the_index_copy_never_erases_a_generated_marker(rig):  # noqa:
 
 
 def _made_by_twin_generate(rig, sid):  # noqa: F811
-    rig.platform.meta.put(
-        Derivation(workspace_id=rig.ws, operation="twin_generate", params={}, source_ids=(sid,), output_id=sid)
-    )
+    rig.platform.meta.put(Derivation(workspace_id=rig.ws, operation="twin_generate", params={},
+                                     source_ids=(sid,), output_id=sid))
 
 
 def test_a_session_made_by_twin_generate_trains_and_exports_as_generated(rig, tmp_path):  # noqa: F811
@@ -125,14 +103,8 @@ def test_a_session_made_by_twin_generate_trains_and_exports_as_generated(rig, tm
 
     sid = rig.ds.episode(rig.rev.episode_ids[0]).session_id
     member = admin_of(rig.platform.meta, rig.ws)
-    recipe = RevisionRecipe.from_dict(
-        {
-            "name": "nomix",
-            "task": rig.task,
-            "sessions": [sid],
-            "steps": [{"step": "split", "params": {"eval_fraction": 0}}],
-        }
-    )
+    recipe = RevisionRecipe.from_dict({"name": "nomix", "task": rig.task, "sessions": [sid],
+                                       "steps": [{"step": "split", "params": {"eval_fraction": 0}}]})
     for eid in rig.rev.episode_ids:
         rig.ds.index.add_label(eid, "license", "internal", member_id=member, meta=rig.platform.meta)
     rig.ds.refresh()
@@ -167,28 +139,12 @@ def test_revise_steps_see_a_session_made_by_twin_generate_as_generated(rig):  # 
     sid = rig.ds.episode(rig.rev.episode_ids[0]).session_id
     _made_by_twin_generate(rig, sid)
     with pytest.raises(RevisionRefused, match="source generated, wanted real"):
-        revise(
-            rig.ds,
-            RevisionRecipe.from_dict(
-                {
-                    "name": "curated",
-                    "task": rig.task,
-                    "sessions": [sid],
-                    "steps": [{"step": "curate", "params": {"sources": ["real"]}}],
-                }
-            ),
-        )
-    out = revise(
-        rig.ds,
-        RevisionRecipe.from_dict(
-            {
-                "name": "mixed",
-                "task": rig.task,
-                "sessions": [sid],
-                "steps": [{"step": "mix", "params": {"weights": {"real": 1.0, "generated": 0.5}}}],
-            }
-        ),
-    ).revision
+        revise(rig.ds, RevisionRecipe.from_dict({
+            "name": "curated", "task": rig.task, "sessions": [sid],
+            "steps": [{"step": "curate", "params": {"sources": ["real"]}}]}))
+    out = revise(rig.ds, RevisionRecipe.from_dict({
+        "name": "mixed", "task": rig.task, "sessions": [sid],
+        "steps": [{"step": "mix", "params": {"weights": {"real": 1.0, "generated": 0.5}}}]})).revision
     assert out.mix == {"generated": 0.5}
 
 
@@ -206,9 +162,8 @@ def _hub(root, tmp_path, name):
     return fetch_dataset(f"org/{name}", tmp_path / "download", client=Hub(files).client())
 
 
-@pytest.mark.parametrize(
-    "row", [{"episode_source": "generated"}, {"provenance": "sim:twin:tw_test:scene:abc:generator:def"}]
-)
+@pytest.mark.parametrize("row", [{"episode_source": "generated"},
+                                 {"provenance": "sim:twin:tw_test:scene:abc:generator:def"}])
 def test_a_v2_episodes_jsonl_marker_refuses_a_local_and_a_hub_import(tmp_path, row):
     root = _v2(tmp_path, "v2", json.dumps({"episode_index": 0, **row}) + "\n")
     with pytest.raises(ImportRefused, match="meta/episodes.jsonl .*generated data is never imported as real or sim"):
@@ -238,9 +193,8 @@ def test_an_unreadable_or_unsupported_per_episode_file_refuses(tmp_path):
     odd = root / "meta" / "episodes" / "chunk-000" / "file-000.jsonl"
     odd.parent.mkdir(parents=True)
     odd.write_text(json.dumps({"episode_index": 0, "episode_source": "generated"}) + "\n")
-    with pytest.raises(
-        ImportRefused, match="meta/episodes/chunk-000/file-000.jsonl: a per-episode file the import cannot read"
-    ):
+    with pytest.raises(ImportRefused, match="meta/episodes/chunk-000/file-000.jsonl: a per-episode file the import "
+                                            "cannot read"):
         LeRobotImport(root, source="real", units="radians")
     got = _hub(root, tmp_path, "other")  # fetched, so the import sees it and refuses, never skipped
     assert "meta/episodes/chunk-000/file-000.jsonl" in got.files
@@ -274,15 +228,8 @@ def _publishing_run(rig, root):  # noqa: F811
     source = Path(done.path)
     index = Index(root / "new-index")
     draft = root / "staging" / "absent.mcap"
-    run = gj.Run(
-        gj.marker_of(source)["run_id"],
-        gj.PUBLISHING,
-        done.session_id,
-        str(draft.resolve()),
-        str(source.resolve()),
-        done.derivation_id,
-        publishing_ns=1,
-    )
+    run = gj.Run(gj.marker_of(source)["run_id"], gj.PUBLISHING, done.session_id, str(draft.resolve()),
+                 str(source.resolve()), done.derivation_id, publishing_ns=1)
     assert gj._ours(index, run, source) is None
     gj.write_run(index.root, run)
     return index, run, source, draft.parent / gj.QUARANTINE / run.run_id

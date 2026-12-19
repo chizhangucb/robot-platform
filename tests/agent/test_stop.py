@@ -5,7 +5,6 @@ the main thread, which a server keeps idle in its event loop. The run ended and 
 and the event never reached it. These tests keep the main thread inside one C call (``select``) for the whole run,
 so no follow-up of the main thread can help.
 """
-
 from __future__ import annotations
 
 import os
@@ -77,9 +76,8 @@ def test_a_stopped_agent_run_records_its_stop_before_the_file_is_sealed(server, 
     assert ans["stopped"] and "stop latch" in ans["stopped"] and not ans["completed"]
     assert seen["after_latch"] == 0  # nothing went out after the latch
     path = platform.home / "sessions" / f"{ans['session_id']}.mcap"
-    evs = sorted(
-        (e for e in SessionReader(path).events() if e["topic"] == "/session/events"), key=lambda e: e["sequence"]
-    )  # written order (a sim time run stamps the latch on another clock)
+    evs = sorted((e for e in SessionReader(path).events() if e["topic"] == "/session/events"),
+                 key=lambda e: e["sequence"])  # written order (a sim time run stamps the latch on another clock)
     types = [e["type"] for e in evs]
     assert "stop_latch" in types, types
     assert types.index("stop_latch") < types.index("episode_end")  # recorded before the episode ended

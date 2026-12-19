@@ -7,13 +7,8 @@ import math
 import pytest
 import timing_calibration as tc  # tests/ is on sys.path: tests/conftest.py imports from there
 
-NORMAL = {
-    "cpu_model": "Test CPU",
-    "cpus": 2,
-    "py_ms": 30.0,
-    "tick_ms": {"p50": 6.0, "p90": 7.0, "max": 9.0},
-    "wake_ms": {"p50": 0.05, "p99": 0.2, "max": 0.4},
-}
+NORMAL = {"cpu_model": "Test CPU", "cpus": 2, "py_ms": 30.0, "tick_ms": {"p50": 6.0, "p90": 7.0, "max": 9.0},
+          "wake_ms": {"p50": 0.05, "p99": 0.2, "max": 0.4}}
 SLOW = {**NORMAL, "cpu_model": "Slow CPU", "tick_ms": {"p50": 19.0, "p90": 22.0, "max": 30.0}}
 
 
@@ -39,22 +34,19 @@ def runner(monkeypatch, tmp_path):
     return use
 
 
-@pytest.mark.parametrize(
-    "cal,want",
-    [
-        (NORMAL, "normal"),
-        (SLOW, "slow"),
-        ({**NORMAL, "tick_ms": {"p50": tc.SLOW_TICK_MS}}, "slow"),
-        ({"cpu_model": "AMD EPYC 9V45 96-Core Processor", "tick_ms": {"p50": 9.984}}, "normal"),  # CI run 49812676199
-        ({"cpu_model": "AMD EPYC 7763 64-Core Processor", "tick_ms": {"p50": 19.504}}, "slow"),  # the same run
-        ({}, "unknown"),
-        ({"tick_ms": None}, "unknown"),
-        ({"tick_ms": {"p50": "fast"}}, "unknown"),
-        ({"tick_ms": {"p50": math.nan}}, "unknown"),
-        ({"tick_ms": {"p50": 0}}, "unknown"),
-        ({"tick_ms": {"p50": -3}}, "unknown"),
-    ],
-)
+@pytest.mark.parametrize("cal,want", [
+    (NORMAL, "normal"),
+    (SLOW, "slow"),
+    ({**NORMAL, "tick_ms": {"p50": tc.SLOW_TICK_MS}}, "slow"),
+    ({"cpu_model": "AMD EPYC 9V45 96-Core Processor", "tick_ms": {"p50": 9.984}}, "normal"),  # CI run 49812676199
+    ({"cpu_model": "AMD EPYC 7763 64-Core Processor", "tick_ms": {"p50": 19.504}}, "slow"),  # the same run
+    ({}, "unknown"),
+    ({"tick_ms": None}, "unknown"),
+    ({"tick_ms": {"p50": "fast"}}, "unknown"),
+    ({"tick_ms": {"p50": math.nan}}, "unknown"),
+    ({"tick_ms": {"p50": 0}}, "unknown"),
+    ({"tick_ms": {"p50": -3}}, "unknown"),
+])
 def test_runner_class(cal, want):
     assert tc.runner_class(cal) == want
 

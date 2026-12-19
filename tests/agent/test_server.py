@@ -1,5 +1,4 @@
 """The tool server: levels, keys, versioned names, the call log, one run at a time, over MCP too."""
-
 from __future__ import annotations
 
 import os
@@ -41,9 +40,7 @@ def test_levels_include_the_ones_below(server, issue):
     k1 = issue("R1")
     assert server.call(k1, "cell_status_v1")["cell"]["station"] == "sim6"
     assert server.call(k1, "plan_task_v1", {"instruction": "sweep, then retract"})["plan"] == [
-        {"skill": "sweep", "args": {}},
-        {"skill": "retract", "args": {}},
-    ]
+        {"skill": "sweep", "args": {}}, {"skill": "retract", "args": {}}]
     assert "needs level R2" in refused(server, k1, "run_task_v1", {"instruction": "sweep"}).reason
 
 
@@ -52,7 +49,7 @@ def test_levels_include_the_ones_below(server, issue):
 
 def test_bad_keys_are_refused_by_name(server, issue, keys):
     k2 = issue("R2")
-    key_id = k2[len("rplat_ak_") :].split(".")[0]
+    key_id = k2[len("rplat_ak_"):].split(".")[0]
     assert "no agent key" in refused(server, None, "cell_status_v1").reason
     assert "not an rplat agent key" in refused(server, "hunter2", "cell_status_v1").reason
     assert "wrong secret" in refused(server, k2[:-4] + "AAAA", "cell_status_v1").reason
@@ -95,7 +92,7 @@ def test_keys_are_stored_hashed_with_mode_0600_and_never_logged(server, issue, k
 def test_a_revoke_takes_effect_on_the_next_call_even_from_another_store(server, issue, platform):
     k = issue("R0")
     assert server.call(k, "cell_status_v1")
-    KeyStore(platform.home).revoke(k[len("rplat_ak_") :].split(".")[0])  # another process's store
+    KeyStore(platform.home).revoke(k[len("rplat_ak_"):].split(".")[0])  # another process's store
     assert "revoked" in refused(server, k, "cell_status_v1").reason
 
 
@@ -108,16 +105,9 @@ def test_an_unknown_tool_or_version_is_refused_naming_the_tools(server, issue, t
     assert "no tool" in e.reason and "run_task_v1" in e.reason
 
 
-@pytest.mark.parametrize(
-    "args, why",
-    [
-        ({}, "required"),
-        ({"instruction": " "}, "non-empty"),
-        ({"instruction": "x", "plan": []}, "unknown args"),
-        ({"instruction": float("nan")}, "plain JSON"),
-        ([1], "object"),
-    ],
-)
+@pytest.mark.parametrize("args, why", [({}, "required"), ({"instruction": " "}, "non-empty"),
+                                       ({"instruction": "x", "plan": []}, "unknown args"),
+                                       ({"instruction": float("nan")}, "plain JSON"), ([1], "object")])
 def test_bad_args_are_refused(server, issue, args, why):
     assert why in refused(server, issue("R2"), "plan_task_v1", args).reason
 
@@ -259,19 +249,14 @@ def test_a_key_whose_file_write_fails_is_recorded_as_not_issued(keys, monkeypatc
 
     monkeypatch.setattr(keys, "_write", broken)
     with pytest.raises(OSError):
-        keys.issue(
-            level="R0",
-            station="sim6",
-            workspace_id=LOCAL_WORKSPACE_ID,
-            on_issue=lambda g: seen.append("issued"),
-            on_fail=lambda g, e: seen.append(f"failed {e}"),
-        )
+        keys.issue(level="R0", station="sim6", workspace_id=LOCAL_WORKSPACE_ID, on_issue=lambda g: seen.append("issued"),
+                   on_fail=lambda g, e: seen.append(f"failed {e}"))
     assert seen == ["issued", "failed disk full"] and keys.list() == []
 
 
 def test_a_revoke_whose_file_write_fails_records_that_the_key_is_still_live(server, issue, keys, monkeypatch):
     k = issue("R2")
-    key_id = k[len("rplat_ak_") :].split(".")[0]
+    key_id = k[len("rplat_ak_"):].split(".")[0]
     seen = []
 
     def broken(grants):
@@ -285,7 +270,8 @@ def test_a_revoke_whose_file_write_fails_records_that_the_key_is_still_live(serv
     assert server.call(k, "cell_status_v1")["level"] == "R2"  # honest: it is still live
 
 
-def test_a_run_whose_result_cannot_be_recorded_still_names_its_session(server, issue, platform, monkeypatch, call_log):
+def test_a_run_whose_result_cannot_be_recorded_still_names_its_session(server, issue, platform, monkeypatch,
+                                                                     call_log):
     from rplat import stop_signals
     from rplat.schema import Episode
 
@@ -325,20 +311,16 @@ def _mcp_calls(server, key, calls):
     return out
 
 
-@pytest.mark.parametrize(
-    "tool, args, why",
-    [
-        ("run_task_v2", {"instruction": "sweep"}, "no tool 'run_task_v2'"),
-        ("plan_task_v1", {}, "instruction is required"),
-        ("plan_task_v1", {"instruction": 5}, "must be a non-empty str"),
-        ("run_skill_v1", {"skill": "home", "args": [1]}, "args must be a non-empty dict"),
-        ("plan_task_v1", {"instruction": "sweep", "plan": [{"skill": "home"}]}, "unknown args ['plan']"),
-        ("cell_status_v1", {"level": "R2"}, "unknown args ['level']"),
-    ],
-)
-def test_calls_the_mcp_layer_would_refuse_or_trim_are_logged_and_refused_by_name(
-    server, issue, call_log, tool, args, why
-):
+@pytest.mark.parametrize("tool, args, why", [
+    ("run_task_v2", {"instruction": "sweep"}, "no tool 'run_task_v2'"),
+    ("plan_task_v1", {}, "instruction is required"),
+    ("plan_task_v1", {"instruction": 5}, "must be a non-empty str"),
+    ("run_skill_v1", {"skill": "home", "args": [1]}, "args must be a non-empty dict"),
+    ("plan_task_v1", {"instruction": "sweep", "plan": [{"skill": "home"}]}, "unknown args ['plan']"),
+    ("cell_status_v1", {"level": "R2"}, "unknown args ['level']"),
+])
+def test_calls_the_mcp_layer_would_refuse_or_trim_are_logged_and_refused_by_name(server, issue, call_log, tool,
+                                                                                 args, why):
     [ans] = _mcp_calls(server, issue("R2"), [(tool, args)])
     assert ans.is_error and why in ans.content[0].text
     rows = call_log()
@@ -385,14 +367,9 @@ def test_an_interrupted_call_still_gets_its_end_row(server, issue, call_log, mon
     from rplat.station.loop import SessionInterrupted
 
     if interrupt == "session":
-        exc: BaseException = SessionInterrupted(
-            SimpleNamespace(
-                session_id="ses_x",
-                path="p",
-                file_state="sealed and indexed",
-                episodes=[SimpleNamespace(episode_id="epi_y")],
-            )
-        )
+        exc: BaseException = SessionInterrupted(SimpleNamespace(
+            session_id="ses_x", path="p", file_state="sealed and indexed",
+            episodes=[SimpleNamespace(episode_id="epi_y")]))
     else:
         exc = KeyboardInterrupt()
 

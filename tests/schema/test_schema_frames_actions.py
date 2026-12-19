@@ -1,5 +1,4 @@
 """Frames (one arm, one control step, ADR 0007) and action specs (ADR 0008)."""
-
 import hashlib
 
 import pytest
@@ -23,50 +22,23 @@ SES = new_id("ses")
 
 
 def frame(**kw):
-    base = dict(
-        workspace_id=WS,
-        session_id=SES,
-        arm="follower_left",
-        step=0,
-        log_time_ns=1,
-        publish_time_ns=1,
-        commanded=[0.0, 0.1],
-        control_source="human",
-        takeover_phase="autonomous",
-    )
+    base = dict(workspace_id=WS, session_id=SES, arm="follower_left", step=0, log_time_ns=1, publish_time_ns=1,
+                commanded=[0.0, 0.1], control_source="human", takeover_phase="autonomous")
     return Frame(**(base | kw))
 
 
 def test_vocabularies_match_adr_0007():
     assert CONTROL_SOURCES == {"policy", "human", "scripted_skill", "planner", "safety_override"}
-    assert TAKEOVER_PHASES == {
-        "autonomous",
-        "takeover_start",
-        "correcting",
-        "handback",
-        "pause",
-        "sync",
-        "blend",
-        "rewind",
-    }
+    assert TAKEOVER_PHASES == {"autonomous", "takeover_start", "correcting", "handback",
+                               "pause", "sync", "blend", "rewind"}
     assert NON_TRAINING_PHASES == {"pause", "sync", "blend", "rewind"}
 
 
 def test_frame_carries_three_times_both_actions_source_phase_and_chunk_provenance():
     pc = new_id("pc")
-    f = frame(
-        log_time_ns=100,
-        publish_time_ns=100,
-        write_time_ns=150,
-        applied_time_ns=120,
-        commanded=[0.5, 0.2],
-        applied=[0.4, 0.2],
-        control_source="policy",
-        takeover_phase="autonomous",
-        policy_call_id=pc,
-        chunk_offset=3,
-        flags=["clamped"],
-    )
+    f = frame(log_time_ns=100, publish_time_ns=100, write_time_ns=150, applied_time_ns=120,
+              commanded=[0.5, 0.2], applied=[0.4, 0.2], control_source="policy", takeover_phase="autonomous",
+              policy_call_id=pc, chunk_offset=3, flags=["clamped"])
     assert (f.log_time_ns, f.publish_time_ns, f.write_time_ns) == (100, 100, 150)
     assert f.commanded != f.applied
     assert (f.policy_call_id, f.chunk_offset) == (pc, 3)
@@ -123,20 +95,12 @@ def test_negative_times_are_refused():
 
 
 def so101_spec():
-    return ActionSpec(
-        parts=[
-            ActionPart(
-                arm="follower_left",
-                space="joint_position",
-                reference="absolute",
-                units="rad",
-                components=["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"],
-            ),
-            ActionPart(
-                arm="follower_left", space="gripper", reference="absolute", units="normalized", components=["gripper"]
-            ),
-        ]
-    )
+    return ActionSpec(parts=[
+        ActionPart(arm="follower_left", space="joint_position", reference="absolute", units="rad",
+                   components=["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]),
+        ActionPart(arm="follower_left", space="gripper", reference="absolute", units="normalized",
+                   components=["gripper"]),
+    ])
 
 
 def test_component_names_are_role_slash_name_in_order():
@@ -159,41 +123,20 @@ def test_ee_pose_needs_rotation_form_frame_and_the_right_width():
     with pytest.raises(ValidationError, match="rotation_form"):
         ActionPart(arm="a", space="ee_pose", reference="absolute", units="m", components=list("xyzwijk"))
     with pytest.raises(ValidationError, match="frame"):
-        ActionPart(
-            arm="a",
-            space="ee_pose",
-            reference="absolute",
-            units="m",
-            rotation_form="quat_wxyz",
-            components=list("xyzwijk"),
-        )
+        ActionPart(arm="a", space="ee_pose", reference="absolute", units="m", rotation_form="quat_wxyz",
+                   components=list("xyzwijk"))
     with pytest.raises(ValidationError, match="7"):
-        ActionPart(
-            arm="a",
-            space="ee_pose",
-            reference="delta",
-            units="m",
-            rotation_form="quat_wxyz",
-            frame="a/base",
-            components=list("xyzwij"),
-        )
-    p = ActionPart(
-        arm="a",
-        space="ee_pose",
-        reference="delta",
-        units="m",
-        rotation_form="rot6d",
-        frame="a/base",
-        components=["x", "y", "z", "r0", "r1", "r2", "r3", "r4", "r5"],
-    )
+        ActionPart(arm="a", space="ee_pose", reference="delta", units="m", rotation_form="quat_wxyz",
+                   frame="a/base", components=list("xyzwij"))
+    p = ActionPart(arm="a", space="ee_pose", reference="delta", units="m", rotation_form="rot6d",
+                   frame="a/base", components=["x", "y", "z", "r0", "r1", "r2", "r3", "r4", "r5"])
     assert len(p.components) == 9
 
 
 def test_rotation_form_only_on_ee_pose():
     with pytest.raises(ValidationError, match="rotation_form"):
-        ActionPart(
-            arm="a", space="joint_position", reference="absolute", units="rad", rotation_form="rot6d", components=["j"]
-        )
+        ActionPart(arm="a", space="joint_position", reference="absolute", units="rad", rotation_form="rot6d",
+                   components=["j"])
 
 
 def test_unknown_space_or_reference_is_refused():
@@ -205,12 +148,10 @@ def test_unknown_space_or_reference_is_refused():
 
 def test_duplicate_component_names_are_refused():
     with pytest.raises(ValidationError, match="duplicate"):
-        ActionSpec(
-            parts=[
-                ActionPart(arm="a", space="joint_position", reference="absolute", units="rad", components=["j"]),
-                ActionPart(arm="a", space="joint_velocity", reference="absolute", units="rad/s", components=["j"]),
-            ]
-        )
+        ActionSpec(parts=[
+            ActionPart(arm="a", space="joint_position", reference="absolute", units="rad", components=["j"]),
+            ActionPart(arm="a", space="joint_velocity", reference="absolute", units="rad/s", components=["j"]),
+        ])
 
 
 def test_action_chunk_shape_is_checked():
@@ -225,63 +166,29 @@ def test_action_chunk_shape_is_checked():
 
 def test_policy_call_records_spec_hash_timing_and_observations():
     s = so101_spec()
-    pc = PolicyCall(
-        workspace_id=WS,
-        session_id=SES,
-        checkpoint_id=new_id("ck"),
-        action_spec_sha256=s.sha256(),
-        horizon=50,
-        dt=0.02,
-        request_time_ns=10,
-        response_time_ns=40,
-        obs_capture_time_ns=5,
-        observations=[{"topic": "/arm/follower_left/joint_states", "log_time_ns": 5, "sequence": 9}],
-    )
+    pc = PolicyCall(workspace_id=WS, session_id=SES, checkpoint_id=new_id("ck"), action_spec_sha256=s.sha256(),
+                    horizon=50, dt=0.02, request_time_ns=10, response_time_ns=40, obs_capture_time_ns=5,
+                    observations=[{"topic": "/arm/follower_left/joint_states", "log_time_ns": 5, "sequence": 9}])
     assert pc.observations[0].sequence == 9
     with pytest.raises(ValidationError, match="response"):
-        PolicyCall(
-            workspace_id=WS,
-            session_id=SES,
-            checkpoint_id=new_id("ck"),
-            action_spec_sha256=s.sha256(),
-            horizon=1,
-            dt=0.02,
-            request_time_ns=40,
-            response_time_ns=10,
-            obs_capture_time_ns=5,
-        )
+        PolicyCall(workspace_id=WS, session_id=SES, checkpoint_id=new_id("ck"), action_spec_sha256=s.sha256(),
+                   horizon=1, dt=0.02, request_time_ns=40, response_time_ns=10, obs_capture_time_ns=5)
 
 
 def test_session_lists_policy_loads_with_norm_stats_and_inference_config():
     s = so101_spec()
     ses = Session(
-        workspace_id=WS,
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="d" * 64,
-        mode="trial",
-        operator_id=new_id("mem"),
-        format_version="1",
-        rplat_version="0.1.0",
-        planner_adapter="none",
-        planner_version="",
-        tool_server_version="",
-        policy_loads=[
-            {
-                "checkpoint_id": new_id("ck"),
-                "norm_stats_id": new_id("ns"),
-                "inference_config": {"steps_per_call": 10},
-                "action_spec": s,
-                "action_spec_sha256": s.sha256(),
-                "log_time_ns": 1,
-            }
-        ],
+        workspace_id=WS, station_id=new_id("sta"), snapshot_id=new_id("snap"), snapshot_digest="d" * 64,
+        mode="trial", operator_id=new_id("mem"), format_version="1", rplat_version="0.1.0",
+        planner_adapter="none", planner_version="", tool_server_version="",
+        policy_loads=[{"checkpoint_id": new_id("ck"), "norm_stats_id": new_id("ns"),
+                       "inference_config": {"steps_per_call": 10}, "action_spec": s,
+                       "action_spec_sha256": s.sha256(), "log_time_ns": 1}],
     )
     assert ses.policy_loads[0].norm_stats_id.startswith("ns_")
     with pytest.raises(ValidationError, match="sha256"):
-        Session.model_validate(
-            ses.model_dump() | {"policy_loads": [ses.policy_loads[0].model_dump() | {"action_spec_sha256": "0" * 64}]}
-        )
+        Session.model_validate(ses.model_dump() | {"policy_loads": [
+            ses.policy_loads[0].model_dump() | {"action_spec_sha256": "0" * 64}]})
     with pytest.raises(ValidationError, match="session mode"):
         Session.model_validate(ses.model_dump() | {"mode": "play"})
 

@@ -1,5 +1,4 @@
 """A plan run on sim6: a recorded episode that names its planner config, never a checkpoint, judged by the station."""
-
 from __future__ import annotations
 
 import pytest
@@ -47,29 +46,17 @@ def test_a_skill_the_agent_chose_names_the_agents_key_as_planner(server, issue, 
         r = server.call(k, "run_skill_v1", {"skill": "home"})
     assert r["steps"][0]["state"] == "ok" and r["check"] is None
     plc = platform.meta.get(PlannerConfig, platform.meta.get(Episode, r["episode_id"]).planner_config_id)
-    assert plc.adapter == "agent" and plc.config["key_id"] == k[len("rplat_ak_") :].split(".")[0]
+    assert plc.adapter == "agent" and plc.config["key_id"] == k[len("rplat_ak_"):].split(".")[0]
 
 
 def test_control_loop_takes_a_planner_only_with_its_config_and_no_checkpoint():
     from rplat.station.loop import ControlLoop
 
-    for kw in (
-        {"control_source": "planner"},
-        {"control_source": "policy", "planner_config_id": "plc_x"},
-        {"control_source": "planner", "planner_config_id": "plc_x", "record_checkpoint": True},
-    ):
+    for kw in ({"control_source": "planner"}, {"control_source": "policy", "planner_config_id": "plc_x"},
+               {"control_source": "planner", "planner_config_id": "plc_x", "record_checkpoint": True}):
         with pytest.raises(ValueError, match="planner"):
-            ControlLoop(
-                robot=None,
-                system0=None,
-                policy=None,
-                writer=None,
-                profile={},
-                settings=None,
-                clock=None,
-                checkpoint=None,
-                **kw,
-            )
+            ControlLoop(robot=None, system0=None, policy=None, writer=None, profile={}, settings=None, clock=None,
+                        checkpoint=None, **kw)
 
 
 def test_a_skill_that_fails_mid_chunk_moves_the_arm_no_further(cell, monkeypatch):
@@ -92,7 +79,8 @@ def test_a_skill_that_fails_mid_chunk_moves_the_arm_no_further(cell, monkeypatch
 
     def command(self, target, **kw):
         out = orig_cmd(self, target, **kw)
-        (state["after"].append if state["failed"] else lambda a: state.__setitem__("before", a))(np.array(out.applied))
+        (state["after"].append if state["failed"] else lambda a: state.__setitem__("before", a))(
+            np.array(out.applied))
         return out
 
     monkeypatch.setattr(ScriptedSkills, "step", step)

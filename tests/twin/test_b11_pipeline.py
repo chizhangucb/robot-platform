@@ -1,6 +1,5 @@
 """B11 unit and live: with a fake trainer on fake compute the stages chain, the gate rejects a misaligned splat, and
 promotion is all or nothing."""
-
 import json
 import threading
 
@@ -33,29 +32,20 @@ def test_the_stages_chain_and_the_scene_names_the_splat(setup, sim_capture):
     assert r.stages["gate"]["passed"] and set(r.stages["gate"]["per_view"]) == {"front", "overhead", "wrist"}
     now = Scene.load(path)
     sha = now.values["visual.splat.sha256"].value
-    assert (
-        now.values["visual.splat.sha256"].source.tag == "capture"
-        and r.stages["job"]["run_id"] in now.values["visual.splat.sha256"].source.ref
-    )
+    assert now.values["visual.splat.sha256"].source.tag == "capture" and r.stages["job"]["run_id"] in \
+        now.values["visual.splat.sha256"].source.ref
     world = sp.read_ply(r.splat_dir / "splat.ply", sha)
     assert len(world) == r.stages["splat"]["gaussians"]
     assert sorted(x.name for x in (d / "splats").iterdir()) == [r.stages["job"]["run_id"]], "no staging left"
     ev = json.loads((r.splat_dir / "evidence" / "image_evidence.json").read_text())
     assert set(ev["views"]) == {"front", "overhead", "wrist"} and all(
-        (r.splat_dir / "evidence" / f"sim_{c}.png").exists() for c in ev["views"]
-    )
+        (r.splat_dir / "evidence" / f"sim_{c}.png").exists() for c in ev["views"])
 
 
-@pytest.mark.parametrize(
-    "name,extra",
-    [
-        ("shifted 5 cm", Similarity(1.0, np.eye(3), np.array([0.05, 0.0, 0.0]))),
-        (
-            "turned 5 deg about the target",
-            Similarity(1.0, rz(5.0), np.array([0.15, 0.05, 0.05]) - rz(5.0) @ [0.15, 0.05, 0.05]),
-        ),
-    ],
-)
+@pytest.mark.parametrize("name,extra", [
+    ("shifted 5 cm", Similarity(1.0, np.eye(3), np.array([0.05, 0.0, 0.0]))),
+    ("turned 5 deg about the target", Similarity(1.0, rz(5.0), np.array([0.15, 0.05, 0.05]) - rz(5.0) @ [0.15, 0.05, 0.05])),
+])
 def test_the_gate_rejects_a_misaligned_splat_and_the_twin_is_unchanged(setup, sim_capture, name, extra):
     p, scene, d, path, fc = setup
     before = path.read_bytes()
@@ -114,23 +104,18 @@ def _every(f):
     def edit(a):
         for x in a.values():
             x["center"] = f(np.array(x["center"])).tolist()
-
     return edit
 
 
-@pytest.mark.parametrize(
-    "name,edit",
-    [
-        ("shift 5 cm", _every(lambda c: c + [0.05, 0.0, 0.0])),
-        ("scale 1.10x", _every(lambda c: c * 1.10)),
-        ("scale 2x", _every(lambda c: c * 2.0)),
-        ("turn 10 deg", _turn),
-        ("front and overhead swapped", _swap),
-    ],
-)
-def test_a_capture_calibration_that_is_not_the_twins_cameras_is_refused_before_any_job(
-    setup, sim_capture, tmp_path, name, edit
-):
+@pytest.mark.parametrize("name,edit", [
+    ("shift 5 cm", _every(lambda c: c + [0.05, 0.0, 0.0])),
+    ("scale 1.10x", _every(lambda c: c * 1.10)),
+    ("scale 2x", _every(lambda c: c * 2.0)),
+    ("turn 10 deg", _turn),
+    ("front and overhead swapped", _swap),
+])
+def test_a_capture_calibration_that_is_not_the_twins_cameras_is_refused_before_any_job(setup, sim_capture, tmp_path,
+                                                                                       name, edit):
     """Review R1: a consistent shift, scale or turn of every anchor in capture.json was promoted with an alignment
     error of 1e-16 while the splat was 50 to 1094 mm off, because alignment and the gate trusted the bundle's own
     calibration. The twin's scene is the only station frame: every anchor is checked against it first."""
@@ -143,9 +128,8 @@ def test_a_capture_calibration_that_is_not_the_twins_cameras_is_refused_before_a
     _nothing_started(p, d, path, before)
 
 
-def test_alignment_and_the_gate_use_the_twins_cameras_not_the_capture_calibration(
-    setup, sim_capture, tmp_path, monkeypatch
-):
+def test_alignment_and_the_gate_use_the_twins_cameras_not_the_capture_calibration(setup, sim_capture, tmp_path,
+                                                                                    monkeypatch):
     """Review R1: an anchor calibration inside the tolerance (every anchor 3 mm off, one way) is accepted, but the
     station frame still comes from the scene: the alignment target, the recorded errors and the gate's render poses
     are the twin's cameras, so the splat lands where the truth is."""
@@ -254,13 +238,8 @@ def test_promotion_refuses_when_the_scene_changed_while_the_splat_ran(setup, sim
     real = sp.promote
 
     def other_writer_first(*a, **k):
-        changed = Scene.build(
-            scene.twin_of,
-            {
-                **{kk: v.model_dump(mode="json") for kk, v in scene.values.items()},
-                "visual.note": {"value": "relit", "source": {"tag": "default", "ref": "x"}},
-            },
-        )
+        changed = Scene.build(scene.twin_of, {**{kk: v.model_dump(mode="json") for kk, v in scene.values.items()},
+                                              "visual.note": {"value": "relit", "source": {"tag": "default", "ref": "x"}}})
         changed.save(path)
         return real(*a, **k)
 
@@ -349,7 +328,6 @@ def _promote_with(tmp_path, monkeypatch, fake_replace, which="replace"):
 def test_an_interrupt_after_the_scene_is_replaced_keeps_the_splat_the_scene_names(tmp_path, monkeypatch):
     """Review R2: SIGINT landing after the scene's rename but before the write returned ran the rollback, so the new
     scene named a splat directory that had just been removed. Cleanup now reads the scene on disk."""
-
     def replace_then_sigint(real, src, dst, scene_path):
         real(src, dst)
         if dst == scene_path:
@@ -371,7 +349,6 @@ def test_an_interrupt_before_the_scene_is_replaced_removes_the_new_splat(tmp_pat
 
 def test_an_interrupt_right_after_the_splat_dir_is_renamed_removes_it(tmp_path, monkeypatch):
     """The scene was not replaced, so it does not name the splat: no unused directory is left either."""
-
     def rename_then_sigint(real, src, dst, scene_path):
         real(src, dst)
         raise KeyboardInterrupt
@@ -383,7 +360,6 @@ def test_an_interrupt_right_after_the_splat_dir_is_renamed_removes_it(tmp_path, 
 def test_a_scene_that_cannot_be_read_after_a_failed_write_keeps_the_splat(tmp_path, monkeypatch):
     """A reference that cannot be resolved means keep: an unused directory is harmless, a scene naming a removed
     splat is not."""
-
     def garbled(real, src, dst, scene_path):
         scene_path.write_bytes(b"\x00 not yaml: [")
         raise OSError(5, "Input/output error")
@@ -415,11 +391,9 @@ def test_the_scenes_camera_values_move_its_cameras(sim6_scene):
     base = camera_poses(sim6_scene)
     hand = list(sim6_scene.get("geometry.link.hand.offset_m"))
     hand[2] += 0.01
-    moved = camera_poses(
-        sim6_scene.with_value("geometry.link.hand.offset_m", hand, "measured", "t")
-        .with_value("cameras.front.pos_m", [0.62, 0.04, 0.35], "measured", "t")
-        .with_value("cameras.front.fovy_deg", 50.0, "measured", "t")
-    )
+    moved = camera_poses(sim6_scene.with_value("geometry.link.hand.offset_m", hand, "measured", "t")
+                         .with_value("cameras.front.pos_m", [0.62, 0.04, 0.35], "measured", "t")
+                         .with_value("cameras.front.fovy_deg", 50.0, "measured", "t"))
     assert np.linalg.norm(moved["wrist"][0] - base["wrist"][0]) == pytest.approx(0.01, abs=1e-9)
     assert np.allclose(moved["front"][0], [0.62, 0.04, 0.35]) and moved["front"][2] == 50.0
     assert not np.allclose(moved["front"][1], base["front"][1]), "the front camera still looks at its target"
@@ -469,24 +443,8 @@ def test_live_capture_and_splat_through_the_cli_then_the_image_gate_records(tmp_
     c = go("--json", "twin", "capture", "sim6", "--out", str(tmp_path / "cap"))
     assert c.exit_code == 0, c.output
     assert json.loads(c.output)["anchors"] == ["front", "overhead", "wrist"]
-    s = go(
-        "--json",
-        "twin",
-        "splat",
-        "sim6",
-        "--capture",
-        str(tmp_path / "cap"),
-        "--on",
-        "gpu",
-        "--member",
-        new_id("mem"),
-        "--solver-noise-mm",
-        "0.5",
-        "--solver-noise-deg",
-        "0.05",
-        "--solver-seed",
-        "4",
-    )
+    s = go("--json", "twin", "splat", "sim6", "--capture", str(tmp_path / "cap"), "--on", "gpu", "--member",
+           new_id("mem"), "--solver-noise-mm", "0.5", "--solver-noise-deg", "0.05", "--solver-seed", "4")
     assert s.exit_code == 0, s.output
     body = json.loads(s.output)
     assert body["state"] == "promoted"
@@ -508,29 +466,16 @@ def test_cli_splat_refuses_a_missing_capture_with_exit_2(tmp_path, monkeypatch):
     monkeypatch.setenv("RPLAT_HOME", str(tmp_path / "home"))
     cli = CliRunner()
     assert cli.invoke(build_app(), ["twin", "build", "sim6"]).exit_code == 0
-    r = cli.invoke(
-        build_app(),
-        [
-            "twin",
-            "splat",
-            "sim6",
-            "--capture",
-            str(tmp_path / "nope"),
-            "--on",
-            "gpu",
-            "--member",
-            "mem_0000000000000000",
-        ],
-    )
+    r = cli.invoke(build_app(), ["twin", "splat", "sim6", "--capture", str(tmp_path / "nope"), "--on", "gpu",
+                                 "--member", "mem_0000000000000000"])
     assert r.exit_code == 2 and "refused" in r.output
 
 
 # ---------------------------------------------------------------- self-check findings
 
 
-@pytest.mark.parametrize(
-    "kw", [{"align_tolerance_m": 0.1}, {"align_tolerance_deg": 30.0}, {"align_tolerance_m": float("nan")}]
-)
+@pytest.mark.parametrize("kw", [{"align_tolerance_m": 0.1}, {"align_tolerance_deg": 30.0},
+                                {"align_tolerance_m": float("nan")}])
 def test_an_impossible_alignment_tolerance_is_refused_before_any_job(setup, sim_capture, kw):
     """Grok finding 5: it was checked only after the (paid) job ran."""
     p, scene, d, path, fc = setup
@@ -563,18 +508,12 @@ def test_a_scene_writer_cannot_land_between_promotions_check_and_write(tmp_path,
 
     monkeypatch.setattr(sc, "check_scene", slow_check)
     new = sp.scene_with_splat(base, "a" * 64, "c" * 64, 0.001, "job_a")
-    t = threading.Thread(
-        target=sp.promote, args=(d, path, base.digest(), new, "job_a", {"splat.ply": b"x"}), name="promote"
-    )
+    t = threading.Thread(target=sp.promote, args=(d, path, base.digest(), new, "job_a", {"splat.ply": b"x"}),
+                         name="promote")
     t.start()
     assert inside.wait(5)
-    measured = Scene.build(
-        base.twin_of,
-        {
-            **{k: v.model_dump(mode="json") for k, v in base.values.items()},
-            "visual.note": {"value": "m", "source": {"tag": "default", "ref": "x"}},
-        },
-    )
+    measured = Scene.build(base.twin_of, {**{k: v.model_dump(mode="json") for k, v in base.values.items()},
+                                          "visual.note": {"value": "m", "source": {"tag": "default", "ref": "x"}}})
     other = {}
 
     def writer():

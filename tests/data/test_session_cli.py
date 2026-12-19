@@ -1,5 +1,4 @@
 """`rplat session show`: streams with their rates, and episodes."""
-
 import json
 import re
 

@@ -1,26 +1,14 @@
 """A11 promotion: a recorded, verified step; a regression check against the recorded baseline; automatic restore of
 the last good checkpoint through the same verified path, logged as its own step."""
-
 from __future__ import annotations
 
 import pytest
 from _helpers.judge_kit import sim_truth_id
 from a10_kit import WS
 
-from rplat.improve.promote import (
-    CHECK_EVENT,
-    RESTORE_EVENT,
-    RESTORE_REFUSED_EVENT,
-    CheckRefused,
-    PromotionRefused,
-    RegressionRule,
-    check_regression,
-    history,
-    promote,
-    promotion_id,
-    run_plan,
-    station_default,
-)
+from rplat.improve.promote import (CHECK_EVENT, RESTORE_EVENT, RESTORE_REFUSED_EVENT, CheckRefused, PromotionRefused,
+                                   RegressionRule, check_regression, history, promote, promotion_id, run_plan,
+                                   station_default)
 from rplat.schema import Checkpoint, Event, Promotion, Station, Trial, new_id
 
 RULE = RegressionRule.from_dict({"metric": "success_rate", "max_drop": 0.1, "pairs": 6})
@@ -29,25 +17,13 @@ RULE = RegressionRule.from_dict({"metric": "success_rate", "max_drop": 0.1, "pai
 def seeded(baseline_wins: bool):
     """A trial runner with outcomes fixed in advance: the baseline always succeeds and the candidate always fails
     (a seeded regression), or both succeed."""
-
     def run(platform, plan, **kw):
         base = min(plan.trials, key=lambda s: s.index).checkpoint_id  # pair 0 runs the baseline first
-        return [
-            platform.meta.put(
-                Trial(
-                    workspace_id=plan.workspace_id,
-                    plan_id=plan.id,
-                    index=s.index,
-                    checkpoint_id=s.checkpoint_id,
-                    station_id=s.station_id,
-                    initial_condition=s.initial_condition,
-                    success=True if not baseline_wins else s.checkpoint_id == base,
-                    judge_id=sim_truth_id(platform.meta, plan.workspace_id),
-                )
-            )
-            for s in plan.trials
-        ]
-
+        return [platform.meta.put(Trial(
+            workspace_id=plan.workspace_id, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
+            station_id=s.station_id, initial_condition=s.initial_condition,
+            success=True if not baseline_wins else s.checkpoint_id == base,
+            judge_id=sim_truth_id(platform.meta, plan.workspace_id))) for s in plan.trials]
     return run
 
 
@@ -84,11 +60,7 @@ def test_a_seeded_regression_restores_the_last_good_checkpoint_and_logs_it(pair)
     assert res.baseline_id == pr.good and res.checkpoint_id == pr.worse
     r = res.restored
     assert (r.action, r.checkpoint_id, r.previous_checkpoint_id, r.comparison_id) == (
-        "rollback",
-        pr.good,
-        pr.worse,
-        res.comparison.id,
-    )
+        "rollback", pr.good, pr.worse, res.comparison.id)
     st = station_of(p)
     assert station_default(p.meta, WS, st.id) == pr.good == p.meta.get(Station, st.id).live_checkpoint_id
     ev = res.restore_event
@@ -142,9 +114,8 @@ def test_promote_refuses_a_tampered_or_unmeasured_checkpoint_and_records_nothing
     from rplat.improve.checkpoint import TrainRecipe, train_checkpoint
     from a10_kit import recipe_dict
 
-    fresh = train_checkpoint(
-        p, revision_id=pr.revision, recipe=TrainRecipe.from_dict(recipe_dict(name="f", steps=3)), member_id=pr.member
-    )
+    fresh = train_checkpoint(p, revision_id=pr.revision, recipe=TrainRecipe.from_dict(recipe_dict(name="f", steps=3)),
+                             member_id=pr.member)
     with pytest.raises(PromotionRefused, match="latency"):
         promote(p, fresh.checkpoint.id, **kw(pr))
     assert p.meta.find(Promotion) == []
@@ -168,15 +139,12 @@ def test_a_regression_check_needs_a_stated_metric_and_threshold(pair, tmp_path):
     p, pr = pair
     promote(p, pr.good, **kw(pr))
     promote(p, pr.worse, **kw(pr))
-    for rule in (
-        RegressionRule.load(tmp_path),  # no settings file
-        RegressionRule.from_dict(None),
-        RegressionRule.from_dict({"metric": "success_rate"}),
-        RegressionRule.from_dict({"max_drop": 0.1}),
-        RegressionRule.from_dict({"metric": "reward", "max_drop": 0.1}),
-        RegressionRule.from_dict({"metric": "success_rate", "max_drop": float("nan")}),
-        RegressionRule.from_dict({"metric": "success_rate", "max_drop": 0.1, "auto_restore": False}),
-    ):
+    for rule in (RegressionRule.load(tmp_path),  # no settings file
+                 RegressionRule.from_dict(None), RegressionRule.from_dict({"metric": "success_rate"}),
+                 RegressionRule.from_dict({"max_drop": 0.1}), RegressionRule.from_dict({"metric": "reward",
+                                                                                        "max_drop": 0.1}),
+                 RegressionRule.from_dict({"metric": "success_rate", "max_drop": float("nan")}),
+                 RegressionRule.from_dict({"metric": "success_rate", "max_drop": 0.1, "auto_restore": False})):
         assert rule.problems
         with pytest.raises(CheckRefused):
             check_regression(p, rule=rule, runner=seeded(True), **kw(pr))
@@ -245,11 +213,8 @@ def test_a_restore_never_lands_over_a_promotion_made_meanwhile(pair):
     assert res.restore_event.type == "restore_superseded" and res.restore_event.severity == "info"
     assert "moved on" in res.restore_event.data["reason"] and meta.find(Event, type=RESTORE_REFUSED_EVENT) == []
     rows = history(meta, WS, station_of(p).id).rows
-    assert [(x.action, x.checkpoint_id) for x in rows] == [
-        ("promote", pr.good),
-        ("promote", pr.worse),
-        ("promote", pr.good),
-    ]
+    assert [(x.action, x.checkpoint_id) for x in rows] == [("promote", pr.good), ("promote", pr.worse),
+                                                           ("promote", pr.good)]
 
 
 def test_two_promotions_cannot_both_take_the_same_slot(pair):

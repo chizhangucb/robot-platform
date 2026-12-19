@@ -1,7 +1,6 @@
 """C04 review round 1 (PR 126): the use check over the data a base checkpoint rests on, bc keeping the v1 export (so
 rung 1 and 2 checkpoint ids stay what main gives), and preflight refusing a base rung with no base. Each test fails
 on 8fa3c23."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -33,16 +32,12 @@ def flag(meta, eid: str, word: str = "invalid") -> None:
     meta.update(Episode, eid, validity_flags=(*ep.validity_flags, word))
 
 
-@pytest.mark.parametrize(
-    "how, match",
-    [
-        (lambda m, e: set_licence(m, e, "NOASSERTION"), "licen"),
-        (lambda m, e: set_licence(m, e, "CC-BY-4.0"), "licen"),  # a licence written to a copy with no decision
-        (lambda m, e: flag(m, e, "invalid"), "flagged invalid"),
-        (lambda m, e: flag(m, e, "test_only"), "flagged test_only"),
-    ],
-    ids=["noassertion", "undecided_copy", "invalid", "test_only"],
-)
+@pytest.mark.parametrize("how, match", [
+    (lambda m, e: set_licence(m, e, "NOASSERTION"), "licen"),
+    (lambda m, e: set_licence(m, e, "CC-BY-4.0"), "licen"),  # a licence written to a copy with no decision
+    (lambda m, e: flag(m, e, "invalid"), "flagged invalid"),
+    (lambda m, e: flag(m, e, "test_only"), "flagged test_only"),
+], ids=["noassertion", "undecided_copy", "invalid", "test_only"])
 @pytest.mark.parametrize("name", ["residual_rl", "distill"])
 def test_data_only_the_base_trained_on_gets_the_use_check(trained, name, how, match):
     """Codex and the live lane: a base episode the new revision does not hold got only the restriction check, so a
@@ -67,13 +62,8 @@ def test_a_held_out_lock_on_data_only_the_base_saw_refuses(trained):
     meta = trained.platform.meta
     small, eid = only_base_episode(trained)
     ep = meta.get(Episode, eid)
-    lock_held_out(
-        datasets(trained.platform),
-        workspace_id=ep.workspace_id,
-        task_id=ep.task_id,
-        episode_ids=[eid],
-        member_id=trained.member,
-    )
+    lock_held_out(datasets(trained.platform), workspace_id=ep.workspace_id, task_id=ep.task_id,
+                  episode_ids=[eid], member_id=trained.member)
     with pytest.raises(TrainingRefused, match="held out") as e:
         run(trained, "residual_rl", trained.outcome.checkpoint.id, revision=small.revision.id)
     assert eid in str(e.value)
@@ -109,12 +99,8 @@ def test_bc_exports_the_v1_dataset_as_on_main(trained, monkeypatch):
     monkeypatch.setattr(bc, "write_dataset", spy)
     from a10_kit import recipe_dict
 
-    out = train_checkpoint(
-        trained.platform,
-        revision_id=trained.revised.revision.id,
-        recipe=TrainRecipe.from_dict(recipe_dict(steps=20)),
-        member_id=trained.member,
-    )
+    out = train_checkpoint(trained.platform, revision_id=trained.revised.revision.id,
+                           recipe=TrainRecipe.from_dict(recipe_dict(steps=20)), member_id=trained.member)
     info, arrays = seen[-1]
     assert info["version"] == bc.DATASET_VERSION and "labels" not in info and arrays == set(bc.ARRAYS)
     assert set(info) == bc.DATASET_KEYS - {"arrays"}
@@ -140,12 +126,8 @@ def test_bc_trains_on_frames_whose_label_words_are_unknown(trained, monkeypatch)
     monkeypatch.setattr(loader.TrainingView, "episode_frames", odd)
     from a10_kit import recipe_dict
 
-    out = train_checkpoint(
-        trained.platform,
-        revision_id=trained.revised.revision.id,
-        recipe=TrainRecipe.from_dict(recipe_dict(steps=20)),
-        member_id=trained.member,
-    )
+    out = train_checkpoint(trained.platform, revision_id=trained.revised.revision.id,
+                           recipe=TrainRecipe.from_dict(recipe_dict(steps=20)), member_id=trained.member)
     assert out.checkpoint.policy_adapter == "bc_mlp"
     with pytest.raises(TrainingRefused, match="not a known word"):
         run(trained, "dagger_weighted")
@@ -173,22 +155,12 @@ def test_preflight_refuses_a_base_rung_with_no_base_by_name(trained, name):
     ok, detail = _checks(pf)["base"]
     assert not pf.ok and not ok and "starts from a base checkpoint and none was given" in detail
     assert any(p.startswith("base: ") for p in pf.problems)
-    pf = preflight(
-        trained.platform,
-        _cfg(name),
-        trained.revised.revision.id,
-        workspace_id=ws,
-        base_checkpoint_id="ck_0000000000000001",
-    )
+    pf = preflight(trained.platform, _cfg(name), trained.revised.revision.id, workspace_id=ws,
+                   base_checkpoint_id="ck_0000000000000001")
     ok, detail = _checks(pf)["base"]
     assert not ok and "ck_0000000000000001" in detail
-    pf = preflight(
-        trained.platform,
-        _cfg(name),
-        trained.revised.revision.id,
-        workspace_id=ws,
-        base_checkpoint_id=trained.outcome.checkpoint.id,
-    )
+    pf = preflight(trained.platform, _cfg(name), trained.revised.revision.id, workspace_id=ws,
+                   base_checkpoint_id=trained.outcome.checkpoint.id)
     assert _checks(pf)["base"][0], _checks(pf)["base"]
 
 
@@ -196,13 +168,8 @@ def test_preflight_refuses_a_base_for_a_scratch_rung(trained):
     from rplat.improve.preflight import preflight
 
     ws = trained.revised.revision.workspace_id
-    pf = preflight(
-        trained.platform,
-        _cfg("dagger_weighted"),
-        trained.revised.revision.id,
-        workspace_id=ws,
-        base_checkpoint_id=trained.outcome.checkpoint.id,
-    )
+    pf = preflight(trained.platform, _cfg("dagger_weighted"), trained.revised.revision.id, workspace_id=ws,
+                   base_checkpoint_id=trained.outcome.checkpoint.id)
     ok, detail = _checks(pf)["base"]
     assert not ok and "trains from scratch" in detail
     pf = preflight(trained.platform, _cfg("dagger_weighted"), trained.revised.revision.id, workspace_id=ws)
@@ -218,13 +185,8 @@ def test_the_queue_refuses_a_base_rung_with_no_base_at_preflight(trained):
     ws = trained.revised.revision.workspace_id
     n = len(meta.find(CostEntry))
     with pytest.raises(JobRefused, match="base: .*none was given"):
-        submit(
-            trained.platform,
-            _cfg("residual_rl"),
-            revision_id=trained.revised.revision.id,
-            member_id=trained.member,
-            workspace_id=ws,
-        )
+        submit(trained.platform, _cfg("residual_rl"), revision_id=trained.revised.revision.id,
+               member_id=trained.member, workspace_id=ws)
     assert len(meta.find(CostEntry)) == n
 
 
@@ -241,30 +203,17 @@ def test_a_promotion_refuses_a_comparison_whose_baseline_is_not_what_it_replaces
     from rplat.schema import Comparison, Promotion, new_id
 
     # these hand-made comparisons have no stored plan; whether one stands (C09) is tested in tests/eval
-    monkeypatch.setattr(
-        compare_mod, "comparison_standing", lambda meta, idx, c: {"counts": True, "reason": "", "judging": []}
-    )
+    monkeypatch.setattr(compare_mod, "comparison_standing", lambda meta, idx, c: {"counts": True, "reason": "",
+                                                                                   "judging": []})
 
     p, pr = pair
     kw = dict(member_id=pr.member, workspace_id=WS, allow_fakes=True)
 
     def cmp(baseline: str) -> str:
-        return p.meta.put(
-            Comparison(
-                workspace_id=WS,
-                plan_id=new_id("tp"),
-                baseline_id=baseline,
-                candidate_id=pr.worse,
-                n_baseline=8,
-                n_candidate=8,
-                p_baseline=0.2,
-                p_candidate=0.9,
-                ci_diff=(0.3, 0.9),
-                ci_level=0.95,
-                p_value=0.01,
-                decision="candidate_better",
-            )
-        ).id
+        return p.meta.put(Comparison(workspace_id=WS, plan_id=new_id("tp"), baseline_id=baseline,
+                                     candidate_id=pr.worse, n_baseline=8, n_candidate=8, p_baseline=0.2,
+                                     p_candidate=0.9, ci_diff=(0.3, 0.9), ci_level=0.95, p_value=0.01,
+                                     decision="candidate_better")).id
 
     with pytest.raises(PromotionRefused, match="does not speak for this promotion"):
         promote(p, pr.worse, comparison_id=cmp(pr.good), **kw)  # nothing promoted yet: nothing it replaces

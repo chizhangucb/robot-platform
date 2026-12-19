@@ -1,6 +1,5 @@
 """C05 round 2 for exports: permissions read again after the export is visible, interior timing drift, and
 refusals that name the captured episode. Each test here failed on c91c31d."""
-
 import json
 
 import numpy as np
@@ -25,9 +24,8 @@ def _narrow(store, ep_id, change):
     if change == "narrow":
         store.update(Episode, ep_id, allowed_exports=())
     else:
-        store.update(
-            Episode, ep_id, rights=ep.rights.model_copy(update={"license": "" if change == "blank" else "unknown"})
-        )
+        store.update(Episode, ep_id, rights=ep.rights.model_copy(
+            update={"license": "" if change == "blank" else "unknown"}))
 
 
 def _cancelled(world):
@@ -39,7 +37,8 @@ def _cancelled(world):
 
 @pytest.mark.parametrize("fmt", ALL)
 @pytest.mark.parametrize("change", ["narrow", "blank", "unknown"])
-def test_a_permission_revoked_while_the_event_is_written_retracts_the_export(world, tmp_path, monkeypatch, fmt, change):
+def test_a_permission_revoked_while_the_event_is_written_retracts_the_export(world, tmp_path, monkeypatch, fmt,
+                                                                             change):
     """Probe: the meta copy is narrowed (or its license blanked or set to unknown) by another process while the
     export's event is written. The export used to publish anyway in all three formats."""
     rev, ids = revision(world, pattern_specs(1))
@@ -63,7 +62,8 @@ def test_a_permission_revoked_while_the_event_is_written_retracts_the_export(wor
 
 
 @pytest.mark.parametrize("fmt", ALL)
-def test_a_license_set_to_unknown_in_the_index_during_the_rename_retracts_the_export(world, tmp_path, monkeypatch, fmt):
+def test_a_license_set_to_unknown_in_the_index_during_the_rename_retracts_the_export(world, tmp_path, monkeypatch,
+                                                                                    fmt):
     rev, ids = revision(world, pattern_specs(1))
     real = base.os.replace
     calls = []
@@ -128,7 +128,8 @@ def _drifting_session(world, steps):
         sw.joint_states("follower", t, pos, [0.0] * 3)
         sw.action_commanded("follower", t, pos)
         sw.action_applied("follower", t + 1000, pos)
-        sw.control_step("follower", t, i, control_source="human", takeover_phase="autonomous", applied_time_ns=t + 1000)
+        sw.control_step("follower", t, i, control_source="human", takeover_phase="autonomous",
+                        applied_time_ns=t + 1000)
     sw.end_episode(t_ns=clock.t)
     sw.close()
     world.index.ingest(path)
@@ -151,19 +152,8 @@ def test_slow_steps_then_fast_ones_are_refused_though_the_ends_agree(world, tmp_
 def _piece(t):
     n = len(t)
     z = np.zeros((n, 1), np.float32)
-    return base.EpisodeData(
-        "ep_x",
-        "ses_x",
-        "t",
-        np.array(t, dtype=np.int64),
-        z,
-        z,
-        z,
-        np.zeros((n, 1), bool),
-        np.empty((n, 1), object),
-        np.empty((n, 1), object),
-        np.arange(n).reshape(n, 1),
-    )
+    return base.EpisodeData("ep_x", "ses_x", "t", np.array(t, dtype=np.int64), z, z, z, np.zeros((n, 1), bool),
+                            np.empty((n, 1), object), np.empty((n, 1), object), np.arange(n).reshape(n, 1))
 
 
 def test_every_frame_is_checked_not_only_the_ends():

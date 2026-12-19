@@ -1,5 +1,4 @@
 """Planner conformance: plans use only the tools given; checks answer yes or no with a reason."""
-
 import pytest
 from harness import lacks, needs, slot_targets
 

@@ -1,5 +1,4 @@
 """Validity flags are facts about an episode. No derivation can drop them."""
-
 import pytest
 from pydantic import ValidationError
 
@@ -90,13 +89,8 @@ def test_dataset_revision_is_write_once_in_memory():
 def test_split_must_name_episodes_in_the_revision():
     e = new_id("ep")
     with pytest.raises(ValidationError, match="split"):
-        DatasetRevision(
-            workspace_id=WS,
-            name="r",
-            task_id=new_id("task"),
-            episode_ids=[e],
-            splits=[{"name": "train", "role": "train", "episode_ids": [new_id("ep")]}],
-        )
+        DatasetRevision(workspace_id=WS, name="r", task_id=new_id("task"), episode_ids=[e],
+                        splits=[{"name": "train", "role": "train", "episode_ids": [new_id("ep")]}])
 
 
 def test_derive_refuses_another_workspace_or_a_fixed_field():
@@ -129,9 +123,8 @@ TASK = new_id("task")
 
 
 def held_out(eps, **kw):
-    return HeldOutSet(
-        **({"workspace_id": WS, "name": "ho", "task_id": TASK, "episode_ids": eps, "locked_by": new_id("mem")} | kw)
-    )
+    return HeldOutSet(**({"workspace_id": WS, "name": "ho", "task_id": TASK, "episode_ids": eps,
+                          "locked_by": new_id("mem")} | kw))
 
 
 def test_split_roles_are_train_or_eval():
@@ -144,13 +137,8 @@ def test_split_roles_are_train_or_eval():
 def test_an_episode_sits_in_one_split_only():
     e = new_id("ep")
     with pytest.raises(ValidationError, match="only one split"):
-        revision(
-            episode_ids=[e],
-            splits=[
-                {"name": "train", "role": "train", "episode_ids": [e]},
-                {"name": "test", "role": "eval", "episode_ids": [e]},
-            ],
-        )
+        revision(episode_ids=[e], splits=[{"name": "train", "role": "train", "episode_ids": [e]},
+                                          {"name": "test", "role": "eval", "episode_ids": [e]}])
     with pytest.raises(ValidationError, match="only one split"):
         revision(episode_ids=[e], splits=[{"name": "train", "role": "train", "episode_ids": [e, e]}])
     with pytest.raises(ValidationError, match="names repeat"):
@@ -160,9 +148,8 @@ def test_an_episode_sits_in_one_split_only():
 def test_held_out_episode_in_a_training_split_is_refused():
     e, f = new_id("ep"), new_id("ep")
     ho = held_out([e])
-    rev = revision(
-        episode_ids=[e, f], held_out_set_id=ho.id, splits=[{"name": "train", "role": "train", "episode_ids": [e, f]}]
-    )
+    rev = revision(episode_ids=[e, f], held_out_set_id=ho.id,
+                   splits=[{"name": "train", "role": "train", "episode_ids": [e, f]}])
     with pytest.raises(ValueError, match=e):
         assert_disjoint(rev, ho, {e: None, f: None})
 
@@ -176,14 +163,9 @@ def test_held_out_episode_outside_any_split_is_refused():
 def test_held_out_episode_only_in_an_eval_split_passes():
     e, f = new_id("ep"), new_id("ep")
     ho = held_out([e])
-    rev = revision(
-        episode_ids=[e, f],
-        held_out_set_id=ho.id,
-        splits=[
-            {"name": "train", "role": "train", "episode_ids": [f]},
-            {"name": "score", "role": "eval", "episode_ids": [e]},
-        ],
-    )
+    rev = revision(episode_ids=[e, f], held_out_set_id=ho.id,
+                   splits=[{"name": "train", "role": "train", "episode_ids": [f]},
+                           {"name": "score", "role": "eval", "episode_ids": [e]}])
     assert_disjoint(rev, ho, {e: None, f: None})
     assert rev.episodes_in("train") == (f,)
 

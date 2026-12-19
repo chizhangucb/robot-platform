@@ -1,5 +1,4 @@
 """The registry: discovery, outside packages, honest manifests, a fake and a conformance test per slot, speed."""
-
 import importlib.util
 import json
 import os
@@ -18,24 +17,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 
 SPEC = [
-    "robot",
-    "sensors",
-    "teleop",
-    "policy",
-    "planner",
-    "skills",
-    "simulator",
-    "renderer",
-    "data_source",
-    "pipeline_step",
-    "trainer",
-    "compute",
-    "judge",
-    "blob",
-    "meta",
-    "metrics",
-    "line_io",
-    "login",
+    "robot", "sensors", "teleop", "policy", "planner", "skills", "simulator", "renderer", "data_source",
+    "pipeline_step", "trainer", "compute", "judge", "blob", "meta", "metrics", "line_io", "login",
 ]
 
 
@@ -76,13 +59,8 @@ def test_create_builds_by_name_and_names_what_exists():
 def _metrics_base():
     class M(slots.Metrics):
         """Test metrics."""
-
-        def write(self, name, value, tags, t=None):
-            pass
-
-        def query(self, name, tags=None, since=None):
-            return []
-
+        def write(self, name, value, tags, t=None): pass
+        def query(self, name, tags=None, since=None): return []
     return M
 
 
@@ -110,9 +88,7 @@ def test_a_declared_capability_must_be_implemented():
 
     class Claims(FakeBlobStore):
         """Claims a local path it does not give."""
-
         CAPABILITIES = frozenset({"local_path"})
-
     with pytest.raises(RegistryError, match="declares 'local_path' but does not implement"):
         slots.register("blob", "claims")(Claims)
 
@@ -122,10 +98,7 @@ def test_an_implemented_capability_must_be_declared():
 
     class Hides(FakeBlobStore):
         """Gives a local path it does not declare."""
-
-        def path(self, key):
-            return "/tmp/x"
-
+        def path(self, key): return "/tmp/x"
     with pytest.raises(RegistryError, match="does not declare 'local_path'"):
         slots.register("blob", "hides")(Hides)
 
@@ -133,22 +106,11 @@ def test_an_implemented_capability_must_be_declared():
 def test_a_robot_must_state_its_equipment():
     class NoProfile(slots.Robot):
         """No equipment profile."""
-
-        def connect(self):
-            pass
-
-        def disconnect(self):
-            pass
-
-        def observe(self):
-            pass
-
-        def act(self, action):
-            pass
-
-        def devices(self):
-            return []
-
+        def connect(self): pass
+        def disconnect(self): pass
+        def observe(self): pass
+        def act(self, action): pass
+        def devices(self): return []
     with pytest.raises(RegistryError, match="equipment"):
         slots.register("robot", "no_profile")(NoProfile)
 
@@ -156,10 +118,7 @@ def test_a_robot_must_state_its_equipment():
 def test_abstract_methods_and_bad_requirements_are_refused():
     class Half(slots.Metrics):
         """Half done."""
-
-        def write(self, name, value, tags, t=None):
-            pass
-
+        def write(self, name, value, tags, t=None): pass
     with pytest.raises(RegistryError, match="does not implement"):
         slots.register("metrics", "half")(Half)
     cls = _metrics_base()
@@ -178,7 +137,6 @@ def _metrics_base_as_blob():
 
     class Other(FakeBlobStore):
         """Another class under a taken name."""
-
     return Other
 
 
@@ -187,11 +145,9 @@ def test_capabilities_are_class_level_only(tmp_path):
 
     class Hides(LocalBlobStore):
         """Tries to drop local_path on its instances."""
-
         def __init__(self, root):
             super().__init__(root)
             self.CAPABILITIES = frozenset()
-
     with pytest.raises(AttributeError, match="CAPABILITIES is part of the manifest"):
         Hides(tmp_path)
     store = LocalBlobStore.__new__(LocalBlobStore)
@@ -200,9 +156,7 @@ def test_capabilities_are_class_level_only(tmp_path):
 
 
 def test_the_harness_refuses_an_instance_that_shadows_its_manifest(tmp_path):
-    src = (
-        OUTSIDE
-        + '''
+    src = OUTSIDE + '''
 class Sneaky(DemoMetrics):
     """Shadows FAKE on its instances."""
     SLOT, ADAPTER_NAME = "metrics", "sneaky"
@@ -210,7 +164,6 @@ class Sneaky(DemoMetrics):
         super().__init__()
         object.__setattr__(self, "FAKE", True)
 '''
-    )
     r = _run_conformance(tmp_path, {"metrics.sneaky": "rplat_outside_demo:Sneaky"}, src, "test_metrics.py", "sneaky")
     assert r.returncode == 1 and "sets manifest attributes ['FAKE'] on an instance" in r.stdout, r.stdout
 
@@ -220,9 +173,7 @@ def test_a_flag_only_capability_registers_without_methods():
 
     class RemotePolicy(slots.get("policy", "fake")):
         """A policy served elsewhere."""
-
         CAPABILITIES = slots.get("policy", "fake").CAPABILITIES | {"remote"}
-
     _check("policy", "remote_policy", RemotePolicy)
     assert RemotePolicy.manifest().flag_only == {"remote"}
 
@@ -259,12 +210,10 @@ def test_a_broken_built_in_module_is_listed_and_the_scan_goes_on(broken_builtin)
 
 def test_rplat_doctor_prints_every_slot_past_a_broken_built_in(tmp_path):
     (tmp_path / "zz_broken.py").write_text("import rplat_f07_missing_dependency\n")
-    code = (
-        "import sys, rplat.adapters.judge as j; j.__path__.append(sys.argv.pop(1)); from rplat.cli import main; main()"
-    )
-    r = subprocess.run(
-        [sys.executable, "-c", code, str(tmp_path), "doctor", "--json"], capture_output=True, text=True, cwd=tmp_path
-    )
+    code = ("import sys, rplat.adapters.judge as j; j.__path__.append(sys.argv.pop(1)); "
+            "from rplat.cli import main; main()")
+    r = subprocess.run([sys.executable, "-c", code, str(tmp_path), "doctor", "--json"], capture_output=True,
+                       text=True, cwd=tmp_path)
     assert r.returncode == 0, r.stderr
     report = json.loads(r.stdout)
     assert len(report["slots"]) == 18 and "rplat.adapters.judge.zz_broken" in {m["name"] for m in report["missing"]}
@@ -278,13 +227,8 @@ def test_undeclared_capability_calls_name_the_adapter():
 # ---- outside packages, by entry point ----
 
 
-def _outside_package(
-    root: Path,
-    eps: dict[str, str],
-    source: str,
-    name: str = "rplat_outside_demo",
-    modules: dict[str, str] | None = None,
-) -> None:
+def _outside_package(root: Path, eps: dict[str, str], source: str, name: str = "rplat_outside_demo",
+                     modules: dict[str, str] | None = None) -> None:
     pkg = root / name
     pkg.mkdir()
     (pkg / "__init__.py").write_text(textwrap.dedent(source))
@@ -468,7 +412,6 @@ def test_motor_writers_must_be_fakes_or_name_their_hardware(outside):
     for name in ("robot:inherited_arm", "teleop:inherited_leader", "line_io:inherited_plc"):  # FAKE is never inherited
         assert "must be a fake or name its hardware" in reasons[name], name
     from harness import may_move
-
     bench = slots.get("line_io", "bench_plc")  # accepted with hardware:, and still never moved by tests
     assert bench.manifest().fake is False and not may_move(bench())
     assert "remote" not in slots.adapters("robot") and "real_leader" not in slots.adapters("teleop")
@@ -476,9 +419,7 @@ def test_motor_writers_must_be_fakes_or_name_their_hardware(outside):
 
 
 def test_conformance_never_writes_outputs_of_a_real_line(tmp_path):
-    src = (
-        OUTSIDE
-        + '''
+    src = OUTSIDE + '''
 class Watched(BenchPLC):
     """Fails any test that writes an output. Pretends its PLC is on the bench, so its tests run."""
     SLOT, ADAPTER_NAME = "line_io", "watched_plc"
@@ -488,19 +429,15 @@ class Watched(BenchPLC):
     def write_output(self, signal, value):
         raise AssertionError("wrote a real output")
 '''
-    )
-    r = _run_conformance(
-        tmp_path, {"line_io.watched_plc": "rplat_outside_demo:Watched"}, src, "test_line_io.py", "watched_plc"
-    )
+    r = _run_conformance(tmp_path, {"line_io.watched_plc": "rplat_outside_demo:Watched"}, src,
+                         "test_line_io.py", "watched_plc")
     assert r.returncode == 0, r.stdout + r.stderr
     assert "failed" not in r.stdout and " passed" in r.stdout and "ADR 0005" in r.stdout
 
 
 def test_conformance_never_moves_a_real_driver_that_subclasses_a_fake(tmp_path):
     log = tmp_path / "writes.log"
-    src = (
-        OUTSIDE
-        + f'''
+    src = OUTSIDE + f'''
 from rplat.adapters.robot.fake import FakeRobot
 
 class BenchRobot(FakeRobot):
@@ -510,10 +447,8 @@ class BenchRobot(FakeRobot):
         super().act(action)
         open({str(log)!r}, "a").write("bus.write_target\\n")
 '''
-    )
-    r = _run_conformance(
-        tmp_path, {"robot.bench_inherited": "rplat_outside_demo:BenchRobot"}, src, "test_robot.py", "bench_inherited"
-    )
+    r = _run_conformance(tmp_path, {"robot.bench_inherited": "rplat_outside_demo:BenchRobot"}, src,
+                         "test_robot.py", "bench_inherited")
     assert " passed" not in r.stdout and not log.exists(), r.stdout
 
 
@@ -529,17 +464,11 @@ def test_doctor_lists_refused_outside_adapters(outside):
 
 def test_rplat_doctor_survives_an_outside_package_that_exits(outside):
     env = {**os.environ, "PYTHONPATH": str(outside)}
-    r = subprocess.run(
-        [sys.executable, "-m", "rplat.cli", "doctor", "--json"], capture_output=True, text=True, env=env, cwd=outside
-    )
+    r = subprocess.run([sys.executable, "-m", "rplat.cli", "doctor", "--json"], capture_output=True, text=True,
+                       env=env, cwd=outside)
     if r.returncode != 0 and "No module named rplat.cli.__main__" in r.stderr:
-        r = subprocess.run(
-            [sys.executable, "-c", "import rplat; rplat.main()", "doctor", "--json"],
-            capture_output=True,
-            text=True,
-            env=env,
-            cwd=outside,
-        )
+        r = subprocess.run([sys.executable, "-c", "import rplat; rplat.main()", "doctor", "--json"],
+                           capture_output=True, text=True, env=env, cwd=outside)
     assert r.returncode == 0, r.stderr
     assert "metrics:exits" in {m["name"] for m in json.loads(r.stdout)["missing"]}
 
@@ -554,34 +483,14 @@ def test_register_is_for_built_ins_only():
 def _run_conformance(tmp_path, eps, source, test_file, k):
     _outside_package(tmp_path, eps, source)
     env = {**os.environ, "PYTHONPATH": str(tmp_path)}
-    return subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-q",
-            "-rs",
-            "-p",
-            "no:cacheprovider",
-            "-c",
-            str(ROOT / "pyproject.toml"),
-            "--rootdir",
-            str(ROOT),
-            str(HERE / test_file),
-            "-k",
-            k,
-        ],
-        capture_output=True,
-        text=True,
-        env=env,
-        cwd=ROOT,
-    )
+    return subprocess.run([sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", "-c",
+                           str(ROOT / "pyproject.toml"), "--rootdir", str(ROOT), str(HERE / test_file), "-k", k],
+                          capture_output=True, text=True, env=env, cwd=ROOT)
 
 
 def test_an_outside_adapter_runs_the_slot_conformance_test(tmp_path):
-    r = _run_conformance(
-        tmp_path, {"metrics.outside_demo": "rplat_outside_demo:DemoMetrics"}, OUTSIDE, "test_metrics.py", "outside_demo"
-    )
+    r = _run_conformance(tmp_path, {"metrics.outside_demo": "rplat_outside_demo:DemoMetrics"}, OUTSIDE,
+                         "test_metrics.py", "outside_demo")
     assert r.returncode == 0, r.stdout + r.stderr
     assert " passed" in r.stdout and "failed" not in r.stdout
 
@@ -602,9 +511,8 @@ class ZeroCloud(FakeCompute):
 
 
 def test_compute_conformance_fails_a_paid_adapter_that_estimates_zero_and_overcharges(tmp_path):
-    r = _run_conformance(
-        tmp_path, {"compute.zerocloud": "rplat_outside_demo:ZeroCloud"}, ZERO_ESTIMATE, "test_compute.py", "zerocloud"
-    )
+    r = _run_conformance(tmp_path, {"compute.zerocloud": "rplat_outside_demo:ZeroCloud"}, ZERO_ESTIMATE,
+                         "test_compute.py", "zerocloud")
     assert r.returncode == 1, r.stdout + r.stderr
     assert "test_paid_jobs_estimate_and_report_their_cost" in r.stdout
     assert "test_over_its_cap_nothing_starts" in r.stdout  # a paid adapter cannot skip the cap test
@@ -627,13 +535,8 @@ class BrokenLinks(FakeLogin):
 
 
 def test_login_conformance_fails_a_declared_email_link_with_no_inbox(tmp_path):
-    r = _run_conformance(
-        tmp_path,
-        {"login.broken_links": "rplat_outside_demo:BrokenLinks"},
-        NO_INBOX,
-        "test_login.py",
-        "broken_links and (email_link_works or wrong_code)",
-    )
+    r = _run_conformance(tmp_path, {"login.broken_links": "rplat_outside_demo:BrokenLinks"}, NO_INBOX,
+                         "test_login.py", "broken_links and (email_link_works or wrong_code)")
     assert r.returncode == 1, r.stdout + r.stderr
     assert "2 failed" in r.stdout and "skipped" not in r.stdout
 
@@ -643,10 +546,8 @@ def test_harness_refuses_a_motor_write_to_a_non_fake():
 
     class Real:
         FAKE = False
-
     class Inherits(slots.get("robot", "fake")):
         """Reuses the fake; does not state FAKE itself."""
-
     assert may_move(slots.create("robot", "fake")) and not may_move(Real()) and not may_move(Inherits())
     assert Inherits.FAKE is True and not slots.is_fake(Inherits) and Inherits.manifest().fake is False
     with pytest.raises(AssertionError, match="ADR 0005"):
@@ -655,17 +556,9 @@ def test_harness_refuses_a_motor_write_to_a_non_fake():
 
 # ---- every declared capability is tested, or says it is a flag only ----
 
-FLAG_ONLY = {
-    "policy": {"remote"},
-    "planner": {"vision"},
-    "skills": {"policy_backed"},
-    "renderer": {"photoreal"},
-    "trainer": {"gpu"},
-    "compute": {"gpu"},
-    "judge": {"images"},
-    "login": {"google"},
-    "teleop": {"engaged_signal"},
-}
+FLAG_ONLY = {"policy": {"remote"}, "planner": {"vision"}, "skills": {"policy_backed"}, "renderer": {"photoreal"},
+             "trainer": {"gpu"}, "compute": {"gpu"}, "judge": {"images"}, "login": {"google"},
+             "teleop": {"engaged_signal"}}
 
 
 @pytest.mark.parametrize("slot", SPEC)
@@ -685,9 +578,7 @@ def test_doctor_says_which_capabilities_are_flag_only():
 
     class Remote(slots.Policy):
         """A remote policy."""
-
         CAPABILITIES = frozenset({"remote", "chunks"})
-
     report = build_report(extras=[], adapter_map={"policy": {"remote": Remote}})
     row = next(s for s in report["slots"] if s["slot"] == "policy")["adapters"][0]
     assert row["flag_only"] == ["remote"] and row["capabilities"] == ["chunks", "remote"]
@@ -704,28 +595,11 @@ def test_a_real_adapter_with_an_unmet_need_skips_and_names_it(monkeypatch):
     monkeypatch.delenv("RPLAT_PG_URL", raising=False)
     pg = next(t for t in targets("meta") if t.id == "postgres")
     assert pg.ready() == (False, "missing env RPLAT_PG_URL")
-    r = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-q",
-            "-rs",
-            "-p",
-            "no:cacheprovider",
-            "-c",
-            str(ROOT / "pyproject.toml"),
-            "--rootdir",
-            str(ROOT),
-            str(HERE / "test_meta.py"),
-            "-k",
-            "postgres and round_trips",
-        ],
-        capture_output=True,
-        text=True,
-        cwd=ROOT,
-        env={k: v for k, v in __import__("os").environ.items() if k != "RPLAT_PG_URL"},
-    )
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", "-c",
+                        str(ROOT / "pyproject.toml"), "--rootdir", str(ROOT),
+                        str(HERE / "test_meta.py"), "-k", "postgres and round_trips"],
+                       capture_output=True, text=True, cwd=ROOT,
+                       env={k: v for k, v in __import__("os").environ.items() if k != "RPLAT_PG_URL"})
     assert r.returncode == 0, r.stdout + r.stderr
     assert "meta:postgres skipped: missing env RPLAT_PG_URL" in r.stdout
 

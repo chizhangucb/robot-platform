@@ -2,16 +2,14 @@
 
 The live proof's shape: submit, review and run on sim6; change one byte and retry: refused, nothing moved. And a
 calibration change voids the binding."""
-
 import pytest
 from _helpers.agent_motion_kit import flip_one_byte, recalibrate, sessions
 
 from rplat.agent import motion as M
 
 
-def test_reviewed_bytes_run_and_one_changed_byte_is_refused_before_anything_moves(
-    platform, approved, run, motion_watch
-):
+def test_reviewed_bytes_run_and_one_changed_byte_is_refused_before_anything_moves(platform, approved, run,
+                                                                                motion_watch):
     assert run(approved).completed
     starts, writes, files = motion_watch.starts, motion_watch.writes, sessions(platform)
     flip_one_byte(platform, approved)

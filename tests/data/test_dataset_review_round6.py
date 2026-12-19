@@ -1,7 +1,6 @@
 """The round 5 review's findings, each as a test: the use check reads fresh state with no cache (meta store
 flags, any store object, writes a file stat misses), refusals bind from the next episode boundary with a record
 of an episode that finished after one landed, and a view's episodes are pinned copies."""
-
 import dataclasses
 import io
 from pathlib import Path
@@ -54,9 +53,8 @@ def test_a_held_out_set_put_through_another_store_binds_the_next_read(tmp_path):
     rev = w.revise([]).revision
     view = training_view(w.ds, rev)
     assert view.episode_frames(ids[0])
-    w.ds.meta.reopen().put(
-        HeldOutSet(workspace_id=w.ws, name="direct", task_id=w.task, episode_ids=(ids[1],), locked_by=w.member)
-    )
+    w.ds.meta.reopen().put(HeldOutSet(workspace_id=w.ws, name="direct", task_id=w.task, episode_ids=(ids[1],),
+                                      locked_by=w.member))
     with pytest.raises(RevisionRefused, match="held out now"):
         view.episode_frames(ids[0])
 

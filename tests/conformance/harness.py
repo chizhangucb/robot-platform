@@ -8,7 +8,6 @@
 - Sections that depend on a capability call ``needs(adapter, cap)`` and skip when it is not declared; the
   ``lacks`` side checks that an undeclared capability is refused, so a manifest cannot under- or over-claim.
 """
-
 from __future__ import annotations
 
 import contextlib
@@ -49,9 +48,7 @@ def _s3_under_moto(workdir: Path):
     with offline_env(), mock_aws():
         client = boto3.client("s3", region_name="us-east-1", aws_access_key_id="test", aws_secret_access_key="test")
         client.create_bucket(Bucket="rplat-conformance")
-        store = S3BlobStore(
-            bucket="rplat-conformance", client=client, prefix=f"conformance-test/{secrets.token_hex(4)}"
-        )
+        store = S3BlobStore(bucket="rplat-conformance", client=client, prefix=f"conformance-test/{secrets.token_hex(4)}")
         try:
             yield store
         finally:
@@ -67,13 +64,9 @@ def _s3_b2_style_under_moto(workdir: Path):
 
     from rplat.adapters.blob.s3 import S3BlobStore
 
-    env = {
-        "RPLAT_S3_BUCKET": "rplat-b2-conformance",
-        "RPLAT_S3_PROVIDER": "b2",
-        "RPLAT_S3_REGION": "us-east-1",
-        "RPLAT_S3_ACCESS_KEY_ID": "test",
-        "RPLAT_S3_SECRET_ACCESS_KEY": "test",
-    }
+    env = {"RPLAT_S3_BUCKET": "rplat-b2-conformance", "RPLAT_S3_PROVIDER": "b2",
+           "RPLAT_S3_REGION": "us-east-1",
+           "RPLAT_S3_ACCESS_KEY_ID": "test", "RPLAT_S3_SECRET_ACCESS_KEY": "test"}
     with offline_env(**env), mock_aws():
         store = S3BlobStore(prefix=f"conformance-test/{secrets.token_hex(4)}")
         store.s3.create_bucket(Bucket=store.bucket)
@@ -107,27 +100,17 @@ def extra_targets(slot: str) -> list[Target]:
             why = unmet("pkg:moto")
             return not why, why
 
-        out = [
-            Target("s3_moto", S3BlobStore, _s3_under_moto, network=False, available=moto_ready),
-            Target("s3_moto_b2", S3BlobStore, _s3_b2_style_under_moto, network=False, available=moto_ready),
-        ]
+        out = [Target("s3_moto", S3BlobStore, _s3_under_moto, network=False, available=moto_ready),
+               Target("s3_moto_b2", S3BlobStore, _s3_b2_style_under_moto, network=False, available=moto_ready)]
         for name, cls in sorted(slots.adapters("blob").items()):
             if not _network(cls):  # the real-service run of s3 is checked live, not here
                 out.append(Target(f"{name}+quota", cls, _behind_quota(cls, cls.for_conformance), network=False))
-        out.append(
-            Target(
-                "s3_moto+quota",
-                S3BlobStore,
-                _behind_quota(S3BlobStore, _s3_under_moto),
-                network=False,
-                available=moto_ready,
-            )
-        )
+        out.append(Target("s3_moto+quota", S3BlobStore, _behind_quota(S3BlobStore, _s3_under_moto), network=False,
+                          available=moto_ready))
         return out
     if slot == "login":
-        return [
-            Target("supabase_stub", _supabase_cls(), _supabase_under_stub, network=False, available=lambda: (True, ""))
-        ]
+        return [Target("supabase_stub", _supabase_cls(), _supabase_under_stub, network=False,
+                       available=lambda: (True, ""))]
     return []
 
 
@@ -144,9 +127,8 @@ def _supabase_under_stub(workdir: Path):
     from rplat.adapters.login.supabase import SupabaseLogin
 
     stub = SupabaseStub()
-    a = SupabaseLogin(
-        url="http://supabase.stub", anon_key=stub.anon_key, service_key=stub.service_key, transport=stub.transport()
-    )
+    a = SupabaseLogin(url="http://supabase.stub", anon_key=stub.anon_key, service_key=stub.service_key,
+                      transport=stub.transport())
     a.inbox = lambda email: stub.outbox[email]
     yield a
 
@@ -170,9 +152,7 @@ def adapter(request, tmp_path):
         pytest.skip(f"{t.cls.SLOT}:{t.cls.ADAPTER_NAME} skipped: {why}")
     with t.factory(tmp_path) as a:
         shadowed = slots.base.CLASS_ONLY & set(vars(a))
-        assert not shadowed, (
-            f"{t.cls.SLOT}:{t.cls.ADAPTER_NAME} sets manifest attributes {sorted(shadowed)} on an instance"
-        )
+        assert not shadowed, f"{t.cls.SLOT}:{t.cls.ADAPTER_NAME} sets manifest attributes {sorted(shadowed)} on an instance"
         yield a
 
 

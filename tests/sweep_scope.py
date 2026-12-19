@@ -11,7 +11,6 @@ Prints ``run=true`` or ``run=false`` (append it to ``$GITHUB_OUTPUT``) and, on s
 cannot diff against (a new branch, a force push that dropped it, git missing) means run them. Standard library only,
 so the job needs no install.
 """
-
 from __future__ import annotations
 
 import subprocess
@@ -84,12 +83,8 @@ def changed(base: str, head: str) -> list[str] | str:
     if not base.strip("0") or not head.strip("0"):
         return f"no base to compare against ({base or 'empty'}..{head or 'empty'})"
     try:
-        r = subprocess.run(
-            ["git", "diff", "--name-only", "--no-renames", "-z", f"{base}...{head}"],
-            cwd=ROOT,
-            capture_output=True,
-            timeout=120,
-        )
+        r = subprocess.run(["git", "diff", "--name-only", "--no-renames", "-z", f"{base}...{head}"], cwd=ROOT,
+                           capture_output=True, timeout=120)
     except (OSError, subprocess.SubprocessError) as e:
         return f"git diff failed: {e}"
     if r.returncode != 0:

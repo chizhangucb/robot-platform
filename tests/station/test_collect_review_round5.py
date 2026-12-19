@@ -17,7 +17,6 @@ else the recording carries a named problem (``applied_unrecorded``) and is never
 Each test here failed before the fix. The sweep sends a real SIGINT and a real SIGTERM at every line of the armed
 loop of a real collect run.
 """
-
 import gc
 import os
 import signal
@@ -63,16 +62,8 @@ def _stations():
 
 
 def collect(p, **kw):
-    args = dict(
-        teleop="sim_leader",
-        episodes=1,
-        episode_s=0.2,
-        workspace_id=WS,
-        allow_fakes=True,
-        sim_time=True,
-        threaded=False,
-        device_kwargs={"waypoints": [(0.2,) * 6]},
-    )
+    args = dict(teleop="sim_leader", episodes=1, episode_s=0.2, workspace_id=WS, allow_fakes=True, sim_time=True,
+                threaded=False, device_kwargs={"waypoints": [(0.2,) * 6]})
     return collect_sim_session(p, SimWiring(control_hz=50.0), **{**args, **kw})
 
 
@@ -124,7 +115,6 @@ def _first_armed_state_write(tmp_path, nth):
                     seen["t_kill"] = time.monotonic_ns()
                     os.kill(os.getpid(), signal.SIGINT)
             return line
-
         return line
 
     sys.settrace(trace)
@@ -155,10 +145,8 @@ def test_a_ctrl_c_at_any_line_of_the_first_armed_state_write_latches_before_any_
         if "latched" in s:  # a write stalled after the signal: the latch never waited for it
             assert s["latched"] and not s["armed_unlatched"], s
             assert s["ms"] < STALL_S * 1e3, s
-    print(
-        f"\nfirst armed joint_states: SIGINT at each of {len(lines)} line events of the guard: latched every time, "
-        f"{sum('latched' in s for s in lines)} with a stalled write after the signal"
-    )
+    print(f"\nfirst armed joint_states: SIGINT at each of {len(lines)} line events of the guard: latched every time, "
+          f"{sum('latched' in s for s in lines)} with a stalled write after the signal")
 
 
 def test_a_ctrl_c_while_the_guard_waits_for_the_writers_lock_latches_at_once(tmp_path):
@@ -223,7 +211,8 @@ def test_a_ctrl_c_between_the_command_and_its_records_keeps_the_applied_tick(tmp
     seen = {}
 
     def trace(frame, event, arg):
-        if event == "line" and frame.f_code is code and not seen and frame.f_locals["self"].w.raw._episode is not None:
+        if (event == "line" and frame.f_code is code and not seen
+                and frame.f_locals["self"].w.raw._episode is not None):
             loop = frame.f_locals["self"]
             seen.update(writes=getattr(loop.s0, "arm_writes", None), t_issue=frame.f_locals["t_issue"])
             os.kill(os.getpid(), signal.SIGINT)
@@ -376,10 +365,8 @@ class _Sweep:
             self.state = 2
             return None
         if event == "line":
-            key = (
-                f"{frame.f_code.co_filename.rsplit('/', 1)[-1]}:{frame.f_lineno}",
-                "held" if stop_signals.holding() else "unheld",
-            )
+            key = (f"{frame.f_code.co_filename.rsplit('/', 1)[-1]}:{frame.f_lineno}",
+                   "held" if stop_signals.holding() else "unheld")
             self.lines.append(key)
             if key == self.at and self.where is None:
                 self.where = key
@@ -410,13 +397,10 @@ def _swept_run(home, monkeypatch, at=None, sig=signal.SIGINT):
             if name == "uninstall":
                 installs.append("uninstall called")
             out = fn(*a, **kw)
-            where = " < ".join(
-                f"{f.filename.rsplit('/', 1)[-1]}:{f.lineno}:{f.name}"
-                for f in reversed(traceback.extract_stack(limit=6)[:-1])
-            )
+            where = " < ".join(f"{f.filename.rsplit('/', 1)[-1]}:{f.lineno}:{f.name}"
+                               for f in reversed(traceback.extract_stack(limit=6)[:-1]))
             installs.append(f"{name}->{out} {threading.current_thread().name} {where}")
             return out
-
         return wrapper
 
     monkeypatch.setattr(stop_signals, "_install", logged(install, "install"))
@@ -439,17 +423,10 @@ def _swept_run(home, monkeypatch, at=None, sig=signal.SIGINT):
         monkeypatch.setattr(stop_signals, "_install", install)
         monkeypatch.setattr(stop_signals, "_uninstall", uninstall)
     st = getattr(stop_signals, "_st", None)
-    if st is not None and (
-        st.installed
-        or st.blocks
-        or st.came
-        or st.busy
-        or signal.getsignal(signal.SIGINT) is not signal.default_int_handler
-    ):
-        run.left = (
-            f"stop handler state left behind: {vars(st)}, SIGINT handler {signal.getsignal(signal.SIGINT)}; "
-            f"trail: {[x for x in installs if '->False' not in x][-8:]}, last: {installs[-2:]}"
-        )
+    if st is not None and (st.installed or st.blocks or st.came or st.busy
+                           or signal.getsignal(signal.SIGINT) is not signal.default_int_handler):
+        run.left = (f"stop handler state left behind: {vars(st)}, SIGINT handler {signal.getsignal(signal.SIGINT)}; "
+                    f"trail: {[x for x in installs if '->False' not in x][-8:]}, last: {installs[-2:]}")
         print(f"\n{run.left}")  # whole, where an assertion message would be cut short
         for s, h in list(st.old.items()) or [(signal.SIGINT, signal.default_int_handler)]:
             signal.signal(s, h)  # put it right, so the next point starts clean
@@ -464,10 +441,8 @@ def _swept_run(home, monkeypatch, at=None, sig=signal.SIGINT):
     from rplat.station.loop import _FastSwitch
 
     if _FastSwitch._users or sys.getswitchinterval() != switch_before:
-        run.left = (run.left or "") + (
-            f" episode switch interval left behind: {_FastSwitch._users} episode(s) "
-            f"counted, interval {sys.getswitchinterval()} (was {switch_before})"
-        )
+        run.left = (run.left or "") + (f" episode switch interval left behind: {_FastSwitch._users} episode(s) "
+                                       f"counted, interval {sys.getswitchinterval()} (was {switch_before})")
         print(f"\n{run.left}")
         _FastSwitch._users = 0
         sys.setswitchinterval(switch_before)
@@ -532,14 +507,8 @@ def sweep(tmp_path, monkeypatch, sig, limit=None):
             # before the handler is in place (the episode's first lines, nothing armed) the signal is the previous
             # handler's: a Ctrl-C raises there and nothing arms after it
             if run.ours_at_kill or run.armed_at_kill or (sig == signal.SIGINT and run.unlatched_after_kill):
-                failures.append(
-                    (
-                        at,
-                        verdict,
-                        f"not latched (armed {run.armed_at_kill}, our handler "
-                        f"{run.ours_at_kill}, {run.unlatched_after_kill} arm writes after)",
-                    )
-                )
+                failures.append((at, verdict, f"not latched (armed {run.armed_at_kill}, our handler "
+                                              f"{run.ours_at_kill}, {run.unlatched_after_kill} arm writes after)"))
         elif (run.t_latch - run.t_kill) / 1e6 >= LATCH_MS:
             failures.append((at, verdict, f"latched after {(run.t_latch - run.t_kill) / 1e6:.3f} ms"))
         if run.after_latch:
@@ -550,8 +519,7 @@ def sweep(tmp_path, monkeypatch, sig, limit=None):
 
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM], ids=["SIGINT", "SIGTERM"])
 def test_a_stop_signal_at_every_line_of_the_armed_loop_latches_at_once_and_loses_no_applied_tick(
-    tmp_path, monkeypatch, sig
-):
+        tmp_path, monkeypatch, sig):
     terms = []
     old = signal.signal(signal.SIGTERM, lambda s, f: terms.append(s)) if sig == signal.SIGTERM else None
     try:
@@ -562,13 +530,11 @@ def test_a_stop_signal_at_every_line_of_the_armed_loop_latches_at_once_and_loses
     by_file = {}
     for line, _ in points:
         by_file[line.split(":")[0]] = by_file.get(line.split(":")[0], 0) + 1
-    print(
-        f"\nsweep {signal.Signals(sig).name}: {len(points)} points (line, hold or not) of the armed loop "
-        f"({', '.join(f'{k} {v}' for k, v in sorted(by_file.items()))}); {fired} fired, {held} inside a hold, "
-        f"{before} before the handler was in place (nothing armed yet), "
-        f"{indexed} runs indexed their file; {len(failures)} failures; {took:.1f} s, load average "
-        f"{os.getloadavg()[0]:.2f}"
-    )
+    print(f"\nsweep {signal.Signals(sig).name}: {len(points)} points (line, hold or not) of the armed loop "
+          f"({', '.join(f'{k} {v}' for k, v in sorted(by_file.items()))}); {fired} fired, {held} inside a hold, "
+          f"{before} before the handler was in place (nothing armed yet), "
+          f"{indexed} runs indexed their file; {len(failures)} failures; {took:.1f} s, load average "
+          f"{os.getloadavg()[0]:.2f}")
     assert failures == [], failures[:5]
     assert len(points) > 200 and held > 0 and indexed > 0
     if sig == signal.SIGTERM:

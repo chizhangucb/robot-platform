@@ -1,7 +1,6 @@
 """The openpi client (B03) against the fake openpi server and raw sockets: what crosses openpi's wire is checked, bound
 to its call and to the served model, bounded before any parse, and every bad answer refused by name, never turned
 into a chunk. All over unix sockets (the suite blocks TCP)."""
-
 import contextlib
 import shutil
 import socket
@@ -37,15 +36,8 @@ def scripted():
 
 
 def settings(p, keys=KEYS, **kw):
-    return {
-        "observation_spec": p.observation_spec(),
-        "action_spec": p.action_spec(),
-        "horizon": p.horizon,
-        "dt": p.dt,
-        "keys": keys,
-        "timeout_s": 0.5,
-        **kw,
-    }
+    return {"observation_spec": p.observation_spec(), "action_spec": p.action_spec(), "horizon": p.horizon,
+            "dt": p.dt, "keys": keys, "timeout_s": 0.5, **kw}
 
 
 def state(x=0.0):
@@ -98,23 +90,11 @@ def test_the_registered_class_refuses_specs_that_need_more_and_connect_picks_the
     p = slots.create("policy", "fake_futures")
     keys = {"follower/joint_states": "s", "cam_top": "i", "instruction": "prompt"}
     with pytest.raises(ValueError, match="use OpenpiPolicy.connect"):
-        OpenpiPolicy(
-            "unix:///x",
-            observation_spec=p.observation_spec(),
-            action_spec=p.action_spec(),
-            horizon=4,
-            dt=0.05,
-            keys=keys,
-        )
+        OpenpiPolicy("unix:///x", observation_spec=p.observation_spec(), action_spec=p.action_spec(), horizon=4,
+                     dt=0.05, keys=keys)
     with FakeOpenpiServer(p, keys) as server:
-        c = OpenpiPolicy.connect(
-            server.url,
-            observation_spec=p.observation_spec(),
-            action_spec=p.action_spec(),
-            horizon=4,
-            dt=0.05,
-            keys=keys,
-        )
+        c = OpenpiPolicy.connect(server.url, observation_spec=p.observation_spec(), action_spec=p.action_spec(),
+                                 horizon=4, dt=0.05, keys=keys)
         try:
             assert c.has("language") and c.has("history") and c.has("remote") and not c.has("predicted_futures")
             assert isinstance(c, OpenpiPolicy) and type(c) is not OpenpiPolicy
@@ -132,23 +112,17 @@ def test_a_server_as_shipped_without_the_profile_is_refused_by_name():
         assert server.calls == 0
 
 
-@pytest.mark.parametrize(
-    "pin, match", [({"identity": "artifact:" + "a" * 64}, "identity"), ({"server_version": "fake_openpi/2"}, "version")]
-)
+@pytest.mark.parametrize("pin, match", [({"identity": "artifact:" + "a" * 64}, "identity"),
+                                        ({"server_version": "fake_openpi/2"}, "version")])
 def test_a_pinned_identity_or_version_that_differs_is_refused(served, pin, match):
     with pytest.raises(ServerRefused, match=match):
         OpenpiPolicy.connect(served.url, **settings(served.policy, **pin))
     assert served.calls == 0
 
 
-@pytest.mark.parametrize(
-    "metadata, match",
-    [
-        ({"rplat/identity": "artifact:short"}, "rplat/identity"),
-        ({"rplat/identity": None}, "rplat/identity"),
-        ([1, 2], "not a map"),
-    ],
-)
+@pytest.mark.parametrize("metadata, match", [({"rplat/identity": "artifact:short"}, "rplat/identity"),
+                                             ({"rplat/identity": None}, "rplat/identity"),
+                                             ([1, 2], "not a map")])
 def test_metadata_that_does_not_check_is_refused(served, metadata, match):
     served.metadata = metadata
     with pytest.raises((ServerRefused, RemotePolicyError), match=match):
@@ -175,20 +149,17 @@ def test_a_new_connection_whose_metadata_changed_in_any_way_sends_no_call(served
 # ---------------------------------------------------------------- hostile replies
 
 
-@pytest.mark.parametrize(
-    "fault, error, match",
-    [
-        ("huge", ReplyTooLarge, "bound"),
-        ("wrong_shape", RemotePolicyError, "shape"),
-        ("replay", WrongReply, "answers call"),
-        ("stall", RemoteTimeout, "within"),
-        ("drop", RemotePolicyError, "closed"),
-        ("text_error", RemotePolicyError, "(?s)server failed.*RuntimeError: fake"),
-        ("nan", RemotePolicyError, "NaN"),
-        ("other_identity", WrongReply, "identity"),
-        ("no_echo", WrongReply, "answers call 'None'"),
-    ],
-)
+@pytest.mark.parametrize("fault, error, match", [
+    ("huge", ReplyTooLarge, "bound"),
+    ("wrong_shape", RemotePolicyError, "shape"),
+    ("replay", WrongReply, "answers call"),
+    ("stall", RemoteTimeout, "within"),
+    ("drop", RemotePolicyError, "closed"),
+    ("text_error", RemotePolicyError, "(?s)server failed.*RuntimeError: fake"),
+    ("nan", RemotePolicyError, "NaN"),
+    ("other_identity", WrongReply, "identity"),
+    ("no_echo", WrongReply, "answers call 'None'"),
+])
 def test_a_bad_reply_is_refused_by_name_and_the_next_call_reconnects(served, client, fault, error, match):
     client.infer(state())
     served.fault, served.stall_s = fault, 1.0
@@ -225,18 +196,11 @@ def _array_map(data=b"\0" * 8, dtype="<f4", shape=(2,)):
     return {b"__ndarray__": True, b"data": data, b"dtype": dtype, b"shape": list(shape)}
 
 
-@pytest.mark.parametrize(
-    "bad, match",
-    [
-        (_array_map(dtype="|O"), "dtype"),
-        (_array_map(dtype=">f4"), "dtype"),
-        (_array_map(dtype="<c8"), "dtype"),
-        (_array_map(data=b"\0" * 7), "bytes"),
-        (_array_map(shape=(-1,)), "shape"),
-        (_array_map(shape=[1] * 9), "shape"),
-        ({**_array_map(), b"extra": 1}, "malformed"),
-    ],
-)
+@pytest.mark.parametrize("bad, match", [
+    (_array_map(dtype="|O"), "dtype"), (_array_map(dtype=">f4"), "dtype"), (_array_map(dtype="<c8"), "dtype"),
+    (_array_map(data=b"\0" * 7), "bytes"), (_array_map(shape=(-1,)), "shape"), (_array_map(shape=[1] * 9), "shape"),
+    ({**_array_map(), b"extra": 1}, "malformed"),
+])
 def test_only_checked_arrays_are_decoded(bad, match):
     import msgpack
 
@@ -277,11 +241,8 @@ class RawWs:
                 buf = b""
                 while b"\r\n\r\n" not in buf:
                     buf += conn.recv(4096)
-                key = [
-                    ln.split(b":", 1)[1].strip()
-                    for ln in buf.split(b"\r\n")
-                    if ln.lower().startswith(b"sec-websocket-key")
-                ][0]
+                key = [ln.split(b":", 1)[1].strip() for ln in buf.split(b"\r\n")
+                       if ln.lower().startswith(b"sec-websocket-key")][0]
                 import base64
                 import hashlib
 
@@ -315,22 +276,15 @@ def _connect(url):
     return OpenpiPolicy.connect(url, **settings(p))
 
 
-@pytest.mark.parametrize(
-    "head, after, error, match",
-    [
-        (
-            OK_HEAD + b"".join(b"X-Pad-%d: %s\r\n" % (i, b"a" * 200) for i in range(100)) + b"\r\n",
-            b"",
-            ReplyTooLarge,
-            "handshake",
-        ),
-        (OK_HEAD + b"\r\n", frame(b"\0" * (INFO_LIMIT + 10)), ReplyTooLarge, "bound"),
-        (OK_HEAD + b"\r\n", frame(b"oops", 1), RemotePolicyError, "text"),
-        (OK_HEAD + b"\r\n", frame(b"\xc1"), RemotePolicyError, "not openpi msgpack"),
-        (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", b"", ServerRefused, "handshake failed"),
-        (OK_HEAD + b"Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n", b"", ServerRefused, "handshake failed"),
-    ],
-)
+@pytest.mark.parametrize("head, after, error, match", [
+    (OK_HEAD + b"".join(b"X-Pad-%d: %s\r\n" % (i, b"a" * 200) for i in range(100)) + b"\r\n", b"", ReplyTooLarge,
+     "handshake"),
+    (OK_HEAD + b"\r\n", frame(b"\0" * (INFO_LIMIT + 10)), ReplyTooLarge, "bound"),
+    (OK_HEAD + b"\r\n", frame(b"oops", 1), RemotePolicyError, "text"),
+    (OK_HEAD + b"\r\n", frame(b"\xc1"), RemotePolicyError, "not openpi msgpack"),
+    (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", b"", ServerRefused, "handshake failed"),
+    (OK_HEAD + b"Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n", b"", ServerRefused, "handshake failed"),
+])
 def test_the_handshake_and_metadata_are_read_under_their_bounds(short_dir, head, after, error, match):
     raw = RawWs(short_dir, head, after)
     try:
@@ -354,22 +308,15 @@ def test_a_frame_that_states_more_than_its_bound_is_refused_from_its_header(shor
 # ---------------------------------------------------------------- settings and Ctrl-C
 
 
-@pytest.mark.parametrize(
-    "kw, match",
-    [
-        ({"keys": {}}, "names no server key"),
-        ({"keys": {**KEYS, "other": "x"}}, "not in the spec"),
-        ({"keys": {"follower/joint_states": "rplat/call_id"}}, "rplat/ namespace"),
-        ({"keys": {"follower/joint_states": " s"}}, "as text"),
-        ({"horizon": 0}, "horizon"),
-        ({"dt": 0.0}, "dt"),
-        ({"dt": float("inf")}, "dt"),
-        ({"timeout_s": -1}, "timeout_s"),
-        ({"identity": "settings:xyz"}, "identity"),
-        ({"server_version": ""}, "text"),
-        ({"horizon": 3000}, "cap"),
-    ],
-)
+@pytest.mark.parametrize("kw, match", [
+    ({"keys": {}}, "names no server key"),
+    ({"keys": {**KEYS, "other": "x"}}, "not in the spec"),
+    ({"keys": {"follower/joint_states": "rplat/call_id"}}, "rplat/ namespace"),
+    ({"keys": {"follower/joint_states": " s"}}, "as text"),
+    ({"horizon": 0}, "horizon"), ({"dt": 0.0}, "dt"), ({"dt": float("inf")}, "dt"),
+    ({"timeout_s": -1}, "timeout_s"), ({"identity": "settings:xyz"}, "identity"), ({"server_version": ""}, "text"),
+    ({"horizon": 3000}, "cap"),
+])
 def test_bad_settings_are_refused_by_name(kw, match):
     with pytest.raises(ValueError, match=match):
         OpenpiPolicy("unix:///tmp/x.sock", **{**settings(scripted()), **kw})
@@ -418,7 +365,8 @@ def test_the_hosted_client_is_closed_when_setup_is_interrupted(served, monkeypat
     monkeypatch.setattr(VendorPolicy, "reset", lambda self: (_ for _ in ()).throw(KeyboardInterrupt()))
     with FakeOpenpiServer(p, KEYS) as server:
         with pytest.raises(KeyboardInterrupt):
-            OpenpiPolicy.host(p, checkpoint=ck, config={"url": server.url, "keys": KEYS}, rate_hz=30, allow_fakes=False)
+            OpenpiPolicy.host(p, checkpoint=ck, config={"url": server.url, "keys": KEYS}, rate_hz=30,
+                              allow_fakes=False)
     assert len(closed) == 1 and closed[0]._ws is None
 
 
@@ -438,16 +386,13 @@ def test_hosting_pins_the_checkpoint_and_records_where_it_ran(served):
     other = scripted()  # other waypoints: another identity
     with FakeOpenpiServer(other, KEYS) as server:
         with pytest.raises(ServerRefused, match="identity"):
-            OpenpiPolicy.host(p, checkpoint=ck, config={"url": server.url, "keys": KEYS}, rate_hz=30, allow_fakes=False)
+            OpenpiPolicy.host(p, checkpoint=ck, config={"url": server.url, "keys": KEYS}, rate_hz=30,
+                              allow_fakes=False)
         assert server.calls == 0
     with FakeOpenpiServer(p, KEYS) as server:
-        hosted = OpenpiPolicy.host(
-            p,
-            checkpoint=ck,
-            config={"url": server.url, "keys": KEYS, "server_version": "fake_openpi/1"},
-            rate_hz=30,
-            allow_fakes=False,
-        )
+        hosted = OpenpiPolicy.host(p, checkpoint=ck, config={"url": server.url, "keys": KEYS,
+                                                             "server_version": "fake_openpi/1"}, rate_hz=30,
+                                   allow_fakes=False)
         try:
             f = hosted.facts
             assert (f["adapter"], f["wire"], f["profile"], f["url"]) == ("openpi", "openpi", PROFILE, server.url)
@@ -456,18 +401,13 @@ def test_hosting_pins_the_checkpoint_and_records_where_it_ran(served):
             hosted.close()
         with pytest.raises(ServerRefused, match="server version"):
             ck2 = with_execution(ck, server_version="v9")
-            OpenpiPolicy.host(
-                p,
-                checkpoint=ck2,
-                config={"url": server.url, "keys": KEYS, "server_version": "fake_openpi/1"},
-                rate_hz=30,
-                allow_fakes=False,
-            )
+            OpenpiPolicy.host(p, checkpoint=ck2, config={"url": server.url, "keys": KEYS,
+                                                         "server_version": "fake_openpi/1"}, rate_hz=30,
+                              allow_fakes=False)
         ck3 = with_execution(ck, key_map={"follower/joint_states": "observation/other"})
         with pytest.raises(ServerRefused, match="key_map"):
-            OpenpiPolicy.host(
-                p, checkpoint=ck3, config={"url": server.url, "keys": KEYS}, rate_hz=30, allow_fakes=False
-            )
+            OpenpiPolicy.host(p, checkpoint=ck3, config={"url": server.url, "keys": KEYS}, rate_hz=30,
+                              allow_fakes=False)
 
 
 # ---------------------------------------------------------------- a scripted raw server (self-check findings)
@@ -487,8 +427,8 @@ def _read_frame(conn) -> bytes:
         n = int.from_bytes(data[2:i], "big")
     while len(data) < i + 4 + n:
         data += conn.recv(65536)
-    mask = data[i : i + 4]
-    return bytes(b ^ mask[j % 4] for j, b in enumerate(data[i + 4 : i + 4 + n]))
+    mask = data[i:i + 4]
+    return bytes(b ^ mask[j % 4] for j, b in enumerate(data[i + 4:i + 4 + n]))
 
 
 def _scripted_server(d, script):
@@ -508,11 +448,8 @@ def _scripted_server(d, script):
                 buf = b""
                 while b"\r\n\r\n" not in buf:
                     buf += conn.recv(4096)
-                key = [
-                    ln.split(b":", 1)[1].strip()
-                    for ln in buf.split(b"\r\n")
-                    if ln.lower().startswith(b"sec-websocket-key")
-                ][0]
+                key = [ln.split(b":", 1)[1].strip() for ln in buf.split(b"\r\n")
+                       if ln.lower().startswith(b"sec-websocket-key")][0]
                 accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
                 conn.sendall(OK_HEAD.replace(b"{accept}", accept) + b"\r\n")
                 script(conn)
@@ -522,9 +459,8 @@ def _scripted_server(d, script):
 
 
 def _reply(call_id, ident, value, rows=10, cols=6):
-    return frame(
-        openpi.pack({"actions": np.full((rows, cols), value), "rplat/call_id": call_id, "rplat/identity": ident})
-    )
+    return frame(openpi.pack({"actions": np.full((rows, cols), value), "rplat/call_id": call_id,
+                              "rplat/identity": ident}))
 
 
 def test_a_reply_sent_ahead_for_the_next_call_is_never_taken_as_its_answer(short_dir):
@@ -562,10 +498,8 @@ def test_call_ids_cannot_be_predicted_from_earlier_ones(served, client):
     ids = []
     real = OpenpiPolicy._call
     try:
-        OpenpiPolicy._call = lambda self, inp, call_id, deadline: (
-            ids.append(call_id),
-            real(self, inp, call_id, deadline),
-        )[1]
+        OpenpiPolicy._call = lambda self, inp, call_id, deadline: (ids.append(call_id), real(self, inp, call_id,
+                                                                                            deadline))[1]
         for _ in range(3):
             client.infer(state())
     finally:
@@ -624,16 +558,11 @@ def test_an_instruction_that_is_not_text_is_refused_before_anything_is_sent(inst
     p = slots.create("policy", "fake_futures")
     keys = {"follower/joint_states": "s", "cam_top": "i", "instruction": "prompt"}
     with FakeOpenpiServer(p, keys) as server:
-        c = OpenpiPolicy.connect(
-            server.url,
-            observation_spec=p.observation_spec(),
-            action_spec=p.action_spec(),
-            horizon=4,
-            dt=0.05,
-            keys=keys,
-        )
+        c = OpenpiPolicy.connect(server.url, observation_spec=p.observation_spec(), action_spec=p.action_spec(),
+                                 horizon=4, dt=0.05, keys=keys)
         try:
-            obs = {"follower/joint_states": np.zeros((2, 6), np.float32), "cam_top": np.zeros((48, 64, 3), np.uint8)}
+            obs = {"follower/joint_states": np.zeros((2, 6), np.float32),
+                   "cam_top": np.zeros((48, 64, 3), np.uint8)}
             with pytest.raises(ValueError, match="instruction"):
                 c.infer(PolicyInput(observations=obs, instruction=instruction))
             assert server.calls == 0

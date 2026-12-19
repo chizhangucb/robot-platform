@@ -1,6 +1,5 @@
 """ClickHouse metrics: logic checked against a stand-in client (always), the live run and perf probe against a
 local ClickHouse (only with RPLAT_CLICKHOUSE_URL and --force-enable-socket; skipped cleanly otherwise)."""
-
 import math
 import os
 import time
@@ -26,7 +25,6 @@ class StubClient:
 
         class R:
             result_rows = [(1.0, 2.0, {"a": "b"})]
-
         return R()
 
     def close(self):
@@ -91,7 +89,6 @@ def live(request):
     if not request.config.getoption("--force-enable-socket"):
         pytest.skip("talks to a real service; run with --force-enable-socket")
     import secrets
-
     m = ClickHouseMetrics(table=f"rplat_perf_{secrets.token_hex(4)}")
     try:
         yield m

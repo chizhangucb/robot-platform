@@ -1,6 +1,5 @@
 """T2 (CHI-1007): a late tick and its catch-up replay, reproduced needs the recorded joints tracked, the tracking
 error is reported, and an episode with no station is refused."""
-
 from types import SimpleNamespace
 
 import pytest
@@ -30,16 +29,9 @@ def _l3():
 
 def _failure(rig, steps=8):  # noqa: F811
     path = rig.home / f"failure-{new_id('ses')}.mcap"
-    sid, eid, _ball, success = record_failure(
-        path,
-        workspace_id=rig.ws,
-        station_id=rig.station.id,
-        snapshot_id=rig.snap.id,
-        snapshot_digest=rig.snap.digest,
-        task_id=rig.task,
-        seed=3,
-        steps=steps,
-    )
+    sid, eid, _ball, success = record_failure(path, workspace_id=rig.ws, station_id=rig.station.id,
+                                              snapshot_id=rig.snap.id, snapshot_digest=rig.snap.digest,
+                                              task_id=rig.task, seed=3, steps=steps)
     assert success is False
     rig.ds.index.ingest(path, raw_log_key=str(path.resolve()))
     rig.ds.index.set_outcome(eid, "failure")
@@ -95,9 +87,8 @@ def test_a_replay_at_recorded_times_starts_like_the_recording():
     command, issued at the reset time itself: System 0's speed limit held it at the start, so the replay lagged the
     recording from step 1. It now comes one period after the reset, as recorded, and the replay matches."""
     rolled = next(iter(sg.iter_rollouts([3], steps=8)))
-    replay = sg.replay_actions(
-        rolled.start, [f.commanded for f in rolled.frames], hz=sg.HZ, times_ns=[f.time_ns for f in rolled.frames]
-    )
+    replay = sg.replay_actions(rolled.start, [f.commanded for f in rolled.frames], hz=sg.HZ,
+                               times_ns=[f.time_ns for f in rolled.frames])
     assert replay.frames[0].applied == pytest.approx(rolled.frames[0].applied, abs=1e-12)
     for got, want in zip(replay.frames, rolled.frames):
         assert got.state == pytest.approx(want.state, abs=1e-12)
@@ -109,17 +100,8 @@ def test_a_replay_at_recorded_times_starts_like_the_recording():
 def test_a_failure_that_tracks_its_recorded_joints_reproduces_and_reports_it(rig):  # noqa: F811
     ep, recorded = _failure(rig)
     assert len(recorded.states) == len(recorded.actions)
-    result = reproduce(
-        rig.scene,
-        rig.state,
-        ep,
-        recorded.actions,
-        twin_id=rig.twin.id,
-        hz=recorded.hz,
-        times_ns=recorded.times_ns,
-        station_id=rig.station.id,
-        states=recorded.states,
-    )
+    result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
+                       times_ns=recorded.times_ns, station_id=rig.station.id, states=recorded.states)
     assert result.reproduced is True and result.reason == ""
     assert result.tracking.max_rad < 1e-9 and result.tracking.ok
     body = result.to_dict()["tracking"]
@@ -132,17 +114,8 @@ def test_a_failure_whose_replay_drifts_from_the_recorded_joints_is_not_reproduce
     stand-in L2 twin, 0.066 rad off the recorded gripper; that is a different episode, not the failure again."""
     ep, recorded = _failure(rig)
     drifted = [(*s[:5], s[5] + 0.066) if i == 5 else s for i, s in enumerate(recorded.states)]
-    result = reproduce(
-        rig.scene,
-        rig.state,
-        ep,
-        recorded.actions,
-        twin_id=rig.twin.id,
-        hz=recorded.hz,
-        times_ns=recorded.times_ns,
-        station_id=rig.station.id,
-        states=drifted,
-    )
+    result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
+                       times_ns=recorded.times_ns, station_id=rig.station.id, states=drifted)
     assert result.replay_succeeded is False  # the replay failed, as the episode did
     assert result.reproduced is False
     assert result.tracking.joint == "gripper" and result.tracking.step == 5
@@ -151,49 +124,29 @@ def test_a_failure_whose_replay_drifts_from_the_recorded_joints_is_not_reproduce
     assert result.to_dict()["tracking"]["ok"] is False
 
 
-@pytest.mark.parametrize(
-    "states,match",
-    [
-        (None, "has no recorded joint states"),
-        ([], "has no recorded joint states"),
-        ([HOME], "1 recorded joint states for 2 actions"),
-        ([HOME, HOME[:5]], "recorded joint state 1 is not 6 finite numbers"),
-        ([HOME, (*HOME[:5], float("nan"))], "recorded joint state 1 is not 6 finite numbers"),
-        ([HOME, ("a",) * 6], "recorded joint state 1 is not numbers"),
-    ],
-)
+@pytest.mark.parametrize("states,match", [
+    (None, "has no recorded joint states"),
+    ([], "has no recorded joint states"),
+    ([HOME], "1 recorded joint states for 2 actions"),
+    ([HOME, HOME[:5]], "recorded joint state 1 is not 6 finite numbers"),
+    ([HOME, (*HOME[:5], float("nan"))], "recorded joint state 1 is not 6 finite numbers"),
+    ([HOME, ("a",) * 6], "recorded joint state 1 is not numbers"),
+])
 def test_missing_or_bad_recorded_joints_are_refused_before_motion(states, match, monkeypatch):
     scene, state = _l3()
     called = []
     monkeypatch.setattr(sg, "replay_actions", lambda *a, **k: called.append(1))
-    ep = SimpleNamespace(
-        id="ep_t2", outcome="failure", station_id="sta_sim", initial_condition=InitialCondition(seed=3)
-    )
+    ep = SimpleNamespace(id="ep_t2", outcome="failure", station_id="sta_sim",
+                         initial_condition=InitialCondition(seed=3))
     with pytest.raises(ReproduceRefused, match=match):
-        reproduce(
-            scene,
-            state,
-            ep,
-            [HOME, HOME],
-            twin_id="tw_t2",
-            hz=50.0,
-            station_id="sta_sim",
-            asset_pins=assets.pins(),
-            states=states,
-        )
+        reproduce(scene, state, ep, [HOME, HOME], twin_id="tw_t2", hz=50.0, station_id="sta_sim",
+                  asset_pins=assets.pins(), states=states)
     assert called == []
 
 
 def _session(path, names, *, first_state_late=False):
-    meta = SessionMeta(
-        session_id=new_id("ses"),
-        workspace_id=new_id("ws"),
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="ab" * 32,
-        mode="sim",
-        started_at_ns=1_000,
-    )
+    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
+                       snapshot_id=new_id("snap"), snapshot_digest="ab" * 32, mode="sim", started_at_ns=1_000)
     w = SessionWriter(path, meta, clock_ns=lambda: 1_000)
     w.add_arm("follower", list(names), 30)
     eid = new_id("ep")
@@ -237,38 +190,25 @@ def test_actions_of_reads_the_recorded_joints_and_refuses_gaps_and_other_names(t
 # ---------------------------------------------------------------- the station is always checked
 
 
-@pytest.mark.parametrize(
-    "ep_station,twin_station,match",
-    [
-        (None, None, "records no station"),
-        ("", None, "records no station"),
-        ("  ", "sta_sim", "records no station"),
-        (None, "sta_sim", "records no station"),
-        ("sta_sim", None, "twin station was not given"),
-        ("sta_sim", " ", "twin station was not given"),
-        ("sta_bench", "sta_sim", "not the twin's station"),
-    ],
-)
+@pytest.mark.parametrize("ep_station,twin_station,match", [
+    (None, None, "records no station"),
+    ("", None, "records no station"),
+    ("  ", "sta_sim", "records no station"),
+    (None, "sta_sim", "records no station"),
+    ("sta_sim", None, "twin station was not given"),
+    ("sta_sim", " ", "twin station was not given"),
+    ("sta_bench", "sta_sim", "not the twin's station"),
+])
 def test_an_episode_and_twin_station_are_always_checked(ep_station, twin_station, match, monkeypatch):
     """B10 round 2: a stand-in episode with no station and no twin station passed through to the replay."""
     scene, state = _l3()
     called = []
     monkeypatch.setattr(sg, "replay_actions", lambda *a, **k: called.append(1))
-    ep = SimpleNamespace(
-        id="ep_t2", outcome="failure", station_id=ep_station, initial_condition=InitialCondition(seed=3)
-    )
+    ep = SimpleNamespace(id="ep_t2", outcome="failure", station_id=ep_station,
+                         initial_condition=InitialCondition(seed=3))
     with pytest.raises(ReproduceRefused, match=match):
-        reproduce(
-            scene,
-            state,
-            ep,
-            [HOME, HOME],
-            twin_id="tw_t2",
-            hz=50.0,
-            station_id=twin_station,
-            asset_pins=assets.pins(),
-            states=[HOME, HOME],
-        )
+        reproduce(scene, state, ep, [HOME, HOME], twin_id="tw_t2", hz=50.0, station_id=twin_station,
+                  asset_pins=assets.pins(), states=[HOME, HOME])
     assert called == []
 
 

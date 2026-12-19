@@ -1,5 +1,4 @@
 """System 0 unit tests: parts, motion gate, limits, latch, watchdog, hold, start tokens, torque off, leader, line."""
-
 import dataclasses
 import time
 
@@ -35,15 +34,8 @@ class BenchArm(FakeArm):
 def token(station, issued=None, life_s=60.0, **kw):
     """On the real wall clock: with a real device System 0 reads no other."""
     issued = time.time_ns() - 1_000_000_000 if issued is None else issued
-    return StartToken(
-        workspace_id=kw.pop("workspace_id", WS),
-        station_id=station,
-        member_id=new_id("mem"),
-        method="station_button",
-        issued_at_ns=issued,
-        expires_at_ns=issued + int(life_s * 1e9),
-        **kw,
-    )
+    return StartToken(workspace_id=kw.pop("workspace_id", WS), station_id=station, member_id=new_id("mem"),
+                      method="station_button", issued_at_ns=issued, expires_at_ns=issued + int(life_s * 1e9), **kw)
 
 
 def started(make, **kw):
@@ -92,7 +84,6 @@ def test_a_real_device_needs_a_station_id(lim):
 
     class BenchPLC(type(slots.create("line_io", "fake"))):
         """A real PLC."""
-
     with pytest.raises(SafetyPartMissing, match="station id"):
         System0(fake, lim(), line=BenchPLC(), workspace_id=WS)
 
@@ -104,25 +95,17 @@ def test_a_real_device_runs_only_on_the_real_clocks(lim, monkeypatch):
 
     class RealKinematic(KinematicArm):  # FAKE is not inherited: this counts as a real device
         """Real."""
-
     t = [0]
 
     def fast():
         t[0] += 10**9  # one second per read
         return t[0]
-
     for arm in (BenchArm(), RealKinematic()):
         arm.connect()
         with pytest.raises(SafetyPartMissing, match="monotonic clock"):
-            System0(
-                arm,
-                lim()
-                if isinstance(arm, BenchArm)
-                else SafetyLimits.from_equipment(arm.equipment(), watchdog_s=0.5, max_speed=1.0),
-                station_id=new_id("sta"),
-                workspace_id=WS,
-                clock_ns=fast,
-            )
+            System0(arm, lim() if isinstance(arm, BenchArm) else SafetyLimits.from_equipment(
+                arm.equipment(), watchdog_s=0.5, max_speed=1.0), station_id=new_id("sta"), workspace_id=WS,
+                clock_ns=fast)
     monkeypatch.setattr(time, "monotonic_ns", fast)  # a patched time module cannot stand in either
     arm = BenchArm()
     arm.connect()
@@ -289,9 +272,7 @@ def test_latch_stays_set_until_a_person_clears_it(make, clock):
     clock.tick(0.1)
     s0.command(np.zeros(6))
     assert [e["type"] for e in s0.events if e["type"].startswith("stop_latch")] == [
-        "stop_latch_set",
-        "stop_latch_cleared",
-    ]
+        "stop_latch_set", "stop_latch_cleared"]
 
 
 def test_a_latch_set_and_cleared_between_commands_still_ends_the_start(make, clock, robot):
@@ -399,7 +380,6 @@ def bench(lim, sta):
     def build(**kw):
         built.append(System0(arm, lim(), station_id=sta, workspace_id=WS, **kw))
         return built[-1]
-
     yield build
     for s0 in built:
         s0.stop()
@@ -410,18 +390,15 @@ def test_a_real_robot_with_no_start_token_is_refused(bench):
         bench().start()
 
 
-@pytest.mark.parametrize(
-    "tok,needle",
-    [
-        (lambda sta: token(new_id("sta")), "is for station"),
-        (lambda sta: token(sta, workspace_id=new_id("ws")), "is for workspace"),
-        (lambda sta: token(sta, issued=time.time_ns() - 61_000_000_000), "expired"),
-        (lambda sta: token(sta, issued=time.time_ns() + 10_000_000_000), "in the future"),
-        (lambda sta: token(sta, life_s=MAX_TOKEN_LIFETIME_NS / 1e9 + 1), "more than"),
-        (lambda sta: token(sta, session_id=new_id("ses")), "is for session"),
-        (lambda sta: "a string", "must be a StartToken"),
-    ],
-)
+@pytest.mark.parametrize("tok,needle", [
+    (lambda sta: token(new_id("sta")), "is for station"),
+    (lambda sta: token(sta, workspace_id=new_id("ws")), "is for workspace"),
+    (lambda sta: token(sta, issued=time.time_ns() - 61_000_000_000), "expired"),
+    (lambda sta: token(sta, issued=time.time_ns() + 10_000_000_000), "in the future"),
+    (lambda sta: token(sta, life_s=MAX_TOKEN_LIFETIME_NS / 1e9 + 1), "more than"),
+    (lambda sta: token(sta, session_id=new_id("ses")), "is for session"),
+    (lambda sta: "a string", "must be a StartToken"),
+])
 def test_a_bad_start_token_is_refused(bench, sta, tok, needle):
     with pytest.raises(GateRefused, match=needle):
         bench(session_id=new_id("ses")).start(tok(sta))

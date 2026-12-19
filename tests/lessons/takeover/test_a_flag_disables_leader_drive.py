@@ -1,6 +1,5 @@
 """Lesson (takeover): a flag disables leader drive. Off, nothing is written to the leader and the person matches it
 by hand; on, System 0 must hold the leader, or the loop does not start."""
-
 import pytest
 from takeover_kit import ScriptedOperator, rig
 

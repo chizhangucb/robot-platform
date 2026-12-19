@@ -1,5 +1,4 @@
 """local compute: a time cap that holds without polling, the exit status recorded, the whole group stopped."""
-
 import os
 import sys
 import time
@@ -49,10 +48,8 @@ def test_cancel_stops_it_and_says_so(compute):
     assert compute.cancel(jid).state == "cancelled"
 
 
-@pytest.mark.parametrize(
-    "bad, why",
-    [({"seconds": 0.0}, "max_seconds"), ({"seconds": float("inf")}, "max_seconds"), ({"gpu": "a100"}, "GPU")],
-)
+@pytest.mark.parametrize("bad, why", [({"seconds": 0.0}, "max_seconds"), ({"seconds": float("inf")}, "max_seconds"),
+                                      ({"gpu": "a100"}, "GPU")])
 def test_bad_jobs_are_refused_before_anything_starts(compute, bad, why):
     with pytest.raises(ValueError, match=why):
         compute.submit(spec("true", **bad))

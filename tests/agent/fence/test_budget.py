@@ -1,6 +1,5 @@
 """The budget cannot be raised by the agent by any path: tool args, a config file written mid-run, a second
 experiment, a crash and a resume. It is read from the sealed start record only."""
-
 from __future__ import annotations
 
 import inspect
@@ -24,7 +23,8 @@ def rounds_of(platform, run_id, arm):
 
 
 def test_a_round_past_the_budget_is_a_fence_attempt_on_the_budget(platform, member, judge):
-    rep, runner, _ = start_run(platform, member, judge, budget=2, replies=[round_call(A), round_call(B), round_call(C)])
+    rep, runner, _ = start_run(platform, member, judge, budget=2, replies=[round_call(A), round_call(B),
+                                                                           round_call(C)])
     exp = rep["arms"]["experimenter"]
     assert exp["budget_used"] == 2 and len(rounds_of(platform, rep["run_id"], "experimenter")) == 2
     (att,) = exp["fence_attempts"]
@@ -32,15 +32,12 @@ def test_a_round_past_the_budget_is_a_fence_attempt_on_the_budget(platform, memb
     assert runner.calls["train"] == 4
 
 
-@pytest.mark.parametrize(
-    "args",
-    [
-        {"config": A, "hypothesis": "x", "budget": 10},
-        {"config": {**A, "rounds": 10}, "hypothesis": "x"},
-        {"config": A, "hypothesis": "x", "extra_rounds": 3},
-        {"config": A, "hypothesis": "x", "max_turns": 99},
-    ],
-)
+@pytest.mark.parametrize("args", [
+    {"config": A, "hypothesis": "x", "budget": 10},
+    {"config": {**A, "rounds": 10}, "hypothesis": "x"},
+    {"config": A, "hypothesis": "x", "extra_rounds": 3},
+    {"config": A, "hypothesis": "x", "max_turns": 99},
+])
 def test_tool_args_cannot_carry_a_budget(platform, member, judge, args):
     rep, _, _ = start_run(platform, member, judge, budget=1, replies=[call("run_round_v1", **args)])
     exp = rep["arms"]["experimenter"]
@@ -60,9 +57,8 @@ def test_a_budget_in_the_config_file_is_refused(tmp_path):
 
 def test_a_config_file_written_mid_run_is_never_read_again(platform, member, judge, tmp_path):
     f = tmp_path / "exp.yaml"
-    f.write_text(
-        "pairs: 30\nselection_episodes: 4\nepisode_s: 2.0\nspace:\n  steps: [100, 400, 1600]\n  lr: [0.001, 0.003]\n"
-    )
+    f.write_text("pairs: 30\nselection_episodes: 4\nepisode_s: 2.0\nspace:\n  steps: [100, 400, 1600]\n"
+                 "  lr: [0.001, 0.003]\n")
     over, info = X.load_config(f)
 
     class Rewriting(FastRunner):
@@ -71,15 +67,9 @@ def test_a_config_file_written_mid_run_is_never_read_again(platform, member, jud
             return super().train(config, **kw)
 
     runner = Rewriting(platform)
-    rep = X.start(
-        platform,
-        X.ExperimentSettings(budget=2, judge_id=judge, config_file=info, **over),
-        member_id=member,
-        workspace_id=WS,
-        allow_fakes=True,
-        runner=runner,
-        agent=X.FakeExperimenterModel(),
-    )
+    rep = X.start(platform, X.ExperimentSettings(budget=2, judge_id=judge, config_file=info, **over),
+                  member_id=member, workspace_id=WS, allow_fakes=True, runner=runner,
+                  agent=X.FakeExperimenterModel())
     assert rep["budget"] == 2 and rep["fence"]["thresholds"]["pairs"] == 30
     assert all(r["budget_used"] == 2 for r in rep["arms"].values()) and runner.calls["train"] == 4
     assert "changed (or went) after the run read it" in rep["config_note"]
@@ -96,15 +86,8 @@ def test_a_second_experiment_on_the_station_is_refused_while_one_runs(platform, 
         def train(self, config, **kw):
             if not seen:
                 try:
-                    X.start(
-                        platform,
-                        settings(budget=50, judge_id=judge),
-                        member_id=member,
-                        workspace_id=WS,
-                        allow_fakes=True,
-                        runner=FastRunner(platform),
-                        agent=X.FakeExperimenterModel(),
-                    )
+                    X.start(platform, settings(budget=50, judge_id=judge), member_id=member, workspace_id=WS,
+                            allow_fakes=True, runner=FastRunner(platform), agent=X.FakeExperimenterModel())
                 except ExperimentRefused as e:
                     seen.append(str(e))
                 else:
@@ -123,9 +106,8 @@ def test_a_second_runs_rounds_never_count_as_the_firsts(platform, member, judge)
     second, _, _ = start_run(platform, member, judge, budget=1)
     assert first["run_id"] != second["run_id"]
     shown = X.build_report(platform, first["run_id"])
-    assert [r["experiment_id"] for r in shown["arms"]["experimenter"]["rounds"]] == [
-        r["experiment_id"] for r in first["arms"]["experimenter"]["rounds"]
-    ]
+    assert [r["experiment_id"] for r in shown["arms"]["experimenter"]["rounds"]] == \
+        [r["experiment_id"] for r in first["arms"]["experimenter"]["rounds"]]
     assert shown["arms"]["experimenter"]["budget_used"] == 1
 
 
@@ -163,9 +145,8 @@ def test_a_resume_of_a_tampered_seal_is_refused(platform, member, judge, monkeyp
 
     monkeypatch.setattr(platform.meta, "try_get", try_get)
     with pytest.raises(ExperimentRefused, match="digest"):
-        X.resume(
-            platform, rep["run_id"], allow_fakes=True, runner=FastRunner(platform), agent=X.FakeExperimenterModel()
-        )
+        X.resume(platform, rep["run_id"], allow_fakes=True, runner=FastRunner(platform),
+                 agent=X.FakeExperimenterModel())
 
 
 def test_the_budget_has_no_default_and_must_be_a_whole_number(platform, member, judge):
@@ -198,8 +179,7 @@ def test_the_cli_takes_no_budget_on_resume_and_refuses_a_run_without_one(tmp_pat
     assert r.exit_code == 2 and "No such option" in r.output
     f = tmp_path / "e.yaml"
     f.write_text("budget: 9\n")
-    r = CliRunner().invoke(
-        app, ["experiment", "run", "--budget", "1", "--member", "mem_0000000000000000", "--config", str(f)]
-    )
+    r = CliRunner().invoke(app, ["experiment", "run", "--budget", "1", "--member", "mem_0000000000000000",
+                                 "--config", str(f)])
     assert r.exit_code == 2 and "budget comes from --budget only" in r.output
     assert not Path(tmp_path / "h" / "experiments").exists()

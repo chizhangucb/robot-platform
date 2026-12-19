@@ -1,7 +1,6 @@
 """CHI-994: a second Ctrl-C while an interrupted import cleans up waits for the cleanup, then lands as one
 interrupt, so the command prints its one nothing-was-imported line and nothing is left for a sweep. The first test
 fails on origin/main 7f49f18 (the second Ctrl-C stops the cleanup part way and the journal is left behind)."""
-
 from __future__ import annotations
 
 import re
@@ -46,9 +45,8 @@ def test_a_second_ctrl_c_during_cleanup_waits_for_it(tmp_path, ctrl_c):
     raw = tmp_path / "raw"
     outcome: dict = {}
     with pytest.raises(KeyboardInterrupt):
-        ingest.import_sessions(
-            [ep(), ep()], target(raw), PROV, Index(tmp_path / "index"), nominal_hz=HZ, outcome=outcome
-        )
+        ingest.import_sessions([ep(), ep()], target(raw), PROV, Index(tmp_path / "index"), nominal_hz=HZ,
+                               outcome=outcome)
     assert ctrl_c == ["gate", "cleanup"]
     assert outcome["committed"] is False and not ingest._OPEN
     assert not list(raw.glob("*.mcap")), "the second Ctrl-C stopped the cleanup part way"
@@ -68,8 +66,7 @@ def test_the_command_prints_one_line_and_leaves_nothing(tmp_path, monkeypatch, c
     assert ctrl_c == ["gate", "cleanup"]
     assert r.exit_code == 130, out
     assert [x for x in out.splitlines() if x.strip()] == [
-        "interrupted: nothing was imported (what was written is removed, now or by the next import or rebuild)"
-    ]
+        "interrupted: nothing was imported (what was written is removed, now or by the next import or rebuild)"]
     assert "Traceback" not in out
     raw = home / "sessions"
     assert not list(raw.glob("*.mcap")) and not (raw / ".imports").exists()

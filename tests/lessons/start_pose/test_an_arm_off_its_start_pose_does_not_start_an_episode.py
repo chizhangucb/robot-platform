@@ -1,6 +1,5 @@
 """Lesson: an episode starts only at the start pose (A06). Off it, the loop homes the arm through System 0 or, with
 auto-home off or a home move that cannot arrive, the episode does not start, and nothing is recorded as one."""
-
 import numpy as np
 import pytest
 

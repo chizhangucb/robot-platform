@@ -1,7 +1,6 @@
 """Export rate: 200 episodes in 10 sessions through the checked view into a LeRobot dataset. Fails below 20 times
 real time (seconds of recorded robot time exported per second of wall time). Run
 ``uv run pytest tests/data/test_export_perf.py -s`` to print the numbers."""
-
 import time
 
 from dataset_helpers import EpSpec, World
@@ -28,9 +27,7 @@ def test_the_export_runs_at_least_20_times_real_time(tmp_path):
     took = time.perf_counter() - t0
     robot_s = done.frames * STEP_S
     rate = robot_s / took
-    print(
-        f"\nexport {done.episodes} episodes, {done.frames} frames ({robot_s:.0f} s of robot time) in {took:.2f} s: "
-        f"{rate:.0f}x real time (floor {MIN_REALTIME:g}x)"
-    )
+    print(f"\nexport {done.episodes} episodes, {done.frames} frames ({robot_s:.0f} s of robot time) in {took:.2f} s: "
+          f"{rate:.0f}x real time (floor {MIN_REALTIME:g}x)")
     assert done.episodes == 200 and done.frames > 0
     assert rate >= MIN_REALTIME

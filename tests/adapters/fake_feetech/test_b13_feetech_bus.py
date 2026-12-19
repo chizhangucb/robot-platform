@@ -1,5 +1,4 @@
 """The Feetech protocol layer and the fake bus: packets as F04 states them, and every fault fails closed, by name."""
-
 import pytest
 
 from rplat.adapters.robot._fake_feetech import FakeFeetechBus, FakeServo
@@ -47,14 +46,11 @@ def test_read_write_and_sync_round_trip():
     assert {k: position(v) for k, v in got.items()} == {1: 1900, 2: 2200, 3: 2100}
 
 
-@pytest.mark.parametrize(
-    "fault,err,word_",
-    [
-        ("mute", BusTimeout, "did not answer"),
-        ("garble", GarbledPacket, "checksum"),
-        ("lose", BusLost, "port"),
-    ],
-)
+@pytest.mark.parametrize("fault,err,word_", [
+    ("mute", BusTimeout, "did not answer"),
+    ("garble", GarbledPacket, "checksum"),
+    ("lose", BusLost, "port"),
+])
 def test_a_fault_raises_by_name_and_latches_the_bus(fault, err, word_):
     fake, b = bus()
     getattr(fake, fault)()

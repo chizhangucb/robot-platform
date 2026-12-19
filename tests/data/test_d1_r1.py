@@ -3,7 +3,6 @@ a blob key's recorded bytes, a lease file's inode), compared again right before 
 left. F2: a session's raw key names bytes that hash to its raw_sha256, and its recovered key names bytes that exist.
 F3: a permission change after an export's check voids it at the next ``retention run --apply``. Each test here
 failed on d3a8714."""
-
 import hashlib
 import json
 import os
@@ -51,9 +50,8 @@ def publish_at(world, exported, path):
 # ---------------------------------------------------------------- F1: exports
 
 
-def test_a_retention_re_check_never_retracts_an_export_published_at_its_path_after_the_check(
-    world, tmp_path, monkeypatch
-):
+def test_a_retention_re_check_never_retracts_an_export_published_at_its_path_after_the_check(world, tmp_path,
+                                                                                             monkeypatch):
     """Codex probe_export_recheck_swap: retention decides export A must go. Meanwhile another process retracts A and
     publishes a permitted export B at the same path. Retention used to move B out of place, delete it and report A
     retracted."""
@@ -104,7 +102,8 @@ def test_an_export_rolling_itself_back_never_takes_an_export_published_at_its_pa
     assert world.ds.meta.get(Event, b.export_id).type == EXPORT_EVENT
 
 
-def test_a_retried_retraction_never_takes_an_export_published_at_its_path_after_its_check(world, tmp_path, monkeypatch):
+def test_a_retried_retraction_never_takes_an_export_published_at_its_path_after_its_check(world, tmp_path,
+                                                                                          monkeypatch):
     """``retry_retractions`` read A's manifest at the path, then moved whatever was there: an export B published
     between the read and the move went, reported as A retracted."""
     rev, ids = revision(world, pattern_specs(1))
@@ -135,7 +134,6 @@ def test_a_retried_retraction_never_takes_an_export_published_at_its_path_after_
                 real_replace(out, tmp_path / "a-taken")  # another process took A away ...
                 publish_at(world, b, out)  # ... and B was published there
             return got
-
         return read
 
     for name in ("_identity", "_holder"):  # whichever reads the path first (d3a8714 had no _identity)
@@ -183,27 +181,20 @@ def test_a_blob_key_that_holds_other_bytes_by_the_delete_is_not_deleted(world, m
         return got
 
     monkeypatch.setattr(retention, "dependents", deps)
-    done = retention.apply(world.ds, retention.Rule(older_than_days=30, workspace_id=ses.workspace_id), now_ns=NOW)
+    done = retention.apply(world.ds, retention.Rule(older_than_days=30, workspace_id=ses.workspace_id),
+                           now_ns=NOW)
     v = next(v for v in done.verdicts if v.session_id == ses.id)
     assert world.ds.blob.exists(ses.raw_log_key)  # the bytes now there were never decided on
     assert v.keep and v.reason == "changed"
-    assert {
-        e.type for e in world.ds.meta.find(Event, session_id=ses.id) if e.type.startswith("raw_session_delete")
-    } == {retention.CANCELLED}  # fence lifted
+    assert {e.type for e in world.ds.meta.find(Event, session_id=ses.id)
+            if e.type.startswith("raw_session_delete")} == {retention.CANCELLED}  # fence lifted
 
 
 def test_an_interrupted_delete_never_finishes_on_bytes_that_changed(world):
     ses, _ = session_of(world, "a")
     other, _ = session_of(world, "b")
-    world.ds.meta.put(
-        Event(
-            workspace_id=ses.workspace_id,
-            type=retention.DELETING,
-            session_id=ses.id,
-            severity="warn",
-            data={"keys": [ses.raw_log_key], "fenced": [ses.id], "group": []},
-        )
-    )
+    world.ds.meta.put(Event(workspace_id=ses.workspace_id, type=retention.DELETING, session_id=ses.id,
+                            severity="warn", data={"keys": [ses.raw_log_key], "fenced": [ses.id], "group": []}))
     world.ds.blob.put(ses.raw_log_key, world.ds.session_path(other.id).read_bytes())
     got = retention.recover(world.ds)
     assert world.ds.blob.exists(ses.raw_log_key)
@@ -299,8 +290,7 @@ def test_a_revoke_after_an_exports_check_retracts_it_at_the_next_apply(world, tm
     world.ds.meta.update(Episode, ids[0], allowed_exports=())
     dry = retention.plan(world.ds, RULE, now_ns=NOW)
     assert [(r["export_id"], r["state"]) for r in dry.retractions] == [
-        (ex.export_id, "pending (its permissions changed since its check)")
-    ]
+        (ex.export_id, "pending (its permissions changed since its check)")]
     assert out.exists()  # a dry run changes nothing
     done = retention.apply(world.ds, RULE, now_ns=NOW)
     assert [(r["export_id"], r["state"]) for r in done.retractions] == [(ex.export_id, "retracted")]

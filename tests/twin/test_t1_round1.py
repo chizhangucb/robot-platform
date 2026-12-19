@@ -1,6 +1,5 @@
 """T1 round 1: generated data never scores by any path, re-import reads every source marker, and recovery of a
 generate run journal touches only the run's own files (PR 96 review, rules F1 to F3)."""
-
 import hashlib
 import json
 import shutil
@@ -36,30 +35,13 @@ def _with_generated_in_eval(rig):  # noqa: F811
     done = _gen(rig, count=2, steps=GEN_STEPS)
     eps = [*rig.rev.episode_ids, *done.episode_ids]
     rid = new_id("ds")
-    drv = make_derivation(
-        workspace_id=rig.ws,
-        operation="add_episodes",
-        params={"episode_ids": list(done.episode_ids)},
-        source_ids=[rig.rev.id],
-        source_digests={rig.rev.id: rig.rev.digest},
-        output_id=rid,
-    )
-    rev = new_revision(
-        rig.ds,
-        revision_id=rid,
-        workspace_id=rig.ws,
-        name="old",
-        task_id=rig.task,
-        task_version=None,
-        episode_ids=eps,
-        mix={"real": 1.0, "generated": 1.0},
-        splits=[
-            SplitRecord(name="train", role="train", episode_ids=rig.rev.episode_ids),
-            SplitRecord(name="eval", role="eval", episode_ids=done.episode_ids),
-        ],
-        parent_id=rig.rev.id,
-        derivation=drv,
-    )
+    drv = make_derivation(workspace_id=rig.ws, operation="add_episodes", params={"episode_ids": list(done.episode_ids)},
+                          source_ids=[rig.rev.id], source_digests={rig.rev.id: rig.rev.digest}, output_id=rid)
+    rev = new_revision(rig.ds, revision_id=rid, workspace_id=rig.ws, name="old", task_id=rig.task,
+                       task_version=None, episode_ids=eps, mix={"real": 1.0, "generated": 1.0},
+                       splits=[SplitRecord(name="train", role="train", episode_ids=rig.rev.episode_ids),
+                               SplitRecord(name="eval", role="eval", episode_ids=done.episode_ids)],
+                       parent_id=rig.rev.id, derivation=drv)
     rig.ds.mirror(rig.ds.episode(e) for e in done.episode_ids)
     return done, record_revision(rig.ds, rev, drv)
 
@@ -74,9 +56,8 @@ def test_data_add_refuses_generated_episodes_in_eval_and_logs_it(rig):  # noqa: 
 
 def test_audit_and_check_refuse_a_stored_revision_with_generated_episodes_in_eval(rig):  # noqa: F811
     done, rev = _with_generated_in_eval(rig)
-    with pytest.raises(
-        RevisionRefused, match=f"episode {done.episode_ids[0]} is in the eval split, but it is generated data"
-    ):
+    with pytest.raises(RevisionRefused, match=f"episode {done.episode_ids[0]} is in the eval split, but it is "
+                                              "generated data"):
         check_revision(rig.ds, rev)
     rep = audit_view(rig.ds, rev)
     assert not rep.ok
@@ -88,15 +69,8 @@ def test_a_session_made_by_twin_generate_is_generated_whatever_its_episodes_say(
 
     real = rig.ds.episode(rig.rev.episode_ids[0])
     assert generated_reason(rig.ds, real.id) is None
-    rig.platform.meta.put(
-        Derivation(
-            workspace_id=rig.ws,
-            operation="twin_generate",
-            params={},
-            source_ids=(real.session_id,),
-            output_id=real.session_id,
-        )
-    )
+    rig.platform.meta.put(Derivation(workspace_id=rig.ws, operation="twin_generate", params={},
+                                     source_ids=(real.session_id,), output_id=real.session_id))
     assert "made by twin_generate" in generated_reason(rig.ds, real.id)
 
 
@@ -119,34 +93,17 @@ def test_revise_with_only_generated_sessions_refuses_eval_or_held_out_fraction_o
     done = _gen(rig, count=2, steps=GEN_STEPS)
     base = {"name": "gen", "task": rig.task, "sessions": [done.session_id]}
     with pytest.raises(ValueError, match="no session can score"):
-        revise(
-            rig.ds, RevisionRecipe.from_dict({**base, "steps": [{"step": "split", "params": {"eval_fraction": 1.0}}]})
-        )
-    with pytest.raises(
-        RevisionRefused,
-        match="held_out fraction 1 was asked, but every session this recipe could hold out is generated data",
-    ):
-        revise(
-            rig.ds,
-            RevisionRecipe.from_dict(
-                {**base, "held_out": {"fraction": 1.0}, "steps": [{"step": "split", "params": {"eval_fraction": 0.0}}]}
-            ),
-            member_id=new_id("mem"),
-        )
+        revise(rig.ds, RevisionRecipe.from_dict({**base, "steps": [
+            {"step": "split", "params": {"eval_fraction": 1.0}}]}))
+    with pytest.raises(RevisionRefused, match="held_out fraction 1 was asked, but every session this recipe could "
+                                              "hold out is generated data"):
+        revise(rig.ds, RevisionRecipe.from_dict({**base, "held_out": {"fraction": 1.0}, "steps": [
+            {"step": "split", "params": {"eval_fraction": 0.0}}]}), member_id=new_id("mem"))
     # with a captured session beside it, fraction 1.0 holds the captured one out and it scores
     second = _add_demos(rig, "real2", (5, 6), GEN_STEPS)
-    out = revise(
-        rig.ds,
-        RevisionRecipe.from_dict(
-            {
-                **base,
-                "sessions": [second, done.session_id],
-                "held_out": {"fraction": 1.0},
-                "steps": [{"step": "split", "params": {"eval_fraction": 0.0}}],
-            }
-        ),
-        member_id=new_id("mem"),
-    )
+    out = revise(rig.ds, RevisionRecipe.from_dict({**base, "sessions": [second, done.session_id],
+                                                   "held_out": {"fraction": 1.0}, "steps": [
+        {"step": "split", "params": {"eval_fraction": 0.0}}]}), member_id=new_id("mem"))
     assert out.revision.episodes_in("eval") and not set(out.revision.episodes_in("eval")) & set(done.episode_ids)
 
 
@@ -203,12 +160,10 @@ def test_every_generated_marker_refuses_an_import_as_real(rig, tmp_path):  # noq
     # with every marker stripped there is nothing left to read: the caller's word is all there is. E1 round 2: the
     # export's timing data (side table, recorded rates) is stripped too, since without its manifest it cannot be
     # verified and refuses the import by name
-    bare = _forge(
-        out, tmp_path, "h", manifest="drop", episodes=_drop_columns("episode_source", "provenance", "rplat_episode_id")
-    )
-    with pytest.raises(
-        ImportRefused, match="rplat_export.json is missing or cannot be read, and the dataset carries rplat timing data"
-    ):
+    bare = _forge(out, tmp_path, "h", manifest="drop", episodes=_drop_columns("episode_source", "provenance",
+                                                                             "rplat_episode_id"))
+    with pytest.raises(ImportRefused, match="rplat_export.json is missing or cannot be read, and the dataset carries "
+                                            "rplat timing data"):
         LeRobotImport(bare, source="real", units="radians")
     _edit_info(bare, lambda j: j.pop("recorded_rates_hz", None))
     _edit_episodes(bare, _drop_columns("recorded_hz"))
@@ -223,11 +178,8 @@ def test_markers_that_disagree_or_cannot_be_read_refuse_the_import(tmp_path):
     p = _episodes_table(root)
     p.parent.mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.table({"episode_index": [0, 1], "episode_source": ["sim", "sim"]}), p)
-    with pytest.raises(
-        ImportRefused,
-        match="source markers disagree: info.json says source 'real'; "
-        "meta/episodes/chunk-000/file-000.parquet episode_source says 'sim'",
-    ):
+    with pytest.raises(ImportRefused, match="source markers disagree: info.json says source 'real'; "
+                                            "meta/episodes/chunk-000/file-000.parquet episode_source says 'sim'"):
         LeRobotImport(root, units="radians")
     pq.write_table(pa.table({"episode_index": [0, 1], "episode_source": ["real", None]}), p)
     with pytest.raises(ImportRefused, match="column episode_source names no episode source for some episodes"):
@@ -267,15 +219,8 @@ def _sha(path):
 
 
 def _forged_run(rig, target, state, *, derivation_id="drv_0000000000000000"):  # noqa: F811
-    run = gj.Run(
-        RUN,
-        state,
-        "ses_000000000000000x",
-        str(target),
-        str(rig.home / "sessions" / "nothing.mcap"),
-        derivation_id,
-        publishing_ns=None if state == gj.STAGED else 1,
-    )
+    run = gj.Run(RUN, state, "ses_000000000000000x", str(target), str(rig.home / "sessions" / "nothing.mcap"),
+                 derivation_id, publishing_ns=None if state == gj.STAGED else 1)
     gj.write_run(rig.ds.index.root, run)
     return run
 

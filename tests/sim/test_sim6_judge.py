@@ -1,5 +1,4 @@
 """The ground-truth judge reads what the physics did, and says unknown without evidence."""
-
 import pytest
 from sim6_loop import make_station, run_scripted
 
@@ -48,10 +47,7 @@ def test_no_facts_is_unknown_and_disagreeing_facts_are_unknown():
     both = {"ball_pos": [0.14, 0.16, 0.024], "tray_pos": [0.141, 0.162, 0.0], "in_tray": False}
     assert j.judge(Evidence("ep_0000000000000005", "ball_into_tray", both)).outcome == "unknown"
     assert j.judge(Evidence("ep_0000000000000006", "ball_into_tray", {"in_tray": True})).outcome == "success"
-    assert (
-        j.judge(Evidence("ep_0000000000000007", "ball_into_tray", {"ball_pos": "x", "tray_pos": [0, 0]})).outcome
-        == "unknown"
-    )
+    assert j.judge(Evidence("ep_0000000000000007", "ball_into_tray", {"ball_pos": "x", "tray_pos": [0, 0]})).outcome == "unknown"
 
 
 # ---------------------------------------------------------------- review round 1: rolling over a wall, falls, rest
@@ -103,11 +99,7 @@ def test_a_ball_below_the_table_under_the_tray_is_a_failure_and_says_it_fell():
 def test_judge_never_calls_success_on_a_moving_ball_or_before_settling():
     j = judge()
     base = {"ball_pos": [0.141, 0.162, 0.024], "tray_pos": [0.141, 0.162, 0.0]}
-    for extra in (
-        {"settled_s": 0.0, "ball_speed": 0.2},
-        {"settled_s": SETTLE_S / 2, "ball_speed": 0.0},
-        {"ball_speed": 0.2},
-    ):
+    for extra in ({"settled_s": 0.0, "ball_speed": 0.2}, {"settled_s": SETTLE_S / 2, "ball_speed": 0.0}, {"ball_speed": 0.2}):
         assert j.judge(Evidence("ep_0000000000000012", "ball_into_tray", {**base, **extra})).outcome == "failure"
     assert j.judge(Evidence("ep_0000000000000013", "ball_into_tray", {**base, "ball_speed": 0.0})).outcome == "unknown"
     assert j.judge(Evidence("ep_0000000000000014", "ball_into_tray", base)).outcome == "unknown"
@@ -121,9 +113,7 @@ def test_during_a_baseline_run_success_is_only_ever_a_ball_at_rest_on_the_tray_f
 
     def tick(i):
         t = robot.truth()
-        verdicts.append(
-            (robot.task_success(), judge().judge(Evidence("ep_0000000000000015", "ball_into_tray", t)).outcome)
-        )
+        verdicts.append((robot.task_success(), judge().judge(Evidence("ep_0000000000000015", "ball_into_tray", t)).outcome))
         rolling.append(t["ball_speed"] > 0.1 and t["ball_pos"][2] > 0.03)
         if robot.task_success():
             assert t["ball_speed"] < REST_SPEED and abs(t["ball_pos"][2] - 0.024) < 0.005

@@ -1,5 +1,4 @@
 """The hashed snapshot, the camera bundle, and what depends on a snapshot."""
-
 import pytest
 from _helpers.station_world import SWAP
 
@@ -10,16 +9,8 @@ from rplat.station.discovery import SimWiring
 
 def test_enrolling_twice_changes_nothing(world):
     with world.live(nominal=True) as live:
-        again = snap.enroll(
-            world.platform.meta,
-            world.platform.blob,
-            world.station,
-            live.found(),
-            live.sensors,
-            world.files,
-            world.device,
-            30.0,
-        ).snapshot
+        again = snap.enroll(world.platform.meta, world.platform.blob, world.station, live.found(), live.sensors,
+                            world.files, world.device, 30.0).snapshot
     assert again.id == world.enrolled.id and again.version == 1
     assert len(world.platform.meta.find(StationSnapshot)) == 1
     assert snap.latest_bundle(world.platform.blob, world.station.id).version == 1
@@ -29,17 +20,15 @@ def test_the_digest_is_the_content_hash_and_stable(world):
     s = world.enrolled
     assert s.digest == s.content_digest() and len(s.digest) == 64
     with world.live() as live:
-        again = snap.live_snapshot(
-            world.platform.meta, world.platform.blob, world.station, live.found(), world.device, 30.0, 1
-        )
+        again = snap.live_snapshot(world.platform.meta, world.platform.blob, world.station, live.found(), world.device,
+                                   30.0, 1)
     assert again.digest == s.digest  # a new record with the same content has the same hash
 
 
 def test_a_swap_changes_the_hash_and_the_diff_names_the_roles(world):
     with world.live(SimWiring(cameras=SWAP)) as live:
-        changed = snap.live_snapshot(
-            world.platform.meta, world.platform.blob, world.station, live.found(), world.device, 30.0, 2
-        )
+        changed = snap.live_snapshot(world.platform.meta, world.platform.blob, world.station, live.found(), world.device,
+                                     30.0, 2)
     assert changed.digest != world.enrolled.digest
     assert snap.diff_snapshots(world.enrolled, changed) == ["cam_front: serial changed", "cam_overhead: serial changed"]
 
@@ -75,9 +64,8 @@ def test_a_changed_snapshot_lists_its_dependents_empty_for_now(world):
 
 def test_dependents_find_sessions_and_twins_and_take_extra_finders(world):
     meta = world.platform.meta
-    t = meta.put(
-        Twin(workspace_id=world.ws, station_id=world.station.id, snapshot_id=world.enrolled.id, fidelity_level="L1")
-    )
+    t = meta.put(Twin(workspace_id=world.ws, station_id=world.station.id, snapshot_id=world.enrolled.id,
+                      fidelity_level="L1"))
     got = snap.dependents(meta, world.enrolled.id, extra_finders=[lambda sid: ["ds_0000000000000001"] if sid else []])
     assert t.id in got and "ds_0000000000000001" in got
     assert snap.dependents(meta, "snap_zzzzzzzzzzzzzzzz") == []

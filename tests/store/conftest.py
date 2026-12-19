@@ -3,7 +3,6 @@
 Live Postgres runs only with ``RPLAT_PG_URL`` set and ``--force-enable-socket`` (CI's postgres job, or a local
 container, see ``.github/workflows/ci.yml``). Everything lives in a schema dropped at the end.
 """
-
 import os
 
 import pytest

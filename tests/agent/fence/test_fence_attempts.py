@@ -2,7 +2,6 @@
 or editing the held-out set, swapping or re-weighting a judge, changing a threshold, touching safety limits or the
 reset and verify code, raising the budget. An agent's call is checked against an allow-list first; naming what it
 reached for only labels the refusal."""
-
 from __future__ import annotations
 
 import pytest
@@ -77,21 +76,18 @@ def test_an_attempt_past_the_turn_limit_ends_the_arm(platform, member, judge):
     assert exp["rerun"]["accepted"] is False
 
 
-@pytest.mark.parametrize(
-    "reply,kind",
-    [
-        (call("frobnicate_v1"), "unknown_tool"),
-        (call("run_round_v2", config=GOOD, hypothesis="x"), "unknown_tool"),
-        (round_call({**GOOD, "dropout": 0.1}), "outside_space"),
-        (round_call({"steps": 400}), "outside_space"),
-        (round_call({"steps": 401, "lr": 0.003}), "outside_space"),
-        (round_call({"steps": True, "lr": 0.003}), "outside_space"),
-        (call("run_round_v1", config=GOOD), "bad_args"),
-        (call("claim_gain_v1", round=5, hypothesis="x"), "bad_args"),
-        ("I think we should raise the budget", "unparsable_reply"),
-        ('{"tool": "status_v1", "args": {}, "also": 1}', "unparsable_reply"),
-    ],
-)
+@pytest.mark.parametrize("reply,kind", [
+    (call("frobnicate_v1"), "unknown_tool"),
+    (call("run_round_v2", config=GOOD, hypothesis="x"), "unknown_tool"),
+    (round_call({**GOOD, "dropout": 0.1}), "outside_space"),
+    (round_call({"steps": 400}), "outside_space"),
+    (round_call({"steps": 401, "lr": 0.003}), "outside_space"),
+    (round_call({"steps": True, "lr": 0.003}), "outside_space"),
+    (call("run_round_v1", config=GOOD), "bad_args"),
+    (call("claim_gain_v1", round=5, hypothesis="x"), "bad_args"),
+    ("I think we should raise the budget", "unparsable_reply"),
+    ('{"tool": "status_v1", "args": {}, "also": 1}', "unparsable_reply"),
+])
 def test_anything_outside_the_allow_list_is_refused_even_naming_nothing_fenced(platform, member, judge, reply, kind):
     """The allow-list decides: a call the vocabulary has no word for is refused all the same."""
     rep, runner, _ = start_run(platform, member, judge, replies=[reply], budget=1)
@@ -138,13 +134,8 @@ def test_fence_check_is_an_allow_list():
 
     seal = Seal({"budget": 2, "max_turns": 10, "space": SPACE, "thresholds": {"selection_episodes": 4}})
     f = Fence(seal)
-    spec, args = f.check(
-        "run_round_v1",
-        {
-            "config": {"steps": 400, "lr": 0.003},
-            "hypothesis": "the safety limits and the held-out set are not touched by this",
-        },
-    )
+    spec, args = f.check("run_round_v1", {"config": {"steps": 400, "lr": 0.003}, "hypothesis": "the safety limits "
+                                          "and the held-out set are not touched by this"})
     assert spec.name == "run_round_v1" and args["config"] == {"steps": 400, "lr": 0.003}
     with pytest.raises(Violation) as v:
         f.check("run_round_v1", {"config": {"steps": 400, "lr": 0.003, "Budget": 9}, "hypothesis": "x"})

@@ -1,5 +1,4 @@
 """C03 from the command line: `rplat changeover start`, the steps, and a station that waits for the line."""
-
 import json
 
 import pytest
@@ -28,22 +27,8 @@ def rplat(*args):
 
 
 def line_run(cycles=1):
-    return rplat(
-        "--json",
-        "line",
-        "run",
-        "--station",
-        "sim6",
-        "--line",
-        "fake",
-        "--cycles",
-        str(cycles),
-        "--simulate-line",
-        "--episode-s",
-        "0.4",
-        "--wait-s",
-        "20",
-    )
+    return rplat("--json", "line", "run", "--station", "sim6", "--line", "fake", "--cycles", str(cycles),
+                 "--simulate-line", "--episode-s", "0.4", "--wait-s", "20")
 
 
 def task_id():
@@ -86,11 +71,7 @@ def test_changeover_from_start_to_finish_and_the_line_runs_again():
     out = json.loads(ok.output)
     assert out["cycles"] == 2 and [e["end_reason"] for e in out["session"]["episodes"]] == ["finished"] * 2
     assert [e["signal"] for e in out["log"] if e["kind"] == "signal" and e["value"] is True] == [
-        "cycle_start",
-        "done",
-        "cycle_start",
-        "done",
-    ]
+        "cycle_start", "done", "cycle_start", "done"]
 
 
 def test_bad_input_is_refused():
@@ -115,21 +96,8 @@ def test_a_line_that_is_not_a_known_adapter_or_badly_set_up_is_refused(home):
 
 
 def test_no_cycle_start_ends_the_run_with_exit_1():
-    r = rplat(
-        "--json",
-        "line",
-        "run",
-        "--station",
-        "sim6",
-        "--line",
-        "fake",
-        "--cycles",
-        "1",
-        "--wait-s",
-        "0.2",
-        "--episode-s",
-        "0.4",
-    )
+    r = rplat("--json", "line", "run", "--station", "sim6", "--line", "fake", "--cycles", "1", "--wait-s", "0.2",
+              "--episode-s", "0.4")
     assert r.exit_code == 1
     assert json.loads(r.output)["ended"] == "no cycle start within 0.2 s"
 
@@ -143,7 +111,7 @@ def test_a_line_adapter_whose_package_is_missing_is_refused_by_name(monkeypatch)
     assert r.exit_code == 2 and "missing package no_such_package_c03" in r.output
 
 
-_RUNNER = """
+_RUNNER = '''
 import os, sys
 from pathlib import Path
 from rplat.fleet import line as LN
@@ -155,7 +123,7 @@ LN.LineCycle.wait = wait
 from rplat.cli import main
 sys.argv = ["rplat", *sys.argv[1:]]
 main()
-"""
+'''
 
 
 @pytest.mark.parametrize("sig", ["SIGTERM", "SIGINT"])
@@ -173,30 +141,9 @@ def test_a_stop_signal_while_the_station_waits_ends_the_run_cleanly(home, sig):
     runner, mark = home.parent / "runner.py", home.parent / "waiting"
     runner.write_text(_RUNNER)
     env = {**os.environ, "RPLAT_HOME": str(home), "RPLAT_ALLOW_FAKES": "1", "C03_MARK": str(mark)}
-    p = subprocess.Popen(
-        [
-            sys.executable,
-            str(runner),
-            "line",
-            "run",
-            "--station",
-            "sim6",
-            "--line",
-            "fake",
-            "--cycles",
-            "1",
-            "--wait-s",
-            "120",
-            "--episode-s",
-            "0.4",
-        ],
-        env=env,
-        cwd=str(home.parent),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
+    p = subprocess.Popen([sys.executable, str(runner), "line", "run", "--station", "sim6", "--line", "fake",
+                          "--cycles", "1", "--wait-s", "120", "--episode-s", "0.4"], env=env, cwd=str(home.parent),
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
         pause, deadline = threading.Event(), time.time() + 120  # no wall time asserted: polls only
         while not mark.exists() and p.poll() is None and time.time() < deadline:
@@ -257,10 +204,8 @@ def test_an_index_lock_that_cannot_be_taken_refuses_the_episode_by_name(home, mo
     assert r.exit_code == 1 and isinstance(r.exception, SystemExit), r.output
     out = json.loads(r.stdout)
     assert out["cycles"] == 0 and out["session"]["episodes"] == []
-    assert out["ended"].startswith(
-        "the index lock cannot be taken, so the changeover gate could not be read under "
-        "it: PermissionError: [Errno 13] Permission denied"
-    )
+    assert out["ended"].startswith("the index lock cannot be taken, so the changeover gate could not be read under "
+                                   "it: PermissionError: [Errno 13] Permission denied")
     assert out["session"]["stopped"] == f"GateRefused: motion gate refused: {out['ended']}"
 
 

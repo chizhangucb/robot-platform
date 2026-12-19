@@ -1,5 +1,4 @@
 """Lesson: every paid resource is tracked until the provider says it stopped, and a leftover raises an alert."""
-
 import time
 
 from b14_kit import MEM, WS, cloud, home, policy, run
@@ -65,56 +64,18 @@ def test_a_machine_left_by_a_dead_runner_is_found_stopped_and_settled(tmp_path):
     p, fc = home(tmp_path), cloud(tmp_path)
     led = Ledger(p.meta, WS, policy())
     run_id = new_id("job")
-    est = led.admit(
-        jobs.attempt_estimate(
-            fc,
-            JobSpec("x", ("sleep", "30"), 1.0, 5.0),
-            target="gpu",
-            run_id=run_id,
-            attempt=1,
-            currency="USD",
-            expected=None,
-        ),
-        requested_by=MEM,
-    )
+    est = led.admit(jobs.attempt_estimate(fc, JobSpec("x", ("sleep", "30"), 1.0, 5.0), target="gpu", run_id=run_id,
+                                          attempt=1, currency="USD", expected=None), requested_by=MEM)
     jid = fc.submit(JobSpec("x", ("sleep", "30"), float(est.amount), 5.0))
-    jobs.append(
-        p.meta,
-        WS,
-        run_id,
-        "run",
-        target="gpu",
-        adapter="fake_cloud",
-        name="x",
-        command=["sleep", "30"],
-        command_digest="d",
-        gpu=None,
-        max_seconds=5.0,
-        max_attempts=1,
-        mirror=True,
-        paid=True,
-        member_id=MEM,
-        env_keys=[],
-    )
+    jobs.append(p.meta, WS, run_id, "run", target="gpu", adapter="fake_cloud", name="x", command=["sleep", "30"],
+                command_digest="d", gpu=None, max_seconds=5.0, max_attempts=1, mirror=True, paid=True, member_id=MEM,
+                env_keys=[])
     from b14_kit import dead_runner
 
     jobs.append(p.meta, WS, run_id, "claim", attempt=1, runner=dead_runner())
-    jobs.append(
-        p.meta,
-        WS,
-        run_id,
-        "attempt",
-        attempt=1,
-        job_id=jid,
-        estimate_id=est.id,
-        max_cost_usd=str(est.amount),
-        max_seconds=5.0,
-        started_at=time.time(),
-        resumed_from={},
-    )
-    rep = jobs.sweep(
-        p, "gpu", adapter=fc, workspace_id=WS, terminate=True, teardown_s=1
-    )  # a 5 s cap: room to stop, pull and tear down inside it
+    jobs.append(p.meta, WS, run_id, "attempt", attempt=1, job_id=jid, estimate_id=est.id, max_cost_usd=str(est.amount),
+                max_seconds=5.0, started_at=time.time(), resumed_from={})
+    rep = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, terminate=True, teardown_s=1)  # a 5 s cap: room to stop, pull and tear down inside it
     assert [x["resource"]["job_id"] for x in rep.leftovers] == [jid] and rep.terminated and not rep.problems
     assert not [x for x in fc.resources() if x.billing]
     assert len(rep.actuals) == 1

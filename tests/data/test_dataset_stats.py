@@ -1,5 +1,4 @@
 """Norm stats are a versioned artifact, recomputed from the pinned training episodes and verified at use."""
-
 import hashlib
 
 import numpy as np
@@ -17,9 +16,8 @@ def world(tmp_path):
     w = World(tmp_path)
     for _ in range(5):  # five sessions: the split is by session
         w.add([EpSpec(phases={3: "pause", 4: "rewind"}) for _ in range(2)])
-    w.done = w.revise(
-        [{"step": "curate"}, {"step": "split", "params": {"eval_fraction": 0.2, "seed": 1}}, {"step": "stats"}]
-    )
+    w.done = w.revise([{"step": "curate"}, {"step": "split", "params": {"eval_fraction": 0.2, "seed": 1}},
+                       {"step": "stats"}])
     return w
 
 
@@ -56,14 +54,8 @@ def test_stats_made_for_an_older_revision_are_refused_for_a_newer_one(world):
 
 def test_stats_over_other_episodes_than_the_revision_trains_on_are_refused(world):
     rev, ns = world.done.revision, world.done.stats
-    wrong = NormStats(
-        workspace_id=ns.workspace_id,
-        dataset_revision_id=rev.id,
-        episode_ids=ns.episode_ids[:-1],
-        names=ns.names,
-        artifact_key=ns.artifact_key,
-        digest=ns.digest,
-    )
+    wrong = NormStats(workspace_id=ns.workspace_id, dataset_revision_id=rev.id, episode_ids=ns.episode_ids[:-1],
+                      names=ns.names, artifact_key=ns.artifact_key, digest=ns.digest)
     world.platform.meta.put(wrong)
     with pytest.raises(StaleStats, match="pin other episodes"):
         verify_stats(world.ds, wrong, rev)
@@ -158,14 +150,8 @@ def test_recomputing_from_the_pinned_episodes_catches_numbers_that_do_not_come_f
     forged = canonical(art).encode()
     key = f"norm_stats/{rev.workspace_id}/{new_id('ns')}.json"
     world.platform.blob.put(key, forged)
-    fake = NormStats(
-        workspace_id=ns.workspace_id,
-        dataset_revision_id=rev.id,
-        episode_ids=ns.episode_ids,
-        names=ns.names,
-        artifact_key=key,
-        digest=hashlib.sha256(forged).hexdigest(),
-    )
+    fake = NormStats(workspace_id=ns.workspace_id, dataset_revision_id=rev.id, episode_ids=ns.episode_ids,
+                     names=ns.names, artifact_key=key, digest=hashlib.sha256(forged).hexdigest())
     world.platform.meta.put(fake)
     verify_stats(world.ds, fake, rev)  # the cheap check cannot tell
     with pytest.raises(StaleStats, match="recomputing"):
@@ -174,13 +160,8 @@ def test_recomputing_from_the_pinned_episodes_catches_numbers_that_do_not_come_f
 
 def test_stats_are_refused_once_a_pinned_episode_is_held_out_later(world):
     rev, ns = world.done.revision, world.done.stats
-    lock_held_out(
-        world.ds,
-        workspace_id=rev.workspace_id,
-        task_id=world.task,
-        member_id=world.member,
-        episode_ids=[rev.episodes_in("train")[0]],
-    )
+    lock_held_out(world.ds, workspace_id=rev.workspace_id, task_id=world.task, member_id=world.member,
+                  episode_ids=[rev.episodes_in("train")[0]])
     with pytest.raises(StaleStats, match="refused"):
         verify_stats(world.ds, ns, rev)
 

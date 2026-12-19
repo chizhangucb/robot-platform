@@ -1,6 +1,5 @@
 """System 0 API version 2 (ADR 0014): ``command(..., deadline_ns=)`` refuses a row at or past its deadline, checked
 as the last step before the motor write. In memory only."""
-
 import numpy as np
 import pytest
 

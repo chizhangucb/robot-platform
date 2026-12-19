@@ -6,7 +6,6 @@ licence. One check (``rplat.data.rights``) serves export, the training view, sta
 2. A licence copied into the meta store (a revision mirrors the episode) needs a decision record naming it. With no
    index and no such record, the export is refused by name.
 """
-
 import pytest
 from dataset_helpers import World
 from export_helpers import admin_of, pattern_specs, revision, side_door_grant, side_door_license
@@ -129,19 +128,9 @@ def test_a_forged_decision_record_at_another_id_is_not_a_decision(tmp_path):
     side_door_license(world.index, ids[0], "apache-2.0", member_id=admin_of(meta, world.ws))
     world.ds.refresh()
     world.revise([{"step": "curate"}])
-    meta.put(
-        Event(
-            workspace_id=world.ws,
-            type="license_decided",
-            episode_id=ids[0],  # a random id, right content
-            data={
-                "episode_id": ids[0],
-                "license": "apache-2.0",
-                "member_id": admin_of(meta, world.ws),
-                "time_ns": 2**62,
-            },
-        )
-    )
+    meta.put(Event(workspace_id=world.ws, type="license_decided", episode_id=ids[0],  # a random id, right content
+                   data={"episode_id": ids[0], "license": "apache-2.0", "member_id": admin_of(meta, world.ws),
+                         "time_ns": 2**62}))
     ds = Datasets.from_platform(world.platform)
     ds.paths = dict(world.ds.paths)
     assert not export_decision(ds, ids[0], "lerobot")["allowed"]

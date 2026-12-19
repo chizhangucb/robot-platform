@@ -6,7 +6,6 @@ latch built it), which lost the event in a whole file on main too.
 
 Each test failed on 646200b; the last one (round 2) on 1c7c65f.
 """
-
 import sys
 import threading
 from dataclasses import replace
@@ -182,22 +181,10 @@ def test_a_hold_from_before_a_clear_never_leaves_a_whole_file_without_its_stop_e
         old = r.loop
         r.writer.close()
         r.path = r.path.with_name(f"{new_id('ses')}.mcap")
-        r.writer = SessionWriter(
-            r.path,
-            replace(r.writer.meta, session_id=new_id("ses")),
-            clock_ns=lambda: r.clock.mono_ns() + r.clock.offset_ns,
-        )
-        r.loop = ControlLoop(
-            robot=r.robot,
-            system0=r.s0,
-            policy=old.policy,
-            writer=r.writer,
-            profile=r.profile,
-            settings=old.settings,
-            clock=r.clock,
-            checkpoint=old.checkpoint,
-            threaded=False,
-        )
+        r.writer = SessionWriter(r.path, replace(r.writer.meta, session_id=new_id("ses")),
+                                 clock_ns=lambda: r.clock.mono_ns() + r.clock.offset_ns)
+        r.loop = ControlLoop(robot=r.robot, system0=r.s0, policy=old.policy, writer=r.writer, profile=r.profile,
+                             settings=old.settings, clock=r.clock, checkpoint=old.checkpoint, threaded=False)
         r.s0._user_event = r.loop.on_system0_event
         r.loop.setup()
         r.s0.start()

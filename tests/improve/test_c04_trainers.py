@@ -1,5 +1,4 @@
 """C04 upper rungs, the trainers alone: what each frame weighs or is fit to, exact base folds, labeled datasets."""
-
 from __future__ import annotations
 
 import json
@@ -54,15 +53,12 @@ def test_bc_trains_on_a_labeled_dataset_and_ignores_the_labels(tmp_path):
     assert Path(slots.create("trainer", "bc").train({"steps": 3}, d, str(tmp_path / "o")).artifact_path).exists()
 
 
-@pytest.mark.parametrize(
-    "edit, why",
-    [
-        ({"source": np.full(60, 9, dtype=np.int64)}, "outside its word list"),
-        ({"phase": np.full(60, -1, dtype=np.int64)}, "outside its word list"),
-        ({"outcome": np.r_[np.zeros(59, dtype=np.int64), [1]]}, "more than one outcome"),
-        ({"source": np.zeros(60)}, "whole number"),
-    ],
-)
+@pytest.mark.parametrize("edit, why", [
+    ({"source": np.full(60, 9, dtype=np.int64)}, "outside its word list"),
+    ({"phase": np.full(60, -1, dtype=np.int64)}, "outside its word list"),
+    ({"outcome": np.r_[np.zeros(59, dtype=np.int64), [1]]}, "more than one outcome"),
+    ({"source": np.zeros(60)}, "whole number"),
+])
 def test_a_bad_label_array_is_refused_by_name(tmp_path, edit, why):
     with pytest.raises(ValueError, match=why):
         labeled(tmp_path, **edit)
@@ -110,21 +106,18 @@ def test_same_seed_and_data_give_the_same_bytes(tmp_path, name):
     assert h["meta"]["trainer"] == name and h["meta"]["base_artifact_sha256"] is None
 
 
-@pytest.mark.parametrize(
-    "name, recipe, why",
-    [
-        ("dagger_weighted", {"correction_weight": 0.5}, "correction_weight"),
-        ("dagger_weighted", {"policy_weight": float("nan")}, "policy_weight"),
-        ("dagger_weighted", {"pre_takeover_steps": -1}, "pre_takeover_steps"),
-        ("recap_lite", {"beta": 0}, "beta"),
-        ("recap_lite", {"gamma": 1.5}, "gamma"),
-        ("recap_lite", {"value_hidden": []}, "value_hidden"),
-        ("residual_rl", {"max_weight": True}, "max_weight"),
-        ("distill", {"teacher_weight": 2}, "teacher_weight"),
-        ("distill", {"gamma": 0.9}, "unknown recipe key"),
-        ("recap_lite", {"stpes": 1}, "unknown recipe key"),
-    ],
-)
+@pytest.mark.parametrize("name, recipe, why", [
+    ("dagger_weighted", {"correction_weight": 0.5}, "correction_weight"),
+    ("dagger_weighted", {"policy_weight": float("nan")}, "policy_weight"),
+    ("dagger_weighted", {"pre_takeover_steps": -1}, "pre_takeover_steps"),
+    ("recap_lite", {"beta": 0}, "beta"),
+    ("recap_lite", {"gamma": 1.5}, "gamma"),
+    ("recap_lite", {"value_hidden": []}, "value_hidden"),
+    ("residual_rl", {"max_weight": True}, "max_weight"),
+    ("distill", {"teacher_weight": 2}, "teacher_weight"),
+    ("distill", {"gamma": 0.9}, "unknown recipe key"),
+    ("recap_lite", {"stpes": 1}, "unknown recipe key"),
+])
 def test_a_bad_recipe_is_refused_by_name(tmp_path, name, recipe, why):
     t = slots.create("trainer", name)
     with pytest.raises(ValueError, match=why):
@@ -134,12 +127,8 @@ def test_a_bad_recipe_is_refused_by_name(tmp_path, name, recipe, why):
 
 @pytest.mark.parametrize("name", UPPER)
 def test_the_job_entry_point_reports_by_exit_status(tmp_path, name, capsys):
-    mod = {
-        "dagger_weighted": dagger_weighted,
-        "recap_lite": recap_lite,
-        "residual_rl": residual_rl,
-        "distill": distill,
-    }[name]
+    mod = {"dagger_weighted": dagger_weighted, "recap_lite": recap_lite, "residual_rl": residual_rl,
+           "distill": distill}[name]
     d = slots.create("trainer", name).example_dataset(tmp_path)
     rf = tmp_path / "r.json"
     rf.write_text(json.dumps(small(name)))
@@ -204,11 +193,8 @@ def test_a_failed_episode_weighs_less_than_a_success(tmp_path):
 
 def _base(tmp_path: Path, d: str, hidden=(8, 8), name="bc", **over) -> str:
     t = slots.create("trainer", name)
-    return t.train(
-        {"steps": 40, "batch_size": 16, "hidden": list(hidden), "seed": 9, **over},
-        d,
-        str(tmp_path / f"base-{name}-{len(hidden)}"),
-    ).artifact_path
+    return t.train({"steps": 40, "batch_size": 16, "hidden": list(hidden), "seed": 9, **over}, d,
+                   str(tmp_path / f"base-{name}-{len(hidden)}")).artifact_path
 
 
 def _rows(path: str, state: np.ndarray) -> np.ndarray:
@@ -221,20 +207,16 @@ def test_fold_norm_is_exact():
     rng = np.random.default_rng(0)
     n, H = 3, 4
     arrays = init_weights([n, 5, 5, H * n], 1)
-    header = {
-        "horizon": H,
-        "norm": {"state_mean": [0.1, -0.2, 0.3], "state_std": [0.5, 2.0, 1.5], "action_std": [0.3, 0.7, 1.1]},
-    }
+    header = {"horizon": H, "norm": {"state_mean": [0.1, -0.2, 0.3], "state_std": [0.5, 2.0, 1.5],
+                                     "action_std": [0.3, 0.7, 1.1]}}
     new = {"state_mean": [0.0, 0.4, -0.1], "state_std": [1.2, 0.9, 0.4], "action_std": [0.2, 1.3, 0.6]}
     s = rng.normal(size=(7, n))
     hn = header["norm"]
-    old_abs = (
-        s[:, None, :] + forward(arrays, (s - hn["state_mean"]) / hn["state_std"]).reshape(7, H, n) * hn["action_std"]
-    )
+    old_abs = s[:, None, :] + forward(arrays, (s - hn["state_mean"]) / hn["state_std"]).reshape(7, H, n) * hn[
+        "action_std"]
     folded = _upper.fold_norm(header, arrays, new)
-    new_abs = (
-        s[:, None, :] + forward(folded, (s - new["state_mean"]) / new["state_std"]).reshape(7, H, n) * new["action_std"]
-    )
+    new_abs = s[:, None, :] + forward(folded, (s - new["state_mean"]) / new["state_std"]).reshape(7, H, n) * new[
+        "action_std"]
     assert np.allclose(old_abs, new_abs, atol=1e-12)
 
 
@@ -254,9 +236,8 @@ def test_residual_starts_from_the_base_and_names_it(tmp_path):
     d, info, arrays = labeled(tmp_path)
     base = _base(tmp_path, d)
     t = slots.create("trainer", "residual_rl")
-    res = t.train(
-        {**small("residual_rl"), "hidden": [4, 4], "lr": 1e-9, "steps": 1}, d, str(tmp_path / "r"), base_artifact=base
-    )
+    res = t.train({**small("residual_rl"), "hidden": [4, 4], "lr": 1e-9, "steps": 1}, d, str(tmp_path / "r"),
+                  base_artifact=base)
     h, _ = read_artifact(Path(res.artifact_path).read_bytes())
     assert h["meta"]["base_artifact_sha256"] == hashlib.sha256(Path(base).read_bytes()).hexdigest()
     assert h["layers"] == [12, 12]  # base 8 + head 4, side by side
@@ -283,12 +264,8 @@ def test_distill_fits_the_teacher_not_the_data(tmp_path):
     d, info, arrays = labeled(tmp_path)
     teacher = _base(tmp_path, d, hidden=(16, 16))
     t = slots.create("trainer", "distill")
-    res = t.train(
-        {"steps": 400, "batch_size": 32, "hidden": [8, 8], "lr": 0.01, "teacher_weight": 1.0},
-        d,
-        str(tmp_path / "s"),
-        base_artifact=teacher,
-    )
+    res = t.train({"steps": 400, "batch_size": 32, "hidden": [8, 8], "lr": 0.01, "teacher_weight": 1.0}, d,
+                  str(tmp_path / "s"), base_artifact=teacher)
     assert res.metrics["teacher_gap"] < res.metrics["data_loss"] or res.metrics["teacher_gap"] < 1e-3
     h, _ = read_artifact(Path(res.artifact_path).read_bytes())
     assert h["layers"] == [8, 8] and h["meta"]["base_artifact_sha256"]

@@ -3,7 +3,6 @@ old answer for at most ``cache_s`` from when that read began, and a hit never ex
 an arm or change who may do what is checked fresh and settled, so the window never reaches it.
 
 Codex round 7's four probes of this window are here as assertions of the bound."""
-
 import math
 
 import pytest
@@ -13,7 +12,7 @@ from rplat.adapters.login.fake import FakeLogin
 from rplat.adapters.login.supabase import SupabaseLogin
 from rplat.adapters.meta.fake import FakeMetaStore
 from rplat.adapters.meta.sqlite import SQLiteStore
-from rplat.api.auth import ACCESS_WRITES, ADMIN, ALWAYS_FRESH, ENGINEER, MAX_CACHE_S, OPERATOR, Access, NotFound
+from rplat.api.auth import (ACCESS_WRITES, ADMIN, ALWAYS_FRESH, ENGINEER, MAX_CACHE_S, OPERATOR, Access, NotFound)
 from rplat.schema import Station, Workspace
 from rplat.slots import AuthError, Identity
 
@@ -48,7 +47,6 @@ def _person(login, name):
 def _crash_removal(monkeypatch, writer, owner, ws, member_id):
     def crash(*_):
         raise Crash
-
     monkeypatch.setattr(writer, "_committed", crash)
     with pytest.raises(Crash):
         writer.remove_member(owner, ws, member_id)
@@ -111,14 +109,8 @@ def _supabase_world(meta, now):
     stub.clock = lambda: now[0]
 
     def make():
-        return SupabaseLogin(
-            url="http://supabase.stub",
-            anon_key=stub.anon_key,
-            service_key=stub.service_key,
-            transport=stub.transport(),
-            clock=lambda: now[0],
-        )
-
+        return SupabaseLogin(url="http://supabase.stub", anon_key=stub.anon_key, service_key=stub.service_key,
+                             transport=stub.transport(), clock=lambda: now[0])
     login, other_login = make(), make()
     challenge = login.start_email_link("owner@example.com")
     owner = login.complete_email_link(challenge, stub.outbox["owner@example.com"]).token
@@ -174,21 +166,15 @@ def warm(meta, login, now):
     writer = Access(meta, login)
     ws = writer.ensure_home(owner)
     station = meta.put(Station(workspace_id=ws, name="arm"))
-    mid = writer.add_member(owner, ws, email="carol@example.com", roles=[ADMIN, OPERATOR], station_ids=[station.id])[
-        "member_id"
-    ]
+    mid = writer.add_member(owner, ws, email="carol@example.com", roles=[ADMIN, OPERATOR],
+                            station_ids=[station.id])["member_id"]
     reader = Access(meta.reopen(), login, cache_s=TTL, clock=lambda: now[0])
     p = reader.authorize(carol, ws, "workspace:read")
     assert ALWAYS_FRESH <= p.permissions and station.id in p.start_stations
     writer.remove_member(owner, ws, mid)
     assert reader.authorize(carol, ws, "workspace:read").member_id == mid  # still in the window
-    return (
-        reader,
-        carol,
-        ws,
-        station.id,
-        writer.add_member(owner, ws, email="dan@example.com", roles=[ENGINEER])["member_id"],
-    )
+    return reader, carol, ws, station.id, writer.add_member(owner, ws, email="dan@example.com",
+                                                            roles=[ENGINEER])["member_id"]
 
 
 def test_always_fresh_permissions_never_use_the_cache(warm):

@@ -34,28 +34,10 @@ def test_a_hung_test_is_named_and_the_others_still_run(tmp_path):
         "import threading\n\n"
         "def test_before():\n    pass\n\n"
         "def test_hangs():\n    threading.Event().wait()\n\n"
-        "def test_after():\n    pass\n"
-    )
-    r = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-p",
-            "no:cacheprovider",
-            "-n",
-            "2",
-            "--timeout",
-            "2",
-            "--timeout-method",
-            "thread",
-            "test_hang.py",
-        ],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+        "def test_after():\n    pass\n")
+    r = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-n", "2", "--timeout", "2",
+                        "--timeout-method", "thread", "test_hang.py"], cwd=tmp_path, capture_output=True, text=True,
+                       timeout=120)
     out = r.stdout + r.stderr
     assert r.returncode == 1, out
     assert "crashed while running 'test_hang.py::test_hangs'" in out, out

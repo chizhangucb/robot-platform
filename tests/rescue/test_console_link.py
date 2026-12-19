@@ -3,7 +3,6 @@ the arm, hand it back) are written in the same compare-and-set as the claim, so 
 moved (interleaved by hand); the station's desk reads claim and asks in one read and acts only on asks under the claim
 that holds now, each once; a claim given back, moved or closed gives the arm back; the person resolves, never the
 station. A row part nobody can read is refused by name."""
-
 import itertools
 
 import pytest
@@ -51,15 +50,8 @@ def q():
 
 
 def opened(q, ep=EP):
-    return q.request(
-        STA,
-        station="sim6-b",
-        rung="operator_rescue",
-        cause="stuck: no joint moved",
-        monitor="stuck",
-        session_id=SES,
-        episode_id=ep,
-    )[0]
+    return q.request(STA, station="sim6-b", rung="operator_rescue", cause="stuck: no joint moved", monitor="stuck",
+                     session_id=SES, episode_id=ep)[0]
 
 
 def interleave(q, other, fn):
@@ -94,12 +86,7 @@ def test_only_the_claimant_asks_and_each_ask_carries_its_claim(q):
         q.ask(STA, "pat", "drive", request_id=e.request_id)
     a = q.ask(STA, "pat", "takeover", request_id=e.request_id)
     assert (a["what"], a["by"], a["request_id"], a["claimed_ns"], a["seq"]) == (
-        "takeover",
-        "pat",
-        e.request_id,
-        got.claimed_ns,
-        1,
-    )
+        "takeover", "pat", e.request_id, got.claimed_ns, 1)
     b = q.ask(STA, "pat", "handback", request_id=e.request_id)
     assert b["seq"] == 2 and [x["what"] for x in q.look(STA).asks] == ["takeover", "handback"]
 
@@ -138,11 +125,8 @@ def test_an_ask_racing_a_resolve_is_refused_by_name(q):
     q.claim(STA, "pat", request_id=e.request_id)
     other = RescueQueue(q.meta, WS, clock_ns=clock(2 * 10**18))
     with pytest.raises(QueueRefused, match=f"request {e.request_id} of station {STA} is closed"):
-        interleave(
-            q,
-            lambda: other.resolve(STA, "pat", "stuck", request_id=e.request_id),
-            lambda: q.ask(STA, "pat", "takeover", request_id=e.request_id),
-        )
+        interleave(q, lambda: other.resolve(STA, "pat", "stuck", request_id=e.request_id),
+                   lambda: q.ask(STA, "pat", "takeover", request_id=e.request_id))
 
 
 def test_an_ask_for_a_request_that_was_replaced_is_refused(q):
@@ -154,17 +138,10 @@ def test_an_ask_for_a_request_that_was_replaced_is_refused(q):
         q.ask(STA, "pat", "takeover", request_id=e.request_id)
 
 
-@pytest.mark.parametrize(
-    "part,bad",
-    [
-        ("asks", [{"seq": "1", "what": "takeover", "by": "pat", "request_id": "r"}]),
-        ("asks", ["takeover"]),
-        ("report", {"state": 3, "ns": 1}),
-        ("report", {"state": "sync"}),
-        ("history", [{"request_id": "r"}]),
-        ("ask_seq", -1),
-    ],
-)
+@pytest.mark.parametrize("part,bad", [("asks", [{"seq": "1", "what": "takeover", "by": "pat", "request_id": "r"}]),
+                                      ("asks", ["takeover"]), ("report", {"state": 3, "ns": 1}),
+                                      ("report", {"state": "sync"}), ("history", [{"request_id": "r"}]),
+                                      ("ask_seq", -1)])
 def test_a_row_part_nobody_can_read_is_refused_by_name(q, part, bad):
     e = opened(q)
     q.claim(STA, "pat", request_id=e.request_id)
@@ -178,10 +155,8 @@ def test_a_row_part_nobody_can_read_is_refused_by_name(q, part, bad):
         q.look(STA)
 
 
-@pytest.mark.parametrize(
-    "part,bad",
-    [("asks", [{"seq": "1", "what": "takeover", "by": "pat", "request_id": "r"}]), ("report", {"state": "sync"})],
-)
+@pytest.mark.parametrize("part,bad", [("asks", [{"seq": "1", "what": "takeover", "by": "pat", "request_id": "r"}]),
+                                      ("report", {"state": "sync"})])
 def test_an_ask_never_writes_over_a_row_part_nobody_can_read(q, part, bad):
     e = opened(q)
     q.claim(STA, "pat", request_id=e.request_id)
@@ -208,11 +183,8 @@ def test_what_an_ask_requires_is_checked_on_the_read_it_is_written_on(q):
             raise QueueRefused("its session has ended")
 
     with pytest.raises(QueueRefused, match="has ended"):
-        interleave(
-            q,
-            lambda: other.report(STA, {"state": "ended", "session_id": SES, "console": True}),
-            lambda: q.ask(STA, "pat", "takeover", request_id=e.request_id, require=listening),
-        )
+        interleave(q, lambda: other.report(STA, {"state": "ended", "session_id": SES, "console": True}),
+                   lambda: q.ask(STA, "pat", "takeover", request_id=e.request_id, require=listening))
     assert seen == ["autonomous", "ended"] and q.look(STA).asks == ()
 
 
@@ -237,15 +209,8 @@ class Rec:
 
 
 def desk(q, holds=None, poll_s=0.1):
-    d = _Desk(
-        queue=q,
-        ladder=Ladder(sim_availability(in_episode=False)),
-        station_id=STA,
-        station="sim6-b",
-        session_id=SES,
-        rescuer=ConsoleRescuer(poll_s=poll_s),
-        hold=(holds if holds is not None else []).append,
-    )
+    d = _Desk(queue=q, ladder=Ladder(sim_availability(in_episode=False)), station_id=STA, station="sim6-b",
+              session_id=SES, rescuer=ConsoleRescuer(poll_s=poll_s), hold=(holds if holds is not None else []).append)
     d.operator = _RescueOperator(d.rescuer, d)
     d._record = Rec()  # recorded as in a session file; the thread is not started, polls are called by hand
     return d
@@ -335,12 +300,9 @@ def test_a_claim_that_ends_or_moves_while_the_arm_is_taken_gives_it_back(q, how)
         q.claim(STA, "sam", request_id=e.request_id)
     d.poll()
     assert op.poll(CORRECTING, 4.0, 0.5) == "handback"
-    want = {
-        "release": ["rescue_released"],
-        "resolve": ["rescue_resolved"],
-        "moved": ["rescue_released", "rescue_claimed"],
-    }[how]
-    assert types(d)[-len(want) :] == want
+    want = {"release": ["rescue_released"], "resolve": ["rescue_resolved"],
+            "moved": ["rescue_released", "rescue_claimed"]}[how]
+    assert types(d)[-len(want):] == want
 
 
 def test_the_old_claimants_ask_is_never_acted_on_for_the_new_claim(q):
@@ -436,9 +398,8 @@ def test_a_request_another_run_opened_is_never_served_by_this_one(q):
     d = desk(q)
     e = asked(d)
     q.resolve(STA, "pat", "stuck", request_id=e.request_id, claim=True)
-    other = q.request(
-        STA, station="sim6-b", rung="operator_rescue", cause="stuck", monitor="stuck", session_id="ses_0000000000000002"
-    )[0]
+    other = q.request(STA, station="sim6-b", rung="operator_rescue", cause="stuck", monitor="stuck",
+                      session_id="ses_0000000000000002")[0]
     q.claim(STA, "sam", request_id=other.request_id)
     q.ask(STA, "sam", "takeover", request_id=other.request_id)
     d.poll()  # its own request is closed: noted, and the other run's is not adopted
@@ -449,9 +410,8 @@ def test_a_request_another_run_opened_is_never_served_by_this_one(q):
 
 
 def test_a_run_whose_alert_joins_another_runs_request_never_takes_the_arm_for_it(q):
-    other = q.request(
-        STA, station="sim6-b", rung="operator_rescue", cause="stuck", monitor="stuck", session_id="ses_0000000000000002"
-    )[0]
+    other = q.request(STA, station="sim6-b", rung="operator_rescue", cause="stuck", monitor="stuck",
+                      session_id="ses_0000000000000002")[0]
     d = desk(q)
     joined = asked(d)  # this run's alert finds the other run's request open and joins it
     assert joined.request_id == other.request_id
@@ -467,9 +427,8 @@ def test_a_refresh_that_finds_another_runs_request_never_takes_the_arm_for_it(q)
     d = desk(q)
     e = asked(d)
     q.resolve(STA, "pat", "stuck", request_id=e.request_id, claim=True)
-    other = q.request(
-        STA, station="sim6-b", rung="operator_rescue", cause="stuck", monitor="stuck", session_id="ses_0000000000000002"
-    )[0]
+    other = q.request(STA, station="sim6-b", rung="operator_rescue", cause="stuck", monitor="stuck",
+                      session_id="ses_0000000000000002")[0]
     assert d.still_open() and d.open.request_id == other.request_id
     q.claim(STA, "sam", request_id=other.request_id)
     q.ask(STA, "sam", "takeover", request_id=other.request_id)
@@ -531,18 +490,10 @@ def test_a_console_run_in_sim_time_is_refused_before_anything_runs(tmp_path):
 
     p = Platform.ephemeral(tmp_path / "home")
     with pytest.raises(ValueError, match="real time"):
-        run_rescue_session(
-            p,
-            SimWiring(station="sim6-b"),
-            workspace_id=WS,
-            queue=RescueQueue(p.meta, WS),
-            ladder=Ladder(sim_availability(in_episode=False)),
-            rescuer=ConsoleRescuer(),
-            settings=TakeoverSettings(leader_drive=True),
-            sim_time=True,
-            threaded=False,
-            allow_fakes=True,
-        )
+        run_rescue_session(p, SimWiring(station="sim6-b"), workspace_id=WS, queue=RescueQueue(p.meta, WS),
+                           ladder=Ladder(sim_availability(in_episode=False)), rescuer=ConsoleRescuer(),
+                           settings=TakeoverSettings(leader_drive=True), sim_time=True, threaded=False,
+                           allow_fakes=True)
     assert not (tmp_path / "home" / "sessions").exists() or not any((tmp_path / "home" / "sessions").iterdir())
 
 
@@ -598,15 +549,8 @@ class RecEp(Rec):
 
 
 def test_a_joined_request_closing_moves_neither_the_ladder_nor_another_sessions_episode_into_this_one(q):
-    other = q.request(
-        STA,
-        station="sim6-b",
-        rung="operator_rescue",
-        cause="stuck",
-        monitor="stuck",
-        session_id="ses_0000000000000002",
-        episode_id="ep_0000000000000009",
-    )[0]
+    other = q.request(STA, station="sim6-b", rung="operator_rescue", cause="stuck", monitor="stuck",
+                      session_id="ses_0000000000000002", episode_id="ep_0000000000000009")[0]
     d = desk(q)
     d._record = RecEp()
     d.ladder.climb(STA, "stuck: no joint moved", sim_availability(in_episode=True))
@@ -626,9 +570,8 @@ def test_the_ladder_never_climbs_down_while_another_request_is_open(q):
     d.ladder.climb(STA, "stuck: no joint moved", sim_availability(in_episode=True))
     e = asked(d)
     q.resolve(STA, "pat", "stuck", request_id=e.request_id, claim=True)
-    q.request(
-        STA, station="sim6-b", rung="operator_rescue", cause="stuck", monitor="stuck", session_id="ses_0000000000000002"
-    )
+    q.request(STA, station="sim6-b", rung="operator_rescue", cause="stuck", monitor="stuck",
+              session_id="ses_0000000000000002")
     d.poll()
     assert types(d)[-1] == "rescue_resolved" and d.ladder.level(STA) == 5
 
@@ -664,10 +607,8 @@ def label_with(monkeypatch, facts):
     monkeypatch.setattr(esc, "_file_facts", facts)
     idx = FakeIndex([Row(EP)])
     res = RescueResult(session=None)
-    assert (
-        _label_session(idx, "unused.mcap", SES, "task", FailureJudge(), res, returned={}, alerts=[], rescued={EP})
-        is None
-    )
+    assert _label_session(idx, "unused.mcap", SES, "task", FailureJudge(), res, returned={}, alerts=[],
+                          rescued={EP}) is None
     return idx, res
 
 

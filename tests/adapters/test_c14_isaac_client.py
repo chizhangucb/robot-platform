@@ -1,6 +1,5 @@
 """C14: the station's side of the Isaac link (robot ``sim6_isaac``). Every motion goes through System 0; a link that
 fails in any way is lost for good, System 0 holds naming why, and nothing is read from it after."""
-
 import numpy as np
 import pytest
 
@@ -96,15 +95,12 @@ def test_timeouts_must_be_positive_numbers(bad):
 # ---------------------------------------------------------------- what the server says it built
 
 
-@pytest.mark.parametrize(
-    "change,why",
-    [
-        ({"lo": [-1.0] * 6}, "joint shoulder_pan: the server's limits"),
-        ({"scene_digest": "e" * 64}, "the server built scene eeeeeeeeeeee"),
-        ({"asset_sha256": "a" * 64}, "the server built sim6_cell.xml aaaaaaaaaaaa"),
-        ({"joints": ["a", "b", "c", "d", "e", "f"]}, "the server's joints"),
-    ],
-)
+@pytest.mark.parametrize("change,why", [
+    ({"lo": [-1.0] * 6}, "joint shoulder_pan: the server's limits"),
+    ({"scene_digest": "e" * 64}, "the server built scene eeeeeeeeeeee"),
+    ({"asset_sha256": "a" * 64}, "the server built sim6_cell.xml aaaaaaaaaaaa"),
+    ({"joints": ["a", "b", "c", "d", "e", "f"]}, "the server's joints"),
+])
 def test_a_cell_that_is_not_this_stations_is_refused(monkeypatch, change, why):
     real = fake_isaac.MujocoCellBackend.build
 

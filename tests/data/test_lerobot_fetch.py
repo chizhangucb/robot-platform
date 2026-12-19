@@ -1,5 +1,4 @@
 """Fetching from the hub, against a stand-in server: data files only, a size cap, checked bytes, no token."""
-
 import hashlib
 import json
 
@@ -14,15 +13,8 @@ COMMIT = "f" * 40
 class Hub:
     """A fake hub: a listing and the bytes of each file. Records every request it gets."""
 
-    def __init__(
-        self,
-        files: dict[str, bytes],
-        listing_extra=(),
-        sizes: dict[str, int] | None = None,
-        lfs: dict[str, str] | None = None,
-        status: int = 200,
-        license: str = "mit",
-    ):
+    def __init__(self, files: dict[str, bytes], listing_extra=(), sizes: dict[str, int] | None = None,
+                 lfs: dict[str, str] | None = None, status: int = 200, license: str = "mit"):
         self.files, self.requests = files, []
         self.sizes, self.lfs, self.status, self.license = sizes or {}, lfs or {}, status, license
         self.extra = list(listing_extra)
@@ -33,17 +25,10 @@ class Hub:
         if path.startswith("/api/datasets/"):
             if self.status != 200:
                 return httpx.Response(self.status)
-            sib = [
-                {
-                    "rfilename": n,
-                    **({} if self.sizes.get(n, len(b)) is None else {"size": self.sizes.get(n, len(b))}),
-                    **({"lfs": {"sha256": self.lfs[n]}} if n in self.lfs else {}),
-                }
-                for n, b in self.files.items()
-            ]
-            return httpx.Response(
-                200, json={"sha": COMMIT, "cardData": {"license": self.license}, "siblings": sib + self.extra}
-            )
+            sib = [{"rfilename": n, **({} if self.sizes.get(n, len(b)) is None else {"size": self.sizes.get(n, len(b))}),
+                    **({"lfs": {"sha256": self.lfs[n]}} if n in self.lfs else {})} for n, b in self.files.items()]
+            return httpx.Response(200, json={"sha": COMMIT, "cardData": {"license": self.license},
+                                             "siblings": sib + self.extra})
         marker = f"/resolve/{COMMIT}/"
         if marker in path:
             name = path.split(marker, 1)[1]
@@ -61,14 +46,8 @@ def dataset_files(tmp_path):
 
 def test_a_fetch_gets_the_data_files_and_the_result_imports(tmp_path):
     files = dataset_files(tmp_path)
-    hub = Hub(
-        files,
-        listing_extra=[
-            {"rfilename": "videos/observation.images.up/chunk-000/file-000.mp4", "size": 9_000_000},
-            {"rfilename": "load.py", "size": 100},
-            {"rfilename": ".gitattributes", "size": 5},
-        ],
-    )
+    hub = Hub(files, listing_extra=[{"rfilename": "videos/observation.images.up/chunk-000/file-000.mp4", "size": 9_000_000},
+                                    {"rfilename": "load.py", "size": 100}, {"rfilename": ".gitattributes", "size": 5}])
     got = fetch_dataset("org/name", tmp_path / "dl", client=hub.client())
     assert got.commit == COMMIT and got.root.name == f"org__name@{COMMIT}"
     assert set(got.files) == set(files)
@@ -144,19 +123,8 @@ def test_a_matching_hash_is_accepted(tmp_path):
     assert fetch_dataset("org/name", tmp_path / "dl", client=hub.client()).files
 
 
-@pytest.mark.parametrize(
-    "bad",
-    [
-        "../escape.parquet",
-        "data/../../x.parquet",
-        "/etc/passwd",
-        "data/a b.parquet",
-        "data/x.py",
-        "meta/info.json.exe",
-        "src/evil.py",
-        "data/../meta/info.json",
-    ],
-)
+@pytest.mark.parametrize("bad", ["../escape.parquet", "data/../../x.parquet", "/etc/passwd", "data/a b.parquet",
+                                 "data/x.py", "meta/info.json.exe", "src/evil.py", "data/../meta/info.json"])
 def test_a_file_name_that_is_not_a_data_file_is_never_fetched(tmp_path, bad):
     files = dataset_files(tmp_path)
     hub = Hub(files, listing_extra=[{"rfilename": bad, "size": 10}])

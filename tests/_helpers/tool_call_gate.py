@@ -9,7 +9,6 @@ The limit scales with the runner: ``LIMIT_MS * max(1, py_ms / PY_REF_MS)``, wher
 from ``tests/timing_calibration.py`` (the one calibration the loop lateness gates report against). On a runner at or
 faster than the reference the limit stays 20 ms.
 """
-
 from __future__ import annotations
 
 import math
@@ -43,16 +42,8 @@ def scaled_limit(cal: dict) -> float:
     return LIMIT_MS * max(1.0, py / PY_REF_MS)
 
 
-def round_p95s(
-    server,
-    key: str,
-    *,
-    rounds: int = ROUNDS,
-    calls: int = CALLS,
-    warmup: int = WARMUP,
-    tool: str = "cell_status_v1",
-    between: Callable[[], None] | None = None,
-) -> list[float]:
+def round_p95s(server, key: str, *, rounds: int = ROUNDS, calls: int = CALLS, warmup: int = WARMUP,
+               tool: str = "cell_status_v1", between: Callable[[], None] | None = None) -> list[float]:
     """The p95 (ms) of each of ``rounds`` rounds of ``calls`` round trips."""
     from mcp import Client
 
@@ -85,7 +76,5 @@ def check(rounds_ms: list[float], limit_ms: float = LIMIT_MS) -> None:
     assert not any(x != x for x in rounds_ms), f"a round p95 is NaN, so the measurement is not trusted: {rounds_ms}"
     assert math.isfinite(limit_ms) and limit_ms > 0, f"the limit must be a positive number: {limit_ms}"
     med = statistics.median(rounds_ms)
-    assert med < limit_ms, (
-        f"tool call p95 over {limit_ms:.1f} ms in the median of {len(rounds_ms)} rounds of "
-        f"{CALLS} calls: median {med:.2f} ms, rounds {[round(x, 2) for x in rounds_ms]}"
-    )
+    assert med < limit_ms, (f"tool call p95 over {limit_ms:.1f} ms in the median of {len(rounds_ms)} rounds of "
+                            f"{CALLS} calls: median {med:.2f} ms, rounds {[round(x, 2) for x in rounds_ms]}")

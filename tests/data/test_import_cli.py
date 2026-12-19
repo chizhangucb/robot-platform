@@ -1,5 +1,4 @@
 """`rplat import lerobot`: what it prints, what it exits with, what it records."""
-
 import json
 import re
 
@@ -170,10 +169,9 @@ def test_help_lists_the_command_without_heavy_imports():
     import subprocess
     import sys
 
-    code = (
-        "import sys; from rplat.cli import build_app; import typer.testing as t; "
-        "r = t.CliRunner().invoke(build_app(), ['import', '--help']); "
-        "print(r.exit_code, 'lerobot' in r.output, 'pyarrow' in sys.modules, 'mujoco' in sys.modules)"
-    )
+    code = ("import sys; from rplat.cli import build_app; import typer.testing as t; "
+            "r = t.CliRunner().invoke(build_app(), ['import', '--help']); "
+            "print(r.exit_code, 'lerobot' in r.output, 'pyarrow' in sys.modules, 'mujoco' in sys.modules)")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout.split()
     assert out == ["0", "True", "False", "False"]
+

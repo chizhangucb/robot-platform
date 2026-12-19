@@ -1,6 +1,5 @@
 """The round 4 review's findings, each as a test: a view serves only its own train episodes inside their pinned
 windows, a refusal made at use binds every later read, and a recipe can name a crashed file."""
-
 import os
 
 import pytest

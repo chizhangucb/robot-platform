@@ -1,7 +1,6 @@
 """B07 review round 2 (PR 92): synced means the server holds the same bytes (J1), a check that does not finish
 confirms nothing (J2), and every file a record names is resolved at sync and at verify (J3). Each test fails on
 98b393e unless it says it is a guard."""
-
 import json
 import sqlite3
 from pathlib import Path

@@ -1,6 +1,5 @@
 """Lesson: OS indexes move with plug order, so a station bound by index reads the wrong camera or arm after a
 replug. Bind by unique id: a camera by its unique id, an SO-101 bus by its USB adapter's serial number."""
-
 import numpy as np
 import pytest
 

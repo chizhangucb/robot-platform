@@ -10,7 +10,6 @@
 - F3. A shared rights read is stale once any rights row is written after it (a new index generation), whatever the
   overlay copy looks like: the check decides again from a fresh read before it allows.
 """
-
 import json
 
 import pytest
@@ -37,13 +36,8 @@ FORMATS = ("lerobot", "gr00t", "rlds")
 
 
 def _ep(**rights) -> Episode:
-    return Episode(
-        workspace_id=new_id("ws"),
-        session_id=new_id("ses"),
-        station_id=new_id("sta"),
-        index=0,
-        rights=Rights(**({"license": "internal"} | rights)),
-    )
+    return Episode(workspace_id=new_id("ws"), session_id=new_id("ses"), station_id=new_id("sta"), index=0,
+                   rights=Rights(**({"license": "internal"} | rights)))
 
 
 def _refused(e: Episode) -> dict[str, bool]:
@@ -53,29 +47,20 @@ def _refused(e: Episode) -> dict[str, bool]:
 # ---------------------------------------------------------------- F1: a carried claim keeps each restriction whole
 
 
-@pytest.mark.parametrize(
-    "restrictions",
-    [("no_export:lerobot,rlds",), ("no_export:lerobot,rlds", "research only"), ("no_export:gr00t", "no_train"), ()],
-    ids=repr,
-)
+@pytest.mark.parametrize("restrictions", [("no_export:lerobot,rlds",), ("no_export:lerobot,rlds", "research only"),
+                                          ("no_export:gr00t", "no_train"), ()], ids=repr)
 def test_a_carried_claim_reads_back_exactly_the_restrictions_it_carries(restrictions):
     src = Rights(provenance="station_capture", license="internal", restrictions=restrictions)
     claim = rights_claim(src, origin="session:ses_x", revision="ab")
     assert all(isinstance(v, str) for v in claim.values())  # SourceEpisode.rights is Mapping[str, str] (frozen)
-    got = claimed_rights(
-        {
-            "provenance": "copied:ses_x",
-            "license": claim["license"],
-            "episodes": [{"episode_id": "ep_new", "task": "t", "rights": claim}],
-        }
-    )
+    got = claimed_rights({"provenance": "copied:ses_x", "license": claim["license"],
+                          "episodes": [{"episode_id": "ep_new", "task": "t", "rights": claim}]})
     assert got.restrictions == restrictions and got.license == "internal"
 
 
 def test_a_carried_list_of_formats_forbids_those_formats_and_no_other():
-    claim = rights_claim(
-        Rights(provenance="station_capture", license="internal", restrictions=("no_export:lerobot,rlds",))
-    )
+    claim = rights_claim(Rights(provenance="station_capture", license="internal",
+                                restrictions=("no_export:lerobot,rlds",)))
     got = claimed_rights({"provenance": "p", "episodes": [{"rights": claim}]})
     assert _refused(_ep(restrictions=got.restrictions)) == {"lerobot": True, "gr00t": False, "rlds": True}
 
@@ -83,9 +68,8 @@ def test_a_carried_list_of_formats_forbids_those_formats_and_no_other():
 def test_a_comma_claim_already_split_forbids_every_format():
     """A raw file an older ``rights_claim`` wrote holds the comma string; split, ``rlds`` names a format with no
     ``no_export``: unreadable, so it forbids every format (never read as allowing rlds)."""
-    got = claimed_rights(
-        {"provenance": "p", "episodes": [{"rights": {"license": "internal", "restrictions": "no_export:lerobot,rlds"}}]}
-    )
+    got = claimed_rights({"provenance": "p", "episodes": [{"rights": {"license": "internal",
+                                                                      "restrictions": "no_export:lerobot,rlds"}}]})
     assert got.restrictions == ("no_export:lerobot", "rlds")
     assert _refused(_ep(restrictions=got.restrictions)) == dict.fromkeys(FORMATS, True)
 
@@ -101,13 +85,10 @@ def test_a_restriction_naming_neither_leaves_exports_alone(res):
 
 
 def test_a_json_list_of_strings_in_a_claim_is_that_list_and_anything_else_is_a_comma_list():
-    assert claimed_rights({"license": "mit", "restrictions": json.dumps(["no_export:lerobot,rlds"])}).restrictions == (
-        "no_export:lerobot,rlds",
-    )
-    assert claimed_rights({"license": "mit", "restrictions": "[no_export, no_train]"}).restrictions == (
-        "[no_export",
-        "no_train]",
-    )
+    assert claimed_rights({"license": "mit", "restrictions": json.dumps(["no_export:lerobot,rlds"])}).restrictions \
+        == ("no_export:lerobot,rlds",)
+    assert claimed_rights({"license": "mit", "restrictions": "[no_export, no_train]"}).restrictions \
+        == ("[no_export", "no_train]")
     assert claimed_rights({"license": "mit", "restrictions": "[1, 2]"}).restrictions == ("[1", "2]")
 
 
@@ -116,19 +97,12 @@ def test_a_carried_list_imported_grants_only_the_formats_it_leaves(home, tmp_pat
     from rplat.data import source_ingest as ingest
 
     home.mkdir(parents=True, exist_ok=True)
-    claim = rights_claim(
-        Rights(provenance="station_capture", license="internal", restrictions=("no_export:lerobot,rlds",)),
-        origin="session:ses_x",
-    )
+    claim = rights_claim(Rights(provenance="station_capture", license="internal",
+                                restrictions=("no_export:lerobot,rlds",)), origin="session:ses_x")
     e = source_ep()
     e = type(e)(source=e.source, frames=e.frames, action_names=e.action_names, task=e.task, rights=claim)
-    ingest.import_sessions(
-        [e],
-        ingest.Target(LOCAL, new_id("sta"), new_id("snap"), "ab" * 32, home),
-        {"provenance": "rplat:recorded"},
-        Index(home / "index"),
-        nominal_hz=HZ,
-    )
+    ingest.import_sessions([e], ingest.Target(LOCAL, new_id("sta"), new_id("snap"), "ab" * 32, home),
+                           {"provenance": "rplat:recorded"}, Index(home / "index"), nominal_hz=HZ)
     (got,) = Index(home / "index").episodes()
     assert got.rights.restrictions == ("no_export:lerobot,rlds",)
     for fmt, code in (("rlds", 1), ("lerobot", 1), ("gr00t", 0)):
@@ -142,17 +116,8 @@ def test_a_carried_list_imported_grants_only_the_formats_it_leaves(home, tmp_pat
 
 
 #: Restrictions the live lane exported on 0361957 (and near them): each forbids every format now.
-FOREIGN_RESTRICTIONS = [
-    "no_exp0rt",
-    "no_exp0rt:*",
-    "no_éxport",
-    "no_éxport",
-    "no_ᴇxport",
-    "ꓠꓳ_ꓰꓫꓑꓳꓣꓔ",
-    "no_e×port",
-    "研究のみ",
-    "no_export:ｌｅｒｏｂｏｔ,rlds⁣x",
-]
+FOREIGN_RESTRICTIONS = ["no_exp0rt", "no_exp0rt:*", "no_éxport", "no_éxport", "no_ᴇxport",
+                        "ꓠꓳ_ꓰꓫꓑꓳꓣꓔ", "no_e×port", "研究のみ", "no_export:ｌｅｒｏｂｏｔ,rlds⁣x"]
 
 
 @pytest.mark.parametrize("res", FOREIGN_RESTRICTIONS, ids=repr)
@@ -161,21 +126,8 @@ def test_a_restriction_outside_plain_ascii_or_with_a_digit_look_alike_forbids_ev
 
 
 #: Licences the live lane exported on 0361957 (and near them): each names no licence now.
-FOREIGN_LICENCES = [
-    "N0NE",
-    "ɴᴏɴᴇ",
-    "ꓠꓳꓠꓰ",
-    "noné",
-    "noné",
-    "nu11",
-    "0ther",
-    "n/4",
-    "7bd",
-    "N٠NE",
-    "社内ライセンス",
-    "Лицензия",
-    "MITᴀ",
-]
+FOREIGN_LICENCES = ["N0NE", "ɴᴏɴᴇ", "ꓠꓳꓠꓰ", "noné", "noné", "nu11", "0ther", "n/4", "7bd", "N٠NE",
+                    "社内ライセンス", "Лицензия", "MITᴀ"]
 
 
 @pytest.mark.parametrize("lic", FOREIGN_LICENCES, ids=repr)
@@ -185,9 +137,8 @@ def test_a_licence_with_a_letter_outside_ascii_or_a_digit_look_alike_is_unclear(
         assert R.export_rights_problem(_ep(license=lic), fmt) == f"rights are unknown (license is {lic!r})"
 
 
-@pytest.mark.parametrize(
-    "lic", ["Café Licence", "José-1.0", "MIT", "Apache-2.0", "CC0-1.0", "GPL-3.0", "BSD-3-Clause"], ids=repr
-)
+@pytest.mark.parametrize("lic", ["Café Licence", "José-1.0", "MIT", "Apache-2.0", "CC0-1.0", "GPL-3.0", "BSD-3-Clause"],
+                         ids=repr)
 def test_an_accent_or_a_real_version_number_leaves_a_licence_clear(lic):
     assert clean_license(lic) == lic
     assert R.export_rights_problem(_ep(license=lic), "lerobot") is None
@@ -212,20 +163,8 @@ def test_a_provenance_owner_or_consent_naming_nothing_with_a_look_alike_refuses(
 def test_a_mark_spelled_with_a_digit_or_an_accent_is_a_mark_and_a_decision_clears_it(mark):
     e = _ep(license="MIT", restrictions=(mark,))
     assert R.marks_problem(e) is not None
-    decided = _decided(
-        e,
-        [
-            {
-                "workspace_id": e.workspace_id,
-                "session_id": e.session_id,
-                "episode_id": e.id,
-                "key": "license",
-                "value": "internal",
-                "member_id": "mem_admin",
-                "time_ns": 5,
-            }
-        ],
-    )
+    decided = _decided(e, [{"workspace_id": e.workspace_id, "session_id": e.session_id, "episode_id": e.id,
+                            "key": "license", "value": "internal", "member_id": "mem_admin", "time_ns": 5}])
     assert decided.rights.restrictions == ()
 
 
@@ -236,20 +175,8 @@ def test_a_restriction_rplat_cannot_read_may_be_a_mark_and_refuses_use_until_a_d
     assert why is not None and "cannot read" in why
     assert R.marks_problem(e, decided=True) is None
     # a decision keeps it on the copy: it may be an export restriction too, and still forbids every format
-    decided = _decided(
-        e,
-        [
-            {
-                "workspace_id": e.workspace_id,
-                "session_id": e.session_id,
-                "episode_id": e.id,
-                "key": "license",
-                "value": "internal",
-                "member_id": "mem_admin",
-                "time_ns": 5,
-            }
-        ],
-    )
+    decided = _decided(e, [{"workspace_id": e.workspace_id, "session_id": e.session_id, "episode_id": e.id,
+                            "key": "license", "value": "internal", "member_id": "mem_admin", "time_ns": 5}])
     assert decided.rights.restrictions == (res,)
     assert all(R._forbids_export(res, f) for f in FORMATS)
 

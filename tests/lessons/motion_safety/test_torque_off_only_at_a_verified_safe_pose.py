@@ -1,5 +1,4 @@
 """Lesson: torque-off only at a verified safe pose."""
-
 import time
 
 import numpy as np

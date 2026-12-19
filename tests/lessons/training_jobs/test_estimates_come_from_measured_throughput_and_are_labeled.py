@@ -1,6 +1,5 @@
 """Lesson: an estimate says how it was made. The ledger admits the price of the whole cap; once runs of the same
 command finished, the expected cost comes from their measured time and is labelled measured."""
-
 from b14_kit import cloud, home, ledger_rows, run
 
 

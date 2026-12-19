@@ -4,7 +4,6 @@ Each test starts the server on a throwaway home, sends SIGINT or SIGTERM, and re
 the answer to a run that was going, the session file (sealed whole, its ``stop_latch`` before its ``episode_end``)
 and the serve and call events. HTTP binds 127.0.0.1 on a free port in 20300 to 20399.
 """
-
 from __future__ import annotations
 
 import json
@@ -20,12 +19,8 @@ from pathlib import Path
 
 import pytest
 
-RUN = {
-    "jsonrpc": "2.0",
-    "id": 2,
-    "method": "tools/call",
-    "params": {"name": "run_skill_v1", "arguments": {"skill": "sweep"}},
-}
+RUN = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "run_skill_v1",
+                                                                     "arguments": {"skill": "sweep"}}}
 EXIT = {"SIGINT": 130, "SIGTERM": 143}
 
 
@@ -36,25 +31,16 @@ def _rplat() -> list[str]:
 
 @pytest.fixture
 def env(tmp_path):
-    e = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "RPLAT_LOCAL_VLM_URL", "RPLAT_AGENT_KEY")
-    }
+    e = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY",
+                                                          "RPLAT_LOCAL_VLM_URL", "RPLAT_AGENT_KEY")}
     e.update(RPLAT_HOME=str(tmp_path / "home"), RPLAT_ALLOW_FAKES="1", RPLAT_NO_GL="1")
     return e
 
 
 @pytest.fixture
 def key(env):
-    out = subprocess.run(
-        [*_rplat(), "agent", "key", "add", "--station", "sim6", "--level", "R2", "--json"],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=120,
-    )
+    out = subprocess.run([*_rplat(), "agent", "key", "add", "--station", "sim6", "--level", "R2", "--json"], env=env,
+                         capture_output=True, text=True, check=True, timeout=120)
     return json.loads(out.stdout)["key"]
 
 
@@ -70,31 +56,15 @@ def _free_port() -> int:
 
 
 def _serve(env, transport: str, *extra: str) -> subprocess.Popen:
-    return subprocess.Popen(
-        [*_rplat(), "agent", "serve", "--station", "sim6", "--transport", transport, "--episode-s", "8", *extra],
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+    return subprocess.Popen([*_rplat(), "agent", "serve", "--station", "sim6", "--transport", transport,
+                             "--episode-s", "8", *extra], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, start_new_session=True)
 
 
 def _stdio(env, key) -> subprocess.Popen:
     p = _serve({**env, "RPLAT_AGENT_KEY": key}, "stdio")
-    _send(
-        p,
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "test", "version": "0"},
-            },
-        },
-    )
+    _send(p, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}})
     assert json.loads(p.stdout.readline())["id"] == 1
     _send(p, {"jsonrpc": "2.0", "method": "notifications/initialized"})
     return p
@@ -128,11 +98,9 @@ def _stop(p, signame: str, wait_s: float = 30.0) -> int:
 
 
 def _events(env, type_: str) -> list[dict]:
-    code = (
-        "import json,sys; from rplat.config import Config; from rplat.platform import Platform; "
-        "from rplat.schema import Event; m = Platform(Config.load()).meta; "
-        f"print(json.dumps([e.model_dump(mode='json')['data'] for e in m.find(Event, type={type_!r})]))"
-    )
+    code = ("import json,sys; from rplat.config import Config; from rplat.platform import Platform; "
+            "from rplat.schema import Event; m = Platform(Config.load()).meta; "
+            f"print(json.dumps([e.model_dump(mode='json')['data'] for e in m.find(Event, type={type_!r})]))")
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True, timeout=120)
     return json.loads(out.stdout)
 
@@ -142,9 +110,8 @@ def _session_ok(env, session_id: str) -> None:
     from rplat.station.loop import recording_problem
 
     path = Path(env["RPLAT_HOME"]) / "sessions" / f"{session_id}.mcap"
-    evs = sorted(
-        (e for e in SessionReader(path).events() if e["topic"] == "/session/events"), key=lambda e: e["sequence"]
-    )
+    evs = sorted((e for e in SessionReader(path).events() if e["topic"] == "/session/events"),
+                 key=lambda e: e["sequence"])
     types = [e["type"] for e in evs]
     assert "stop_latch" in types and types.index("stop_latch") < types.index("episode_end"), types
     assert recording_problem(path) is None
@@ -198,9 +165,8 @@ def test_an_http_run_is_stopped_answered_and_sealed_then_the_server_exits(env, k
     def client() -> None:
         async def go():
             hc = httpx.AsyncClient(headers={"Authorization": f"Bearer {key}"}, timeout=60)
-            async with Client(
-                streamable_http_client(f"http://127.0.0.1:{port}/mcp", http_client=hc), read_timeout_seconds=60
-            ) as c:
+            async with Client(streamable_http_client(f"http://127.0.0.1:{port}/mcp", http_client=hc),
+                              read_timeout_seconds=60) as c:
                 r = await c.call_tool("run_skill_v1", {"skill": "sweep"})
                 got["r"] = r.structured_content
 
@@ -223,9 +189,8 @@ def test_an_http_run_is_stopped_answered_and_sealed_then_the_server_exits(env, k
 
 def test_a_call_with_args_that_are_not_an_object_is_logged_over_stdio(env, key):
     p = _stdio(env, key)
-    _send(
-        p, {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "run_task_v1", "arguments": [1, 2]}}
-    )
+    _send(p, {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "run_task_v1",
+                                                                             "arguments": [1, 2]}})
     reply = json.loads(p.stdout.readline())
     assert reply["id"] == 5 and ("error" in reply or reply["result"].get("isError"))
     _stop(p, "SIGTERM", wait_s=10)
@@ -237,19 +202,8 @@ def test_a_call_with_args_that_are_not_an_object_is_logged_over_stdio(env, key):
 def test_serve_takes_json_and_says_its_status_as_json_on_stderr(env, key):
     """``--json``: the serving and stopped lines are JSON on stderr; stdout stays the protocol (nothing else on it)."""
     p = _serve({**env, "RPLAT_AGENT_KEY": key}, "stdio", "--json")
-    _send(
-        p,
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "test", "version": "0"},
-            },
-        },
-    )
+    _send(p, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}})
     assert json.loads(p.stdout.readline())["id"] == 1
     assert _stop(p, "SIGTERM", wait_s=10) == 143
     assert p.stdout.read() == b""

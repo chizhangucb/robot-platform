@@ -1,5 +1,4 @@
 """Revisions are write-once, hashed, checked before use, and walk back to raw sessions."""
-
 import pytest
 from dataset_helpers import EpSpec, World
 
@@ -53,9 +52,8 @@ def test_an_edited_revision_fails_its_digest_even_when_no_store_saw_it(world):
 
 
 def test_the_digest_covers_splits_and_mix(world):
-    rev = world.revise(
-        [{"step": "mix", "params": {"weights": {"sim": 1.0}}}, {"step": "split", "params": {"eval_fraction": 0.3}}]
-    ).revision
+    rev = world.revise([{"step": "mix", "params": {"weights": {"sim": 1.0}}},
+                        {"step": "split", "params": {"eval_fraction": 0.3}}]).revision
     assert rev.mix == {"sim": 1.0} and rev.splits
     for change in ({"mix": {"sim": 2.0}}, {"splits": []}):
         with pytest.raises(RevisionRefused):
@@ -99,13 +97,8 @@ def test_a_trim_of_a_held_out_episode_is_refused_too(world):
 def test_a_later_held_out_lock_refuses_a_revision_made_before_it(world):
     rev = world.revise([{"step": "curate"}]).revision
     check_revision(world.ds, rev)
-    lock_held_out(
-        world.ds,
-        workspace_id=rev.workspace_id,
-        task_id=world.task,
-        member_id=world.member,
-        episode_ids=[rev.episode_ids[0]],
-    )
+    lock_held_out(world.ds, workspace_id=rev.workspace_id, task_id=world.task, member_id=world.member,
+                  episode_ids=[rev.episode_ids[0]])
     with pytest.raises(RevisionRefused, match="held-out"):
         check_revision(world.ds, rev)
 
@@ -113,12 +106,10 @@ def test_a_later_held_out_lock_refuses_a_revision_made_before_it(world):
 def test_a_held_out_set_only_grows(world):
     ws = world.ds.episode(world.eps[0]).workspace_id
     a = lock_held_out(world.ds, workspace_id=ws, task_id=world.task, member_id=world.member, episode_ids=world.eps[:1])
-    again = lock_held_out(
-        world.ds, workspace_id=ws, task_id=world.task, member_id=world.member, episode_ids=world.eps[1:2]
-    )  # same session: nothing new
-    b = lock_held_out(
-        world.ds, workspace_id=ws, task_id=world.task, member_id=world.member, episode_ids=[world.sessions[1][0]]
-    )
+    again = lock_held_out(world.ds, workspace_id=ws, task_id=world.task, member_id=world.member,
+                          episode_ids=world.eps[1:2])  # same session: nothing new
+    b = lock_held_out(world.ds, workspace_id=ws, task_id=world.task, member_id=world.member,
+                      episode_ids=[world.sessions[1][0]])
     assert set(a.episode_ids) == set(world.sessions[0])  # the whole session is held out
     assert again.id == a.id and set(a.episode_ids) < set(b.episode_ids) and b.id != a.id
 
@@ -208,8 +199,7 @@ def test_a_held_out_fraction_picks_by_session_and_the_same_seed_picks_the_same(t
     sessions = {i: w.ds.episode(i).session_id for i in ids}
     assert set(a.episode_ids) == {i for i in ids if _unit(7, sessions[i]) < 0.25}  # by session, by the seeded hash
     assert 2 <= len(a.episode_ids) <= 12
-    same = lock_held_out(
-        w.ds, workspace_id=ws, task_id=w.task, member_id=w.member, fraction=0.25, seed=7, candidates=ids
-    )
+    same = lock_held_out(w.ds, workspace_id=ws, task_id=w.task, member_id=w.member, fraction=0.25, seed=7,
+                         candidates=ids)
     assert same.id == a.id  # nothing new to lock
     assert lock_held_out(World(tmp_path / "other").ds, workspace_id=ws, task_id=w.task, member_id=w.member) is None

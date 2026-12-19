@@ -6,7 +6,6 @@ so the latch was set only after a quarter of the watchdog time (p50 64 to 75 ms 
 thousands of writes went out. Now the latch is set first and the final gate refuses every write after it; at most
 the one write already past its gate completes (ADR 0007).
 """
-
 import threading
 import time
 
@@ -50,9 +49,8 @@ class TimedArm(FakeArm):
 def one_stop(keep_commanding: bool) -> dict:
     arm = TimedArm()
     arm.connect()
-    s0 = System0(
-        arm, SafetyLimits.from_equipment(arm.equipment(), watchdog_s=WATCHDOG_S, max_step=10.0), clock_ns=Clock()
-    )
+    s0 = System0(arm, SafetyLimits.from_equipment(arm.equipment(), watchdog_s=WATCHDOG_S, max_step=10.0),
+                 clock_ns=Clock())
     latched_at: list[int] = []
     trip = s0.latch._trip
 
@@ -87,13 +85,8 @@ def one_stop(keep_commanding: bool) -> dict:
     assert not c.is_alive()
     s0.stop()
     tl = latched_at[0]
-    return {
-        "latch_ms": (tl - t0) / 1e6,
-        "hold_ms": (t1 - t0) / 1e6,
-        "after_latch": sum(1 for t in arm.starts if t > tl),
-        "armed": s0.armed,
-        "holds": len(s0.holds),
-    }
+    return {"latch_ms": (tl - t0) / 1e6, "hold_ms": (t1 - t0) / 1e6,
+            "after_latch": sum(1 for t in arm.starts if t > tl), "armed": s0.armed, "holds": len(s0.holds)}
 
 
 def p99(xs: list[float]) -> float:

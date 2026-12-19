@@ -1,5 +1,4 @@
 """A trained checkpoint starts only when its artifact, norm stats, execution settings and latency all check out."""
-
 import time
 
 import pytest
@@ -24,16 +23,8 @@ def opened(t):
 
 
 def result(t, *, host=None, p99=0.2, calls=1000, sha=None):
-    return lat.LatencyResult(
-        host=host or lat.host_id(),
-        artifact_sha256=sha or t.outcome.artifact_sha256,
-        calls=calls,
-        p50_ms=p99 / 2,
-        p99_ms=p99,
-        max_ms=p99 * 2,
-        load1=1.0,
-        measured_at=time.time(),
-    )
+    return lat.LatencyResult(host=host or lat.host_id(), artifact_sha256=sha or t.outcome.artifact_sha256, calls=calls,
+                             p50_ms=p99 / 2, p99_ms=p99, max_ms=p99 * 2, load1=1.0, measured_at=time.time())
 
 
 def measured(t, **kw):
@@ -44,17 +35,8 @@ def equipment(rate=RATE, joints=None, spaces=("joint_position",), role="follower
     from rplat.adapters.robot.sim6 import SO101_JOINTS
 
     names = joints or SO101_JOINTS
-    return EquipmentProfile(
-        arms=(
-            ArmProfile(
-                role=role,
-                joints=tuple(JointSpec(n, -2.0, 2.0) for n in names),
-                command_spaces=spaces,
-                rate_hz=rate,
-                serial="sim",
-            ),
-        )
-    )
+    return EquipmentProfile(arms=(ArmProfile(role=role, joints=tuple(JointSpec(n, -2.0, 2.0) for n in names),
+                                             command_spaces=spaces, rate_hz=rate, serial="sim"),))
 
 
 # ---------------------------------------------------------------- loading
@@ -66,17 +48,11 @@ def test_a_good_checkpoint_opens(trained):
     assert op.stats.id == op.checkpoint.execution.norm_stats_id
 
 
-@pytest.mark.parametrize(
-    "tamper, why",
-    [
-        (
-            lambda t, ck: t.platform.blob.put(ck.artifact_key, t.platform.blob.get(ck.artifact_key)[:-1] + b"\0"),
-            "sha256",
-        ),
-        (lambda t, ck: t.platform.blob.delete(ck.artifact_key), "missing"),
-        (lambda t, ck: t.platform.meta.update(Checkpoint, ck.id, artifact_key=None), "artifact_key"),
-    ],
-)
+@pytest.mark.parametrize("tamper, why", [
+    (lambda t, ck: t.platform.blob.put(ck.artifact_key, t.platform.blob.get(ck.artifact_key)[:-1] + b"\0"), "sha256"),
+    (lambda t, ck: t.platform.blob.delete(ck.artifact_key), "missing"),
+    (lambda t, ck: t.platform.meta.update(Checkpoint, ck.id, artifact_key=None), "artifact_key"),
+])
 def test_a_changed_or_missing_artifact_is_refused(trained, tamper, why):
     tamper(trained, ck_of(trained))
     with pytest.raises(CheckpointRefused, match=why):
@@ -123,26 +99,21 @@ def test_a_norm_stats_record_that_is_gone_is_refused(trained, tmp_path):
 # ---------------------------------------------------------------- execution settings
 
 
-@pytest.mark.parametrize(
-    "kw, why",
-    [
-        ({"rate_hz": 50.0}, "control rate"),
-        ({"steps_per_call": 3}, "chunk execution"),
-        ({"equipment": equipment(joints=("a", "b", "c", "d", "e", "f"))}, "joints"),
-        ({"equipment": equipment(spaces=("joint_velocity",))}, "action space"),
-        ({"equipment": equipment(role="follower_left")}, "arm"),
-    ],
-)
+@pytest.mark.parametrize("kw, why", [
+    ({"rate_hz": 50.0}, "control rate"),
+    ({"steps_per_call": 3}, "chunk execution"),
+    ({"equipment": equipment(joints=("a", "b", "c", "d", "e", "f"))}, "joints"),
+    ({"equipment": equipment(spaces=("joint_velocity",))}, "action space"),
+    ({"equipment": equipment(role="follower_left")}, "arm"),
+])
 def test_changed_execution_settings_are_refused_with_the_reason(trained, kw, why):
     op = opened(trained)
     measured(trained)
     ck = ck_of(trained)
     args = {"equipment": equipment(), "rate_hz": RATE, "steps_per_call": ck.execution.steps_per_call} | kw
     assert any(why in p for p in start_problems(ck, op.policy, **args))
-    assert (
-        start_problems(ck, op.policy, equipment=equipment(), rate_hz=RATE, steps_per_call=ck.execution.steps_per_call)
-        == []
-    )
+    assert start_problems(ck, op.policy, equipment=equipment(), rate_hz=RATE,
+                          steps_per_call=ck.execution.steps_per_call) == []
 
 
 def test_the_loop_refuses_changed_execution_settings(trained, tmp_path):
@@ -186,11 +157,8 @@ def test_a_result_from_another_host_or_an_older_artifact_does_not_count(trained,
     with pytest.raises(LoadRefused, match="other hosts"):
         loop_rig(tmp_path, op.policy, ck_of(trained))
     older = "0" * 64
-    trained.platform.meta.update(
-        Checkpoint,
-        trained.outcome.checkpoint.id,
-        metrics={**ck_of(trained).metrics, **result(trained, sha=older).metrics()},
-    )
+    trained.platform.meta.update(Checkpoint, trained.outcome.checkpoint.id,
+                                 metrics={**ck_of(trained).metrics, **result(trained, sha=older).metrics()})
     with pytest.raises(LoadRefused, match="another artifact"):
         loop_rig(tmp_path, op.policy, ck_of(trained))
 
@@ -218,17 +186,9 @@ def test_two_hosts_recording_at_once_both_keep_their_result(trained, monkeypatch
     def put_expecting(rec, version):
         if raced["n"] == 0:  # host B's write lands between host A's read and A's write
             raced["n"] = 1
-            real(
-                meta.get(Checkpoint, rec.id).model_copy(
-                    update={
-                        "metrics": {
-                            **meta.get(Checkpoint, rec.id).metrics,
-                            **result(trained, host="hbbbbbbbbbbbbbbbb").metrics(),
-                        }
-                    }
-                ),
-                version,
-            )
+            real(meta.get(Checkpoint, rec.id).model_copy(update={"metrics": {
+                **meta.get(Checkpoint, rec.id).metrics, **result(trained, host="hbbbbbbbbbbbbbbbb").metrics()}}),
+                version)
         return real(rec, version)
 
     monkeypatch.setattr(meta, "put_expecting", put_expecting)
@@ -307,18 +267,8 @@ def test_a_trained_checkpoint_runs_on_sim6_by_id(trained):
     from rplat.station.loop import run_sim_session
 
     measured(trained)
-    r = run_sim_session(
-        trained.platform,
-        SimWiring(control_hz=RATE),
-        episodes=1,
-        workspace_id=WS,
-        allow_fakes=True,
-        sim_time=True,
-        threaded=False,
-        seed=7,
-        episode_s=1.0,
-        checkpoint_id=trained.outcome.checkpoint.id,
-    )
+    r = run_sim_session(trained.platform, SimWiring(control_hz=RATE), episodes=1, workspace_id=WS, allow_fakes=True,
+                        sim_time=True, threaded=False, seed=7, episode_s=1.0, checkpoint_id=trained.outcome.checkpoint.id)
     assert r.stopped is None and r.checkpoint_id == trained.outcome.checkpoint.id
     loads = [e["data"] for e in SessionReader(r.path).events() if e["type"] == "policy_load"]
     assert loads[0]["norm_stats_id"] == ck_of(trained).execution.norm_stats_id
@@ -330,16 +280,8 @@ def test_run_sim_session_refuses_a_checkpoint_without_latency_before_anything_mo
 
     before = len(list((trained.platform.home / "sessions").iterdir()))
     with pytest.raises(LoadRefused, match="latency"):
-        run_sim_session(
-            trained.platform,
-            SimWiring(control_hz=RATE),
-            episodes=1,
-            workspace_id=WS,
-            allow_fakes=True,
-            sim_time=True,
-            threaded=False,
-            checkpoint_id=trained.outcome.checkpoint.id,
-        )
+        run_sim_session(trained.platform, SimWiring(control_hz=RATE), episodes=1, workspace_id=WS, allow_fakes=True,
+                        sim_time=True, threaded=False, checkpoint_id=trained.outcome.checkpoint.id)
     assert len(list((trained.platform.home / "sessions").iterdir())) == before
 
 
@@ -349,22 +291,10 @@ def test_open_for_station_names_every_reason(trained):
     station = snap.ensure_station(trained.platform.meta, "sim6", WS)
     s = snap.current_snapshot(trained.platform.meta, station)
     with pytest.raises(CheckpointRefused) as e:
-        open_for_station(
-            trained.platform.meta,
-            trained.platform.blob,
-            trained.outcome.checkpoint.id,
-            equipment=equipment(joints=("a", "b", "c", "d", "e", "f")),
-            snapshot=s,
-            workspace_id=WS,
-        )
+        open_for_station(trained.platform.meta, trained.platform.blob, trained.outcome.checkpoint.id,
+                         equipment=equipment(joints=("a", "b", "c", "d", "e", "f")), snapshot=s, workspace_id=WS)
     msg = str(e.value)
     assert "joints" in msg and "latency" in msg
     with pytest.raises(CheckpointRefused, match="another workspace"):
-        open_for_station(
-            trained.platform.meta,
-            trained.platform.blob,
-            trained.outcome.checkpoint.id,
-            equipment=equipment(),
-            snapshot=s,
-            workspace_id="ws_0000000000000001",
-        )
+        open_for_station(trained.platform.meta, trained.platform.blob, trained.outcome.checkpoint.id,
+                         equipment=equipment(), snapshot=s, workspace_id="ws_0000000000000001")

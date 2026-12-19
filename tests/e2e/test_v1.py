@@ -19,7 +19,6 @@ file once, serially, in a child pytest:
 
     RPLAT_B15_LIVE=1 uv run pytest tests/e2e/test_v1.py -k budget -s
 """
-
 from __future__ import annotations
 
 import dataclasses
@@ -76,19 +75,8 @@ def demo_sim7(root: Path):
     """``rplat demo --station sim7 --policy http`` in a fresh home: its JSON and the home. One test runs it, so CI's
     parallel workers never run it twice."""
     home = root / "sim7"
-    r = cli(
-        "demo",
-        "--home",
-        str(home),
-        "--station",
-        "sim7",
-        "--policy",
-        "http",
-        *DEMO,
-        "--json",
-        home=root / "config-home",
-        fakes=False,
-    )
+    r = cli("demo", "--home", str(home), "--station", "sim7", "--policy", "http", *DEMO, "--json",
+            home=root / "config-home", fakes=False)
     assert r.exit_code == 0, r.output
     assert not (root / "config-home").exists()  # the demo must not need or touch the configured home
     return json.loads(r.stdout), home
@@ -147,9 +135,8 @@ def check_the_acceptance(data, home):
     from rplat.eval.regression import check_recorded
     from rplat.schema import Checkpoint, Comparison, DatasetRevision, Event
 
-    r = cli(
-        "accept", "--station", "sim7", "--policy", "http", "--cases", CASES, "--min-success", BAR, "--json", home=home
-    )
+    r = cli("accept", "--station", "sim7", "--policy", "http", "--cases", CASES, "--min-success", BAR, "--json",
+            home=home)
     assert r.exit_code == 0, r.output
     rep = json.loads(r.stdout)
     assert rep["verdict"] == "accepted" and rep["reasons"] == [], rep["reasons"]
@@ -160,25 +147,16 @@ def check_the_acceptance(data, home):
     p = _platform(home)
     ws = rep["workspace_id"]
     names = {n["name"] for n in rep["numbers"]}
-    assert {
-        "compare.ci_low",
-        "train.loss",
-        "revision.episodes",
-        "regression.success_rate",
-        "regression.ci_low",
-    } <= names, names
+    assert {"compare.ci_low", "train.loss", "revision.episodes", "regression.success_rate",
+            "regression.ci_low"} <= names, names
     for n in rep["numbers"]:  # every number opens its lineage, walked here again, and is its record's own
         src = n["source_id"]
         assert NEEDS[src.split("_", 1)[0]] <= _chain(p.meta, ws, src), n
         field = n["name"].split(".", 1)[1]
         if src.startswith("cmp_"):
             c = p.meta.get(Comparison, src)
-            want = {
-                "pairs": c.n_candidate,
-                "difference": c.p_candidate - c.p_baseline,
-                "ci_low": c.ci_diff[0],
-                "ci_high": c.ci_diff[1],
-            }.get(field, getattr(c, field, None))
+            want = {"pairs": c.n_candidate, "difference": c.p_candidate - c.p_baseline, "ci_low": c.ci_diff[0],
+                    "ci_high": c.ci_diff[1]}.get(field, getattr(c, field, None))
         elif src.startswith("ev_"):
             ev = p.meta.get(Event, src)
             want = {"cases": ev.data["planned"], "success_rate": ev.data["rate"]}.get(field, ev.data.get(field))
@@ -219,32 +197,17 @@ def test_a_seeded_stuck_episode_is_rescued_and_its_takeover_frames_train(tmp_pat
     ws = snap.LOCAL_WORKSPACE_ID
     p = _platform(tmp_path / "home")
     q = RescueQueue(p.meta, ws)
-    r = run_rescue_session(
-        p,
-        SimWiring(station="sim6", control_hz=50.0),
-        workspace_id=ws,
-        queue=q,
-        ladder=Ladder(sim_availability(in_episode=False)),
-        rescuer=ScriptedRescuer(claim_after_s=0.5, correct_s=1.0),
-        settings=TakeoverSettings(leader_drive=True),
-        stuck_after_s=2.0,
-        episodes=2,
-        episode_s=9.0,
-        leader_waypoints=[(*SCRIPTED_WAYPOINTS[0][:5], 0.02)],
-        sim_time=True,
-        threaded=False,
-        allow_fakes=True,
-    )
+    r = run_rescue_session(p, SimWiring(station="sim6", control_hz=50.0), workspace_id=ws, queue=q,
+                           ladder=Ladder(sim_availability(in_episode=False)),
+                           rescuer=ScriptedRescuer(claim_after_s=0.5, correct_s=1.0),
+                           settings=TakeoverSettings(leader_drive=True), stuck_after_s=2.0, episodes=2, episode_s=9.0,
+                           leader_waypoints=[(*SCRIPTED_WAYPOINTS[0][:5], 0.02)], sim_time=True, threaded=False,
+                           allow_fakes=True)
     # caught by the stuck monitor, queued, claimed, rescued by takeover, resolved; nothing left waiting
     assert r.session.stopped is None and r.problems == [] and r.waiting is None, (r.session.stopped, r.problems)
     assert [a["monitor"] for a in r.alerts] == ["stuck"]
-    assert [e["type"] for e in r.desk] == [
-        "monitor_alert",
-        "escalation",
-        "rescue_queued",
-        "rescue_claimed",
-        "rescue_resolved",
-    ]
+    assert [e["type"] for e in r.desk] == ["monitor_alert", "escalation", "rescue_queued", "rescue_claimed",
+                                           "rescue_resolved"]
     (rescued,) = r.rescued
     assert q.open() == [] and q.history()[0]["monitor"] == "stuck"
     assert "rescued" in Index(p.home / "index").episode(rescued).labels
@@ -255,9 +218,8 @@ def test_a_seeded_stuck_episode_is_rescued_and_its_takeover_frames_train(tmp_pat
     revised = rnd.revise_step(p, name="rescued", sessions=[r.session.session_id], workspace_id=ws)
     with Index(p.home / "index").locked():
         member = ensure_local_owner(p.meta)
-    ck, _bench, _job = rnd.train_step(
-        p, recipe=rnd.default_recipe(), revision_id=revised.revision.id, member_id=member, workspace_id=ws
-    )
+    ck, _bench, _job = rnd.train_step(p, recipe=rnd.default_recipe(), revision_id=revised.revision.id,
+                                      member_id=member, workspace_id=ws)
     ck = p.meta.get(Checkpoint, ck.id)
     rev = p.meta.get(DatasetRevision, ck.dataset_revision_id)
     mine = [e for e in rev.episode_ids if (p.meta.get(Episode, e).derived_from or e) == rescued]
@@ -289,11 +251,8 @@ def test_an_l2_twin_is_calibrated_against_hidden_parameters_and_reports_its_resi
     def twin(*args):
         return cli("twin", *args, home=home, fakes=False)
 
-    for args in (
-        ("build", "sim6"),
-        ("standin", "sim6", "--out", str(stand)),
-        ("measure", "sim6", str(stand / "measurement.json")),
-    ):
+    for args in (("build", "sim6"), ("standin", "sim6", "--out", str(stand)),
+                 ("measure", "sim6", str(stand / "measurement.json"))):
         assert twin(*args).exit_code == 0, args
     assert twin("decide", "sim6", "contact_outcome").exit_code == 1  # L1 may not decide contact outcomes
     cal = cli("--json", "twin", "calibrate", "sim6", home=home, fakes=False)  # its default fit
@@ -355,18 +314,9 @@ def test_a_station_keeps_running_through_a_network_cut_and_then_syncs(tmp_path):
         elif len(seen) == 2:
             during.append(syncer.drain(0))  # a pass while it is down: everything stays buffered
 
-    r = run_sim_session(
-        station,
-        dataclasses.replace(wiring, control_hz=50.0),
-        episodes=3,
-        workspace_id=snap.LOCAL_WORKSPACE_ID,
-        allow_fakes=True,
-        episode_s=0.5,
-        sim_time=True,
-        threaded=False,
-        policy_name="scripted",
-        on_episode=between,
-    )
+    r = run_sim_session(station, dataclasses.replace(wiring, control_hz=50.0), episodes=3,
+                        workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, episode_s=0.5, sim_time=True,
+                        threaded=False, policy_name="scripted", on_episode=between)
     assert r.stopped is None and len(r.episodes) == 3 and r.file_state == "sealed and indexed"
     assert during[0].exit_code == 3 and "server unreachable" in during[0].stopped, during[0].to_dict()
     net.up = True  # the network is back
@@ -383,37 +333,16 @@ def test_a_station_keeps_running_through_a_network_cut_and_then_syncs(tmp_path):
 # ---------------------------------------------------------------- the stage test's wall time
 
 
-@pytest.mark.skipif(
-    os.environ.get("RPLAT_B15_LIVE") != "1",
-    reason="set RPLAT_B15_LIVE=1 to run the whole stage test once, serially, against its 15 minute budget",
-)
+@pytest.mark.skipif(os.environ.get("RPLAT_B15_LIVE") != "1", reason="set RPLAT_B15_LIVE=1 to run the whole stage test "
+                    "once, serially, against its 15 minute budget")
 def test_the_whole_stage_test_runs_within_its_budget(tmp_path):
     env = {k: v for k, v in os.environ.items() if k != "RPLAT_B15_LIVE"}
     started, load = time.time(), os.getloadavg()
-    r = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            __file__,
-            "-q",
-            "-p",
-            "no:randomly",
-            "-p",
-            "no:cacheprovider",
-            "-k",
-            "not within_its_budget",
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=BUDGET_S * 2,
-    )
+    r = subprocess.run([sys.executable, "-m", "pytest", __file__, "-q", "-p", "no:randomly", "-p", "no:cacheprovider",
+                        "-k", "not within_its_budget"], env=env, capture_output=True, text=True,
+                       timeout=BUDGET_S * 2)
     wall, after = time.time() - started, os.getloadavg()
-    print(
-        f"\ntest_v1 wall time {wall:.1f} s, load average {load[0]:.2f} before, {after[0]:.2f} after\n"
-        + r.stdout[-2000:],
-        file=sys.stderr,
-    )
+    print(f"\ntest_v1 wall time {wall:.1f} s, load average {load[0]:.2f} before, {after[0]:.2f} after\n"
+          + r.stdout[-2000:], file=sys.stderr)
     assert r.returncode == 0, r.stdout[-4000:] + r.stderr[-2000:]
     assert wall < BUDGET_S, wall

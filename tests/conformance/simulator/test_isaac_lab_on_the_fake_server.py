@@ -4,7 +4,6 @@ The slot's own conformance (``tests/conformance/test_simulator.py``) runs on eve
 ``fake_isaac`` runs it there and ``isaac_lab`` skips there naming its hardware. This file adds what is particular to
 an arm whose physics lives on a server: tick for tick it is MuJoCo's sim6 (the fake server's backend), and it reports
 what served it."""
-
 import numpy as np
 import pytest
 from harness import Target
@@ -77,11 +76,11 @@ def test_tick_for_tick_the_same_as_the_mujoco_arm(hz):
             assert np.array_equal(a.joints, b.joints)
             # the ball as the physics has it after the step (the MuJoCo arm's own observe reads the body pose of the
             # step's forward pass, one integration earlier): exactly the local cell's
-            assert np.array_equal(local.data.qpos[local._ball_adr : local._ball_adr + 3], b.extra["ball"])
+            assert np.array_equal(local.data.qpos[local._ball_adr:local._ball_adr + 3], b.extra["ball"])
             assert a.extra["in_tray"] == b.extra["in_tray"]
         la, ra = local.truth(), remote.truth()
         assert {k: la[k] for k in la if k != "ball_pos"} == {k: ra[k] for k in la if k != "ball_pos"}
-        assert ra["ball_pos"] == [float(x) for x in local.data.qpos[local._ball_adr : local._ball_adr + 3]]
+        assert ra["ball_pos"] == [float(x) for x in local.data.qpos[local._ball_adr:local._ball_adr + 3]]
         assert srv.tick == len(targets) and srv.backend.steps == len(targets)
         remote.disconnect()
 
@@ -122,10 +121,8 @@ def test_discovering_the_isaac_adapters_stays_light():
     import subprocess
     import sys
 
-    probe = (
-        "import sys; from rplat import slots; slots.discover(); "
-        "import rplat.adapters.simulator.isaac_lab, rplat.adapters.simulator.fake_isaac; "
-        "print(sorted(m for m in sys.modules if m == 'rplat.safety' or m.startswith('rplat.safety.')))"
-    )
+    probe = ("import sys; from rplat import slots; slots.discover(); "
+             "import rplat.adapters.simulator.isaac_lab, rplat.adapters.simulator.fake_isaac; "
+             "print(sorted(m for m in sys.modules if m == 'rplat.safety' or m.startswith('rplat.safety.')))")
     out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "[]", out.stdout

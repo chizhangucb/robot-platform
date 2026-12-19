@@ -1,5 +1,4 @@
 """Devices are bound by unique id; a fake robot is refused unless fakes are allowed."""
-
 import pytest
 from _helpers.station_world import SWAP
 
@@ -52,9 +51,7 @@ def test_a_missing_camera_is_named(world):
 
 def test_a_replaced_device_with_a_new_serial_is_named(world):
     with world.live() as live:
-        found = tuple(
-            Found(**{**f.__dict__, "serial": "other-1"}) if f.role == "cam_front" else f for f in live.found()
-        )
+        found = tuple(Found(**{**f.__dict__, "serial": "other-1"}) if f.role == "cam_front" else f for f in live.found())
     (f,) = check_identity(world.enrolled.devices, found)
     assert f.roles == ("cam_front",) and "other-1" in f.detail
 
@@ -68,18 +65,10 @@ def test_three_cameras_rotated_are_each_named():
     assert {r for f in findings for r in f.roles} == {"cam_a", "cam_b", "cam_c"}
 
 
-@pytest.mark.parametrize(
-    "bad",
-    [
-        "cameras: {overhead: front}",
-        "cameras: {overhead: x, front: front, wrist: wrist}",
-        "size: [0, 4]",
-        "control_hz: 0",
-        "nope: 1",
-        "- a list",
-        "size: [true, 4]",
-    ],
-)
+@pytest.mark.parametrize("bad", [
+    "cameras: {overhead: front}", "cameras: {overhead: x, front: front, wrist: wrist}", "size: [0, 4]",
+    "control_hz: 0", "nope: 1", "- a list", "size: [true, 4]",
+])
 def test_bad_station_configs_are_refused(tmp_path, bad):
     p = tmp_path / "s.yaml"
     p.write_text(bad)

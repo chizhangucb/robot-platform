@@ -3,7 +3,6 @@
 Skipped unless RPLAT_PG_URL is set and the run has --force-enable-socket. Everything it creates lives in a schema
 named ``rplat_migration_<random>``, dropped at the end, so no row or table is left behind.
 """
-
 import os
 import secrets
 from pathlib import Path
@@ -100,63 +99,33 @@ def test_the_fences_migration_fences_what_an_old_store_deleted(schema):
     admin, name = schema
     _apply(admin, name, before="20261216000000_fences.sql")
     ws, gone, going, ep = new_id("ws"), new_id("ses"), new_id("ses"), new_id("ep")
-    old = [
-        Event(
-            workspace_id=ws,
-            type="raw_session_deleted",
-            session_id=gone,
-            data={"fenced": [gone, ep], "keys": ["sessions/gone.mcap", 7, ""]},
-        ),
-        Event(workspace_id=ws, type="raw_session_deleting", session_id=going, data={"keys": ["sessions/going.mcap"]}),
-        Event(workspace_id=ws, type="raw_session_delete_cancelled", session_id=new_id("ses"), data={}),
-    ]
+    old = [Event(workspace_id=ws, type="raw_session_deleted", session_id=gone,
+                 data={"fenced": [gone, ep], "keys": ["sessions/gone.mcap", 7, ""]}),
+           Event(workspace_id=ws, type="raw_session_deleting", session_id=going, data={"keys": ["sessions/going.mcap"]}),
+           Event(workspace_id=ws, type="raw_session_delete_cancelled", session_id=new_id("ses"), data={})]
     with admin.begin() as c:  # written as the adapter of that time wrote them: a record row and its links
         c.execute(text(f'SET LOCAL search_path TO "{name}"'))
         for e in old:
-            c.execute(
-                text(
-                    "INSERT INTO records (kind, id, created_at, workspace_id, session_id, body, version) "
-                    "VALUES ('event', :id, now(), :ws, :ses, :body, 1)"
-                ),
-                {"id": e.id, "ws": ws, "ses": e.session_id, "body": e.model_dump_json()},
-            )
+            c.execute(text("INSERT INTO records (kind, id, created_at, workspace_id, session_id, body, version) "
+                           "VALUES ('event', :id, now(), :ws, :ses, :body, 1)"),
+                      {"id": e.id, "ws": ws, "ses": e.session_id, "body": e.model_dump_json()})
             for dst, path in refs_of(e).items():
-                c.execute(
-                    text(
-                        "INSERT INTO links (src_id, dst_id, src_kind, workspace_id, path) "
-                        "VALUES (:s, :d, 'event', :ws, :p)"
-                    ),
-                    {"s": e.id, "d": dst, "ws": ws, "p": path},
-                )
+                c.execute(text("INSERT INTO links (src_id, dst_id, src_kind, workspace_id, path) "
+                               "VALUES (:s, :d, 'event', :ws, :p)"), {"s": e.id, "d": dst, "ws": ws, "p": path})
     _apply(admin, name)
     _apply(admin, name)  # idempotent
     with admin.begin() as c:
         c.execute(text(f'SET LOCAL search_path TO "{name}"'))
         rows = sorted(tuple(r) for r in c.execute(text("SELECT dst_id, owner FROM fences")))
-        rls = c.execute(
-            text(
-                "SELECT c.relrowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-                "WHERE n.nspname = :n AND c.relname = 'fences'"
-            ),
-            {"n": name},
-        ).scalar()
-    assert rows == sorted(
-        [(gone, gone), (ep, gone), ("key:sessions/gone.mcap", gone), (going, going), ("key:sessions/going.mcap", going)]
-    ), rows
+        rls = c.execute(text("SELECT c.relrowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                             "WHERE n.nspname = :n AND c.relname = 'fences'"), {"n": name}).scalar()
+    assert rows == sorted([(gone, gone), (ep, gone), ("key:sessions/gone.mcap", gone), (going, going),
+                           ("key:sessions/going.mcap", going)]), rows
     assert rls is True
     store = PostgresStore(os.environ["RPLAT_PG_URL"], name)
     try:
         with pytest.raises(Fenced):
-            store.put(
-                Trial(
-                    workspace_id=ws,
-                    plan_id=new_id("tp"),
-                    index=0,
-                    checkpoint_id=new_id("ck"),
-                    station_id=new_id("sta"),
-                    episode_id=ep,
-                    success=True,
-                )
-            )
+            store.put(Trial(workspace_id=ws, plan_id=new_id("tp"), index=0, checkpoint_id=new_id("ck"),
+                            station_id=new_id("sta"), episode_id=ep, success=True))
     finally:
         store.engine.dispose()

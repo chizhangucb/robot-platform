@@ -6,7 +6,6 @@ browser asks for the console's live part every ``LIVE_MS``, as the open page doe
 lag is from the state change to the first answer that shows it: the desk's write, the wait for the next ask and the
 server's answer together. Twenty changes; the worst must be under 1 s. The load average is printed beside it.
 """
-
 from __future__ import annotations
 
 import os
@@ -29,23 +28,10 @@ def test_a_station_state_change_shows_on_the_console_within_a_second(fresh_site)
 
     station = Platform(Config(home=fresh_site.home, allow_fakes=True))
     sq = RescueQueue(station.meta, WS)
-    e, _ = sq.request(
-        fresh_site.station_id,
-        station="sim6",
-        rung="operator_rescue",
-        cause="stuck",
-        monitor="stuck",
-        session_id="ses_0000000000000001",
-    )
-    desk = _Desk(
-        queue=sq,
-        ladder=Ladder(sim_availability(in_episode=False)),
-        station_id=fresh_site.station_id,
-        station="sim6",
-        session_id="ses_0000000000000001",
-        rescuer=ConsoleRescuer(),
-        hold=lambda why: None,
-    )
+    e, _ = sq.request(fresh_site.station_id, station="sim6", rung="operator_rescue", cause="stuck", monitor="stuck",
+                      session_id="ses_0000000000000001")
+    desk = _Desk(queue=sq, ladder=Ladder(sim_availability(in_episode=False)), station_id=fresh_site.station_id,
+                 station="sim6", session_id="ses_0000000000000001", rescuer=ConsoleRescuer(), hold=lambda why: None)
     desk.operator = _RescueOperator(desk.rescuer, desk)
     desk.open = e
     desk.start(lambda *a: True)
@@ -86,9 +72,7 @@ def test_a_station_state_change_shows_on_the_console_within_a_second(fresh_site)
         desk.close()
     assert desk.problems == []
     lags.sort()
-    print(
-        f"\n  live status lag over {CHANGES} changes, page asks every {LIVE_MS} ms: p50 {lags[len(lags) // 2] * 1000:.0f} ms, "
-        f"p90 {lags[int(len(lags) * 0.9)] * 1000:.0f} ms, max {lags[-1] * 1000:.0f} ms; live part server time max "
-        f"{max(server) * 1000:.1f} ms; load average {load:.2f}"
-    )
+    print(f"\n  live status lag over {CHANGES} changes, page asks every {LIVE_MS} ms: p50 {lags[len(lags) // 2] * 1000:.0f} ms, "
+          f"p90 {lags[int(len(lags) * 0.9)] * 1000:.0f} ms, max {lags[-1] * 1000:.0f} ms; live part server time max "
+          f"{max(server) * 1000:.1f} ms; load average {load:.2f}")
     assert lags[-1] < BUDGET_S, f"worst lag {lags[-1]:.3f} s at load average {load:.2f}"

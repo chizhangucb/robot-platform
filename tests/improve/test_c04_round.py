@@ -1,7 +1,6 @@
 """C04 upper rungs as rounds on sim6 by config: each recipe file under ``recipes/`` runs a round, the base rungs start
 from the round's baseline, and a scripted baseline and a simpler rung sit beside every result on the same initial
 conditions."""
-
 from __future__ import annotations
 
 import shutil
@@ -43,9 +42,8 @@ def started(tmp_path_factory):
         member = ensure_local_owner(plat.meta)
     reset_stations()
     try:
-        start = start_station(
-            plat, member_id=member, workspace_id=WS, recipe=starter_recipe(), episodes=2, allow_fakes=True
-        )
+        start = start_station(plat, member_id=member, workspace_id=WS, recipe=starter_recipe(), episodes=2,
+                              allow_fakes=True)
     finally:
         reset_stations()
     return home, member, start.checkpoint_id
@@ -60,8 +58,7 @@ def test_every_recipe_file_loads_on_its_upper_rung():
 
 @pytest.mark.parametrize("name", UPPER)
 def test_each_upper_recipe_runs_a_round_on_sim6_with_a_scripted_baseline_and_a_simpler_rung_beside(
-    started, tmp_path, name
-):
+        started, tmp_path, name):
     from rplat.safety import reset_stations
 
     src, member, baseline = started
@@ -71,13 +68,8 @@ def test_each_upper_recipe_runs_a_round_on_sim6_with_a_scripted_baseline_and_a_s
     recipe = quick(name)
     reset_stations()
     try:
-        rep = run_round(
-            p,
-            member_id=member,
-            workspace_id=WS,
-            allow_fakes=True,
-            settings=RoundSettings(episodes=3, pairs=2, recipe=recipe),
-        )
+        rep = run_round(p, member_id=member, workspace_id=WS, allow_fakes=True,
+                        settings=RoundSettings(episodes=3, pairs=2, recipe=recipe))
     finally:
         reset_stations()
     meta = p.meta
@@ -99,10 +91,8 @@ def test_each_upper_recipe_runs_a_round_on_sim6_with_a_scripted_baseline_and_a_s
     scripted = [e for e in meta.find(Episode, session_id=rep.scripted_session_id)]
     assert {t.initial_condition.seed for t in meta.find(Trial, plan_id=beside.id)} <= ran
     assert {e.initial_condition.seed for e in scripted} == ran
-    assert {
-        t.initial_condition.arm_start["follower"] == main.trials[0].initial_condition.arm_start["follower"]
-        for t in meta.find(Trial, plan_id=beside.id)
-    } == {True}
+    assert {t.initial_condition.arm_start["follower"] == main.trials[0].initial_condition.arm_start["follower"]
+            for t in meta.find(Trial, plan_id=beside.id)} == {True}
     c = meta.get(Comparison, rep.beside_comparison_id)
     assert (c.baseline_id, c.candidate_id) == (simple.id, ck.id)
 
@@ -112,13 +102,8 @@ def test_each_upper_recipe_runs_a_round_on_sim6_with_a_scripted_baseline_and_a_s
         assert nums[f"beside.scripted.{k}"].source_id == rep.scripted_session_id
     for k in ("pairs", "p_baseline", "p_candidate", "difference", "ci_low", "ci_high"):
         assert nums[f"beside.simpler.{k}"].source_id == c.id
-    assert (
-        0
-        <= nums["beside.scripted.ci_low"].value
-        <= nums["beside.scripted.rate"].value
-        <= nums["beside.scripted.ci_high"].value
-        <= 1
-    )
+    assert 0 <= nums["beside.scripted.ci_low"].value <= nums["beside.scripted.rate"].value \
+        <= nums["beside.scripted.ci_high"].value <= 1
     text = rep.render()
     assert "scripted baseline" in text and "simpler rung 1" in text and rep.scripted_session_id in text
 
@@ -126,10 +111,8 @@ def test_each_upper_recipe_runs_a_round_on_sim6_with_a_scripted_baseline_and_a_s
     ev = {e.data["step"]: e.data for e in meta.find(Event, type=STEP_EVENT) if e.data.get("round_id") == rep.round_id}
     assert ev["train"]["simpler_checkpoint_id"] == simple.id
     assert ev["train"]["base_checkpoint_id"] == (baseline if recipe.rung.needs_base else None)
-    assert (
-        ev["compare"]["beside_comparison_id"] == c.id
-        and ev["compare"]["scripted_session_id"] == rep.scripted_session_id
-    )
+    assert ev["compare"]["beside_comparison_id"] == c.id and ev["compare"]["scripted_session_id"] == \
+        rep.scripted_session_id
     assert set(ev) == {"baseline", "collect", "gate", "revise", "train", "compare", "advise", "promote"}
 
 
@@ -167,13 +150,8 @@ def _round(started, tmp_path, name="dagger_weighted"):
     p = Platform.ephemeral(home)
     reset_stations()
     try:
-        rep = run_round(
-            p,
-            member_id=member,
-            workspace_id=WS,
-            allow_fakes=True,
-            settings=RoundSettings(episodes=3, pairs=2, recipe=quick(name)),
-        )
+        rep = run_round(p, member_id=member, workspace_id=WS, allow_fakes=True,
+                        settings=RoundSettings(episodes=3, pairs=2, recipe=quick(name)))
     finally:
         reset_stations()
     return p, member, baseline, rep
@@ -210,16 +188,11 @@ def test_the_beside_comparison_is_marked_and_never_backs_a_promotion(started, tm
     from rplat.eval import compare as compare_mod
 
     stands = compare_mod.comparison_standing  # the loose copy has no stored plan; C09 standing is tested in tests/eval
-    monkeypatch.setattr(
-        compare_mod,
-        "comparison_standing",
-        lambda meta, idx, c: (
-            {"counts": True, "reason": "", "judging": []} if c.id == loose.id else stands(meta, idx, c)
-        ),
-    )
-    with pytest.raises(
-        PromotionRefused, match=f"is against {rep.simpler_checkpoint_id}, but station sim6 runs {baseline}"
-    ):
+    monkeypatch.setattr(compare_mod, "comparison_standing", lambda meta, idx, c: {"counts": True, "reason": "",
+                                                                                   "judging": []}
+                        if c.id == loose.id else stands(meta, idx, c))
+    with pytest.raises(PromotionRefused, match=f"is against {rep.simpler_checkpoint_id}, but station sim6 runs "
+                                               f"{baseline}"):
         promote(p, rep.checkpoint_id, comparison_id=loose.id, **kw)
     assert len(history(meta, WS, st.id).rows) == rows
 
@@ -283,14 +256,10 @@ def _stop(kind):
                 raise RuntimeError("the beside session ended early") from inner
             except RuntimeError as outer:
                 return outer
-    return {
-        "stopped": Stopped("stop latch: a person pressed stop"),
-        "latched": StopLatched("stop latch is set"),
-        "gate": GateRefused(["torque off"]),
-        "blocked": StationBlocked(SimpleNamespace(text=lambda: "blocked")),
-        "no_stop_path": NoStopPath("episode off the main thread"),
-        "start_pose": StartPoseBlocked(["shoulder off"]),
-    }[kind]
+    return {"stopped": Stopped("stop latch: a person pressed stop"), "latched": StopLatched("stop latch is set"),
+            "gate": GateRefused(["torque off"]), "blocked": StationBlocked(SimpleNamespace(text=lambda: "blocked")),
+            "no_stop_path": NoStopPath("episode off the main thread"),
+            "start_pose": StartPoseBlocked(["shoulder off"])}[kind]
 
 
 def _rows(p, station="sim6"):
@@ -315,13 +284,8 @@ def _stopped_round(started, tmp_path):
     reset_stations()
     try:
         with pytest.raises(RoundStopped) as got:
-            run_round(
-                p,
-                member_id=member,
-                workspace_id=WS,
-                allow_fakes=True,
-                settings=RoundSettings(episodes=3, pairs=2, recipe=quick("dagger_weighted")),
-            )
+            run_round(p, member_id=member, workspace_id=WS, allow_fakes=True,
+                      settings=RoundSettings(episodes=3, pairs=2, recipe=quick("dagger_weighted")))
     finally:
         reset_stations()
     rep = got.value.report
@@ -379,9 +343,8 @@ def test_an_unjudged_candidate_trial_in_the_beside_comparison_ends_the_round(sta
         got = real(platform, plan, **kw)
         if platform.meta.try_get(Event, beside_event_id(plan.workspace_id, plan.id)) is None:
             return got  # the main comparison runs as it is
-        cand = next(e for e in platform.meta.find(Event, type=rnd.BESIDE_EVENT) if e.data["plan_id"] == plan.id).data[
-            "candidate_id"
-        ]
+        cand = next(e for e in platform.meta.find(Event, type=rnd.BESIDE_EVENT)
+                    if e.data["plan_id"] == plan.id).data["candidate_id"]
         return [t.model_copy(update={"success": None}) if t.checkpoint_id == cand else t for t in got]
 
     monkeypatch.setattr(pm, "run_plan", unjudged)

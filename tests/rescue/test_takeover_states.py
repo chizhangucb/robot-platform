@@ -1,7 +1,6 @@
 """The takeover state machine on a sim6 arm in sim time: every state, requests in every state, bad readings, stops,
 wiring refusals and the episode boundary. The lesson tests (``tests/lessons/takeover``) cover the main path, the
 timeouts and the no-jump bound."""
-
 import math
 from dataclasses import replace
 from types import SimpleNamespace
@@ -37,18 +36,8 @@ from rplat.station.executor import ChunkExecutor, LoadRefused
 from rplat.station.loop import Stopped
 from rplat.stop_signals import Terminated
 
-FULL = [
-    "sync",
-    "cued",
-    "blend_in",
-    "takeover_start",
-    "correcting",
-    "handback",
-    "wait_policy",
-    "policy_reset",
-    "blend_out",
-    "autonomous",
-]
+FULL = ["sync", "cued", "blend_in", "takeover_start", "correcting", "handback", "wait_policy", "policy_reset",
+        "blend_out", "autonomous"]
 
 
 def on_state(r, state, fn):
@@ -74,22 +63,12 @@ def test_a_takeover_goes_through_every_state_in_order_and_records_it(tmp_path):
     assert [e["data"] for e in events(rd, "takeover_start")] == [{"arm": ROLE}]
     assert [e["data"] for e in events(rd, "takeover_end")] == [{"arm": ROLE}]
     moves = [(e["data"]["from"], e["data"]["to"]) for e in events(rd, "takeover_transition")]
-    assert moves == list(
-        zip(["autonomous"] + [s for s in FULL if s != "policy_reset"][:-1], [s for s in FULL if s != "policy_reset"])
-    )
+    assert moves == list(zip(["autonomous"] + [s for s in FULL if s != "policy_reset"][:-1],
+                             [s for s in FULL if s != "policy_reset"]))
     rows = ticks(rd)
     assert runs([(x["source"], x["phase"]) for x in rows])[1:] == [
-        ("policy", "autonomous"),
-        TAGS["sync"],
-        TAGS["cued"],
-        TAGS["blend_in"],
-        TAGS["takeover_start"],
-        TAGS["correcting"],
-        TAGS["handback"],
-        TAGS["wait_policy"],
-        TAGS["blend_out"],
-        ("policy", "autonomous"),
-    ]
+        ("policy", "autonomous"), TAGS["sync"], TAGS["cued"], TAGS["blend_in"], TAGS["takeover_start"],
+        TAGS["correcting"], TAGS["handback"], TAGS["wait_policy"], TAGS["blend_out"], ("policy", "autonomous")]
     assert set(TAGS) == set(STATES)
 
 
@@ -130,6 +109,7 @@ def test_a_leader_held_by_an_episode_that_ended_mid_sync_stays_held_and_the_next
     assert r.device.torque is True  # released at the next takeover's release, on again at its handback
     assert states(r.machine)[-1] == "autonomous" and states(r.machine).count("cued") == 1
     assert next(e for e in r.machine.log if e["to"] == "blend_in")["leader_torque"] == "off"
+
 
 
 def test_a_person_letting_go_hands_back_and_a_release_during_blend_in_cancels(tmp_path):
@@ -234,26 +214,18 @@ def _let_go_in_correcting(r):
     engaged_when(r, holds)
 
 
-@pytest.mark.parametrize(
-    "path,correct_s,out",
-    [
-        ("cancel_in_blend_in", 99.0, "wait_policy"),
-        ("let_go_in_blend_in", 99.0, "wait_policy"),
-        ("let_go_in_correcting", 99.0, "handback"),
-        ("handback_asked", 1.0, "handback"),
-    ],
-)
-def test_every_way_out_of_the_persons_hands_turns_leader_torque_back_on_first(
-    tmp_path, monkeypatch, path, correct_s, out
-):
+@pytest.mark.parametrize("path,correct_s,out", [
+    ("cancel_in_blend_in", 99.0, "wait_policy"),
+    ("let_go_in_blend_in", 99.0, "wait_policy"),
+    ("let_go_in_correcting", 99.0, "handback"),
+    ("handback_asked", 1.0, "handback"),
+])
+def test_every_way_out_of_the_persons_hands_turns_leader_torque_back_on_first(tmp_path, monkeypatch, path, correct_s,
+                                                                                out):
     r = rig(tmp_path, operator=ScriptedOperator(1.0, correct_s), episode_s=6.0)
     seen = watch_torque(r, monkeypatch)
-    {
-        "cancel_in_blend_in": _cancel_in_blend_in,
-        "let_go_in_blend_in": _let_go_in_blend_in,
-        "let_go_in_correcting": _let_go_in_correcting,
-        "handback_asked": lambda r: None,
-    }[path](r)
+    {"cancel_in_blend_in": _cancel_in_blend_in, "let_go_in_blend_in": _let_go_in_blend_in,
+     "let_go_in_correcting": _let_go_in_correcting, "handback_asked": lambda r: None}[path](r)
     assert r.run()[0].end_reason == "finished"
     s = states(r.machine)
     assert s[-1] == "autonomous" and s[s.index("blend_in") + 1 + 2 * (out == "handback")] == out
@@ -282,13 +254,10 @@ def _handback_in_takeover_start(r):
     r.machine._go = go
 
 
-@pytest.mark.parametrize(
-    "path,why",
-    [
-        ("let_go", "the person released the leader"),
-        ("handback", "handback asked"),
-    ],
-)
+@pytest.mark.parametrize("path,why", [
+    ("let_go", "the person released the leader"),
+    ("handback", "handback asked"),
+])
 def test_a_let_go_or_handback_in_takeover_start_hands_back_with_torque_on_first(tmp_path, monkeypatch, path, why):
     r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
     seen = watch_torque(r, monkeypatch)
@@ -360,7 +329,6 @@ def test_a_let_go_reading_that_jumps_is_refused_with_torque_on_first(tmp_path, m
 def _bad_after_release(over):
     """In correcting, the fifth reading says the person let go and is refused for ``over`` (a TeleopReading field
     -> a function of the real reading)."""
-
     def script(r):
         real = r.device.read
         n = {"correcting": 0}
@@ -374,23 +342,18 @@ def _bad_after_release(over):
             return out
 
         r.device.read = read
-
     return script
 
 
-@pytest.mark.parametrize(
-    "case,settings,script,error",
-    [
-        ("tick_overdue_in_correcting", {"correct_s": 0.5}, None, TakeoverTimeout),
-        ("read_overdue_in_blend_in", {"blend_s": 0.05, "settle_s": 0.05}, "stall_blend_in", TakeoverTimeout),
-        ("repeated_time", {}, _bad_after_release({"time_ns": lambda o: 5}), TeleopRefused),
-        ("wrong_shape", {}, _bad_after_release({"values": lambda o: o.values[:5]}), TeleopRefused),
-        ("not_finite", {}, _bad_after_release({"values": lambda o: (math.nan, *o.values[1:])}), TeleopRefused),
-    ],
-)
-def test_a_fault_after_release_turns_leader_torque_on_before_the_hold(
-    tmp_path, monkeypatch, case, settings, script, error
-):
+@pytest.mark.parametrize("case,settings,script,error", [
+    ("tick_overdue_in_correcting", {"correct_s": 0.5}, None, TakeoverTimeout),
+    ("read_overdue_in_blend_in", {"blend_s": 0.05, "settle_s": 0.05}, "stall_blend_in", TakeoverTimeout),
+    ("repeated_time", {}, _bad_after_release({"time_ns": lambda o: 5}), TeleopRefused),
+    ("wrong_shape", {}, _bad_after_release({"values": lambda o: o.values[:5]}), TeleopRefused),
+    ("not_finite", {}, _bad_after_release({"values": lambda o: (math.nan, *o.values[1:])}), TeleopRefused),
+])
+def test_a_fault_after_release_turns_leader_torque_on_before_the_hold(tmp_path, monkeypatch, case, settings, script,
+                                                                      error):
     r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0, settings=settings)
     seen = watch_torque(r, monkeypatch)
     order = []
@@ -425,9 +388,8 @@ def _let_go_in_blend_in_jumps(r):
         if r.machine.state == "blend_in":
             n["blend_in"] += 1
             if n["blend_in"] == 2:  # the person lets go and the reading glitches: 0.5 rad in a tick
-                return replace(
-                    out, values=(out.values[0], out.values[1], out.values[2] + 0.5, *out.values[3:]), engaged=False
-                )
+                return replace(out, values=(out.values[0], out.values[1], out.values[2] + 0.5, *out.values[3:]),
+                               engaged=False)
         return out
 
     r.device.read = read
@@ -445,16 +407,12 @@ def _let_go_in_blend_in_reads_late(r):
     r.device.read = read
 
 
-@pytest.mark.parametrize(
-    "case,settings,script,error,to",
-    [
-        ("jump", {}, _let_go_in_blend_in_jumps, TeleopRefused, "faulted"),
-        ("late", {"blend_s": 0.05, "settle_s": 0.05}, _let_go_in_blend_in_reads_late, TakeoverTimeout, "timed_out"),
-    ],
-)
-def test_a_let_go_in_blend_in_that_jumps_or_reads_late_turns_torque_on_before_the_hold(
-    tmp_path, monkeypatch, case, settings, script, error, to
-):
+@pytest.mark.parametrize("case,settings,script,error,to", [
+    ("jump", {}, _let_go_in_blend_in_jumps, TeleopRefused, "faulted"),
+    ("late", {"blend_s": 0.05, "settle_s": 0.05}, _let_go_in_blend_in_reads_late, TakeoverTimeout, "timed_out"),
+])
+def test_a_let_go_in_blend_in_that_jumps_or_reads_late_turns_torque_on_before_the_hold(tmp_path, monkeypatch, case,
+                                                                                       settings, script, error, to):
     r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0, settings=settings)
     seen = watch_torque(r, monkeypatch)
     order = []
@@ -560,7 +518,8 @@ def _fault_after_release_with_torque_raising(r, error):
 
 
 @pytest.mark.parametrize("interrupt", [KeyboardInterrupt(), Terminated(15)])
-def test_an_interrupt_in_the_fault_torque_write_still_holds_records_and_ends_the_take(tmp_path, monkeypatch, interrupt):
+def test_an_interrupt_in_the_fault_torque_write_still_holds_records_and_ends_the_take(tmp_path, monkeypatch,
+                                                                                    interrupt):
     r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
     holds = []
     real_hold = r.s0.hold
@@ -701,21 +660,14 @@ def test_a_leader_that_leaves_the_tolerance_before_release_goes_back_to_sync(tmp
     s = states(r.machine)
     assert s[:4] == ["sync", "cued", "sync", "cued"]
     assert next(e for e in r.machine.log if e.get("frm") == "cued" and e["to"] == "sync")["why"].startswith(
-        "the leader left the tolerance"
-    )
+        "the leader left the tolerance")
 
 
-@pytest.mark.parametrize(
-    "bad,reason",
-    [
-        ({"values": (0.0,) * 5}, "wrong_shape"),
-        ({"values": (0.0, math.nan, 0, 0, 0, 0)}, "not_finite"),
-        ({"values": ("a",) * 6}, "not_finite"),
-        ({"time_ns": 5}, "time_not_increasing"),
-        ({"time_ns": math.inf}, "time_not_finite"),
-        ({"engaged": 1}, "wrong_shape"),
-    ],
-)
+@pytest.mark.parametrize("bad,reason", [
+    ({"values": (0.0,) * 5}, "wrong_shape"), ({"values": (0.0, math.nan, 0, 0, 0, 0)}, "not_finite"),
+    ({"values": ("a",) * 6}, "not_finite"), ({"time_ns": 5}, "time_not_increasing"),
+    ({"time_ns": math.inf}, "time_not_finite"), ({"engaged": 1}, "wrong_shape"),
+])
 def test_a_bad_leader_reading_is_refused_by_name_and_holds(tmp_path, bad, reason):
     r = rig(tmp_path, device="hand", leader_drive=False, operator=ScriptedOperator(0.5, 1.0), episode_s=5.0)
     r.device.script[3] = bad
@@ -828,18 +780,9 @@ def test_a_request_that_means_nothing_in_its_state_is_dropped(tmp_path):
 def test_the_loop_refuses_a_takeover_with_a_human_source(tmp_path):
     r = rig(tmp_path, episode_s=1.0)
     with pytest.raises(LoadRefused, match="source is policy"):
-        TakeoverLoop(
-            takeover=Takeover(r.device, TakeoverSettings(leader_drive=False)),
-            writer=r.writer,
-            robot=r.robot,
-            system0=r.s0,
-            policy=Holds(),
-            profile={},
-            settings=None,
-            clock=r.clock,
-            checkpoint=None,
-            control_source="human",
-        )
+        TakeoverLoop(takeover=Takeover(r.device, TakeoverSettings(leader_drive=False)), writer=r.writer,
+                     robot=r.robot, system0=r.s0, policy=Holds(), profile={}, settings=None, clock=r.clock,
+                     checkpoint=None, control_source="human")
 
 
 def test_a_takeover_binds_once_and_only_to_a_one_arm_station(tmp_path):
@@ -866,20 +809,10 @@ def test_an_unbound_takeover_refuses_to_pick():
         m.pick(None, 0, 0, np.zeros(6))
 
 
-@pytest.mark.parametrize(
-    "kw",
-    [
-        {"leader_drive": None},
-        {"leader_drive": 1},
-        {"leader_drive": True, "match_tol": 0},
-        {"leader_drive": True, "release_s": math.nan},
-        {"leader_drive": True, "blend_s": -1},
-        {"leader_drive": True, "sync_s": math.inf},
-        {"leader_drive": True, "policy_s": True},
-        {"leader_drive": True, "step_margin": 0},
-        {"leader_drive": True, "step_margin": 2},
-    ],
-)
+@pytest.mark.parametrize("kw", [{"leader_drive": None}, {"leader_drive": 1}, {"leader_drive": True, "match_tol": 0},
+                                {"leader_drive": True, "release_s": math.nan}, {"leader_drive": True, "blend_s": -1},
+                                {"leader_drive": True, "sync_s": math.inf}, {"leader_drive": True, "policy_s": True},
+                                {"leader_drive": True, "step_margin": 0}, {"leader_drive": True, "step_margin": 2}])
 def test_settings_refuse_what_is_not_a_setting(kw):
     with pytest.raises(ValueError):
         TakeoverSettings(**kw)

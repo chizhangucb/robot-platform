@@ -1,5 +1,4 @@
 """Policy conformance: specs (ADR 0008), chunks that match them, inputs checked, capabilities honest."""
-
 import dataclasses
 import math
 

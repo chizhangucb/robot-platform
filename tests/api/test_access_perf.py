@@ -4,7 +4,6 @@ Probe: ``Access.authorize`` 2,000 times after a warm-up, garbage collection off 
 store (SQLite), once behind the fake login and once behind the Supabase adapter with its key cached (the stub
 proves no call leaves the process). A whole request through the app is timed too and printed, not asserted.
 """
-
 import gc
 import statistics
 import time
@@ -51,22 +50,12 @@ def test_auth_check_with_a_cached_key_fake_login(people, access):
 
 def test_auth_check_with_a_cached_key_supabase_adapter(plat, sign_in, home_of):
     stub = SupabaseStub()
-    sb = SupabaseLogin(
-        url="http://supabase.stub", anon_key=stub.anon_key, service_key=stub.service_key, transport=stub.transport()
-    )
+    sb = SupabaseLogin(url="http://supabase.stub", anon_key=stub.anon_key, service_key=stub.service_key,
+                       transport=stub.transport())
     access = Access(plat.meta, sb)
-    token = sign_in(
-        "ann@example.com",
-        via=type(
-            "V",
-            (),
-            {
-                "start_email_link": sb.start_email_link,
-                "complete_email_link": sb.complete_email_link,
-                "inbox": lambda self, e: stub.outbox[e],
-            },
-        )(),
-    )
+    token = sign_in("ann@example.com", via=type("V", (), {
+        "start_email_link": sb.start_email_link, "complete_email_link": sb.complete_email_link,
+        "inbox": lambda self, e: stub.outbox[e]})())
     ws = next(w["workspace_id"] for w in access.me(token)["workspaces"] if w["home"])
     key = access.add_agent(token, ws, display_name="bot", roles=["engineer"])["key"]
     for who in (token, key):
@@ -91,16 +80,9 @@ def test_whole_request_time_is_recorded(plat, login, people):
 def test_a_cache_miss_is_recorded(plat, login, people, n_members):
     """Not budgeted: the first check after the cache window reads the store (members found by login subject)."""
     from rplat.schema import Member
-
     for i in range(n_members):
-        plat.meta.put(
-            Member(
-                workspace_id=people["bob_ws"],
-                kind="person",
-                display_name=f"m{i}",
-                login_subject=f"email:m{i}@example.com",
-            )
-        )
+        plat.meta.put(Member(workspace_id=people["bob_ws"], kind="person", display_name=f"m{i}",
+                             login_subject=f"email:m{i}@example.com"))
     access = Access(plat.meta, login, cache_s=0.0)
     med, p99 = _time(lambda: access.authorize(people["alice"], people["ws"], "workspace:read"), n=100)
     _report(f"authorize, cache miss, {n_members} members stored (not budgeted)", med, p99)

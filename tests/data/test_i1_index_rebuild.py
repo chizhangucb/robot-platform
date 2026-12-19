@@ -3,7 +3,6 @@
 It reads the sealed files catch-up skips (no ``recording_complete`` marker), sweeps stopped imports, prints one line
 for each, changes nothing when run again, takes the index lock, and leaves alone a file a run is still writing.
 Every test here fails on origin/main 7f49f18 (there is no such command)."""
-
 from __future__ import annotations
 
 import re

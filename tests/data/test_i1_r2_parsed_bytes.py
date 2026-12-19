@@ -4,7 +4,6 @@ A file was hashed, then opened again by path to be parsed (and gated), so a file
 parsed and stored under the first file's digest. Now the digest is read from one open handle together with the state
 of the file it read (device, inode, size, mtime, ctime), and that state is checked again once the parse (and gate)
 is done: anything that replaced, renamed or wrote the file in between refuses. Each test here fails on 17bdc17."""
-
 from __future__ import annotations
 
 import os

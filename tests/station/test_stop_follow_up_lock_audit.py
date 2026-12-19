@@ -25,7 +25,6 @@ Round 2 review: the first version only traced, and missed a plain lock entered a
 ``with _lock():``, ``with HOLDER["lock"]:``, one on a branch its single stop never took, and never ran the cut. Each
 shape is a test below that fails if the audit misses it.
 """
-
 import dis
 import gc
 import inspect
@@ -74,9 +73,8 @@ def _withs(code) -> dict[int, tuple[str, str, tuple[str, ...]] | None]:
         while j >= 0 and ins[j].opname == "LOAD_ATTR":
             chain.append(ins[j].argval)
             j -= 1
-        out[x.offset] = (
-            (ins[j].opname, ins[j].argval, tuple(reversed(chain))) if j >= 0 and ins[j].opname in _LOADS else None
-        )
+        out[x.offset] = (ins[j].opname, ins[j].argval, tuple(reversed(chain))) if j >= 0 and ins[j].opname in _LOADS \
+            else None
     return out
 
 
@@ -284,11 +282,8 @@ def test_a_stop_signals_handler_path_never_waits_on_a_lock_the_main_thread_can_h
     assert ran == ["drain", "held", "cut"] * 3 and landed == 3, "every path ran, three times each"
     assert {"handler", "drain", "cut"} <= set(audit.runs) and min(audit.held_counts) > 0
     seen = {id(lock) for lock, _ in audit.taken}
-    for name, lock in [
-        ("System 0's flight record", r.s0._flight_lock),
-        ("the loop's guarded writer", r.loop.w._lock),
-        ("the session writer", r.writer._lock),
-    ]:
+    for name, lock in [("System 0's flight record", r.s0._flight_lock), ("the loop's guarded writer", r.loop.w._lock),
+                       ("the session writer", r.writer._lock)]:
         assert id(lock) in seen, f"the audit never saw {name}'s lock: it is not watching the path"
     events = [e for e in r.s0.events if e["type"] == "stop_latch_set"]
     assert len(events) == ROUNDS and r.s0.latch.trips == ROUNDS, "every stop was recorded: the follow-ups ran"
@@ -369,19 +364,8 @@ def _cut_only(event, self, e):
     return event(self, e)
 
 
-SHAPES = [
-    _with_global,
-    _acquire,
-    _subscript,
-    _call,
-    _dict,
-    _computed,
-    _condition,
-    _semaphore,
-    _queue,
-    _later_trips,
-    _cut_only,
-]
+SHAPES = [_with_global, _acquire, _subscript, _call, _dict, _computed, _condition, _semaphore, _queue,
+          _later_trips, _cut_only]
 
 
 @pytest.mark.parametrize("shape", SHAPES, ids=lambda f: f.__name__.lstrip("_"))
@@ -409,6 +393,5 @@ def test_the_audit_finds_a_plain_lock_in_the_latch_itself_on_the_cut_path(tmp_pa
     monkeypatch.setattr(System0, "_stop_signal", latch_with_a_plain_lock)
     audit = Audit(MUTANT_WAIT_S)
     _handler_path(tmp_path, monkeypatch, audit, stop_at_first=True)
-    assert [w for w in audit.where_waited() if w.startswith("cut:") and "latch_with_a_plain_lock" in w], (
+    assert [w for w in audit.where_waited() if w.startswith("cut:") and "latch_with_a_plain_lock" in w], \
         audit.where_waited()
-    )

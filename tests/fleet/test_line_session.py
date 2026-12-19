@@ -1,5 +1,4 @@
 """C03 a station that waits for the line: cycle start in, one episode, done out, on a simulated station."""
-
 import threading
 
 import pytest
@@ -61,8 +60,7 @@ def test_fake_plc_raises_cycle_start_the_station_runs_and_raises_done(tmp_path):
     stored = p.meta.find(Event, type=SIGNAL_EVENT)
     assert [dict(e.data)["t_ns"] for e in stored] == [e["t_ns"] for e in r.log]
     assert {e.session_id for e in stored} == {r.session.session_id} and {e.station_id for e in stored} == {
-        r.session.station_id
-    }
+        r.session.station_id}
     assert len(r.signal_to_motion_ms()) == 2 and all(x > 0 for x in r.signal_to_motion_ms())
     assert r.session.file_state == "sealed and indexed"
 
@@ -120,16 +118,8 @@ def test_a_failed_line_step_holds_the_station_and_raises_no_done(tmp_path):
     lc = _DoneFails(plc, 20.0)
     sim = SimulatedLine(plc, 1, ready=lc.ready, timeout_s=20).start()
     try:
-        r = run_sim_session(
-            p,
-            SimWiring(control_hz=50.0),
-            episodes=1,
-            workspace_id=WS,
-            policy_name="scripted",
-            episode_s=0.4,
-            allow_fakes=True,
-            line_cycle=lc,
-        )
+        r = run_sim_session(p, SimWiring(control_hz=50.0), episodes=1, workspace_id=WS, policy_name="scripted",
+                            episode_s=0.4, allow_fakes=True, line_cycle=lc)
     finally:
         sim.stop()
     assert r.stopped.startswith("LineFault: reading count failed: RuntimeError: line I/O is not connected")
@@ -173,16 +163,8 @@ def test_a_real_line_needs_a_persons_start_even_on_a_simulated_station(tmp_path)
     t = threading.Thread(target=the_line, daemon=True)
     t.start()
     try:
-        r = run_sim_session(
-            Platform.ephemeral(tmp_path / "home"),
-            SimWiring(control_hz=50.0),
-            episodes=1,
-            workspace_id=WS,
-            policy_name="scripted",
-            episode_s=0.4,
-            allow_fakes=True,
-            line_cycle=lc,
-        )
+        r = run_sim_session(Platform.ephemeral(tmp_path / "home"), SimWiring(control_hz=50.0), episodes=1,
+                            workspace_id=WS, policy_name="scripted", episode_s=0.4, allow_fakes=True, line_cycle=lc)
     finally:
         line.disconnect()
         srv.stop()
@@ -291,7 +273,6 @@ def test_the_line_log_is_stored_whatever_ends_the_run(tmp_path, monkeypatch, how
             go(p, slots.create("line_io", "fake"), cycles=1)
         assert got.value.result.file_state.startswith("sealed")
     else:
-
         def broken(platform, path, **kw):
             raise OSError("index disk gone")
 
@@ -388,10 +369,8 @@ def test_a_line_that_withdrew_its_start_during_the_warm_up_is_not_answered(tmp_p
     monkeypatch.setattr(loop_mod.ControlLoop, "_warm_up", withdrawn)
     r = go(p, plc, cycles=1)
     assert r.cycles == 0 and r.session.episodes == []
-    assert r.ended == (
-        "line: cycle_start reads False right before arming (True at the cycle start): the line "
-        "withdrew its start, nothing answered"
-    )
+    assert r.ended == ("line: cycle_start reads False right before arming (True at the cycle start): the line "
+                       "withdrew its start, nothing answered")
     assert r.session.stopped == f"GateRefused: motion gate refused: {r.ended}"
     assert not any(e["type"] == "motion_started" for e in seen["s0"].events) and not seen["s0"].latched
     assert not any(e.get("signal") == "done" for e in r.log)
@@ -451,12 +430,9 @@ def test_a_stop_while_waiting_for_the_index_lock_ends_the_run_with_the_lock_stil
     assert lc.cycles == 1 and not lc.s0.armed
     assert [e["type"] for e in lc.s0.events].count("motion_started") == 1  # cycle 1's only
     assert [(e["kind"], e["cycle"], e.get("why")) for e in _stored(p) if e["cycle"] == 2] == [
-        ("signal", 2, None),
-        ("refused", 2, "interrupted: KeyboardInterrupt"),
-    ]
+        ("signal", 2, None), ("refused", 2, "interrupted: KeyboardInterrupt")]
     assert _stored(p)[-1]["kind"] == "ended"
     # the next run's catch-up indexes it
     from rplat.data.index import Index as I2
-
     assert r.session_id not in {x["session_id"] for x in I2(tmp_path / "home" / "index").rows("session")}
     assert r.session_id in loop_mod.index_pending(p)

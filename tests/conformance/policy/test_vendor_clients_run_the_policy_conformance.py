@@ -13,7 +13,6 @@ rplat profile 1, one target per kind of served policy, so each section runs wher
 
 GR00T runs once with main's array encoding (msgpack_numpy) and once with the release tags' (``as_npy``).
 """
-
 import contextlib
 
 import pytest
@@ -45,13 +44,8 @@ def _policy(name):
 
 
 def settings(p, keys):
-    return {
-        "observation_spec": p.observation_spec(),
-        "action_spec": p.action_spec(),
-        "horizon": p.horizon,
-        "dt": getattr(p, "dt", None) or 0.05,
-        "keys": keys,
-    }
+    return {"observation_spec": p.observation_spec(), "action_spec": p.action_spec(), "horizon": p.horizon,
+            "dt": getattr(p, "dt", None) or 0.05, "keys": keys}
 
 
 def _openpi(name):
@@ -90,17 +84,13 @@ def _ready():
 
 TARGETS = [Target(f"openpi_{n}", OpenpiPolicy, _openpi(n), network=False, available=_ready) for n in SERVED]
 TARGETS += [Target(f"gr00t_{n}", Gr00tPolicy, _gr00t(n, "nd"), network=False, available=_ready) for n in SERVED]
-TARGETS += [
-    Target("gr00t_as_npy_fake_futures", Gr00tPolicy, _gr00t("fake_futures", "as_npy"), network=False, available=_ready)
-]
+TARGETS += [Target("gr00t_as_npy_fake_futures", Gr00tPolicy, _gr00t("fake_futures", "as_npy"), network=False,
+                   available=_ready)]
 
 pytestmark = pytest.mark.parametrize("adapter", [pytest.param(t, id=t.id) for t in TARGETS], indirect=True)
 
-STATED = {
-    "fake_futures": {"chunks", "language", "history", "remote"},
-    "bc_mlp": {"chunks", "remote"},
-    "scripted": {"chunks", "remote"},
-}
+STATED = {"fake_futures": {"chunks", "language", "history", "remote"}, "bc_mlp": {"chunks", "remote"},
+          "scripted": {"chunks", "remote"}}
 
 
 def test_each_client_states_exactly_what_its_specs_carry(adapter, request):

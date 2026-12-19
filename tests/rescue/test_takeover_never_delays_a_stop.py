@@ -4,7 +4,6 @@ here while another thread holds System 0: the hold returns at once and the latch
 write starts after it but torque on (the safe direction, taken latched: ADR 0022), which the stalled torque off at
 release then gets, so the leader is never left limp. Before the fix each of these held System 0's lock across the
 leader I/O, and the hold waited a quarter of the watchdog time for it."""
-
 import threading
 import time
 

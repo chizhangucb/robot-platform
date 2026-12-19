@@ -2,6 +2,7 @@
 
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tomllib
@@ -40,8 +41,9 @@ def test_auto_is_capped_in_the_repo_run():
 
 
 def test_explicit_count_above_the_cap_is_capped_and_below_is_kept():
-    assert "created: 4/4 workers" in _run("-n", "8").stdout
-    assert "created: 2/2 workers" in _run("-n", "2").stdout
+    eight, two = _run("-n", "8"), _run("-n", "2")
+    assert "created: 4/4 workers" in eight.stdout, eight.stdout + eight.stderr
+    assert "created: 2/2 workers" in two.stdout, two.stdout + two.stderr
 
 
 def test_plain_run_is_one_process():
@@ -49,4 +51,4 @@ def test_plain_run_is_one_process():
     assert run.returncode == 0, run.stdout + run.stderr
     assert "workers" not in run.stdout
     addopts = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["pytest"]["ini_options"]["addopts"]
-    assert "-n" not in addopts.split() and "numprocesses" not in addopts
+    assert not re.search(r"(^|\s)(-n|--numprocesses)", addopts)

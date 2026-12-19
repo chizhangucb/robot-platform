@@ -12,7 +12,6 @@ exported.
    (``index.copy_grant_problem``): an old copy is refused there until a workspace admin decides again, and so is a
    copy whose record was deleted by hand.
 """
-
 from __future__ import annotations
 
 # ruff: noqa: F811  (the fixtures home and people are imported by name)
@@ -53,9 +52,7 @@ def _uncounted(world, eid, how):
         assert run("data", "allow-export", "--withdraw", eid, "lerobot")[0] == 0
         side_door_grant(world.index, eid, "lerobot")
     world.ds.refresh()
-    assert (
-        "lerobot" in world.index.episode(eid).allowed_exports
-    )  # the index copy lists it, the export does not count it
+    assert "lerobot" in world.index.episode(eid).allowed_exports  # the index copy lists it, the export does not count it
 
 
 def _export(home, tmp_path, rev, name, index=None):
@@ -220,11 +217,8 @@ def test_a_grant_recorded_after_a_withdrawal_stands_outside_the_index(home, tmp_
     grant, but the withdrawal check folded in withdrawal records only, so with an empty index the old withdrawal
     still won and deciding again never took (main: refused). Through the home's own index nothing changes."""
     world, eid = _world(home)
-    for args in (
-        ("allow-export", eid, "lerobot"),
-        ("allow-export", "--withdraw", eid, "lerobot"),
-        ("allow-export", eid, "lerobot"),
-    ):
+    for args in (("allow-export", eid, "lerobot"), ("allow-export", "--withdraw", eid, "lerobot"),
+                 ("allow-export", eid, "lerobot")):
         assert run("data", *args)[0] == 0
     world.ds.refresh()
     rev = world.revise(TRIM).revision
@@ -248,10 +242,8 @@ def test_audit_never_says_a_superseded_grant_allows_a_copy(home):  # noqa: F811
     assert run("data", "allow-export", "--withdraw", eid, "lerobot")[0] == 0
     bare = Datasets(meta=world.platform.meta, blob=world.platform.blob, index=None, home=home)
     rows = [(r["action"], r["recorded"]) for r in export_permissions(bare, rev)]
-    assert rows == [
-        ("allowed", "meta store only, the index read does not hold the episode: outranked by a later record"),
-        ("withdrawn", "meta store only"),
-    ], rows
+    assert rows == [("allowed", "meta store only, the index read does not hold the episode: outranked by a later "
+                                "record"), ("withdrawn", "meta store only")], rows
     assert run("data", "allow-export", eid, "lerobot")[0] == 0
     rows = [r["recorded"] for r in export_permissions(bare, rev) if r["action"] == "allowed"]
     assert rows[-1].endswith("allows a copy listing the format, the latest decision") and "outranked" in rows[0], rows

@@ -1,5 +1,4 @@
 """Lesson: abnormal exit means hold with torque on and send nothing."""
-
 import time
 
 import numpy as np

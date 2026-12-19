@@ -8,7 +8,6 @@ matched exactly: ``NO_EXPORT``, `` no_export`` and ``no_export:LEROBOT`` restric
 ``restriction_key`` for a restriction (case, Unicode width, invisible characters and whitespace do not count), and
 rplat writes restrictions in their normal form. Rows already stored with odd case are read through the same key.
 """
-
 import pytest
 from dataset_helpers import World
 from export_helpers import pattern_specs
@@ -30,54 +29,15 @@ from rplat.station.snapshot import LOCAL_WORKSPACE_ID as LOCAL
 #: Every spelling of an unclear licence: each word of the one set, in odd case, with spaces, wide or invisible
 #: characters around it. Each must read as no licence everywhere.
 UNCLEAR_SPELLINGS = [
-    None,
-    "",
-    "  ",
-    "unknown",
-    "UNKNOWN",
-    " Unspecified ",
-    "undecided",
-    "n/a",
-    "N/A",
-    " n/a ",
-    "N / A",
-    "na",
-    "NA",
-    "none",
-    "None",
-    "NONE",
-    " none\t",
-    "other",
-    "Other",
-    "OTHER",
-    "unlicensed",
-    "Unlicensed",
-    "null",
-    "NULL",
-    " n/a ",
-    "ｎ/ａ",
-    "n​/a",
-    "﻿none",
+    None, "", "  ", "unknown", "UNKNOWN", " Unspecified ", "undecided", "n/a", "N/A", " n/a ", "N / A", "na", "NA",
+    "none", "None", "NONE", " none\t", "other", "Other", "OTHER", "unlicensed", "Unlicensed", "null", "NULL",
+    " n/a ", "ｎ/ａ", "n​/a", "﻿none",
 ]
 #: Restrictions that forbid a lerobot export, however they are spelled.
 NO_LEROBOT = [
-    "no_export",
-    "NO_EXPORT",
-    "No_Export",
-    " no_export",
-    "no_export ",
-    "\tno_export\n",
-    " no_export",
-    "no_export​",
-    "ＮＯ_ＥＸＰＯＲＴ",
-    "no_export:lerobot",
-    "no_export:LEROBOT",
-    "No_Export:LeRobot",
-    "no_export: lerobot",
-    "no_export : lerobot",
-    " NO_EXPORT:LEROBOT ",
-    "no _export",
-    "no_export:",
+    "no_export", "NO_EXPORT", "No_Export", " no_export", "no_export ", "\tno_export\n", " no_export",
+    "no_export​", "ＮＯ_ＥＸＰＯＲＴ", "no_export:lerobot", "no_export:LEROBOT", "No_Export:LeRobot",
+    "no_export: lerobot", "no_export : lerobot", " NO_EXPORT:LEROBOT ", "no _export", "no_export:",
     "no_export: ",
 ]
 #: Restrictions that leave a lerobot export alone.
@@ -98,13 +58,8 @@ def home(tmp_path, monkeypatch):
 
 
 def _ep(**rights) -> Episode:
-    return Episode(
-        workspace_id=new_id("ws"),
-        session_id=new_id("ses"),
-        station_id=new_id("sta"),
-        index=0,
-        rights=Rights(**({"license": "internal"} | rights)),
-    )
+    return Episode(workspace_id=new_id("ws"), session_id=new_id("ses"), station_id=new_id("sta"), index=0,
+                   rights=Rights(**({"license": "internal"} | rights)))
 
 
 # ---------------------------------------------------------------- one definition of an unclear licence
@@ -165,9 +120,8 @@ def test_an_import_claim_is_indexed_with_normal_restrictions():
     assert r.license == "mit" and r.restrictions == ("no_export", "no_export:lerobot")
     r = claimed_rights({"license": "mit", "restrictions": "no_train, "})  # a part of spaces only: kept, as before
     assert r.restrictions == ("no_train", " ")
-    r = claimed_rights(
-        {"license": "mit", "episodes": [{"rights": {"license": "mit", "restrictions": ["License_Conflict"]}}]}
-    )
+    r = claimed_rights({"license": "mit", "episodes": [{"rights": {"license": "mit",
+                                                                   "restrictions": ["License_Conflict"]}}]})
     assert r.restrictions == ("license_conflict",)
 
 
@@ -186,13 +140,11 @@ def test_a_session_writer_and_the_index_write_stated_restrictions_in_normal_form
 
     clock = Clock()
     path, eid = tmp_path / "s.mcap", new_id("ep")
-    w = SessionWriter(
-        path, new_meta(workspace_id=new_id("ws"), station_id=new_id("sta"), started_at_ns=clock.t), clock_ns=clock
-    )
+    w = SessionWriter(path, new_meta(workspace_id=new_id("ws"), station_id=new_id("sta"), started_at_ns=clock.t),
+                      clock_ns=clock)
     w.add_arm(ARM, JOINTS, 30.0)
-    w.begin_episode(
-        eid, t_ns=clock.t, source="sim", license="internal", restrictions=["NO_EXPORT:LEROBOT", " Research  Only "]
-    )
+    w.begin_episode(eid, t_ns=clock.t, source="sim", license="internal",
+                    restrictions=["NO_EXPORT:LEROBOT", " Research  Only "])
     for i in range(12):
         t = clock.tick(STEP)
         w.joint_states(ARM, t, [0.0] * len(JOINTS), [0.0] * len(JOINTS))
@@ -214,9 +166,8 @@ def test_the_index_reads_odd_case_stated_restrictions_from_an_older_raw_file(tmp
     """A raw file written before CHI-1030 keeps what it says (raw is never rewritten); the index reads it normal."""
     from rplat.data.index import _episode_rights
 
-    r = _episode_rights(
-        {"license": "internal", "restrictions": ["NO_EXPORT", " No_Export:RLDS "]}, "sim", "sim", "ep_x"
-    )
+    r = _episode_rights({"license": "internal", "restrictions": ["NO_EXPORT", " No_Export:RLDS "]}, "sim", "sim",
+                        "ep_x")
     assert r.restrictions == ("no_export", "no_export:rlds")
 
 
@@ -238,28 +189,12 @@ def test_a_licence_decision_clears_an_odd_case_mark_as_it_clears_the_lower_case_
 def test_the_local_owner_upgrade_skips_an_odd_case_marked_episode():
     from rplat.api.local_owner import _plan
 
-    ep = Episode(
-        workspace_id=LOCAL,
-        session_id=new_id("ses"),
-        station_id=new_id("sta"),
-        index=0,
-        rights=Rights(restrictions=("LICENSE_UNKNOWN",)),
-    )
-    snap = {
-        "episode": [{"episode_id": ep.id, "record_json": ep.model_dump_json()}],
-        "label": [
-            {
-                "workspace_id": LOCAL,
-                "session_id": ep.session_id,
-                "episode_id": ep.id,
-                "key": "license",
-                "value": "internal",
-                "member_id": None,
-                "time_ns": 5,
-            }
-        ],
-        "event": [],
-    }  # R3 (CHI-1011): the plan reads captured-here from the session's events
+    ep = Episode(workspace_id=LOCAL, session_id=new_id("ses"), station_id=new_id("sta"), index=0,
+                 rights=Rights(restrictions=("LICENSE_UNKNOWN",)))
+    snap = {"episode": [{"episode_id": ep.id, "record_json": ep.model_dump_json()}],
+            "label": [{"workspace_id": LOCAL, "session_id": ep.session_id, "episode_id": ep.id, "key": "license",
+                       "value": "internal", "member_id": None, "time_ns": 5}],
+            "event": []}  # R3 (CHI-1011): the plan reads captured-here from the session's events
     covered, skipped = _plan(snap, None)
     assert covered == [] and skipped == {"marked": 1}
 
@@ -293,17 +228,9 @@ def _force_grant(world, eid, fmt="lerobot"):
     with world.index._locked():
         snap = world.index.snapshot(("episode", "label"))
         row = next(r for r in snap["episode"] if r["episode_id"] == eid)
-        snap["label"].append(
-            {
-                "workspace_id": row["workspace_id"],
-                "session_id": row["session_id"],
-                "episode_id": eid,
-                "key": "allowed_export",
-                "value": fmt,
-                "member_id": "mem_forced",
-                "time_ns": time.time_ns(),
-            }
-        )
+        snap["label"].append({"workspace_id": row["workspace_id"], "session_id": row["session_id"], "episode_id": eid,
+                              "key": "allowed_export", "value": fmt, "member_id": "mem_forced",
+                              "time_ns": time.time_ns()})
         world.index._commit({"label": snap["label"]})
 
 

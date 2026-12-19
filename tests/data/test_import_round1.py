@@ -2,7 +2,6 @@
 
 Rights (ADR 0016), atomic imports, one read, source and units never guessed, lineage through the sink, symlinks,
 licence conflicts."""
-
 import hashlib
 
 import numpy as np
@@ -48,12 +47,8 @@ def everything(d):
 
 def imported(tmp_path, name="a", **kw):
     """A dataset imported through the sink and the index: the source, the index, the raw folder."""
-    root = write_dataset(
-        tmp_path / f"ds_{name}",
-        episodes=kw.pop("episodes", 2),
-        frames=kw.pop("frames", 20),
-        **{k: kw.pop(k) for k in list(kw) if k in ("license", "readme", "info_license")},
-    )
+    root = write_dataset(tmp_path / f"ds_{name}", episodes=kw.pop("episodes", 2), frames=kw.pop("frames", 20),
+                         **{k: kw.pop(k) for k in list(kw) if k in ("license", "readme", "info_license")})
     src = LeRobotImport(root, **kw)
     raw = tmp_path / f"raw_{name}"
     written = write_sessions(src.episodes(99), target(raw), src.provenance(), nominal_hz=src.fps)
@@ -66,19 +61,13 @@ def ep(n=10, *, control="human", mutate=None, rights=None):
     frames = []
     for i in range(n):
         q = np.array([0.01 * i, 0.02 * i, 0.03 * i])
-        f = dict(
-            time_ns=i * 33_333_333, observations={"arm/joint_states": q}, control_source=control, action=tuple(q + 0.01)
-        )
+        f = dict(time_ns=i * 33_333_333, observations={"arm/joint_states": q}, control_source=control,
+                 action=tuple(q + 0.01))
         if mutate:
             mutate(i, f)
         frames.append(SourceFrame(**f))
-    return SourceEpisode(
-        source="real",
-        frames=tuple(frames),
-        action_names=("arm/a", "arm/b", "arm/c"),
-        task="t",
-        rights=rights or {"license": "mit", "origin": "test"},
-    )
+    return SourceEpisode(source="real", frames=tuple(frames), action_names=("arm/a", "arm/b", "arm/c"), task="t",
+                         rights=rights or {"license": "mit", "origin": "test"})
 
 
 PROV = {"provenance": "test:sink@1"}
@@ -104,9 +93,8 @@ def unknown_origin(tmp_path, mode, ws=None, **kw):
 
 
 def copy_through_sink(eps, tmp_path, name="copy", mode=None, group="episode", ws=None):
-    written = write_sessions(
-        eps, target(tmp_path / name, mode, ws), {"provenance": f"copy:{name}"}, nominal_hz=HZ, group=group
-    )
+    written = write_sessions(eps, target(tmp_path / name, mode, ws), {"provenance": f"copy:{name}"}, nominal_hz=HZ,
+                             group=group)
     idx = Index(tmp_path / f"{name}_idx")
     index_and_gate_all(written, idx)
     return idx
@@ -171,12 +159,8 @@ def test_the_most_restrictive_claim_wins_where_sources_combine(tmp_path):
     idx = copy_through_sink([ep(rights=known), ep(rights=unknown)], tmp_path, "mix", group="dataset")
     assert all(e.rights.license is None and LICENSE_UNKNOWN in e.rights.restrictions for e in idx.episodes())
     idx = copy_through_sink([ep(rights=known), ep(rights=other)], tmp_path, "two", group="dataset")
-    assert all(
-        e.rights.license is None
-        and LICENSE_CONFLICT in e.rights.restrictions
-        and LICENSE_UNKNOWN in e.rights.restrictions
-        for e in idx.episodes()
-    )
+    assert all(e.rights.license is None and LICENSE_CONFLICT in e.rights.restrictions
+               and LICENSE_UNKNOWN in e.rights.restrictions for e in idx.episodes())
     idx = copy_through_sink([ep(rights=known), ep(rights=known)], tmp_path, "same", group="dataset")
     assert {e.rights.license for e in idx.episodes()} == {"mit"}
     idx = copy_through_sink([ep(rights={"license": "mit", "restrictions": "no_commercial"})], tmp_path, "r")
@@ -184,21 +168,15 @@ def test_the_most_restrictive_claim_wins_where_sources_combine(tmp_path):
 
 
 def test_a_batch_claim_cannot_clear_an_episode_claim(tmp_path):
-    written = write_sessions(
-        [ep(rights={"license": "unknown"})],
-        target(tmp_path / "raw"),
-        {"provenance": "x", "license": "mit"},
-        nominal_hz=HZ,
-    )
+    written = write_sessions([ep(rights={"license": "unknown"})], target(tmp_path / "raw"),
+                             {"provenance": "x", "license": "mit"}, nominal_hz=HZ)
     idx = Index(tmp_path / "idx")
     index_and_gate_all(written, idx)
     assert LICENSE_UNKNOWN in idx.episodes()[0].rights.restrictions
 
 
 def test_an_import_that_claims_nothing_is_unknown(tmp_path):
-    written = write_sessions(
-        [ep(rights={"origin": "nowhere"})], target(tmp_path / "raw"), {"provenance": "x"}, nominal_hz=HZ
-    )
+    written = write_sessions([ep(rights={"origin": "nowhere"})], target(tmp_path / "raw"), {"provenance": "x"}, nominal_hz=HZ)
     idx = Index(tmp_path / "idx")
     index_and_gate_all(written, idx)
     assert LICENSE_UNKNOWN in idx.episodes()[0].rights.restrictions
@@ -211,9 +189,8 @@ def test_a_person_clears_an_unknown_licence_in_the_index_and_raw_keeps_the_claim
     people = rights_people(tmp_path)
     root = write_dataset(tmp_path / "ds", episodes=1, frames=20, license=None)
     src = LeRobotImport(root)
-    written = write_sessions(
-        src.episodes(9), target(tmp_path / "raw", ws=people.ws), src.provenance(), nominal_hz=src.fps
-    )
+    written = write_sessions(src.episodes(9), target(tmp_path / "raw", ws=people.ws), src.provenance(),
+                             nominal_hz=src.fps)
     idx = Index(tmp_path / "idx")
     index_and_gate_all(written, idx)
     (e,) = idx.episodes()
@@ -239,9 +216,8 @@ def test_a_person_clears_an_unknown_licence_in_the_index_and_raw_keeps_the_claim
 
 def test_a_conflict_is_cleared_the_same_way_and_the_latest_decision_wins(tmp_path):
     people = rights_people(tmp_path)
-    idx = copy_through_sink(
-        [ep(rights={"license": "mit"}), ep(rights={"license": "gpl-3.0"})], tmp_path, "c", group="dataset", ws=people.ws
-    )
+    idx = copy_through_sink([ep(rights={"license": "mit"}), ep(rights={"license": "gpl-3.0"})], tmp_path, "c",
+                            group="dataset", ws=people.ws)
     e = idx.episodes()[0]
     assert LICENSE_CONFLICT in e.rights.restrictions
     idx.add_label(e.id, "license", "mit", member_id=people.admin, time_ns=1, meta=people.meta)
@@ -258,17 +234,8 @@ def test_a_forged_licence_row_without_a_member_decides_nothing(tmp_path):
     index_and_gate_all(written, idx)
     (e,) = idx.episodes()
     rows = idx.rows("label")
-    rows.append(
-        {
-            "workspace_id": e.workspace_id,
-            "session_id": e.session_id,
-            "episode_id": e.id,
-            "key": "license",
-            "value": "mit",
-            "member_id": None,
-            "time_ns": 1,
-        }
-    )
+    rows.append({"workspace_id": e.workspace_id, "session_id": e.session_id, "episode_id": e.id, "key": "license",
+                 "value": "mit", "member_id": None, "time_ns": 1})
     idx._write("label", rows)
     assert LICENSE_UNKNOWN in idx.episode(e.id).rights.restrictions
 
@@ -286,13 +253,8 @@ def test_a_refusal_on_episode_3_leaves_no_session_behind(tmp_path):
     src = refusing_dataset(tmp_path)
     eps = list(src.episodes(99))
     bad = eps[2]
-    eps[2] = SourceEpisode(
-        source=bad.source,
-        frames=bad.frames,
-        action_names=tuple(reversed(bad.action_names)),
-        task=bad.task,
-        rights=bad.rights,
-    )  # a joint order the first two do not have
+    eps[2] = SourceEpisode(source=bad.source, frames=bad.frames, action_names=tuple(reversed(bad.action_names)),
+                           task=bad.task, rights=bad.rights)  # a joint order the first two do not have
     raw = tmp_path / "raw"
     with pytest.raises(SinkRefused, match="episode 2"):
         write_sessions(eps, target(raw), src.provenance(), nominal_hz=src.fps)
@@ -476,13 +438,8 @@ def test_the_command_refuses_a_sink_problem_before_it_creates_a_station(tmp_path
     monkeypatch.setenv("RPLAT_HOME", str(home))
     root = write_dataset(tmp_path / "ds", episodes=3, frames=10)
     # a joint name the sink cannot use: it only sees names with a slash or whitespace when it writes
-    edit_info(
-        root,
-        lambda d: [
-            d["features"][k].__setitem__("names", ["a b", "c", "d", "e", "f", "g"])
-            for k in ("action", "observation.state")
-        ],
-    )
+    edit_info(root, lambda d: [d["features"][k].__setitem__("names", ["a b", "c", "d", "e", "f", "g"])
+                               for k in ("action", "observation.state")])
     r = CliRunner().invoke(build_app(), ["import", "lerobot", str(root)])
     assert r.exit_code in (2,) or r.exit_code == 0
     if r.exit_code == 2:
@@ -510,19 +467,16 @@ def test_info_readme_and_tasks_are_the_hashed_bytes_too(tmp_path):
     (root / "README.md").write_text("---\nlicense: proprietary\n---\n")
     edit_info(root, lambda d: d.__setitem__("fps", 5))
     assert src.license == "mit" and src.fps == 30.0
-    assert (
-        src.provenance()["files"]["README.md"]
-        == hashlib.sha256(b"---\nlicense: mit\ntags:\n- LeRobot\n---\n\nA fixture dataset.\n").hexdigest()
-    )
+    assert src.provenance()["files"]["README.md"] == hashlib.sha256(b"---\nlicense: mit\ntags:\n- LeRobot\n---\n"
+                                                                  b"\nA fixture dataset.\n").hexdigest()
 
 
 # ---------------------------------------------------------------- P2: real or sim is never guessed from a name
 
 
 def test_a_directory_name_does_not_reclassify_real_data(tmp_path):
-    root = write_dataset(
-        tmp_path / "simpson" / "real_dataset", episodes=1, frames=10, robot_type="so101_follower", source=None
-    )
+    root = write_dataset(tmp_path / "simpson" / "real_dataset", episodes=1, frames=10, robot_type="so101_follower",
+                         source=None)
     with pytest.raises(ImportRefused, match="a name is not evidence"):
         LeRobotImport(root)
     assert list(LeRobotImport(root, source="real").episodes(9))[0].source == "real"
@@ -590,29 +544,16 @@ def test_a_rollout_copy_reads_back_as_frames_with_its_lineage(tmp_path, kind):
     assert len(again) == 2
 
 
-@pytest.mark.parametrize(
-    "why,mutate,match",
-    [
-        ("a policy step with no lineage", lambda i, f: None, "needs its policy call id"),
-        ("a call id with no offset", lambda i, f: f["observations"].update({LINEAGE_CALL: "pc_x"}), "come together"),
-        ("an offset with no call id", lambda i, f: f["observations"].update({LINEAGE_OFFSET: 1}), "come together"),
-        (
-            "a bad call id",
-            lambda i, f: f["observations"].update({LINEAGE_CALL: "nope", LINEAGE_OFFSET: 0}),
-            "bad policy call",
-        ),
-        (
-            "a negative offset",
-            lambda i, f: f["observations"].update({LINEAGE_CALL: "pc_x", LINEAGE_OFFSET: -1}),
-            "bad chunk offset",
-        ),
-        (
-            "a float offset",
-            lambda i, f: f["observations"].update({LINEAGE_CALL: "pc_x", LINEAGE_OFFSET: 1.5}),
-            "bad chunk offset",
-        ),
-    ],
-)
+@pytest.mark.parametrize("why,mutate,match", [
+    ("a policy step with no lineage", lambda i, f: None, "needs its policy call id"),
+    ("a call id with no offset", lambda i, f: f["observations"].update({LINEAGE_CALL: "pc_x"}), "come together"),
+    ("an offset with no call id", lambda i, f: f["observations"].update({LINEAGE_OFFSET: 1}), "come together"),
+    ("a bad call id", lambda i, f: f["observations"].update({LINEAGE_CALL: "nope", LINEAGE_OFFSET: 0}), "bad policy call"),
+    ("a negative offset", lambda i, f: f["observations"].update({LINEAGE_CALL: "pc_x", LINEAGE_OFFSET: -1}),
+     "bad chunk offset"),
+    ("a float offset", lambda i, f: f["observations"].update({LINEAGE_CALL: "pc_x", LINEAGE_OFFSET: 1.5}),
+     "bad chunk offset"),
+])
 def test_the_sink_refuses_lineage_it_cannot_write_honestly(tmp_path, why, mutate, match):
     control = "policy" if why == "a policy step with no lineage" else "human"
     with pytest.raises(SinkRefused, match=match):
@@ -698,17 +639,8 @@ def test_unknown_licence_cannot_be_exported_even_after_a_rebuild_with_a_forged_l
     src, idx, raw = imported(tmp_path, license=None)
     e = idx.episodes()[0]
     rows = idx.rows("label")
-    rows.append(
-        {
-            "workspace_id": e.workspace_id,
-            "session_id": e.session_id,
-            "episode_id": e.id,
-            "key": "allowed_export",
-            "value": "lerobot",
-            "member_id": "mem_x",
-            "time_ns": 1,
-        }
-    )
+    rows.append({"workspace_id": e.workspace_id, "session_id": e.session_id, "episode_id": e.id,
+                 "key": "allowed_export", "value": "lerobot", "member_id": "mem_x", "time_ns": 1})
     idx._write("label", rows)
     assert idx.episode(e.id).allowed_exports == ()
     idx.rebuild(raw)
@@ -727,7 +659,6 @@ def test_the_hub_fetch_probes_leave_nothing_behind(tmp_path):
             if "/api/datasets/" in req.url.path:
                 return httpx.Response(200, json={"sha": sha, "siblings": siblings})
             return httpx.Response(200, content=body)
-
         return httpx.Client(transport=httpx.MockTransport(handler))
 
     def sib(name, size=len(body), lfs=None):
@@ -754,5 +685,4 @@ def test_the_hub_fetch_probes_leave_nothing_behind(tmp_path):
             assert name in ("bad_sha", "size_lie")
             assert [p for p in dest.rglob("*")] == [] or all(p.is_dir() is False or True for p in dest.rglob("*"))
             assert not any(p.is_file() for p in dest.rglob("*")) and not any(
-                p.name.endswith(".part") for p in dest.rglob("*")
-            )
+                p.name.endswith(".part") for p in dest.rglob("*"))

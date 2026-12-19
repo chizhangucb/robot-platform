@@ -3,7 +3,6 @@
 A teleop device states ``engaged_signal`` when its ``engaged`` can be False. The SO-101 leader states it only with a
 pedal, and the fake-bus leader follows the same rule. ``Takeover.bind`` refuses leader drive on a device that does not
 state it; teleop without takeover, and takeover with leader drive off, still run on a pedal-free leader."""
-
 import numpy as np
 import pytest
 from b13_kit import HOLD, EveryStation, run_takeover
@@ -34,14 +33,10 @@ def spent(clean_stations):
 # ---------------------------------------------------------------- box 1: the device states it
 
 
-@pytest.mark.parametrize(
-    "make",
-    [
-        lambda **kw: SO101Leader("LEADER-0001", FAKE_CALIBRATION, **kw),
-        lambda **kw: SO101LeaderFakeBus(**kw),
-    ],
-    ids=["so101_leader", "so101_leader_fakebus"],
-)
+@pytest.mark.parametrize("make", [
+    lambda **kw: SO101Leader("LEADER-0001", FAKE_CALIBRATION, **kw),
+    lambda **kw: SO101LeaderFakeBus(**kw),
+], ids=["so101_leader", "so101_leader_fakebus"])
 def test_an_so101_leader_states_an_engaged_signal_only_with_a_pedal(make):
     bare = make()
     assert not bare.has("engaged_signal") and bare.has("leader_sync")
@@ -110,21 +105,13 @@ def test_teleop_without_takeover_runs_on_a_pedal_free_leader():
     try:
         pose = np.asarray(leader.read().values)
         t = [1_000_000_000]
-        driver = TeleopDriver(
-            leader,
-            arm="follower",
-            joints=JOINTS,
-            horizon=5,
-            dt=0.02,
-            clock_ns=lambda: t[0],
-            max_step={j: 0.05 for j in JOINTS},
-            max_speed={j: 2.0 for j in JOINTS},
-            steps_per_call=5,
-        )
+        driver = TeleopDriver(leader, arm="follower", joints=JOINTS, horizon=5, dt=0.02, clock_ns=lambda: t[0],
+                              max_step={j: 0.05 for j in JOINTS}, max_speed={j: 2.0 for j in JOINTS},
+                              steps_per_call=5)
         for _ in range(3):
             t[0] += 100_000_000
             chunk = driver.infer(PolicyInput(observations={"follower/joint_states": pose}, time_ns=t[0]))
         assert driver.reads_engaged == 3  # every reading engaged: the follower follows the leader
-        assert np.allclose(np.asarray(chunk.data[: len(JOINTS)]), pose, atol=0.01)
+        assert np.allclose(np.asarray(chunk.data[:len(JOINTS)]), pose, atol=0.01)
     finally:
         leader.disconnect()

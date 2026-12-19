@@ -6,7 +6,6 @@
 2. A checkpoint with any recorded regression is never a baseline or a restore target: the baseline, the verdicts it
    depends on and the commit are read and written under one lock.
 """
-
 from __future__ import annotations
 
 import json
@@ -21,18 +20,9 @@ from rplat.adapters.meta.fake import FakeMetaStore
 from rplat.cli import build_app
 from rplat.data.session import SessionReader
 from rplat.improve.checkpoint import CheckpointRefused, TrainRecipe, train_checkpoint
-from rplat.improve.promote import (
-    CHECK_EVENT,
-    CheckRefused,
-    PromotionRefused,
-    RegressionRule,
-    append_check,
-    check_regression,
-    history,
-    promote,
-    promotion_id,
-    station_default,
-)
+from rplat.improve.promote import (CHECK_EVENT, CheckRefused, PromotionRefused,
+                                   RegressionRule, append_check, check_regression, history, promote, promotion_id,
+                                   station_default)
 from rplat.schema import Checkpoint, Event, Promotion, Station, Trial, new_id
 from rplat.station.discovery import SimWiring
 from rplat.station.executor import LoadRefused
@@ -57,35 +47,22 @@ def tamper(p, ck_id):
 def outcomes(baseline_only: bool, during=None):
     """Seeded trials: only the baseline succeeds (a regression), or every trial succeeds (a pass). ``during`` runs
     while the trials run, before the verdict is recorded."""
-
     def run(platform, plan, **k):
         base = min(plan.trials, key=lambda s: s.index).checkpoint_id
-        out = [
-            platform.meta.put(
-                Trial(
-                    workspace_id=plan.workspace_id,
-                    plan_id=plan.id,
-                    index=s.index,
-                    checkpoint_id=s.checkpoint_id,
-                    station_id=s.station_id,
-                    initial_condition=s.initial_condition,
-                    success=(s.checkpoint_id == base) if baseline_only else True,
-                    judge_id=sim_truth_id(platform.meta, plan.workspace_id),
-                )
-            )
-            for s in plan.trials
-        ]
+        out = [platform.meta.put(Trial(
+            workspace_id=plan.workspace_id, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
+            station_id=s.station_id, initial_condition=s.initial_condition,
+            success=(s.checkpoint_id == base) if baseline_only else True,
+            judge_id=sim_truth_id(platform.meta, plan.workspace_id))) for s in plan.trials]
         if during is not None:
             during()
         return out
-
     return run
 
 
 def start(p, **k):
-    return run_sim_session(
-        p, SimWiring(), episodes=1, workspace_id=WS, sim_time=True, threaded=False, allow_fakes=True, episode_s=0.1, **k
-    )
+    return run_sim_session(p, SimWiring(), episodes=1, workspace_id=WS, sim_time=True, threaded=False,
+                           allow_fakes=True, episode_s=0.1, **k)
 
 
 def loads(r):
@@ -102,12 +79,8 @@ def sessions(p):
 
 
 def third(p, pr):
-    ck = train_checkpoint(
-        p,
-        revision_id=pr.revision,
-        recipe=TrainRecipe.from_dict(recipe_dict(name="third", steps=7)),
-        member_id=pr.member,
-    ).checkpoint.id
+    ck = train_checkpoint(p, revision_id=pr.revision, recipe=TrainRecipe.from_dict(recipe_dict(name="third", steps=7)),
+                          member_id=pr.member).checkpoint.id
     _measure(p, ck)
     return ck
 
@@ -122,16 +95,10 @@ def test_a_start_with_no_policy_runs_the_promoted_checkpoint(pair):
     assert r.stopped is None and r.episodes[0].ticks > 0
     assert r.checkpoint_id == pr.good and loads(r) == [pr.good]
     assert (r.selected_by, r.promotion_id) == ("promotion", rec.id)
-    assert selected(p, r.session_id) == [
-        {
-            "session_id": r.session_id,
-            "checkpoint_id": pr.good,
-            "policy_adapter": p.meta.get(Checkpoint, pr.good).policy_adapter,
-            "selected_by": "promotion",
-            "promotion_id": rec.id,
-            "runs": {"adapter": "in_process"},
-        }
-    ]
+    assert selected(p, r.session_id) == [{"session_id": r.session_id, "checkpoint_id": pr.good,
+                                          "policy_adapter": p.meta.get(Checkpoint, pr.good).policy_adapter,
+                                          "selected_by": "promotion", "promotion_id": rec.id,
+                                          "runs": {"adapter": "in_process"}}]
 
 
 def test_a_start_after_a_restore_runs_the_restored_checkpoint(pair):
@@ -245,9 +212,8 @@ def test_concurrent_regression_cannot_leave_a_bad_baseline(pair):
 
     def put_if_unmoved(rec, expect):
         if isinstance(rec, Promotion) and rec.checkpoint_id == c and not fired:
-            fired.append(
-                check_regression(p, rule=RULE, runner=outcomes(True, during=lambda: tamper(p, pr.good)), **kw(pr))
-            )
+            fired.append(check_regression(p, rule=RULE, runner=outcomes(True, during=lambda: tamper(p, pr.good)),
+                                          **kw(pr)))
         return real(rec, expect)
 
     p.meta.put_if_unmoved = put_if_unmoved
@@ -269,9 +235,8 @@ def test_a_regression_recorded_after_a_promotion_is_never_restored_to(pair):
     promote(p, pr.worse, **kw(pr))
     assert check_regression(p, rule=RULE, runner=outcomes(False), **kw(pr)).status == "passed"
     landed = []
-    late = check_regression(
-        p, rule=RULE, runner=outcomes(True, during=lambda: landed.append(promote(p, c, **kw(pr)))), **kw(pr)
-    )
+    late = check_regression(p, rule=RULE, runner=outcomes(True, during=lambda: landed.append(promote(p, c, **kw(pr)))),
+                            **kw(pr))
     assert landed[0].previous_checkpoint_id == pr.worse  # B was clean when C landed
     assert late.status == "regressed" and late.restored is None  # C landed meanwhile: nothing restored over it
     assert late.restore_event.type == "restore_superseded"  # the station runs C correctly: no alarm (CHI-1024)
@@ -295,37 +260,18 @@ def _rows(meta, ws, cks):
     sta = meta.put(Station(workspace_id=ws, name="sim6"))
     prev, out = None, []
     for i, ck in enumerate(cks):
-        out.append(
-            meta.put(
-                Promotion(
-                    id=promotion_id(ws, sta.id, i),
-                    workspace_id=ws,
-                    station_id=sta.id,
-                    checkpoint_id=ck,
-                    previous_checkpoint_id=prev,
-                    approved_by=new_id("mem"),
-                    action="promote",
-                )
-            )
-        )
+        out.append(meta.put(Promotion(id=promotion_id(ws, sta.id, i), workspace_id=ws, station_id=sta.id,
+                                      checkpoint_id=ck, previous_checkpoint_id=prev, approved_by=new_id("mem"),
+                                      action="promote")))
         prev = ck
     return sta, out
 
 
 def _verdict(meta, ws, sta, row, regressed):
     """A verdict on ``row`` against its recorded baseline, written by the one verdict writer."""
-    return append_check(
-        meta,
-        workspace_id=ws,
-        station_id=sta.id,
-        data={
-            "promotion_id": row.id,
-            "checkpoint_id": row.checkpoint_id,
-            "baseline_id": row.previous_checkpoint_id,
-            "regressed": regressed,
-            "reasons": ["x"],
-        },
-    )
+    return append_check(meta, workspace_id=ws, station_id=sta.id, data={
+        "promotion_id": row.id, "checkpoint_id": row.checkpoint_id, "baseline_id": row.previous_checkpoint_id,
+        "regressed": regressed, "reasons": ["x"]})
 
 
 def _seed_regression(meta, ws, sta, row):
@@ -334,17 +280,10 @@ def _seed_regression(meta, ws, sta, row):
     from rplat.improve.promote import check_id
 
     h = history(meta, ws, sta.id)
-    return meta.put_if_unmoved(
-        Event(
-            id=check_id(ws, sta.id, len(h.checks)),
-            workspace_id=ws,
-            station_id=sta.id,
-            type=CHECK_EVENT,
-            severity="warn",
-            data={"promotion_id": row.id, "checkpoint_id": row.checkpoint_id, "regressed": True, "reasons": ["seeded"]},
-        ),
-        h.versions,
-    )
+    return meta.put_if_unmoved(Event(id=check_id(ws, sta.id, len(h.checks)), workspace_id=ws, station_id=sta.id,
+                                     type=CHECK_EVENT, severity="warn", data={
+                                         "promotion_id": row.id, "checkpoint_id": row.checkpoint_id,
+                                         "regressed": True, "reasons": ["seeded"]}), h.versions)
 
 
 @pytest.fixture
@@ -392,9 +331,8 @@ def test_no_clean_restore_target_leaves_no_runnable_default(unit, monkeypatch):
 
 def test_a_pass_against_a_baseline_found_regressed_meanwhile_decides_nothing(unit, monkeypatch):
     meta, ws, sta, (ra, rb, rc), task = unit
-    res = _check_c(
-        meta, ws, sta, task, monkeypatch, during=lambda: _verdict(meta, ws, sta, rb, True), baseline_only=False
-    )
+    res = _check_c(meta, ws, sta, task, monkeypatch, during=lambda: _verdict(meta, ws, sta, rb, True),
+                   baseline_only=False)
     assert res.status == "incomplete" and res.event.data["regressed"] is None
     assert any("decides nothing" in r for r in res.reasons)
 
@@ -409,14 +347,8 @@ def test_a_check_with_no_clean_baseline_is_refused(unit, monkeypatch):
 
 def test_a_check_written_outside_its_sequence_refuses_the_history(unit):
     meta, ws, sta, rows, task = unit
-    meta.put(
-        Event(
-            workspace_id=ws,
-            station_id=sta.id,
-            type=CHECK_EVENT,
-            data={"promotion_id": rows[1].id, "regressed": False, "reasons": ["x"]},
-        )
-    )
+    meta.put(Event(workspace_id=ws, station_id=sta.id, type=CHECK_EVENT,
+                   data={"promotion_id": rows[1].id, "regressed": False, "reasons": ["x"]}))
     with pytest.raises(PromotionRefused, match="not in its regression check sequence"):
         history(meta, ws, sta.id)
 
@@ -435,15 +367,8 @@ def _check_c(meta, ws, sta, task, monkeypatch, *, during, baseline_only):
         return real_get(cls, id_)
 
     monkeypatch.setattr(meta, "get", get)
-    return check_regression(
-        _Platform(meta),
-        member_id=new_id("mem"),
-        workspace_id=ws,
-        rule=RULE,
-        wiring=_Wiring(),
-        allow_fakes=True,
-        runner=outcomes(baseline_only, during=during),
-    )
+    return check_regression(_Platform(meta), member_id=new_id("mem"), workspace_id=ws, rule=RULE, wiring=_Wiring(),
+                            allow_fakes=True, runner=outcomes(baseline_only, during=during))
 
 
 # ---------------------------------------------------------------- live lane: a run stopped part way (kill -9)
@@ -533,10 +458,8 @@ def _edit_record(home, kind, rid, change):
     db.close()
 
 
-@pytest.mark.parametrize(
-    "what",
-    ["no_op", "steps_per_call", "horizon", "rate_hz", "recipe_sha256", "norm_stats_episode_ids", "norm_stats_names"],
-)
+@pytest.mark.parametrize("what", ["no_op", "steps_per_call", "horizon", "rate_hz", "recipe_sha256",
+                                  "norm_stats_episode_ids", "norm_stats_names"])
 def test_an_edited_checkpoint_or_norm_stats_record_is_refused_by_name(pair, what):
     from rplat.platform import Platform
 
@@ -587,13 +510,8 @@ def test_a_second_yes_to_a_used_request_does_not_run_the_job_again(trained):
     d = dict(RUNGS[0].default_recipe)
     d["train"] = {**d["train"], "steps": 20}
     cfg = RecipeConfig.from_dict(d)
-    k = dict(
-        revision_id=trained.revised.revision.id,
-        member_id=trained.member,
-        workspace_id=WS,
-        policy=policy(cap="50.00", ask="5.00"),
-        quote=estimate("7.50", provider="local"),
-    )
+    k = dict(revision_id=trained.revised.revision.id, member_id=trained.member, workspace_id=WS,
+             policy=policy(cap="50.00", ask="5.00"), quote=estimate("7.50", provider="local"))
     from rplat.improve.ledger import ApprovalNeeded
 
     with pytest.raises(ApprovalNeeded) as e:
@@ -611,9 +529,8 @@ def test_a_second_yes_to_a_used_request_does_not_run_the_job_again(trained):
     assert len(p.meta.find(TrainingJob)) == jobs
 
 
-@pytest.mark.parametrize(
-    "v", ["1E+30", "9" * 40, "1E+2", "1_000", "١٢", "-0", "+1", "1.", ".5", "0x10", "1,00", " 1 2 "]
-)
+@pytest.mark.parametrize("v", ["1E+30", "9" * 40, "1E+2", "1_000", "١٢", "-0", "+1", "1.", ".5", "0x10",
+                               "1,00", " 1 2 "])
 def test_money_is_plain_digits_only_and_never_crashes(v):
     from rplat.improve.ledger import money
 

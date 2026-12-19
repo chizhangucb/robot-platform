@@ -1,6 +1,5 @@
 """B07 review round 1 (PR 92): verify reads both sides fresh, synced means the server holds it now, station retention
 keeps what has not reached the server, and a server key has one writer. Each test fails on e681324."""
-
 import os
 import shutil
 import sqlite3
@@ -49,6 +48,7 @@ def _swap_same_size(path, data):
     os.chmod(path, 0o644)
     path.write_bytes(data)
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))  # size and mtime as they were
+
 
 
 def test_verify_finds_a_station_file_swapped_for_other_bytes_of_the_same_size(tmp_path):
@@ -249,9 +249,8 @@ def test_retention_recovery_aborts_an_interrupted_delete_of_an_unsynced_session(
     rig.net.up = False
     rig.syncer.drain(0)
     # a run that died mid-delete left its marker (one naming no lease counts as over: recovery resolves it)
-    rig.station.meta.put(
-        Event(workspace_id=ses.workspace_id, type=retention.DELETING, session_id=ses.id, data={"keys": [key]})
-    )
+    rig.station.meta.put(Event(workspace_id=ses.workspace_id, type=retention.DELETING, session_id=ses.id,
+                               data={"keys": [key]}))
     out = retention.recover(ds)
     v = {x.session_id: x for x in out}[ses.id]
     assert v.keep and v.reason == "has_dependents" and "unsynced" in v.dependents, v.to_dict()
@@ -325,17 +324,9 @@ def test_two_stations_syncing_to_one_server_never_write_the_same_key(tmp_path):
     from rplat.station.loop import run_sim_session
     from rplat.station import snapshot as snap
 
-    b = run_sim_session(
-        b_station,
-        SimWiring(control_hz=50.0),
-        episodes=1,
-        episode_s=0.5,
-        sim_time=True,
-        threaded=False,
-        workspace_id=snap.LOCAL_WORKSPACE_ID,
-        allow_fakes=True,
-        policy_name="scripted",
-    )
+    b = run_sim_session(b_station, SimWiring(control_hz=50.0), episodes=1, episode_s=0.5, sim_time=True,
+                        threaded=False, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True,
+                        policy_name="scripted")
     shared = content_key(b"the same artifact")
     for st, notes in ((rig.station, b"station a notes"), (b_station, b"station b notes")):
         st.blob.put("shared/notes.bin", notes)  # a key both stations hold, with other bytes

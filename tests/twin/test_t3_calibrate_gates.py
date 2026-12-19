@@ -1,7 +1,6 @@
 """T3 (CHI-996, CHI-997, CHI-1000): a gate result carries its evidence source, a hand-edited sysid.json is refused,
 the saved fit is re-run before it backs a contact pass, a scale range on a 0 value is refused by name, and calibrate
 says how to set a time step it cannot run. Each test failed on origin/main before the fix."""
-
 import json
 import re
 from pathlib import Path
@@ -24,9 +23,8 @@ from rplat.twin.sysid import SysIdError, SysIdResult, identify
 
 def _fit(scene, seed=1):
     trials = make_trials(24)
-    return identify(
-        scene, toy, specs(), trials, real(trials), seed=seed, tolerance=0.01, sim_config=live.effective_config
-    )
+    return identify(scene, toy, specs(), trials, real(trials), seed=seed, tolerance=0.01,
+                    sim_config=live.effective_config)
 
 
 @pytest.fixture(scope="module")
@@ -51,13 +49,8 @@ def _twin_dir(tmp_path, r, base):
 
 
 def _evidence(r, scene):
-    return {
-        "scene_digest": scene.digest(),
-        "run_id": r.run_id,
-        "predicted": list(r.heldout_predicted),
-        "observed": list(r.heldout_observed),
-        "tolerance": r.tolerance,
-    }
+    return {"scene_digest": scene.digest(), "run_id": r.run_id, "predicted": list(r.heldout_predicted),
+            "observed": list(r.heldout_observed), "tolerance": r.tolerance}
 
 
 # ---------------------------------------------------------------------------------- CHI-997 the source travels with it
@@ -126,17 +119,14 @@ def test_the_gate_record_is_written_whole(tmp_path, trial_scene, monkeypatch):
 # ---------------------------------------------------------------------------------- CHI-1000 a hand-edited sysid.json
 
 
-@pytest.mark.parametrize(
-    "field,edit",
-    [
-        ("fitted", lambda v: [v[0] * 1.01, v[1]]),
-        ("std_err", lambda v: [x / 2 for x in v]),
-        ("heldout_predicted", lambda v: [x + 1e-4 for x in v]),
-        ("fit_predicted", lambda v: [x + 1e-4 for x in v]),
-        ("max_corr", lambda v: [x / 2 for x in v]),
-        ("optimizer_status", lambda v: 1 if v != 1 else 2),
-    ],
-)
+@pytest.mark.parametrize("field,edit", [
+    ("fitted", lambda v: [v[0] * 1.01, v[1]]),
+    ("std_err", lambda v: [x / 2 for x in v]),
+    ("heldout_predicted", lambda v: [x + 1e-4 for x in v]),
+    ("fit_predicted", lambda v: [x + 1e-4 for x in v]),
+    ("max_corr", lambda v: [x / 2 for x in v]),
+    ("optimizer_status", lambda v: 1 if v != 1 else 2),
+])
 def test_a_hand_edited_result_file_no_longer_matches_its_run_id(two_fits, field, edit):
     _base, a, _b = two_fits
     d = json.loads(a.to_json())
@@ -203,11 +193,8 @@ def test_the_one_way_format_and_the_standin_physics_are_written_down():
 @pytest.mark.parametrize("key,index", [("physics.joint.elbow_flex.armature", None), ("physics.ball.friction", 0)])
 def test_a_scale_range_on_a_zero_value_is_refused_by_name(trial_scene, key, index):
     """Any scale of 0 is 0: before, the range drew 0 every time and said nothing."""
-    scene = (
-        trial_scene.with_value(key, 0.0, "measured", "zero")
-        if index is None
-        else trial_scene.with_element(key, index, 0.0, "measured", "zero")
-    )
+    scene = trial_scene.with_value(key, 0.0, "measured", "zero") if index is None else \
+        trial_scene.with_element(key, index, 0.0, "measured", "zero")
     rng = {"key": key, "low": 0.8, "high": 1.2, "mode": "scale", **({} if index is None else {"index": index})}
     cfg = Randomization.build({"seed": 1, "ranges": [rng]})
     name = key if index is None else f"{key}[{index}]"

@@ -9,7 +9,6 @@
 8. A licence decision needs a real member, with a role that may decide rights, checked through A13.
 
 The crash at every instruction is in ``test_import_crash_points.py``."""
-
 import json
 import os
 import threading
@@ -41,18 +40,10 @@ def ep(n=40, *, frozen=False):
     for i in range(n):
         q = np.zeros(3) if frozen else np.array([0.01 * i, 0.02 * i, 0.03 * i])
         a = np.array([0.5 * i] * 3) if frozen else q + 0.01
-        frames.append(
-            SourceFrame(
-                time_ns=i * 33_333_333, observations={"arm/joint_states": q}, control_source="human", action=tuple(a)
-            )
-        )
-    return SourceEpisode(
-        source="real",
-        frames=tuple(frames),
-        action_names=("arm/a", "arm/b", "arm/c"),
-        task="t",
-        rights={"license": "mit", "origin": "test"},
-    )
+        frames.append(SourceFrame(time_ns=i * 33_333_333, observations={"arm/joint_states": q}, control_source="human",
+                                  action=tuple(a)))
+    return SourceEpisode(source="real", frames=tuple(frames), action_names=("arm/a", "arm/b", "arm/c"), task="t",
+                         rights={"license": "mit", "origin": "test"})
 
 
 def mcaps(d):
@@ -321,25 +312,16 @@ def test_a_readme_listing_two_licences_is_a_conflict_and_never_exportable(tmp_pa
     assert ev["data"]["license_readme"] == ["mit", "cc-by-nc-nd-4.0"]  # every value is in raw
 
 
-@pytest.mark.parametrize(
-    "card,clear",
-    [
-        ("license: [mit, MIT]", "mit"),
-        ("license: [apache-2.0]", "apache-2.0"),
-        ("license: 5", None),
-        ("license: [mit, 5]", None),
-        ("license: {a: b}", None),
-    ],
-)
+@pytest.mark.parametrize("card,clear", [("license: [mit, MIT]", "mit"), ("license: [apache-2.0]", "apache-2.0"),
+                                        ("license: 5", None), ("license: [mit, 5]", None), ("license: {a: b}", None)])
 def test_one_licence_named_twice_is_one_and_a_value_that_is_not_a_name_is_unknown(tmp_path, card, clear):
     root = write_dataset(tmp_path / "ds", episodes=1, frames=10, license=None)
     (root / "README.md").write_text(f"---\n{card}\n---\n")
     assert LeRobotImport(root).license == clear
 
 
-@pytest.mark.parametrize(
-    "readme", [b"---\nlicense: [mit\n---\n", b"---\nlicense: mit\n", b"\xff\xfe---\n", b"---\n- a list\n---\n"]
-)
+@pytest.mark.parametrize("readme", [b"---\nlicense: [mit\n---\n", b"---\nlicense: mit\n", b"\xff\xfe---\n",
+                                    b"---\n- a list\n---\n"])
 def test_a_readme_front_matter_that_cannot_be_read_is_unknown_not_unstated(tmp_path, readme):
     root = write_dataset(tmp_path / "ds", episodes=1, frames=10, license=None, info_license="mit")
     (root / "README.md").write_bytes(readme)
@@ -357,9 +339,8 @@ def test_an_unsupported_unit_on_one_stream_is_refused_with_the_stream_and_value_
         LeRobotImport(root)
 
 
-@pytest.mark.parametrize(
-    "where,value", [("info", "furlongs"), ("info", ["rad"] * 6), ("action", None), ("action", 3.14), ("state", "")]
-)
+@pytest.mark.parametrize("where,value", [("info", "furlongs"), ("info", ["rad"] * 6), ("action", None),
+                                         ("action", 3.14), ("state", "")])
 def test_every_unrecognised_unit_is_refused_never_dropped(tmp_path, where, value):
     root = write_dataset(tmp_path / "ds", episodes=1, frames=10)
 
@@ -382,16 +363,13 @@ def test_a_stream_with_no_unit_is_refused_when_the_caller_names_none(tmp_path):
     assert LeRobotImport(root, units="radians").units == "radians"  # the caller states it for every stream
 
 
-@pytest.mark.parametrize(
-    "data",
-    [
-        {"license": "mit", "restrictions": ["no_commercial", 5]},
-        {"license": "mit", "restrictions": {"no": "commercial"}},
-        {"license": "mit", "episodes": ["junk"]},
-        {"license": "mit", "episodes": "junk"},
-        {"license": "mit", "episodes": [{"rights": {"license": "mit", "restrictions": [None]}}]},
-    ],
-)
+@pytest.mark.parametrize("data", [
+    {"license": "mit", "restrictions": ["no_commercial", 5]},
+    {"license": "mit", "restrictions": {"no": "commercial"}},
+    {"license": "mit", "episodes": ["junk"]},
+    {"license": "mit", "episodes": "junk"},
+    {"license": "mit", "episodes": [{"rights": {"license": "mit", "restrictions": [None]}}]},
+])
 def test_a_rights_claim_with_a_part_that_cannot_be_read_is_unknown(data):
     r = claimed_rights(data)
     assert r.license is None and LICENSE_UNKNOWN in r.restrictions
@@ -447,21 +425,15 @@ def unknown_episode(tmp_path):
     people = rights_people(tmp_path)
     root = write_dataset(tmp_path / "ds", episodes=1, frames=20, license=None)
     src = LeRobotImport(root)
-    written = write_sessions(src.episodes(9), target(tmp_path / "raw", people.ws), src.provenance(), nominal_hz=src.fps)
+    written = write_sessions(src.episodes(9), target(tmp_path / "raw", people.ws), src.provenance(),
+                             nominal_hz=src.fps)
     idx = Index(tmp_path / "index")
     index_and_gate_all(written, idx)
     return people, idx, idx.episodes()[0].id
 
 
-@pytest.mark.parametrize(
-    "who,why",
-    [
-        ("made_up", "is not a member"),
-        ("engineer", "deciding rights needs admin"),
-        ("agent", "a person decides rights"),
-        ("removed", "is not a member"),
-    ],
-)
+@pytest.mark.parametrize("who,why", [("made_up", "is not a member"), ("engineer", "deciding rights needs admin"),
+                                     ("agent", "a person decides rights"), ("removed", "is not a member")])
 def test_a_licence_label_from_anyone_but_a_workspace_admin_is_refused(unknown_episode, who, why):
     people, idx, e = unknown_episode
     member = new_id("mem") if who == "made_up" else getattr(people, who)
@@ -554,10 +526,8 @@ def test_one_index_object_shared_by_two_threads_still_serialises_writers(tmp_pat
     written = write_sessions([ep()], target(raw), PROV, nominal_hz=HZ)
     index_and_gate_all(written, idx)
     e = written[0].episode_ids[0]
-    threads = [
-        threading.Thread(target=lambda k=k: [idx.add_label(e, "label", f"t{k}-{i}") for i in range(15)])
-        for k in range(4)
-    ]
+    threads = [threading.Thread(target=lambda k=k: [idx.add_label(e, "label", f"t{k}-{i}") for i in range(15)])
+               for k in range(4)]
     [t.start() for t in threads]
     [t.join() for t in threads]
     assert len(idx.episode(e).labels) == 60  # no write lost to another's switch
@@ -583,22 +553,13 @@ def test_an_episode_index_in_two_files_imports_neither_copy(tmp_path):
 def test_a_station_capture_claim_with_an_unreadable_restriction_is_unknown(tmp_path):
     claim = {"basis": "station_capture", "license": "station_capture", "restrictions": [1]}
     assert LICENSE_UNKNOWN in claimed_rights({"provenance": "p", "episodes": [{"rights": claim}]}).restrictions
-    assert (
-        LICENSE_UNKNOWN
-        not in claimed_rights({"provenance": "p", "episodes": [{"rights": {**claim, "restrictions": ""}}]}).restrictions
-    )
+    assert LICENSE_UNKNOWN not in claimed_rights(
+        {"provenance": "p", "episodes": [{"rights": {**claim, "restrictions": ""}}]}).restrictions
     e = ep()
     raw = tmp_path / "raw"
     idx = Index(tmp_path / "index")
-    index_and_gate_all(
-        write_sessions(
-            [SourceEpisode(source=e.source, frames=e.frames, action_names=e.action_names, task="t", rights=claim)],
-            target(raw),
-            PROV,
-            nominal_hz=HZ,
-        ),
-        idx,
-    )
+    index_and_gate_all(write_sessions([SourceEpisode(source=e.source, frames=e.frames, action_names=e.action_names,
+                                                     task="t", rights=claim)], target(raw), PROV, nominal_hz=HZ), idx)
     (row,) = idx.episodes()
     assert LICENSE_UNKNOWN in row.rights.restrictions
     with pytest.raises(RightsRefused, match="license_unknown"):

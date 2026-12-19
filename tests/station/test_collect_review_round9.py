@@ -9,7 +9,6 @@ why, so an episode off the main thread refuses before it arms. A new scope arms 
 
 Each test failed on fbaa1c2 unless its docstring says it is a guard.
 """
-
 import os
 import signal
 import threading

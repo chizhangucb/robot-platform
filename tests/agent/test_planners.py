@@ -1,5 +1,4 @@
 """Planner tiers: none, rule, fake_llm, and the real model adapters (frontier, local_vlm) with stand-ins."""
-
 from __future__ import annotations
 
 import json
@@ -9,11 +8,9 @@ import pytest
 
 from rplat import slots
 
-TOOLS = [
-    {"name": "sweep", "description": "sweep it", "params": []},
-    {"name": "retract", "description": "lift and rest", "params": []},
-    {"name": "move_to", "description": "go there", "params": ["target"]},
-]
+TOOLS = [{"name": "sweep", "description": "sweep it", "params": []},
+         {"name": "retract", "description": "lift and rest", "params": []},
+         {"name": "move_to", "description": "go there", "params": ["target"]}]
 
 
 def names(steps):
@@ -54,9 +51,8 @@ def test_rule_finds_nothing_rather_than_guessing():
 
 
 def test_rule_with_configured_words_and_each_skill_once():
-    p = slots.create(
-        "planner", "rule", rules=[{"skill": "sweep", "when": ["push the ball"]}, {"skill": "retract", "when": "lift"}]
-    )
+    p = slots.create("planner", "rule", rules=[{"skill": "sweep", "when": ["push the ball"]},
+                                                {"skill": "retract", "when": "lift"}])
     steps = p.plan("push the ball over, lift, then push the ball again", {}, TOOLS)
     assert names(steps) == ["sweep", "retract"]
     assert "push the ball" in steps[0].note
@@ -68,16 +64,8 @@ def test_rule_refuses_a_rule_for_a_skill_not_listed():
         p.plan("dance now", {}, TOOLS)
 
 
-@pytest.mark.parametrize(
-    "ctx, ok",
-    [
-        ({"success": True}, True),
-        ({"success": False}, False),
-        ({}, False),
-        ({"success": None}, False),
-        ({"success": "yes"}, False),
-    ],
-)
+@pytest.mark.parametrize("ctx, ok", [({"success": True}, True), ({"success": False}, False), ({}, False),
+                                     ({"success": None}, False), ({"success": "yes"}, False)])
 def test_check_believes_only_stated_success(ctx, ok):
     for name in ("none", "rule"):
         got, why = slots.create("planner", name).check("x", ctx)
@@ -94,17 +82,14 @@ def test_fake_llm_plans_from_the_instruction_and_records_its_prompt():
     assert "JSON" in system and "sweep" in prompt and "sim6" in prompt
 
 
-@pytest.mark.parametrize(
-    "reply, why",
-    [
-        ("not json", "JSON"),
-        ('{"steps": [{"skill": "dance"}]}', "dance"),
-        ('{"steps": [{"skill": "sweep", "args": {}, "extra": 1}]}', "extra"),
-        ('{"steps": [], "also": 1}', "steps"),
-        ('{"steps": [{"skill": "sweep", "args": [1]}]}', "args"),
-        ('[{"skill": "sweep"}]', "steps"),
-    ],
-)
+@pytest.mark.parametrize("reply, why", [
+    ("not json", "JSON"),
+    ('{"steps": [{"skill": "dance"}]}', "dance"),
+    ('{"steps": [{"skill": "sweep", "args": {}, "extra": 1}]}', "extra"),
+    ('{"steps": [], "also": 1}', "steps"),
+    ('{"steps": [{"skill": "sweep", "args": [1]}]}', "args"),
+    ('[{"skill": "sweep"}]', "steps"),
+])
 def test_a_model_reply_that_is_not_a_clean_plan_is_refused_whole(reply, why):
     p = slots.create("planner", "fake_llm", replies=[reply])
     with pytest.raises(ValueError, match=why):
@@ -169,17 +154,11 @@ def test_frontier_plans_through_the_model_with_the_fallback_on():
     assert "thinking" not in kw and "temperature" not in kw
 
 
-@pytest.mark.parametrize(
-    "reply, why",
-    [
-        (
-            SimpleNamespace(stop_reason="refusal", stop_details=SimpleNamespace(category="cyber"), content=[]),
-            "declined",
-        ),
-        (SimpleNamespace(stop_reason="max_tokens", content=[SimpleNamespace(type="text", text="{")]), "max_tokens"),
-        (SimpleNamespace(stop_reason="end_turn", content=[]), "no text"),
-    ],
-)
+@pytest.mark.parametrize("reply, why", [
+    (SimpleNamespace(stop_reason="refusal", stop_details=SimpleNamespace(category="cyber"), content=[]), "declined"),
+    (SimpleNamespace(stop_reason="max_tokens", content=[SimpleNamespace(type="text", text="{")]), "max_tokens"),
+    (SimpleNamespace(stop_reason="end_turn", content=[]), "no text"),
+])
 def test_frontier_refuses_a_reply_it_cannot_trust(reply, why):
     p, _ = _frontier(reply)
     with pytest.raises(RuntimeError, match=why):

@@ -1,5 +1,4 @@
 """Builds a takeover loop on a sim6 arm in sim time, for the takeover tests. Not a test file."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
@@ -41,9 +40,8 @@ class Hand(Teleop):
         self._t = None
 
     def action_spec(self):
-        return ActionSpec(
-            parts=[ActionPart(arm=ROLE, space="joint_position", reference="absolute", units="rad", components=JOINTS)]
-        )
+        return ActionSpec(parts=[ActionPart(arm=ROLE, space="joint_position", reference="absolute", units="rad",
+                                            components=JOINTS)])
 
     def connect(self):
         pass
@@ -78,9 +76,8 @@ class Holds(Policy):
         return (ObservationPart(key=f"{ROLE}/joint_states", kind="joint_state", role=ROLE, shape=(6,)),)
 
     def action_spec(self):
-        return ActionSpec(
-            parts=[ActionPart(arm=ROLE, space="joint_position", reference="absolute", units="rad", components=JOINTS)]
-        )
+        return ActionSpec(parts=[ActionPart(arm=ROLE, space="joint_position", reference="absolute", units="rad",
+                                            components=JOINTS)])
 
     def load(self, artifact_path):
         pass
@@ -91,12 +88,8 @@ class Holds(Policy):
     def infer(self, inp):
         check_input(self.observation_spec(), inp)
         self.calls += 1
-        return ActionChunk(
-            names=self.action_spec().names,
-            horizon=self.horizon,
-            dt=self.dt,
-            data=tuple(float(x) for _ in range(self.horizon) for x in self.pose),
-        )
+        return ActionChunk(names=self.action_spec().names, horizon=self.horizon, dt=self.dt,
+                           data=tuple(float(x) for _ in range(self.horizon) for x in self.pose))
 
 
 @dataclass
@@ -123,26 +116,16 @@ class Rig:
 
 
 def scripted(speed: float = SCRIPTED_SPEED):
-    p = slots.create("policy", "scripted", arm=ROLE, waypoints=SCRIPTED_WAYPOINTS, speed=speed, horizon=10, dt=1 / RATE)
+    p = slots.create("policy", "scripted", arm=ROLE, waypoints=SCRIPTED_WAYPOINTS, speed=speed, horizon=10,
+                     dt=1 / RATE)
     p.load(None)
     return p
 
 
-def rig(
-    tmp_path,
-    *,
-    device: str = "sim_leader",
-    leader_drive: bool = True,
-    operator: ScriptedOperator | None = None,
-    episode_s: float = 6.0,
-    policy=None,
-    sim_latency_s=0.0,
-    settings: dict | None = None,
-    leader_waypoints=((-0.5805, 0.5563, 0.7620, 1.5817, 0.0, 0.02),),
-    on_cue=None,
-    s0_teleop: bool = True,
-    profile: dict | None = None,
-) -> Rig:
+def rig(tmp_path, *, device: str = "sim_leader", leader_drive: bool = True, operator: ScriptedOperator | None = None,
+        episode_s: float = 6.0, policy=None, sim_latency_s=0.0, settings: dict | None = None,
+        leader_waypoints=((-0.5805, 0.5563, 0.7620, 1.5817, 0.0, 0.02),), on_cue=None, s0_teleop: bool = True,
+        profile: dict | None = None) -> Rig:
     clock = SimClock()
     now_ns = lambda: clock.mono_ns() + clock.offset_ns  # noqa: E731
     robot = slots.create("robot", "sim6", role=ROLE, control_hz=RATE, clock=clock.seconds)
@@ -150,58 +133,30 @@ def rig(
     prof = safety_profile(robot.equipment(), {"safe_pose": HOME, **(profile or {})})
     limits = limits_from_profile(prof, robot.equipment())
     if device == "sim_leader":
-        dev = slots.create(
-            "teleop", "sim_leader", arm=ROLE, waypoints=leader_waypoints, speed=0.8, seed=1, clock_ns=now_ns
-        )
+        dev = slots.create("teleop", "sim_leader", arm=ROLE, waypoints=leader_waypoints, speed=0.8, seed=1,
+                           clock_ns=now_ns)
     else:
         dev = Hand(now_ns)
     dev.connect()
     if device == "sim_leader":  # resting at home, a little inside the gripper's lower limit (its tremor)
         dev.begin((*HOME[:5], 0.02))
     ses = new_id("ses")
-    meta = SessionMeta(
-        session_id=ses,
-        workspace_id=new_id("ws"),
-        station_id=new_id("sta"),
-        snapshot_id=new_id("snap"),
-        snapshot_digest="0" * 64,
-        mode="sim",
-        planner_adapter="none",
-        started_at_ns=now_ns(),
-    )
+    meta = SessionMeta(session_id=ses, workspace_id=new_id("ws"), station_id=new_id("sta"), snapshot_id=new_id("snap"),
+                       snapshot_digest="0" * 64, mode="sim", planner_adapter="none", started_at_ns=now_ns())
     path = tmp_path / f"{ses}.mcap"
     writer = SessionWriter(path, meta, clock_ns=now_ns)
     holder = {}
-    s0 = System0(
-        robot,
-        limits,
-        station_id=meta.station_id,
-        workspace_id=meta.workspace_id,
-        session_id=ses,
-        teleop=dev if s0_teleop and dev.has("leader_sync") else None,
-        clock_ns=clock.mono_ns,
-        on_event=lambda e: holder["l"].on_system0_event(e) if "l" in holder else None,
-    )
+    s0 = System0(robot, limits, station_id=meta.station_id, workspace_id=meta.workspace_id, session_id=ses,
+                 teleop=dev if s0_teleop and dev.has("leader_sync") else None, clock_ns=clock.mono_ns,
+                 on_event=lambda e: holder["l"].on_system0_event(e) if "l" in holder else None)
     pol = policy or scripted()
-    ck = checkpoint_for(
-        pol, "scripted" if policy is None else "test", 5, task_id=new_id("task"), workspace_id=meta.workspace_id
-    )
-    machine = Takeover(
-        dev, TakeoverSettings(leader_drive=leader_drive, **(settings or {})), operator=operator, on_cue=on_cue
-    )
-    loop = TakeoverLoop(
-        robot=robot,
-        system0=s0,
-        policy=pol,
-        writer=writer,
-        profile=prof,
-        settings=LoopSettings(rate_hz=RATE, steps_per_call=5, episode_s=episode_s),
-        clock=clock,
-        checkpoint=ck,
-        threaded=False,
-        sim_latency_s=sim_latency_s,
-        takeover=machine,
-    )
+    ck = checkpoint_for(pol, "scripted" if policy is None else "test", 5, task_id=new_id("task"),
+                        workspace_id=meta.workspace_id)
+    machine = Takeover(dev, TakeoverSettings(leader_drive=leader_drive, **(settings or {})), operator=operator,
+                       on_cue=on_cue)
+    loop = TakeoverLoop(robot=robot, system0=s0, policy=pol, writer=writer, profile=prof,
+                        settings=LoopSettings(rate_hz=RATE, steps_per_call=5, episode_s=episode_s), clock=clock,
+                        checkpoint=ck, threaded=False, sim_latency_s=sim_latency_s, takeover=machine)
     holder["l"] = loop
     loop.setup()
     return Rig(loop, machine, robot, s0, writer, path, clock, limits, dev)
@@ -237,18 +192,9 @@ def ticks(reader: SessionReader) -> list[dict]:
     for m in reader.messages([f"/arm/{ROLE}/control_step"]):
         d = m.data
         at = d["applied_time"]["sec"] * 1_000_000_000 + d["applied_time"]["nanosec"]
-        out.append(
-            {
-                "step": d["step"],
-                "source": d["control_source"],
-                "phase": d["takeover_phase"],
-                "flags": list(d["flags"]),
-                "call": d["policy_call_id"],
-                "t": m.log_time_ns,
-                "commanded": cmd.get(m.log_time_ns),
-                "applied": app.get(at) if at else None,
-            }
-        )
+        out.append({"step": d["step"], "source": d["control_source"], "phase": d["takeover_phase"],
+                    "flags": list(d["flags"]), "call": d["policy_call_id"], "t": m.log_time_ns,
+                    "commanded": cmd.get(m.log_time_ns), "applied": app.get(at) if at else None})
     return out
 
 

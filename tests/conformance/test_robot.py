@@ -1,5 +1,4 @@
 """Robot conformance: equipment profile, observe and act, and each declared capability."""
-
 import numpy as np
 import pytest
 from harness import assert_may_move, lacks, may_move, needs, needs_motion, slot_targets
@@ -82,7 +81,6 @@ def test_disconnect_keeps_the_pose_and_torque(robot):
 
 def test_observation_time_is_the_station_monotonic_clock(robot):
     import time
-
     t = robot.observe().t
     assert abs(time.monotonic() - t) < 1.0
 
@@ -106,15 +104,12 @@ def test_ee_pose(robot):
     assert len(q) == len(arm.joints)
 
 
-@pytest.mark.parametrize(
-    "cap,call",
-    [
-        ("reset_scene", lambda r: fake_reset_scene(r, None)),
-        ("success_signal", lambda r: r.task_success()),
-        ("ee_pose", lambda r: r.solve_ik("x", (0.0,) * 7)),
-        ("torque_control", lambda r: fake_set_torque(r, True)),
-    ],
-)
+@pytest.mark.parametrize("cap,call", [
+    ("reset_scene", lambda r: fake_reset_scene(r, None)),
+    ("success_signal", lambda r: r.task_success()),
+    ("ee_pose", lambda r: r.solve_ik("x", (0.0,) * 7)),
+    ("torque_control", lambda r: fake_set_torque(r, True)),
+])
 def test_undeclared_capabilities_are_refused(robot, cap, call):
     lacks(robot, cap)
     with pytest.raises(Unsupported):

@@ -3,7 +3,6 @@
 The gate fails when it takes more than 10 percent of the session's duration. Run
 ``uv run pytest tests/data/faults/test_gate_perf.py -s`` to print the numbers.
 """
-
 import numpy as np
 
 from rplat.data.gate import gate_session
@@ -28,19 +27,9 @@ def record(path, seconds=SECONDS):
     rng = np.random.default_rng(0)
     frames = [rng.bytes(40_000) for _ in range(8)]  # about what a 640x480 JPEG weighs
     clock = Clock()
-    w = SessionWriter(
-        path,
-        SessionMeta(
-            session_id=new_id("ses"),
-            workspace_id=new_id("ws"),
-            station_id=new_id("sta"),
-            snapshot_id=new_id("snap"),
-            snapshot_digest="ab" * 32,
-            mode="sim",
-            started_at_ns=T0,
-        ),
-        clock_ns=clock,
-    )
+    w = SessionWriter(path, SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
+                                        snapshot_id=new_id("snap"), snapshot_digest="ab" * 32, mode="sim",
+                                        started_at_ns=T0), clock_ns=clock)
     w.add_arm("follower", JOINTS, 100.0)
     for c in CAMS:
         w.add_camera(c, 30.0)
@@ -54,9 +43,8 @@ def record(path, seconds=SECONDS):
             w.joint_states("follower", t, p, pos)
             w.action_commanded("follower", t, p)
             w.action_applied("follower", t + 1000, p)
-            w.control_step(
-                "follower", t, step, control_source="policy", takeover_phase="autonomous", applied_time_ns=t + 1000
-            )
+            w.control_step("follower", t, step, control_source="policy", takeover_phase="autonomous",
+                           applied_time_ns=t + 1000)
             step += 1
         if k % 10 == 0:
             for c in CAMS:
@@ -77,8 +65,6 @@ def test_the_gate_takes_under_10_percent_of_the_session(tmp_path):
     r = gate_session(tmp_path / "s.mcap")
     assert r.passed and r.clean, r.render()
     share = r.gate_s / r.duration_s
-    print(
-        f"\ngate: {r.gate_s:.2f} s for a {r.duration_s:.0f} s session "
-        f"(3 cameras at 30 fps, joints at 100 Hz) = {share:.1%} of its duration"
-    )
+    print(f"\ngate: {r.gate_s:.2f} s for a {r.duration_s:.0f} s session "
+          f"(3 cameras at 30 fps, joints at 100 Hz) = {share:.1%} of its duration")
     assert share < 0.10

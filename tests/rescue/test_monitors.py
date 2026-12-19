@@ -1,7 +1,6 @@
 """The three monitors on synthetic ticks: a stuck arm is caught within its time bound and not before, a finished
 task holding still is not stuck, the failing share and the drift alarm fire once per bout, and anything a monitor
 cannot read becomes a named monitor_fault alert instead of an exception in the loop."""
-
 import numpy as np
 import pytest
 
@@ -21,15 +20,8 @@ T0 = 1_000_000_000
 
 def tick(k, q, *, source="policy", phase="autonomous", flags=(), applied=None):
     q = np.asarray(q, dtype=float)
-    return Tick(
-        T0 + k * PERIOD,
-        q,
-        q.copy(),
-        q.copy() if applied is None else np.asarray(applied, dtype=float),
-        source,
-        phase,
-        tuple(flags),
-    )
+    return Tick(T0 + k * PERIOD, q, q.copy(), q.copy() if applied is None else np.asarray(applied, dtype=float),
+                source, phase, tuple(flags))
 
 
 def run(mon, ticks):
@@ -87,7 +79,7 @@ def test_a_finished_task_holding_still_is_not_stuck_but_a_failing_check_is():
         raise RuntimeError("sim gone")
 
     bad = StuckMonitor(window_s=1.0, done=broken)
-    ((_, a),) = run(bad, [tick(k, q) for k, q in moving_then_still(10, 200)])
+    (_, a), = run(bad, [tick(k, q) for k, q in moving_then_still(10, 200)])
     assert "task check failed" in a.cause and "sim gone" in a.cause
     notdone = StuckMonitor(window_s=1.0, done=lambda: None)  # not a clear True: not done
     assert len(run(notdone, [tick(k, q) for k, q in moving_then_still(10, 200)])) == 1
@@ -98,11 +90,8 @@ def test_only_policy_ticks_count_and_others_start_the_window_over():
     still = np.zeros(6)
     ticks = [tick(k, still, source="human", phase="correcting") for k in range(200)]
     assert run(mon, ticks) == []
-    ticks = (
-        [tick(k, still) for k in range(200, 240)]
-        + [tick(240, still, phase="blend", source="policy")]
-        + [tick(k, still) for k in range(241, 280)]
-    )
+    ticks = [tick(k, still) for k in range(200, 240)] + [tick(240, still, phase="blend", source="policy")] + \
+            [tick(k, still) for k in range(241, 280)]
     assert run(mon, ticks) == []  # 40 + 39 ticks still, each under 1 s, split by a blend tick
     assert len(run(mon, [tick(k, still) for k in range(280, 340)])) == 1
 
@@ -141,7 +130,8 @@ def test_failing_ignores_late_rows_and_ticks_the_policy_does_not_drive():
     mon = FailingMonitor(window_s=1.0, max_fraction=0.3, min_ticks=10)
     q = np.zeros(6)
     assert run(mon, [tick(k, q, flags=("late",)) for k in range(100)]) == []
-    assert run(mon, [tick(k, q, flags=("clamped",), source="human", phase="correcting") for k in range(100, 200)]) == []
+    assert run(mon, [tick(k, q, flags=("clamped",), source="human", phase="correcting")
+                     for k in range(100, 200)]) == []
 
 
 # ---------------------------------------------------------------- drift
@@ -188,7 +178,6 @@ class Raw:
         def call(*a, **kw):
             self.calls.append((name, a, kw))
             return len(self.calls)
-
         return call
 
 
@@ -207,13 +196,8 @@ def test_the_tap_passes_every_call_through_and_feeds_the_monitors():
         feed(tap, k, [0.1] * 6)
     feed(tap, 60, [0.1] * 6)
     assert tap.event("x", {}) == len(raw.calls)  # anything else goes straight through
-    assert [c[0] for c in raw.calls[:5]] == [
-        "begin_episode",
-        "action_commanded",
-        "action_applied",
-        "control_step",
-        "joint_states",
-    ]
+    assert [c[0] for c in raw.calls[:5]] == ["begin_episode", "action_commanded", "action_applied", "control_step",
+                                             "joint_states"]
     assert [a.monitor for a in got] == ["stuck"] and got[0].episode_id == "ep_0000000000000001"
     assert len(tap.costs_ns) == 61
 
@@ -240,10 +224,8 @@ def test_a_monitor_that_raises_or_a_clock_that_goes_back_is_a_named_fault():
     tap = MonitorTap(raw, [Boom(), FailingMonitor()], "follower", got.append)
     feed(tap, 5, [0.0] * 6)
     feed(tap, 4, [0.0] * 6)
-    assert {a.cause.split(":")[0] for a in got} == {
-        "monitor stuck could not read a tick",
-        "monitor failing could not read a tick",
-    }
+    assert {a.cause.split(":")[0] for a in got} == {"monitor stuck could not read a tick", "monitor failing could "
+                                                                                            "not read a tick"}
 
 
 def test_the_tap_refuses_a_bad_monitor_list():

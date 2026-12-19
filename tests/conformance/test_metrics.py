@@ -1,5 +1,4 @@
 """Metrics conformance: write and query by name, tags and time; NaN refused."""
-
 import math
 
 import pytest

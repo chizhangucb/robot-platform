@@ -1,13 +1,13 @@
 """C04 upper rungs through the one training path (``train_checkpoint``): labeled export, base checkpoints, rights of
 the data a base rests on, and the artifact checked against what was asked."""
-
 from __future__ import annotations
 
 import pytest
 from a10_kit import build_revision, recipe_dict
 from test_train import compute_for
 
-from rplat.improve.checkpoint import TrainingFailed, TrainingRefused, TrainRecipe, open_checkpoint, train_checkpoint
+from rplat.improve.checkpoint import (TrainingFailed, TrainingRefused, TrainRecipe, open_checkpoint,
+                                      train_checkpoint)
 from rplat.schema import Checkpoint, Episode, TrainingJob
 
 EXTRA = {
@@ -25,14 +25,8 @@ def upper(name: str, **train) -> TrainRecipe:
 
 
 def run(t, name: str, base: str | None = None, revision: str | None = None, **kw):
-    return train_checkpoint(
-        t.platform,
-        revision_id=revision or t.revised.revision.id,
-        recipe=upper(name),
-        member_id=t.member,
-        base_checkpoint_id=base,
-        **kw,
-    )
+    return train_checkpoint(t.platform, revision_id=revision or t.revised.revision.id, recipe=upper(name),
+                            member_id=t.member, base_checkpoint_id=base, **kw)
 
 
 @pytest.mark.parametrize("name", ["dagger_weighted", "recap_lite", "residual_rl", "distill"])
@@ -141,10 +135,8 @@ def test_a_rights_write_to_base_data_while_the_job_runs_fails_it(trained, monkey
 
 def test_a_job_that_ignores_its_base_is_caught_by_the_artifact_check(trained):
     """The job runs residual_rl without the --base it was given: its artifact names no base, so no checkpoint."""
-    skip_base = (
-        "import sys; from rplat.adapters.trainer.residual_rl import main; a = sys.argv[1:]; "
-        "i = a.index('--base'); del a[i:i + 2]; sys.exit(main(a))"
-    )
+    skip_base = ("import sys; from rplat.adapters.trainer.residual_rl import main; a = sys.argv[1:]; "
+                 "i = a.index('--base'); del a[i:i + 2]; sys.exit(main(a))")
     n_ck = len(trained.platform.meta.find(Checkpoint))
     with pytest.raises(TrainingFailed, match="base_artifact_sha256"):
         run(trained, "residual_rl", trained.outcome.checkpoint.id, compute=compute_for(trained, skip_base))
@@ -157,19 +149,12 @@ def test_a_job_that_runs_another_method_is_caught_by_the_artifact_check(trained)
     d["train"] = {**d["train"], "hidden": [8, 8], **EXTRA["dagger_weighted"]}
     # the recap job refuses dagger's keys, so the job fails; either way nothing is recorded
     with pytest.raises(TrainingFailed):
-        train_checkpoint(
-            trained.platform,
-            revision_id=trained.revised.revision.id,
-            recipe=TrainRecipe.from_dict(d),
-            member_id=trained.member,
-            compute=compute_for(trained, other),
-        )
+        train_checkpoint(trained.platform, revision_id=trained.revised.revision.id, recipe=TrainRecipe.from_dict(d),
+                         member_id=trained.member, compute=compute_for(trained, other))
 
 
-@pytest.mark.parametrize(
-    "name, drop",
-    [("dagger_weighted", "correction_weight"), ("recap_lite", "value_steps"), ("distill", "teacher_weight")],
-)
+@pytest.mark.parametrize("name, drop", [("dagger_weighted", "correction_weight"), ("recap_lite", "value_steps"),
+                                        ("distill", "teacher_weight")])
 def test_an_upper_recipe_states_every_key_of_its_trainer(name, drop):
     d = recipe_dict(trainer=name)
     d["train"] = {**d["train"], **{k: v for k, v in EXTRA[name].items() if k != drop}}

@@ -1,5 +1,4 @@
 """Calibration: device against file, mismatch blocks, one-step restore fixes."""
-
 import pytest
 
 from rplat.station import calibration as cal
@@ -63,12 +62,10 @@ def test_the_changed_calibration_changes_the_snapshot_hash(world):
     from rplat.station import snapshot as snap
 
     with world.live() as live:
-        before = snap.live_snapshot(
-            world.platform.meta, world.platform.blob, world.station, live.found(), world.device, 30.0, 1
-        ).digest
+        before = snap.live_snapshot(world.platform.meta, world.platform.blob, world.station, live.found(), world.device,
+                                    30.0, 1).digest
         world.device.write_calibration("follower", {"joint_offsets": [0.1] * 6, "gripper_scale": 1.0})
-        after = snap.live_snapshot(
-            world.platform.meta, world.platform.blob, world.station, live.found(), world.device, 30.0, 1
-        ).digest
+        after = snap.live_snapshot(world.platform.meta, world.platform.blob, world.station, live.found(), world.device,
+                                   30.0, 1).digest
     assert before == world.enrolled.digest and after != before
     assert health.check_calibrations(["follower"], world.device, world.files)

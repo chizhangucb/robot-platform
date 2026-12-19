@@ -1,6 +1,5 @@
 """Lesson: every attempt's maximum is admitted against the cap before it starts, the job cannot charge more than was
 admitted, and its actual is logged against its estimate."""
-
 import pytest
 from b14_kit import WS, cloud, home, ledger_rows, policy, run
 

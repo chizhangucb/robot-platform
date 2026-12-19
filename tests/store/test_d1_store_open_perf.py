@@ -1,7 +1,6 @@
 """CHI-999: opening a SQL meta store with 200k events stored no longer reads every event body to rebuild fences
 (about 165 ms per open on origin/main 2a11c1e; the backfill now runs once per database). A timing test: CI runs it
 serially."""
-
 import os
 import statistics
 import time
@@ -35,16 +34,8 @@ def test_store_open_at_200k_events_reads_no_event_body(tmp_path):
     rows = []
     for i in range(200_000):
         e = Event(workspace_id=ws, type="joint_limit", data={"i": i})
-        rows.append(
-            {
-                "kind": "event",
-                "id": e.id,
-                "created_at": e.created_at,
-                "workspace_id": ws,
-                "body": e.model_dump_json(),
-                "version": 1,
-            }
-        )
+        rows.append({"kind": "event", "id": e.id, "created_at": e.created_at, "workspace_id": ws,
+                     "body": e.model_dump_json(), "version": 1})
     s = SQLiteStore(path)
     with s.engine.begin() as c:
         c.execute(_sql.Row.__table__.insert(), rows)

@@ -1,6 +1,5 @@
 """C14: the Isaac wire and server, both ends of the link. Everything missing, unknown, NaN or out of turn is refused by
 name; a dropped station leaves the arm held where its last step put it."""
-
 import json
 import socket
 import struct
@@ -24,31 +23,19 @@ SHA = assets.pins()["sim6_cell.xml"]
 # ---------------------------------------------------------------- addresses
 
 
-@pytest.mark.parametrize(
-    "addr", ["tcp://127.0.0.1:8900", "tcp://localhost:8901", "tcp://[::1]:8902", "unix:///tmp/x/isaac.sock"]
-)
+@pytest.mark.parametrize("addr", ["tcp://127.0.0.1:8900", "tcp://localhost:8901", "tcp://[::1]:8902",
+                                  "unix:///tmp/x/isaac.sock"])
 def test_loopback_and_socket_files_are_accepted(addr):
     kind, _ = wire.parse_address(addr)
     assert kind in ("tcp", "unix")
 
 
-@pytest.mark.parametrize(
-    "addr,why",
-    [
-        ("tcp://10.0.0.5:8900", "only a loopback host"),
-        ("tcp://gpu-box.example:8900", "only a loopback host"),
-        ("tcp://0.0.0.0:8900", "only a loopback host"),
-        ("tcp://127.0.0.1", "nothing more"),
-        ("tcp://127.0.0.1:99999", "port"),
-        ("tcp://127.0.0.1:8900/x", "nothing more"),
-        ("tcp://u:p@127.0.0.1:8900", "nothing more"),
-        ("unix://rel/path", "absolute"),
-        ("ws://127.0.0.1:1", "scheme"),
-        ("", "must be"),
-        (None, "must be"),
-        (8900, "must be"),
-    ],
-)
+@pytest.mark.parametrize("addr,why", [
+    ("tcp://10.0.0.5:8900", "only a loopback host"), ("tcp://gpu-box.example:8900", "only a loopback host"),
+    ("tcp://0.0.0.0:8900", "only a loopback host"), ("tcp://127.0.0.1", "nothing more"),
+    ("tcp://127.0.0.1:99999", "port"), ("tcp://127.0.0.1:8900/x", "nothing more"),
+    ("tcp://u:p@127.0.0.1:8900", "nothing more"), ("unix://rel/path", "absolute"), ("ws://127.0.0.1:1", "scheme"),
+    ("", "must be"), (None, "must be"), (8900, "must be")])
 def test_anything_else_is_refused_by_name(addr, why):
     with pytest.raises(ValueError, match=why):
         wire.parse_address(addr)
@@ -112,17 +99,8 @@ def test_a_too_big_message_is_refused_before_sending():
 
 
 def state(**kw):
-    s = {
-        "tick": 1,
-        "sim_time": 0.02,
-        "joints": list(HOME),
-        "ball": [0.2, -0.08, 0.02, 1, 0, 0, 0],
-        "ball_speed": 0.0,
-        "tray": [0.0, 0.2, 0.0],
-        "settled_s": 0.0,
-        "fault": None,
-        "held": None,
-    }
+    s = {"tick": 1, "sim_time": 0.02, "joints": list(HOME), "ball": [0.2, -0.08, 0.02, 1, 0, 0, 0],
+         "ball_speed": 0.0, "tray": [0.0, 0.2, 0.0], "settled_s": 0.0, "fault": None, "held": None}
     s.update(kw)
     return s
 
@@ -131,23 +109,12 @@ def test_a_good_state_passes():
     assert wire.check_state(state(), 6)["joints"] == list(HOME)
 
 
-@pytest.mark.parametrize(
-    "kw,why",
-    [
-        ({"joints": list(HOME)[:5]}, "6 numbers"),
-        ({"joints": [*HOME[:5], None]}, "finite number"),
-        ({"joints": [*HOME[:5], True]}, "finite number"),
-        ({"ball": [0.2, -0.08, 0.02]}, "7 numbers"),
-        ({"tick": -1}, "whole number"),
-        ({"tick": 1.0}, "whole number"),
-        ({"tick": True}, "whole number"),
-        ({"ball_speed": -0.1}, "negative"),
-        ({"sim_time": "0.1"}, "finite number"),
-        ({"fault": ""}, "sentence"),
-        ({"held": 3}, "sentence"),
-        ({"tray": [0, 0]}, "3 numbers"),
-    ],
-)
+@pytest.mark.parametrize("kw,why", [
+    ({"joints": list(HOME)[:5]}, "6 numbers"), ({"joints": [*HOME[:5], None]}, "finite number"),
+    ({"joints": [*HOME[:5], True]}, "finite number"), ({"ball": [0.2, -0.08, 0.02]}, "7 numbers"),
+    ({"tick": -1}, "whole number"), ({"tick": 1.0}, "whole number"), ({"tick": True}, "whole number"),
+    ({"ball_speed": -0.1}, "negative"), ({"sim_time": "0.1"}, "finite number"), ({"fault": ""}, "sentence"),
+    ({"held": 3}, "sentence"), ({"tray": [0, 0]}, "3 numbers")])
 def test_a_state_that_breaks_the_wire_is_refused(kw, why):
     with pytest.raises(wire.WireError, match=why):
         wire.check_state(state(**kw), 6)
@@ -163,17 +130,8 @@ def test_a_state_with_a_missing_or_unknown_field_is_a_version_mismatch():
 
 
 def test_facts_must_be_complete():
-    good = {
-        "engine": "isaac_lab",
-        "engine_version": "3.0.0",
-        "gpu": "NVIDIA L40S",
-        "asset_sha256": SHA,
-        "scene_digest": "d",
-        "joints": JOINTS,
-        "lo": [-1.0] * 6,
-        "hi": [1.0] * 6,
-        "control_hz": 30.0,
-    }
+    good = {"engine": "isaac_lab", "engine_version": "3.0.0", "gpu": "NVIDIA L40S", "asset_sha256": SHA,
+            "scene_digest": "d", "joints": JOINTS, "lo": [-1.0] * 6, "hi": [1.0] * 6, "control_hz": 30.0}
     assert wire.check_facts(good)["engine"] == "isaac_lab"
     for k in good:
         bad = {**good}
@@ -202,14 +160,8 @@ class Station:
         return wire.read_frame(self.sock)
 
     def hello(self, hz=50.0, **kw):
-        args = {
-            "role": "follower",
-            "control_hz": hz,
-            "joints": JOINTS,
-            "asset": {"file": "sim6_cell.xml", "sha256": SHA},
-            "scene_digest": _scene_digest(SHA),
-            **kw,
-        }
+        args = {"role": "follower", "control_hz": hz, "joints": JOINTS, "asset": {"file": "sim6_cell.xml",
+                "sha256": SHA}, "scene_digest": _scene_digest(SHA), **kw}
         return self.ask("hello", **args)
 
     def reset(self, arm=HOME):
@@ -237,19 +189,12 @@ def test_hello_states_what_was_built(served):
     wire.check_facts(r["facts"])
 
 
-@pytest.mark.parametrize(
-    "kw,why",
-    [
-        ({"asset": {"file": "sim6_cell.xml", "sha256": "0" * 64}}, "builds sim6_cell.xml"),
-        ({"asset": {"file": "other.xml", "sha256": SHA}}, "builds sim6_cell.xml"),
-        ({"scene_digest": "f" * 64}, "pinned sim6 scene"),
-        ({"joints": JOINTS[:5]}, "joints"),
-        ({"control_hz": 0}, "control_hz"),
-        ({"control_hz": float("nan")}, None),
-        ({"role": ""}, "role"),
-        ({"gravity": 1}, "unknown fields"),
-    ],
-)
+@pytest.mark.parametrize("kw,why", [
+    ({"asset": {"file": "sim6_cell.xml", "sha256": "0" * 64}}, "builds sim6_cell.xml"),
+    ({"asset": {"file": "other.xml", "sha256": SHA}}, "builds sim6_cell.xml"),
+    ({"scene_digest": "f" * 64}, "pinned sim6 scene"), ({"joints": JOINTS[:5]}, "joints"),
+    ({"control_hz": 0}, "control_hz"), ({"control_hz": float("nan")}, None), ({"role": ""}, "role"),
+    ({"gravity": 1}, "unknown fields")])
 def test_hello_refuses_a_cell_it_cannot_build_exactly(served, kw, why):
     st = Station(served.address)
     if why is None:  # NaN cannot even be sent
@@ -281,9 +226,8 @@ def test_a_step_must_be_the_next_tick(served):
     assert served.tick == 1 and served.backend.steps == 1  # nothing stepped
 
 
-@pytest.mark.parametrize(
-    "target,why", [([0.0] * 5, "6 numbers"), ([0.0] * 5 + [None], "finite"), ([0.0] * 5 + [False], "finite")]
-)
+@pytest.mark.parametrize("target,why", [([0.0] * 5, "6 numbers"), ([0.0] * 5 + [None], "finite"),
+                                        ([0.0] * 5 + [False], "finite")])
 def test_a_bad_target_moves_nothing(served, target, why):
     st = Station(served.address)
     st.hello()
@@ -410,36 +354,21 @@ def test_json_floats_reach_the_server_bit_for_bit(served):
 # ---------------------------------------------------------------- the real server's requirements (no GPU here)
 
 
-@pytest.mark.parametrize(
-    "smi",
-    [
-        "NVIDIA GeForce RTX 4090, 24564",
-        "NVIDIA L40S, 46068",
-        "NVIDIA RTX A6000, 49140",
-        "NVIDIA A10G, 23028",
-        "NVIDIA L4, 23034",
-        "NVIDIA GeForce RTX 4080, 16376",
-        "NVIDIA A100-SXM4-80GB, 81920\nNVIDIA L40S, 46068",
-    ],
-)
+@pytest.mark.parametrize("smi", ["NVIDIA GeForce RTX 4090, 24564", "NVIDIA L40S, 46068", "NVIDIA RTX A6000, 49140",
+                                 "NVIDIA A10G, 23028", "NVIDIA L4, 23034", "NVIDIA GeForce RTX 4080, 16376",
+                                 "NVIDIA A100-SXM4-80GB, 81920\nNVIDIA L40S, 46068"])
 def test_an_rtx_class_gpu_with_16_gib_qualifies(smi):
     assert real.gpu_problem(smi) == ""
 
 
-@pytest.mark.parametrize(
-    "smi,why",
-    [
-        ("NVIDIA A100-SXM4-80GB, 81920", "A100-SXM4-80GB 81920 MiB (no RT cores known for this GPU)"),
-        ("NVIDIA H100 80GB HBM3, 81559", "H100 80GB HBM3 81559 MiB (no RT cores known"),
-        ("Tesla T4, 15360", "Tesla T4 15360 MiB (no RT cores known"),
-        ("NVIDIA GeForce RTX 3060, 12288", "RTX 3060 12288 MiB (under 16 GiB)"),
-        ("Some Future GPU, 99999", "(no RT cores known for this GPU)"),
-        ("NVIDIA L40S, [N/A]", "(unreadable)"),
-        ("NVIDIA L40S, nan", "(unreadable)"),
-        ("", "nvidia-smi lists no GPU"),
-        (None, "no NVIDIA driver here (nvidia-smi not found)"),
-    ],
-)
+@pytest.mark.parametrize("smi,why", [
+    ("NVIDIA A100-SXM4-80GB, 81920", "A100-SXM4-80GB 81920 MiB (no RT cores known for this GPU)"),
+    ("NVIDIA H100 80GB HBM3, 81559", "H100 80GB HBM3 81559 MiB (no RT cores known"),
+    ("Tesla T4, 15360", "Tesla T4 15360 MiB (no RT cores known"),
+    ("NVIDIA GeForce RTX 3060, 12288", "RTX 3060 12288 MiB (under 16 GiB)"),
+    ("Some Future GPU, 99999", "(no RT cores known for this GPU)"),
+    ("NVIDIA L40S, [N/A]", "(unreadable)"), ("NVIDIA L40S, nan", "(unreadable)"),
+    ("", "nvidia-smi lists no GPU"), (None, "no NVIDIA driver here (nvidia-smi not found)")])
 def test_anything_else_names_why_isaac_sim_cannot_run(smi, why):
     assert why in real.gpu_problem(smi)
 
@@ -472,12 +401,8 @@ def test_the_fake_server_runs_from_the_command_line():
     import sys
 
     addr = private_socket()
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "rplat.adapters.simulator.isaac_server", "--fake", "--listen", addr],
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
+    proc = subprocess.Popen([sys.executable, "-m", "rplat.adapters.simulator.isaac_server", "--fake", "--listen", addr],
+                            stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
         lines = [proc.stderr.readline() for _ in range(2)]
         assert f"fake-isaac: serving the sim6 cell (MuJoCo) on {addr}\n" in lines, lines
@@ -487,12 +412,12 @@ def test_the_fake_server_runs_from_the_command_line():
         st.sock.close()
         proc.send_signal(signal.SIGTERM)
         assert proc.wait(30) == 0
-        assert not os.path.exists(addr[len("unix://") :])  # the server removed its socket file
+        assert not os.path.exists(addr[len("unix://"):])  # the server removed its socket file
     finally:
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGKILL)  # its own session: only what this test started
             proc.wait()
-        shutil.rmtree(os.path.dirname(addr[len("unix://") :]))
+        shutil.rmtree(os.path.dirname(addr[len("unix://"):]))
 
 
 # ---------------------------------------------------------------- self-check findings (Grok pass), each a test
@@ -519,7 +444,7 @@ def test_the_socket_is_owner_only():
     import stat
 
     with fake_server() as srv:
-        mode = stat.S_IMODE(os.stat(srv.address[len("unix://") :]).st_mode)
+        mode = stat.S_IMODE(os.stat(srv.address[len("unix://"):]).st_mode)
     assert mode == 0o600, oct(mode)
 
 
@@ -596,30 +521,23 @@ def test_close_waits_for_the_step_in_flight(monkeypatch):
     assert order == ["step done", "closed"]
 
 
-@pytest.mark.parametrize(
-    "smi,visible,why",
-    [
-        ("NVIDIA A100-SXM4-80GB, 81920\nNVIDIA L40S, 46068", None, "A100-SXM4-80GB 81920 MiB (no RT cores"),
-        ("NVIDIA A100-SXM4-80GB, 81920\nNVIDIA L40S, 46068", "1", ""),
-        ("NVIDIA L40S, 46068\nNVIDIA A100-SXM4-80GB, 81920", "1,0", "A100"),
-        ("NVIDIA L40S, 46068", "GPU-5d2c", "name GPUs by nvidia-smi index"),
-        ("NVIDIA L40S, 46068", "3", "names GPU 3, nvidia-smi lists 1"),
-        ("NVIDIA L40S, 46068", "", ""),
-    ],
-)
+@pytest.mark.parametrize("smi,visible,why", [
+    ("NVIDIA A100-SXM4-80GB, 81920\nNVIDIA L40S, 46068", None, "A100-SXM4-80GB 81920 MiB (no RT cores"),
+    ("NVIDIA A100-SXM4-80GB, 81920\nNVIDIA L40S, 46068", "1", ""),
+    ("NVIDIA L40S, 46068\nNVIDIA A100-SXM4-80GB, 81920", "1,0", "A100"),
+    ("NVIDIA L40S, 46068", "GPU-5d2c", "name GPUs by nvidia-smi index"),
+    ("NVIDIA L40S, 46068", "3", "names GPU 3, nvidia-smi lists 1"),
+    ("NVIDIA L40S, 46068", "", "")])
 def test_the_gpu_checked_is_the_gpu_cuda_0_will_be(smi, visible, why):
     got = real.requirement_problems(gpus=smi, has_isaaclab=True, visible=visible, has=lambda pkg: True)
     assert (why in " ".join(got)) and (bool(got) == bool(why)), got
 
 
 def test_the_real_server_needs_what_its_scene_digest_is_computed_from():
-    got = real.requirement_problems(
-        gpus="NVIDIA L40S, 46068", has_isaaclab=True, visible=None, has=lambda pkg: pkg != "pydantic"
-    )
-    assert got == [
-        "missing package pydantic in Isaac Lab's Python (./isaaclab.sh -p -m pip install pydantic): the "
-        "server computes the scene digest it reports"
-    ]
+    got = real.requirement_problems(gpus="NVIDIA L40S, 46068", has_isaaclab=True, visible=None,
+                                    has=lambda pkg: pkg != "pydantic")
+    assert got == ["missing package pydantic in Isaac Lab's Python (./isaaclab.sh -p -m pip install pydantic): the "
+                   "server computes the scene digest it reports"]
 
 
 def test_the_real_backend_computes_the_scene_digest_it_reports():

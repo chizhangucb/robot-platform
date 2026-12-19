@@ -1,5 +1,4 @@
 """The integrity gate: a clean session passes, each seeded fault is caught by the check meant for it."""
-
 import pytest
 from gate_faults import FAULTS, build
 
@@ -60,13 +59,8 @@ def test_a_frozen_joint_stream_while_commanded_to_move_fails(tmp_path):
 def test_checks_can_be_covered_by_a_recorded_exception(tmp_path):
     path, _ = build(tmp_path / "e.mcap", "stale_camera")
     bad = gate_session(path)
-    exc = CheckException(
-        workspace_id=bad.workspace_id,
-        check="frame_age",
-        skipped_by=new_id("mem"),
-        reason="camera is on a slow USB hub today",
-        session_id=bad.session_id,
-    )
+    exc = CheckException(workspace_id=bad.workspace_id, check="frame_age", skipped_by=new_id("mem"),
+                         reason="camera is on a slow USB hub today", session_id=bad.session_id)
     r = gate_session(path, exceptions=[exc])
     assert r.passed and not r.clean and r.failed == () and [c.name for c in r.excepted] == ["frame_age"]
     assert r.exception_ids == (exc.id,) and "excepted by" in r.render()
@@ -76,37 +70,24 @@ def test_checks_can_be_covered_by_a_recorded_exception(tmp_path):
 def test_an_exception_covers_only_its_check_and_its_scope(tmp_path):
     path, _ = build(tmp_path / "e.mcap", "stale_camera")
     bad = gate_session(path)
-    other_check = CheckException(
-        workspace_id=bad.workspace_id, check="warm_up", skipped_by=new_id("mem"), reason="x", session_id=bad.session_id
-    )
-    other_session = CheckException(
-        workspace_id=bad.workspace_id, check="frame_age", skipped_by=new_id("mem"), reason="x", session_id=new_id("ses")
-    )
+    other_check = CheckException(workspace_id=bad.workspace_id, check="warm_up", skipped_by=new_id("mem"),
+                                 reason="x", session_id=bad.session_id)
+    other_session = CheckException(workspace_id=bad.workspace_id, check="frame_age", skipped_by=new_id("mem"),
+                                   reason="x", session_id=new_id("ses"))
     assert not gate_session(path, exceptions=[other_check, other_session]).passed
-    whole = CheckException(
-        workspace_id=bad.workspace_id,
-        check="integrity",
-        skipped_by=new_id("mem"),
-        reason="x",
-        session_id=bad.session_id,
-    )
+    whole = CheckException(workspace_id=bad.workspace_id, check="integrity", skipped_by=new_id("mem"), reason="x",
+                           session_id=bad.session_id)
     assert gate_session(path, exceptions=[whole]).passed  # "integrity" names every check
-    on_station = CheckException(
-        workspace_id=bad.workspace_id,
-        check="integrity",
-        skipped_by=new_id("mem"),
-        reason="x",
-        station_id=bad.station_id,
-    )  # no end: it would excuse every later session
+    on_station = CheckException(workspace_id=bad.workspace_id, check="integrity", skipped_by=new_id("mem"),
+                                reason="x", station_id=bad.station_id)  # no end: it would excuse every later session
     assert not gate_session(path, exceptions=[on_station]).passed
 
 
 def test_an_episode_exception_covers_that_episode_only(tmp_path):
     path, (ep1, ep2) = build(tmp_path / "e.mcap", "slow_camera")
     bad = gate_session(path)
-    e1 = CheckException(
-        workspace_id=bad.workspace_id, check="stream_rate", skipped_by=new_id("mem"), reason="x", episode_id=ep1
-    )
+    e1 = CheckException(workspace_id=bad.workspace_id, check="stream_rate", skipped_by=new_id("mem"), reason="x",
+                        episode_id=ep1)
     r = gate_session(path, exceptions=[e1])
     assert not r.passed  # the second episode is still slow
     assert r.failed_for(ep2) and not r.failed_for(ep1)

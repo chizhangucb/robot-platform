@@ -1,7 +1,6 @@
 """CHI-1147: a station's work folder (its calibration file and sim calibration device) is keyed by workspace and
 station id, so calibration written through one workspace is never read back through another. Folders made before,
 keyed by station name only, move once to their owners and keep their calibration."""
-
 import re
 from pathlib import Path
 
@@ -55,17 +54,8 @@ def test_a_run_in_one_workspace_never_reads_the_device_another_workspace_wrote(h
     ws_a, ws_b = new_id("ws"), new_id("ws")
 
     def run(ws):
-        return run_sim_session(
-            platform,
-            SimWiring(control_hz=50),
-            episodes=1,
-            episode_s=0.1,
-            workspace_id=ws,
-            sim_time=True,
-            threaded=False,
-            allow_fakes=True,
-            policy_name="scripted",
-        )
+        return run_sim_session(platform, SimWiring(control_hz=50), episodes=1, episode_s=0.1, workspace_id=ws,
+                               sim_time=True, threaded=False, allow_fakes=True, policy_name="scripted")
 
     run(ws_b)  # B enrolled, its calibration file approved from its device
     _ctx(ws_a).device.write_calibration("follower", MARKER)  # A's arm is recalibrated
@@ -75,10 +65,8 @@ def test_a_run_in_one_workspace_never_reads_the_device_another_workspace_wrote(h
 def test_folders_keyed_by_name_move_once_and_keep_their_calibration(home):
     platform = Platform(Config.load())
     ws_a, ws_b, ws_c = new_id("ws"), new_id("ws"), new_id("ws")
-    sta = {
-        ws: snap.ensure_station(platform.meta, "sim6", ws, Index(platform.home / "index").locked()).id
-        for ws in (ws_a, ws_b)
-    }
+    sta = {ws: snap.ensure_station(platform.meta, "sim6", ws, Index(platform.home / "index").locked()).id
+           for ws in (ws_a, ws_b)}
     old = home / "work" / "stations" / "sim6"
     approved = {"joint_offsets": [0.05] * 6, "gripper_scale": 1.0}
     for ws in (ws_a, ws_b):
@@ -174,14 +162,10 @@ def test_a_name_inside_another_name_moves_in_the_same_pass(home):
     assert move_name_keyed(home, platform.meta) == ["cell/01", "cell/device", "cell"]
     for name, (ws, sta) in got.items():
         assert cal.CalibrationFile(root / ws / sta / "calibration", sta, ws).read("follower", "s") == {
-            "gripper_scale": 0.5
-        }, name
+            "gripper_scale": 0.5}, name
     assert not (root / "cell").exists()
     assert sorted(p.name for p in (home / "work" / "stations-by-name").iterdir()) == [
-        "cell",
-        "cell%2F01",
-        "cell%2Fdevice",
-    ]  # each name's own folder, none inside another's
+        "cell", "cell%2F01", "cell%2Fdevice"]  # each name's own folder, none inside another's
     assert sorted(p.name for p in (home / "work" / "stations-by-name" / "cell").iterdir()) == [".name", "calibration"]
 
 
@@ -252,18 +236,14 @@ def test_many_callers_at_once_move_each_folder_once(home):
     assert sorted(got) == [[]] * 23 + [["sim6"]]
     for ws, sta in owners:
         assert cal.CalibrationFile(root / ws / sta / "calibration", sta, ws).read("follower", "s") == {
-            "gripper_scale": 2.0
-        }
+            "gripper_scale": 2.0}
     assert [p.name for p in (home / "work" / "stations-by-name").iterdir()] == ["sim6"]
 
 
 def test_no_station_folder_is_keyed_by_name_alone():
-    found = [
-        f"{p.relative_to(SRC)}:{n}"
-        for p in SRC.rglob("*.py")
-        for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1)
-        if re.search(r"""workdir\(\s*["']stations["']""", line)
-    ]
+    found = [f"{p.relative_to(SRC)}:{n}" for p in SRC.rglob("*.py")
+             for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1)
+             if re.search(r"""workdir\(\s*["']stations["']""", line)]
     assert found == []
 
 

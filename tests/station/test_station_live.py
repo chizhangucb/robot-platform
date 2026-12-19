@@ -1,5 +1,4 @@
 """Live, on sim6 through the command line: swap two cameras in config, run check. Pass: blocked, both roles named."""
-
 import os
 
 import pytest

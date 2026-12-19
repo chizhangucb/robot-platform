@@ -1,5 +1,4 @@
 """bc trainer: deterministic for a fixed seed and dataset, reads only a checked dataset, chunk targets in order."""
-
 import json
 
 import numpy as np
@@ -31,16 +30,9 @@ def test_a_changed_array_is_refused(tmp_path):
     assert not (tmp_path / "out").exists()
 
 
-@pytest.mark.parametrize(
-    "recipe, why",
-    [
-        ({"stpes": 1}, "unknown recipe key"),
-        ({"lr": float("nan")}, "lr"),
-        ({"hidden": []}, "hidden"),
-        ({"seed": -1}, "seed"),
-        ({"horizon": True}, "horizon"),
-    ],
-)
+@pytest.mark.parametrize("recipe, why", [({"stpes": 1}, "unknown recipe key"), ({"lr": float("nan")}, "lr"),
+                                         ({"hidden": []}, "hidden"), ({"seed": -1}, "seed"),
+                                         ({"horizon": True}, "horizon")])
 def test_a_bad_recipe_is_refused_by_name(tmp_path, recipe, why):
     t = slots.create("trainer", "bc")
     with pytest.raises(ValueError, match=why):
@@ -48,11 +40,8 @@ def test_a_bad_recipe_is_refused_by_name(tmp_path, recipe, why):
 
 
 def test_chunk_targets_hold_at_the_end_and_bridge_gaps():
-    arrays = {
-        "episode": np.array([0, 0, 0, 1, 1]),
-        "step": np.array([10, 11, 13, 0, 1]),
-        "action": np.array([[1.0], [2.0], [4.0], [7.0], [8.0]]),
-    }
+    arrays = {"episode": np.array([0, 0, 0, 1, 1]), "step": np.array([10, 11, 13, 0, 1]),
+              "action": np.array([[1.0], [2.0], [4.0], [7.0], [8.0]])}
     t = bc.chunk_targets(arrays, 4)[:, :, 0]
     assert t[0].tolist() == [1, 2, 2, 4]  # step 12 was not trainable: the last action before it holds
     assert t[2].tolist() == [4, 4, 4, 4]  # end of the episode: the arm holds
