@@ -128,7 +128,8 @@ class Ladder:
             else:
                 below = [i for i in range(at - 1, -1, -1) if av[RUNGS[i]] is True]
                 if not below:
-                    raise NoRungLeft(f"station {station_id}: no rung is available ({'; '.join(f'{r}: {w}' for r, w in skipped)})")
+                    why = "; ".join(f"{r}: {w}" for r, w in skipped)
+                    raise NoRungLeft(f"station {station_id}: no rung is available ({why})")
                 i = below[0]
                 step = Step(station_id, RUNGS[i], i + 1, cause.strip(), tuple(skipped), exhausted=True)
             self.log.append({"climb": step.to_dict()})
@@ -143,7 +144,8 @@ class Ladder:
 
 # ---------------------------------------------------------------- a monitored session on a simulated station
 
-NOT_MID_EPISODE = "an episode in progress is not retried: the control loop has no retry verb (retry runs between episodes)"
+NOT_MID_EPISODE = ("an episode in progress is not retried: the control loop has no retry verb (retry runs between "
+                   "episodes)")
 NO_SKILLS = "no skills adapter on this station"
 NO_PLANNER = "no planner on this station (planner none)"
 NO_LINE = "no line I/O on this station"
@@ -813,9 +815,11 @@ def _label_session(idx: Any, path: Any, session_id: str, task_key: str, judge: A
 
 
 def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: Any, ladder: Ladder,
-                       rescuer: ScriptedRescuer | ConsoleRescuer | None, settings: Any, stuck_after_s: float | None = None,
+                       rescuer: ScriptedRescuer | ConsoleRescuer | None, settings: Any,
+                       stuck_after_s: float | None = None,
                        monitors: Callable[[Any], Sequence[Any]] | None = None, episodes: int = 1, seed: int = 0,
-                       episode_s: float = 12.0, steps_per_call: int = 5, leader_waypoints: Sequence[Sequence[float]] = (),
+                       episode_s: float = 12.0, steps_per_call: int = 5,
+                       leader_waypoints: Sequence[Sequence[float]] = (),
                        leader_speed: float = 0.8, sim_time: bool = False, threaded: bool = True,
                        allow_fakes: bool = False) -> RescueResult:
     """Check the station, then run ``episodes`` episodes of the scripted baseline on a simulated station with the
@@ -828,8 +832,8 @@ def run_rescue_session(platform: Any, wiring: Any, *, workspace_id: str, queue: 
 
     The file is sealed and indexed, then every episode it holds is labelled in the index, however it ended (a stop
     latch, a fault, a takeover timeout, Ctrl-C), from what the file records (``_label_session``), and the handover is
-    read back from the file (``handover_report``). A request still open at the end stays in the queue: claimed by the sim person
-    but not resolved, it is given back (``release``) so a real person sees it waiting.
+    read back from the file (``handover_report``). A request still open at the end stays in the queue: claimed by the
+    sim person but not resolved, it is given back (``release``) so a real person sees it waiting.
 
     ``rescuer`` a ``ConsoleRescuer``: no sim person; a person at the rescue console claims the request and asks for the
     arm and to hand it back (``_Desk.poll``). Their claim is theirs to resolve or give back: the run never does. Between

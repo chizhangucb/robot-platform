@@ -590,9 +590,10 @@ def test_a_torque_write_that_fails_records_the_torque_unknown(tmp_path, monkeypa
     assert r.machine._torque is None
 
 
-def test_a_torque_write_that_fails_at_the_takeover_start_faults_before_sync_and_ends_the_take(tmp_path):
-    """Torque goes on before the sync record, so a write that fails there faults from the state the take was asked
-    in: the machine never got to sync. The take still ends in the file."""
+def test_a_torque_write_that_fails_at_the_takeover_start_faults_from_sync_and_ends_the_take(tmp_path):
+    """Torque goes on before the sync record; a write that fails there still enters sync (torque unknown) before it
+    raises, so the take faults from sync, as every take starts, never from the state it was asked in. The take
+    still ends in the file."""
     r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=6.0)
     calls = []
 
@@ -606,7 +607,8 @@ def test_a_torque_write_that_fails_at_the_takeover_start_faults_before_sync_and_
     assert calls == [True, True] and r.s0.latched  # tried once more at the fault, on a latched System 0
     rd = r.read()
     moves = [(d["from"], d["to"], d["leader_torque"]) for d in (e["data"] for e in events(rd, "takeover_transition"))]
-    assert moves == [("autonomous", "faulted", "unknown")]
+    assert moves == [("autonomous", "sync", "unknown"), ("sync", "faulted", "unknown")]
+    assert r.s0.latch.reason.startswith("leader torque failed: OSError")
     assert len(events(rd, "takeover_start")) == len(events(rd, "takeover_end")) == 1 and not r.machine.unended
 
 

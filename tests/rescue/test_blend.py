@@ -16,7 +16,8 @@ def test_step_cap_is_the_smaller_of_step_and_speed_per_period_times_the_margin()
 
 @pytest.mark.parametrize("args", [
     ([0.1], [3.0, 3.0], 0.02, 0.5), ([0.1], [3.0], 0.0, 0.5), ([0.1], [3.0], 0.02, 0.0), ([0.1], [3.0], 0.02, 1.5),
-    ([0.1], [3.0], 0.02, True), ([0.0], [3.0], 0.02, 0.5), ([math.nan], [3.0], 0.02, 0.5), ([0.1], [3.0], math.inf, 0.5),
+    ([0.1], [3.0], 0.02, True), ([0.0], [3.0], 0.02, 0.5), ([math.nan], [3.0], 0.02, 0.5),
+    ([0.1], [3.0], math.inf, 0.5),
 ])
 def test_step_cap_refuses_what_is_not_a_limit(args):
     with pytest.raises(ValueError):
@@ -35,8 +36,9 @@ def test_toward_keeps_the_target_inside_the_joint_limits():
     assert not held and np.allclose(t, [1.0, 0, 0])
 
 
-@pytest.mark.parametrize("prev,desired", [([0, 0, 0], [0, math.nan, 0]), ([0, 0], [0, 0, 0]), ([0, 0, math.inf], [0, 0, 0]),
-                                          ([0, 0, 0], ["a", 0, 0]), ([[0, 0, 0]], [0, 0, 0])])
+@pytest.mark.parametrize("prev,desired", [([0, 0, 0], [0, math.nan, 0]), ([0, 0], [0, 0, 0]),
+                                          ([0, 0, math.inf], [0, 0, 0]), ([0, 0, 0], ["a", 0, 0]),
+                                          ([[0, 0, 0]], [0, 0, 0])])
 def test_toward_refuses_bad_vectors(prev, desired):
     with pytest.raises(ValueError):
         toward(prev, desired, CAP)

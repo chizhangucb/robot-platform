@@ -325,3 +325,26 @@ def env_ignore_findings(root: Path) -> list[str]:
     if any(p.name == ".env" for p in tracked_files(root)):
         found.append("rule no-secrets: .env is tracked")
     return found
+
+
+#: the files that had a line over 120 when E501 was selected (``test_line_length_exemptions.py``): it only shrinks
+LINE_LENGTH_BASELINE = "tests/rules/e501_baseline.txt"
+
+
+def _baseline_at(root: Path, rev: str) -> set[str] | None:
+    """The line length baseline at ``rev``; None when that revision has none."""
+    got = subprocess.run(["git", "show", f"{rev}:{LINE_LENGTH_BASELINE}"], cwd=root, capture_output=True, text=True)
+    if got.returncode != 0:
+        return None
+    return {line.strip() for line in got.stdout.splitlines() if line.strip()}
+
+
+def line_length_baseline_findings(root: Path, base: str, head: str = "HEAD") -> list[str]:
+    """A path in the line length baseline at ``head`` that the merge base of ``base`` and ``head`` did not list: the
+    baseline only shrinks, so a wrapped file never comes back and no new file joins it."""
+    fork = subprocess.run(["git", "merge-base", base, head], cwd=root, check=True, capture_output=True,
+                          text=True).stdout.strip()
+    before, after = _baseline_at(root, fork), _baseline_at(root, head)
+    if before is None or after is None:  # the baseline is new in this change, or gone (nothing is exempt)
+        return []
+    return [f"rule line-length-baseline: {p} added to {LINE_LENGTH_BASELINE}" for p in sorted(after - before)]
