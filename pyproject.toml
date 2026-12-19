@@ -81,7 +81,8 @@ ignore = ["E701", "E702", "E703"]
 
 [tool.ruff.lint.per-file-ignores]
 # Lines over 120 (E501) in the files below predate the rule. Every other file, and any new one, is held to 120.
-# Wrap a file's long lines, then take it off this list; never add a file to it.
+# Wrap a file's long lines, then take it off this list; never add a file to it. Checked by
+# tests/rules/test_line_length_exemptions.py.
 "src/rplat/adapters/compute/_paid.py" = ["E501"]
 "src/rplat/adapters/compute/local.py" = ["E501"]
 "src/rplat/adapters/compute/ssh.py" = ["E501"]
