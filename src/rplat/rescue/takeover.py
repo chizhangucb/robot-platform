@@ -75,15 +75,17 @@ System 0's step limit from the reading before it once the leader is released (``
 with ``leader_sync``; a station with more than one arm is refused (takeover is per arm; one arm per station here).
 
 Leader torque (leader drive on). A real leader whose torque is off with no hand on it falls, so torque is off only
-while the person holds the leader. It goes off only at release, and only on a reading that says the person holds the
-leader (``engaged``): until one comes, ``cued`` holds the leader and waits, on the same bound. It comes back on before
+while the person holds the leader. It goes on at the takeover start, before the ``sync`` record. It goes off only at
+release, and only on a reading that says the person holds the leader (``engaged``): until one comes, ``cued`` holds
+the leader and waits, on the same bound. It comes back on before
 every way out of the person's hands: into ``handback`` (asked, or the person let go) and into ``wait_policy`` (a
 handback or a let-go in ``blend_in`` cancels), so the leader holds where the person left it. A fault after release
 (a timeout, a refused reading, any error but a stop or an interrupt) turns it on before System 0 holds: once held,
 System 0 takes no leader write, and nothing reads the leader after the take ends. At a timeout, a fault or a cancel
 before release it stays on. A stop, an interrupt, or an episode end, while the person holds it leaves it as it is:
 System 0 is latched or disarmed by then. Every ``takeover_transition`` names it (``leader_torque``: on, off, or
-unknown after a torque write that failed), as it is when the record is written.
+unknown after a torque write that failed), as it is when the record is written. A write System 0 refuses at its
+gate (``StopLatched``, ``NotStarted``) wrote nothing, so the torque stays what it was.
 
 Wiring. ``TakeoverLoop`` is a ``ControlLoop`` that takes a ``Takeover``: it wraps the session writer so each control
 step carries the phase and control source of the tick that wrote it, and the chunk executor so each tick's row comes
@@ -100,7 +102,7 @@ from typing import Any
 
 import numpy as np
 
-from rplat.safety import StopLatched
+from rplat.safety import NotStarted, StopLatched
 from rplat.station.blend import Blend, step_cap, tick_cap, toward
 from rplat.station.collect import TeleopRefused, reading_time_ns, reading_values, teleop_joints
 from rplat.station.executor import LoadRefused, Pick, PolicyError
@@ -428,8 +430,11 @@ class Takeover:
         self._take = self._takes
         self.unended.add(self._take)  # before its start is written: a failed write still leaves it listed
         self._emit("takeover_start", {"arm": self.arm}, t)
+        writes = self.settings.leader_drive and self._torque is not True
+        self._hold_leader(t, check_bound=False)  # before the sync record, so it names the torque written
         self._go(SYNC, t, "takeover asked", leader_drive=self.settings.leader_drive)
-        self._hold_leader(t)
+        if writes:
+            self._after_io(t)  # the torque write, against sync's bound
 
     def _hold_leader(self, t: int, *, check_bound: bool = True) -> None:
         """Leader drive on and its torque not known on: torque on, through System 0 (the leader holds where it is).
@@ -441,9 +446,14 @@ class Takeover:
 
     def _set_torque(self, on: bool) -> None:
         """One leader torque write through System 0. Unknown (None) while it is out: a write that fails part way
-        (some servos written) leaves it unknown, and the record says so."""
-        self._torque = None
-        self._s0.leader_torque(on)
+        (some servos written) leaves it unknown, and the record says so. A refusal at System 0's gate
+        (``StopLatched``, ``NotStarted``) wrote nothing, so the torque is as it was."""
+        was, self._torque = self._torque, None
+        try:
+            self._s0.leader_torque(on)
+        except (StopLatched, NotStarted):
+            self._torque = was
+            raise
         self._torque = on
 
     def _clear_take_keep_torque(self) -> None:
@@ -554,8 +564,9 @@ class Takeover:
         now = max(int(self._clock()), t)
         over = now - since - limit_s * 1e9
         if over > 0:
-            self._timeout(self.state, limit_s, now, f"{self._miss} (a leader read or write in {self.state} returned "
-                                                    f"{over / 1e9:.3f} s past the bound; nothing it returned was taken)")
+            self._timeout(self.state, limit_s, now,
+                          f"{self._miss} (a leader read or write in {self.state} returned {over / 1e9:.3f} s past "
+                          "the bound; nothing it returned was taken)")
 
     def _name(self, j: int) -> str:
         """The joint name of the ``j``-th leader joint (device order)."""
@@ -653,16 +664,16 @@ class Takeover:
     def _hold_leader_at_fault(self, e: BaseException, t: int) -> None:
         """Released (torque off or unknown) and the take ends on ``e``: nothing reads the leader from here, and the
         person may let it go, so torque goes on before the hold, while System 0 still takes a leader write. Not for
-        a stop (``StopLatched``) or an interrupt: those hold at once, and a latched System 0 refuses the write anyway.
-        A torque write that fails here holds the station itself (System 0) and is recorded as unknown; ``e`` is
-        still what is raised."""
+        a stop (``StopLatched``) or an interrupt: those hold at once, and a latched System 0 refuses the write anyway;
+        nor when System 0 is latched or not started, since it refuses the write at its gate. A torque write that fails here, or an interrupt that lands in it, holds the station itself (System 0, whose
+        latch then names the torque write) and is recorded as unknown; ``e`` is still what is raised."""
         if (not self.settings.leader_drive or self._torque is True or not isinstance(e, Exception)
-                or isinstance(e, StopLatched) or self._s0.latched):
+                or isinstance(e, StopLatched) or self._s0.latched or not self._s0.armed):
             return
         try:
             self._hold_leader(t, check_bound=False)
-        except Exception:  # noqa: BLE001 (System 0 held on it; the record says unknown; ``e`` is what is raised)
-            pass
+        except BaseException:  # noqa: BLE001 (an interrupt too: the hold, the record and the end still run)
+            pass  # System 0 held on it, so its latch names the torque write; the record says unknown and names ``e``
 
     def episode_over(self, end_reason: str, t: int) -> None:
         """The episode ended (``TakeoverLoop._finish``). A take still on is ended in the file: when the episode

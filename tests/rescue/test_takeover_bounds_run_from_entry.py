@@ -186,8 +186,9 @@ def test_a_cue_read_that_returns_past_the_cue_bound_never_releases(tmp_path):
 
 def test_a_torque_off_that_returns_past_the_cue_bound_never_blends(tmp_path):
     """Leader drive on: the release's torque-off returns past the cue bound. The follower never blends to it: held,
-    named, and the leader's torque back on before the hold (the record says so). A first run finds when the sim leader matches; the second sets
-    sync_s 30 ms past that, so the release tick is 30 ms inside the bound and the torque-off takes 40 ms."""
+    named, and the leader's torque back on before the hold (the record says so). A first run finds when the sim
+    leader matches; the second sets sync_s 30 ms past that, so the release tick is 30 ms inside the bound and the
+    torque-off takes 40 ms."""
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
     first = rig(tmp_path / "a", operator=ScriptedOperator(0.5, 0.5), episode_s=12.0)
