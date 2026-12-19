@@ -80,7 +80,7 @@ from rplat.slots.storage import BlobStore, MetaStore, Metrics, check_key
 
 #: frozen by ADR 0010: a change to any slot interface, manifest rule or value type needs a new ADR and a bump here
 #: (``tests/rules/test_contract_freeze.py`` checks it)
-SLOTS_VERSION = 2
+SLOTS_VERSION = 3
 
 # The 18 slots from the spec, in the order people read them.
 INTERFACES: dict[str, type[Adapter]] = {

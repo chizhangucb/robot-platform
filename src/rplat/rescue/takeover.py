@@ -72,7 +72,9 @@ Fail closed. A leader reading whose time does not move forward, of the wrong sha
 is not a bool is refused (``TeleopRefused``, from ``rplat.station.collect``), and so is one that moves further than
 System 0's step limit from the reading before it once the leader is released (``jump``). A reading that is not
 ``engaged`` once the person has the arm is a handback. Leader drive on needs System 0 to hold the same leader device
-with ``leader_sync``; a station with more than one arm is refused (takeover is per arm; one arm per station here).
+with ``leader_sync``, and a leader that states ``engaged_signal`` (a pedal on an SO-101 leader): one that always reads
+engaged could never say the person let go, so release and let-go would mean nothing (ADR 0023). A station with more
+than one arm is refused (takeover is per arm; one arm per station here).
 
 Leader torque (leader drive on). A real leader whose torque is off with no hand on it falls, so torque is off only
 while the person holds the leader. It goes on at the takeover start, before the ``sync`` record. It goes off only at
@@ -263,6 +265,10 @@ class Takeover:
             if getattr(s0, "teleop", None) is not self.device or has is None or not has("leader_sync"):
                 raise LoadRefused("leader drive is on, but System 0 does not hold this leader device with "
                                   "leader_sync: build System 0 with teleop=<the leader>, or turn leader drive off")
+            if not has("engaged_signal"):
+                raise LoadRefused("leader drive is on, but this leader has no engaged signal: no reading can say "
+                                  "the person let go, so its torque would go off with no hand on it. Fit a pedal "
+                                  "to the leader, or turn leader drive off")
         lim = s0.limits
         self._lo = np.asarray(lim.lo, dtype=float)
         self._hi = np.asarray(lim.hi, dtype=float)

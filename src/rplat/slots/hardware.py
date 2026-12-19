@@ -225,7 +225,7 @@ class Sensors(Adapter, abc.ABC):
 class TeleopReading:
     time_ns: int
     values: tuple[float, ...]  # one per name in the device's action spec
-    engaged: bool  # the operator holds control (deadman or takeover button)
+    engaged: bool  # the operator holds control (deadman, takeover button or pedal)
 
 
 class Teleop(Adapter, abc.ABC):
@@ -234,9 +234,13 @@ class Teleop(Adapter, abc.ABC):
     The one home of leader arm writes (PLAN.md section 4). ``torque_leader`` and ``sync_to`` are motor writes:
     only System 0 calls them, and a registered device that declares ``leader_sync`` is a fake or names its
     hardware in ``REQUIRES``. Motor writes go only through the methods marked ``@motor_write``; no other method may move or power a motor.
+
+    ``engaged_signal`` (flag only): a reading's ``engaged`` can say the person let go (a deadman, a pedal). A device
+    that always reads engaged does not state it. Takeover with leader drive needs it (ADR 0023).
     """
 
-    KNOWN_CAPABILITIES = frozenset({"leader_sync"})
+    KNOWN_CAPABILITIES = frozenset({"leader_sync", "engaged_signal"})
+    FLAG_ONLY_CAPABILITIES = frozenset({"engaged_signal"})
     CAPABILITY_METHODS = {"leader_sync": ("torque_leader", "sync_to")}
 
     @abc.abstractmethod

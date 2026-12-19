@@ -25,6 +25,10 @@
     "2": {
       "sha256": "3161613e4375d67207c39b4bff7af0dfce83c57fa511a36ee4dd65d0f30a724a",
       "adr": "docs/adr/0011-policy-futures-and-planner-trials.md"
+    },
+    "3": {
+      "sha256": "a46f1fb0967bd1a4259ad34740fb902f58aa25d0e8716588a5125803edc17720",
+      "adr": "docs/adr/0023-leader-drive-needs-an-engaged-signal.md"
     }
   },
   "system0": {

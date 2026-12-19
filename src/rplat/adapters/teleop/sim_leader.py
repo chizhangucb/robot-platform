@@ -79,9 +79,12 @@ class SimLeader(Teleop):
     again from there, as a real leader is brought to the follower before a person takes it. Only System 0 calls
     ``torque_leader`` and ``sync_to``. ``tremor`` is the standard deviation of the hand noise, radians, from
     ``seed``, so a take is the same every run.
+
+    Declares ``engaged_signal``: every reading's ``engaged`` is ``engaged`` (True, the simulated person holds it,
+    until a script lets go).
     """
 
-    CAPABILITIES = frozenset({"leader_sync"})
+    CAPABILITIES = frozenset({"leader_sync", "engaged_signal"})
     FAKE = True  # moves no hardware: a stand-in for a leader arm
 
     def __init__(self, arm: str = "follower", waypoints: Sequence[Sequence[float]] = (), speed: float = 0.8,
@@ -106,6 +109,7 @@ class SimLeader(Teleop):
         self.seed = seed
         self.connected = False
         self.torque = False
+        self.engaged = True
         self._stamp = Stamper(clock_ns)
         self._pose = (0.0,) * len(self.joints)
         self._path: Trajectory | None = None
@@ -146,7 +150,7 @@ class SimLeader(Teleop):
         t = self._stamp.now()
         base = self._path.at((t - self._t0) / 1e9) if self._path is not None else self._pose
         vals = tuple(v + self._rng.gauss(0.0, self.tremor) for v in base) if self.tremor else tuple(base)
-        return TeleopReading(time_ns=t, values=vals, engaged=True)
+        return TeleopReading(time_ns=t, values=vals, engaged=self.engaged)
 
     def torque_leader(self, on: bool) -> None:
         self._need()

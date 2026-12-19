@@ -61,6 +61,7 @@ class GamepadTeleop(Teleop):
     ``source`` (a callable returning a ``PadState``) replaces the SDL read, for tests and replays. ``limits``
     (required): joint name -> (lo, hi) for each of the six joints, the arm's joint limits in its units."""
 
+    CAPABILITIES = frozenset({"engaged_signal"})  # the enable button: released or stale reads not engaged
     REQUIRES = ("hardware:gamepad", "pkg:pygame")
     BLOCKS = "gamepad teleop"
 

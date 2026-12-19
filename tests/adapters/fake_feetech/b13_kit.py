@@ -118,12 +118,18 @@ def ticks_of(pose):
     return {j.servo: j.to_tick(v) for j, v in zip(parse_calibration(FAKE_CALIBRATION), pose)}
 
 
+def _holding() -> bool:
+    return True
+
+
 def run_takeover(tmp_path, *, operator=(1.0, 1.5), episode_s: float = 7.0, max_step: float = 0.05,
-                 hand_speed_rad_s: float = 0.4, on_cue=None, script=None):
+                 hand_speed_rad_s: float = 0.4, on_cue=None, script=None, pedal=_holding, leader_drive: bool = True,
+                 hand=HAND):
     """One episode on a real clock: the real-flagged SO-101 follower and leader adapters, each on its own fake bus,
     System 0 holding both (so a start token is needed), a policy holding ``HOLD``, and a scripted person taking the
     arm over ``operator[0]`` s in and handing back after ``operator[1]`` s of correcting. ``script(machine, leader)``
-    runs once before the episode (a pedal, a request). Returns everything a test or the live proof reads."""
+    runs once before the episode (a pedal, a request). The leader's ``pedal`` is held down throughout unless given
+    (``None``: no pedal, so no engaged signal). The person's hand takes the leader toward ``hand``. Returns everything a test or the live proof reads."""
     from rplat.data.session import SessionMeta, SessionWriter
     from rplat.rescue.takeover import ScriptedOperator, Takeover, TakeoverLoop, TakeoverSettings, handover_report
     from rplat.safety import System0
@@ -132,9 +138,9 @@ def run_takeover(tmp_path, *, operator=(1.0, 1.5), episode_s: float = 7.0, max_s
 
     follower_bus = FakeFeetechBus.so101(torque=False, usb_serial="FAKE-FOLLOWER-0001")
     leader_bus = FakeFeetechBus.so101(torque=False, usb_serial="FAKE-LEADER-0001")
-    leader_bus.hand_to(ticks_of(HAND), hand_speed_rad_s / rad_per_tick())
+    leader_bus.hand_to(ticks_of(hand), hand_speed_rad_s / rad_per_tick())
     robot = BenchSO101(follower_bus, rate_hz=RATE)
-    leader = BenchLeader(leader_bus, arm="follower")
+    leader = BenchLeader(leader_bus, arm="follower", pedal=pedal)
     robot.connect()
     leader.connect()
     prof = safety_profile(robot.equipment(), {"safe_pose": [0.0, 0.0, 0.0, 0.0, 0.0, 0.05], "max_step": max_step,
@@ -158,7 +164,7 @@ def run_takeover(tmp_path, *, operator=(1.0, 1.5), episode_s: float = 7.0, max_s
     s0 = System0(robot, lim, station_id=sta, workspace_id=ws, session_id=ses, teleop=leader, on_event=on_event)
     pol = holds_policy("follower")
     ck = checkpoint_for(pol, "test", 5, task_id=new_id("task"), workspace_id=ws)
-    machine = Takeover(leader, TakeoverSettings(leader_drive=True), operator=ScriptedOperator(*operator),
+    machine = Takeover(leader, TakeoverSettings(leader_drive=leader_drive), operator=ScriptedOperator(*operator),
                        on_cue=on_cue)
     tokens = []
 
