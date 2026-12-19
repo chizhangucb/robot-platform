@@ -48,7 +48,7 @@ def test_the_refusal_comes_before_the_gate(rig, on):
     with pytest.raises(ValueError, match="True or False"):
         s0.leader_torque(on)
     with pytest.raises(NotStarted):
-        s0.leader_torque(True)
+        s0.leader_torque(False)  # on is taken while not started (ADR 0022); off is the gate's to refuse
 
 
 def test_true_and_false_still_turn_the_leader_on_and_off(rig):

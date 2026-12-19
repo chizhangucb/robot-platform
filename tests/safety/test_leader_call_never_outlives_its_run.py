@@ -81,14 +81,14 @@ def test_a_first_sync_read_from_before_a_stop_and_start_never_moves_the_leader(m
 
 
 @pytest.mark.parametrize("restart", [False, True], ids=["stop", "stop_and_start"])
-@pytest.mark.parametrize("site", ["torque_on", "torque_off", "first_sync_read", "sync_write", "cue_write"])
+@pytest.mark.parametrize("site", ["torque_off", "first_sync_read", "sync_write", "cue_write"])
 def test_a_stop_before_the_leader_io_starts_refuses_it(make, leader, clock, site, restart):
     """Codex probe: stop() (and, in one case, a new start()) returns between a leader call's gate and its I/O. Every
-    leader site refuses: no read, no write, named."""
+    leader site refuses: no read, no write, named. Torque on is not among them: it goes out whatever came since its
+    gate (ADR 0022, ``test_leader_torque_on_while_stopped.py``)."""
     s0 = make(teleop=leader)
     s0.start()
-    if site != "torque_on":
-        s0.leader_torque(True)
+    s0.leader_torque(True)
     if site in ("sync_write", "cue_write"):
         s0.sync_leader([0.0] * 6)  # the baseline is read: these only write
         if site == "cue_write":
@@ -109,9 +109,7 @@ def test_a_stop_before_the_leader_io_starts_refuses_it(make, leader, clock, site
 
     s0._leader_io = stop_first
     with pytest.raises(NotStarted) as e:
-        if site == "torque_on":
-            s0.leader_torque(True)
-        elif site == "torque_off":
+        if site == "torque_off":
             s0.leader_torque(False)
         else:
             s0.sync_leader([0.05] * 6)
