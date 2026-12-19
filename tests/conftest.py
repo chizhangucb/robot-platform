@@ -4,6 +4,7 @@ import pytest
 import ci_shards
 import perf_retry
 from ci_shards import pytest_collection_modifyitems  # noqa: F401  (CI split)
+from worker_cap import pytest_cmdline_main, pytest_xdist_auto_num_workers  # noqa: F401  (local xdist cap of 4)
 from perf_retry import (  # noqa: F401  (CI retry, CHI-1093; fresh-runner retry, CHI-1021)
     pytest_collection_finish,
     pytest_runtest_makereport,
