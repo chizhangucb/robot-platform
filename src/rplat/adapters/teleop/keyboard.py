@@ -21,6 +21,8 @@ class KeyboardTeleop(Teleop):
     a keyboard has no motors. Targets are not limited here: System 0's limits apply to every command.
     """
 
+    CAPABILITIES = frozenset({"engaged_signal"})  # the deadman: no key held reads not engaged
+
     def __init__(self, arm: str = "follower", keys: Callable[[], Iterable[str]] | None = None, speed: float = 0.5,
                  keymap: Sequence[str] = DEFAULT_KEYS, clock_ns: Callable[[], int] | None = None):
         if not (isinstance(speed, (int, float)) and math.isfinite(speed) and speed > 0):

@@ -557,7 +557,8 @@ def test_harness_refuses_a_motor_write_to_a_non_fake():
 # ---- every declared capability is tested, or says it is a flag only ----
 
 FLAG_ONLY = {"policy": {"remote"}, "planner": {"vision"}, "skills": {"policy_backed"}, "renderer": {"photoreal"},
-             "trainer": {"gpu"}, "compute": {"gpu"}, "judge": {"images"}, "login": {"google"}}
+             "trainer": {"gpu"}, "compute": {"gpu"}, "judge": {"images"}, "login": {"google"},
+             "teleop": {"engaged_signal"}}
 
 
 @pytest.mark.parametrize("slot", SPEC)
