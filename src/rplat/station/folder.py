@@ -16,6 +16,7 @@ under ``work/stations-by-name/<name>`` (``/`` written ``%2F``, a long name cut a
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import os
@@ -32,6 +33,7 @@ KEPT = "stations-by-name"
 PARTS = ("calibration", "device")
 FIRST_OPEN = f".{ROOT}.first-open"
 KEPT_MAX = 200  # bytes of a kept folder's name, room left for a .<n> under the usual 255
+NO_LINKS = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS}  # a filesystem with no hard links (FAT, exFAT)
 
 
 def station_folder(platform: Any, workspace_id: str, station_id: str) -> Path:
@@ -71,20 +73,27 @@ def _first_open(home: Path) -> datetime:
     """When this home was first opened by this code: the first open records it, beside ``work`` so a restore of
     ``work`` keeps it. A record that cannot be written refuses the open: a station made meanwhile would count as made
     before the upgrade once one is. A record that cannot be read counts as the earliest time: no station owns a folder
-    by name alone, the side that never hands one workspace's device to another."""
+    by name alone, the side that never hands one workspace's device to another. A home with no hard links gets the
+    record by an exclusive create instead: still only the first caller's, though one read meanwhile, or a crash part
+    way, sees it empty, so the earliest time."""
     f = home / FIRST_OPEN
     if not f.exists():
         tmp = home / f"{FIRST_OPEN}.{os.getpid()}.{threading.get_ident()}"
         try:
             home.mkdir(parents=True, exist_ok=True)
-            with open(tmp, "w", encoding="utf-8") as out:
-                out.write(now().isoformat())
+            stamp = now().isoformat().encode()
+            with open(tmp, "wb") as out:
+                out.write(stamp)
                 out.flush()
                 os.fsync(out.fileno())
             try:
                 os.link(tmp, f)  # whole, and only the first caller's
             except FileExistsError:
                 pass
+            except OSError as e:
+                if e.errno not in NO_LINKS:
+                    raise
+                _create_once(f, stamp)
         except OSError as e:
             raise OSError(e.errno, f"cannot record this home's first open in {f}: {e.strerror or e}") from e
         finally:
@@ -94,6 +103,19 @@ def _first_open(home: Path) -> datetime:
     except (OSError, ValueError):
         when = None
     return when if when is not None and when.tzinfo is not None else datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _create_once(f: Path, data: bytes) -> None:
+    """Write ``f`` unless it exists: the first caller's ``data``, a later caller's never."""
+    try:
+        fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
+        return
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _kept_name(name: str) -> str:
