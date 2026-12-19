@@ -8,6 +8,12 @@ Internal robot deployment platform. Read `PLAN.md` first: it is the build plan a
 - The repo is public. Never commit secrets, personal details, or names and places of people outside the project.
 - Rules a machine can check live in `tests/rules/` (no em dashes, vendor SDK imports only under `rplat.adapters`, no secrets), not here.
 
+## Running tests
+
+- Run `uv run pytest` (or `uv run pytest -n auto`). Local runs use at most 4 xdist workers, even with `-n auto` (`tests/worker_cap.py`); `-n 2` stays 2.
+- CI (`CI` env var set) keeps its own runner settings and is not capped.
+- Plain `uv run pytest` runs in one process, as before.
+
 ## Agent skills
 
 ### Tickets
