@@ -230,7 +230,7 @@ def test_unexpected_watchdog_thread_exit_disables_every_write(env, method):
     assert not s0._watchdog.alive
     calls = {"command": lambda: s0.command(np.zeros(6)),
              "sync_leader": lambda: s0.sync_leader(np.zeros(6)),
-             "leader_torque": lambda: s0.leader_torque(True),
+             "leader_torque": lambda: s0.leader_torque(False),  # on is taken latched (ADR 0022)
              "line_output": lambda: s0.line_output("done", True)}
     if method == "sync_leader":
         leader.torque = True  # in-memory state setup
@@ -255,7 +255,7 @@ def test_shared_latch_clear_does_not_restart_other_arms_or_outputs(env, sta, met
         b.clear_latch(PERSON)
     calls = {"command": lambda: b.command(np.zeros(6)),
              "sync_leader": lambda: b.sync_leader(np.zeros(6)),
-             "leader_torque": lambda: b.leader_torque(True),
+             "leader_torque": lambda: b.leader_torque(False),  # on is taken latched (ADR 0022)
              "line_output": lambda: b.line_output("done", True)}
     with pytest.raises(NotStarted if clear else StopLatched):
         calls[method]()

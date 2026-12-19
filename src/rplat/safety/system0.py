@@ -680,11 +680,7 @@ class System0:
         """
         if self._stopped_since(self._trips_at_start) or not self._armed:
             self._refuse()
-        if not self.real:  # a fake rig: every write asks its devices again, so a swap since the gate is caught here
-            real, why = self._devices_now()
-            if real or why:
-                self._hold("a device is not the fake it was at build: " + "; ".join(why or ["it is real now"]))
-                raise StopLatched(self.latch.reason)
+        self._device_gate()
         if not self._watchdog.alive:
             self._hold("watchdog is not running")
             raise StopLatched(self.latch.reason)
@@ -692,6 +688,16 @@ class System0:
             silence = now - self._watchdog.last_ns
             self._hold(f"watchdog: no command for {silence / 1e9:.3f} s (limit {self.limits.watchdog_s} s)")
             raise StopLatched(self.latch.reason)
+
+    def _device_gate(self) -> None:
+        """On a fake rig every write asks its devices again, so a swap since the gate is caught here: it holds and
+        raises. Caller holds the lock."""
+        if not self.real:
+            real, why = self._devices_now()
+            if real or why:
+                reason = "a device is not the fake it was at build: " + "; ".join(why or ["it is real now"])
+                self._hold(reason)
+                raise StopLatched(reason)  # by name, even when the hold joined a latch already set
 
     def _final_gate(self) -> None:
         """The latch, read again as the last step before a scene reset or a line write (the arm's write has its own,
@@ -890,22 +896,52 @@ class System0:
             self._end_if_stopped()
 
     def leader_torque(self, on: bool) -> None:
-        """Power the leader arm on or off (takeover). Same latch and start rules as the arm. The leader write runs
-        outside the lock ``hold`` takes (``_leader_io``): a stalled leader never delays a stop. A stop, or a stop
-        and a new start, after the gate refuses it (``_leader_check``). ``on`` is exactly True or False: anything else
-        (``"off"``, 0, a numpy bool) is refused before the gate and writes nothing."""
+        """Power the leader arm on or off (takeover). ``on`` is exactly True or False: anything else (``"off"``, 0, a
+        numpy bool) is refused before the gate and writes nothing. The leader write runs outside the lock ``hold``
+        takes (``_leader_io``): a stalled leader never delays a stop.
+
+        Off has the arm's latch and start rules: refused while latched or not started, and a stop, or a stop and a
+        new start, after the gate refuses it (``_leader_check``).
+
+        On is the safe direction and is taken while latched and while not started too (ADR 0022): a person who
+        holds a leader with its torque off may let go once the run ends, and a leader with no hand and no torque
+        falls. Torque on holds the leader where it is (the adapter sets each goal to the present pose first), so it
+        moves nothing. During a run the write gate still runs first and its holds stand (a dead or expired
+        watchdog); only its refusal no longer stops the on write. A device that is not the fake it was at build
+        still refuses it. A failed on write holds, as any failed leader write does, and is always recorded as a
+        ``leader_torque_failed`` event: a hold that joins a latch already set (one set before the call, or by a
+        stop that lands as it fails) records nothing new."""
         if type(on) is not bool:
             raise ValueError(f"leader torque is True or False, got {on!r}: refused, nothing written")
         with self._leader_lock:
             with self._lock:
-                self._write_gate(self._clock_ns())
+                try:
+                    self._write_gate(self._clock_ns())
+                except (StopLatched, NotStarted):
+                    if not on:
+                        raise
+                    self._device_gate()  # on, outside a run: still never to a device swapped since build
                 if self.teleop is None:
                     raise SafetyError("no teleop device is attached to System 0")
                 self._leader_prev = None  # read the leader again before the next sync: a person may have moved it
                 self._leader_gen += 1
                 run = (self._run, self._trips_at_start)
-            what = f"leader torque {'on' if on else 'off'}"
-            self._leader_io(run, what, "leader torque failed", self.teleop.torque_leader, on)
+            if not on:
+                self._leader_io(run, "leader torque off", "leader torque failed", self.teleop.torque_leader, False)
+                return
+            try:  # on: no ``_leader_check``, a stop since the gate never keeps the leader limp
+                self.teleop.torque_leader(True)
+            except BaseException as e:
+                why = f"leader torque failed: {type(e).__name__}: {e}"
+                try:
+                    self.hold(why)
+                finally:
+                    try:
+                        self._event({"type": "leader_torque_failed", "on": True, "reason": why,
+                                     "t_ns": self._clock_ns()})
+                    except Exception:  # noqa: BLE001 (a listener's error never hides the write's)
+                        pass
+                raise
 
     def sync_leader(self, values: Sequence[float]) -> tuple[float, ...]:
         """Move the leader toward ``values`` (its action spec order) under the arm's joint, step and speed limits.

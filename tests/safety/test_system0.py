@@ -494,7 +494,9 @@ def plc():
 def test_leader_writes_go_through_the_latch_and_the_gate(make, leader, clock, robot):
     s0 = make(teleop=leader)
     with pytest.raises(NotStarted):
-        s0.leader_torque(True)
+        s0.leader_torque(False)
+    with pytest.raises(NotStarted):
+        s0.sync_leader([0.0] * 6)
     s0.start()
     s0.leader_torque(True)
     for _ in range(20):

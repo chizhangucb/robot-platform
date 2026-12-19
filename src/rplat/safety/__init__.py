@@ -24,7 +24,8 @@ What System 0 enforces:
 - Hold, on the watchdog, an abnormal exit from ``running()``, a bad command or a failed write: the latch is set,
   torque stays on, nothing more is sent. Only a person clears the latch, and motion needs a new start after.
 - A stop set at any moment after ``start`` begins (any thread) cancels the start or ends the run; no write
-  begins after it.
+  begins after it but leader torque on, which holds a leader in place and is taken latched or not started, so a
+  leader a person let go of never falls (ADR 0022). Leader torque off keeps the latch and start rules.
 - Torque off only when stopped and a fresh pose reading (``Observation.t``) is at the configured safe pose.
 - ``scene_reset`` only on fakes (sim, replay): a real arm is never teleported.
 
@@ -54,7 +55,8 @@ from rplat.safety.tokens import MAX_TOKEN_LIFETIME_NS, SPENT, TokenLedger, token
 #: frozen by ADR 0010: a change to System 0's write API, ``Step``, ``SafetyLimits``, the station registry or the
 #: fixed bounds needs a new ADR and a bump here (``tests/rules/test_contract_freeze.py`` checks it).
 #: 2 (ADR 0014): ``command(..., deadline_ns=)`` and ``Step.stale``.
-SYSTEM0_API_VERSION = 2
+#: 3 (ADR 0022): ``leader_torque(True)`` is taken while latched or not started; no shape change.
+SYSTEM0_API_VERSION = 3
 
 __all__ = [
     "CLAMPS", "GateRefused", "MAX_POSE_AGE_S", "MAX_TOKEN_LIFETIME_NS", "MAX_WATCHDOG_S", "NotAtSafePose",
