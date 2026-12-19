@@ -25,7 +25,7 @@ The scaffold at `528c7c5` (about 1,300 lines, 4 tests, broken `rplat` command) b
 - [ ] Test first. Tests assert what a user can observe (records, files, reports, exit codes).
 - [ ] Each PR lands the lesson tests for its area under `tests/lessons/`, named after the lesson (`PLAN.md` section 6).
 - [ ] CI is offline: no network, no keys. Real adapters skip with the unmet requirement named.
-- [ ] Live proof with a real service (Supabase, R2, Hugging Face) runs from the builder's Mac with `.env`. Never print or commit a value.
+- [ ] Live proof with a real service (Supabase, R2, Hugging Face) runs from the builder's Mac with the keys from 1Password (`secret-run robot-platform -- <command>`). Never print or commit a value.
 - [ ] PR body names its Linear ticket, and pastes the unit, live and perf evidence.
 - [ ] No em dashes. Commit style: short imperative subject.
 - [ ] Anything that costs money, makes an account, changes a repo setting or is public: stop and ask the coordinator, who asks Chi.
